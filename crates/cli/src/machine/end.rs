@@ -243,12 +243,14 @@ pub(crate) async fn keepalive(ctx: &Context, name: &str) -> Result<ExitCode, Err
 /// cozy-creator checkout to build here). With none named, each moves to its Hub's target. The
 /// update is a job of the machine's (cl-1028), followed as it goes; Calcifer fails it unless the
 /// machine then runs what it asked for.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn update(
     ctx: &Context,
     name: &str,
     runtime: Option<String>,
     tensorfs: Option<String>,
     engine: Option<String>,
+    strassen: Option<String>,
     gpu_memory_limit: Option<u64>,
     mode: Option<api::config::MachineMode>,
 ) -> Result<ExitCode, Error> {
@@ -268,6 +270,7 @@ pub(crate) async fn update(
         runtime: component(ctx, runtime, "cozy_runtime").await?,
         tensorfs: component(ctx, tensorfs, "tensorfs").await?,
         engine: component(ctx, engine, "").await?,
+        strassen: strassen_component(ctx, strassen).await?,
         gpu_memory_limit,
         mode,
         torch: false,
@@ -294,6 +297,7 @@ pub(crate) async fn update(
             version: to["cozy"].as_str().unwrap_or_default().into(),
             runtime: to["runtime"].as_str().unwrap_or_default().into(),
             tensorfs: to["tensorfs"].as_str().unwrap_or_default().into(),
+            strassen_sha256: to["strassen_sha256"].as_str().unwrap_or_default().into(),
             ..now.status.clone().unwrap_or_default()
         },
         _ => now.status.clone().unwrap_or_default(),
@@ -350,7 +354,8 @@ fn strassen_python_update_refusal(handle: &str, runtime: bool, tensorfs: bool) -
         "strassen_no_python",
         format!("{handle} runs the zero-Python Strassen executor and does not use {flags}"),
     )
-    .remedy("Update its Cozy binary with --engine instead")
+    .remedy("Update its Cozy binary with --engine or its Strassen runtime with --strassen instead")
+    .next(format!("cozy machine update {handle} --strassen <TAG|PATH>"))
     .next(format!("cozy machine update {handle} --engine <VERSION|PATH>"))
 }
 
@@ -424,6 +429,155 @@ async fn component(ctx: &Context, value: Option<String>, distribution: &str) -> 
     let version = distribution.is_empty().then(|| says(&file)).flatten();
     let sha256 = crate::send::Sender::new(ctx).await?.file(&file).await?;
     Ok(Some(Component::File(api::calcifer::DevBuild { sha256, name, version })))
+}
+
+/// Classification of a `--strassen <TAG|PATH>` CLI argument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StrassenArg {
+    ReleaseTag(String),
+    File(PathBuf),
+    ArtifactDir(PathBuf),
+    Workspace(PathBuf),
+}
+
+fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
+    let path = Path::new(raw);
+    if path.is_file() {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if platform::release::is_strassen_sidecar_name(name) {
+            return Err(Error::new(
+                Kind::Validation,
+                "strassen_sidecar_protected",
+                format!("refusing to push protected per-SM CUDA kernel sidecar `{name}`"),
+            ));
+        }
+        if platform::release::classify_strassen_file(name, false).is_ok()
+            || platform::release::is_strassen_archive_name(name)
+        {
+            return Ok(StrassenArg::File(path.to_path_buf()));
+        }
+        return Err(Error::new(
+            Kind::Validation,
+            "strassen_file_refused",
+            format!(
+                "`{name}` is not an allowed Strassen binary or archive (expected cozy-runtime, cozy-llama, cozy-llm, libvarena.so, varena.dll, or .tar.gz/.zip)"
+            ),
+        ));
+    }
+    if path.is_dir() {
+        let has_artifact = std::fs::read_dir(path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let Some(name) = entry.file_name().into_string().ok() else {
+                    return false;
+                };
+                !platform::release::is_strassen_sidecar_name(&name)
+                    && platform::release::classify_strassen_file(&name, false).is_ok()
+                    && entry.file_type().is_ok_and(|ft| ft.is_file() || ft.is_symlink())
+            });
+        if has_artifact {
+            return Ok(StrassenArg::ArtifactDir(path.to_path_buf()));
+        }
+        if path.join("Cargo.toml").is_file() && path.join("crates/cozy-runtime/Cargo.toml").is_file() {
+            return Ok(StrassenArg::Workspace(path.to_path_buf()));
+        }
+        return Err(Error::new(
+            Kind::Validation,
+            "strassen_dir_empty",
+            format!(
+                "{} contains neither pre-built Strassen binaries (cozy-runtime, cozy-llama, libvarena.so) nor a Cozy Cargo workspace checkout",
+                path.display()
+            ),
+        ));
+    }
+    if platform::release::strassen_tag_valid(raw) {
+        return Ok(StrassenArg::ReleaseTag(raw.to_owned()));
+    }
+    Err(Error::new(
+        Kind::Validation,
+        "component_refused",
+        format!(
+            "{raw:?} is neither an existing path nor a Strassen release tag (expected strassen-v* or strassen-rc-*)"
+        ),
+    ))
+}
+
+/// Resolves `--strassen <TAG|PATH>` into a `Component`: a signed release tag, a single binary or
+/// `.tar.gz`/`.zip` archive, a pre-built artifact directory packed into a deterministic `.tar.gz`,
+/// or a Cargo workspace checkout compiled for `cozy-runtime`.
+async fn strassen_component(ctx: &Context, value: Option<String>) -> Result<Option<Component>, Error> {
+    let Some(value) = value else { return Ok(None) };
+    match classify_strassen_arg(&value)? {
+        StrassenArg::ReleaseTag(tag) => Ok(Some(Component::Version(tag))),
+        StrassenArg::File(path) => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let sha256 = crate::send::Sender::new(ctx).await?.file(&path).await?;
+            Ok(Some(Component::File(api::calcifer::DevBuild {
+                sha256,
+                name,
+                version: None,
+            })))
+        }
+        StrassenArg::ArtifactDir(dir) => {
+            let temp = tempfile::tempdir().map_err(|e| {
+                Error::new(Kind::Unavailable, "strassen_pack_failed", format!("creating staging dir: {e}"))
+            })?;
+            let bundle = temp.path().join("strassen-bundle.tar.gz");
+            let packed = platform::release::pack_strassen_dir(&dir, &bundle).map_err(|e| {
+                Error::new(
+                    Kind::Validation,
+                    "strassen_pack_failed",
+                    format!("packing {}: {e}", dir.display()),
+                )
+            })?;
+            output::say(ctx, &format!("Packed Strassen bundle ({})", packed.join(", ")));
+            let sha256 = crate::send::Sender::new(ctx).await?.file(&bundle).await?;
+            Ok(Some(Component::File(api::calcifer::DevBuild {
+                sha256,
+                name: "strassen-bundle.tar.gz".into(),
+                version: None,
+            })))
+        }
+        StrassenArg::Workspace(dir) => {
+            let built = build_strassen_workspace(&dir)?;
+            let name = built
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let sha256 = crate::send::Sender::new(ctx).await?.file(&built).await?;
+            Ok(Some(Component::File(api::calcifer::DevBuild {
+                sha256,
+                name,
+                version: None,
+            })))
+        }
+    }
+}
+
+fn build_strassen_workspace(dir: &Path) -> Result<PathBuf, Error> {
+    let failed = |why: String| Error::new(Kind::Validation, "build_failed", format!("{}: {why}", dir.display()));
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["build", "--release", "-p", "cozy-runtime", "--bin", "cozy-runtime"]);
+    if !cfg!(target_os = "macos") {
+        cmd.args(["--features", "cuda"]);
+    }
+    let status = cmd.current_dir(dir).status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => return Err(failed(format!("the build exited {status}"))),
+        Err(e) => return Err(failed(e.to_string())),
+    }
+    let bin = if cfg!(windows) { "cozy-runtime.exe" } else { "cozy-runtime" };
+    std::path::absolute(dir.join("target/release").join(bin)).map_err(|e| failed(e.to_string()))
 }
 
 /// A Runtime source checkout builds the pure wheel, which carries no kernels: a machine whose GPUs run them is refused it before
@@ -595,12 +749,20 @@ fn updated(ctx: &Context, name: &str, s: &MachineStatus) {
         if !s.executor_backend.is_empty() {
             doc["executor"] = serde_json::Value::String(s.executor_backend.clone());
         }
+        if !s.strassen_sha256.is_empty() {
+            doc["strassen_sha256"] = serde_json::Value::String(s.strassen_sha256.clone());
+        }
         output::json(&doc);
     } else {
         let build = if s.dev { " (dev build)" } else { "" };
         let mode = if s.mode.is_empty() { "unknown" } else { &s.mode };
         if super::is_strassen(s) {
-            output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, executor {}, mode {mode}", s.version, s.executor_backend));
+            let strassen = match s.strassen_sha256.get(..12) {
+                Some(short) => format!("{} ({short})", s.executor_backend),
+                None if !s.strassen_sha256.is_empty() => format!("{} ({})", s.executor_backend, s.strassen_sha256),
+                None => s.executor_backend.clone(),
+            };
+            output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, executor {strassen}, mode {mode}", s.version));
         } else {
             output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, Runtime {}, TensorFS {}, mode {mode}", s.version, s.runtime, s.tensorfs));
         }
@@ -619,6 +781,9 @@ fn up_to_date(ctx: &Context, m: &Machine, s: &MachineStatus) -> Result<ExitCode,
         });
         if !s.executor_backend.is_empty() {
             doc["executor"] = serde_json::Value::String(s.executor_backend.clone());
+        }
+        if !s.strassen_sha256.is_empty() {
+            doc["strassen_sha256"] = serde_json::Value::String(s.strassen_sha256.clone());
         }
         output::json(&doc);
     } else if super::is_strassen(s) {
@@ -682,5 +847,71 @@ mod tests {
         assert_eq!(err.code, "strassen_no_python");
         assert!(err.message.contains("--runtime"));
         assert!(err.next.iter().any(|cmd| cmd.contains("--engine")));
+        assert!(err.next.iter().any(|cmd| cmd.contains("--strassen")));
+    }
+
+    #[test]
+    fn classify_strassen_arg_covers_tags_files_dirs_workspaces_and_sidecars() {
+        // Release tags.
+        assert_eq!(
+            classify_strassen_arg("strassen-v0.29.5").unwrap(),
+            StrassenArg::ReleaseTag("strassen-v0.29.5".into())
+        );
+        assert_eq!(
+            classify_strassen_arg("strassen-rc-0.29.0").unwrap(),
+            StrassenArg::ReleaseTag("strassen-rc-0.29.0".into())
+        );
+        // Invalid tag / missing path refused.
+        assert_eq!(
+            classify_strassen_arg("v0.29.5").unwrap_err().code,
+            "component_refused"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Single allowed binary & bundle.
+        let runtime = dir.path().join("cozy-runtime");
+        std::fs::write(&runtime, b"bin").unwrap();
+        assert_eq!(
+            classify_strassen_arg(runtime.to_str().unwrap()).unwrap(),
+            StrassenArg::File(runtime.clone())
+        );
+        let bundle = dir.path().join("strassen-bundle.tar.gz");
+        std::fs::write(&bundle, b"tar").unwrap();
+        assert_eq!(
+            classify_strassen_arg(bundle.to_str().unwrap()).unwrap(),
+            StrassenArg::File(bundle)
+        );
+
+        // Protected CUDA sidecar explicitly refused.
+        let sidecar = dir.path().join("libstrassen_kernels_sm89.so");
+        std::fs::write(&sidecar, b"so").unwrap();
+        assert_eq!(
+            classify_strassen_arg(sidecar.to_str().unwrap()).unwrap_err().code,
+            "strassen_sidecar_protected"
+        );
+
+        // Pre-built artifact directory.
+        assert_eq!(
+            classify_strassen_arg(dir.path().to_str().unwrap()).unwrap(),
+            StrassenArg::ArtifactDir(dir.path().to_path_buf())
+        );
+
+        // Cargo workspace checkout.
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("Cargo.toml"), b"[workspace]\n").unwrap();
+        std::fs::create_dir_all(ws.path().join("crates/cozy-runtime")).unwrap();
+        std::fs::write(ws.path().join("crates/cozy-runtime/Cargo.toml"), b"[package]\n").unwrap();
+        assert_eq!(
+            classify_strassen_arg(ws.path().to_str().unwrap()).unwrap(),
+            StrassenArg::Workspace(ws.path().to_path_buf())
+        );
+
+        // Empty directory refused.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            classify_strassen_arg(empty.path().to_str().unwrap()).unwrap_err().code,
+            "strassen_dir_empty"
+        );
     }
 }

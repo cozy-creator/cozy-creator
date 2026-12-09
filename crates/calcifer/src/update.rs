@@ -204,6 +204,7 @@ impl Machines {
             ("runtime", "cozy_runtime", ask.runtime),
             ("tensorfs", "tensorfs", ask.tensorfs),
             ("engine", "", ask.engine),
+            ("strassen", "", ask.strassen),
         ] {
             if let Some(component) = component {
                 asked.push((member, distribution, component));
@@ -304,6 +305,18 @@ impl Machines {
         let (mut payload, mut inputs, mut staged, mut named) = (serde_json::Map::new(), vec![], vec![], vec![]);
         for (member, distribution, component) in asked {
             let (path, built) = match component {
+                Component::Version(tag) if member == "strassen" => {
+                    if !platform::release::strassen_tag_valid(&tag) {
+                        return Err(Error::new(
+                            Kind::Validation,
+                            "component_refused",
+                            format!("{tag:?} isn't a Strassen release tag (expected strassen-v* or strassen-rc-*)."),
+                        ));
+                    }
+                    named.push(format!("strassen {tag}"));
+                    payload.insert("strassen".into(), tag.into());
+                    continue;
+                }
                 // A dev build by version is the open RC's (cl-922): a wheel the machine fetches from its prerelease, held to
                 // its digest; the `cozy` fetched here and staged with the run.
                 Component::Version(version) if api::prerelease::dev(&version) => {
@@ -360,15 +373,17 @@ impl Machines {
                 field: member.into(),
                 digest: input.digest.to_string(),
                 length: input.length,
-                media_type: match distribution {
-                    "" => "application/octet-stream",
+                media_type: match (member, distribution) {
+                    ("strassen", _) if file.ends_with(".tar.gz") || file.ends_with(".tgz") => "application/gzip",
+                    ("strassen", _) if file.ends_with(".zip") => "application/zip",
+                    (_, "") => "application/octet-stream",
                     _ => "application/zip",
                 }
                 .into(),
                 order: 0,
             });
-            // A wheel by its file's name; the machine's `cozy` by the release it says it is, which
-            // `verified` holds it to (`dev` when it does not run here).
+            // A wheel or Strassen artifact by its file's name; the machine's `cozy` by the release
+            // it says it is, which `verified` holds it to (`dev` when it does not run here).
             payload.insert(member.into(), match member {
                 "engine" => version.unwrap_or_else(|| "dev".into()),
                 _ => file,
@@ -518,7 +533,23 @@ impl Machines {
         let Some(name) = row.machine.as_deref().filter(|_| row.kind == wire::Kind::Update && outcome.status == "succeeded") else {
             return outcome;
         };
-        let want = wanted(&row.spec);
+        let mut want = wanted(&row.spec);
+        let to = outcome.result.as_ref().and_then(|result| serde_json::from_str::<Value>(result.0.get()).ok()).map(|result| result["to"].clone());
+        // For release-tag Strassen updates (no staged input digest), verify against the SHA-256 the
+        // machine reported in `to.strassen_sha256`.
+        if !want.iter().any(|(field, _)| *field == "strassen_sha256") {
+            let asked_strassen = row
+                .spec
+                .payload
+                .as_ref()
+                .and_then(|p| serde_json::from_str::<Value>(p.0.get()).ok())
+                .is_some_and(|v| v.get("strassen").is_some_and(|s| !s.is_null()));
+            if asked_strassen {
+                if let Some(sha) = to.as_ref().and_then(|to| to["strassen_sha256"].as_str()).filter(|s| !s.is_empty()) {
+                    want.push(("strassen_sha256", Value::from(sha)));
+                }
+            }
+        }
         // Boxed, as the run drivers' futures are (`refloored`).
         let m = match Box::pin(self.came_back(name, &want)).await {
             Ok(machine) => machine,
@@ -537,11 +568,11 @@ impl Machines {
         if m.unreachable.is_none() && runs(&status, &want) {
             return outcome;
         }
-        let to = outcome.result.as_ref().and_then(|result| serde_json::from_str::<Value>(result.0.get()).ok()).map(|result| result["to"].clone());
         let left = to.map(|to| MachineStatus {
             version: to["cozy"].as_str().unwrap_or_default().into(),
             runtime: to["runtime"].as_str().unwrap_or_default().into(),
             tensorfs: to["tensorfs"].as_str().unwrap_or_default().into(),
+            strassen_sha256: to["strassen_sha256"].as_str().unwrap_or_default().into(),
             ..status.clone()
         });
         let named: Vec<_> = want.iter().filter(|(field, _)| *field != "dev").cloned().collect();
@@ -774,6 +805,15 @@ pub(crate) fn wanted(spec: &v1::RunSpec) -> Vec<(&'static str, Value)> {
             None => {}
         }
     }
+    if let Some(strassen_input) = spec.inputs.iter().find(|input| input.field == "strassen") {
+        let hex = strassen_input
+            .digest
+            .strip_prefix("sha256:")
+            .unwrap_or(&strassen_input.digest);
+        if !hex.is_empty() {
+            want.push(("strassen_sha256", Value::from(hex)));
+        }
+    }
     if let Some(mode) = payload["mode"].as_str() {
         want.push(("mode", mode.into()));
     }
@@ -790,6 +830,7 @@ fn unapplied(m: &Machine, s: &MachineStatus, want: &[(&str, Value)], line: Optio
         .map(|(field, value)| match (*field, value.as_str()) {
             ("runtime", Some(version)) => format!("cozy-runtime {version}"),
             ("version", Some(version)) => format!("cozy {version}"),
+            ("strassen_sha256", Some(sha)) => format!("strassen {}", sha.get(..12).unwrap_or(sha)),
             (field, Some(version)) => format!("{field} {version}"),
             _ => "dev build".into(),
         })
@@ -823,4 +864,33 @@ fn newer(a: &str, b: &str) -> bool {
         (numbers, pre.is_none())
     };
     read(a) > read(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wanted_and_runs_verify_strassen_sha256() {
+        let digest = "a".repeat(64);
+        let spec = v1::RunSpec {
+            kind: v1::RunKind::Update,
+            payload: Some(v1::Json::parse(r#"{"strassen":"cozy-runtime"}"#).unwrap()),
+            inputs: vec![v1::InputFile {
+                field: "strassen".into(),
+                digest: format!("sha256:{digest}"),
+                length: 1234,
+                media_type: "application/octet-stream".into(),
+                order: 0,
+            }],
+            ..Default::default()
+        };
+        let want = wanted(&spec);
+        assert_eq!(want, vec![("strassen_sha256", Value::from(digest.clone()))]);
+
+        let mut status = MachineStatus::default();
+        assert!(!runs(&status, &want));
+        status.strassen_sha256 = digest;
+        assert!(runs(&status, &want));
+    }
 }

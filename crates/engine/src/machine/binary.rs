@@ -61,6 +61,16 @@ pub(crate) fn swap(launch: &Path, staged: &Path) -> io::Result<()> {
 /// this machine's, its loader finds the glibc it needs, and it answers `--version`. Err names
 /// the mismatch.
 pub(crate) fn check(path: &Path) -> Result<String, String> {
+    check_native_header(path)?;
+    version(path).map_err(|e| match glibc_needed(path) {
+        Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
+        None => format!("does not answer --version: {e}"),
+    })
+}
+
+/// Verifies that `path` is a native executable or shared library matching this machine's OS/arch
+/// and glibc version (checked before `drain()` holds admission).
+pub(crate) fn check_native_header(path: &Path) -> Result<(), String> {
     use std::io::Read as _;
     let mut head = vec![0u8; 512];
     let n = std::fs::File::open(path)
@@ -68,14 +78,110 @@ pub(crate) fn check(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let here = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     match built_for(&head[..n]) {
-        None => return Err("not an executable: no ELF, Mach-O or PE header".into()),
+        None => return Err("not a native executable or shared library: no ELF, Mach-O or PE header".into()),
         Some(built) if built != here => return Err(format!("built for {built}, this machine is {here}")),
         Some(_) => {}
     }
-    version(path).map_err(|e| match glibc_needed(path) {
-        Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
-        None => format!("does not answer --version: {e}"),
+    if let Some((need, have)) = glibc_needed(path) {
+        return Err(format!("needs glibc {need}, this machine has {have}"));
+    }
+    Ok(())
+}
+
+/// Verifies a staged Strassen executable (`cozy-runtime`, `cozy-llama`, `cozy-llm`) before drain:
+/// host OS/arch + glibc compatibility, then `<staged> --version` with `Stdio::null()` stdin and a
+/// 5-second timeout. `lib_dirs` are prepended to the dynamic loader path so single-binary updates
+/// can resolve already-installed sibling libraries (e.g. `libvarena.so`, `libllama.so`).
+pub(crate) fn check_strassen_executable(path: &Path, lib_dirs: &[&Path]) -> Result<String, String> {
+    check_native_header(path)?;
+    probe_version_bounded(path, lib_dirs, std::time::Duration::from_secs(5)).map_err(|e| {
+        match glibc_needed(path) {
+            Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
+            None => format!("{} does not answer --version: {e}", path.display()),
+        }
     })
+}
+
+fn probe_version_bounded(
+    path: &Path,
+    lib_dirs: &[&Path],
+    timeout: std::time::Duration,
+) -> io::Result<String> {
+    use std::io::Read as _;
+    let mut cmd = Command::new(path);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !lib_dirs.is_empty() {
+        #[cfg(target_os = "linux")]
+        let var = "LD_LIBRARY_PATH";
+        #[cfg(target_os = "macos")]
+        let var = "DYLD_LIBRARY_PATH";
+        #[cfg(windows)]
+        let var = "PATH";
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let var = "LD_LIBRARY_PATH";
+
+        let mut paths: Vec<PathBuf> = lib_dirs.iter().map(|p| (*p).to_path_buf()).collect();
+        if let Some(existing) = std::env::var_os(var) {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env(var, joined);
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let (status, stdout, stderr) = std::thread::scope(|scope| -> io::Result<_> {
+        let out_t = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_t = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = std::time::Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out after {}s", timeout.as_secs()),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        Ok((
+            status,
+            out_t.join().unwrap_or_default(),
+            err_t.join().unwrap_or_default(),
+        ))
+    })?;
+    let out_text = String::from_utf8_lossy(&stdout);
+    let first_line = out_text.lines().next().map(str::trim).unwrap_or_default();
+    if status.success() && !first_line.is_empty() {
+        return Ok(first_line.to_owned());
+    }
+    let err_text = String::from_utf8_lossy(&stderr);
+    Err(io::Error::other(format!(
+        "exited {} (stdout={:?}, stderr={:?})",
+        status,
+        out_text.trim(),
+        err_text.trim()
+    )))
 }
 
 /// `<os> <arch>` from an executable's header, as `std::env::consts` spells them.

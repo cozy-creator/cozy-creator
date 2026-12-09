@@ -5,7 +5,12 @@
 //! keeps verifying and a repo that takes an old name never does. The caller downloads, holding the
 //! archive to the sha256. A Runtime or TensorFS prerelease's `SHA256SUMS` is held to its publish
 //! workflow the same way (`Workflow::prerelease`).
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Read as _, Seek as _},
+    path::{Component, Path, PathBuf},
+};
 
 use sigstore_verify::{
     VerificationPolicy, VerificationResult,
@@ -27,25 +32,54 @@ pub struct Workflow {
     repository_id: &'static str,
     file: &'static str,
     refs: Vec<String>,
+    /// Also allow release-candidate branches `refs/heads/rc/<X.Y.Z>` of the pinned repository.
+    allow_rc_branches: bool,
 }
 
 impl Workflow {
     /// cozy's release workflow, from master or the tag of release `version`. A hard cut (Paul 10-24): releases signed by
     /// release.yml, before it, are refused.
     pub fn cozy(version: &str) -> Self {
-        Self { repository_id: REPOSITORY_ID, file: "cozy-publish.yaml", refs: vec![MASTER.into(), format!("refs/tags/v{version}")] }
+        Self {
+            repository_id: REPOSITORY_ID,
+            file: "cozy-publish.yaml",
+            refs: vec![MASTER.into(), format!("refs/tags/v{version}")],
+            allow_rc_branches: false,
+        }
     }
 
     /// The workflow that publishes `distribution`'s (`cozy_runtime`, `tensorfs`) GitHub prerelease `version`.
     pub fn prerelease(distribution: &str, version: &str) -> Self {
         match distribution.replace('-', "_").as_str() {
-            "cozy_runtime" => Self { repository_id: RUNTIME_REPOSITORY_ID, file: "runtime-publish.yaml", refs: vec![MASTER.into(), format!("refs/tags/v{version}")] },
-            _ => Self { repository_id: REPOSITORY_ID, file: "tensorfs-publish.yaml", refs: vec![MASTER.into(), format!("refs/tags/tensorfs-v{version}")] },
+            "cozy_runtime" => Self {
+                repository_id: RUNTIME_REPOSITORY_ID,
+                file: "runtime-publish.yaml",
+                refs: vec![MASTER.into(), format!("refs/tags/v{version}")],
+                allow_rc_branches: false,
+            },
+            _ => Self {
+                repository_id: REPOSITORY_ID,
+                file: "tensorfs-publish.yaml",
+                refs: vec![MASTER.into(), format!("refs/tags/tensorfs-v{version}")],
+                allow_rc_branches: false,
+            },
+        }
+    }
+
+    /// The workflow that publishes Strassen native runtime releases (`strassen-v*` / `strassen-rc-*`)
+    /// in `cozy-creator/cozy-creator` (from master, the release tag, or an `rc/X.Y.Z` branch).
+    pub fn strassen(tag: &str) -> Self {
+        Self {
+            repository_id: REPOSITORY_ID,
+            file: "strassen-publish.yaml",
+            refs: vec![MASTER.into(), format!("refs/tags/{tag}")],
+            allow_rc_branches: true,
         }
     }
 
     fn said(&self) -> String {
-        format!("{} of GitHub repository {} from {}", self.file, self.repository_id, self.refs.join(" or "))
+        let rc = if self.allow_rc_branches { " or refs/heads/rc/*" } else { "" };
+        format!("{} of GitHub repository {} from {}{rc}", self.file, self.repository_id, self.refs.join(" or "))
     }
 }
 
@@ -203,12 +237,447 @@ fn signed_by(result: &VerificationResult, workflow: &Workflow) -> Result<String,
     let claims = result.certificate().map(|cert| &cert.ci_claims);
     let repository = claims.and_then(|c| c.source_repository_uri.as_deref()).unwrap_or_default();
     let id = claims.and_then(|c| c.source_repository_identifier.as_deref()).unwrap_or_default();
-    let ours = !repository.is_empty() && workflow.refs.iter().any(|at| signer == format!("{repository}/.github/workflows/{}@{at}", workflow.file));
+    let exact = workflow.refs.iter().any(|at| signer == format!("{repository}/.github/workflows/{}@{at}", workflow.file));
+    let rc_branch = workflow.allow_rc_branches
+        && signer
+            .strip_prefix(&format!("{repository}/.github/workflows/{}@refs/heads/rc/", workflow.file))
+            .is_some_and(is_rc_branch_version);
+    let ours = !repository.is_empty() && (exact || rc_branch);
     if result.certificate_verified() && id == workflow.repository_id && ours {
         Ok(signer.to_owned())
     } else {
         Err(format!("signed by {signer} (GitHub repository {id})"))
     }
+}
+
+fn is_rc_branch_version(rest: &str) -> bool {
+    let mut parts = rest.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if !a.is_empty() && !b.is_empty() && !c.is_empty()
+            && a.bytes().all(|x| x.is_ascii_digit())
+            && b.bytes().all(|x| x.is_ascii_digit())
+            && c.bytes().all(|x| x.is_ascii_digit())
+    )
+}
+
+/// Whether `tag` is a valid Strassen release tag (`strassen-v*` or `strassen-rc-*`).
+pub fn strassen_tag_valid(tag: &str) -> bool {
+    let tail = tag
+        .strip_prefix("strassen-v")
+        .or_else(|| tag.strip_prefix("strassen-rc-"));
+    tail.is_some_and(|rest| {
+        !rest.is_empty()
+            && !tag.contains("..")
+            && tag.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    })
+}
+
+/// Download directory URL for a Strassen release tag (`strassen-v*` or `strassen-rc-*`).
+pub fn strassen_dir(tag: &str) -> Result<String, Refused> {
+    match strassen_tag_valid(tag) {
+        true => Ok(format!("{RELEASES}/download/{tag}")),
+        false => Err(not_found(format!("{tag:?} is not a Strassen release tag (expected strassen-v* or strassen-rc-*)"))),
+    }
+}
+
+/// The `strassen-runtime-<triple>.<ext>` archive name for this host target.
+pub fn strassen_archive_name() -> Result<String, Refused> {
+    match TARGET {
+        "unreleased" => Err(not_found(format!("no Strassen runtime release exists for {TARGET}"))),
+        target if cfg!(windows) => Ok(format!("strassen-runtime-{target}.zip")),
+        target => Ok(format!("strassen-runtime-{target}.tar.gz")),
+    }
+}
+
+/// Verifies `STRASSEN-SHA256SUMS` against `STRASSEN-SHA256SUMS.sigstore.jsonl` signed by
+/// `strassen-publish.yaml` in `cozy-creator/cozy-creator`.
+pub fn strassen_sums(tag: &str, sums: &str, bundles: &str, lines: &str) -> Result<String, Refused> {
+    use sha2::Digest as _;
+    let sha256 = hex::encode(sha2::Sha256::digest(sums.as_bytes()));
+    attested(&sha256, bundles, lines, &Workflow::strassen(tag))
+}
+
+/// Extracts the 64-hex SHA-256 digest of `asset` from a `SHA256SUMS` / `STRASSEN-SHA256SUMS` file.
+pub fn parse_sha256sums(sums: &str, asset: &str) -> Option<String> {
+    for line in sums.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(name) = parts.next() else { continue };
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if name == asset && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Kind of file inside a Strassen runtime hot-swap update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrassenFileKind {
+    /// Native executor binary (`cozy-runtime[.exe]`, `cozy-llama[.exe]`, `cozy-llm[.exe]`).
+    Executable,
+    /// Native shared library (`libvarena.so`/`varena.dll`, or verified release `libllama*`/`libmtmd*`/`libggml*`).
+    Library,
+}
+
+/// Whether `name` refers to a protected per-SM CUDA kernel sidecar library.
+/// Per-SM CUDA sidecars (`libstrassen_kernels_sm*.so`, `strassen_kernels_sm*.dll`) are NEVER
+/// modified by live Strassen hot-swap updates.
+pub fn is_strassen_sidecar_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("libstrassen_kernels_sm")
+        || lower.starts_with("strassen_kernels_sm")
+        || lower.contains("strassen_kernels")
+}
+
+/// Whether `name` is an allowed Strassen bundle archive filename (`.tar.gz`, `.tgz`, `.zip`).
+pub fn is_strassen_archive_name(name: &str) -> bool {
+    if name.contains(['/', '\\', '\0']) || name.contains("..") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    let ext_ok = lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".zip");
+    ext_ok
+        && !lower.ends_with(".whl")
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+/// Validates and classifies a single Strassen filename against the strict allowlist.
+/// Sidecars (`libstrassen_kernels_sm*.so` / `strassen_kernels_sm*.dll`) and unsafe paths are
+/// explicitly refused with code `strassen_sidecar_protected`.
+pub fn classify_strassen_file(name: &str, allow_llama_libs: bool) -> Result<StrassenFileKind, Refused> {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) || name.contains("..") {
+        return Err(refused(
+            "strassen_sidecar_protected",
+            format!("refusing unsafe Strassen path {name:?}"),
+        ));
+    }
+    if is_strassen_sidecar_name(name) {
+        return Err(refused(
+            "strassen_sidecar_protected",
+            format!("refusing to modify protected per-SM CUDA kernel sidecar `{name}`"),
+        ));
+    }
+    match name {
+        "cozy-runtime" | "cozy-runtime.exe" | "cozy-llama" | "cozy-llama.exe" | "cozy-llm" | "cozy-llm.exe" => {
+            Ok(StrassenFileKind::Executable)
+        }
+        "libvarena.so" | "varena.dll" => Ok(StrassenFileKind::Library),
+        _ if allow_llama_libs && is_llama_shared_lib(name) => Ok(StrassenFileKind::Library),
+        _ => Err(refused(
+            "strassen_file_refused",
+            format!("`{name}` is not an allowed Strassen runtime binary or library"),
+        )),
+    }
+}
+
+fn is_llama_shared_lib(name: &str) -> bool {
+    if !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-+".contains(&c)) {
+        return false;
+    }
+    let unix_so = (name.starts_with("libllama") || name.starts_with("libmtmd") || name.starts_with("libggml"))
+        && (name.ends_with(".so")
+            || name
+                .split_once(".so.")
+                .is_some_and(|(_, ver)| !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')));
+    let win_dll = (name.starts_with("llama") || name.starts_with("mtmd") || name.starts_with("ggml"))
+        && name.ends_with(".dll");
+    unix_so || win_dll
+}
+
+/// One validated entry extracted from a Strassen runtime archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedStrassenEntry {
+    pub name: String,
+    pub kind: StrassenFileKind,
+    /// Path to the extracted file inside `out_dir` (for regular files).
+    pub path: PathBuf,
+    /// Relative sibling target filename when the entry is a safe symlink (e.g. `cozy-llm -> cozy-llama`).
+    pub symlink_target: Option<String>,
+}
+
+const MAX_STRASSEN_MEMBER_BYTES: u64 = 2 << 30;
+
+/// Extracts a Strassen `.tar.gz` or `.zip` archive into `out_dir`, enforcing the strict allowlist
+/// and explicit sidecar/path-traversal protection (`strassen_sidecar_protected`).
+pub fn extract_strassen_archive(
+    archive_path: &Path,
+    out_dir: &Path,
+    allow_llama_libs: bool,
+) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
+    let io_err = |e: io::Error| refused("invalid_update", format!("reading Strassen archive: {e}"));
+    fs::create_dir_all(out_dir).map_err(io_err)?;
+    let mut file = fs::File::open(archive_path).map_err(io_err)?;
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).map_err(io_err)?;
+    file.rewind().map_err(io_err)?;
+
+    let mut entries = if magic == *b"PK" {
+        extract_strassen_zip(file, out_dir, allow_llama_libs)?
+    } else if magic == [0x1f, 0x8b] {
+        extract_strassen_targz(file, out_dir, allow_llama_libs)?
+    } else {
+        return Err(refused(
+            "invalid_update",
+            "Strassen bundle is neither a gzip tar archive (.tar.gz) nor a zip archive (.zip)".into(),
+        ));
+    };
+
+    if entries.is_empty() {
+        return Err(refused(
+            "invalid_update",
+            "Strassen bundle contains no allowed runtime binaries or libraries".into(),
+        ));
+    }
+    // Regular files first, symlinks second (so symlink targets are placed first), sorted by name.
+    entries.sort_by(|a, b| a.symlink_target.is_some().cmp(&b.symlink_target.is_some()).then_with(|| a.name.cmp(&b.name)));
+    Ok(entries)
+}
+
+fn safe_archive_member_basename(raw: &str) -> Result<Option<String>, Refused> {
+    if raw.contains('\\') || raw.contains('\0') {
+        return Err(refused(
+            "strassen_sidecar_protected",
+            format!("refusing unsafe path {raw:?} in Strassen bundle"),
+        ));
+    }
+    let path = Path::new(raw);
+    let mut normals = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    refused("strassen_sidecar_protected", format!("non-UTF-8 path {raw:?} in Strassen bundle"))
+                })?;
+                if s.contains("..") {
+                    return Err(refused(
+                        "strassen_sidecar_protected",
+                        format!("refusing path traversal {raw:?} in Strassen bundle"),
+                    ));
+                }
+                normals.push(s);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(refused(
+                    "strassen_sidecar_protected",
+                    format!("refusing path traversal {raw:?} in Strassen bundle"),
+                ));
+            }
+        }
+    }
+    match normals.as_slice() {
+        [] => Ok(None),
+        [file] => Ok(Some((*file).to_owned())),
+        [_top_dir, file] => Ok(Some((*file).to_owned())),
+        _ => Err(refused(
+            "strassen_sidecar_protected",
+            format!("refusing nested path {raw:?} in Strassen bundle"),
+        )),
+    }
+}
+
+fn extract_strassen_targz(
+    file: fs::File,
+    out_dir: &Path,
+    allow_llama_libs: bool,
+) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
+    let io_err = |e: io::Error| refused("invalid_update", format!("unpacking Strassen tar.gz: {e}"));
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut seen = BTreeSet::new();
+    let mut extracted = Vec::new();
+    for entry in archive.entries().map_err(io_err)? {
+        let entry = entry.map_err(io_err)?;
+        let entry_type = entry.header().entry_type();
+        let raw_path = String::from_utf8(entry.path_bytes().into_owned()).map_err(|_| {
+            refused("strassen_sidecar_protected", "non-UTF-8 entry path in Strassen bundle".into())
+        })?;
+        if entry_type.is_dir() {
+            // Still validate directory entry for path traversal.
+            let _ = safe_archive_member_basename(&raw_path)?;
+            continue;
+        }
+        let Some(name) = safe_archive_member_basename(&raw_path)? else {
+            continue;
+        };
+        let kind = classify_strassen_file(&name, allow_llama_libs)?;
+        if !seen.insert(name.clone()) {
+            return Err(refused("invalid_update", format!("duplicate entry `{name}` in Strassen bundle")));
+        }
+        if entry_type.is_symlink() {
+            let link = entry.link_name().map_err(io_err)?.ok_or_else(|| {
+                refused("strassen_sidecar_protected", format!("symlink `{name}` has no target"))
+            })?;
+            let target_str = link.to_str().ok_or_else(|| {
+                refused("strassen_sidecar_protected", format!("symlink `{name}` has non-UTF-8 target"))
+            })?;
+            // Symlink targets must be plain sibling basenames in the same allowlist.
+            let target_kind = classify_strassen_file(target_str, allow_llama_libs)?;
+            if target_kind != kind {
+                return Err(refused(
+                    "strassen_sidecar_protected",
+                    format!("symlink `{name}` -> `{target_str}` crosses executable/library boundary"),
+                ));
+            }
+            extracted.push(ExtractedStrassenEntry {
+                path: out_dir.join(&name),
+                name,
+                kind,
+                symlink_target: Some(target_str.to_owned()),
+            });
+        } else if entry_type.is_file() {
+            let size = entry.header().size().map_err(io_err)?;
+            if size > MAX_STRASSEN_MEMBER_BYTES {
+                return Err(refused("invalid_update", format!("`{name}` exceeds maximum allowed size")));
+            }
+            let dest = out_dir.join(&name);
+            let mut out = fs::File::create(&dest).map_err(io_err)?;
+            let mut limited = entry.take(MAX_STRASSEN_MEMBER_BYTES + 1);
+            let written = io::copy(&mut limited, &mut out).map_err(io_err)?;
+            if written > MAX_STRASSEN_MEMBER_BYTES {
+                let _ = fs::remove_file(&dest);
+                return Err(refused("invalid_update", format!("`{name}` exceeds maximum allowed size")));
+            }
+            out.sync_all().map_err(io_err)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).map_err(io_err)?;
+            }
+            extracted.push(ExtractedStrassenEntry {
+                name,
+                kind,
+                path: dest,
+                symlink_target: None,
+            });
+        } else {
+            return Err(refused(
+                "strassen_sidecar_protected",
+                format!("unsupported tar entry type for `{name}` in Strassen bundle"),
+            ));
+        }
+    }
+    Ok(extracted)
+}
+
+fn extract_strassen_zip(
+    file: fs::File,
+    out_dir: &Path,
+    allow_llama_libs: bool,
+) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
+    let zip_err = |e: zip::result::ZipError| refused("invalid_update", format!("unpacking Strassen zip: {e}"));
+    let io_err = |e: io::Error| refused("invalid_update", format!("unpacking Strassen zip: {e}"));
+    let mut zip = zip::ZipArchive::new(file).map_err(zip_err)?;
+    let mut seen = BTreeSet::new();
+    let mut extracted = Vec::new();
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(zip_err)?;
+        let raw_path = entry.name().map_err(zip_err)?.into_owned();
+        if entry.is_dir() {
+            let _ = safe_archive_member_basename(&raw_path)?;
+            continue;
+        }
+        let Some(name) = safe_archive_member_basename(&raw_path)? else {
+            continue;
+        };
+        let kind = classify_strassen_file(&name, allow_llama_libs)?;
+        if !seen.insert(name.clone()) {
+            return Err(refused("invalid_update", format!("duplicate entry `{name}` in Strassen bundle")));
+        }
+        let dest = out_dir.join(&name);
+        let mut out = fs::File::create(&dest).map_err(io_err)?;
+        let mut limited = entry.take(MAX_STRASSEN_MEMBER_BYTES + 1);
+        let written = io::copy(&mut limited, &mut out).map_err(io_err)?;
+        if written > MAX_STRASSEN_MEMBER_BYTES {
+            let _ = fs::remove_file(&dest);
+            return Err(refused("invalid_update", format!("`{name}` exceeds maximum allowed size")));
+        }
+        out.sync_all().map_err(io_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).map_err(io_err)?;
+        }
+        extracted.push(ExtractedStrassenEntry {
+            name,
+            kind,
+            path: dest,
+            symlink_target: None,
+        });
+    }
+    Ok(extracted)
+}
+
+/// Packs allowed Strassen runtime files from `dir` into a deterministic `.tar.gz` at `out_path`,
+/// explicitly excluding per-SM CUDA sidecars (`libstrassen_kernels_sm*.so` / `strassen_kernels_sm*.dll`)
+/// and any non-allowlisted files. Returns the sorted list of packed filenames.
+pub fn pack_strassen_dir(dir: &Path, out_path: &Path) -> io::Result<Vec<String>> {
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if is_strassen_sidecar_name(&name) {
+            continue;
+        }
+        if classify_strassen_file(&name, false).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_file() || meta.file_type().is_symlink() {
+            candidates.push((name, path));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    if candidates.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} contains no allowed Strassen runtime binaries (cozy-runtime, cozy-llama, cozy-llm, libvarena.so)",
+                dir.display()
+            ),
+        ));
+    }
+    let out_file = fs::File::create(out_path)?;
+    let encoder = flate2::GzBuilder::new()
+        .mtime(0)
+        .write(out_file, flate2::Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    let mut names = Vec::with_capacity(candidates.len());
+    for (name, path) in candidates {
+        let meta = fs::symlink_metadata(&path)?;
+        let mut header = tar::Header::new_gnu();
+        header.set_mtime(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mode(0o755);
+        if meta.file_type().is_symlink() {
+            let link_target = fs::read_link(&path)?;
+            let target_str = link_target
+                .to_str()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("non-UTF-8 symlink {name}")))?;
+            if classify_strassen_file(target_str, false).is_ok() {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                builder.append_link(&mut header, &name, target_str)?;
+                names.push(name);
+                continue;
+            }
+            // Symlink pointing outside (e.g. a dev build symlink): follow it as a regular file.
+        }
+        let mut file = fs::File::open(&path)?;
+        let len = file.metadata()?.len();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(len);
+        builder.append_data(&mut header, &name, &mut file)?;
+        names.push(name);
+    }
+    let encoder = builder.into_inner()?;
+    let out_file = encoder.finish()?;
+    out_file.sync_all()?;
+    Ok(names)
 }
 
 fn refused(code: &'static str, message: String) -> Refused {
@@ -217,4 +686,125 @@ fn refused(code: &'static str, message: String) -> Refused {
 
 fn not_found(message: String) -> Refused {
     refused("release_not_found", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "cozy-platform-release-test-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn strassen_tag_validation() {
+        assert!(strassen_tag_valid("strassen-v0.29.5"));
+        assert!(strassen_tag_valid("strassen-rc-0.29.0"));
+        assert!(strassen_tag_valid("strassen-v0.29.5-hotfix.1"));
+        assert!(!strassen_tag_valid("v0.29.5"));
+        assert!(!strassen_tag_valid("rc-0.29.0"));
+        assert!(!strassen_tag_valid("strassen-v"));
+        assert!(!strassen_tag_valid("strassen-rc-"));
+        assert!(!strassen_tag_valid("strassen-v0.29.5/../evil"));
+        assert!(!strassen_tag_valid("strassen-v0.29..5"));
+    }
+
+    #[test]
+    fn strassen_allowlist_and_sidecar_protection() {
+        assert_eq!(classify_strassen_file("cozy-runtime", false).unwrap(), StrassenFileKind::Executable);
+        assert_eq!(classify_strassen_file("cozy-llama", false).unwrap(), StrassenFileKind::Executable);
+        assert_eq!(classify_strassen_file("cozy-llm", false).unwrap(), StrassenFileKind::Executable);
+        assert_eq!(classify_strassen_file("libvarena.so", false).unwrap(), StrassenFileKind::Library);
+        assert_eq!(classify_strassen_file("varena.dll", false).unwrap(), StrassenFileKind::Library);
+
+        // Llama libs allowed only for verified releases.
+        assert!(classify_strassen_file("libllama.so.0", false).is_err());
+        assert_eq!(classify_strassen_file("libllama.so.0", true).unwrap(), StrassenFileKind::Library);
+        assert_eq!(classify_strassen_file("libmtmd.so", true).unwrap(), StrassenFileKind::Library);
+        assert_eq!(classify_strassen_file("libggml-cuda.so.0", true).unwrap(), StrassenFileKind::Library);
+
+        // Per-SM CUDA sidecars and path traversal are explicitly refused with strassen_sidecar_protected.
+        for bad in [
+            "libstrassen_kernels_sm89.so",
+            "libstrassen_kernels_sm120.so",
+            "strassen_kernels_sm86.dll",
+            "../cozy-runtime",
+            "/usr/local/bin/cozy-runtime",
+        ] {
+            let err = classify_strassen_file(bad, true).unwrap_err();
+            assert_eq!(err.code, "strassen_sidecar_protected", "expected protected refusal for {bad}");
+        }
+    }
+
+    #[test]
+    fn pack_and_extract_strassen_dir_excludes_sidecars_and_is_deterministic() {
+        let dir = TempDir::new("pack");
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("cozy-runtime"), b"runtime-bytes").unwrap();
+        fs::write(src.join("libvarena.so"), b"varena-bytes").unwrap();
+        fs::write(src.join("libstrassen_kernels_sm89.so"), b"sidecar-must-not-pack").unwrap();
+        fs::write(src.join("random.txt"), b"ignore-me").unwrap();
+
+        let tar1 = dir.path().join("bundle1.tar.gz");
+        let tar2 = dir.path().join("bundle2.tar.gz");
+        let names1 = pack_strassen_dir(&src, &tar1).unwrap();
+        let names2 = pack_strassen_dir(&src, &tar2).unwrap();
+        assert_eq!(names1, vec!["cozy-runtime", "libvarena.so"]);
+        assert_eq!(names1, names2);
+        assert_eq!(fs::read(&tar1).unwrap(), fs::read(&tar2).unwrap(), "packed tar.gz must be deterministic");
+
+        let out = dir.path().join("out");
+        let extracted = extract_strassen_archive(&tar1, &out, false).unwrap();
+        let extracted_names: Vec<_> = extracted.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(extracted_names, vec!["cozy-runtime", "libvarena.so"]);
+    }
+
+    #[test]
+    fn extract_strassen_archive_refuses_sidecars_and_traversal() {
+        let dir = TempDir::new("refuse");
+        let bad_sidecar = dir.path().join("sidecar.tar.gz");
+        {
+            let f = fs::File::create(&bad_sidecar).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(4);
+            h.set_mode(0o755);
+            tar.append_data(&mut h, "libstrassen_kernels_sm120.so", &b"evil"[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let err = extract_strassen_archive(&bad_sidecar, &dir.path().join("out1"), true).unwrap_err();
+        assert_eq!(err.code, "strassen_sidecar_protected");
+
+        let bad_zip = dir.path().join("traversal.zip");
+        {
+            let f = fs::File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("../cozy-runtime", zip::write::SimpleFileOptions::default()).unwrap();
+            io::Write::write_all(&mut zw, b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let err = extract_strassen_archive(&bad_zip, &dir.path().join("out2"), true).unwrap_err();
+        assert_eq!(err.code, "strassen_sidecar_protected");
+    }
 }

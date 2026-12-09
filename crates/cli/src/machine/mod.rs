@@ -101,6 +101,9 @@ enum Verb {
         /// Cozy binary version, local binary or source checkout.
         #[arg(long, value_name = "VERSION|PATH")]
         engine: Option<String>,
+        /// Strassen runtime release tag (strassen-v*/strassen-rc-*), binary, .tar.gz bundle, artifact dir, or workspace checkout.
+        #[arg(long, value_name = "TAG|PATH")]
+        strassen: Option<String>,
         // This development limit persists across machine updates and restarts.
         /// Limit memory per GPU, e.g. 8GiB. Use off to remove the limit.
         #[arg(long, value_name = "SIZE|off", value_parser = gpu_memory_limit)]
@@ -158,9 +161,10 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             runtime,
             tensorfs,
             engine,
+            strassen,
             gpu_memory_limit,
             mode,
-        } => end::update(ctx, &name, runtime, tensorfs, engine, gpu_memory_limit, mode).await,
+        } => end::update(ctx, &name, runtime, tensorfs, engine, strassen, gpu_memory_limit, mode).await,
         Verb::Authorize { public_key, remove } => local::authorize(ctx, &public_key, remove).await,
         Verb::Use { machines } => use_machines(ctx, machines).await,
     }

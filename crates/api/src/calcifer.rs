@@ -1560,6 +1560,10 @@ pub struct MachineStatus {
     /// pods); empty from older machines or default Python/auto machines.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub executor_backend: String,
+    /// SHA-256 hex digest of the active Strassen runtime binary/bundle on this machine; empty when
+    /// none is installed or reported.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub strassen_sha256: String,
     pub started_at_ms: i64,
     /// When a rental releases itself, or this computer's machine exits, if it stays idle; none
     /// while it works or is kept up.
@@ -2329,6 +2333,9 @@ pub struct MachineUpdate {
     pub tensorfs: Option<Component>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<Component>,
+    /// Zero-Python Strassen runtime binaries/bundle (`strassen-v*`/`strassen-rc-*` release tag or dev build).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strassen: Option<Component>,
     /// Development only: the most of each GPU's memory the machine uses, in bytes; 0 lifts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_memory_limit: Option<u64>,

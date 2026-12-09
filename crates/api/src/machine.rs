@@ -1370,6 +1370,10 @@ pub struct StatusFrame {
     /// pods); empty from older machines or default Python/auto machines.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub executor_backend: String,
+    /// SHA-256 hex digest of the active Strassen runtime binary/bundle on this machine; empty when
+    /// none is installed or reported.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub strassen_sha256: String,
     /// The caller's held package installations.
     pub environments: Vec<Environment>,
     /// The filesystem holding the machine's store.
@@ -2014,17 +2018,20 @@ mod tests {
         let default_wire = serde_json::to_value(&legacy).unwrap();
         assert!(default_wire.get("executor_backend").is_none());
 
-        // `"strassen"` serializes and round-trips faithfully.
+        // `"strassen"` and `strassen_sha256` serialize and round-trip faithfully.
         let strassen = StatusFrame {
             worker_id: "w-strassen".into(),
             version: "0.29.0-dev".into(),
             phase: "ready".into(),
             executor_backend: "strassen".into(),
+            strassen_sha256: "a".repeat(64),
             ..Default::default()
         };
         let wire = serde_json::to_value(&strassen).unwrap();
         assert_eq!(wire["executor_backend"], "strassen");
+        assert_eq!(wire["strassen_sha256"], "a".repeat(64));
         let parsed: StatusFrame = serde_json::from_value(wire).unwrap();
         assert_eq!(parsed.executor_backend, "strassen");
+        assert_eq!(parsed.strassen_sha256, "a".repeat(64));
     }
 }

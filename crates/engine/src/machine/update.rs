@@ -45,6 +45,9 @@ pub(crate) struct Pair {
     /// The `cozy` binary's release, in an update's from/to only.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cozy: String,
+    /// Active Strassen runtime binary/bundle digest (hex sha256), in an update's from/to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub strassen_sha256: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -174,6 +177,10 @@ pub(crate) struct Request {
     /// staged dev build, like a wheel.
     #[serde(default)]
     pub binary: Option<Choice>,
+    /// Zero-Python Strassen runtime binaries/bundle (`cozy machine update --strassen`): a signed
+    /// `strassen-v*`/`strassen-rc-*` release tag, or a staged binary / `.tar.gz` / `.zip` bundle.
+    #[serde(default)]
+    pub strassen: Option<Choice>,
     /// Install the build toolchain (`super::toolchain`) instead of a software pair.
     #[serde(default)]
     pub toolchain: bool,
@@ -187,9 +194,10 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    /// Whether it changes the machine's software or settings, which ends in a restart.
+    /// Whether it changes the machine's software or settings.
     fn software(&self) -> bool {
         self.runtime.is_some() || self.tensorfs.is_some() || self.cozy.is_some() || self.binary.is_some()
+            || self.strassen.is_some()
             || self.gpu_memory_limit.is_some() || self.mode.is_some()
     }
 }
@@ -199,6 +207,24 @@ impl Request {
 struct Queued {
     request: Request,
     status: Status,
+}
+
+/// One Strassen file backed up before an atomic swap, so rollback can restore or remove it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StrassenBackup {
+    target: PathBuf,
+    /// Backup path beside `target` (`.<name>-previous`) when `target` existed before;
+    /// `None` when `target` was newly created (rollback deletes `target`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<PathBuf>,
+}
+
+/// Strassen rollback record persisted inside `pending.json` for combined `--engine` + `--strassen` updates.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StrassenPending {
+    backups: Vec<StrassenBackup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256_before: Option<String>,
 }
 
 /// The activation in flight: what a rollback restores.
@@ -212,6 +238,9 @@ struct Pending {
     /// The activated binary arrived by a dev update.
     #[serde(default)]
     dev: bool,
+    /// Strassen files swapped alongside a restarting update, restored on engine rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strassen: Option<StrassenPending>,
 }
 
 /// The binary an update activates: its launch path, its release, and the dev file placed there
@@ -246,6 +275,10 @@ pub(crate) struct Paths {
     image_wheels: PathBuf,
     /// The machine's `config.toml`, which its one load reads at start.
     pub(crate) config: PathBuf,
+    /// Optional explicit destination directories for Strassen executables and shared libraries
+    /// (used in unit tests; production derives from `binary::launch()` / `current_exe()`).
+    strassen_bin: Option<PathBuf>,
+    strassen_lib: Option<PathBuf>,
 }
 impl Paths {
     pub(crate) fn new(engine: &Path, root: &Path) -> Self {
@@ -261,10 +294,85 @@ impl Paths {
             engine: engine.into(),
             image_wheels,
             config: platform::paths::Home::under(&home).config(),
+            strassen_bin: None,
+            strassen_lib: None,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_strassen_dirs(mut self, bin: PathBuf, lib: PathBuf) -> Self {
+        self.strassen_bin = Some(bin);
+        self.strassen_lib = Some(lib);
+        self
     }
     pub(crate) fn update(&self, name: &str) -> PathBuf {
         self.engine.join("update").join(name)
+    }
+    fn strassen_bin_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.strassen_bin {
+            return Some(dir.clone());
+        }
+        super::binary::launch()
+            .and_then(|l| l.path.parent().map(Path::to_path_buf))
+            .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
+    }
+    fn strassen_lib_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.strassen_lib {
+            return Some(dir.clone());
+        }
+        let bin_dir = self.strassen_bin_dir()?;
+        #[cfg(unix)]
+        {
+            let split = bin_dir.join("../lib/cozy/strassen");
+            if split.is_dir() {
+                return Some(fs::canonicalize(&split).unwrap_or(split));
+            }
+        }
+        Some(bin_dir)
+    }
+    fn strassen_target(&self, name: &str, kind: platform::release::StrassenFileKind) -> io::Result<PathBuf> {
+        use platform::release::StrassenFileKind;
+        if platform::release::is_strassen_sidecar_name(name) || name.contains(['/', '\\', '\0']) || name.contains("..") {
+            return Err(io::Error::other(Coded {
+                code: "strassen_sidecar_protected",
+                message: format!("refusing to target protected or unsafe path `{name}`"),
+            }));
+        }
+        match kind {
+            StrassenFileKind::Executable => {
+                if self.strassen_bin.is_none() {
+                    let override_env = match name {
+                        "cozy-runtime" | "cozy-runtime.exe" => Some(crate::native_executor::ENV_RUNTIME_BIN),
+                        "cozy-llama" | "cozy-llama.exe" | "cozy-llm" | "cozy-llm.exe" => {
+                            Some(crate::native_executor::ENV_LLM_BIN)
+                        }
+                        _ => None,
+                    };
+                    if let Some(env_name) = override_env {
+                        if let Ok(raw) = std::env::var(env_name) {
+                            let trimmed = raw.trim();
+                            if !trimmed.is_empty() {
+                                let p = PathBuf::from(trimmed);
+                                if name.starts_with("cozy-runtime")
+                                    || p.file_name().and_then(|n| n.to_str()) == Some(name)
+                                {
+                                    return Ok(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                let dir = self.strassen_bin_dir().ok_or_else(|| {
+                    io::Error::other("cannot determine destination directory for Strassen binaries")
+                })?;
+                Ok(dir.join(name))
+            }
+            StrassenFileKind::Library => {
+                let dir = self.strassen_lib_dir().ok_or_else(|| {
+                    io::Error::other("cannot determine destination directory for Strassen libraries")
+                })?;
+                Ok(dir.join(name))
+            }
+        }
     }
     fn current_sdk_link(&self) -> PathBuf {
         self.engine.join("sdk/current")
@@ -298,6 +406,13 @@ pub(crate) fn rollback_pending(paths: &Paths, cause: &str) -> io::Result<Recover
         match fs::rename(super::binary::previous(launch), launch) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => fs::File::open(launch.parent().unwrap_or(Path::new("/")))?.sync_all()?,
+        }
+    }
+    if let Some(strassen) = &pending.strassen {
+        restore_strassen_backups(&strassen.backups)?;
+        match &strassen.sha256_before {
+            Some(sha) if !sha.is_empty() => write_marker(paths, STRASSEN_SHA256, sha)?,
+            _ => remove_marker(paths, STRASSEN_SHA256)?,
         }
     }
     remove_pending(paths)?;
@@ -419,6 +534,7 @@ pub(crate) fn service_error(paths: &Paths) -> Option<String> {
 }
 
 const SERVICE_ERROR: &str = "service-error";
+const STRASSEN_SHA256: &str = "strassen-sha256";
 
 /// The activation's status as last written (its later steps), else as it was when pending.
 /// A missing status has its pending fallback; an unreadable status must not commit by accident.
@@ -461,6 +577,11 @@ pub(crate) struct Updates {
     /// Optional restart callback for in-process hosting (replaces `supervise::leave` so an update
     /// never calls `std::process::exit` inside Calcifer).
     on_restart: std::sync::OnceLock<Arc<dyn Fn(i32) + Send + Sync>>,
+    /// Callback wired to `Pool::retire_native_executors()` to terminate idle native executors
+    /// before hot-swapping Strassen binaries on disk.
+    on_retire_native: std::sync::OnceLock<Arc<dyn Fn() -> io::Result<()> + Send + Sync>>,
+    /// Cached active Strassen binary/bundle SHA-256 hex digest.
+    strassen_sha256: Mutex<Option<String>>,
 }
 
 impl Updates {
@@ -501,6 +622,8 @@ impl Updates {
             toolchain: Mutex::default(),
             publisher: std::sync::OnceLock::new(),
             on_restart: std::sync::OnceLock::new(),
+            on_retire_native: std::sync::OnceLock::new(),
+            strassen_sha256: Mutex::new(None),
         }))
     }
 
@@ -559,6 +682,7 @@ impl Updates {
                 gpu_memory_limit: None,
                 mode: None,
                 binary: None,
+                strassen: None,
                 toolchain: true,
                 torch: None,
                 notes: vec![],
@@ -578,6 +702,57 @@ impl Updates {
     /// machine instead of exiting the host process.
     pub(crate) fn on_restart(&self, hook: Arc<dyn Fn(i32) + Send + Sync>) {
         let _ = self.on_restart.set(hook);
+    }
+
+    /// Registers the pool retirement callback invoked after `drain()` to terminate idle native
+    /// executors before swapping Strassen binaries on disk.
+    pub(crate) fn on_retire_native(&self, hook: Arc<dyn Fn() -> io::Result<()> + Send + Sync>) {
+        let _ = self.on_retire_native.set(hook);
+    }
+
+    fn retire_native(&self) -> io::Result<()> {
+        match self.on_retire_native.get() {
+            Some(hook) => hook(),
+            None => Ok(()),
+        }
+    }
+
+    /// Active Strassen binary/bundle SHA-256 hex digest: the persisted hot-swap digest when set,
+    /// else the SHA-256 of the installed `cozy-runtime` binary on disk (cached in memory).
+    pub(crate) fn strassen_sha256(&self) -> String {
+        let mut cached = self.strassen_sha256.lock().unwrap();
+        if let Some(sha) = cached.as_ref() {
+            return sha.clone();
+        }
+        let found = read_marker(&self.paths, STRASSEN_SHA256)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .or_else(|| self.probe_installed_strassen_sha256())
+            .unwrap_or_default();
+        *cached = Some(found.clone());
+        found
+    }
+
+    fn probe_installed_strassen_sha256(&self) -> Option<String> {
+        let runtime_path = self
+            .paths
+            .strassen_target(
+                crate::native_executor::RUNTIME_BIN_NAME,
+                platform::release::StrassenFileKind::Executable,
+            )
+            .ok()?;
+        let mut file = fs::File::open(runtime_path).ok()?;
+        let mut hash = tensorfs::sha256::Sha256::new();
+        io::copy(&mut file, &mut hash).ok()?;
+        Some(hex(&hash.finish()))
+    }
+
+    fn set_strassen_sha256(&self, sha256: &str) -> io::Result<()> {
+        write_marker(&self.paths, STRASSEN_SHA256, sha256)?;
+        *self.strassen_sha256.lock().unwrap() = Some(sha256.to_owned());
+        Ok(())
     }
 
     fn restart(&self, code: i32, exit: fn(i32)) {
@@ -629,6 +804,7 @@ impl Updates {
             return Err(invalid("cannot commit an update before software publication finished"));
         }
         status.to = this_binary(identified(&self.paths.sdk())?);
+        status.to.strassen_sha256 = self.strassen_sha256();
         status.error.clear();
         status.enter("succeeded");
         if let Some(launch) = &pending.binary {
@@ -720,8 +896,18 @@ impl Updates {
 
     /// PUT /v1/machine/runtime/wheels/{file}: kept as staged/<sha256>/<file>.
     pub(crate) fn stage(&self, file: &str, body: &mut dyn Read) -> Result<(String, u64), (u16, String)> {
-        if wheel_name(file).is_none() && file != BINARY {
-            return Err((400, format!("stage a cozy_runtime or tensorfs wheel, or the {BINARY} binary")));
+        if file.contains(['/', '\\', '\0']) || file.contains("..") || platform::release::is_strassen_sidecar_name(file) {
+            return Err((
+                400,
+                format!("strassen_sidecar_protected: refusing to stage protected or unsafe path `{file}`"),
+            ));
+        }
+        let strassen_file = is_strassen_stage_file(file);
+        if wheel_name(file).is_none() && file != BINARY && !strassen_file {
+            return Err((
+                400,
+                format!("stage a cozy_runtime or tensorfs wheel, the {BINARY} binary, or a Strassen binary/bundle"),
+            ));
         }
         refuse_python_stage_if_strassen_only(file, crate::native_executor::is_strassen_only())?;
         let temp = self.paths.update(&format!(
@@ -739,7 +925,7 @@ impl Updates {
                 break;
             }
             length += n as u64;
-            let max = if file == BINARY { MAX_BINARY_BYTES } else { MAX_WHEEL_BYTES };
+            let max = if file == BINARY || strassen_file { MAX_BINARY_BYTES } else { MAX_WHEEL_BYTES };
             if length > max {
                 let _ = fs::remove_file(&temp);
                 return Err((400, format!("{file} exceeds {} MiB", max >> 20)));
@@ -860,10 +1046,12 @@ impl Updates {
         // machine refuses it. Activation then closes admission.
         let holding = self.lifecycle.as_ref().map(|l| l.update()).transpose()
             .map_err(|refused| (503, refused.to_string()))?;
+        let mut from = this_binary(identified(&self.paths.sdk()).map_err(server)?);
+        from.strassen_sha256 = self.strassen_sha256();
         let mut status = Status {
             operation: request.operation.clone(),
             toolchain: request.toolchain,
-            from: this_binary(identified(&self.paths.sdk()).map_err(server)?),
+            from,
             pinned: request.pin.unwrap_or(false),
             history,
             notes: request.notes.clone(),
@@ -882,7 +1070,7 @@ impl Updates {
                 if let Err(error) = updates.run(&request, exit) {
                     let failed = updates.set(|s| {
                         if !s.terminal() {
-                            s.error = match request.software() {
+                            s.error = match request.software() && (!s.from.runtime.is_empty() || !s.from.tensorfs.is_empty()) {
                                 true => format!("{error}; it keeps Runtime {} and TensorFS {}", s.from.runtime, s.from.tensorfs),
                                 false => error.to_string(),
                             };
@@ -929,7 +1117,8 @@ impl Updates {
                 message,
             }));
         }
-        let from = this_binary(identified(&self.paths.sdk())?);
+        let mut from = this_binary(identified(&self.paths.sdk())?);
+        from.strassen_sha256 = self.strassen_sha256();
         // This machine's own PyTorch first, beside the software, which keeps running: nothing drains or restarts for it,
         // and a failure leaves it to the first run, as on a machine with none (cl-1030).
         if let Some(version) = &request.torch {
@@ -980,12 +1169,73 @@ impl Updates {
         let binary = self.binary(request)?;
         let pair = !(running(&request.runtime, &from.runtime, &from.runtime_sha256)
             && running(&request.tensorfs, &from.tensorfs, &from.tensorfs_sha256));
-        if !pair && binary.is_none() && request.gpu_memory_limit.is_none() && request.mode.is_none() {
-            // Nothing to install: the machine already runs this pair and binary.
+        let strassen_choice = request.strassen.as_ref().filter(|choice| {
+            choice.file.is_empty() || choice.sha256 != from.strassen_sha256
+        });
+        let needs_restart = pair
+            || binary.is_some()
+            || request.gpu_memory_limit.is_some()
+            || request.mode.is_some();
+        if !needs_restart && strassen_choice.is_none() {
+            // Nothing to install: the machine already runs this pair, binary, and Strassen build.
             return self.set(|s| {
                 s.to = from.clone();
                 s.enter("succeeded");
             });
+        }
+        // Prepare and verify Strassen binaries BEFORE drain() holds admission.
+        let prepared_strassen = match strassen_choice {
+            Some(choice) => {
+                self.set(|s| s.enter("preparing"))?;
+                let prepared = self.prepare_strassen(choice)?;
+                if !needs_restart && prepared.sha256 == from.strassen_sha256 {
+                    let _ = fs::remove_dir_all(&prepared.staging_dir);
+                    return self.set(|s| {
+                        s.to = from.clone();
+                        s.enter("succeeded");
+                    });
+                }
+                Some(prepared)
+            }
+            None => None,
+        };
+        // Strassen-only fast path: zero TensorD/pod restart!
+        if !needs_restart {
+            let prepared = prepared_strassen.expect("strassen_choice was Some");
+            let mut to = from.clone();
+            to.strassen_sha256 = prepared.sha256.clone();
+            let result = (|| -> io::Result<()> {
+                self.set(|s| s.to = to.clone())?;
+                let activation = self.drain()?;
+                self.set(|s| s.enter("installing"))?;
+                self.retire_native()?;
+                let backups = backup_strassen_targets(&prepared.items)?;
+                if let Err(error) = swap_strassen_items(&prepared.items, &backups) {
+                    if let Err(rollback) = restore_strassen_backups(&backups) {
+                        tracing::error!("strassen swap failed ({error}); rollback also failed: {rollback}");
+                    }
+                    return Err(error);
+                }
+                self.set_strassen_sha256(&prepared.sha256)?;
+                drop(activation);
+                if let Some(lifecycle) = &self.lifecycle {
+                    lifecycle.update_ended();
+                }
+                self.set(|s| {
+                    s.to = to.clone();
+                    s.enter("succeeded");
+                })?;
+                crate::activity::status_changed();
+                let short = &to.strassen_sha256[..12.min(to.strassen_sha256.len())];
+                tracing::info!(
+                    target: crate::config::MACHINE,
+                    "update {}: hot-swapped Strassen runtime ({short}) without restart",
+                    request.operation
+                );
+                Ok(())
+            })();
+            let _ = fs::remove_dir_all(&prepared.staging_dir);
+            return result;
         }
         let candidate = match pair {
             true => {
@@ -1008,17 +1258,28 @@ impl Updates {
                 None => from.clone(),
             };
             to.cozy = binary.as_ref().map_or_else(|| from.cozy.clone(), |b| b.version.clone());
+            to.strassen_sha256 = prepared_strassen
+                .as_ref()
+                .map_or_else(|| from.strassen_sha256.clone(), |s| s.sha256.clone());
             self.set(|s| s.to = to.clone())?;
             let activation = self.drain()?;
             self.set(|s| s.enter("installing"))?;
+            if prepared_strassen.is_some() {
+                self.retire_native()?;
+            }
             if request.gpu_memory_limit.is_some() || request.mode.is_some() {
                 write_machine_settings(&self.paths.config, request.gpu_memory_limit, request.mode)?;
             }
             Ok((to, activation))
         })();
-        if let (Err(_), Some(candidate)) = (&prepared, &candidate) {
-            // Never selected: nothing refers to it.
-            let _ = fs::remove_dir_all(candidate);
+        if prepared.is_err() {
+            if let Some(candidate) = &candidate {
+                // Never selected: nothing refers to it.
+                let _ = fs::remove_dir_all(candidate);
+            }
+            if let Some(ref ps) = prepared_strassen {
+                let _ = fs::remove_dir_all(&ps.staging_dir);
+            }
         }
         let (to, _activation) = prepared?;
         let staged = binary.as_ref().and_then(|b| b.staged.as_ref());
@@ -1029,14 +1290,27 @@ impl Updates {
                 super::binary::keep(&b.launch, !self.dev())?;
             }
         }
+        let strassen_backups = match &prepared_strassen {
+            Some(ps) => {
+                let sha256_before = read_marker(&self.paths, STRASSEN_SHA256)?;
+                let backups = backup_strassen_targets(&ps.items)?;
+                Some(StrassenPending { backups, sha256_before })
+            }
+            None => None,
+        };
         let pending = Pending {
             status: self.status.lock().unwrap().clone().unwrap_or_default(),
             sdk_before: previous_link(&self.paths.current_sdk_link())?,
             binary: binary.as_ref().map(|b| b.launch.clone()),
             dev: binary.as_ref().is_some_and(|b| b.dev),
+            strassen: strassen_backups.clone(),
         };
         let publication = (|| {
             self.record("pending.json", &pending)?;
+            if let (Some(ps), Some(sp)) = (&prepared_strassen, &strassen_backups) {
+                swap_strassen_items(&ps.items, &sp.backups)?;
+                self.set_strassen_sha256(&ps.sha256)?;
+            }
             if let (Some(b), Some(staged)) = (&binary, staged) {
                 super::binary::swap(&b.launch, staged)?;
             }
@@ -1045,6 +1319,9 @@ impl Updates {
             }
             self.set(|s| s.enter("starting"))
         })();
+        if let Some(ref ps) = prepared_strassen {
+            let _ = fs::remove_dir_all(&ps.staging_dir);
+        }
         if let Err(error) = publication {
             // Admission is still closed. Do not leave a partial SDK/binary pair available to
             // newly accepted work, and do not overwrite a truthful rolled_back outcome.
@@ -1362,6 +1639,267 @@ impl Updates {
             "cozy" => super::release::cozy(&choice.version, &downloads, machine, &stop),
             _ => super::pypi::wheel(distribution, &choice.version, &self.uv, &self.python, &downloads, machine, &stop),
         }
+    }
+
+    /// Resolves, unpacks (with strict allowlist + sidecar protection), and pre-drain validates a
+    /// Strassen runtime update (staged single binary, staged `.tar.gz`/`.zip` bundle, or signed
+    /// `strassen-v*`/`strassen-rc-*` release).
+    fn prepare_strassen(&self, choice: &Choice) -> io::Result<PreparedStrassen> {
+        use platform::release::{
+            classify_strassen_file, extract_strassen_archive, is_strassen_archive_name,
+            ExtractedStrassenEntry, StrassenFileKind,
+        };
+        let refused = |e: platform::release::Refused| {
+            io::Error::other(Coded {
+                code: e.code,
+                message: e.message,
+            })
+        };
+        let staging_dir = self
+            .paths
+            .update(&format!("strassen-staging-{}", hex(&super::identity::random::<12>()?)));
+        fs::create_dir_all(&staging_dir)?;
+        let prepared = (|| -> io::Result<PreparedStrassen> {
+            let (entries, sha256) = if !choice.file.is_empty() {
+                if choice.file.contains(['/', '\\', '\0'])
+                    || choice.file.contains("..")
+                    || platform::release::is_strassen_sidecar_name(&choice.file)
+                {
+                    return Err(io::Error::other(Coded {
+                        code: "strassen_sidecar_protected",
+                        message: format!("refusing protected or unsafe Strassen file `{}`", choice.file),
+                    }));
+                }
+                let staged_path = self.resolve("strassen", choice)?;
+                let entries = if is_strassen_archive_name(&choice.file) {
+                    extract_strassen_archive(&staged_path, &staging_dir, false).map_err(refused)?
+                } else {
+                    let kind = classify_strassen_file(&choice.file, false).map_err(refused)?;
+                    let copy = staging_dir.join(&choice.file);
+                    fs::copy(&staged_path, &copy)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755))?;
+                    }
+                    vec![ExtractedStrassenEntry {
+                        name: choice.file.clone(),
+                        kind,
+                        path: copy,
+                        symlink_target: None,
+                    }]
+                };
+                (entries, choice.sha256.clone())
+            } else {
+                let machine = self
+                    .machine
+                    .as_ref()
+                    .ok_or_else(|| invalid("this machine fetches no releases"))?;
+                let stop = self.stop.lock().unwrap().clone();
+                let downloads = self.paths.update("downloads");
+                let (archive, sha256) = super::release::strassen(&choice.version, &downloads, machine, &stop)?;
+                let entries = extract_strassen_archive(&archive, &staging_dir, true).map_err(refused)?;
+                (entries, sha256)
+            };
+
+            let mut items = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let target = self.paths.strassen_target(&entry.name, entry.kind)?;
+                items.push(StrassenSwapItem {
+                    name: entry.name,
+                    kind: entry.kind,
+                    staged: entry.path,
+                    symlink_target: entry.symlink_target,
+                    target,
+                });
+            }
+
+            // Pre-drain OS/arch + glibc + `--version` verification (5s timeout, Stdio::null()).
+            let mut lib_dir_bufs = vec![staging_dir.clone()];
+            if let Some(lib_dir) = self.paths.strassen_lib_dir() {
+                lib_dir_bufs.push(lib_dir);
+            }
+            if let Some(bin_dir) = self.paths.strassen_bin_dir() {
+                if !lib_dir_bufs.contains(&bin_dir) {
+                    lib_dir_bufs.push(bin_dir);
+                }
+            }
+            let lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
+            for item in &items {
+                if item.symlink_target.is_some() {
+                    continue;
+                }
+                match item.kind {
+                    StrassenFileKind::Executable => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            fs::set_permissions(&item.staged, fs::Permissions::from_mode(0o755))?;
+                        }
+                        super::binary::check_strassen_executable(&item.staged, &lib_dirs).map_err(|why| {
+                            io::Error::other(Coded {
+                                code: "binary_incompatible",
+                                message: format!("{}: {why}", item.name),
+                            })
+                        })?;
+                    }
+                    StrassenFileKind::Library => {
+                        super::binary::check_native_header(&item.staged).map_err(|why| {
+                            io::Error::other(Coded {
+                                code: "binary_incompatible",
+                                message: format!("{}: {why}", item.name),
+                            })
+                        })?;
+                    }
+                }
+            }
+
+            Ok(PreparedStrassen {
+                sha256,
+                items,
+                staging_dir: staging_dir.clone(),
+            })
+        })();
+        if prepared.is_err() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
+        prepared
+    }
+}
+
+struct StrassenSwapItem {
+    name: String,
+    kind: platform::release::StrassenFileKind,
+    staged: PathBuf,
+    symlink_target: Option<String>,
+    target: PathBuf,
+}
+
+struct PreparedStrassen {
+    sha256: String,
+    items: Vec<StrassenSwapItem>,
+    staging_dir: PathBuf,
+}
+
+fn is_strassen_stage_file(file: &str) -> bool {
+    !file.contains(['/', '\\', '\0'])
+        && !file.contains("..")
+        && !platform::release::is_strassen_sidecar_name(file)
+        && (platform::release::classify_strassen_file(file, false).is_ok()
+            || platform::release::is_strassen_archive_name(file))
+}
+
+/// Keeps `.<name>-previous` backups beside each existing destination before any file is swapped.
+fn backup_strassen_targets(items: &[StrassenSwapItem]) -> io::Result<Vec<StrassenBackup>> {
+    let mut backups = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(parent) = item.target.parent() else {
+            return Err(invalid("Strassen target path has no parent directory"));
+        };
+        fs::create_dir_all(parent)?;
+        match fs::symlink_metadata(&item.target) {
+            Ok(meta) => {
+                let prev = item.target.with_file_name(format!(".{}-previous", item.name));
+                match fs::remove_file(&prev) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+                if meta.file_type().is_symlink() {
+                    let link_target = fs::read_link(&item.target)?;
+                    platform::durable::symlink(&link_target, &prev)?;
+                } else {
+                    fs::hard_link(&item.target, &prev)
+                        .or_else(|_| fs::copy(&item.target, &prev).map(drop))?;
+                }
+                backups.push(StrassenBackup {
+                    target: item.target.clone(),
+                    previous: Some(prev),
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                backups.push(StrassenBackup {
+                    target: item.target.clone(),
+                    previous: None,
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(backups)
+}
+
+/// Atomically swaps every prepared Strassen item in order using `platform::durable::replace_program`
+/// (and atomic temp-symlink rename for symlinks). Rolls back all already-swapped files on error.
+fn swap_strassen_items(items: &[StrassenSwapItem], backups: &[StrassenBackup]) -> io::Result<()> {
+    for (idx, item) in items.iter().enumerate() {
+        let swapped = (|| -> io::Result<()> {
+            if let Some(link_target) = &item.symlink_target {
+                let dir = item.target.parent().ok_or_else(|| invalid("symlink target has no parent"))?;
+                let temp = dir.join(format!(
+                    ".{}.{}.link",
+                    item.name,
+                    hex(&super::identity::random::<6>()?)
+                ));
+                platform::durable::symlink(Path::new(link_target), &temp)?;
+                if let Err(error) = fs::rename(&temp, &item.target) {
+                    let _ = fs::remove_file(&temp);
+                    return Err(error);
+                }
+                platform::durable::sync_dir(dir).map_err(io::Error::from)?;
+            } else {
+                platform::durable::replace_program(&item.target, &item.staged)?;
+                if let Some(dir) = item.target.parent() {
+                    platform::durable::sync_dir(dir).map_err(io::Error::from)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = swapped {
+            if let Err(rollback) = restore_strassen_backups(&backups[..=idx]) {
+                tracing::error!("strassen mid-bundle rollback failed after {error}: {rollback}");
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Restores backed-up Strassen targets in reverse order (renaming `.*-previous` back over existing
+/// targets and removing newly created ones).
+fn restore_strassen_backups(backups: &[StrassenBackup]) -> io::Result<()> {
+    let mut first_error = None;
+    for backup in backups.iter().rev() {
+        let res = match &backup.previous {
+            Some(prev) => match fs::rename(prev, &backup.target) {
+                Ok(()) => {
+                    if let Some(dir) = backup.target.parent() {
+                        let _ = platform::durable::sync_dir(dir);
+                    }
+                    Ok(())
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            },
+            None => match fs::remove_file(&backup.target) {
+                Ok(()) => {
+                    if let Some(dir) = backup.target.parent() {
+                        let _ = platform::durable::sync_dir(dir);
+                    }
+                    Ok(())
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            },
+        };
+        if let Err(error) = res {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -1698,12 +2236,12 @@ fn refuse_python_update_if_strassen_only(
 }
 
 /// Refuses staging Python wheel files (`cozy_runtime` / `tensorfs`) when `COZY_STRASSEN_ONLY=1`
-/// is active; staging the native `cozy` binary remains permitted.
+/// is active; staging the native `cozy` binary and Strassen runtime binaries/bundles remains permitted.
 fn refuse_python_stage_if_strassen_only(
     file: &str,
     strassen_only: Result<bool, crate::native_executor::NativeRefusal>,
 ) -> Result<(), (u16, String)> {
-    if file == BINARY {
+    if file == BINARY || is_strassen_stage_file(file) {
         return Ok(());
     }
     match strassen_only {
@@ -1713,7 +2251,7 @@ fn refuse_python_stage_if_strassen_only(
             409,
             format!(
                 "strassen_only_python_update_refused: COZY_STRASSEN_ONLY=1 forbids staging Python wheel `{file}` \
-                 on zero-Python Strassen pods; only the native `{BINARY}` binary may be staged"
+                 on zero-Python Strassen pods; only the native `{BINARY}` binary and Strassen runtime binaries/bundles may be staged"
             ),
         )),
     }
@@ -1733,6 +2271,7 @@ mod tests {
             gpu_memory_limit: None,
             mode: None,
             binary: None,
+            strassen: None,
             toolchain: false,
             torch: None,
             notes: vec![],
@@ -1780,13 +2319,29 @@ mod tests {
         assert_eq!(code, 409);
         assert!(msg.contains("runtime, tensorfs"));
 
-        // Native `cozy` binary-only update and machine settings updates are permitted.
+        // Native `cozy` binary-only, Strassen runtime, and machine settings updates are permitted.
         let mut req_binary = empty_request();
         req_binary.binary = Some(Choice {
             version: "0.29.0".into(),
             ..Default::default()
         });
         assert!(refuse_python_update_if_strassen_only(&req_binary, Ok(true)).is_ok());
+
+        let mut req_strassen = empty_request();
+        req_strassen.strassen = Some(Choice {
+            file: "cozy-runtime".into(),
+            sha256: "a".repeat(64),
+            ..Default::default()
+        });
+        assert!(refuse_python_update_if_strassen_only(&req_strassen, Ok(true)).is_ok());
+
+        // Mixed `strassen` + `runtime` must still refuse loudly.
+        let mut req_strassen_mixed = req_strassen.clone();
+        req_strassen_mixed.runtime = Some(choice());
+        let (code, msg) = refuse_python_update_if_strassen_only(&req_strassen_mixed, Ok(true)).unwrap_err();
+        assert_eq!(code, 409);
+        assert!(msg.contains("strassen_only_python_update_refused"));
+        assert!(msg.contains("runtime"));
 
         let mut req_settings = empty_request();
         req_settings.gpu_memory_limit = Some(0);
@@ -1807,7 +2362,7 @@ mod tests {
     }
 
     #[test]
-    fn strassen_only_refuses_staging_python_wheels_but_allows_cozy_binary() {
+    fn strassen_only_refuses_staging_python_wheels_but_allows_cozy_and_strassen() {
         let (code, msg) = refuse_python_stage_if_strassen_only(
             "cozy_runtime-0.49.0-cp312-cp312-manylinux_2_28_x86_64.whl",
             Ok(true),
@@ -1824,10 +2379,228 @@ mod tests {
         assert_eq!(code, 409);
 
         assert!(refuse_python_stage_if_strassen_only(BINARY, Ok(true)).is_ok());
+        for allowed in ["cozy-runtime", "cozy-llama", "cozy-llm", "libvarena.so", "strassen-bundle.tar.gz"] {
+            assert!(
+                refuse_python_stage_if_strassen_only(allowed, Ok(true)).is_ok(),
+                "expected {allowed} to be allowed under COZY_STRASSEN_ONLY=1"
+            );
+        }
         assert!(refuse_python_stage_if_strassen_only(
             "cozy_runtime-0.49.0-cp312-cp312-manylinux_2_28_x86_64.whl",
             Ok(false)
         )
         .is_ok());
+    }
+
+    fn host_version_binary() -> Option<PathBuf> {
+        for candidate in ["/bin/uname", "/usr/bin/uname", "/bin/ls", "/usr/bin/ls", "/usr/bin/env"] {
+            let path = Path::new(candidate);
+            if path.is_file() && super::super::binary::check_strassen_executable(path, &[]).is_ok() {
+                return Some(path.to_path_buf());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn updates_strassen_only_zero_restart_hotswap_and_sidecar_protection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let Some(host_bin) = host_version_binary() else {
+            // Non-GNU environment without a `--version` ELF binary.
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let store_dir = dir.path().join("store");
+        let bin_dir = dir.path().join("bin");
+        let lib_dir = dir.path().join("lib/cozy/strassen");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        // Install an initial `cozy-runtime` and a protected per-SM CUDA sidecar.
+        let initial_bytes = b"initial-old-cozy-runtime";
+        fs::write(bin_dir.join(crate::native_executor::RUNTIME_BIN_NAME), initial_bytes).unwrap();
+        let sidecar_path = lib_dir.join("libstrassen_kernels_sm89.so");
+        let sidecar_bytes = b"protected-cuda-sidecar-bytes";
+        fs::write(&sidecar_path, sidecar_bytes).unwrap();
+
+        let store = crate::storage::open(&store_dir).unwrap();
+        let engine = crate::execution::Engine::open(&engine_dir, store).unwrap();
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
+        let uv = super::super::uv::Uv::of(dir.path(), &engine_dir, false);
+        let updates = Updates::open(paths, uv, "3.12".into(), engine, None, None).unwrap();
+
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let retires = Arc::new(AtomicUsize::new(0));
+        {
+            let restarts = restarts.clone();
+            updates.on_restart(Arc::new(move |_| {
+                restarts.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        {
+            let retires = retires.clone();
+            updates.on_retire_native(Arc::new(move || {
+                retires.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }));
+        }
+
+        // Sidecar and traversal staging must be explicitly refused with 400 strassen_sidecar_protected.
+        for forbidden in ["libstrassen_kernels_sm89.so", "strassen_kernels_sm120.dll", "../cozy-runtime"] {
+            let mut cursor = io::Cursor::new(b"evil");
+            let (code, msg) = updates.stage(forbidden, &mut cursor).unwrap_err();
+            assert_eq!(code, 400, "expected 400 for {forbidden}");
+            assert!(
+                msg.contains("strassen_sidecar_protected"),
+                "expected strassen_sidecar_protected for {forbidden}, got: {msg}"
+            );
+        }
+
+        // Stage a real host executable as `cozy-runtime` and execute zero-restart hot-swap.
+        let new_bytes = fs::read(&host_bin).unwrap();
+        let (sha, len) = updates
+            .stage(crate::native_executor::RUNTIME_BIN_NAME, &mut io::Cursor::new(&new_bytes))
+            .unwrap();
+        assert_eq!(len, new_bytes.len() as u64);
+
+        let mut req = empty_request();
+        req.operation = "op-strassen-hotswap-1".into();
+        req.strassen = Some(Choice {
+            file: crate::native_executor::RUNTIME_BIN_NAME.into(),
+            sha256: sha.clone(),
+            ..Default::default()
+        });
+        updates.request(req, true, |_| panic!("exit must never be called")).unwrap();
+
+        // Wait for background update thread to settle (bounded 10s).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let final_status = loop {
+            if let Some(st) = updates.update("op-strassen-hotswap-1") {
+                if st.terminal() {
+                    break st;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "strassen update timed out");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+
+        assert_eq!(final_status.state, "succeeded", "error: {}", final_status.error);
+        assert_eq!(final_status.to.strassen_sha256, sha);
+        assert_eq!(updates.strassen_sha256(), sha);
+        assert_eq!(restarts.load(Ordering::SeqCst), 0, "strassen-only update must NOT restart TensorD");
+        assert_eq!(retires.load(Ordering::SeqCst), 1, "idle native executors must be retired once");
+        assert_eq!(fs::read(bin_dir.join(crate::native_executor::RUNTIME_BIN_NAME)).unwrap(), new_bytes);
+        assert_eq!(
+            fs::read(bin_dir.join(format!(".{}-previous", crate::native_executor::RUNTIME_BIN_NAME))).unwrap(),
+            initial_bytes
+        );
+        assert_eq!(fs::read(&sidecar_path).unwrap(), sidecar_bytes, "CUDA sidecar must never be modified");
+
+        // Re-submitting the identical digest is an idempotent no-op (no retirement or restart).
+        let mut req2 = empty_request();
+        req2.operation = "op-strassen-hotswap-2".into();
+        req2.strassen = Some(Choice {
+            file: crate::native_executor::RUNTIME_BIN_NAME.into(),
+            sha256: sha.clone(),
+            ..Default::default()
+        });
+        updates.request(req2, true, |_| panic!("exit must never be called")).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let noop_status = loop {
+            if let Some(st) = updates.update("op-strassen-hotswap-2") {
+                if st.terminal() {
+                    break st;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "idempotent strassen update timed out");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(noop_status.state, "succeeded");
+        assert_eq!(retires.load(Ordering::SeqCst), 1, "identical digest must not retire executors again");
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn strassen_bundle_rollback_restores_previous_and_deletes_new_on_mid_bundle_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let stage_dir = dir.path().join("stage");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let target_existing = bin_dir.join("cozy-runtime");
+        let target_new = bin_dir.join("cozy-llama");
+        let target_failing = bin_dir.join("libvarena.so");
+        fs::write(&target_existing, b"old-runtime").unwrap();
+
+        let staged_existing = stage_dir.join("cozy-runtime");
+        let staged_new = stage_dir.join("cozy-llama");
+        let staged_missing = stage_dir.join("missing-libvarena.so");
+        fs::write(&staged_existing, b"new-runtime").unwrap();
+        fs::write(&staged_new, b"new-llama").unwrap();
+
+        let items = vec![
+            StrassenSwapItem {
+                name: "cozy-runtime".into(),
+                kind: platform::release::StrassenFileKind::Executable,
+                staged: staged_existing,
+                symlink_target: None,
+                target: target_existing.clone(),
+            },
+            StrassenSwapItem {
+                name: "cozy-llama".into(),
+                kind: platform::release::StrassenFileKind::Executable,
+                staged: staged_new,
+                symlink_target: None,
+                target: target_new.clone(),
+            },
+            StrassenSwapItem {
+                name: "libvarena.so".into(),
+                kind: platform::release::StrassenFileKind::Library,
+                staged: staged_missing,
+                symlink_target: None,
+                target: target_failing,
+            },
+        ];
+
+        let backups = backup_strassen_targets(&items).unwrap();
+        assert!(swap_strassen_items(&items, &backups).is_err(), "missing 3rd staged file must fail");
+
+        // Item 1 rolled back to old bytes; Item 2 (newly created) removed!
+        assert_eq!(fs::read(&target_existing).unwrap(), b"old-runtime");
+        assert!(!target_new.exists(), "newly created file must be removed on mid-bundle rollback");
+
+        // Also test combined `--engine` + `--strassen` rollback via `rollback_pending`.
+        let engine_dir = dir.path().join("engine");
+        fs::create_dir_all(engine_dir.join("update")).unwrap();
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), bin_dir.clone());
+        let prev = bin_dir.join(".cozy-runtime-previous");
+        fs::write(&prev, b"before-combined").unwrap();
+        fs::write(&target_existing, b"after-combined").unwrap();
+        write_marker(&paths, STRASSEN_SHA256, &"b".repeat(64)).unwrap();
+        let pending = Pending {
+            status: Status {
+                operation: "op-combined".into(),
+                state: "starting".into(),
+                ..Default::default()
+            },
+            sdk_before: None,
+            binary: None,
+            dev: false,
+            strassen: Some(StrassenPending {
+                backups: vec![StrassenBackup {
+                    target: target_existing.clone(),
+                    previous: Some(prev),
+                }],
+                sha256_before: Some("a".repeat(64)),
+            }),
+        };
+        write_json(&paths.update("pending.json"), &pending).unwrap();
+        let recovered = rollback_pending(&paths, "new engine crashed").unwrap();
+        assert_eq!(recovered, Recovered::Restored);
+        assert_eq!(fs::read(&target_existing).unwrap(), b"before-combined");
+        assert_eq!(read_marker(&paths, STRASSEN_SHA256).unwrap().as_deref(), Some("a".repeat(64).as_str()));
     }
 }
