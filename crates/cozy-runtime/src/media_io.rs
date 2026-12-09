@@ -245,10 +245,18 @@ fn decode_encoded_bytes_with_temp<F>(bytes: &[u8], decode_fn: F) -> Result<(u32,
 where
     F: FnOnce(&Path) -> Result<(u32, u32, Vec<u8>)>,
 {
+    use std::io::Write as _;
     use std::sync::atomic::AtomicU64;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let ext = if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         "png"
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
@@ -258,18 +266,51 @@ where
     } else {
         "img"
     };
-    let tmp_path = std::env::temp_dir().join(format!(
-        "cozy_runtime_inline_img_{}_{seq}.{ext}",
-        std::process::id()
-    ));
-    std::fs::write(&tmp_path, bytes).map_err(|e| {
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let mut created: Option<(TempFileGuard, std::fs::File)> = None;
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let candidate = dir.join(format!("cozy_runtime_inline_img_{pid}_{nanos:x}_{seq}.{ext}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((TempFileGuard(candidate), file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(Error::Config(format!(
+                    "failed to stage inline image buffer for decoding: {e}"
+                )));
+            }
+        }
+    }
+    let (guard, mut file) = created.ok_or_else(|| {
+        Error::Config("failed to allocate unique temp file for inline image decoding".into())
+    })?;
+    file.write_all(bytes).map_err(|e| {
         Error::Config(format!(
-            "failed to stage inline image buffer for decoding: {e}"
+            "failed to write inline image buffer for decoding: {e}"
         ))
     })?;
-    let res = decode_fn(&tmp_path);
-    let _ = std::fs::remove_file(&tmp_path);
-    res
+    file.flush().map_err(|e| {
+        Error::Config(format!(
+            "failed to flush inline image buffer for decoding: {e}"
+        ))
+    })?;
+    drop(file);
+    decode_fn(&guard.0)
 }
 
 fn decode_encoded_bytes_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {

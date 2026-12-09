@@ -406,17 +406,17 @@ struct CudnnApi {
             }
             try_dlopen((base + "/libcudnn.so.9").c_str());
             if (num_libs > 0) {
+                try_dlopen((base + "/libcudnn_ops.so.9").c_str());
                 try_dlopen((base + "/libcudnn_graph.so.9").c_str());
                 try_dlopen((base + "/libcudnn_cnn.so.9").c_str());
-                try_dlopen((base + "/libcudnn_ops.so.9").c_str());
             }
         };
 
         try_dlopen("libcudnn.so.9");
         if (num_libs > 0) {
+            try_dlopen("libcudnn_ops.so.9");
             try_dlopen("libcudnn_graph.so.9");
             try_dlopen("libcudnn_cnn.so.9");
-            try_dlopen("libcudnn_ops.so.9");
         } else {
             try_dir(std::getenv("CUDNN_LIB_DIR"));
             static const char* kFallbackDirs[] = {

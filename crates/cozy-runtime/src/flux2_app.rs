@@ -228,13 +228,17 @@ pub(crate) fn load_flux2_lora_set(loras: &[Flux2LoraSlot]) -> Result<Option<Arc<
     }
     let mut set = LoraSet::empty();
     for slot in loras {
-        let adapter = flux_2::load_flux2_turbo_lora_from_checkpoint(&slot.checkpoint, 1.0)
+        let mut adapter = flux_2::load_flux2_turbo_lora_from_checkpoint(&slot.checkpoint, 1.0)
             .map_err(|e| {
                 Error::Weights(format!(
                     "failed to load FLUX.2 LoRA slot {:?} ({}): {e}",
                     slot.slot_name, slot.sha256
                 ))
             })?;
+        // Ensure every bound LoRA slot gets a globally distinct `adapter.name` so
+        // `Engine::lora_cache` (keyed by `"{adapter_name}::{target_module}"`) never collides
+        // when multiple LoRA slots target the same layer.
+        adapter.name = format!("{}:{}", slot.slot_name, slot.sha256);
         set.push(adapter);
     }
     Ok(Some(Arc::new(set)))
@@ -906,6 +910,24 @@ mod tests {
             extract_flux2_lora_slots("flux-2-dev", false, &primary_ck, slots_generic);
         assert_eq!(generic_active.len(), 1);
         assert_eq!(generic_active[0].slot_name, "lora");
+
+        // Multiple simultaneously bound LoRA slots must receive distinct `adapter.name` values
+        // so `Engine::lora_cache` never aliases GPU `(A, B)` buffers across adapters.
+        let slots_multi = vec![
+            ("model", &primary_ck),
+            ("turbo_lora", &lora_ck),
+            ("style_lora", &lora_ck),
+        ];
+        let multi_active = extract_flux2_lora_slots("flux-2-dev", true, &primary_ck, slots_multi);
+        assert_eq!(multi_active.len(), 2);
+        let multi_set = load_flux2_lora_set(&multi_active)
+            .unwrap()
+            .expect("multi LoraSet");
+        assert_eq!(multi_set.len(), 2);
+        let names: Vec<&str> = multi_set.adapters().iter().map(|a| a.name.as_str()).collect();
+        assert_ne!(names[0], names[1]);
+        assert_eq!(names[0], format!("style_lora:{}", lora_ck.id().sha256));
+        assert_eq!(names[1], format!("turbo_lora:{}", lora_ck.id().sha256));
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {
