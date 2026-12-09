@@ -25,7 +25,6 @@ use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tensorfs::format::ObjectRef;
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, Store};
 
@@ -4557,23 +4556,13 @@ fn open_binding_checkpoint(
             .snapshot
             .strip_prefix("sha256:")
             .unwrap_or(&binding.snapshot);
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !tensorfs::format::is_digest(digest) {
             return Err(Error::Weights(format!(
                 "invalid snapshot sha256 digest {:?}",
                 binding.snapshot
             )));
         }
-        let blob_path = store_path
-            .join("blobs")
-            .join(&digest[..2])
-            .join(&digest[2..4])
-            .join(digest);
-        let len = std::fs::metadata(&blob_path).map_err(Error::Io)?.len();
-        let obj = ObjectRef {
-            sha256: digest.to_owned(),
-            length: len,
-        };
-        return Ok(store.checkpoint(&obj)?);
+        return Ok(store.checkpoint_by_digest(digest)?);
     }
     Err(Error::Weights(format!(
         "cannot locate checkpoint for store={:?} snapshot={:?}",

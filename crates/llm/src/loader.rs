@@ -45,21 +45,8 @@ pub fn open_checkpoint_by_id(
             "checkpoint id `{header_id}` is not a 64-hex sha256 digest"
         ));
     }
-    let blob_path = store
-        .root()
-        .join("blobs")
-        .join(&hex[..2])
-        .join(&hex[2..4])
-        .join(hex);
-    let len = std::fs::metadata(&blob_path)
-        .map_err(|e| format!("stat snapshot `{header_id}` at {}: {e}", blob_path.display()))?
-        .len();
-    let obj = tensorfs::format::ObjectRef {
-        sha256: hex.to_owned(),
-        length: len,
-    };
     store
-        .checkpoint(&obj)
+        .checkpoint_by_digest(hex)
         .map_err(|e| format!("open checkpoint `{header_id}`: {e}"))
 }
 
@@ -90,6 +77,50 @@ pub enum LoadError {
 }
 
 pub type Result<T> = std::result::Result<T, LoadError>;
+
+/// Read multiple contiguous `Location`s into `dst` via one batched `Checkpoint::read_targets_host`
+/// call using disjoint `split_at_mut` slices.
+fn read_locations_into(
+    ck: &Checkpoint,
+    sources: &[Location],
+    dst: &mut [u8],
+    llama_name: &str,
+) -> Result<()> {
+    let expected = dst.len() as u64;
+    let mut rest: &mut [u8] = dst;
+    let mut targets: Vec<(&Location, &mut [u8])> = Vec::with_capacity(sources.len());
+    let mut total = 0u64;
+    for loc in sources {
+        let len = usize::try_from(loc.length).map_err(|_| {
+            LoadError::Metadata(format!(
+                "source chunk length {} overflows usize for `{llama_name}`",
+                loc.length
+            ))
+        })?;
+        total = total.checked_add(loc.length).ok_or_else(|| {
+            LoadError::Metadata(format!("source byte length overflow for `{llama_name}`"))
+        })?;
+        if len > rest.len() {
+            return Err(LoadError::ByteLengthMismatch {
+                tensor: llama_name.to_owned(),
+                expected,
+                found: total,
+            });
+        }
+        let (slot, tail) = rest.split_at_mut(len);
+        targets.push((loc, slot));
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err(LoadError::ByteLengthMismatch {
+            tensor: llama_name.to_owned(),
+            expected,
+            found: total,
+        });
+    }
+    ck.read_targets_host(&mut targets)?;
+    Ok(())
+}
 
 /// Map a plain `tensorfs::format::Dtype` to its unblocked `ggml` type.
 pub fn ggml_type_for_plain_dtype(dtype: &Dtype) -> Option<GgmlType> {
@@ -1391,12 +1422,7 @@ impl GgufMetadataPlan {
         }
         match &info.read_mode {
             TensorReadMode::Direct => {
-                let mut cursor = 0usize;
-                for loc in &info.sources {
-                    let len = loc.length as usize;
-                    ck.bytes_into(loc, &mut dst[cursor..cursor + len])?;
-                    cursor += len;
-                }
+                read_locations_into(ck, &info.sources, dst, llama_name)?;
                 if let Some(heads) = info.permute_heads {
                     let rows = info.ne.get(1).copied().unwrap_or(info.ne[0]);
                     let permuted = permute_qk_rows(dst, rows, heads)?;
@@ -1509,12 +1535,7 @@ impl GgufMetadataPlan {
                     });
                 }
                 let mut raw = vec![0u8; src_total];
-                let mut cursor = 0usize;
-                for loc in &info.sources {
-                    let len = loc.length as usize;
-                    ck.bytes_into(loc, &mut raw[cursor..cursor + len])?;
-                    cursor += len;
-                }
+                read_locations_into(ck, &info.sources, &mut raw, llama_name)?;
                 promote_16bit_to_f32(source_dtype, &raw, dst, llama_name)?;
             }
             TensorReadMode::PromoteEncodedToF32 {
@@ -1750,10 +1771,14 @@ fn try_transcode_fp8_rowwise_to_q8_0(
         return Ok(false);
     }
 
+    let w_loc = wp.at();
+    let s_loc = sp.at();
     let mut weight_bytes = vec![0u8; total_elems];
-    ck.bytes_into(&wp.at(), &mut weight_bytes)?;
     let mut scale_bytes = vec![0u8; expected_scale_bytes];
-    ck.bytes_into(&sp.at(), &mut scale_bytes)?;
+    ck.read_targets_host(&mut [
+        (&w_loc, weight_bytes.as_mut_slice()),
+        (&s_loc, scale_bytes.as_mut_slice()),
+    ])?;
 
     let scales: Vec<f32> = match sp.dtype {
         Dtype::F32 => scale_bytes
@@ -2031,10 +2056,14 @@ fn try_transcode_int8_to_q8_0(
         return Ok(false);
     }
 
+    let w_loc = wp.at();
+    let s_loc = sp.at();
     let mut weight_bytes = vec![0u8; total_elems];
-    ck.bytes_into(&wp.at(), &mut weight_bytes)?;
     let mut scale_bytes = vec![0u8; expected_scale_bytes];
-    ck.bytes_into(&sp.at(), &mut scale_bytes)?;
+    ck.read_targets_host(&mut [
+        (&w_loc, weight_bytes.as_mut_slice()),
+        (&s_loc, scale_bytes.as_mut_slice()),
+    ])?;
 
     let Some(scales) = decode_scales_f32(&sp.dtype, &scale_bytes) else {
         return Ok(false);
