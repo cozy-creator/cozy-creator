@@ -1313,6 +1313,116 @@ pub fn dup_up_3d_lone_frame(
     Ok(out.with_layout(Layout::Nchw))
 }
 
+/// Exact lone-frame (`T = 1, first_chunk = true`) Diffusers `QwenImage21DupUp3D` shortcut over
+/// native NHWC `[N, H, W, in_c]` -> `[N, H * factor_s, W * factor_s, out_c]`.
+///
+/// Mathematically identical to [`dup_up_3d_lone_frame`] while keeping activations natively in
+/// `Layout::Nhwc` with zero `NCHW <-> NHWC` transposes.
+pub fn dup_up_3d_lone_frame_nhwc(
+    ctx: &StepCtx,
+    x_nhwc: &Tensor,
+    in_channels: usize,
+    out_channels: usize,
+    factor_t: usize,
+    factor_s: usize,
+) -> Result<Tensor> {
+    if x_nhwc.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "dup_up_3d_lone_frame_nhwc expects 4D [N, H, W, C], got {:?}",
+            x_nhwc.shape()
+        )));
+    }
+    validate_vae_dtype(x_nhwc.dtype())?;
+    let (n, h, w, c) = (
+        x_nhwc.dim(0)?,
+        x_nhwc.dim(1)?,
+        x_nhwc.dim(2)?,
+        x_nhwc.dim(3)?,
+    );
+    if c != in_channels {
+        return Err(Error::Config(format!(
+            "dup_up_3d_lone_frame_nhwc channels {c} != in_channels {in_channels}"
+        )));
+    }
+    let factor = factor_t * factor_s * factor_s;
+    if factor == 0 || in_channels == 0 || !(out_channels * factor).is_multiple_of(in_channels) {
+        return Err(Error::Config(format!(
+            "dup_up_3d_lone_frame_nhwc invalid factors: in_c={in_channels}, out_c={out_channels}, ft={factor_t}, fs={factor_s}"
+        )));
+    }
+
+    let oh = h * factor_s;
+    let ow = w * factor_s;
+    let x_tagged = x_nhwc.clone().with_layout(Layout::Nhwc);
+
+    // Fast path 1 (up_blocks.0, up_blocks.1): in_c == out_c -> pure nearest-neighbor NHWC upsample.
+    if in_channels == out_channels {
+        return Ok(nn::upsample_nearest_2d(ctx, &x_tagged, factor_s)?);
+    }
+
+    // Fast path 2 (up_blocks.2): in_c == 2 * out_c, factor_t == 2, factor_s == 2 -> odd channels
+    // (2*oc + 1) followed by 2x nearest-neighbor NHWC upsample.
+    if in_channels == 2 * out_channels && factor_t == 2 && factor_s == 2 {
+        let dtype = x_nhwc.dtype();
+        let out = ctx.scoped_out([n, oh, ow, out_channels], dtype, |s, dst| {
+            let xc = nn::contiguous(s, &x_tagged)?;
+            let odd = xc
+                .view([n * h * w * out_channels, 2])?
+                .narrow(1, 1, 1)?
+                .contiguous(s)?
+                .view([n, h, w, out_channels])?
+                .with_layout(Layout::Nhwc);
+            let up = nn::upsample_nearest_2d(s, &odd, 2)?;
+            nn::copy_into(s, &up, dst)
+        })?;
+        return Ok(out.with_layout(Layout::Nhwc));
+    }
+
+    // Fast path 3 (up_blocks.3): in_c == 2 * out_c, factor_t == 1, factor_s == 2 -> even rows
+    // read even channels 2*oc, odd rows read odd channels 2*oc + 1, both width-repeated 2x.
+    if in_channels == 2 * out_channels && factor_t == 1 && factor_s == 2 {
+        let dtype = x_nhwc.dtype();
+        let out = ctx.scoped_out([n, oh, ow, out_channels], dtype, |s, dst| {
+            let xc = nn::contiguous(s, &x_tagged)?;
+            let h2 = xc
+                .view([n, h, w, out_channels, 2])?
+                .permute(&[0, 1, 4, 2, 3])?
+                .contiguous(s)?
+                .view([n, oh, w, out_channels])?
+                .with_layout(Layout::Nhwc);
+            let up = nn::upsample_nearest_2d_hw(s, &h2, 1, 2)?;
+            nn::copy_into(s, &up, dst)
+        })?;
+        return Ok(out.with_layout(Layout::Nhwc));
+    }
+
+    // General exact fallback matching Diffusers QwenImage21DupUp3D (first_chunk = true) in NHWC.
+    let repeats = (out_channels * factor) / in_channels;
+    let dt = factor_t - 1;
+    let vals = ctx.to_host_f32(&nn::contiguous(ctx, &x_tagged)?)?;
+    let mut out_f32 = vec![0.0_f32; n * oh * ow * out_channels];
+    for bi in 0..n {
+        for oc in 0..out_channels {
+            for dh in 0..factor_s {
+                for dw in 0..factor_s {
+                    let k = ((oc * factor_t + dt) * factor_s + dh) * factor_s + dw;
+                    let ic = k / repeats;
+                    for iy in 0..h {
+                        let oy = iy * factor_s + dh;
+                        for ix in 0..w {
+                            let ox = ix * factor_s + dw;
+                            out_f32[((bi * oh + oy) * ow + ox) * out_channels + oc] =
+                                vals[((bi * h + iy) * w + ix) * in_channels + ic];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out = upload_f32_as_dtype(ctx, &out_f32, [n, oh, ow, out_channels], x_nhwc.dtype())?;
+    Ok(out.with_layout(Layout::Nhwc))
+}
+
 fn upload_f32_as_dtype(
     ctx: &StepCtx,
     vals: &[f32],
@@ -1371,6 +1481,20 @@ impl QwenImage21RmsNorm {
             let nhwc = nn::to_layout(s, &x_nchw.clone().with_layout(Layout::Nchw), Layout::Nhwc)?;
             let normed = self.rms.forward(s, &nhwc)?;
             nn::copy_into(s, &normed, out)
+        })
+        .map(|t| t.with_layout(Layout::Nhwc))
+    }
+
+    fn forward_nhwc_in(&self, ctx: &StepCtx, x_nhwc: &Tensor) -> strassen::Result<Tensor> {
+        Ok(self.rms.forward(ctx, x_nhwc)?.with_layout(Layout::Nhwc))
+    }
+
+    fn forward_nhwc_silu(&self, ctx: &StepCtx, x_nhwc: &Tensor) -> strassen::Result<Tensor> {
+        let (n, h, w, c) = (x_nhwc.dim(0)?, x_nhwc.dim(1)?, x_nhwc.dim(2)?, x_nhwc.dim(3)?);
+        ctx.scoped_out([n, h, w, c], x_nhwc.dtype(), |s, out| {
+            let normed = self.rms.forward(s, x_nhwc)?;
+            let act = nn::silu(s, &normed)?;
+            nn::copy_into(s, &act, out)
         })
         .map(|t| t.with_layout(Layout::Nhwc))
     }
@@ -1473,6 +1597,27 @@ impl LoneFrameConv {
             }
         }
     }
+
+    fn forward_nhwc(&self, ctx: &StepCtx, x_nhwc: &Tensor) -> strassen::Result<Tensor> {
+        match self {
+            Self::Conv2d(c) => c.forward(ctx, &x_nhwc.clone().with_layout(Layout::Nhwc)),
+            Self::Causal3d(c) => {
+                let (n, h, w, ic) = (
+                    x_nhwc.dim(0)?,
+                    x_nhwc.dim(1)?,
+                    x_nhwc.dim(2)?,
+                    x_nhwc.dim(3)?,
+                );
+                let xc = nn::contiguous(ctx, x_nhwc)?;
+                let x5 = xc.view([n, 1, h, w, ic])?.with_layout(Layout::Nhwc);
+                let y5 = c.forward(ctx, &x5)?;
+                let oh = y5.dim(2)?;
+                let ow = y5.dim(3)?;
+                let oc = y5.dim(4)?;
+                Ok(y5.view([n, oh, ow, oc])?.with_layout(Layout::Nhwc))
+            }
+        }
+    }
 }
 
 /// Residual block (`norm1 -> silu -> conv1 -> norm2 -> silu -> conv2 + conv_shortcut(x)`).
@@ -1540,6 +1685,25 @@ impl QwenImage21ResidualBlock {
             nn::copy_into(s, &h2, out)
         })
         .map(|t| t.with_layout(Layout::Nchw))
+    }
+
+    fn forward_nhwc(&self, ctx: &StepCtx, x_nhwc: &Tensor) -> strassen::Result<Tensor> {
+        let (n, h, w) = (x_nhwc.dim(0)?, x_nhwc.dim(1)?, x_nhwc.dim(2)?);
+        let out_c = self.out_channels();
+        ctx.scoped_out([n, h, w, out_c], x_nhwc.dtype(), |s, out| {
+            let h1_act = self.norm1.forward_nhwc_silu(s, x_nhwc)?;
+            let h1 = self.conv1.forward_nhwc(s, &h1_act)?;
+            let h2_act = self.norm2.forward_nhwc_silu(s, &h1)?;
+            let mut h2 = self.conv2.forward_nhwc(s, &h2_act)?;
+            if let Some(ref sc) = self.conv_shortcut {
+                let skip = sc.forward_nhwc(s, x_nhwc)?;
+                nn::add_in_place(s, &mut h2, &skip)?;
+            } else {
+                nn::add_in_place(s, &mut h2, x_nhwc)?;
+            }
+            nn::copy_into(s, &h2, out)
+        })
+        .map(|t| t.with_layout(Layout::Nhwc))
     }
 }
 
@@ -1691,6 +1855,40 @@ impl QwenImage21AttentionBlock {
         })
         .map(|t| t.with_layout(Layout::Nchw))
     }
+
+    fn forward_nhwc(&self, ctx: &StepCtx, x_nhwc: &Tensor) -> strassen::Result<Tensor> {
+        let (n, h, w, c) = (x_nhwc.dim(0)?, x_nhwc.dim(1)?, x_nhwc.dim(2)?, x_nhwc.dim(3)?);
+        let seq = h * w;
+        ctx.scoped_out([n, h, w, c], x_nhwc.dtype(), |s, out| {
+            let normed_nhwc = self.norm.forward_nhwc_in(s, x_nhwc)?;
+            let qkv_nhwc = self.to_qkv.forward(s, &normed_nhwc)?;
+            let qkv_2d = qkv_nhwc.view([n * seq, 3 * c])?;
+            let q = qkv_2d.narrow(1, 0, c)?.contiguous(s)?.view([n, seq, 1, c])?;
+            let k = qkv_2d.narrow(1, c, c)?.contiguous(s)?.view([n, seq, 1, c])?;
+            let v = qkv_2d
+                .narrow(1, 2 * c, c)?
+                .contiguous(s)?
+                .view([n, seq, 1, c])?;
+            let ao_bshd = if s.engine().is_cuda() && c > CUDA_FLASH_SDPA_MAX_HEAD_DIM {
+                let mut ao_buf = s.alloc([n, seq, 1, c], x_nhwc.dtype())?;
+                single_head_sdpa_large_dim(s, &q, &k, &v, &mut ao_buf)?;
+                ao_buf
+            } else {
+                self.attn.forward(
+                    s,
+                    &q,
+                    &k,
+                    &v,
+                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                )?
+            };
+            let ao = ao_bshd.view([n, h, w, c])?.with_layout(Layout::Nhwc);
+            let mut proj_nhwc = self.proj.forward(s, &ao)?;
+            nn::add_in_place(s, &mut proj_nhwc, x_nhwc)?;
+            nn::copy_into(s, &proj_nhwc, out)
+        })
+        .map(|t| t.with_layout(Layout::Nhwc))
+    }
 }
 
 /// Mid-block (`resnets.0 -> attentions.0 -> resnets.1`).
@@ -1718,6 +1916,17 @@ impl QwenImage21MidBlock {
             nn::copy_into(s, &h1, out)
         })
         .map(|t| t.with_layout(Layout::Nchw))
+    }
+
+    fn forward_nhwc(&self, ctx: &StepCtx, x_nhwc: &Tensor) -> strassen::Result<Tensor> {
+        let (n, h, w, c) = (x_nhwc.dim(0)?, x_nhwc.dim(1)?, x_nhwc.dim(2)?, x_nhwc.dim(3)?);
+        ctx.scoped_out([n, h, w, c], x_nhwc.dtype(), |s, out| {
+            let h0 = self.res0.forward_nhwc(s, x_nhwc)?;
+            let ha = self.attn.forward_nhwc(s, &h0)?;
+            let h1 = self.res1.forward_nhwc(s, &ha)?;
+            nn::copy_into(s, &h1, out)
+        })
+        .map(|t| t.with_layout(Layout::Nhwc))
     }
 }
 
@@ -1811,6 +2020,7 @@ impl QwenImage21Upsampler {
         self.conv.config.out_channels
     }
 
+    #[cfg(test)]
     fn forward(&self, ctx: &StepCtx, x_nchw: &Tensor) -> strassen::Result<Tensor> {
         let (n, h, w) = (x_nchw.dim(0)?, x_nchw.dim(2)?, x_nchw.dim(3)?);
         let out_c = self.out_channels();
@@ -1820,6 +2030,17 @@ impl QwenImage21Upsampler {
             nn::copy_into(s, &y, out)
         })
         .map(|t| t.with_layout(Layout::Nchw))
+    }
+
+    fn forward_nhwc(&self, ctx: &StepCtx, x_nhwc: &Tensor) -> strassen::Result<Tensor> {
+        let (n, h, w) = (x_nhwc.dim(0)?, x_nhwc.dim(1)?, x_nhwc.dim(2)?);
+        let out_c = self.out_channels();
+        ctx.scoped_out([n, h * 2, w * 2, out_c], x_nhwc.dtype(), |s, out| {
+            let up = nn::upsample_nearest_2d(s, &x_nhwc.clone().with_layout(Layout::Nhwc), 2)?;
+            let y = self.conv.forward(s, &up)?;
+            nn::copy_into(s, &y, out)
+        })
+        .map(|t| t.with_layout(Layout::Nhwc))
     }
 }
 
@@ -2127,9 +2348,10 @@ fn write_nhwc_row_strip(
     Ok(())
 }
 
-/// Run a row-local NCHW operator `op` over an NHWC `[N, H, W, C_in]` canvas in exact haloed
-/// row strips, writing (or adding when `add_into == true`) directly into caller-provided
-/// NHWC destination `dst_nhwc` (`[N, H * scale, W * scale, C_out]`).
+/// Run a row-local native NHWC operator `op` over an NHWC `[N, H, W, C_in]` canvas in exact
+/// haloed row strips, writing (or adding when `add_into == true`) directly into caller-provided
+/// NHWC destination `dst_nhwc` (`[N, H * scale, W * scale, C_out]`) with ZERO `NCHW <-> NHWC`
+/// transposes per strip.
 ///
 /// Every strip runs inside a fresh `ctx.scope(...)` so all intermediate conv/norm/upsample
 /// buffers rewind immediately on strip completion.
@@ -2158,9 +2380,7 @@ where
         let hi = (b + halo).min(h_in);
         ctx.scope(|s_strip| {
             let x_strip_nhwc = extract_nhwc_row_strip(s_strip, x_nhwc, lo, hi)?;
-            let x_strip_nchw = nn::to_layout(s_strip, &x_strip_nhwc, Layout::Nchw)?;
-            let y_strip_nchw = op(s_strip, &x_strip_nchw)?;
-            let y_strip_nhwc = nn::to_layout(s_strip, &y_strip_nchw, Layout::Nhwc)?;
+            let y_strip_nhwc = op(s_strip, &x_strip_nhwc)?;
             let keep_start = (a - lo) * scale;
             let keep_len = (b - a) * scale;
             let trimmed = extract_nhwc_row_strip(
@@ -2447,7 +2667,85 @@ impl QwenImage21Vae {
 
     /// Untiled decoder forward over denormalized latents `[N, z_dim, H_lat, W_lat]` ->
     /// raw `[N, out_channels, H, W]` NCHW pixels.
+    ///
+    /// Executes all decoder convolutions, RMSNorms, upsamplers, attention, and residual shortcuts
+    /// natively in `Layout::Nhwc` (converting once at latent entry and once on the final 3/4-ch
+    /// pixel output) so cuDNN 9 Tensor Core convolutions run with zero per-conv layout transposes.
     pub fn decode_nchw(&self, ctx: &StepCtx, z_nchw: &Tensor) -> Result<Tensor> {
+        let (n, lat_h, lat_w) = self.validate_decode_input(z_nchw)?;
+        let scale = self.config.spatial_scale_factor() as usize;
+        let out_h = lat_h * scale;
+        let out_w = lat_w * scale;
+        let out_c = self.config.out_channels;
+        let dtype = z_nchw.dtype();
+
+        let out = self.decoder.with_pinned(ctx, |dec| {
+            ctx.scoped_out([n, out_c, out_h, out_w], dtype, |s, dst| {
+                let z_nhwc = nn::to_layout(
+                    s,
+                    &z_nchw.clone().with_layout(Layout::Nchw),
+                    Layout::Nhwc,
+                )?;
+                let pq = dec.post_quant_conv.forward_nhwc(s, &z_nhwc)?;
+                let mut h = dec.conv_in.forward_nhwc(s, &pq)?;
+                h = dec.mid_block.forward_nhwc(s, &h)?;
+
+                for stage in &dec.up_blocks {
+                    let (cur_h, cur_w) = (h.dim(1)?, h.dim(2)?);
+                    let stage_out_c = stage
+                        .upsampler
+                        .as_ref()
+                        .map(QwenImage21Upsampler::out_channels)
+                        .unwrap_or_else(|| {
+                            stage
+                                .resnets
+                                .last()
+                                .map_or_else(|| h.dim(3).unwrap_or(0), QwenImage21ResidualBlock::out_channels)
+                        });
+                    let (next_h, next_w) = if stage.upsampler.is_some() {
+                        (cur_h * 2, cur_w * 2)
+                    } else {
+                        (cur_h, cur_w)
+                    };
+
+                    h = s
+                        .scoped_out([n, next_h, next_w, stage_out_c], dtype, |s_stage, s_dst| {
+                            let mut cur = h.clone();
+                            for res in &stage.resnets {
+                                cur = res.forward_nhwc(s_stage, &cur)?;
+                            }
+                            if let Some(ref up) = stage.upsampler {
+                                cur = up.forward_nhwc(s_stage, &cur)?;
+                            }
+                            if let Some(ref dup) = stage.avg_shortcut {
+                                let skip = dup_up_3d_lone_frame_nhwc(
+                                    s_stage,
+                                    &h,
+                                    dup.in_channels,
+                                    dup.out_channels,
+                                    dup.factor_t,
+                                    dup.factor_s,
+                                )?;
+                                nn::add_in_place(s_stage, &mut cur, &skip)?;
+                            }
+                            nn::copy_into(s_stage, &cur, s_dst)
+                        })?
+                        .with_layout(Layout::Nhwc);
+                }
+
+                let normed = dec.norm_out.forward_nhwc_silu(s, &h)?;
+                let rgb_nhwc = dec.conv_out.forward_nhwc(s, &normed)?;
+                let rgb_nchw = nn::to_layout(s, &rgb_nhwc, Layout::Nchw)?;
+                nn::copy_into(s, &rgb_nchw, dst)
+            })
+        })?;
+        Ok(out.with_layout(Layout::Nchw))
+    }
+
+    /// Reference NCHW-layout untiled decoder kept strictly for parity testing against the native
+    /// `Layout::Nhwc` decoder path.
+    #[cfg(test)]
+    fn decode_nchw_reference_nchw_layout(&self, ctx: &StepCtx, z_nchw: &Tensor) -> Result<Tensor> {
         let (n, lat_h, lat_w) = self.validate_decode_input(z_nchw)?;
         let scale = self.config.spatial_scale_factor() as usize;
         let out_h = lat_h * scale;
@@ -2496,8 +2794,7 @@ impl QwenImage21Vae {
                                     dup.out_channels,
                                     dup.factor_t,
                                     dup.factor_s,
-                                )
-                                ?;
+                                )?;
                                 nn::add_in_place(s_stage, &mut cur, &skip)?;
                             }
                             nn::copy_into(s_stage, &cur, s_dst)
@@ -2568,9 +2865,13 @@ impl QwenImage21Vae {
                     .alloc_persistent([n, lat_h, lat_w, top_c], dtype)?
                     .with_layout(Layout::Nhwc);
                 s.scope(|s0| {
-                    let pq = dec.post_quant_conv.forward(s0, z_nchw)?;
-                    let cin = dec.conv_in.forward(s0, &pq)?;
-                    let cin_nhwc = nn::to_layout(s0, &cin, Layout::Nhwc)?;
+                    let z_nhwc = nn::to_layout(
+                        s0,
+                        &z_nchw.clone().with_layout(Layout::Nchw),
+                        Layout::Nhwc,
+                    )?;
+                    let pq = dec.post_quant_conv.forward_nhwc(s0, &z_nhwc)?;
+                    let cin_nhwc = dec.conv_in.forward_nhwc(s0, &pq)?;
                     nn::copy_into(s0, &cin_nhwc, &mut x_nhwc)
                 })?;
 
@@ -2583,19 +2884,16 @@ impl QwenImage21Vae {
                     2,
                     1,
                     mid_rows,
-                    |ss, strip| dec.mid_block.res0.forward(ss, strip),
-                )
-                ?;
+                    |ss, strip| dec.mid_block.res0.forward_nhwc(ss, strip),
+                )?;
 
-                // mid_block.attentions[0] (global 2D self-attention at latent resolution)
+                // mid_block.attentions[0] (global 2D self-attention at latent resolution, native NHWC)
                 {
                     let mut next = s
                         .alloc_persistent([n, lat_h, lat_w, top_c], dtype)?
                         .with_layout(Layout::Nhwc);
                     s.scope(|sa| {
-                        let xn = nn::to_layout(sa, &x_nhwc, Layout::Nchw)?;
-                        let ya = dec.mid_block.attn.forward(sa, &xn)?;
-                        let yn = nn::to_layout(sa, &ya, Layout::Nhwc)?;
+                        let yn = dec.mid_block.attn.forward_nhwc(sa, &x_nhwc)?;
                         nn::copy_into(sa, &yn, &mut next)
                     })?;
                     x_nhwc = next;
@@ -2609,9 +2907,8 @@ impl QwenImage21Vae {
                     2,
                     1,
                     mid_rows,
-                    |ss, strip| dec.mid_block.res1.forward(ss, strip),
-                )
-                ?;
+                    |ss, strip| dec.mid_block.res1.forward_nhwc(ss, strip),
+                )?;
 
                 // up_blocks[0..N]: drop each previous stage canvas immediately after transitioning
                 // so peak canvas residency is bounded to 2 consecutive stages (~3.6 GiB at 4MP)
@@ -2644,9 +2941,8 @@ impl QwenImage21Vae {
                             2,
                             1,
                             rows0,
-                            |ss, strip| first_res.forward(ss, strip),
-                        )
-                        ?;
+                            |ss, strip| first_res.forward_nhwc(ss, strip),
+                        )?;
 
                         // Keep `x_nhwc` only when `avg_shortcut` still needs it; drop early
                         // otherwise (non-residual RGB variant).
@@ -2669,9 +2965,8 @@ impl QwenImage21Vae {
                                 2,
                                 1,
                                 rows,
-                                |ss, strip| res.forward(ss, strip),
-                            )
-                            ?;
+                                |ss, strip| res.forward_nhwc(ss, strip),
+                            )?;
                         }
 
                         let mut next_stage = s
@@ -2694,9 +2989,8 @@ impl QwenImage21Vae {
                             2,
                             up_rows,
                             false,
-                            |ss, strip| up.forward(ss, strip),
-                        )
-                        ?;
+                            |ss, strip| up.forward_nhwc(ss, strip),
+                        )?;
                         // Free `cur` before adding `avg_shortcut`.
                         drop(cur);
 
@@ -2720,7 +3014,7 @@ impl QwenImage21Vae {
                                 sc_rows,
                                 true,
                                 |ss, strip| {
-                                    dup_up_3d_lone_frame(
+                                    dup_up_3d_lone_frame_nhwc(
                                         ss,
                                         strip,
                                         dup.in_channels,
@@ -2729,8 +3023,7 @@ impl QwenImage21Vae {
                                         dup.factor_s,
                                     )
                                 },
-                            )
-                            ?;
+                            )?;
                         }
                         drop(shortcut_in);
 
@@ -2753,14 +3046,13 @@ impl QwenImage21Vae {
                                 2,
                                 1,
                                 rows,
-                                |ss, strip| res.forward(ss, strip),
-                            )
-                            ?;
+                                |ss, strip| res.forward_nhwc(ss, strip),
+                            )?;
                         }
                     }
                 }
 
-                // Output head: norm_out -> silu -> conv_out (halo = 1, scale = 1)
+                // Output head: norm_out -> silu -> conv_out (halo = 1, scale = 1, native NHWC)
                 let head_in_c = x_nhwc.dim(3)?;
                 let head_rows = pick_strip_rows("conv_out", head_in_c, out_c, cur_h, cur_w, 1);
                 let out_nhwc = run_row_strips_nhwc_persistent(
@@ -2771,11 +3063,10 @@ impl QwenImage21Vae {
                     1,
                     head_rows,
                     |ss, strip| {
-                        let normed = dec.norm_out.forward_nchw_silu(ss, strip)?;
-                        dec.conv_out.forward(ss, &normed)
+                        let normed = dec.norm_out.forward_nhwc_silu(ss, strip)?;
+                        dec.conv_out.forward_nhwc(ss, &normed)
                     },
-                )
-                ?;
+                )?;
                 drop(x_nhwc);
 
                 s.scope(|s_head| {
@@ -3645,5 +3936,161 @@ mod tests {
             max_diff < 1e-5,
             "tiled single-head SDPA diverged from direct online-softmax attention (max_diff={max_diff})"
         );
+    }
+
+    #[test]
+    fn dup_up_3d_lone_frame_nhwc_matches_nchw_across_all_fast_paths_and_fallback() {
+        let ctx = StepCtx::new(16 * 1024 * 1024);
+        let (n, h, w) = (2usize, 4usize, 5usize);
+        // Covers fast path 1 (in==out), fast path 2 (2x, ft=2, fs=2), fast path 3 (2x, ft=1, fs=2),
+        // and general fallback (in=6, out=3, ft=1, fs=2? no -> in=6, out=4, ft=3, fs=2 -> repeats=8).
+        let cases = [
+            ("fast1_identity_c", 4usize, 4usize, 2usize, 2usize),
+            ("fast2_odd_c_ft2", 8, 4, 2, 2),
+            ("fast3_interleaved_ft1", 8, 4, 1, 2),
+            ("general_fallback", 6, 4, 3, 2),
+        ];
+        for (label, in_c, out_c, ft, fs) in cases {
+            let vals: Vec<f32> = (0..n * in_c * h * w)
+                .map(|i| ((i as f32) * 0.21 - 0.3).sin())
+                .collect();
+            let x_nchw = ctx
+                .from_host_f32(&vals, [n, in_c, h, w])
+                .unwrap()
+                .with_layout(Layout::Nchw);
+            let x_nhwc = nn::to_layout(&ctx, &x_nchw, Layout::Nhwc).unwrap();
+
+            let y_nchw = dup_up_3d_lone_frame(&ctx, &x_nchw, in_c, out_c, ft, fs).unwrap();
+            let y_nhwc = dup_up_3d_lone_frame_nhwc(&ctx, &x_nhwc, in_c, out_c, ft, fs).unwrap();
+            assert_eq!(y_nhwc.layout(), Layout::Nhwc, "{label}: expected NHWC layout");
+            assert_eq!(y_nhwc.shape(), &[n, h * fs, w * fs, out_c]);
+
+            let y_back = nn::to_layout(&ctx, &y_nhwc, Layout::Nchw).unwrap();
+            let ref_v = ctx.to_host_f32(&y_nchw).unwrap();
+            let got_v = ctx.to_host_f32(&y_back).unwrap();
+            let max_diff = ref_v
+                .iter()
+                .zip(got_v.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff == 0.0,
+                "{label}: dup_up_3d_lone_frame_nhwc diverged from NCHW (max_diff={max_diff})"
+            );
+        }
+    }
+
+    #[test]
+    fn native_nhwc_decoder_matches_reference_nchw_decoder_on_rgba_and_rgb() {
+        let ctx = StepCtx::new(64 * 1024 * 1024);
+
+        // 1. Residual 4D-conv RGBA QwenImage21 (3-stage and 4-stage exercising all DupUp3D fast paths).
+        let cfg_rgb = QwenImage21VaeConfig {
+            variant: QwenImageVaeVariant::Custom,
+            in_channels: 3,
+            out_channels: 3,
+            z_dim: 4,
+            base_dim: 4,
+            decoder_base_dim: 4,
+            dim_mult: vec![1, 2, 2],
+            num_res_blocks: 1,
+            temperal_downsample: vec![false, true],
+            is_residual: false,
+            conv_weights_2d: false,
+            patch_size: None,
+            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+            latents_mean: vec![0.0; 4],
+            latents_std: vec![1.0; 4],
+        };
+
+        for (label, cfg, n, lat_h, lat_w) in [
+            ("qwen21-4stage-rgba", tiny_qwen21_4stage_config(), 1usize, 5usize, 4usize),
+            ("qwen21-3stage-b2", tiny_qwen21_config(), 2usize, 4usize, 5usize),
+            ("krea2-causal3d-rgb", cfg_rgb, 1usize, 4usize, 5usize),
+        ] {
+            let loader = WeightLoader::synthetic(QuantLane::Bf16, 314);
+            let vae = QwenImage21Vae::load(cfg.clone(), &loader).unwrap();
+            let z_data: Vec<f32> = (0..n * cfg.z_dim * lat_h * lat_w)
+                .map(|i| ((i as f32 * 0.27 + 0.5).cos()) * 0.45)
+                .collect();
+
+            // F32 parity: NHWC untiled & NHWC row-strip tiled vs reference NCHW untiled.
+            let z_f32 = ctx
+                .from_host_f32(&z_data, [n, cfg.z_dim, lat_h, lat_w])
+                .unwrap();
+            let ref_f32 = ctx
+                .to_host_f32(&vae.decode_nchw_reference_nchw_layout(&ctx, &z_f32).unwrap())
+                .unwrap();
+            let nhwc_untiled_f32 = ctx
+                .to_host_f32(&vae.decode_nchw(&ctx, &z_f32).unwrap())
+                .unwrap();
+            let nhwc_tiled_f32 = ctx
+                .to_host_f32(
+                    &vae.decode_nchw_row_strips(
+                        &ctx,
+                        &z_f32,
+                        &RowStripConfig::default().with_max_strip_rows(2),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let diff_u_f32 = ref_f32
+                .iter()
+                .zip(nhwc_untiled_f32.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let diff_t_f32 = ref_f32
+                .iter()
+                .zip(nhwc_tiled_f32.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                diff_u_f32 < 1e-5,
+                "{label} F32 NHWC untiled vs NCHW ref max_diff={diff_u_f32}"
+            );
+            assert!(
+                diff_t_f32 < 1e-5,
+                "{label} F32 NHWC row-strip vs NCHW ref max_diff={diff_t_f32}"
+            );
+
+            // BF16 parity: bit-exact match on CPU between NHWC untiled, NHWC row-strip, and NCHW ref!
+            let z_bf16 = ctx
+                .from_host_f32_as_bf16(&z_data, [n, cfg.z_dim, lat_h, lat_w])
+                .unwrap();
+            let ref_bf16 = ctx
+                .to_host_f32(&vae.decode_nchw_reference_nchw_layout(&ctx, &z_bf16).unwrap())
+                .unwrap();
+            let nhwc_untiled_bf16 = ctx
+                .to_host_f32(&vae.decode_nchw(&ctx, &z_bf16).unwrap())
+                .unwrap();
+            let nhwc_tiled_bf16 = ctx
+                .to_host_f32(
+                    &vae.decode_nchw_row_strips(
+                        &ctx,
+                        &z_bf16,
+                        &RowStripConfig::default().with_max_strip_rows(2),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let diff_u_bf16 = ref_bf16
+                .iter()
+                .zip(nhwc_untiled_bf16.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let diff_t_bf16 = ref_bf16
+                .iter()
+                .zip(nhwc_tiled_bf16.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert_eq!(
+                diff_u_bf16, 0.0,
+                "{label} BF16 NHWC untiled vs NCHW ref must be bit-identical on CPU (got {diff_u_bf16})"
+            );
+            assert_eq!(
+                diff_t_bf16, 0.0,
+                "{label} BF16 NHWC row-strip vs NCHW ref must be bit-identical on CPU (got {diff_t_bf16})"
+            );
+        }
     }
 }

@@ -1274,59 +1274,153 @@ pub fn clamp_in_place(ctx: &StepCtx, x: &mut Tensor, min: f32, max: f32) -> Resu
     ctx.engine().write_tensor_f32_cpu(x, &x_vals)
 }
 
-/// 2D nearest-neighbor spatial upsampling on `[N, C, H, W]` -> `[N, C, H*scale, W*scale]`.
-pub fn upsample_nearest_2d(ctx: &StepCtx, x: &Tensor, scale_factor: usize) -> Result<Tensor> {
+/// 2D nearest-neighbor spatial upsampling with independent `(scale_h, scale_w)` factors.
+///
+/// Supports both `Layout::Nchw` (`[N, C, H, W] -> [N, C, H*scale_h, W*scale_w]`) and
+/// `Layout::Nhwc` (`[N, H, W, C] -> [N, H*scale_h, W*scale_w, C]`).
+pub fn upsample_nearest_2d_hw(
+    ctx: &StepCtx,
+    x: &Tensor,
+    scale_h: usize,
+    scale_w: usize,
+) -> Result<Tensor> {
     x.validate_live()?;
-    if scale_factor == 0 {
+    if scale_h == 0 || scale_w == 0 {
         return Err(Error::Config(
-            "upsample_nearest_2d scale_factor must be >= 1".into(),
+            "upsample_nearest_2d_hw scale factors must be >= 1".into(),
         ));
     }
     if x.ndim() != 4 {
         return Err(Error::Config(format!(
-            "upsample_nearest_2d expects 4D [N, C, H, W] tensor, got {:?}",
+            "upsample_nearest_2d expects 4D tensor, got {:?}",
             x.shape()
         )));
     }
-    if scale_factor == 1 {
+    if scale_h == 1 && scale_w == 1 {
         return contiguous(ctx, x);
     }
-    let (n, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    let is_nhwc = x.layout() == Layout::Nhwc;
     let x_c = contiguous(ctx, x)?;
+
+    if is_nhwc {
+        let (n, h, w, c) = (x_c.dim(0)?, x_c.dim(1)?, x_c.dim(2)?, x_c.dim(3)?);
+        let h_out = h * scale_h;
+        let w_out = w * scale_w;
+        let out = ctx
+            .alloc([n, h_out, w_out, c], x_c.dtype())?
+            .with_layout(Layout::Nhwc);
+        if out.numel() == 0 {
+            return Ok(out);
+        }
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let eb = x_c.dtype().byte_size();
+            if !matches!(eb, 1 | 2 | 4 | 8) {
+                return Err(Error::Unsupported(format!(
+                    "CUDA NHWC upsample_nearest_2d requires 1/2/4/8-byte dtype (got {})",
+                    x_c.dtype()
+                )));
+            }
+            let cuda = ctx.engine().cuda_inner()?;
+            // Resolve VAs strictly AFTER `ctx.alloc` in case scratch slab grew.
+            let src_va = cuda.resolve_va(&x_c)?;
+            let dst_va = cuda.resolve_va(&out)?;
+            let shape_i64 = [
+                (n * h) as i64,
+                scale_h as i64,
+                w as i64,
+                scale_w as i64,
+                c as i64,
+            ];
+            let strides_i64 = [(w * c) as i64, 0, c as i64, 0, 1];
+            cuda.ops().copy_strided(
+                src_va,
+                dst_va,
+                &shape_i64,
+                &strides_i64,
+                eb as i32,
+                cuda.compute_stream(),
+            )?;
+            return Ok(out);
+        }
+
+        let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+        let mut res = vec![0.0f32; n * h_out * w_out * c];
+        for bi in 0..n {
+            for oh in 0..h_out {
+                let ih = oh / scale_h;
+                for ow in 0..w_out {
+                    let iw = ow / scale_w;
+                    let src_base = ((bi * h + ih) * w + iw) * c;
+                    let dst_base = ((bi * h_out + oh) * w_out + ow) * c;
+                    res[dst_base..dst_base + c].copy_from_slice(&vals[src_base..src_base + c]);
+                }
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+        return Ok(out);
+    }
+
+    let (n, c, h, w) = (x_c.dim(0)?, x_c.dim(1)?, x_c.dim(2)?, x_c.dim(3)?);
+    let h_out = h * scale_h;
+    let w_out = w * scale_w;
     let out = ctx
-        .alloc([n, c, h * scale_factor, w * scale_factor], x_c.dtype())?
+        .alloc([n, c, h_out, w_out], x_c.dtype())?
         .with_layout(Layout::Nchw);
+    if out.numel() == 0 {
+        return Ok(out);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if scale_factor != 2 || x_c.dtype() != DType::Bf16 {
+        let cuda = ctx.engine().cuda_inner()?;
+        // Resolve VAs strictly AFTER `ctx.alloc`.
+        let src_va = cuda.resolve_va(&x_c)?;
+        let dst_va = cuda.resolve_va(&out)?;
+        if scale_h == 2 && scale_w == 2 && x_c.dtype() == DType::Bf16 {
+            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                Error::Kernel(
+                    "CUDA sidecar missing strassen_conv_vae bundle for upsample_nearest_2d".into(),
+                )
+            })?;
+            conv_ops.upsample_nearest_2x_bf16(src_va, dst_va, n, c, h, w, cuda.compute_stream())?;
+            return Ok(out);
+        }
+        let eb = x_c.dtype().byte_size();
+        if !matches!(eb, 1 | 2 | 4 | 8) {
             return Err(Error::Unsupported(format!(
-                "CUDA upsample_nearest_2d currently supports scale_factor=2 BF16 (got scale={scale_factor}, dtype={})",
+                "CUDA NCHW upsample_nearest_2d requires 1/2/4/8-byte dtype (got {})",
                 x_c.dtype()
             )));
         }
-        let cuda = ctx.engine().cuda_inner()?;
-        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-            Error::Kernel(
-                "CUDA sidecar missing strassen_conv_vae bundle for upsample_nearest_2d".into(),
-            )
-        })?;
-        let src_va = cuda.resolve_va(&x_c)?;
-        let dst_va = cuda.resolve_va(&out)?;
-        conv_ops.upsample_nearest_2x_bf16(src_va, dst_va, n, c, h, w, cuda.compute_stream())?;
+        let shape_i64 = [
+            (n * c) as i64,
+            h as i64,
+            scale_h as i64,
+            w as i64,
+            scale_w as i64,
+        ];
+        let strides_i64 = [(h * w) as i64, w as i64, 0, 1, 0];
+        cuda.ops().copy_strided(
+            src_va,
+            dst_va,
+            &shape_i64,
+            &strides_i64,
+            eb as i32,
+            cuda.compute_stream(),
+        )?;
         return Ok(out);
     }
 
     let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
-    let h_out = h * scale_factor;
-    let w_out = w * scale_factor;
     let mut res = vec![0.0f32; n * c * h_out * w_out];
     for bi in 0..n {
         for ci in 0..c {
             for oh in 0..h_out {
-                let ih = oh / scale_factor;
+                let ih = oh / scale_h;
                 for ow in 0..w_out {
-                    let iw = ow / scale_factor;
+                    let iw = ow / scale_w;
                     let src_idx = ((bi * c + ci) * h + ih) * w + iw;
                     let dst_idx = ((bi * c + ci) * h_out + oh) * w_out + ow;
                     res[dst_idx] = vals[src_idx];
@@ -1336,6 +1430,16 @@ pub fn upsample_nearest_2d(ctx: &StepCtx, x: &Tensor, scale_factor: usize) -> Re
     }
     ctx.engine().write_tensor_f32_cpu(&out, &res)?;
     Ok(out)
+}
+
+/// 2D nearest-neighbor spatial upsampling on `[N, C, H, W]` (NCHW) or `[N, H, W, C]` (NHWC).
+pub fn upsample_nearest_2d(ctx: &StepCtx, x: &Tensor, scale_factor: usize) -> Result<Tensor> {
+    if scale_factor == 0 {
+        return Err(Error::Config(
+            "upsample_nearest_2d scale_factor must be >= 1".into(),
+        ));
+    }
+    upsample_nearest_2d_hw(ctx, x, scale_factor, scale_factor)
 }
 
 /// Flow-matching Euler integration step in-place: `x += dt * pred`.
@@ -1598,6 +1702,10 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
     match (x.layout(), target) {
         (Layout::Nchw | Layout::Contiguous, Layout::Nhwc) if x.ndim() == 4 => {
             let x_c = contiguous(ctx, x)?;
+            #[cfg(feature = "cuda")]
+            if ctx.engine().is_cuda() && x_c.dtype() != DType::Bf16 {
+                return Ok(contiguous(ctx, &x_c.permute(&[0, 2, 3, 1])?)?.with_layout(Layout::Nhwc));
+            }
             let (n, c, h, w) = (x_c.dim(0)?, x_c.dim(1)?, x_c.dim(2)?, x_c.dim(3)?);
             let out = ctx
                 .alloc([n, h, w, c], x_c.dtype())?
@@ -1605,12 +1713,6 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
 
             #[cfg(feature = "cuda")]
             if ctx.engine().is_cuda() {
-                if x_c.dtype() != DType::Bf16 {
-                    return Err(Error::Unsupported(format!(
-                        "CUDA NCHW->NHWC currently requires BF16 (got {})",
-                        x_c.dtype()
-                    )));
-                }
                 let cuda = ctx.engine().cuda_inner()?;
                 let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
                     Error::Kernel(
@@ -1635,6 +1737,10 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
         }
         (Layout::Nhwc | Layout::Contiguous, Layout::Nchw) if x.ndim() == 4 => {
             let x_c = contiguous(ctx, x)?;
+            #[cfg(feature = "cuda")]
+            if ctx.engine().is_cuda() && x_c.dtype() != DType::Bf16 {
+                return Ok(contiguous(ctx, &x_c.permute(&[0, 3, 1, 2])?)?.with_layout(Layout::Nchw));
+            }
             let (n, h, w, c) = (x_c.dim(0)?, x_c.dim(1)?, x_c.dim(2)?, x_c.dim(3)?);
             let out = ctx
                 .alloc([n, c, h, w], x_c.dtype())?
@@ -1642,12 +1748,6 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
 
             #[cfg(feature = "cuda")]
             if ctx.engine().is_cuda() {
-                if x_c.dtype() != DType::Bf16 {
-                    return Err(Error::Unsupported(format!(
-                        "CUDA NHWC->NCHW currently requires BF16 (got {})",
-                        x_c.dtype()
-                    )));
-                }
                 let cuda = ctx.engine().cuda_inner()?;
                 let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
                     Error::Kernel(

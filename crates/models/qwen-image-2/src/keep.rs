@@ -5,11 +5,11 @@
 //!   decoded canvas has transparency (`mean(alpha < 0.5) > 0.001`), aspect ratio differs by
 //!   `> 0.04` (`KEEP_RATIO_TOLERANCE`), or canvas upscales the source by `> 1.25×`
 //!   (`KEEP_MAX_UPSCALE`).
-//! - **512 px Edge Phase-Correlation Alignment:** 2D FFT (fast radix-2 + Bluestein for arbitrary
-//!   sizes) phase correlation on Hann-windowed gradient magnitudes, searching 25 isotropic scales
-//!   `1 + step/400` (`step in -12..=12`) followed by per-axis `±15/1000` scale refinement, moving
-//!   the output only when normalized edge correlation improves by at least `0.02`
-//!   (`KEEP_ALIGNED_GAIN`).
+//! - **512 px Edge Phase-Correlation Alignment:** 2D power-of-2 zero-padded `f32` real-to-complex
+//!   radix-2 Cooley-Tukey FFT phase correlation on Hann-windowed gradient magnitudes, searching 25
+//!   isotropic scales `1 + step/400` (`step in -12..=12`) followed by per-axis `±15/1000` scale
+//!   refinement in parallel via Rayon, moving the output only when normalized edge correlation
+//!   improves by at least `0.02` (`KEEP_ALIGNED_GAIN`).
 //! - **CIE76 Lab ΔE Change Mask & Colour Drift Fit:** Gaussian-blurred (`sigma = 2.0`) sRGB->D65
 //!   CIE Lab difference (`STILL = 6.0`, `CHANGED = 10.0`, `MIN_STILL = 0.08`,
 //!   `GLOBAL_FRACTION = 0.85`), per-channel linear gain (`[0.8, 1.25]`) + offset fit on still
@@ -21,6 +21,7 @@
 
 use std::f64::consts::PI;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::vae::{DecodedImage, PixelFormat, postprocess_decoded_nchw_f32};
@@ -568,6 +569,16 @@ fn warp_chw(
 
     match mode {
         WarpMode::Bilinear => {
+            let mut x_lut = Vec::with_capacity(w);
+            for ix in 0..w {
+                let qx = 2.0 * (ix as f64 + 0.5) / wf - 1.0;
+                let nx = sx * qx + tx;
+                let fx = ((nx + 1.0) * wf * 0.5 - 0.5).clamp(0.0, (w - 1) as f64);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                let wx = (fx - x0 as f64) as f32;
+                x_lut.push((x0, x1, wx));
+            }
             for iy in 0..h {
                 let qy = 2.0 * (iy as f64 + 0.5) / hf - 1.0;
                 let ny = sy * qy + ty;
@@ -575,77 +586,93 @@ fn warp_chw(
                 let y0 = fy.floor() as usize;
                 let y1 = (y0 + 1).min(h - 1);
                 let wy = (fy - y0 as f64) as f32;
-                for ix in 0..w {
-                    let qx = 2.0 * (ix as f64 + 0.5) / wf - 1.0;
-                    let nx = sx * qx + tx;
-                    let fx = ((nx + 1.0) * wf * 0.5 - 0.5).clamp(0.0, (w - 1) as f64);
-                    let x0 = fx.floor() as usize;
-                    let x1 = (x0 + 1).min(w - 1);
-                    let wx = (fx - x0 as f64) as f32;
-                    for c in 0..channels {
-                        let base = c * hw;
-                        let v00 = x[base + y0 * w + x0];
-                        let v01 = x[base + y0 * w + x1];
-                        let v10 = x[base + y1 * w + x0];
-                        let v11 = x[base + y1 * w + x1];
+                for c in 0..channels {
+                    let base = c * hw;
+                    let r0 = &x[base + y0 * w..base + (y0 + 1) * w];
+                    let r1 = &x[base + y1 * w..base + (y1 + 1) * w];
+                    let dst_row = &mut out[base + iy * w..base + (iy + 1) * w];
+                    for (dst, &(x0, x1, wx)) in dst_row.iter_mut().zip(x_lut.iter()) {
+                        let v00 = r0[x0];
+                        let v01 = r0[x1];
+                        let v10 = r1[x0];
+                        let v11 = r1[x1];
                         let top = v00 + (v01 - v00) * wx;
                         let bot = v10 + (v11 - v10) * wx;
-                        out[base + iy * w + ix] = top + (bot - top) * wy;
+                        *dst = top + (bot - top) * wy;
                     }
                 }
             }
         }
         WarpMode::Bicubic => {
-            for iy in 0..h {
-                let qy = 2.0 * (iy as f64 + 0.5) / hf - 1.0;
-                let ny = sy * qy + ty;
-                let fy = ((ny + 1.0) * hf * 0.5 - 0.5).clamp(0.0, (h - 1) as f64);
-                let y_base = fy.floor() as isize;
-                let dy = (fy - y_base as f64) as f32;
-                let wy = [
-                    cubic_weight(dy + 1.0),
-                    cubic_weight(dy),
-                    cubic_weight(1.0 - dy),
-                    cubic_weight(2.0 - dy),
+            let mut x_lut = Vec::with_capacity(w);
+            for ix in 0..w {
+                let qx = 2.0 * (ix as f64 + 0.5) / wf - 1.0;
+                let nx = sx * qx + tx;
+                let fx = ((nx + 1.0) * wf * 0.5 - 0.5).clamp(0.0, (w - 1) as f64);
+                let x_base = fx.floor() as isize;
+                let dx = (fx - x_base as f64) as f32;
+                let wx = [
+                    cubic_weight(dx + 1.0),
+                    cubic_weight(dx),
+                    cubic_weight(1.0 - dx),
+                    cubic_weight(2.0 - dx),
                 ];
-                let ys = [
-                    (y_base - 1).clamp(0, max_y) as usize,
-                    y_base.clamp(0, max_y) as usize,
-                    (y_base + 1).clamp(0, max_y) as usize,
-                    (y_base + 2).clamp(0, max_y) as usize,
+                let xs = [
+                    (x_base - 1).clamp(0, max_x) as usize,
+                    x_base.clamp(0, max_x) as usize,
+                    (x_base + 1).clamp(0, max_x) as usize,
+                    (x_base + 2).clamp(0, max_x) as usize,
                 ];
-                for ix in 0..w {
-                    let qx = 2.0 * (ix as f64 + 0.5) / wf - 1.0;
-                    let nx = sx * qx + tx;
-                    let fx = ((nx + 1.0) * wf * 0.5 - 0.5).clamp(0.0, (w - 1) as f64);
-                    let x_base = fx.floor() as isize;
-                    let dx = (fx - x_base as f64) as f32;
-                    let wx = [
-                        cubic_weight(dx + 1.0),
-                        cubic_weight(dx),
-                        cubic_weight(1.0 - dx),
-                        cubic_weight(2.0 - dx),
-                    ];
-                    let xs = [
-                        (x_base - 1).clamp(0, max_x) as usize,
-                        x_base.clamp(0, max_x) as usize,
-                        (x_base + 1).clamp(0, max_x) as usize,
-                        (x_base + 2).clamp(0, max_x) as usize,
-                    ];
-                    for c in 0..channels {
-                        let base = c * hw;
-                        let mut acc = 0.0_f32;
-                        for j in 0..4 {
-                            let row = base + ys[j] * w;
-                            let row_val = x[row + xs[0]] * wx[0]
-                                + x[row + xs[1]] * wx[1]
-                                + x[row + xs[2]] * wx[2]
-                                + x[row + xs[3]] * wx[3];
-                            acc += row_val * wy[j];
+                x_lut.push((xs, wx));
+            }
+            for c in 0..channels {
+                let src_plane = &x[c * hw..(c + 1) * hw];
+                let dst_plane = &mut out[c * hw..(c + 1) * hw];
+                dst_plane
+                    .par_chunks_exact_mut(w)
+                    .enumerate()
+                    .for_each(|(iy, dst_row)| {
+                        let qy = 2.0 * (iy as f64 + 0.5) / hf - 1.0;
+                        let ny = sy * qy + ty;
+                        let fy = ((ny + 1.0) * hf * 0.5 - 0.5).clamp(0.0, (h - 1) as f64);
+                        let y_base = fy.floor() as isize;
+                        let dy = (fy - y_base as f64) as f32;
+                        let wy = [
+                            cubic_weight(dy + 1.0),
+                            cubic_weight(dy),
+                            cubic_weight(1.0 - dy),
+                            cubic_weight(2.0 - dy),
+                        ];
+                        let ys = [
+                            (y_base - 1).clamp(0, max_y) as usize,
+                            y_base.clamp(0, max_y) as usize,
+                            (y_base + 1).clamp(0, max_y) as usize,
+                            (y_base + 2).clamp(0, max_y) as usize,
+                        ];
+                        let r0 = &src_plane[ys[0] * w..(ys[0] + 1) * w];
+                        let r1 = &src_plane[ys[1] * w..(ys[1] + 1) * w];
+                        let r2 = &src_plane[ys[2] * w..(ys[2] + 1) * w];
+                        let r3 = &src_plane[ys[3] * w..(ys[3] + 1) * w];
+                        for (dst, &(xs, wx)) in dst_row.iter_mut().zip(x_lut.iter()) {
+                            let v0 = r0[xs[0]] * wx[0]
+                                + r0[xs[1]] * wx[1]
+                                + r0[xs[2]] * wx[2]
+                                + r0[xs[3]] * wx[3];
+                            let v1 = r1[xs[0]] * wx[0]
+                                + r1[xs[1]] * wx[1]
+                                + r1[xs[2]] * wx[2]
+                                + r1[xs[3]] * wx[3];
+                            let v2 = r2[xs[0]] * wx[0]
+                                + r2[xs[1]] * wx[1]
+                                + r2[xs[2]] * wx[2]
+                                + r2[xs[3]] * wx[3];
+                            let v3 = r3[xs[0]] * wx[0]
+                                + r3[xs[1]] * wx[1]
+                                + r3[xs[2]] * wx[2]
+                                + r3[xs[3]] * wx[3];
+                            *dst = v0 * wy[0] + v1 * wy[1] + v2 * wy[2] + v3 * wy[3];
                         }
-                        out[base + iy * w + ix] = acc;
-                    }
-                }
+                    });
             }
         }
     }
@@ -811,85 +838,104 @@ fn align_edges(picture_rgb: &[f32], output_rgb: &[f32], h: usize, w: usize) -> (
     let windowed = edge_map(&pic_gray, h, w, true, &hann_h, &hann_w);
     let edges = edge_map(&pic_gray, h, w, false, &hann_h, &hann_w);
 
-    let mut fft2 = Fft2dPlan::new(h, w);
-    let fft_a = fft2.forward_real(&windowed);
+    let fft2 = Fft2dPlan::new(h, w);
+    let mut init_scratch = Fft2dScratch::new(&fft2);
+    let fft_a = fft2.forward_real(&windowed, &mut init_scratch);
 
-    let mut fit = |sx: f64, sy: f64| -> (f64, f64, f64, f64, f64) {
-        let w_gray = warp_chw(&out_gray, 1, h, w, sx, sy, 0.0, 0.0, WarpMode::Bilinear);
-        let b_win = edge_map(&w_gray, h, w, true, &hann_h, &hann_w);
-        let (_peak, dy, dx) = phase_correlate(&mut fft2, &fft_a, &b_win, h, w);
-        let tx = -2.0 * dx / (w as f64) * sx;
-        let ty = -2.0 * dy / (h as f64) * sy;
-        let aligned_gray = warp_chw(&out_gray, 1, h, w, sx, sy, tx, ty, WarpMode::Bilinear);
-        let aligned_edges = edge_map(&aligned_gray, h, w, false, &hann_h, &hann_w);
-        let score = match_edges(&edges, &aligned_edges, h, w);
-        (score, sx, sy, tx, ty)
+    let eval_stage = |candidates: &[(f64, f64)], best: &mut (f64, f64, f64, f64, f64)| {
+        let results: Vec<(f64, f64, f64, f64, f64)> = candidates
+            .par_iter()
+            .map_init(
+                || Fft2dScratch::new(&fft2),
+                |scratch, &(sx, sy)| {
+                    let w_gray = warp_chw(&out_gray, 1, h, w, sx, sy, 0.0, 0.0, WarpMode::Bilinear);
+                    let b_win = edge_map(&w_gray, h, w, true, &hann_h, &hann_w);
+                    let (_peak, dy, dx) = phase_correlate(&fft2, scratch, &fft_a, &b_win);
+                    let tx = -2.0 * dx / (w as f64) * sx;
+                    let ty = -2.0 * dy / (h as f64) * sy;
+                    let aligned_gray =
+                        warp_chw(&out_gray, 1, h, w, sx, sy, tx, ty, WarpMode::Bilinear);
+                    let aligned_edges = edge_map(&aligned_gray, h, w, false, &hann_h, &hann_w);
+                    let score = match_edges(&edges, &aligned_edges, h, w);
+                    (score, sx, sy, tx, ty)
+                },
+            )
+            .collect();
+        // Deterministic strictly-greater reduction in exact candidate order.
+        for cand in results {
+            if cand.0 > best.0 {
+                *best = cand;
+            }
+        }
     };
 
     // 1. Isotropic scale search: 1 + step / 400 for step in -12..=12.
     let mut best = (f64::NEG_INFINITY, 1.0, 1.0, 0.0, 0.0);
-    for step in -12..=12 {
-        let scale = 1.0 + (step as f64) / 400.0;
-        let cand = fit(scale, scale);
-        if cand.0 > best.0 {
-            best = cand;
-        }
-    }
+    let iso_candidates: Vec<(f64, f64)> = (-12..=12)
+        .map(|step| {
+            let scale = 1.0 + (step as f64) / 400.0;
+            (scale, scale)
+        })
+        .collect();
+    eval_stage(&iso_candidates, &mut best);
+
     // 2. Per-axis X refinement: ±15 / 1000.
     let base_x = best.1;
     let base_y = best.2;
-    for step in -15..=15 {
-        if step == 0 {
-            continue;
-        }
-        let cand = fit(base_x + (step as f64) / 1000.0, base_y);
-        if cand.0 > best.0 {
-            best = cand;
-        }
-    }
+    let x_candidates: Vec<(f64, f64)> = (-15..=15)
+        .filter(|&step| step != 0)
+        .map(|step| (base_x + (step as f64) / 1000.0, base_y))
+        .collect();
+    eval_stage(&x_candidates, &mut best);
+
     // 3. Per-axis Y refinement: ±15 / 1000.
     let base_x2 = best.1;
     let base_y2 = best.2;
-    for step in -15..=15 {
-        if step == 0 {
-            continue;
-        }
-        let cand = fit(base_x2, base_y2 + (step as f64) / 1000.0);
-        if cand.0 > best.0 {
-            best = cand;
-        }
-    }
+    let y_candidates: Vec<(f64, f64)> = (-15..=15)
+        .filter(|&step| step != 0)
+        .map(|step| (base_x2, base_y2 + (step as f64) / 1000.0))
+        .collect();
+    eval_stage(&y_candidates, &mut best);
 
     let still = match_edges(&edges, &edge_map(&out_gray, h, w, false, &hann_h, &hann_w), h, w);
     (best.1, best.2, best.3, best.4, best.0 - still)
 }
 
 fn phase_correlate(
-    fft2: &mut Fft2dPlan,
-    fft_a: &[Complex],
+    fft2: &Fft2dPlan,
+    scratch: &mut Fft2dScratch,
+    fft_a: &[Complex32],
     b: &[f32],
-    h: usize,
-    w: usize,
 ) -> (f64, f64, f64) {
-    let mut buf = fft2.forward_real(b);
-    for (slot, &a) in buf.iter_mut().zip(fft_a.iter()) {
+    fft2.forward_real_into(b, scratch);
+    for (slot, &a) in scratch.spec.iter_mut().zip(fft_a.iter()) {
         // cross = A * conj(B)
         let cross = a.mul(slot.conj());
-        let mag = cross.abs().max(1e-9);
-        *slot = Complex::new(cross.re / mag, cross.im / mag);
+        let mag_sq = cross.re * cross.re + cross.im * cross.im;
+        let mag = if mag_sq.is_finite() {
+            mag_sq.sqrt().max(1e-9_f32)
+        } else {
+            cross.re.hypot(cross.im).max(1e-9_f32)
+        };
+        let inv_mag = 1.0_f32 / mag;
+        *slot = Complex32::new(cross.re * inv_mag, cross.im * inv_mag);
     }
-    fft2.inverse_in_place(&mut buf);
+    fft2.inverse_to_real(scratch);
+
+    let ph = fft2.ph;
+    let pw = fft2.pw;
+    let real_out = &scratch.real_out;
 
     let mut best_idx = 0usize;
-    let mut best_val = f64::NEG_INFINITY;
-    for (idx, c) in buf.iter().enumerate() {
-        if c.re > best_val {
-            best_val = c.re;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &v) in real_out.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
             best_idx = idx;
         }
     }
-    let y = best_idx / w;
-    let x = best_idx % w;
+    let y = best_idx / pw;
+    let x = best_idx % pw;
 
     let vertex = |before: f64, at: f64, after: f64| -> f64 {
         let bend = before - 2.0 * at + after;
@@ -900,45 +946,45 @@ fn phase_correlate(
         }
     };
 
-    let y_prev = (y + h - 1) % h;
-    let y_next = (y + 1) % h;
-    let x_prev = (x + w - 1) % w;
-    let x_next = (x + 1) % w;
+    let y_prev = (y + ph - 1) % ph;
+    let y_next = (y + 1) % ph;
+    let x_prev = (x + pw - 1) % pw;
+    let x_next = (x + 1) % pw;
 
     let mut dy = y as f64
         + vertex(
-            buf[y_prev * w + x].re,
-            buf[y * w + x].re,
-            buf[y_next * w + x].re,
+            f64::from(real_out[y_prev * pw + x]),
+            f64::from(real_out[y * pw + x]),
+            f64::from(real_out[y_next * pw + x]),
         );
     let mut dx = x as f64
         + vertex(
-            buf[y * w + x_prev].re,
-            buf[y * w + x].re,
-            buf[y * w + x_next].re,
+            f64::from(real_out[y * pw + x_prev]),
+            f64::from(real_out[y * pw + x]),
+            f64::from(real_out[y * pw + x_next]),
         );
-    if dy > (h as f64) * 0.5 {
-        dy -= h as f64;
+    if dy > (ph as f64) * 0.5 {
+        dy -= ph as f64;
     }
-    if dx > (w as f64) * 0.5 {
-        dx -= w as f64;
+    if dx > (pw as f64) * 0.5 {
+        dx -= pw as f64;
     }
-    (best_val, dy, dx)
+    (f64::from(best_val), dy, dx)
 }
 
 // ============================================================================
-// Pure-Rust Safe 2D FFT (Radix-2 Cooley-Tukey + Bluestein for Arbitrary Sizes)
+// Pure-Rust Safe Power-of-2 Zero-Padded f32 2D Real FFT (Cooley-Tukey Radix-2)
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Complex {
-    re: f64,
-    im: f64,
+struct Complex32 {
+    re: f32,
+    im: f32,
 }
 
-impl Complex {
+impl Complex32 {
     #[inline]
-    const fn new(re: f64, im: f64) -> Self {
+    const fn new(re: f32, im: f32) -> Self {
         Self { re, im }
     }
 
@@ -954,52 +1000,61 @@ impl Complex {
 
     #[inline]
     fn mul(self, o: Self) -> Self {
-        Self::new(self.re * o.re - self.im * o.im, self.re * o.im + self.im * o.re)
+        Self::new(
+            self.re * o.re - self.im * o.im,
+            self.re * o.im + self.im * o.re,
+        )
     }
 
     #[inline]
     fn conj(self) -> Self {
         Self::new(self.re, -self.im)
     }
-
-    #[inline]
-    fn abs(self) -> f64 {
-        self.re.hypot(self.im)
-    }
 }
 
-struct Radix2Plan {
+struct Radix2PlanF32 {
     n: usize,
     bit_rev: Vec<usize>,
-    twiddles_fwd: Vec<Complex>,
-    twiddles_inv: Vec<Complex>,
+    /// Per-stage contiguous twiddles starting at stage `len = 8` (stages 2 and 4 are multiply-free).
+    stage_twiddles_fwd: Vec<Complex32>,
+    stage_twiddles_inv: Vec<Complex32>,
 }
 
-impl Radix2Plan {
+impl Radix2PlanF32 {
     fn new(n: usize) -> Self {
         debug_assert!(n.is_power_of_two());
         let bits = n.trailing_zeros();
         let bit_rev: Vec<usize> = (0..n)
-            .map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (usize::BITS - bits) })
+            .map(|i| {
+                if bits == 0 {
+                    0
+                } else {
+                    i.reverse_bits() >> (usize::BITS - bits)
+                }
+            })
             .collect();
-        let half = n / 2;
-        let mut twiddles_fwd = Vec::with_capacity(half);
-        let mut twiddles_inv = Vec::with_capacity(half);
-        for k in 0..half {
-            let angle = -2.0 * PI * (k as f64) / (n as f64);
-            let (s, c) = angle.sin_cos();
-            twiddles_fwd.push(Complex::new(c, s));
-            twiddles_inv.push(Complex::new(c, -s));
+        let mut stage_twiddles_fwd = Vec::with_capacity(n);
+        let mut stage_twiddles_inv = Vec::with_capacity(n);
+        let mut len = 8usize;
+        while len <= n {
+            let half = len / 2;
+            for k in 0..half {
+                let angle = -2.0 * PI * (k as f64) / (len as f64);
+                let (s, c) = angle.sin_cos();
+                stage_twiddles_fwd.push(Complex32::new(c as f32, s as f32));
+                stage_twiddles_inv.push(Complex32::new(c as f32, -s as f32));
+            }
+            len <<= 1;
         }
         Self {
             n,
             bit_rev,
-            twiddles_fwd,
-            twiddles_inv,
+            stage_twiddles_fwd,
+            stage_twiddles_inv,
         }
     }
 
-    fn execute(&self, data: &mut [Complex], inverse: bool) {
+    fn execute(&self, data: &mut [Complex32], inverse: bool) {
         let n = self.n;
         if n <= 1 {
             return;
@@ -1009,28 +1064,54 @@ impl Radix2Plan {
                 data.swap(i, rev);
             }
         }
+        // Stage len = 2 (twiddle = 1).
+        for chunk in data.chunks_exact_mut(2) {
+            let u = chunk[0];
+            let v = chunk[1];
+            chunk[0] = u.add(v);
+            chunk[1] = u.sub(v);
+        }
+        // Stage len = 4 (twiddles = 1, ±i).
+        if n >= 4 {
+            let sign = if inverse { 1.0_f32 } else { -1.0_f32 };
+            for chunk in data.chunks_exact_mut(4) {
+                let u0 = chunk[0];
+                let v0 = chunk[2];
+                let u1 = chunk[1];
+                let raw_v1 = chunk[3];
+                let v1 = Complex32::new(-sign * raw_v1.im, sign * raw_v1.re);
+                chunk[0] = u0.add(v0);
+                chunk[2] = u0.sub(v0);
+                chunk[1] = u1.add(v1);
+                chunk[3] = u1.sub(v1);
+            }
+        }
+        // Stages len = 8 ..= n with contiguous per-stage twiddles.
         let twiddles = if inverse {
-            &self.twiddles_inv
+            &self.stage_twiddles_inv
         } else {
-            &self.twiddles_fwd
+            &self.stage_twiddles_fwd
         };
-        let mut len = 2usize;
+        let mut tw_offset = 0usize;
+        let mut len = 8usize;
         while len <= n {
             let half = len / 2;
-            let step = n / len;
-            for start in (0..n).step_by(len) {
-                for k in 0..half {
-                    let w = twiddles[k * step];
-                    let u = data[start + k];
-                    let v = data[start + k + half].mul(w);
-                    data[start + k] = u.add(v);
-                    data[start + k + half] = u.sub(v);
+            let stage_tw = &twiddles[tw_offset..tw_offset + half];
+            for chunk in data.chunks_exact_mut(len) {
+                let (lo, hi) = chunk.split_at_mut(half);
+                for ((u_slot, v_slot), &w) in lo.iter_mut().zip(hi.iter_mut()).zip(stage_tw.iter())
+                {
+                    let u = *u_slot;
+                    let v = v_slot.mul(w);
+                    *u_slot = u.add(v);
+                    *v_slot = u.sub(v);
                 }
             }
+            tw_offset += half;
             len <<= 1;
         }
         if inverse {
-            let inv_n = 1.0 / (n as f64);
+            let inv_n = 1.0_f32 / (n as f32);
             for c in data.iter_mut() {
                 c.re *= inv_n;
                 c.im *= inv_n;
@@ -1039,140 +1120,158 @@ impl Radix2Plan {
     }
 }
 
-enum Fft1dPlan {
-    Radix2(Radix2Plan),
-    Bluestein {
-        n: usize,
-        m: usize,
-        rad2: Radix2Plan,
-        chirp: Vec<Complex>,
-        b_fft: Vec<Complex>,
-        scratch: Vec<Complex>,
-    },
+/// Reusable per-thread scratch buffers for [`Fft2dPlan`].
+struct Fft2dScratch {
+    row_buf: Vec<Complex32>,
+    /// Column-major half-spectrum `[half_w, col_stride]` where only `0..ph` per column is active.
+    spec: Vec<Complex32>,
+    /// Output spatial grid `[ph, pw]` for inverse real FFT.
+    real_out: Vec<f32>,
 }
 
-impl Fft1dPlan {
-    fn new(n: usize) -> Self {
-        if n.is_power_of_two() {
-            Self::Radix2(Radix2Plan::new(n))
-        } else {
-            let m = (2 * n - 1).next_power_of_two();
-            let rad2 = Radix2Plan::new(m);
-            let mut chirp = Vec::with_capacity(n);
-            for k in 0..n {
-                let kk = ((k as u64) * (k as u64)) % (2 * n as u64);
-                let angle = -PI * (kk as f64) / (n as f64);
-                let (s, c) = angle.sin_cos();
-                chirp.push(Complex::new(c, s));
-            }
-            let mut b = vec![Complex::default(); m];
-            b[0] = chirp[0].conj();
-            for k in 1..n {
-                let v = chirp[k].conj();
-                b[k] = v;
-                b[m - k] = v;
-            }
-            rad2.execute(&mut b, false);
-            Self::Bluestein {
-                n,
-                m,
-                rad2,
-                chirp,
-                b_fft: b,
-                scratch: vec![Complex::default(); m],
-            }
-        }
-    }
-
-    fn execute(&mut self, data: &mut [Complex], inverse: bool) {
-        match self {
-            Self::Radix2(plan) => plan.execute(data, inverse),
-            Self::Bluestein {
-                n,
-                m,
-                rad2,
-                chirp,
-                b_fft,
-                scratch,
-            } => {
-                let n = *n;
-                let m = *m;
-                if inverse {
-                    for c in data.iter_mut() {
-                        c.im = -c.im;
-                    }
-                }
-                for s in scratch.iter_mut() {
-                    *s = Complex::default();
-                }
-                for k in 0..n {
-                    scratch[k] = data[k].mul(chirp[k]);
-                }
-                rad2.execute(scratch, false);
-                for k in 0..m {
-                    scratch[k] = scratch[k].mul(b_fft[k]);
-                }
-                rad2.execute(scratch, true);
-                if inverse {
-                    let inv_n = 1.0 / (n as f64);
-                    for k in 0..n {
-                        let v = scratch[k].mul(chirp[k]).conj();
-                        data[k] = Complex::new(v.re * inv_n, v.im * inv_n);
-                    }
-                } else {
-                    for k in 0..n {
-                        data[k] = scratch[k].mul(chirp[k]);
-                    }
-                }
-            }
+impl Fft2dScratch {
+    fn new(plan: &Fft2dPlan) -> Self {
+        Self {
+            row_buf: vec![Complex32::default(); plan.pw],
+            spec: vec![Complex32::default(); plan.half_w * plan.col_stride],
+            real_out: vec![0.0_f32; plan.ph * plan.pw],
         }
     }
 }
 
+/// Immutable, `Sync` power-of-2 zero-padded `f32` 2D Real FFT plan (`rfft2` / `irfft2`).
+///
+/// Exploits 2-real-rows-per-complex-FFT packing, Hermitian half-spectrum columns (`pw/2 + 1`),
+/// skipped zero-padded forward rows (`h..ph`), and L1-conflict-free column stride (`ph + 4`).
 struct Fft2dPlan {
     h: usize,
     w: usize,
-    row_plan: Fft1dPlan,
-    col_plan: Fft1dPlan,
-    col_buf: Vec<Complex>,
+    ph: usize,
+    pw: usize,
+    half_w: usize,
+    col_stride: usize,
+    row_plan: Radix2PlanF32,
+    col_plan: Radix2PlanF32,
 }
 
 impl Fft2dPlan {
     fn new(h: usize, w: usize) -> Self {
+        let ph = h.next_power_of_two().max(2);
+        let pw = w.next_power_of_two().max(2);
+        let half_w = pw / 2 + 1;
+        // Pad column stride by +4 (32 bytes) to avoid 4 KiB L1 cache-set aliasing across columns.
+        let col_stride = ph + 4;
         Self {
             h,
             w,
-            row_plan: Fft1dPlan::new(w),
-            col_plan: Fft1dPlan::new(h),
-            col_buf: vec![Complex::default(); h],
+            ph,
+            pw,
+            half_w,
+            col_stride,
+            row_plan: Radix2PlanF32::new(pw),
+            col_plan: Radix2PlanF32::new(ph),
         }
     }
 
-    fn forward_real(&mut self, input: &[f32]) -> Vec<Complex> {
-        let mut buf: Vec<Complex> = input
-            .iter()
-            .map(|&v| Complex::new(f64::from(v), 0.0))
-            .collect();
-        self.transform_in_place(&mut buf, false);
-        buf
+    fn forward_real(&self, input: &[f32], scratch: &mut Fft2dScratch) -> Vec<Complex32> {
+        self.forward_real_into(input, scratch);
+        scratch.spec.clone()
     }
 
-    fn inverse_in_place(&mut self, buf: &mut [Complex]) {
-        self.transform_in_place(buf, true);
-    }
+    fn forward_real_into(&self, input: &[f32], scratch: &mut Fft2dScratch) {
+        let (h, w, ph, pw, half_w, col_stride) =
+            (self.h, self.w, self.ph, self.pw, self.half_w, self.col_stride);
+        scratch.spec.fill(Complex32::default());
 
-    fn transform_in_place(&mut self, buf: &mut [Complex], inverse: bool) {
-        let (h, w) = (self.h, self.w);
-        for y in 0..h {
-            self.row_plan.execute(&mut buf[y * w..(y + 1) * w], inverse);
-        }
-        for x in 0..w {
-            for y in 0..h {
-                self.col_buf[y] = buf[y * w + x];
+        // 1. Pack 2 real rows per complex 1D FFT; rows `h..ph` are zero and skipped!
+        let mut y = 0usize;
+        while y < h {
+            let has_second = y + 1 < h;
+            let row0 = &input[y * w..(y + 1) * w];
+            if has_second {
+                let row1 = &input[(y + 1) * w..(y + 2) * w];
+                for x in 0..w {
+                    scratch.row_buf[x] = Complex32::new(row0[x], row1[x]);
+                }
+            } else {
+                for x in 0..w {
+                    scratch.row_buf[x] = Complex32::new(row0[x], 0.0);
+                }
             }
-            self.col_plan.execute(&mut self.col_buf, inverse);
-            for y in 0..h {
-                buf[y * w + x] = self.col_buf[y];
+            for slot in &mut scratch.row_buf[w..pw] {
+                *slot = Complex32::default();
+            }
+            self.row_plan.execute(&mut scratch.row_buf, false);
+
+            // Unpack Hermitian spectra X0[0..=pw/2] and X1[0..=pw/2] into column-major `spec`.
+            let z0 = scratch.row_buf[0];
+            scratch.spec[y] = Complex32::new(z0.re, 0.0);
+            if has_second {
+                scratch.spec[y + 1] = Complex32::new(z0.im, 0.0);
+            }
+            let half = pw / 2;
+            let z_mid = scratch.row_buf[half];
+            scratch.spec[half * col_stride + y] = Complex32::new(z_mid.re, 0.0);
+            if has_second {
+                scratch.spec[half * col_stride + y + 1] = Complex32::new(z_mid.im, 0.0);
+            }
+            for u in 1..half {
+                let zu = scratch.row_buf[u];
+                let zn = scratch.row_buf[pw - u];
+                let col_base = u * col_stride;
+                scratch.spec[col_base + y] =
+                    Complex32::new(0.5 * (zu.re + zn.re), 0.5 * (zu.im - zn.im));
+                if has_second {
+                    scratch.spec[col_base + y + 1] =
+                        Complex32::new(0.5 * (zu.im + zn.im), 0.5 * (zn.re - zu.re));
+                }
+            }
+            y += 2;
+        }
+
+        // 2. Contiguous in-place column FFTs across only `0..=pw/2` (`half_w` columns).
+        for u in 0..half_w {
+            let col_base = u * col_stride;
+            self.col_plan
+                .execute(&mut scratch.spec[col_base..col_base + ph], false);
+        }
+    }
+
+    fn inverse_to_real(&self, scratch: &mut Fft2dScratch) {
+        let (ph, pw, half_w, col_stride) = (self.ph, self.pw, self.half_w, self.col_stride);
+        let half = pw / 2;
+
+        // 1. Contiguous in-place inverse column FFTs across `0..=pw/2`.
+        for u in 0..half_w {
+            let col_base = u * col_stride;
+            self.col_plan
+                .execute(&mut scratch.spec[col_base..col_base + ph], true);
+        }
+
+        // 2. Pack 2 Hermitian-symmetric rows into one complex IFFT (`ph` is power-of-2 >= 2, always even).
+        for y in (0..ph).step_by(2) {
+            let r0_dc = scratch.spec[y];
+            let r1_dc = scratch.spec[y + 1];
+            scratch.row_buf[0] = Complex32::new(r0_dc.re - r1_dc.im, r0_dc.im + r1_dc.re);
+            let r0_nyq = scratch.spec[half * col_stride + y];
+            let r1_nyq = scratch.spec[half * col_stride + y + 1];
+            scratch.row_buf[half] = Complex32::new(r0_nyq.re - r1_nyq.im, r0_nyq.im + r1_nyq.re);
+            for u in 1..half {
+                let col_base = u * col_stride;
+                let r0 = scratch.spec[col_base + y];
+                let r1 = scratch.spec[col_base + y + 1];
+                scratch.row_buf[u] = Complex32::new(r0.re - r1.im, r0.im + r1.re);
+                scratch.row_buf[pw - u] = Complex32::new(r0.re + r1.im, -r0.im + r1.re);
+            }
+            self.row_plan.execute(&mut scratch.row_buf, true);
+
+            let out_row0 = &mut scratch.real_out[y * pw..(y + 1) * pw];
+            for (dst, c) in out_row0.iter_mut().zip(scratch.row_buf.iter()) {
+                *dst = c.re;
+            }
+            let out_row1 = &mut scratch.real_out[(y + 1) * pw..(y + 2) * pw];
+            for (dst, c) in out_row1.iter_mut().zip(scratch.row_buf.iter()) {
+                *dst = c.im;
             }
         }
     }
@@ -1240,14 +1339,34 @@ mod tests {
                     b[y * w + x] = a[((y + h - 2) % h) * w + ((x + w - 3) % w)];
                 }
             }
-            let mut plan = Fft2dPlan::new(h, w);
-            let fft_a = plan.forward_real(&a);
-            let mut rt = fft_a.clone();
-            plan.inverse_in_place(&mut rt);
-            for (orig, rec) in a.iter().zip(rt.iter()) {
-                assert!((f64::from(*orig) - rec.re).abs() < 1e-5);
+            let plan = Fft2dPlan::new(h, w);
+            let mut scratch = Fft2dScratch::new(&plan);
+            let fft_a = plan.forward_real(&a, &mut scratch);
+            scratch.spec.copy_from_slice(&fft_a);
+            plan.inverse_to_real(&mut scratch);
+            for y in 0..h {
+                for x in 0..w {
+                    let orig = a[y * w + x];
+                    let rec = scratch.real_out[y * plan.pw + x];
+                    assert!(
+                        (orig - rec).abs() < 1e-5,
+                        "{h}x{w} ({y},{x}): orig={orig} rec={rec}"
+                    );
+                }
             }
-            let (_peak, dy, dx) = phase_correlate(&mut plan, &fft_a, &b, h, w);
+            // Verify zero-padded region outside [0..h, 0..w) reconstructs back to 0.
+            for y in 0..plan.ph {
+                for x in 0..plan.pw {
+                    if y >= h || x >= w {
+                        let rec = scratch.real_out[y * plan.pw + x];
+                        assert!(
+                            rec.abs() < 1e-5,
+                            "{h}x{w} pad ({y},{x}): rec={rec}"
+                        );
+                    }
+                }
+            }
+            let (_peak, dy, dx) = phase_correlate(&plan, &mut scratch, &fft_a, &b);
             // Remember sign convention: b[x] = a[x - d] => dx == -d, dy == -d.
             assert!((dx - (-3.0)).abs() < 0.15, "{h}x{w}: dx={dx}");
             assert!((dy - (-2.0)).abs() < 0.15, "{h}x{w}: dy={dy}");
@@ -1426,5 +1545,342 @@ mod tests {
             kept.shift
         );
         assert!(kept.fraction > 0.85, "aligned identical image should keep >85%, got {}", kept.fraction);
+    }
+
+    // Reference f64 Bluestein 2D FFT (original pre-optimization implementation) for exact parity tests.
+    #[derive(Clone, Copy, Default)]
+    struct RefComplex {
+        re: f64,
+        im: f64,
+    }
+
+    impl RefComplex {
+        fn new(re: f64, im: f64) -> Self {
+            Self { re, im }
+        }
+        fn add(self, o: Self) -> Self {
+            Self::new(self.re + o.re, self.im + o.im)
+        }
+        fn sub(self, o: Self) -> Self {
+            Self::new(self.re - o.re, self.im - o.im)
+        }
+        fn mul(self, o: Self) -> Self {
+            Self::new(self.re * o.re - self.im * o.im, self.re * o.im + self.im * o.re)
+        }
+        fn conj(self) -> Self {
+            Self::new(self.re, -self.im)
+        }
+        fn abs(self) -> f64 {
+            self.re.hypot(self.im)
+        }
+    }
+
+    struct RefRadix2 {
+        n: usize,
+        bit_rev: Vec<usize>,
+        tw_fwd: Vec<RefComplex>,
+        tw_inv: Vec<RefComplex>,
+    }
+
+    impl RefRadix2 {
+        fn new(n: usize) -> Self {
+            let bits = n.trailing_zeros();
+            let bit_rev = (0..n)
+                .map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (usize::BITS - bits) })
+                .collect();
+            let half = n / 2;
+            let mut tw_fwd = Vec::with_capacity(half);
+            let mut tw_inv = Vec::with_capacity(half);
+            for k in 0..half {
+                let (s, c) = (-2.0 * PI * (k as f64) / (n as f64)).sin_cos();
+                tw_fwd.push(RefComplex::new(c, s));
+                tw_inv.push(RefComplex::new(c, -s));
+            }
+            Self {
+                n,
+                bit_rev,
+                tw_fwd,
+                tw_inv,
+            }
+        }
+
+        fn execute(&self, data: &mut [RefComplex], inverse: bool) {
+            let n = self.n;
+            if n <= 1 {
+                return;
+            }
+            for (i, &rev) in self.bit_rev.iter().enumerate() {
+                if i < rev {
+                    data.swap(i, rev);
+                }
+            }
+            let tw = if inverse { &self.tw_inv } else { &self.tw_fwd };
+            let mut len = 2usize;
+            while len <= n {
+                let half = len / 2;
+                let step = n / len;
+                for start in (0..n).step_by(len) {
+                    for k in 0..half {
+                        let u = data[start + k];
+                        let v = data[start + k + half].mul(tw[k * step]);
+                        data[start + k] = u.add(v);
+                        data[start + k + half] = u.sub(v);
+                    }
+                }
+                len <<= 1;
+            }
+            if inverse {
+                let inv_n = 1.0 / (n as f64);
+                for c in data.iter_mut() {
+                    c.re *= inv_n;
+                    c.im *= inv_n;
+                }
+            }
+        }
+    }
+
+    struct RefFft1d {
+        n: usize,
+        rad2: RefRadix2,
+        bluestein: Option<(usize, Vec<RefComplex>, Vec<RefComplex>, Vec<RefComplex>)>,
+    }
+
+    impl RefFft1d {
+        fn new(n: usize) -> Self {
+            if n.is_power_of_two() {
+                Self {
+                    n,
+                    rad2: RefRadix2::new(n),
+                    bluestein: None,
+                }
+            } else {
+                let m = (2 * n - 1).next_power_of_two();
+                let rad2 = RefRadix2::new(m);
+                let mut chirp = Vec::with_capacity(n);
+                for k in 0..n {
+                    let kk = ((k as u64) * (k as u64)) % (2 * n as u64);
+                    let (s, c) = (-PI * (kk as f64) / (n as f64)).sin_cos();
+                    chirp.push(RefComplex::new(c, s));
+                }
+                let mut b = vec![RefComplex::default(); m];
+                b[0] = chirp[0].conj();
+                for k in 1..n {
+                    let v = chirp[k].conj();
+                    b[k] = v;
+                    b[m - k] = v;
+                }
+                rad2.execute(&mut b, false);
+                Self {
+                    n,
+                    rad2,
+                    bluestein: Some((m, chirp, b, vec![RefComplex::default(); m])),
+                }
+            }
+        }
+
+        fn execute(&mut self, data: &mut [RefComplex], inverse: bool) {
+            if let Some((m, chirp, b_fft, scratch)) = self.bluestein.as_mut() {
+                let n = self.n;
+                let m = *m;
+                if inverse {
+                    for c in data.iter_mut() {
+                        c.im = -c.im;
+                    }
+                }
+                scratch.fill(RefComplex::default());
+                for k in 0..n {
+                    scratch[k] = data[k].mul(chirp[k]);
+                }
+                self.rad2.execute(scratch, false);
+                for k in 0..m {
+                    scratch[k] = scratch[k].mul(b_fft[k]);
+                }
+                self.rad2.execute(scratch, true);
+                if inverse {
+                    let inv_n = 1.0 / (n as f64);
+                    for k in 0..n {
+                        let v = scratch[k].mul(chirp[k]).conj();
+                        data[k] = RefComplex::new(v.re * inv_n, v.im * inv_n);
+                    }
+                } else {
+                    for k in 0..n {
+                        data[k] = scratch[k].mul(chirp[k]);
+                    }
+                }
+            } else {
+                self.rad2.execute(data, inverse);
+            }
+        }
+    }
+
+    fn ref_fft2d_forward(input: &[f32], h: usize, w: usize) -> Vec<RefComplex> {
+        let mut row_plan = RefFft1d::new(w);
+        let mut col_plan = RefFft1d::new(h);
+        let mut buf: Vec<RefComplex> = input
+            .iter()
+            .map(|&v| RefComplex::new(f64::from(v), 0.0))
+            .collect();
+        for y in 0..h {
+            row_plan.execute(&mut buf[y * w..(y + 1) * w], false);
+        }
+        let mut col = vec![RefComplex::default(); h];
+        for x in 0..w {
+            for y in 0..h {
+                col[y] = buf[y * w + x];
+            }
+            col_plan.execute(&mut col, false);
+            for y in 0..h {
+                buf[y * w + x] = col[y];
+            }
+        }
+        buf
+    }
+
+    fn ref_phase_correlate_f64(a: &[f32], b: &[f32], h: usize, w: usize) -> (f64, f64, f64) {
+        let fft_a = ref_fft2d_forward(a, h, w);
+        let mut buf = ref_fft2d_forward(b, h, w);
+        for (slot, &av) in buf.iter_mut().zip(fft_a.iter()) {
+            let cross = av.mul(slot.conj());
+            let mag = cross.abs().max(1e-9);
+            *slot = RefComplex::new(cross.re / mag, cross.im / mag);
+        }
+        let mut row_plan = RefFft1d::new(w);
+        let mut col_plan = RefFft1d::new(h);
+        for y in 0..h {
+            row_plan.execute(&mut buf[y * w..(y + 1) * w], true);
+        }
+        let mut col = vec![RefComplex::default(); h];
+        for x in 0..w {
+            for y in 0..h {
+                col[y] = buf[y * w + x];
+            }
+            col_plan.execute(&mut col, true);
+            for y in 0..h {
+                buf[y * w + x] = col[y];
+            }
+        }
+        let mut best_idx = 0usize;
+        let mut best_val = f64::NEG_INFINITY;
+        for (idx, c) in buf.iter().enumerate() {
+            if c.re > best_val {
+                best_val = c.re;
+                best_idx = idx;
+            }
+        }
+        let y = best_idx / w;
+        let x = best_idx % w;
+        let vertex = |before: f64, at: f64, after: f64| -> f64 {
+            let bend = before - 2.0 * at + after;
+            if bend >= 0.0 {
+                0.0
+            } else {
+                0.5 * (before - after) / bend
+            }
+        };
+        let mut dy = y as f64
+            + vertex(
+                buf[((y + h - 1) % h) * w + x].re,
+                buf[y * w + x].re,
+                buf[((y + 1) % h) * w + x].re,
+            );
+        let mut dx = x as f64
+            + vertex(
+                buf[y * w + (x + w - 1) % w].re,
+                buf[y * w + x].re,
+                buf[y * w + (x + 1) % w].re,
+            );
+        if dy > (h as f64) * 0.5 {
+            dy -= h as f64;
+        }
+        if dx > (w as f64) * 0.5 {
+            dx -= w as f64;
+        }
+        (best_val, dy, dx)
+    }
+
+    #[test]
+    fn fast_pow2_f32_rfft2_matches_reference_f64_bluestein_parity() {
+        // 1. Exact spectral + inverse parity on power-of-2 shapes (<1e-4 max abs diff!).
+        for (h, w) in [(32usize, 32usize), (64usize, 64usize), (32usize, 64usize)] {
+            let pic = synthetic_textured_picture(w, h);
+            let rgb = composite_over_white_chw(&pic);
+            let gray = mean_rgb_gray(&rgb, h, w);
+            let hann_h = hann_window_periodic(h);
+            let hann_w = hann_window_periodic(w);
+            let a = edge_map(&gray, h, w, true, &hann_h, &hann_w);
+            let shifted = warp_chw(
+                &gray,
+                1,
+                h,
+                w,
+                1.0,
+                1.0,
+                -4.0 / w as f64,
+                3.0 / h as f64,
+                WarpMode::Bilinear,
+            );
+            let b = edge_map(&shifted, h, w, true, &hann_h, &hann_w);
+
+            // Check complex spectrum parity against f64 reference across all half-spectrum bins.
+            let ref_spec = ref_fft2d_forward(&a, h, w);
+            let plan = Fft2dPlan::new(h, w);
+            let mut scratch = Fft2dScratch::new(&plan);
+            let fast_spec = plan.forward_real(&a, &mut scratch);
+            let mut max_spec_diff = 0.0_f64;
+            for u in 0..plan.half_w {
+                for v in 0..h {
+                    let r = ref_spec[v * w + u];
+                    let f = fast_spec[u * plan.col_stride + v];
+                    max_spec_diff = max_spec_diff
+                        .max((r.re - f64::from(f.re)).abs())
+                        .max((r.im - f64::from(f.im)).abs());
+                }
+            }
+            assert!(
+                max_spec_diff < 1e-4,
+                "pow2 {h}x{w} spectrum max_abs_diff={max_spec_diff} >= 1e-4"
+            );
+
+            // Check phase-correlation shift parity against f64 reference (<1e-4 px!).
+            let (_ref_p, ref_dy, ref_dx) = ref_phase_correlate_f64(&a, &b, h, w);
+            let (_fast_p, fast_dy, fast_dx) = phase_correlate(&plan, &mut scratch, &fast_spec, &b);
+            assert!(
+                (ref_dy - fast_dy).abs() < 1e-4 && (ref_dx - fast_dx).abs() < 1e-4,
+                "pow2 {h}x{w}: ref=({ref_dy},{ref_dx}) vs fast=({fast_dy},{fast_dx})"
+            );
+        }
+
+        // 2. Non-power-of-2 shapes (including 896x1184's 3:4 aspect ratio e.g. 97x128 & 48x64):
+        //    Hann-windowed edge phase correlation recovers matching shifts without wraparound artifacts.
+        for (h, w) in [(48usize, 64usize), (97usize, 128usize)] {
+            let pic = synthetic_textured_picture(w, h);
+            let rgb = composite_over_white_chw(&pic);
+            let gray = mean_rgb_gray(&rgb, h, w);
+            let hann_h = hann_window_periodic(h);
+            let hann_w = hann_window_periodic(w);
+            let a = edge_map(&gray, h, w, true, &hann_h, &hann_w);
+            let shifted = warp_chw(
+                &gray,
+                1,
+                h,
+                w,
+                1.0,
+                1.0,
+                -5.0 / w as f64,
+                4.0 / h as f64,
+                WarpMode::Bilinear,
+            );
+            let b = edge_map(&shifted, h, w, true, &hann_h, &hann_w);
+
+            let (_ref_p, ref_dy, ref_dx) = ref_phase_correlate_f64(&a, &b, h, w);
+            let plan = Fft2dPlan::new(h, w);
+            let mut scratch = Fft2dScratch::new(&plan);
+            let fft_a = plan.forward_real(&a, &mut scratch);
+            let (_fast_p, fast_dy, fast_dx) = phase_correlate(&plan, &mut scratch, &fft_a, &b);
+            assert!(
+                (ref_dy - fast_dy).abs() < 0.05 && (ref_dx - fast_dx).abs() < 0.05,
+                "non-pow2 {h}x{w}: ref=({ref_dy:.4},{ref_dx:.4}) vs fast=({fast_dy:.4},{fast_dx:.4})"
+            );
+        }
     }
 }

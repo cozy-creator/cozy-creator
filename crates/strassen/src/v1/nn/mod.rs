@@ -40,7 +40,8 @@ pub use ops::{
     mul, mul_spatial_gate_nchw, pad_1d_replicate, pixel_shuffle_2d, pixel_unshuffle_2d,
     row_softmax_in_place, scale_in_place, scale_softmax_rows_in_place_f32, sigmoid_mul, silu, situ,
     situ_split, snake_beta, snake1d, swiglu, swiglu_split, tiled_single_head_sdpa_bf16, to_dtype,
-    to_layout, unary, upsample_nearest_2d, window_attention, window_partition_shift,
+    to_layout, unary, upsample_nearest_2d, upsample_nearest_2d_hw, window_attention,
+    window_partition_shift,
     window_unpartition_unshift,
 };
 pub use rope::{RopeLayout, RopeTable};

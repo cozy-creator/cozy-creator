@@ -458,9 +458,14 @@ impl Conv2d {
 
         if dtype == DType::F32 {
             if is_nhwc {
-                return Err(Error::Unsupported(
-                    "CUDA strict-FP32 Conv2d currently requires NCHW layout".into(),
-                ));
+                ctx.scope(|s| {
+                    let x_nchw =
+                        contiguous(s, &x.permute(&[0, 3, 1, 2])?)?.with_layout(Layout::Nchw);
+                    let y_nchw = self.forward(s, &x_nchw)?;
+                    let y_nhwc = contiguous(s, &y_nchw.permute(&[0, 2, 3, 1])?)?;
+                    copy_into(s, &y_nhwc, &mut out.clone())
+                })?;
+                return Ok(out.clone());
             }
             if self.weight.dtype != DType::F32 || out.dtype() != DType::F32 {
                 return Err(Error::Config(format!(
@@ -512,55 +517,30 @@ impl Conv2d {
         }
 
         if is_nhwc {
-            let x_view = TensorView::new(x_va, DType::Bf16, vec![n, h_in, w_in, c_in])?;
-            let y_view =
-                TensorView::new(out_va, DType::Bf16, vec![n, h_out, w_out, cfg.out_channels])?;
-            if self.weight.as_tensor().layout() == Layout::Nhwc {
-                let w_view = TensorView::new(
-                    w_va,
-                    DType::Bf16,
-                    vec![cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
-                )?;
-                gpu_ops::conv2d_cudnn_nhwc_bf16(
-                    cuda.ops(),
-                    &x_view,
-                    &w_view,
-                    &y_view,
-                    (cfg.stride.0 as i32, cfg.stride.1 as i32),
-                    (cfg.padding.0 as i32, cfg.padding.1 as i32),
-                    (cfg.dilation.0 as i32, cfg.dilation.1 as i32),
-                    cuda.cublas_workspace(),
-                    cuda.compute_stream(),
-                )?;
-            } else {
-                // Weights are stored OIHW [C_out, C_in, kH, kW]; transpose to OHWI
-                // [C_out, kH, kW, C_in] in temporary scratch before cuDNN NHWC conv.
-                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-                    Error::Kernel(
-                        "CUDA Conv2d NHWC with OIHW weights requires strassen_conv_vae nchw_to_nhwc_bf16"
-                            .into(),
-                    )
-                })?;
-                ctx.scope(|s| {
-                    let w_ohwi = s
-                        .alloc(
-                            [cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
-                            DType::Bf16,
-                        )?
-                        .with_layout(Layout::Nhwc);
-                    let w_ohwi_va = cuda.resolve_va(&w_ohwi)?;
-                    conv_ops.nchw_to_nhwc_bf16(
-                        w_va,
-                        w_ohwi_va,
-                        cfg.out_channels,
-                        c_in,
-                        cfg.kernel.0 * cfg.kernel.1,
-                        cuda.compute_stream(),
-                    )?;
+            // Native cuDNN 9 NHWC Tensor Core path.
+            // Note: 1x1 OIHW [C_out, C_in, 1, 1] and OHWI [C_out, 1, 1, C_in] are identical in
+            // memory, so 1x1 weights require zero scratch allocation or transpose.
+            // For kH x kW > 1x1 OIHW weights, scratch allocation inside `ctx.scope` can grow and
+            // relocate the CUDA scratch slab, so ALL VAs (`x`, `w`, `out`) MUST be resolved
+            // strictly AFTER `s.alloc`!
+            let weight_is_ohwi =
+                self.weight.as_tensor().layout() == Layout::Nhwc || cfg.kernel == (1, 1);
+            let mut cudnn_ok = false;
+            if cuda.ops().cudnn_conv2d_available() {
+                let cudnn_res = if weight_is_ohwi {
+                    let x_cur_va = cuda.resolve_va(x)?;
+                    let w_cur_va = cuda.resolve_va(self.weight.as_tensor())?;
+                    let out_cur_va = cuda.resolve_va(out)?;
+                    let x_view = TensorView::new(x_cur_va, DType::Bf16, vec![n, h_in, w_in, c_in])?;
                     let w_view = TensorView::new(
-                        w_ohwi_va,
+                        w_cur_va,
                         DType::Bf16,
                         vec![cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                    )?;
+                    let y_view = TensorView::new(
+                        out_cur_va,
+                        DType::Bf16,
+                        vec![n, h_out, w_out, cfg.out_channels],
                     )?;
                     gpu_ops::conv2d_cudnn_nhwc_bf16(
                         cuda.ops(),
@@ -573,17 +553,108 @@ impl Conv2d {
                         cuda.cublas_workspace(),
                         cuda.compute_stream(),
                     )
-                })?;
+                } else if let Some(conv_ops) = cuda.conv_vae_ops() {
+                    ctx.scope(|s| {
+                        let w_ohwi = s
+                            .alloc(
+                                [cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                                DType::Bf16,
+                            )?
+                            .with_layout(Layout::Nhwc);
+                        // Resolve all scratch/weight VAs strictly AFTER `w_ohwi` allocation.
+                        let x_cur_va = cuda.resolve_va(x)?;
+                        let w_cur_va = cuda.resolve_va(self.weight.as_tensor())?;
+                        let w_ohwi_va = cuda.resolve_va(&w_ohwi)?;
+                        let out_cur_va = cuda.resolve_va(out)?;
+                        conv_ops.nchw_to_nhwc_bf16(
+                            w_cur_va,
+                            w_ohwi_va,
+                            cfg.out_channels,
+                            c_in,
+                            cfg.kernel.0 * cfg.kernel.1,
+                            cuda.compute_stream(),
+                        )?;
+                        let x_view =
+                            TensorView::new(x_cur_va, DType::Bf16, vec![n, h_in, w_in, c_in])?;
+                        let w_view = TensorView::new(
+                            w_ohwi_va,
+                            DType::Bf16,
+                            vec![cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                        )?;
+                        let y_view = TensorView::new(
+                            out_cur_va,
+                            DType::Bf16,
+                            vec![n, h_out, w_out, cfg.out_channels],
+                        )?;
+                        gpu_ops::conv2d_cudnn_nhwc_bf16(
+                            cuda.ops(),
+                            &x_view,
+                            &w_view,
+                            &y_view,
+                            (cfg.stride.0 as i32, cfg.stride.1 as i32),
+                            (cfg.padding.0 as i32, cfg.padding.1 as i32),
+                            (cfg.dilation.0 as i32, cfg.dilation.1 as i32),
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )
+                    })
+                } else {
+                    Err(Error::Kernel(
+                        "CUDA Conv2d NHWC with OIHW weights requires strassen_conv_vae nchw_to_nhwc_bf16"
+                            .into(),
+                    ))
+                };
+                match cudnn_res {
+                    Ok(()) => cudnn_ok = true,
+                    Err(_) if cuda.conv_vae_ops().is_some() => {}
+                    Err(err) => return Err(err),
+                }
             }
-            if let Some(b_va) = bias_va {
-                cuda.ops().add_bias_bf16(
-                    out_va,
-                    b_va,
-                    (n * h_out * w_out) as i64,
-                    cfg.out_channels as i32,
+            if cudnn_ok {
+                if let Some(ref b) = self.bias {
+                    // Re-resolve `out` VA strictly AFTER `ctx.scope` in case scratch grew.
+                    let out_cur_va = cuda.resolve_va(out)?;
+                    let b_cur_va = cuda.resolve_va(b.as_tensor())?;
+                    cuda.ops().add_bias_bf16(
+                        out_cur_va,
+                        b_cur_va,
+                        (n * h_out * w_out) as i64,
+                        cfg.out_channels as i32,
+                        cuda.compute_stream(),
+                    )?;
+                }
+                return Ok(out.clone());
+            }
+
+            // Safe fallback when cuDNN NHWC is unavailable or declines a shape: run NCHW path
+            // (`conv2d_bf16` with im2col + cuBLASLt fallback) and transpose back to NHWC.
+            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                Error::Kernel(
+                    "CUDA Conv2d NHWC fallback requires strassen_conv_vae bundle".into(),
+                )
+            })?;
+            ctx.scope(|s| {
+                let x_nchw = s
+                    .alloc([n, c_in, h_in, w_in], DType::Bf16)?
+                    .with_layout(Layout::Nchw);
+                conv_ops.nhwc_to_nchw_bf16(
+                    cuda.resolve_va(x)?,
+                    cuda.resolve_va(&x_nchw)?,
+                    n,
+                    c_in,
+                    h_in * w_in,
                     cuda.compute_stream(),
                 )?;
-            }
+                let y_nchw = self.forward(s, &x_nchw)?;
+                conv_ops.nchw_to_nhwc_bf16(
+                    cuda.resolve_va(&y_nchw)?,
+                    cuda.resolve_va(out)?,
+                    n,
+                    cfg.out_channels,
+                    h_out * w_out,
+                    cuda.compute_stream(),
+                )
+            })?;
             return Ok(out.clone());
         }
 
@@ -1025,10 +1096,117 @@ impl Conv3d {
                 });
             }
             if is_ndhwc {
-                return Err(Error::Unsupported(format!(
-                    "CUDA dense Conv3d for {:?} requires NCDHW layout (got Layout::Nhwc; use quantized conv8_3d for NDHWC)",
-                    self.weight.key
-                )));
+                // Native NDHWC dense 3D convolution on CUDA.
+                // Fast path: lone-frame single-tap BF16 (`T_in == 1 && T_out == 1 && taps.len() == 1`,
+                // e.g. `AutoencoderKLQwenImage` / `krea-2` causal 3D VAE decoder): extracts ONLY the
+                // single active temporal kernel slice and executes cuDNN 9 NHWC Tensor Core 2D conv
+                // directly with ZERO activation transposes and ZERO FP32 accumulator overhead!
+                let x_c = contiguous(ctx, x)?;
+                let out = ctx
+                    .alloc([n, t_out, h_out, w_out, c_out], x_c.dtype())?
+                    .with_layout(Layout::Nhwc);
+                if out.numel() == 0 {
+                    return Ok(out);
+                }
+                let (kt, kh, kw) = cfg.kernel;
+                let taps = plan_temporal_unroll_taps(t_in, t_out, kt, cfg.stride.0, pt_l);
+                if x_c.dtype() == DType::Bf16
+                    && self.weight.dtype == DType::Bf16
+                    && self.bias.as_ref().is_none_or(|b| b.dtype == DType::Bf16)
+                    && t_in == 1
+                    && t_out == 1
+                    && taps.len() == 1
+                    && taps[0].count == 1
+                    && taps[0].it_start == 0
+                    && taps[0].ot_start == 0
+                    && self.weight.as_tensor().ndim() == 5
+                    && self.weight.as_tensor().is_contiguous()
+                    && cuda.ops().cudnn_conv2d_available()
+                    && (kh == 1 && kw == 1 || cuda.conv_vae_ops().is_some())
+                {
+                    let dt = taps[0].dt;
+                    let cudnn_res = ctx.scope(|s| {
+                        let w_2d = if kt == 1 {
+                            self.weight.as_tensor().view([c_out, c_in, kh, kw])?
+                        } else {
+                            contiguous(s, &self.weight.as_tensor().narrow(2, dt, 1)?)?
+                                .view([c_out, c_in, kh, kw])?
+                        };
+                        let w_ohwi = if kh == 1 && kw == 1 {
+                            // 1x1 OIHW [c_out, c_in, 1, 1] and OHWI [c_out, 1, 1, c_in] are identical.
+                            w_2d
+                        } else {
+                            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                                Error::Kernel(
+                                    "CUDA NDHWC Conv3d requires strassen_conv_vae nchw_to_nhwc_bf16"
+                                        .into(),
+                                )
+                            })?;
+                            let buf = s
+                                .alloc([c_out, kh, kw, c_in], DType::Bf16)?
+                                .with_layout(Layout::Nhwc);
+                            conv_ops.nchw_to_nhwc_bf16(
+                                cuda.resolve_va(&w_2d)?,
+                                cuda.resolve_va(&buf)?,
+                                c_out,
+                                c_in,
+                                kh * kw,
+                                cuda.compute_stream(),
+                            )?;
+                            buf
+                        };
+                        // Resolve all scratch VAs strictly AFTER all `s.alloc` calls!
+                        let x_view = TensorView::new(
+                            cuda.resolve_va(&x_c)?,
+                            DType::Bf16,
+                            vec![n, h_in, w_in, c_in],
+                        )?;
+                        let w_view = TensorView::new(
+                            cuda.resolve_va(&w_ohwi)?,
+                            DType::Bf16,
+                            vec![c_out, kh, kw, c_in],
+                        )?;
+                        let y_view = TensorView::new(
+                            cuda.resolve_va(&out)?,
+                            DType::Bf16,
+                            vec![n, h_out, w_out, c_out],
+                        )?;
+                        gpu_ops::conv2d_cudnn_nhwc_bf16(
+                            cuda.ops(),
+                            &x_view,
+                            &w_view,
+                            &y_view,
+                            (cfg.stride.1 as i32, cfg.stride.2 as i32),
+                            (ph as i32, pw as i32),
+                            (1, 1),
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )
+                    });
+                    if cudnn_res.is_ok() {
+                        if let Some(ref b) = self.bias {
+                            cuda.ops().add_bias_bf16(
+                                cuda.resolve_va(&out)?,
+                                cuda.resolve_va(b.as_tensor())?,
+                                (n * h_out * w_out) as i64,
+                                c_out as i32,
+                                cuda.compute_stream(),
+                            )?;
+                        }
+                        return Ok(out);
+                    }
+                }
+
+                // General NDHWC fallback (multi-frame, F32, or cuDNN declined shape): permute to
+                // NCDHW, run existing dense Conv3d path, and permute back to NDHWC.
+                ctx.scope(|s| {
+                    let x_ncdhw = contiguous(s, &x_c.permute(&[0, 4, 1, 2, 3])?)?
+                        .with_layout(Layout::Contiguous);
+                    let y_ncdhw = self.forward_with_padding(s, &x_ncdhw, padding)?;
+                    let y_ndhwc = contiguous(s, &y_ncdhw.permute(&[0, 2, 3, 4, 1])?)?;
+                    copy_into(s, &y_ndhwc, &mut out.clone())
+                })?;
+                return Ok(out);
             }
             let x_c = contiguous(ctx, x)?;
             let out = ctx.alloc([n, c_out, t_out, h_out, w_out], x_c.dtype())?;

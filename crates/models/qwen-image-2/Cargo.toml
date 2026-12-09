@@ -22,6 +22,7 @@ cuda = ["strassen/cuda", "strassen-components/cuda"]
 
 [dependencies]
 clap.workspace = true
+rayon = "1.12.0"
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true
