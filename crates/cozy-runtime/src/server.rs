@@ -49,7 +49,9 @@ use crate::ltx25_app::{
 };
 use crate::media_io::ImageFormat;
 use crate::minimax_h3_app::{
-    MinimaxH3Request, run_minimax_h3_synthetic_pipeline, write_minimax_h3_spool_outputs,
+    MinimaxH3Request, MinimaxH3UpscaleRequest, is_minimax_h3_upscale_entrypoint,
+    run_minimax_h3_synthetic_pipeline, run_minimax_h3_upscale_synthetic_pipeline,
+    write_minimax_h3_spool_outputs,
 };
 use crate::minimax_h3_image_app::MinimaxH3ImageRequest;
 use crate::moss_image_app::MossImageRequestExtras;
@@ -185,6 +187,8 @@ struct LoadedConstruction {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pdd8_checkpoint: Option<Arc<Checkpoint>>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    regenerate_lora_checkpoint: Option<Arc<Checkpoint>>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     connectors_checkpoint: Option<Arc<Checkpoint>>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     text_connector_checkpoint: Option<Arc<Checkpoint>>,
@@ -276,6 +280,7 @@ struct PreparedCall {
     prompt_tokens: Option<EncodedSequence>,
     negative_tokens: Option<EncodedSequence>,
     minimax_h3: Option<MinimaxH3Request>,
+    minimax_h3_upscale: Option<MinimaxH3UpscaleRequest>,
     orbit: Option<OrbitRequest>,
     minimax_h3_image: Option<MinimaxH3ImageRequest>,
     p_h3_image: Option<PH3ImageRequest>,
@@ -516,6 +521,7 @@ impl ExecutorSession {
         let mut vae_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut audio_vae_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut pdd8_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut regenerate_lora_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut connectors_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut text_connector_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut flash_vsr_checkpoint: Option<Arc<Checkpoint>> = None;
@@ -552,6 +558,11 @@ impl ExecutorSession {
                     || ck.header().component("ref2va_turbo").is_some())
             {
                 pdd8_checkpoint = Some(Arc::clone(&ck));
+            }
+            if regenerate_lora_checkpoint.is_none()
+                && ck.header().component("fl2va_regenerate").is_some()
+            {
+                regenerate_lora_checkpoint = Some(Arc::clone(&ck));
             }
             if connectors_checkpoint.is_none()
                 && (ck.header().component("connectors").is_some()
@@ -593,6 +604,7 @@ impl ExecutorSession {
             if latent_upsampler_checkpoint.is_none()
                 && (ck.header().component("latent_upsampler").is_some()
                     || ck.header().component("upsampler").is_some()
+                    || ck.header().component("upscaler").is_some()
                     || ck
                         .header()
                         .components()
@@ -829,6 +841,7 @@ impl ExecutorSession {
                 vae_checkpoint,
                 audio_vae_checkpoint,
                 pdd8_checkpoint,
+                regenerate_lora_checkpoint,
                 connectors_checkpoint,
                 text_connector_checkpoint,
                 flash_vsr_checkpoint,
@@ -970,7 +983,78 @@ impl ExecutorSession {
                     prompt_tokens: None,
                     negative_tokens: None,
                     minimax_h3: None,
+                    minimax_h3_upscale: None,
                     orbit: Some(orbit_req),
+                    minimax_h3_image: None,
+                    p_h3_image: None,
+                    ltx25: None,
+                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    fibo2_extras: Fibo2RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
+                    relayvsr: None,
+                    upscale_dat2: None,
+                    birefnet: None,
+                    flux2_extras: Flux2RequestExtras::default(),
+                    sdxl_extras: SdxlRequestExtras::default(),
+                    precomputed_hidden_states: None,
+                    cancelled,
+                },
+            );
+            return make_prepare_ok(prep.request_id, features);
+        }
+
+        if family == ModelFamily::MinimaxH3
+            && is_minimax_h3_upscale_entrypoint(&prep.entrypoint)
+        {
+            let up_req =
+                match MinimaxH3UpscaleRequest::from_payload(&prep.payload.0, &BTreeMap::new()) {
+                    Ok(r) => r,
+                    Err(detail) => return make_prepare_err(prep.request_id, detail),
+                };
+            let (comp_h, comp_w, _kept_h) = up_req.resolution.canonical_16_9();
+            let geometry = DenoiseGeometry {
+                width: comp_w,
+                height: comp_h,
+                frames: minimax_h3::H3_MIN_FRAMES,
+                batch: 1,
+                text_tokens: 128,
+                reference_tokens: 0,
+            };
+            let timesteps = minimax_h3::regenerate::regenerate_sigmas(up_req.strength)
+                .unwrap_or_default();
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            let mut features = up_req.summary_features();
+            features.insert("block_count".into(), Value::from(block_count));
+            if let Some(mode) = residency_mode {
+                features.insert("residency_mode".into(), mode);
+            }
+            let params = GenerationParams {
+                prompt: up_req.prompt.clone(),
+                negative_prompt: String::new(),
+                width: comp_w,
+                height: comp_h,
+                steps: timesteps.len().max(1),
+                guidance_scale: 1.0,
+                seed: up_req.effective_seed(),
+                num_images: 1,
+                turbo: false,
+                aspect_ratio: None,
+            };
+            self.prepared.insert(
+                prep.request_id.clone(),
+                PreparedCall {
+                    construction: prep.construction,
+                    params,
+                    geometry,
+                    timesteps,
+                    prompt_tokens: None,
+                    negative_tokens: None,
+                    minimax_h3: None,
+                    minimax_h3_upscale: Some(up_req),
+                    orbit: None,
                     minimax_h3_image: None,
                     p_h3_image: None,
                     ltx25: None,
@@ -1042,6 +1126,7 @@ impl ExecutorSession {
                     prompt_tokens: None,
                     negative_tokens: None,
                     minimax_h3: Some(h3_req),
+                    minimax_h3_upscale: None,
                     orbit: None,
                     minimax_h3_image: None,
                     p_h3_image: None,
@@ -1112,6 +1197,7 @@ impl ExecutorSession {
                     prompt_tokens: None,
                     negative_tokens: None,
                     minimax_h3: None,
+                    minimax_h3_upscale: None,
                     orbit: None,
                     minimax_h3_image: Some(img_req),
                     p_h3_image: None,
@@ -1182,6 +1268,7 @@ impl ExecutorSession {
                     prompt_tokens: None,
                     negative_tokens: None,
                     minimax_h3: None,
+                    minimax_h3_upscale: None,
                     orbit: None,
                     minimax_h3_image: None,
                     p_h3_image: Some(ph3_req),
@@ -1254,6 +1341,7 @@ impl ExecutorSession {
                     prompt_tokens: None,
                     negative_tokens: None,
                     minimax_h3: None,
+                    minimax_h3_upscale: None,
                     orbit: None,
                     minimax_h3_image: None,
                     p_h3_image: None,
@@ -1312,6 +1400,7 @@ impl ExecutorSession {
                     prompt_tokens: None,
                     negative_tokens: None,
                     minimax_h3: None,
+                    minimax_h3_upscale: None,
                     orbit: None,
                     minimax_h3_image: None,
                     p_h3_image: None,
@@ -1366,6 +1455,7 @@ impl ExecutorSession {
                     prompt_tokens: None,
                     negative_tokens: None,
                     minimax_h3: None,
+                    minimax_h3_upscale: None,
                     orbit: None,
                     minimax_h3_image: None,
                     p_h3_image: None,
@@ -1420,6 +1510,7 @@ impl ExecutorSession {
                     prompt_tokens: None,
                     negative_tokens: None,
                     minimax_h3: None,
+                    minimax_h3_upscale: None,
                     orbit: None,
                     minimax_h3_image: None,
                     p_h3_image: None,
@@ -1745,6 +1836,7 @@ impl ExecutorSession {
                 prompt_tokens,
                 negative_tokens,
                 minimax_h3: None,
+                minimax_h3_upscale: None,
                 orbit: None,
                 minimax_h3_image: None,
                 p_h3_image: None,
@@ -1957,6 +2049,98 @@ impl ExecutorSession {
                 write_orbit_spool_outputs(&invoke, &variant_name, &orbit_out),
                 &invoke,
                 orbit_out.peak_vram_bytes.max(verified_peak_vram),
+                !cpu_smoke_mode && !devices.is_empty(),
+                t0,
+            ));
+        }
+
+        if family == ModelFamily::MinimaxH3
+            && (prepared
+                .as_ref()
+                .is_some_and(|p| p.minimax_h3_upscale.is_some())
+                || is_minimax_h3_upscale_entrypoint(&invoke.entrypoint))
+        {
+            let mut up_req = match prepared.and_then(|p| p.minimax_h3_upscale) {
+                Some(r) => r,
+                None => match MinimaxH3UpscaleRequest::from_payload(&json!({}), &input_paths) {
+                    Ok(r) => r,
+                    Err(detail) => {
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        return Ok(refusal("invoke", "invalid_request", &detail));
+                    }
+                },
+            };
+            up_req.resolve_inputs(&input_paths);
+            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
+            let work_dir = match create_unique_work_dir(work_base) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(refusal(
+                        "invoke",
+                        "invalid_request",
+                        &format!("failed to create isolated H3 upscale work dir: {err}"),
+                    ));
+                }
+            };
+            let up_res = if cpu_smoke_mode {
+                let mut smoke_llm = llm_client_cfg.clone();
+                if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
+                    smoke_llm.auto_spawn = false;
+                    smoke_llm.allow_synthetic_fallback = true;
+                }
+                run_minimax_h3_upscale_synthetic_pipeline(
+                    &invoke.request_id,
+                    &up_req,
+                    &smoke_llm,
+                    Some(llm_cache),
+                    &work_dir,
+                    Arc::clone(&cancel_flag),
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)
+            } else {
+                run_minimax_h3_upscale_gpu_dispatch(
+                    loaded,
+                    &invoke,
+                    &devices,
+                    vram_budget_bytes,
+                    target_arch,
+                    target_arch_explicit,
+                    sidecar_override.as_deref(),
+                    &up_req,
+                    &llm_client_cfg,
+                    Some(llm_cache),
+                    &work_dir,
+                    Arc::clone(&cancel_flag),
+                    writer,
+                )
+            };
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let _ = fs::remove_dir_all(&work_dir);
+
+            let up_out = match up_res {
+                Ok(out) => out,
+                Err(err) => {
+                    return invoke_error_to_frame(
+                        err,
+                        invoke.request_id,
+                        &variant_name,
+                        block_count,
+                        verified_peak_vram,
+                        t0,
+                    );
+                }
+            };
+
+            if up_out.cancelled {
+                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+            }
+
+            return Ok(finalize_spool_result(
+                write_minimax_h3_spool_outputs(&invoke, &variant_name, &up_out),
+                &invoke,
+                up_out.peak_vram_bytes.max(verified_peak_vram),
                 !cpu_smoke_mode && !devices.is_empty(),
                 t0,
             ));
@@ -3045,6 +3229,8 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         audio_vae: loaded.audio_vae_checkpoint.clone(),
         pdd8_overlay_bytes: None,
         pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
+        regenerate_lora: loaded.regenerate_lora_checkpoint.clone(),
+        latent_upscaler: loaded.latent_upsampler_checkpoint.clone(),
     };
     crate::minimax_h3_app::run_minimax_h3_gpu_pipeline_cached(
         &invoke.request_id,
@@ -3057,6 +3243,79 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         llm_cfg,
         llm_cache,
         None,
+        work_dir,
+        cancel_flag,
+        writer,
+    )
+    .map_err(map_strassen_invoke_err)
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
+    loaded: &mut LoadedConstruction,
+    _invoke: &executor_api::Invoke,
+    _devices: &str,
+    _vram_budget_bytes: u64,
+    _target_arch: SmArch,
+    _target_arch_explicit: bool,
+    _sidecar_override: Option<&Path>,
+    _req: &MinimaxH3UpscaleRequest,
+    _llm_cfg: &LlmClientConfig,
+    _llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    _work_dir: &Path,
+    _cancel_flag: Arc<AtomicBool>,
+    _writer: &mut W,
+) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
+    Err(InvokeError::CudaUnavailable(format!(
+        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} upscale ({} blocks verified)",
+        loaded.variant_name(),
+        loaded.block_count(),
+    )))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
+    loaded: &mut LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    devices: &str,
+    vram_budget_bytes: u64,
+    target_arch: SmArch,
+    target_arch_explicit: bool,
+    sidecar_override: Option<&Path>,
+    req: &MinimaxH3UpscaleRequest,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
+    let checkpoints = crate::minimax_h3_app::MinimaxH3Checkpoints {
+        primary: Some(Arc::clone(&loaded.primary_checkpoint)),
+        video_vae: loaded.vae_checkpoint.clone(),
+        audio_vae: loaded.audio_vae_checkpoint.clone(),
+        pdd8_overlay_bytes: None,
+        pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
+        regenerate_lora: loaded.regenerate_lora_checkpoint.clone(),
+        latent_upscaler: loaded.latent_upsampler_checkpoint.clone(),
+    };
+    crate::minimax_h3_app::run_minimax_h3_upscale_gpu_pipeline_cached(
+        &invoke.request_id,
+        req,
+        &checkpoints,
+        device_ordinal,
+        vram_budget_bytes,
+        &sidecar_path,
+        llm_cfg,
+        llm_cache,
         work_dir,
         cancel_flag,
         writer,
@@ -3117,6 +3376,8 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
         audio_vae: loaded.audio_vae_checkpoint.clone(),
         pdd8_overlay_bytes: None,
         pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
+        regenerate_lora: loaded.regenerate_lora_checkpoint.clone(),
+        latent_upscaler: loaded.latent_upsampler_checkpoint.clone(),
     };
     crate::orbit_app::run_orbit_real_gpu_pipeline(
         &invoke.request_id,
@@ -7828,5 +8089,150 @@ mod tests {
         );
         assert_eq!(session.loaded_construction_count(), 0);
         assert!(!session.constructions.contains_key("c1"));
+    }
+
+    #[test]
+    fn minimax_h3_upscale_prepare_request_and_entrypoint_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ck_path = dir.path().join("h3-fl2va.cozytensors");
+        let cbor = build_header_cbor_for_dit(&minimax_h3::MinimaxH3Model::fl2va());
+        fs::write(&ck_path, &cbor).unwrap();
+
+        // Companion `lbh-123-ai/h3-latent-upscaler` checkpoint with `"upscaler"` component.
+        let upscaler_ck_path = dir.path().join("h3-latent-upscaler.cozytensors");
+        let up_align = tensorfs::format::layout::ALIGN;
+        let up_len = tensorfs::format::Dtype::BF16
+            .byte_len(&[16, 16, 3, 3, 3])
+            .unwrap();
+        let up_chunk_len = (up_len + up_align - 1) & !(up_align - 1);
+        let upscaler_hdr = tensorfs::format::Header::new(
+            vec![ObjectRef {
+                sha256: "e".repeat(64),
+                length: up_chunk_len,
+            }],
+            None,
+            vec![tensorfs::format::Component {
+                name: "upscaler".into(),
+                class: tensorfs::format::ClassRef::new("cozy", "0.1.2", "LatentResizer3D"),
+                config: tensorfs::format::Config::new(),
+                tensors: vec![tensorfs::format::Tensor {
+                    key: "conv_in.weight".into(),
+                    dtype: tensorfs::format::Dtype::BF16,
+                    shape: vec![16, 16, 3, 3, 3],
+                    body: tensorfs::format::Body::Data(tensorfs::format::Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: up_len,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            tensorfs::format::Metadata::new(),
+        )
+        .unwrap();
+        fs::write(&upscaler_ck_path, upscaler_hdr.to_cbor().unwrap()).unwrap();
+
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        };
+        let mut session = ExecutorSession::new(cfg);
+        assert!(session.handle_command(Command::Hello).unwrap().ok);
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "cuda:0".into(),
+                    application: "cozy-h3-upscale".into(),
+                    package_interface: Default::default(),
+                    sequence_parallel_degree: 1,
+                    import_only: false,
+                    call_interfaces: vec![],
+                    constructions: vec![],
+                    memo: None,
+                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    shared: false,
+                    display_limit: vec![],
+                    display_pace: None,
+                    dev: false,
+                }))
+                .unwrap()
+                .ok
+        );
+        let load = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "c-h3-up".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![
+                    Binding {
+                        model_class: String::new(),
+                        snapshot: ck_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        model_class: String::new(),
+                        snapshot: upscaler_ck_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                ],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load.ok, "load failed: {load:?}");
+        let loaded = session
+            .constructions
+            .get("c-h3-up")
+            .expect("loaded c-h3-up construction");
+        assert!(
+            loaded.latent_upsampler_checkpoint.is_some(),
+            "companion `upscaler` checkpoint must be discovered into latent_upsampler_checkpoint"
+        );
+
+        // 1. PrepareRequest with entrypoint="upscale" parses resolution/strength and plans steps!
+        let prep = session
+            .handle_command(make_test_prepare(
+                "req-h3-up-1",
+                "c-h3-up",
+                "upscale",
+                json!({
+                    "video": "asset://input-take",
+                    "prompt": "<Hero> in neon rain",
+                    "to": "1080p",
+                    "strength": 0.7
+                }),
+            ))
+            .unwrap();
+        assert!(prep.ok, "prepare upscale failed: {prep:?}");
+        let prepared = session
+            .prepared
+            .get("req-h3-up-1")
+            .expect("prepared upscale entry");
+        let up_req = prepared
+            .minimax_h3_upscale
+            .as_ref()
+            .expect("minimax_h3_upscale populated");
+        assert_eq!(
+            up_req.resolution,
+            minimax_h3::regenerate::RegenerateResolution::R1080p
+        );
+        assert_eq!(up_req.strength, 0.7);
+        assert_eq!(up_req.prompt, "Hero in neon rain");
+        assert_eq!(prepared.timesteps.len(), 2);
+
+        // 2. PrepareRequest with entrypoint="upscale" rejects missing `video` loudly.
+        let bad_prep = session
+            .handle_command(make_test_prepare(
+                "req-h3-up-bad",
+                "c-h3-up",
+                "upscale",
+                json!({ "to": "1440p" }),
+            ))
+            .unwrap();
+        assert!(!bad_prep.ok, "missing video must fail PrepareRequest");
     }
 }

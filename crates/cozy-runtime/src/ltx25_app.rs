@@ -22,12 +22,13 @@ use std::time::Instant;
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use ltx_2_5::runner::Ltx25Pipeline;
 use ltx_2_5::{
-    AutoencoderKLLTX2Audio, AutoencoderKLLTX2Video, LTX25_VOCODER_OUTPUT_SAMPLE_RATE,
+    AutoencoderKLLTX2Audio, AutoencoderKLLTX2Video, LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS,
     LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR, LTX25_DISTILLED_SIGMAS, LTX25_FPS,
     LTX25_MAX_DURATION_SECS, LTX25_MIN_DURATION_SECS, LTX25_REFINE_SIGMAS,
-    LTX25_TWO_STAGE_SPATIAL_ALIGN, LTX25_VAE_SPATIAL_STRIDE, LTX2LatentUpsamplerModel,
-    LTX2VocoderWithBWE, Ltx25LatentGrid, Ltx25Resolution, Ltx25TextConnectors, Ltx25TwoStagePlan,
-    Ltx25TwoStageRequest, resolve_canvas_dimensions, run_two_stage_av, snap_duration_frames,
+    LTX25_TWO_STAGE_SPATIAL_ALIGN, LTX25_VAE_SPATIAL_STRIDE, LTX25_VOCODER_OUTPUT_SAMPLE_RATE,
+    LTX2LatentUpsamplerModel, LTX2VocoderWithBWE, Ltx25LatentGrid, Ltx25Resolution,
+    Ltx25TextConnectors, Ltx25TwoStagePlan, Ltx25TwoStageRequest, resolve_canvas_dimensions,
+    run_two_stage_av, snap_duration_frames,
 };
 use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig};
 use serde_json::{Value, json};
@@ -356,6 +357,125 @@ pub fn prepare_ltx25_conditioning_cached(
     Ok(hs)
 }
 
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn lcm_usize(a: usize, b: usize) -> usize {
+    let a = a.max(1);
+    let b = b.max(1);
+    (a / gcd_usize(a, b)).saturating_mul(b)
+}
+
+/// Resolve the target sequence length for LTX-2.5 `LTX2TextConnectors`, matching Diffusers
+/// `LTX2Pipeline._get_gemma_prompt_embeds` (`padding="max_length", max_sequence_length=1024`):
+/// - For canonical LTX-2.5 (`num_learnable_registers == Some(128)`), always targets `max_seq_len`
+///   (`1024 = 8 * 128`) so `LTX2TextConnectors` tiles the exact same 8×128 register positions as
+///   Diffusers and `packages/ltx-2.5/ltx_2_5/model.py`.
+/// - For non-canonical custom/test configs (`reg_align != 128`), rounds `seq_len` up to the next
+///   multiple of `lcm(video_regs, audio_regs)` (capped at `max_seq_len`).
+pub fn resolve_ltx25_padded_seq_len(
+    seq_len: usize,
+    video_regs: Option<usize>,
+    audio_regs: Option<usize>,
+    max_seq_len: usize,
+) -> usize {
+    let reg_align = lcm_usize(video_regs.unwrap_or(1), audio_regs.unwrap_or(1));
+    if reg_align <= 1 {
+        return seq_len.clamp(1, max_seq_len.max(1));
+    }
+    if video_regs == Some(LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS)
+        || audio_regs == Some(LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS)
+    {
+        let aligned_max = (max_seq_len / reg_align) * reg_align;
+        return aligned_max.max(reg_align);
+    }
+    let aligned_max = ((max_seq_len / reg_align) * reg_align).max(reg_align);
+    let clamped = seq_len.clamp(1, aligned_max);
+    clamped.div_ceil(reg_align).saturating_mul(reg_align).min(aligned_max)
+}
+
+/// Left-pad (or truncate) Gemma extracted hidden states and attention mask to `target_seq_len`,
+/// matching Diffusers `LTX2Pipeline._get_gemma_prompt_embeds` (`tokenizer.padding_side = "left"`,
+/// `padding = "max_length"`, `truncation = True`).
+///
+/// Because Gemma is a causal decoder with attention masking, running `cozy-llama` on only the
+/// `real_len` prompt tokens yields mathematically identical hidden states for valid tokens while
+/// avoiding ~360 MiB of zero-row IPC transfer; left-padding `[false; pad_len] + real_mask` with
+/// zero BF16 rows then feeds `Ltx25TextConnectors` with exact Diffusers layout so
+/// `replace_padded_with_learnable_registers` packs valid tokens to `0..real_len` and fills
+/// `real_len..target_seq_len` from tiled `learnable_registers`.
+pub fn left_pad_ltx25_hidden_states(
+    hs: &ExtractedHiddenStates,
+    target_seq_len: usize,
+) -> Result<(Vec<u8>, Vec<bool>, usize)> {
+    if hs.seq_len == 0 || hs.hidden_dim == 0 || target_seq_len == 0 {
+        return Err(Error::Config(format!(
+            "invalid LTX-2.5 Gemma hidden-state padding dims: seq_len={}, hidden_dim={}, target_seq_len={target_seq_len}",
+            hs.seq_len, hs.hidden_dim
+        )));
+    }
+    let row_bytes = hs
+        .hidden_dim
+        .checked_mul(2)
+        .ok_or_else(|| Error::Config("LTX-2.5 hidden_dim BF16 byte-width overflow".into()))?;
+    let expected_bytes = hs
+        .seq_len
+        .checked_mul(row_bytes)
+        .ok_or_else(|| Error::Config("LTX-2.5 hidden_states byte length overflow".into()))?;
+    if hs.hidden_states_bf16.len() != expected_bytes {
+        return Err(Error::Config(format!(
+            "LTX-2.5 Gemma hidden_states_bf16 byte len ({}) != seq_len ({}) * hidden_dim ({}) * 2 ({expected_bytes})",
+            hs.hidden_states_bf16.len(),
+            hs.seq_len,
+            hs.hidden_dim
+        )));
+    }
+    let raw_mask: Vec<bool> = match hs.attention_mask {
+        Some(ref mask) => {
+            if mask.len() != hs.seq_len {
+                return Err(Error::Config(format!(
+                    "LTX-2.5 Gemma attention_mask length ({}) != seq_len ({})",
+                    mask.len(),
+                    hs.seq_len
+                )));
+            }
+            mask.iter().map(|&b| b != 0).collect()
+        }
+        None => vec![true; hs.seq_len],
+    };
+
+    if hs.seq_len == target_seq_len {
+        return Ok((hs.hidden_states_bf16.clone(), raw_mask, target_seq_len));
+    }
+    if hs.seq_len > target_seq_len {
+        let keep_bytes = target_seq_len * row_bytes;
+        return Ok((
+            hs.hidden_states_bf16[..keep_bytes].to_vec(),
+            raw_mask[..target_seq_len].to_vec(),
+            target_seq_len,
+        ));
+    }
+
+    let pad_len = target_seq_len - hs.seq_len;
+    let total_bytes = target_seq_len
+        .checked_mul(row_bytes)
+        .ok_or_else(|| Error::Config("LTX-2.5 padded hidden_states byte length overflow".into()))?;
+    let pad_bytes = pad_len * row_bytes;
+    let mut padded_bf16 = vec![0u8; total_bytes];
+    padded_bf16[pad_bytes..].copy_from_slice(&hs.hidden_states_bf16);
+
+    let mut padded_mask = Vec::with_capacity(target_seq_len);
+    padded_mask.resize(pad_len, false);
+    padded_mask.extend_from_slice(&raw_mask);
+    Ok((padded_bf16, padded_mask, target_seq_len))
+}
+
 fn rgb8_to_5d_tensor(
     ctx: &StepCtx,
     rgb: &[u8],
@@ -512,15 +632,26 @@ pub fn execute_ltx25_with_components<W: Write + Send>(
     .map_err(|e| Error::Config(e.to_string()))?;
 
     let total_steps = plan.total_steps().max(1) as u64;
-    let engine = Arc::clone(pipeline.engine());
-    let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+    let target_seq_len = resolve_ltx25_padded_seq_len(
+        text_hs.seq_len,
+        connectors.config.video_connector_num_learnable_registers,
+        connectors.config.audio_connector_num_learnable_registers,
+        LTX25_GEMMA_MAX_TOKENS,
+    );
+    let (padded_text_bf16, text_mask, padded_seq_len) =
+        left_pad_ltx25_hidden_states(&text_hs, target_seq_len)?;
 
-    let text_tensor =
-        ctx.from_host_bf16(&text_hs.hidden_states_bf16, [1, text_hs.seq_len, text_encoder_dim])?;
-    let text_mask: Vec<bool> = match text_hs.attention_mask {
-        Some(ref mask) => mask.iter().map(|&b| b != 0).collect(),
-        None => vec![true; text_hs.seq_len],
-    };
+    let engine = Arc::clone(pipeline.engine());
+    let input_scratch = padded_text_bf16
+        .len()
+        .saturating_add(16 * 1024 * 1024)
+        .max(64 * 1024 * 1024);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), input_scratch)?;
+
+    let text_tensor = ctx.from_host_bf16(
+        &padded_text_bf16,
+        [1, padded_seq_len, text_encoder_dim],
+    )?;
 
     let (first_low, first_full) = if let Some(ref src) = req.first_frame {
         let (iw, ih, irgb) = src.decode_rgb()?;
@@ -1131,5 +1262,105 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ltx25_short_20_token_gemma_left_pads_to_1024_and_passes_connectors() {
+        use ltx_2_5::Ltx25ConnectorsConfig;
+        use strassen::engine::Engine;
+        use strassen::kernels::{QuantLane, SmArch};
+        use strassen::scheduler::f32_to_bf16_bits;
+        use strassen::v1::weights::WeightLoader;
+
+        // Tiny-width connectors with the EXACT canonical 128 learnable registers (matching Pass 4).
+        let mut cfg = Ltx25ConnectorsConfig::ltx25();
+        cfg.caption_channels = 4;
+        cfg.text_proj_in_factor = 2; // text_encoder_dim = 8
+        cfg.video_hidden_dim = 8;
+        cfg.video_connector_num_attention_heads = 2;
+        cfg.video_connector_attention_head_dim = 4;
+        cfg.video_connector_num_layers = 1;
+        cfg.video_connector_num_learnable_registers = Some(128);
+        cfg.audio_hidden_dim = 8;
+        cfg.audio_connector_num_attention_heads = 2;
+        cfg.audio_connector_attention_head_dim = 4;
+        cfg.audio_connector_num_layers = 1;
+        cfg.audio_connector_num_learnable_registers = Some(128);
+        cfg.mlp_ratio = 2;
+        cfg.validate().unwrap();
+
+        let text_dim = cfg.text_encoder_dim();
+        let raw_seq = 20usize; // Exact seq_len that failed in Pass 4!
+        let mut raw_bf16 = Vec::with_capacity(raw_seq * text_dim * 2);
+        for t in 0..raw_seq {
+            for d in 0..text_dim {
+                let v = ((t + 1) as f32) * 0.05 + (d as f32) * 0.01;
+                raw_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+        }
+        let hs = ExtractedHiddenStates {
+            hidden_states_bf16: raw_bf16.clone(),
+            seq_len: raw_seq,
+            hidden_dim: text_dim,
+            token_tags: vec![1; raw_seq],
+            attention_mask: Some(vec![1; raw_seq]),
+            image_pad_mask: None,
+            captured_layers: vec!["gemma_interleaved".into()],
+        };
+
+        // 1. Canonical 128-register config resolves target_seq_len = 1024 (Diffusers parity).
+        let target_len = resolve_ltx25_padded_seq_len(
+            hs.seq_len,
+            cfg.video_connector_num_learnable_registers,
+            cfg.audio_connector_num_learnable_registers,
+            LTX25_GEMMA_MAX_TOKENS,
+        );
+        assert_eq!(target_len, 1024);
+
+        let (padded_bf16, padded_mask, padded_len) =
+            left_pad_ltx25_hidden_states(&hs, target_len).unwrap();
+        assert_eq!(padded_len, 1024);
+        assert_eq!(padded_mask.len(), 1024);
+        let pad_len = 1024 - raw_seq;
+        assert!(padded_mask[..pad_len].iter().all(|&m| !m));
+        assert!(padded_mask[pad_len..].iter().all(|&m| m));
+        assert!(padded_bf16[..pad_len * text_dim * 2].iter().all(|&b| b == 0));
+        assert_eq!(&padded_bf16[pad_len * text_dim * 2..], raw_bf16.as_slice());
+
+        // 2. Truncation when seq_len > 1024 preserves leading 1024 tokens.
+        let long_hs = ExtractedHiddenStates {
+            hidden_states_bf16: vec![1u8; 1100 * text_dim * 2],
+            seq_len: 1100,
+            hidden_dim: text_dim,
+            token_tags: vec![1; 1100],
+            attention_mask: Some(vec![1; 1100]),
+            image_pad_mask: None,
+            captured_layers: vec!["gemma_interleaved".into()],
+        };
+        let (trunc_bf16, trunc_mask, trunc_len) =
+            left_pad_ltx25_hidden_states(&long_hs, 1024).unwrap();
+        assert_eq!(trunc_len, 1024);
+        assert_eq!(trunc_mask.len(), 1024);
+        assert_eq!(trunc_bf16.len(), 1024 * text_dim * 2);
+
+        // 3. Forward through BOTH video_connector and audio_connector succeeds without error!
+        let engine = Engine::cpu(SmArch::Sm120);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
+        let mut connectors = Ltx25TextConnectors::load(cfg, &loader).unwrap();
+        let mut ctx = StepCtx::with_engine(engine, 16 * 1024 * 1024).unwrap();
+        let text_tensor = ctx
+            .from_host_bf16(&padded_bf16, [1, padded_len, text_dim])
+            .unwrap();
+        let out = connectors
+            .forward(&mut ctx, &text_tensor, &padded_mask)
+            .expect("20-token Gemma output left-padded to 1024 must pass Ltx25TextConnectors");
+        assert_eq!(out.video_embeds.shape(), &[1, 1024, 8]);
+        assert_eq!(out.audio_embeds.shape(), &[1, 1024, 8]);
+        assert_eq!(out.attention_mask.len(), 1024);
+        assert!(out.attention_mask.iter().all(|&m| m));
+        let v_vals = ctx.to_host_f32(&out.video_embeds).unwrap();
+        let a_vals = ctx.to_host_f32(&out.audio_embeds).unwrap();
+        assert!(v_vals.iter().all(|v| v.is_finite()));
+        assert!(a_vals.iter().all(|v| v.is_finite()));
     }
 }

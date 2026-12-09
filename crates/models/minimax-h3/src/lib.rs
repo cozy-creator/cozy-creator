@@ -1160,6 +1160,28 @@ impl MinimaxH3Scheduler {
         Self::for_evaluations(shift, H3_TURBO_EVALUATIONS)
     }
 
+    /// Construct a schedule from explicit `sigmas` (`len = evaluations + 1`) and `timesteps`
+    /// (`len = evaluations`), used by Regenerate-2K shifted refine grids.
+    pub fn from_explicit(shift: f32, sigmas: Vec<f32>, timesteps: Vec<f32>) -> Result<Self> {
+        if !shift.is_finite() || shift <= 0.0 {
+            return Err(MinimaxH3Error::Schedule(format!(
+                "shift must be finite and positive, got {shift}"
+            )));
+        }
+        if timesteps.is_empty() || sigmas.len() != timesteps.len() + 1 {
+            return Err(MinimaxH3Error::Schedule(format!(
+                "explicit schedule requires sigmas.len() == timesteps.len() + 1 >= 2, got sigmas={} timesteps={}",
+                sigmas.len(),
+                timesteps.len()
+            )));
+        }
+        Ok(Self {
+            shift,
+            sigmas,
+            timesteps,
+        })
+    }
+
     /// Number of transformer forward evaluations (`sigmas.len() - 1`).
     #[inline]
     pub fn num_evaluations(&self) -> usize {
@@ -1281,6 +1303,56 @@ impl H3DualSchedule {
             }
             Ok(s)
         }
+    }
+
+    /// Build the exact Open-H3-Regenerate-2K refine schedule from a [`Regenerate2kPlan`]:
+    /// video walks `plan.sigmas` / `plan.video_timesteps`, while clean silent audio is held fixed
+    /// at `t = 1.0` (`sigma = 0.0`, `dt = 0.0`).
+    pub fn regenerate_2k(plan: &Regenerate2kPlan) -> Result<Self> {
+        let steps = plan.num_steps();
+        let video = MinimaxH3Scheduler::from_explicit(
+            plan.shift as f32,
+            plan.sigmas.clone(),
+            plan.video_timesteps.clone(),
+        )?;
+        let audio = MinimaxH3Scheduler::from_explicit(
+            H3_AUDIO_FLOW_SHIFT,
+            vec![0.0_f32; steps + 1],
+            plan.audio_timesteps.clone(),
+        )?;
+        Ok(Self {
+            turbo: false,
+            video,
+            audio,
+            sol_dense_steps: plan.dense_steps,
+        })
+    }
+
+    /// Build a single-step Regenerate-2K refine schedule for step `step_idx` (used when refining
+    /// multi-window clips with temporal velocity blending between steps).
+    pub fn regenerate_2k_step(plan: &Regenerate2kPlan, step_idx: usize) -> Result<Self> {
+        let steps = plan.num_steps();
+        if step_idx >= steps {
+            return Err(MinimaxH3Error::Schedule(format!(
+                "regenerate_2k_step index {step_idx} out of bounds for {steps} steps"
+            )));
+        }
+        let video = MinimaxH3Scheduler::from_explicit(
+            plan.shift as f32,
+            vec![plan.sigmas[step_idx], plan.sigmas[step_idx + 1]],
+            vec![plan.video_timesteps[step_idx]],
+        )?;
+        let audio = MinimaxH3Scheduler::from_explicit(
+            H3_AUDIO_FLOW_SHIFT,
+            vec![0.0_f32, 0.0_f32],
+            vec![plan.audio_timesteps[step_idx]],
+        )?;
+        Ok(Self {
+            turbo: false,
+            video,
+            audio,
+            sol_dense_steps: usize::from(step_idx < plan.dense_steps),
+        })
     }
 
     #[inline]

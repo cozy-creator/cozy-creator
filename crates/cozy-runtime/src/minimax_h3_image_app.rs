@@ -358,7 +358,6 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     )?;
 
     let engine = Arc::clone(pipeline.engine());
-    let mut vae_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
 
     let num_images = req.num_images.max(1);
     let total_steps_all = (H3_IMAGE_STEPS as u64) * u64::from(num_images);
@@ -374,26 +373,35 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         let draws = draw_h3_image_rng(&mut rng, &ref_raw_grids, target_lat_h, target_lat_w)
             .map_err(|e| Error::Config(e.to_string()))?;
 
-        // 3. Encode each reference picture with exact Diffusers posterior noise.
+        // 3. Encode each reference picture with exact Diffusers posterior noise inside a scoped
+        //    StepCtx that drops BEFORE `denoise_6step` so VAE scratch never overlaps DiT VRAM.
         let mut ref_latents_owned: Vec<(u32, u32, Vec<f32>)> =
             Vec::with_capacity(ref_vae_resized.len());
         let mut ref_even_grids: Vec<(u32, u32)> = Vec::with_capacity(ref_vae_resized.len());
-        for (idx, (vw, vh, vae_rgb)) in ref_vae_resized.iter().enumerate() {
-            let lat_t = vae_bridge
-                .encode_reference_rgb8(
-                    &vae_ctx,
-                    vae_rgb,
-                    *vw as usize,
-                    *vh as usize,
-                    &draws.posterior_noise[idx].2,
-                    true,
-                )
-                .map_err(|e| Error::Kernel(format!("minimax-h3-image ref VAE encode: {e}")))?;
-            let lh = lat_t.dim(2)? as u32;
-            let lw = lat_t.dim(3)? as u32;
-            let vals = vae_ctx.to_host_f32(&lat_t.contiguous(&vae_ctx)?)?;
-            ref_even_grids.push((lh, lw));
-            ref_latents_owned.push((lh, lw, vals));
+        if !ref_vae_resized.is_empty() {
+            let enc_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+            for (idx, (vw, vh, vae_rgb)) in ref_vae_resized.iter().enumerate() {
+                let (lh, lw, vals) = enc_ctx.scope(|s| {
+                    let lat_t = vae_bridge
+                        .encode_reference_rgb8(
+                            s,
+                            vae_rgb,
+                            *vw as usize,
+                            *vh as usize,
+                            &draws.posterior_noise[idx].2,
+                            true,
+                        )
+                        .map_err(|e| {
+                            Error::Kernel(format!("minimax-h3-image ref VAE encode: {e}"))
+                        })?;
+                    let lh = lat_t.dim(2)? as u32;
+                    let lw = lat_t.dim(3)? as u32;
+                    let vals = s.to_host_f32(&lat_t.contiguous(s)?)?;
+                    Ok((lh, lw, vals))
+                })?;
+                ref_even_grids.push((lh, lw));
+                ref_latents_owned.push((lh, lw, vals));
+            }
         }
 
         // 4. Build exact FP64 packed layout + pack `[ref_pic_0..k | target_image]` latents.
@@ -459,18 +467,22 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
             return Ok((Vec::new(), true, peak_vram_bytes));
         }
 
-        // 6. Unpatchify -> shared `H3ViTDecoder(Image2d)` decode -> PNG/WebP encode.
+        // 6. Unpatchify -> shared `H3ViTDecoder(Image2d)` decode -> PNG/WebP encode inside a
+        //    per-image StepCtx so multi-image batches never accumulate VAE scratch.
         let decode_t0 = Instant::now();
         let latent_4d = unpatchify_h3_image_rows(&denoised_rows, target_lat_h, target_lat_w)
             .map_err(|e| Error::Kernel(e.to_string()))?;
         let lc = cfg.dit.in_channels as usize;
-        let z_t = vae_ctx.from_host_f32(
-            &latent_4d,
-            [1, lc, target_lat_h as usize, target_lat_w as usize],
-        )?;
-        let chunk = vae_bridge
-            .decode_image_rgb8(&mut vae_ctx, &z_t, true)
-            .map_err(|e| Error::Kernel(format!("minimax-h3-image VAE decode: {e}")))?;
+        let chunk = {
+            let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+            let z_t = dec_ctx.from_host_f32(
+                &latent_4d,
+                [1, lc, target_lat_h as usize, target_lat_w as usize],
+            )?;
+            vae_bridge
+                .decode_image_rgb8(&mut dec_ctx, &z_t, true)
+                .map_err(|e| Error::Kernel(format!("minimax-h3-image VAE decode: {e}")))?
+        };
         let encoded = encode_rgb_with_format(
             &chunk.data,
             chunk.width as u32,
