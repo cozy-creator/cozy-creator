@@ -3,17 +3,19 @@
 //! Layout:
 //! - `~/.cozy/packages/installed.json`: atomic JSON index mapping canonical `org/name` to its
 //!   installed release metadata and content `sha256`.
-//! - `~/.cozy/packages/<sha256>/`: immutable content-addressed package directory (strict 64-hex):
-//!   - `module.wasm` (verified `\0asm` magic, `<= 32 MiB`, SHA-256 == `<sha256>`)
-//!   - `interface.json` (validated `cozy.package.interface/1` JSON)
-//!   - `manifest.json` (package metadata)
-//!   - `signature.json` (optional publisher signature document)
+//! - `~/.cozy/packages/<sha256>/`: content-addressed blob directory (strict 64-hex):
+//!   - `module.wasm` (immutable; verified `\0asm` magic, `<= 32 MiB`, SHA-256 == `<sha256>`)
+//!   - `packages/<org>/<name>/`: per-package metadata isolated even when multiple packages share
+//!     identical `module.wasm` bytes:
+//!     - `interface.json` (validated `cozy.package.interface/1` JSON)
+//!     - `manifest.json` (package metadata)
+//!     - `signature.json` (optional publisher signature document)
 //!
 //! All reads use `platform::durable::open_nofollow` and reject symlinks; all writes stage to
 //! `.part` files/directories with `sync_all` + atomic rename + `sync_dir`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
@@ -51,6 +53,7 @@ pub(crate) const DEFAULT_WIT_VERSION: &str = "strassen:v1@0.1.0";
 
 const INDEX_FILE: &str = "installed.json";
 const MODULE_FILE: &str = "module.wasm";
+const PACKAGES_SUBDIR: &str = "packages";
 const INTERFACE_FILE: &str = "interface.json";
 const MANIFEST_FILE: &str = "manifest.json";
 const SIGNATURE_FILE: &str = "signature.json";
@@ -202,7 +205,7 @@ impl PackagesStore {
         check_not_symlink(&blob_dir)?;
 
         if blob_dir.exists() {
-            // Verify existing content-addressed module matches its SHA-256 before reusing.
+            // Verify existing immutable content-addressed module matches its SHA-256 before reusing.
             let existing = read_bounded_nofollow(&blob_dir.join(MODULE_FILE), MAX_WASM_BYTES)
                 .map_err(|e| {
                     Error::unavailable(
@@ -219,11 +222,13 @@ impl PackagesStore {
                     ),
                 ));
             }
-            write_atomic_file(&blob_dir.join(INTERFACE_FILE), &interface_bytes)?;
-            write_atomic_file(&blob_dir.join(MANIFEST_FILE), &manifest_bytes)?;
-            if let Some(sig) = &signature_bytes {
-                write_atomic_file(&blob_dir.join(SIGNATURE_FILE), sig)?;
-            }
+            self.write_package_metadata(
+                &blob_dir,
+                &package,
+                &interface_bytes,
+                &manifest_bytes,
+                signature_bytes.as_deref(),
+            )?;
         } else {
             let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
             let staging = self
@@ -233,11 +238,13 @@ impl PackagesStore {
                 durable::private_dir(&staging)
                     .map_err(|e| Error::unavailable("package_store_io", e.to_string()))?;
                 write_part_file(&staging, MODULE_FILE, &input.wasm_bytes)?;
-                write_part_file(&staging, INTERFACE_FILE, &interface_bytes)?;
-                write_part_file(&staging, MANIFEST_FILE, &manifest_bytes)?;
-                if let Some(sig) = &signature_bytes {
-                    write_part_file(&staging, SIGNATURE_FILE, sig)?;
-                }
+                self.write_package_metadata(
+                    &staging,
+                    &package,
+                    &interface_bytes,
+                    &manifest_bytes,
+                    signature_bytes.as_deref(),
+                )?;
                 durable::sync_dir(&staging)
                     .map_err(|e| Error::unavailable("package_store_io", e.to_string()))?;
                 durable::rename_over(&staging, &blob_dir)
@@ -259,12 +266,16 @@ impl PackagesStore {
             .map(|prev| prev.sha256);
         self.write_index(&index)?;
 
-        // If this package upgraded to a new blob and nothing else references the old one, GC it.
+        // If this package upgraded to a new blob, clean up its per-package metadata under the old
+        // blob and GC the old blob directory if nothing else references it.
         if let Some(old_sha) = previous_sha
             && old_sha != sha256
-            && !index.packages.values().any(|entry| entry.sha256 == old_sha)
         {
-            let _ = self.remove_blob_dir(&old_sha);
+            if !index.packages.values().any(|entry| entry.sha256 == old_sha) {
+                let _ = self.remove_blob_dir(&old_sha);
+            } else {
+                let _ = self.remove_package_metadata(&old_sha, &package);
+            }
         }
 
         Ok(record.to_installed_package())
@@ -306,6 +317,7 @@ impl PackagesStore {
         let removed_blob = if !still_referenced {
             self.remove_blob_dir(&removed.sha256).is_ok()
         } else {
+            let _ = self.remove_package_metadata(&removed.sha256, &removed.package);
             false
         };
 
@@ -333,18 +345,18 @@ impl PackagesStore {
         Ok(out)
     }
 
-    /// Whether `package` (`org/name` or bare `name`) is currently installed as a `.wasm` package.
-    pub(crate) fn is_wasm_installed(&self, package: &str) -> bool {
-        let Ok(canonical) = validate_package_name(package) else {
-            return false;
-        };
+    /// Snapshot the set of canonical `org/name` package names currently installed as `.wasm`
+    /// packages (read once for callers like `GET /v1/tools/browse`).
+    pub(crate) fn installed_package_names(&self) -> BTreeSet<String> {
         let Ok(index) = self.read_index() else {
-            return false;
+            return BTreeSet::new();
         };
         index
             .packages
-            .get(&canonical)
-            .is_some_and(|record| self.verify_entry_present(record))
+            .values()
+            .filter(|record| self.verify_entry_present(record))
+            .map(|record| record.package.clone())
+            .collect()
     }
 
     /// Every canvas tool declared by locally installed `.wasm` packages.
@@ -408,7 +420,7 @@ impl PackagesStore {
                     MAX_WASM_BYTES / (1024 * 1024)
                 ),
             ),
-            io::ErrorKind::InvalidInput => Error::forbidden(
+            _ if is_symlink_or_non_regular(&e) => Error::forbidden(
                 "package_store_symlink",
                 format!("Refusing to read symlink or non-regular file: {}", path.display()),
             ),
@@ -427,7 +439,15 @@ impl PackagesStore {
                 "package_interface_not_found",
                 format!("Package interface file not found: {}", path.display()),
             ),
-            io::ErrorKind::InvalidInput => Error::forbidden(
+            io::ErrorKind::InvalidData => Error::validation(
+                "package_interface_too_large",
+                format!(
+                    "Package interface {} exceeds the {} MiB limit.",
+                    path.display(),
+                    MAX_META_BYTES / (1024 * 1024)
+                ),
+            ),
+            _ if is_symlink_or_non_regular(&e) => Error::forbidden(
                 "package_store_symlink",
                 format!("Refusing to read symlink or non-regular file: {}", path.display()),
             ),
@@ -454,15 +474,97 @@ impl PackagesStore {
         Ok(self.root.join(sha256))
     }
 
+    fn package_meta_dir(&self, blob_dir: &Path, canonical_package: &str) -> Result<PathBuf, Error> {
+        let canonical = validate_package_name(canonical_package)?;
+        let (org, name) = canonical
+            .split_once('/')
+            .expect("validated package name always contains /");
+        Ok(blob_dir.join(PACKAGES_SUBDIR).join(org).join(name))
+    }
+
+    fn write_package_metadata(
+        &self,
+        blob_dir: &Path,
+        canonical_package: &str,
+        interface_bytes: &[u8],
+        manifest_bytes: &[u8],
+        signature_bytes: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        let (org, name) = canonical_package
+            .split_once('/')
+            .expect("validated package name always contains /");
+        let pkgs_dir = blob_dir.join(PACKAGES_SUBDIR);
+        let org_dir = pkgs_dir.join(org);
+        let meta_dir = org_dir.join(name);
+        check_not_symlink(&pkgs_dir)?;
+        check_not_symlink(&org_dir)?;
+        check_not_symlink(&meta_dir)?;
+        durable::private_dir(&meta_dir)
+            .map_err(|e| Error::unavailable("package_store_io", e.to_string()))?;
+        check_not_symlink(&pkgs_dir)?;
+        check_not_symlink(&org_dir)?;
+        check_not_symlink(&meta_dir)?;
+        write_atomic_file(&meta_dir.join(INTERFACE_FILE), interface_bytes)?;
+        write_atomic_file(&meta_dir.join(MANIFEST_FILE), manifest_bytes)?;
+        let sig_path = meta_dir.join(SIGNATURE_FILE);
+        match signature_bytes {
+            Some(sig) => write_atomic_file(&sig_path, sig)?,
+            None => {
+                check_not_symlink(&sig_path)?;
+                if sig_path.exists() {
+                    let _ = fs::remove_file(&sig_path);
+                }
+            }
+        }
+        durable::sync_dir(&meta_dir)
+            .map_err(|e| Error::unavailable("package_store_io", e.to_string()))?;
+        Ok(())
+    }
+
+    fn remove_package_metadata(&self, sha256: &str, canonical_package: &str) -> Result<(), Error> {
+        let blob_dir = self.blob_dir(sha256)?;
+        check_not_symlink(&blob_dir)?;
+        let pkgs_dir = blob_dir.join(PACKAGES_SUBDIR);
+        check_not_symlink(&pkgs_dir)?;
+        let canonical = validate_package_name(canonical_package)?;
+        let (org, name) = canonical
+            .split_once('/')
+            .expect("validated package name always contains /");
+        let org_dir = pkgs_dir.join(org);
+        check_not_symlink(&org_dir)?;
+        let meta_dir = org_dir.join(name);
+        check_not_symlink(&meta_dir)?;
+        if meta_dir.exists() {
+            fs::remove_dir_all(&meta_dir)
+                .map_err(|e| Error::unavailable("package_store_io", e.to_string()))?;
+            let _ = durable::sync_dir(&org_dir);
+        }
+        // Best-effort prune empty org dir.
+        let _ = fs::remove_dir(&org_dir);
+        Ok(())
+    }
+
     fn verify_entry_present(&self, record: &InstalledRecord) -> bool {
         let Ok(dir) = self.blob_dir(&record.sha256) else {
             return false;
         };
-        if check_not_symlink(&self.root).is_err() || check_not_symlink(&dir).is_err() {
+        let Ok(meta_dir) = self.package_meta_dir(&dir, &record.package) else {
+            return false;
+        };
+        let Some(org_dir) = meta_dir.parent() else {
+            return false;
+        };
+        let pkgs_dir = dir.join(PACKAGES_SUBDIR);
+        if check_not_symlink(&self.root).is_err()
+            || check_not_symlink(&dir).is_err()
+            || check_not_symlink(&pkgs_dir).is_err()
+            || check_not_symlink(org_dir).is_err()
+            || check_not_symlink(&meta_dir).is_err()
+        {
             return false;
         }
         let module = dir.join(MODULE_FILE);
-        let iface = dir.join(INTERFACE_FILE);
+        let iface = meta_dir.join(INTERFACE_FILE);
         is_regular_nofollow(&module) && is_regular_nofollow(&iface)
     }
 
@@ -476,21 +578,22 @@ impl PackagesStore {
             return None;
         }
         let dir = self.blob_dir(&record.sha256).ok()?;
-        let bytes = read_bounded_nofollow(&dir.join(INTERFACE_FILE), MAX_META_BYTES).ok()?;
+        let meta_dir = self.package_meta_dir(&dir, &record.package).ok()?;
+        let bytes = read_bounded_nofollow(&meta_dir.join(INTERFACE_FILE), MAX_META_BYTES).ok()?;
         let doc: Value = serde_json::from_slice(&bytes).ok()?;
         Interface::parse(&doc).ok()
     }
 
     fn read_index(&self) -> Result<InstalledIndex, Error> {
+        check_not_symlink(&self.root)?;
         if !self.root.exists() {
             return Ok(InstalledIndex::default());
         }
-        check_not_symlink(&self.root)?;
         let path = self.root.join(INDEX_FILE);
+        check_not_symlink(&path)?;
         if !path.exists() {
             return Ok(InstalledIndex::default());
         }
-        check_not_symlink(&path)?;
         let bytes = read_bounded_nofollow(&path, MAX_META_BYTES).map_err(|e| {
             Error::unavailable(
                 "package_store_io",
@@ -706,6 +809,17 @@ fn ensure_private_store_root(root: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+fn is_symlink_or_non_regular(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::InvalidInput {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+        return true;
+    }
+    false
+}
+
 fn check_not_symlink(path: &Path) -> Result<(), Error> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(Error::forbidden(
@@ -870,10 +984,11 @@ mod tests {
         assert!(installed.removable);
 
         let blob_dir = store.root().join(&expected_sha);
+        let meta_dir = blob_dir.join(PACKAGES_SUBDIR).join("acme").join("demo-filter");
         assert!(blob_dir.join(MODULE_FILE).is_file());
-        assert!(blob_dir.join(INTERFACE_FILE).is_file());
-        assert!(blob_dir.join(MANIFEST_FILE).is_file());
-        assert!(blob_dir.join(SIGNATURE_FILE).is_file());
+        assert!(meta_dir.join(INTERFACE_FILE).is_file());
+        assert!(meta_dir.join(MANIFEST_FILE).is_file());
+        assert!(meta_dir.join(SIGNATURE_FILE).is_file());
 
         let tools = store.tools();
         assert_eq!(tools.len(), 1);
@@ -890,32 +1005,85 @@ mod tests {
         assert!(store.tools().is_empty());
     }
 
+    fn named_interface(app: &str, fn_name: &str, label: &str) -> Value {
+        json!({
+            "format": "cozy.package.interface/1",
+            "application": app,
+            "entrypoints": [{
+                "name": fn_name,
+                "tool": { "label": label, "named": fn_name },
+                "description": format!("Tool {label}"),
+                "request": {
+                    "fields": [
+                        { "name": "prompt", "type": "str", "wire": "required" }
+                    ]
+                },
+                "result": {
+                    "fields": [
+                        { "name": "image", "type": { "asset": "image" } }
+                    ]
+                },
+                "invocable": {
+                    "module": fn_name,
+                    "export": fn_name
+                }
+            }]
+        })
+    }
+
     #[test]
-    fn shared_blob_survives_until_last_referencing_package_uninstalled() {
+    fn shared_blob_isolates_per_package_interfaces_and_survives_until_last_uninstalled() {
         let dir = tempfile::tempdir().unwrap();
         let store = PackagesStore::new(dir.path().join("packages"));
         let wasm = sample_wasm();
         let sha = compute_sha256(&wasm);
 
-        for pkg in ["acme/alpha", "acme/beta"] {
-            store
-                .install(InstallInput {
-                    package: pkg.into(),
-                    version: "0.1.0".into(),
-                    summary: "Shared".into(),
-                    wasm_bytes: wasm.clone(),
-                    expected_sha256: None,
-                    interface_doc: sample_interface(),
-                    wit_version: None,
-                    signature: None,
-                    origin: None,
-                })
-                .unwrap();
-        }
+        store
+            .install(InstallInput {
+                package: "acme/alpha".into(),
+                version: "0.1.0".into(),
+                summary: "Alpha Filter".into(),
+                wasm_bytes: wasm.clone(),
+                expected_sha256: None,
+                interface_doc: named_interface("alpha:app", "alpha_fn", "Alpha"),
+                wit_version: None,
+                signature: Some(json!({ "pkg": "alpha" })),
+                origin: None,
+            })
+            .unwrap();
+        store
+            .install(InstallInput {
+                package: "acme/beta".into(),
+                version: "0.2.0".into(),
+                summary: "Beta Filter".into(),
+                wasm_bytes: wasm.clone(),
+                expected_sha256: None,
+                interface_doc: named_interface("beta:app", "beta_fn", "Beta"),
+                wit_version: None,
+                signature: Some(json!({ "pkg": "beta" })),
+                origin: None,
+            })
+            .unwrap();
 
+        // Both packages retain their distinct interfaces and tools despite sharing module.wasm.
+        let tool_ids: BTreeSet<String> = store.tools().into_iter().map(|t| t.id).collect();
+        assert_eq!(
+            tool_ids,
+            BTreeSet::from(["acme/alpha/alpha_fn".to_owned(), "acme/beta/beta_fn".to_owned()])
+        );
+        assert!(store.tool_of("acme/alpha/alpha_fn").is_some());
+        assert!(store.tool_of("acme/beta/beta_fn").is_some());
+        assert!(store.tool_of("acme/alpha/beta_fn").is_none());
+
+        // Uninstalling alpha removes only alpha's metadata and leaves beta + shared module.wasm intact.
         let r1 = store.uninstall("acme", "alpha").unwrap();
         assert!(!r1.removed_blob);
-        assert!(store.root().join(&sha).is_dir());
+        assert!(store.root().join(&sha).join(MODULE_FILE).is_file());
+        assert!(!store.root().join(&sha).join(PACKAGES_SUBDIR).join("acme").join("alpha").exists());
+        assert!(store.tool_of("acme/alpha/alpha_fn").is_none());
+        assert!(store.tool_of("acme/beta/beta_fn").is_some());
+        assert_eq!(store.tools().len(), 1);
+        assert_eq!(store.tools()[0].id, "acme/beta/beta_fn");
 
         let r2 = store.uninstall("acme", "beta").unwrap();
         assert!(r2.removed_blob);
@@ -1002,5 +1170,23 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.code, "package_store_symlink");
+
+        // Dangling symlink at installed.json must also fail loudly with package_store_symlink.
+        let dangling_root = dir.path().join("dangling-root");
+        fs::create_dir_all(&dangling_root).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("does-not-exist.json"),
+            dangling_root.join(INDEX_FILE),
+        )
+        .unwrap();
+        let dangling_store = PackagesStore::new(dangling_root);
+        let err = dangling_store.list_installed().unwrap_err();
+        assert_eq!(err.code, "package_store_symlink");
+
+        // Oversized interface.json fails cleanly with package_interface_too_large.
+        let big_iface = dir.path().join("huge-interface.json");
+        fs::write(&big_iface, vec![b' '; MAX_META_BYTES + 1]).unwrap();
+        let err = PackagesStore::read_local_interface(&big_iface).unwrap_err();
+        assert_eq!(err.code, "package_interface_too_large");
     }
 }

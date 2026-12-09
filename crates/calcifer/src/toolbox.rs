@@ -183,6 +183,7 @@ pub(crate) async fn browse(
         .map_err(|why| Refusal(cards::refusal(why)))?;
     let older = (found.search.total - found.packages.len() as i64).max(0);
     let root = api.machines.hubs.home().root();
+    let installed_wasm = Arc::new(api.packages.installed_package_names());
     let rows = found
         .packages
         .into_iter()
@@ -190,6 +191,7 @@ pub(crate) async fn browse(
     let reads = rows.map(|(package, release)| {
         let hub = hub.clone();
         let api = api.clone();
+        let installed_wasm = Arc::clone(&installed_wasm);
         async move {
             let card = cards::card(
                 || api.machines.hubs.reader(&hub),
@@ -206,7 +208,9 @@ pub(crate) async fn browse(
                     .map(|tool| tool.id)
                     .collect();
             let is_builtin = builtins::is_builtin(&package);
-            let is_installed = is_builtin || api.packages.is_wasm_installed(&package);
+            let is_installed = is_builtin
+                || crate::packages_store::validate_package_name(&package)
+                    .is_ok_and(|canonical| installed_wasm.contains(&canonical));
             let is_wasm = card.has_wasm_artifact();
             let summary = card.summary().to_owned();
             (!tools.is_empty()).then(|| BrowsedPackage {
@@ -403,52 +407,20 @@ async fn resolve_install_input(
     )
     .await?;
 
-    let wasm_meta = card.wasm_artifact().ok_or_else(|| {
-        Error::validation(
-            "wasm_artifact_required",
-            format!(
-                "Package {}@{} is a legacy Python package with no .wasm artifact and cannot be installed.",
-                shown(&canonical_pkg),
-                card.release
-            ),
-        )
-        .remedy("Install a package that publishes a .wasm module, or install a local .wasm package.")
-    })?;
+    let wasm_meta = card
+        .wasm_artifact()
+        .ok_or_else(|| wasm_artifact_required_error(&canonical_pkg, &card.release))?;
 
-    let url = wasm_meta
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-        .ok_or_else(|| {
-            Error::unavailable(
-                "wasm_artifact_url_missing",
-                format!(
-                    "Hub release card for {}@{} is missing its .wasm download URL.",
-                    shown(&canonical_pkg),
-                    card.release
-                ),
-            )
-        })?;
-    let expected_sha256 = asked
-        .sha256
-        .or_else(|| {
-            wasm_meta
-                .get("sha256")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    let wit_version = asked.wit_version.or_else(|| {
-        wasm_meta
-            .get("wit_version")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
-    let signature = asked
-        .signature
-        .or_else(|| wasm_meta.get("signature").cloned().filter(|v| !v.is_null()));
+    let (url, expected_sha256, wit_version, signature) = resolve_hub_wasm_metadata(
+        &canonical_pkg,
+        &card.release,
+        wasm_meta,
+        asked.sha256.as_deref(),
+        asked.wit_version.as_deref(),
+        asked.signature,
+    )?;
 
-    let wasm_bytes = download_wasm_bounded(url).await?;
+    let wasm_bytes = download_wasm_bounded(&url).await?;
     Ok(InstallInput {
         package: canonical_pkg,
         version: card.release.clone(),
@@ -463,6 +435,95 @@ async fn resolve_install_input(
         signature,
         origin: Some(hub),
     })
+}
+
+fn wasm_artifact_required_error(canonical_pkg: &str, release: &str) -> Error {
+    let mut err = Error::validation(
+        "wasm_artifact_required",
+        format!(
+            "Package {}@{} is a legacy Python package with no .wasm artifact and cannot be installed.",
+            shown(canonical_pkg),
+            release
+        ),
+    )
+    .remedy("Install a package that publishes a .wasm module, or install a local .wasm package.");
+    err.status = Some(422);
+    err
+}
+
+fn resolve_hub_wasm_metadata(
+    canonical_pkg: &str,
+    release: &str,
+    wasm_meta: &Value,
+    asked_sha256: Option<&str>,
+    asked_wit_version: Option<&str>,
+    asked_signature: Option<Value>,
+) -> Result<(String, Option<String>, Option<String>, Option<Value>), Error> {
+    let url = wasm_meta
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Error::unavailable(
+                "wasm_artifact_url_missing",
+                format!(
+                    "Hub release card for {}@{} is missing its .wasm download URL.",
+                    shown(canonical_pkg),
+                    release
+                ),
+            )
+        })?;
+
+    let caller_sha = asked_sha256.map(str::trim).filter(|s| !s.is_empty());
+    let hub_sha = wasm_meta
+        .get("sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let expected_sha256 = match (caller_sha, hub_sha) {
+        (Some(caller), Some(hub)) => {
+            if !crate::packages_store::is_valid_sha256(caller) {
+                return Err(Error::validation(
+                    "wasm_sha256_invalid",
+                    format!(
+                        "Expected SHA-256 {caller:?} is not a valid 64-character lowercase hex digest."
+                    ),
+                ));
+            }
+            if caller != hub {
+                return Err(Error::validation(
+                    "wasm_sha256_mismatch",
+                    format!(
+                        "Requested SHA-256 {caller} does not match Hub release digest {hub}."
+                    ),
+                ));
+            }
+            Some(hub.to_owned())
+        }
+        (None, Some(hub)) => Some(hub.to_owned()),
+        (Some(caller), None) => Some(caller.to_owned()),
+        (None, None) => None,
+    };
+
+    let wit_version = asked_wit_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            wasm_meta
+                .get("wit_version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let signature = asked_signature
+        .filter(|v| !v.is_null())
+        .or_else(|| wasm_meta.get("signature").cloned().filter(|v| !v.is_null()));
+
+    Ok((url, expected_sha256, wit_version, signature))
 }
 
 fn discover_sibling_interface(wasm_path: &Path) -> Result<PathBuf, Error> {
@@ -482,27 +543,49 @@ fn discover_sibling_interface(wasm_path: &Path) -> Result<PathBuf, Error> {
     ))
 }
 
+/// Allowlist for `.wasm` download URLs (checked both on the initial URL and on every redirect hop).
+fn is_allowed_wasm_url(parsed: &url::Url) -> bool {
+    match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+const MAX_WASM_REDIRECT_HOPS: usize = 5;
+
 async fn download_wasm_bounded(url: &str) -> Result<Vec<u8>, Error> {
     let parsed = url::Url::parse(url).map_err(|e| {
         Error::validation("wasm_url_invalid", format!("Invalid .wasm artifact URL: {e}"))
     })?;
-    let allowed_scheme = match parsed.scheme() {
-        "https" => true,
-        "http" => matches!(
-            parsed.host_str(),
-            Some("127.0.0.1" | "localhost" | "::1")
-        ),
-        _ => false,
-    };
-    if !allowed_scheme {
+    if !is_allowed_wasm_url(&parsed) {
         return Err(Error::forbidden(
             "wasm_url_scheme_refused",
-            format!("Refusing non-HTTPS .wasm download URL: {url}"),
+            format!("Refusing disallowed .wasm download URL: {url}"),
         ));
     }
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_WASM_REDIRECT_HOPS {
+            return attempt.error("too many redirects while fetching .wasm artifact");
+        }
+        if !is_allowed_wasm_url(attempt.url()) {
+            let bad_url = attempt.url().to_string();
+            return attempt.error(format!(
+                "refused redirect to disallowed .wasm download URL: {bad_url}"
+            ));
+        }
+        attempt.follow()
+    });
+
     let client = reqwest::Client::builder()
         .timeout(WASM_DOWNLOAD_TIMEOUT)
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| Error::internal("wasm_http_client", e.to_string()))?;
     let response = client
@@ -1013,5 +1096,129 @@ mod tests {
 
         let Json(Tools { tools: after }) = list_tools(&api, Asked::default()).await.unwrap();
         assert!(!after.iter().any(|t| t.id == "acme/filter/apply"));
+    }
+
+    #[test]
+    fn wasm_artifact_required_returns_http_422() {
+        let err = wasm_artifact_required_error("_/hidream-o1", "0.13.1");
+        assert_eq!(err.code, "wasm_artifact_required");
+        assert_eq!(err.http_status(), 422);
+        let resp = Refusal(err).into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn hub_wasm_metadata_rejects_empty_sha256_bypass_and_mismatch() {
+        let hub_sha = "a".repeat(64);
+        let other_sha = "b".repeat(64);
+        let wasm_meta = json!({
+            "url": "https://cdn.tensorhub.com/acme/filter/0.1.0/module.wasm",
+            "sha256": hub_sha,
+            "wit_version": "strassen:v1@0.1.0"
+        });
+
+        // Empty or whitespace caller sha256/wit_version MUST NOT bypass Hub metadata.
+        let (url, sha, wit, _) = resolve_hub_wasm_metadata(
+            "acme/filter",
+            "0.1.0",
+            &wasm_meta,
+            Some("   "),
+            Some(""),
+            None,
+        )
+        .unwrap();
+        assert_eq!(url, "https://cdn.tensorhub.com/acme/filter/0.1.0/module.wasm");
+        assert_eq!(sha.as_deref(), Some(hub_sha.as_str()));
+        assert_eq!(wit.as_deref(), Some("strassen:v1@0.1.0"));
+
+        // Matching caller sha256 succeeds.
+        let (_, sha, _, _) = resolve_hub_wasm_metadata(
+            "acme/filter",
+            "0.1.0",
+            &wasm_meta,
+            Some(&hub_sha),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sha.as_deref(), Some(hub_sha.as_str()));
+
+        // Disagreeing caller sha256 fails loudly instead of overriding Hub digest.
+        let err = resolve_hub_wasm_metadata(
+            "acme/filter",
+            "0.1.0",
+            &wasm_meta,
+            Some(&other_sha),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "wasm_sha256_mismatch");
+    }
+
+    #[test]
+    fn wasm_download_url_allowlist_supports_ipv6_loopback_and_blocks_ssrf() {
+        for ok in [
+            "https://cdn.tensorhub.com/acme/filter/module.wasm",
+            "http://127.0.0.1:8080/module.wasm",
+            "http://localhost:8080/module.wasm",
+            "http://[::1]:8080/module.wasm",
+        ] {
+            let parsed = url::Url::parse(ok).unwrap();
+            assert!(is_allowed_wasm_url(&parsed), "expected allowed URL: {ok}");
+        }
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://example.com/module.wasm",
+            "file:///etc/passwd",
+            "ftp://cdn.tensorhub.com/module.wasm",
+        ] {
+            let parsed = url::Url::parse(bad).unwrap();
+            assert!(!is_allowed_wasm_url(&parsed), "expected refused URL: {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_wasm_bounded_blocks_disallowed_redirect_and_allows_loopback_redirect() {
+        use axum::{Router, http::StatusCode, response::Redirect, routing::get};
+
+        let wasm = sample_wasm();
+        let wasm_body = wasm.clone();
+        let app = Router::new()
+            .route(
+                "/ssrf",
+                get(|| async { Redirect::temporary("http://169.254.169.254/latest/meta-data") }),
+            )
+            .route(
+                "/ok-redirect",
+                get(|| async { Redirect::temporary("/module.wasm") }),
+            )
+            .route(
+                "/module.wasm",
+                get(move || {
+                    let body = wasm_body.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Allowed loopback redirect succeeds and returns the exact Wasm bytes.
+        let downloaded = download_wasm_bounded(&format!("http://{addr}/ok-redirect"))
+            .await
+            .unwrap();
+        assert_eq!(downloaded, wasm);
+
+        // Redirect to link-local metadata IP is blocked by redirect policy.
+        let err = download_wasm_bounded(&format!("http://{addr}/ssrf"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "wasm_download_failed");
+
+        server.abort();
     }
 }
