@@ -1,7 +1,16 @@
-//! What can be dropped on a canvas: `GET /v1/tools`, every function that makes media of every package the Hub lists, of what this
-//! computer has installed or reads from source and of what a search finds on the Hub, less the tools you took off; and what a tool
-//! makes, for a node of it. The list is the same for every machine, never waits on the Hub, and is told changed on `/v1/events`
-//! (`tools.changed`), so a page reads it once and again only when told (cl-1126).
+//! What can be dropped on a canvas (`GET /v1/tools`) and local `.wasm` package management
+//! (`/v1/packages/installed`, `/v1/packages/install`, `/v1/packages/installed/{org}/{name}`).
+//!
+//! `GET /v1/tools` returns **only installed tools**:
+//! 1. Built-in `cozy/edit`,
+//! 2. Project local code (when `project` is specified),
+//! 3. Dev-home checkout overrides (when configured),
+//! 4. Embedded built-in Strassen and native LLM packages (`api::builtins`), and
+//! 5. Locally installed `.wasm` packages from `~/.cozy/packages/<sha256>/`.
+//!
+//! TensorHub catalog browsing stays separated under `GET /v1/tools/browse` so uninstalled Hub
+//! packages (including legacy Python-only packages) never leak into the canvas tool menu.
+
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -12,65 +21,74 @@ use std::{
 use axum::{
     Json,
     body::Bytes,
-    extract::{Query, State, rejection::{BytesRejection, QueryRejection}},
+    extract::{
+        Path as AxumPath, Query, State,
+        rejection::{BytesRejection, QueryRejection},
+    },
     response::Response,
 };
+use base64::Engine as _;
 use futures_util::{StreamExt as _, stream};
 use ::api::hub::cards;
 use api::{
-    calcifer::On,
+    builtins,
+    calcifer::tool::{
+        self, Browsed, BrowsedPackage, InstallPackageRequest, InstalledPackage, InstalledPackages,
+        Tool, UninstalledPackage, Tools,
+    },
     choices::{self, Choices},
     config::Origin,
     error::{Error, Kind},
     interface::Interface,
-    names::{ROOT, shown},
-    calcifer::tool::{self, BrowsedPackage, Browsed, Tool, ToolList, ToolListChange, Tools},
+    names::shown,
+    target::Published,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use tensorfs::format::newest_by;
 
 use crate::{
     api::{Api, Refusal, parse},
-    checkout, local_code, private_io,
+    checkout, local_code,
+    packages_store::{InstallInput, MAX_WASM_BYTES, PackagesStore},
+    private_io,
     project::{self, vault},
     runs::{self, target},
 };
 
 /// The most `browse` reads of the Hub, and how many packages one page of the Hub's list holds.
 const MOST_BROWSED: u32 = 200;
-/// How many packages one list reads of the Hub.
+/// Default page size for `GET /v1/tools/browse`.
 const LISTED: u32 = 50;
-/// How many cards it reads at once; each is read once, then kept.
+/// How many cards `browse` reads at once; each is read once, then kept.
 const READS: usize = 8;
-/// A Hub slower than this leaves a search with what's listed.
+/// A Hub slower than this leaves callers with local facts.
 pub(crate) const HUB_LATE: Duration = Duration::from_secs(5);
-/// A Hub's catalog is read again at most this often while a page is open: the Hub tells nothing of a release (Paul, 11-17: "maybe
-/// re-fetch every couple minutes").
-const CATALOG_EVERY: Duration = Duration::from_secs(300);
-/// A read of the Hub asked again within this is the one already made.
-const ASK_AGAIN: Duration = Duration::from_secs(10);
-/// The longest one read of a Hub's catalog goes on.
-const CATALOG_MOST: Duration = Duration::from_secs(120);
+/// Body limit for `POST /v1/packages/install` (accommodates 32 MiB `.wasm` base64-encoded + JSON metadata).
+pub(crate) const MAX_INSTALL_BODY: usize = 48 << 20;
+/// Timeout for downloading a `.wasm` artifact from TensorHub during `POST /v1/packages/install`.
+const WASM_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Default, Deserialize)]
 pub(crate) struct Asked {
-    /// Words: what's installed by its name and what it does, and the Hub's own search.
+    /// Words: filters installed tools by package name, title, or label.
     q: Option<String>,
     hub: Option<String>,
-    /// A project: the local code its nodes name comes first, and no other local code is listed.
+    /// A project: includes local code referenced by that project's boxes.
     project: Option<String>,
 }
 
-/// `GET /v1/tools`: the Edit, local code, the dev home's checkout, what this computer has installed, then every package the Hub lists and
-/// any you added, each at its newest; with `q`, what fits it and the Hub's search for it. The same for every machine (cl-1126).
-pub(crate) async fn list(State(api): State<Arc<Api>>, query: Result<Query<Asked>, QueryRejection>) -> Result<Response, Refusal> {
+/// `GET /v1/tools`: installed tools only — `cozy/edit`, project local code, dev-home checkout
+/// overrides, embedded built-in Strassen/LLM packages, and locally installed `.wasm` packages.
+pub(crate) async fn list(
+    State(api): State<Arc<Api>>,
+    query: Result<Query<Asked>, QueryRejection>,
+) -> Result<Response, Refusal> {
     let Query(asked) = query?;
     let project = asked.project.clone();
     vault::project_reply(&api, project.as_deref(), list_tools(&api, asked)).await
 }
 
-/// Every tool `GET /v1/tools` lists with nothing asked: those `GET /v1/openai/models` names (xs-209).
+/// Every installed tool `GET /v1/tools` lists with nothing asked: those `GET /v1/openai/models` names (xs-209).
 pub(crate) async fn listed(api: &Arc<Api>) -> Result<Vec<Tool>, Refusal> {
     Ok(list_tools(api, Asked::default()).await?.0.tools)
 }
@@ -78,68 +96,66 @@ pub(crate) async fn listed(api: &Arc<Api>) -> Result<Vec<Tool>, Refusal> {
 async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal> {
     let hub = runs::hub(api, asked.hub.as_deref().unwrap_or_default());
     let q = asked.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
-    let mine = mine(api)?;
-    let (local, named) = match asked.project.as_deref() {
+    let local = match asked.project.as_deref() {
         Some(named) => {
             let root = project::named(api, named).map_err(Refusal)?;
             let scope = private_io::of_output(&project::landing(&root)).map_err(Refusal)?;
             private_io::context(scope, async {
                 let local = project::local_code_named(api, named)?;
-                let tools = project::tools_named(api, named)?;
-                Ok::<_, Refusal>((Box::pin(read_local(api, &hub, local)).await, tools))
-            }).await?
+                Ok::<_, Refusal>(Box::pin(read_local(api, &hub, local)).await)
+            })
+            .await?
         }
-        None => (vec![], BTreeSet::new()),
+        None => vec![],
     };
-    // A dev home's checkout's first-party packages are their source's, not the Hub's (xs-195), read once per state of it (cl-1126).
+    // A dev home's checkout overrides matching first-party built-ins (xs-195).
     let source = crate::source_tools::listed(api, &hub);
-    let held: Vec<Tool> = held(api, &hub).await.into_iter().filter(|tool| !checkout::holds(&tool.package)).chain(fetched(api).await).collect();
-    let installed: BTreeSet<String> = held.iter().map(|tool| tool.package.clone()).collect();
-    let catalog = api.listing.tools(api, &hub);
-    let listed = catalog.iter().filter(|tool| !installed.contains(&tool.package) && !checkout::holds(&tool.package)).cloned();
-    let mut tools: Vec<Tool> = std::iter::once(tool::edit()).chain(local).chain(source).chain(held).chain(listed).collect();
-    tools.extend(on_your_list(api, &hub, &mine, &tools));
-    tools.extend(named_by_boxes(api, &hub, &named, &tools));
-    // Taken off is off at rest, but not for a project whose boxes name it; a search still finds it.
-    tools.retain(|tool| q.map_or_else(|| !mine.without.contains(&tool.id) || named.contains(&tool.id), |q| says(tool, q)));
+    let source_packages: BTreeSet<String> = source.iter().map(|tool| tool.package.clone()).collect();
+    let built_in: Vec<Tool> = builtins::tools()
+        .into_iter()
+        .filter(|tool| !checkout::holds(&tool.package) && !source_packages.contains(&tool.package))
+        .collect();
+    let seen_packages: BTreeSet<String> = source_packages
+        .into_iter()
+        .chain(built_in.iter().map(|tool| tool.package.clone()))
+        .collect();
+    let wasm_tools: Vec<Tool> = api
+        .packages
+        .tools()
+        .into_iter()
+        .filter(|tool| !seen_packages.contains(&tool.package))
+        .collect();
+
+    let mut tools: Vec<Tool> = std::iter::once(tool::edit())
+        .chain(local)
+        .chain(source)
+        .chain(built_in)
+        .chain(wasm_tools)
+        .collect();
+
     if let Some(q) = q {
-        let listed: BTreeSet<String> = tools.iter().map(|tool| tool.package.clone()).collect();
-        // A Hub that doesn't answer leaves the search with what's listed.
-        if let Ok(Ok(found)) = tokio::time::timeout(HUB_LATE, on_the_hub(api, &hub, q)).await {
-            tools.extend(found.into_iter().filter(|tool| !listed.contains(&tool.package) && !checkout::holds(&tool.package)));
-        }
+        tools.retain(|tool| says(tool, q));
     }
-    // What's read of the Hub later is told as `tools.changed`.
+
     crate::hub::checkpoints::families(api, &hub, &mut tools);
     Ok(Json(Tools { tools }))
 }
 
-/// Your changes to the list: yours, not a project's, kept in `state.db`.
-fn mine(api: &Api) -> Result<ToolList, Refusal> {
-    Ok(api.calcifer.store().tool_list()?)
-}
-
-/// A package as the Hub's paths name it.
-fn owned(package: &str) -> String {
-    match package.contains('/') {
-        true => package.to_owned(),
-        false => format!("{ROOT}/{package}"),
-    }
-}
-
-/// `POST /v1/tools/list`: a package on your list, beside what the Hub lists, all of it again if some was taken off, or tools off it. Nothing is installed or deleted, and a box
-/// of a tool taken off goes on as it was. Local code is a project's, named by its boxes (cl-819): a path is refused.
-pub(crate) async fn change(State(api): State<Arc<Api>>, body: Result<Bytes, BytesRejection>) -> Result<Json<ToolList>, Refusal> {
-    let asked: ToolListChange = parse(&body?)?;
-    if let Some(path) = asked.add.as_deref().filter(|package| api::target::written_as_path(package)) {
-        let said = format!("{path} is local code, which belongs to a project. Use it from a box, by its path from the project's folder.");
-        return Err(Refusal(Error::new(Kind::Usage, "tool_list_local", said).next("cozy open")));
-    }
-    let add = asked.add.map(|package| (owned(&package), format!("{}/", shown(&package))));
-    let add = add.as_ref().map(|(full, shown_as)| (full.as_str(), shown_as.as_str()));
-    let mine = api.calcifer.store().change_tool_list(add, &asked.remove).map_err(|why| Refusal(Error::new(Kind::Unavailable, "tool_list_io", why.to_string())))?;
-    crate::events::tools_changed();
-    Ok(Json(mine))
+/// Retired `POST /v1/tools/list`: fails loudly with HTTP 410 Gone now that `GET /v1/tools` serves
+/// installed packages only and package installation/removal lives at `/v1/packages/install` and
+/// `/v1/packages/installed/{org}/{name}`.
+pub(crate) async fn change(
+    State(_api): State<Arc<Api>>,
+    _body: Result<Bytes, BytesRejection>,
+) -> Result<Response, Refusal> {
+    let mut err = Error::new(
+        Kind::Usage,
+        "tool_list_retired",
+        "POST /v1/tools/list has been retired: GET /v1/tools now lists only installed tools (built-in Strassen packages and installed .wasm packages).",
+    )
+    .remedy("Use POST /v1/packages/install to install a .wasm package and DELETE /v1/packages/installed/{org}/{name} to uninstall one.");
+    err.status = Some(410);
+    Err(Refusal(err))
 }
 
 #[derive(Deserialize)]
@@ -149,176 +165,551 @@ pub(crate) struct Browsing {
     hub: Option<String>,
 }
 
-/// `GET /v1/tools/browse`: the Hub's packages that make media, each with what it does. Reading one installs nothing, and each card is read once.
-pub(crate) async fn browse(State(api): State<Arc<Api>>, query: Result<Query<Browsing>, QueryRejection>) -> Result<Json<Browsed>, Refusal> {
+/// `GET /v1/tools/browse`: the Hub's packages that make media, for the separate Browse & Install
+/// menu. Reports install status, built-in status, and whether the Hub release carries a `.wasm`
+/// artifact.
+pub(crate) async fn browse(
+    State(api): State<Arc<Api>>,
+    query: Result<Query<Browsing>, QueryRejection>,
+) -> Result<Json<Browsed>, Refusal> {
     let Query(asked) = query?;
     let hub = runs::hub(&api, asked.hub.as_deref().unwrap_or_default());
     let q = asked.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let limit = asked.limit.unwrap_or(LISTED).clamp(1, MOST_BROWSED);
     let reader = api.machines.hubs.reader(&hub).map_err(Refusal)?;
-    let found = reader.search_packages(q, limit).await.map_err(|why| Refusal(cards::refusal(why)))?;
+    let found = reader
+        .search_packages(q, limit)
+        .await
+        .map_err(|why| Refusal(cards::refusal(why)))?;
     let older = (found.search.total - found.packages.len() as i64).max(0);
     let root = api.machines.hubs.home().root();
-    let rows = found.packages.into_iter().filter_map(|row| Some((format!("{}/{}", row.org, row.name), row.latest_release?)));
+    let installed_wasm = Arc::new(api.packages.installed_package_names());
+    let rows = found
+        .packages
+        .into_iter()
+        .filter_map(|row| Some((format!("{}/{}", row.org, row.name), row.latest_release?)));
     let reads = rows.map(|(package, release)| {
         let hub = hub.clone();
         let api = api.clone();
+        let installed_wasm = Arc::clone(&installed_wasm);
         async move {
-            let card = cards::card(|| api.machines.hubs.reader(&hub), root, &hub, &package, &release).await.ok()?;
-            let tools: Vec<String> = tool::tools_of(&package, &card.release, &card.interface, card.summary()).into_iter().map(|tool| tool.id).collect();
-            (!tools.is_empty()).then(|| BrowsedPackage { package: shown(&package), summary: card.summary().to_owned(), tools })
+            let card = cards::card(
+                || api.machines.hubs.reader(&hub),
+                root,
+                &hub,
+                &package,
+                &release,
+            )
+            .await
+            .ok()?;
+            let tools: Vec<String> =
+                tool::tools_of(&package, &card.release, &card.interface, card.summary())
+                    .into_iter()
+                    .map(|tool| tool.id)
+                    .collect();
+            let is_builtin = builtins::is_builtin(&package);
+            let is_installed = is_builtin
+                || crate::packages_store::validate_package_name(&package)
+                    .is_ok_and(|canonical| installed_wasm.contains(&canonical));
+            let is_wasm = card.has_wasm_artifact();
+            let summary = card.summary().to_owned();
+            (!tools.is_empty()).then(|| BrowsedPackage {
+                package: shown(&package),
+                release: card.release,
+                summary,
+                tools,
+                installed: is_installed,
+                builtin: is_builtin,
+                wasm: is_wasm,
+            })
         }
     });
-    let packages = stream::iter(reads).buffered(READS).collect::<Vec<_>>().await.into_iter().flatten().collect();
+    let packages = stream::iter(reads)
+        .buffered(READS)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     Ok(Json(Browsed { packages, older }))
 }
 
-/// The tools of each package you added that `listed` lacks (`newest_tools`).
-fn on_your_list(api: &Arc<Api>, hub: &str, mine: &ToolList, listed: &[Tool]) -> Vec<Tool> {
-    let lacking = mine.packages.iter().filter(|package| !listed.iter().any(|tool| tool.package == shown(package)));
-    newest_tools(api, hub, lacking.cloned())
+/// `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm`
+/// package under `~/.cozy/packages/<sha256>/`.
+pub(crate) async fn installed_packages(
+    State(api): State<Arc<Api>>,
+) -> Result<Json<InstalledPackages>, Refusal> {
+    let packages = api.packages.list_installed().map_err(Refusal)?;
+    Ok(Json(InstalledPackages { packages }))
 }
 
-/// The packages of the tools a project's boxes name that `listed` lacks, each a box's tool once more (`newest_tools`): a box of a package
-/// the Hub doesn't list is drawn as its tool, with no search per box.
-fn named_by_boxes(api: &Arc<Api>, hub: &str, named: &BTreeSet<String>, listed: &[Tool]) -> Vec<Tool> {
-    let lacking = named.iter().filter(|id| !listed.iter().any(|tool| &tool.id == *id)).filter_map(|id| api::target::Published::parse(id).ok());
-    newest_tools(api, hub, lacking.map(|published| published.package).collect::<BTreeSet<_>>())
+/// `POST /v1/packages/install`: validate and install a `.wasm` package from a local file path,
+/// inline base64 bytes, or a TensorHub release carrying a `.wasm` artifact, then emit
+/// `tools.changed`.
+pub(crate) async fn install_package(
+    State(api): State<Arc<Api>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<InstalledPackage>, Refusal> {
+    let asked: InstallPackageRequest = parse(&body?)?;
+    let install_input = resolve_install_input(&api, asked).await.map_err(Refusal)?;
+    let packages = api.packages.clone();
+    let installed = tokio::task::spawn_blocking(move || packages.install(install_input))
+        .await
+        .map_err(|e| Refusal(Error::internal("package_install_task", e.to_string())))?
+        .map_err(Refusal)?;
+    crate::events::tools_changed();
+    Ok(Json(installed))
 }
 
-/// Each package's tools by its newest card kept here: nothing's installed by listing it, and the list never waits on the Hub. One with
-/// none kept is read behind the list (`read_newest`), and joins it once read (`tools.changed`).
-fn newest_tools(api: &Arc<Api>, hub: &str, packages: impl IntoIterator<Item = String>) -> Vec<Tool> {
-    let root = api.machines.hubs.home().root();
-    let mut wanted = vec![];
-    for package in packages {
-        match newest_by(cards::kept_releases(root, hub, &package), |release| release) {
-            Some(release) => wanted.push((package, release)),
-            None => read_newest(api, hub, &package),
-        }
+/// `DELETE /v1/packages/installed/{org}/{name}`: uninstall a `.wasm` package and garbage-collect
+/// its `<sha256>/` directory if unreferenced. Loudly refuses built-ins with HTTP 409.
+pub(crate) async fn uninstall_package(
+    State(api): State<Arc<Api>>,
+    AxumPath((org, name)): AxumPath<(String, String)>,
+) -> Result<Json<UninstalledPackage>, Refusal> {
+    let packages = api.packages.clone();
+    let removed = tokio::task::spawn_blocking(move || packages.uninstall(&org, &name))
+        .await
+        .map_err(|e| Refusal(Error::internal("package_uninstall_task", e.to_string())))?
+        .map_err(Refusal)?;
+    crate::events::tools_changed();
+    Ok(Json(removed))
+}
+
+async fn resolve_install_input(
+    api: &Arc<Api>,
+    asked: InstallPackageRequest,
+) -> Result<InstallInput, Error> {
+    let has_path = asked.path.as_deref().is_some_and(|p| !p.trim().is_empty());
+    let has_b64 = asked
+        .wasm_base64
+        .as_deref()
+        .is_some_and(|b| !b.trim().is_empty());
+
+    if has_path && has_b64 {
+        return Err(Error::validation(
+            "package_install_ambiguous",
+            "Specify either `path` or `wasm_base64`, not both.",
+        ));
     }
-    kept_tools(api, hub, wanted)
-}
 
-/// Reads `package`'s newest release's card behind the caller, once at a time and at most each [`ASK_AGAIN`]: `tools.changed` once kept.
-fn read_newest(api: &Arc<Api>, hub: &str, package: &str) {
-    if !asking(&format!("{} {package} newest", canonical(hub))) {
-        return;
+    if let Some(raw_path) = asked.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        let wasm_path = PathBuf::from(raw_path);
+        let iface_override = asked
+            .interface_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+        let inline_iface = asked.package_interface;
+
+        let (wasm_bytes, interface_doc) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+            let wasm_bytes = PackagesStore::read_local_wasm(&wasm_path)?;
+            let interface_doc = match inline_iface {
+                Some(doc) => doc,
+                None => {
+                    let iface_path = match iface_override {
+                        Some(p) => p,
+                        None => discover_sibling_interface(&wasm_path)?,
+                    };
+                    PackagesStore::read_local_interface(&iface_path)?
+                }
+            };
+            Ok((wasm_bytes, interface_doc))
+        })
+        .await
+        .map_err(|e| Error::internal("package_read_local", e.to_string()))??;
+
+        return Ok(InstallInput {
+            package: asked.package,
+            version: asked.version.unwrap_or_else(|| "0.1.0".to_owned()),
+            summary: asked.summary.unwrap_or_default(),
+            wasm_bytes,
+            expected_sha256: asked.sha256,
+            interface_doc,
+            wit_version: asked.wit_version,
+            signature: asked.signature,
+            origin: Some("local".to_owned()),
+        });
     }
-    let (api, hub, package) = (api.clone(), hub.to_owned(), package.to_owned());
-    tokio::spawn(async move {
-        let root = api.machines.hubs.home().root();
-        let had = newest_by(cards::kept_releases(root, &hub, &package), |release| release);
-        let newest = async { cards::releases(&api.machines.hubs.reader(&hub)?, &package).await?.newest(&package) };
-        if let Ok(Ok(newest)) = tokio::time::timeout(CATALOG_MOST, newest).await
-            && had.as_deref() != Some(newest.as_str())
-            && cards::card(|| api.machines.hubs.reader(&hub), root, &hub, &package, &newest).await.is_ok()
-        {
-            crate::events::tools_changed();
+
+    if let Some(raw_b64) = asked
+        .wasm_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        // Fast upper bound before decoding: base64 expands by 4/3.
+        if raw_b64.len() > (MAX_WASM_BYTES / 3 + 2) * 4 {
+            return Err(Error::validation(
+                "wasm_too_large",
+                format!(
+                    "Encoded Wasm payload exceeds the {} MiB maximum.",
+                    MAX_WASM_BYTES / (1024 * 1024)
+                ),
+            ));
         }
-        asked(&format!("{} {package} newest", canonical(&hub)));
-    });
+        let wasm_bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw_b64)
+            .map_err(|e| {
+                Error::validation("wasm_base64_invalid", format!("Invalid base64 wasm_base64: {e}"))
+            })?;
+        let interface_doc = asked.package_interface.ok_or_else(|| {
+            Error::validation(
+                "package_interface_missing",
+                "`package_interface` is required when installing from `wasm_base64`.",
+            )
+        })?;
+        return Ok(InstallInput {
+            package: asked.package,
+            version: asked.version.unwrap_or_else(|| "0.1.0".to_owned()),
+            summary: asked.summary.unwrap_or_default(),
+            wasm_bytes,
+            expected_sha256: asked.sha256,
+            interface_doc,
+            wit_version: asked.wit_version,
+            signature: asked.signature,
+            origin: Some("inline".to_owned()),
+        });
+    }
+
+    // Hub install path: fetch release card from TensorHub and require a `.wasm` artifact.
+    let canonical_pkg = crate::packages_store::validate_package_name(&asked.package)?;
+    if builtins::is_builtin(&canonical_pkg) {
+        return Err(Error::conflict(
+            "builtin_package_cannot_overwrite",
+            format!(
+                "Built-in package {} ships with Cozy and is already installed.",
+                shown(&canonical_pkg)
+            ),
+        ));
+    }
+    let hub = runs::hub(api, asked.hub.as_deref().unwrap_or_default());
+    let reader = api.machines.hubs.reader(&hub)?;
+    let release = match asked
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) => v.to_owned(),
+        None => cards::releases(&reader, &canonical_pkg)
+            .await?
+            .newest(&canonical_pkg)?,
+    };
+    let root = api.machines.hubs.home().root();
+    let card = cards::card(
+        || api.machines.hubs.reader(&hub),
+        root,
+        &hub,
+        &canonical_pkg,
+        &release,
+    )
+    .await?;
+
+    let wasm_meta = card
+        .wasm_artifact()
+        .ok_or_else(|| wasm_artifact_required_error(&canonical_pkg, &card.release))?;
+
+    let (url, expected_sha256, wit_version, signature) = resolve_hub_wasm_metadata(
+        &canonical_pkg,
+        &card.release,
+        wasm_meta,
+        asked.sha256.as_deref(),
+        asked.wit_version.as_deref(),
+        asked.signature,
+    )?;
+
+    let wasm_bytes = download_wasm_bounded(&url).await?;
+    Ok(InstallInput {
+        package: canonical_pkg,
+        version: card.release.clone(),
+        summary: asked
+            .summary
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| card.summary().to_owned()),
+        wasm_bytes,
+        expected_sha256,
+        interface_doc: card.interface_document().clone(),
+        wit_version,
+        signature,
+        origin: Some(hub),
+    })
 }
 
-/// Each `(package, release)`'s tools by its kept card, in the order asked; one not kept is read behind the list (`tools.changed` once it is).
-fn kept_tools(api: &Arc<Api>, hub: &str, wanted: Vec<(String, String)>) -> Vec<Tool> {
-    let root = api.machines.hubs.home().root();
-    let mut tools = vec![];
-    for (package, release) in wanted {
-        match cards::kept(root, hub, &package, &release) {
-            Some(card) => tools.extend(tool::tools_of(&package, &card.release, &card.interface, card.summary())),
-            None if asking(&format!("{} {package}@{release}", canonical(hub))) => {
-                let (api, hub) = (api.clone(), hub.to_owned());
-                tokio::spawn(async move {
-                    let root = api.machines.hubs.home().root();
-                    let read = cards::card(|| api.machines.hubs.reader(&hub), root, &hub, &package, &release);
-                    if let Ok(Ok(_)) = tokio::time::timeout(CATALOG_MOST, read).await {
-                        crate::events::tools_changed();
-                    }
-                    asked(&format!("{} {package}@{release}", canonical(&hub)));
-                });
+fn wasm_artifact_required_error(canonical_pkg: &str, release: &str) -> Error {
+    let mut err = Error::validation(
+        "wasm_artifact_required",
+        format!(
+            "Package {}@{} is a legacy Python package with no .wasm artifact and cannot be installed.",
+            shown(canonical_pkg),
+            release
+        ),
+    )
+    .remedy("Install a package that publishes a .wasm module, or install a local .wasm package.");
+    err.status = Some(422);
+    err
+}
+
+fn resolve_hub_wasm_metadata(
+    canonical_pkg: &str,
+    release: &str,
+    wasm_meta: &Value,
+    asked_sha256: Option<&str>,
+    asked_wit_version: Option<&str>,
+    asked_signature: Option<Value>,
+) -> Result<(String, Option<String>, Option<String>, Option<Value>), Error> {
+    let url = wasm_meta
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Error::unavailable(
+                "wasm_artifact_url_missing",
+                format!(
+                    "Hub release card for {}@{} is missing its .wasm download URL.",
+                    shown(canonical_pkg),
+                    release
+                ),
+            )
+        })?;
+
+    let caller_sha = asked_sha256.map(str::trim).filter(|s| !s.is_empty());
+    let hub_sha = wasm_meta
+        .get("sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let expected_sha256 = match (caller_sha, hub_sha) {
+        (Some(caller), Some(hub)) => {
+            if !crate::packages_store::is_valid_sha256(caller) {
+                return Err(Error::validation(
+                    "wasm_sha256_invalid",
+                    format!(
+                        "Expected SHA-256 {caller:?} is not a valid 64-character lowercase hex digest."
+                    ),
+                ));
             }
-            None => {}
+            if caller != hub {
+                return Err(Error::validation(
+                    "wasm_sha256_mismatch",
+                    format!(
+                        "Requested SHA-256 {caller} does not match Hub release digest {hub}."
+                    ),
+                ));
+            }
+            Some(hub.to_owned())
+        }
+        (None, Some(hub)) => Some(hub.to_owned()),
+        (Some(caller), None) => Some(caller.to_owned()),
+        (None, None) => None,
+    };
+
+    let wit_version = asked_wit_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            wasm_meta
+                .get("wit_version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let signature = asked_signature
+        .filter(|v| !v.is_null())
+        .or_else(|| wasm_meta.get("signature").cloned().filter(|v| !v.is_null()));
+
+    Ok((url, expected_sha256, wit_version, signature))
+}
+
+fn discover_sibling_interface(wasm_path: &Path) -> Result<PathBuf, Error> {
+    let parent = wasm_path.parent().unwrap_or_else(|| Path::new("."));
+    for candidate in ["interface.json", "package_interface.json"] {
+        let path = parent.join(candidate);
+        if path.exists() {
+            return Ok(path);
         }
     }
-    tools
+    Err(Error::validation(
+        "package_interface_missing",
+        format!(
+            "No interface.json or package_interface.json found next to {}; pass `interface_path` or `package_interface`.",
+            wasm_path.display()
+        ),
+    ))
 }
 
-/// The reads of the Hub going behind a list, and when each last began: one at a time, and one asked again within [`ASK_AGAIN`] is the
-/// one made.
-static ASKING: LazyLock<Mutex<HashMap<String, (bool, Instant)>>> = LazyLock::new(Mutex::default);
-
-/// Whether this caller makes the read `key` names.
-fn asking(key: &str) -> bool {
-    let mut asking = ASKING.lock().expect("asking lock");
-    if asking.get(key).is_some_and(|(going, at)| *going || at.elapsed() < ASK_AGAIN) {
-        return false;
+/// Allowlist for `.wasm` download URLs (checked both on the initial URL and on every redirect hop).
+fn is_allowed_wasm_url(parsed: &url::Url) -> bool {
+    match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
     }
-    asking.insert(key.to_owned(), (true, Instant::now()));
-    true
 }
 
-fn asked(key: &str) {
-    if let Some((going, _)) = ASKING.lock().expect("asking lock").get_mut(key) {
-        *going = false;
+const MAX_WASM_REDIRECT_HOPS: usize = 5;
+
+async fn download_wasm_bounded(url: &str) -> Result<Vec<u8>, Error> {
+    let parsed = url::Url::parse(url).map_err(|e| {
+        Error::validation("wasm_url_invalid", format!("Invalid .wasm artifact URL: {e}"))
+    })?;
+    if !is_allowed_wasm_url(&parsed) {
+        return Err(Error::forbidden(
+            "wasm_url_scheme_refused",
+            format!("Refusing disallowed .wasm download URL: {url}"),
+        ));
     }
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_WASM_REDIRECT_HOPS {
+            return attempt.error("too many redirects while fetching .wasm artifact");
+        }
+        if !is_allowed_wasm_url(attempt.url()) {
+            let bad_url = attempt.url().to_string();
+            return attempt.error(format!(
+                "refused redirect to disallowed .wasm download URL: {bad_url}"
+            ));
+        }
+        attempt.follow()
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(WASM_DOWNLOAD_TIMEOUT)
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| Error::internal("wasm_http_client", e.to_string()))?;
+    let response = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| Error::unavailable("wasm_download_failed", format!("Failed to fetch .wasm artifact: {e}")))?;
+    if !response.status().is_success() {
+        return Err(Error::unavailable(
+            "wasm_download_failed",
+            format!("Hub returned HTTP {} while fetching .wasm artifact.", response.status()),
+        ));
+    }
+    if let Some(len) = response.content_length()
+        && len > MAX_WASM_BYTES as u64
+    {
+        return Err(Error::validation(
+            "wasm_too_large",
+            format!(
+                "Remote .wasm artifact is {len} bytes, exceeding the {} MiB maximum.",
+                MAX_WASM_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+
+    let mut out = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| {
+            Error::unavailable("wasm_download_failed", format!("Interrupted while reading .wasm artifact: {e}"))
+        })?;
+        if out.len().saturating_add(chunk.len()) > MAX_WASM_BYTES {
+            return Err(Error::validation(
+                "wasm_too_large",
+                format!(
+                    "Remote .wasm artifact exceeded the {} MiB maximum while streaming.",
+                    MAX_WASM_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
-/// The tools of each local package `named`, by its path as it's written, and saying they're local: what a project's nodes name, and what's on
-/// your list, read as the list reads it for every machine (`local_code::read_source`). One that can't be read is left out, and a render says why.
+/// The tools of each local package `named`, by its path as it's written, and saying they're local: what a project's nodes name,
+/// read as the list reads it for every machine (`local_code::read_source`). One that can't be read is left out, and a render says why.
 async fn read_local(api: &Arc<Api>, hub: &str, named: Vec<(String, PathBuf)>) -> Vec<Tool> {
     let scope = private_io::current();
     let private = scope.is_some();
-    // Each function is read at once, the static describer's reading kept in its project by its tree. What's known answers now; one
-    // read anew goes on past the list, its landing told as `tools.changed`, and the next list has it.
-    let reads: Vec<_> = named.into_iter().map(|(written, path)| (written, reading(api, hub, scope.clone(), path))).collect();
+    let reads: Vec<_> = named
+        .into_iter()
+        .map(|(written, path)| (written, reading(api, hub, scope.clone(), path)))
+        .collect();
     let now = tokio::time::Instant::now() + LOCAL_NOW;
     let mut tools = vec![];
     for (written, read) in reads {
-        let Ok(Some(described)) = tokio::time::timeout_at(now, read).await else { continue };
+        let Ok(Some(described)) = tokio::time::timeout_at(now, read).await else {
+            continue;
+        };
         let (package, document) = match described {
             Ok(described) => described,
             Err(why) => {
-                if !private { tracing::warn!("{written} isn't listed: {}", why.message); }
+                if !private {
+                    tracing::warn!("{written} isn't listed: {}", why.message);
+                }
                 continue;
             }
         };
-        let Ok(interface) = Interface::parse(&document) else { continue };
-        // Local code's own description isn't read: its words are its name's (`tool::title`).
-        tools.extend(tool::tools_of(&package, "local", &interface, "").into_iter().map(|tool| Tool {
-            id: format!("{written}/{}", tool.function),
-            package: written.clone(),
-            installs: Some(package.clone()),
-            local: true,
-            ..tool
-        }));
+        let Ok(interface) = Interface::parse(&document) else {
+            continue;
+        };
+        tools.extend(
+            tool::tools_of(&package, "local", &interface, "")
+                .into_iter()
+                .map(|tool| Tool {
+                    id: format!("{written}/{}", tool.function),
+                    package: written.clone(),
+                    installs: Some(package.clone()),
+                    local: true,
+                    ..tool
+                }),
+        );
     }
     tools
 }
 
 /// One reading of local code, shared by every list that asks for it while it goes: none if it ended without an answer.
-type Reading = futures_util::future::Shared<futures_util::future::BoxFuture<'static, Option<Result<(String, Value), Error>>>>;
+type Reading = futures_util::future::Shared<
+    futures_util::future::BoxFuture<'static, Option<Result<(String, Value), Error>>>,
+>;
 
-/// The readings going, by project, Hub and path: a page's lists, asked again and again while one takes seconds, start one, not one each.
-static READING: LazyLock<Mutex<HashMap<(Option<String>, String, PathBuf), Reading>>> = LazyLock::new(Mutex::default);
+/// The readings going, by project, Hub and path.
+static READING: LazyLock<Mutex<HashMap<(Option<String>, String, PathBuf), Reading>>> =
+    LazyLock::new(Mutex::default);
 
-/// `path`'s reading: the one going, else one started now, run to its end whoever waits for it. One that lands past `LOCAL_NOW` is told
-/// as `tools.changed`, once, if it lists something: one that can't be listed would be read and told again forever.
-fn reading(api: &Arc<Api>, hub: &str, scope: Option<private_io::Scope>, path: PathBuf) -> Reading {
+fn reading(
+    api: &Arc<Api>,
+    hub: &str,
+    scope: Option<private_io::Scope>,
+    path: PathBuf,
+) -> Reading {
     use futures_util::FutureExt as _;
-    let key = (scope.as_ref().map(|scope| scope.storage.project_id.clone()), hub.to_owned(), path.clone());
-    let mut going = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (
+        scope.as_ref().map(|scope| scope.storage.project_id.clone()),
+        hub.to_owned(),
+        path.clone(),
+    );
+    let mut going = READING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(read) = going.get(&key) {
         return read.clone();
     }
     let (api, hub, began, held) = (api.clone(), hub.to_owned(), Instant::now(), key.clone());
     let task = tokio::spawn(private_io::context(scope.clone(), async move {
-        // Its turn, then its project now or not at all: waiting for the project holding a turn would hold up every other project's
-        // reads behind one project's lock (cl-1025). Behind one, it waits its turn on the project holding none, then asks again.
-        let root = scope.as_ref().map(|scope| vault::logical(&scope.storage.view_root));
+        let root = scope
+            .as_ref()
+            .map(|scope| vault::logical(&scope.storage.view_root));
         let (_turn, admitted) = loop {
             let turn = LOCAL_READS.acquire().await;
-            let Some(root) = &root else { break (turn, None) };
+            let Some(root) = &root else {
+                break (turn, None);
+            };
             match vault::try_admit_root(root)? {
                 Some(read) => break (turn, Some(read)),
                 None => {
@@ -327,243 +718,50 @@ fn reading(api: &Arc<Api>, hub: &str, scope: Option<private_io::Scope>, path: Pa
                 }
             }
         };
-        // Held while its code is copied in, not while it's read: a lock waits for the copy alone.
         let code = staged(&api, &path);
         drop(admitted);
         Box::pin(local_code::read_source(&api, &code?, &hub)).await
     }));
     let read = async move {
         let described = task.await.ok();
-        READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&held);
-        if began.elapsed() >= LOCAL_NOW && described.as_ref().is_some_and(|read| read.as_ref().is_ok_and(|(_, document)| Interface::parse(document).is_ok())) {
+        READING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&held);
+        if began.elapsed() >= LOCAL_NOW
+            && described
+                .as_ref()
+                .is_some_and(|read| read.as_ref().is_ok_and(|(_, doc)| Interface::parse(doc).is_ok()))
+        {
             crate::events::tools_changed();
         }
         described
-    }.boxed().shared();
+    }
+    .boxed()
+    .shared();
     tokio::spawn(read.clone());
     going.insert(key, read.clone());
     read
 }
 
-/// `path`'s code copied into its project, which holds still meanwhile: its caller holds a read of the project.
 fn staged(api: &Api, path: &Path) -> Result<api::code::LocalCode, Error> {
     local_code::own(api, path)
 }
 
-/// How long a list waits for the local functions its project's boxes name to be read: one whose reading is kept answers within it,
-/// and one read anew never holds the list (a palette stood empty 15 s while one was read, e2e 44103425048); its landing is told.
 const LOCAL_NOW: Duration = Duration::from_millis(250);
-/// How many of them are read at once.
 static LOCAL_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-/// Whether every word of `q` is in `tool`'s package's name or its label.
+/// Whether every word of `q` is in `tool`'s package name, title, or label.
 fn says(tool: &Tool, q: &str) -> bool {
     let text = format!("{} {} {}", tool.package, tool.package_title, tool.label).to_lowercase();
-    q.to_lowercase().split_whitespace().all(|word| text.contains(word))
-}
-
-/// The tools of what this computer has installed from `hub`, each package at its newest there, by its kept card.
-async fn held(api: &Arc<Api>, hub: &str) -> Vec<Tool> {
-    kept_tools(api, hub, installed_releases(api, hub).await)
-}
-
-/// The tools of what this computer has installed from public repositories (cl-1127), each at the commit it holds: named as a box
-/// names it there (`<url>@<commit>/<folder>/<fn>`), said from its repository (`source`, `git+<url>@<commit>`).
-async fn fetched(api: &Arc<Api>) -> Vec<Tool> {
-    let Some((_, environments)) = api.machines.holds(&On::Machine("local".into()), false).await else { return vec![] };
-    let home = api.machines.hubs.home();
-    let mut tools = vec![];
-    for env in &environments {
-        let Some(origin) = crate::git_code::origin_of_manifest(&env.manifest) else { continue };
-        let Some(document) = local_code::kept_for(home, &env.package, &env.manifest) else { continue };
-        let Ok(interface) = Interface::parse(&document) else { continue };
-        let summary = origin.folder_here().map(|dir| checkout::description(&dir)).unwrap_or_default();
-        let (package, source) = (origin.target(), origin.spelled());
-        tools.extend(tool::tools_of(&package, &env.release, &interface, &summary).into_iter().map(|tool| Tool {
-            id: format!("{package}/{}", tool.function),
-            package: package.clone(),
-            installs: Some(env.package.clone()),
-            source: Some(source.clone()),
-            ..tool
-        }));
-    }
-    tools
+    q.to_lowercase()
+        .split_whitespace()
+        .all(|word| text.contains(word))
 }
 
 /// A Hub's one spelling.
 pub(crate) fn canonical(hub: &str) -> String {
     Origin::parse(hub).map_or_else(|_| hub.to_owned(), String::from)
-}
-
-/// What this computer's machine has installed from `hub`, as it last said, starting nothing: each package and its newest release there,
-/// as a run naming none takes it: its newest final, else its newest prerelease (`api::release::newest`, cl-1109).
-async fn installed_releases(api: &Arc<Api>, hub: &str) -> Vec<(String, String)> {
-    let Some((_, environments)) = api.machines.holds(&On::Machine("local".into()), false).await else { return vec![] };
-    let here = canonical(hub);
-    let mut packages: Vec<&str> = (environments.iter()).filter(|env| !env.release.is_empty() && canonical(&env.hub) == here).map(|env| env.package.as_str()).collect();
-    packages.sort_unstable();
-    packages.dedup();
-    let releases = |package: &'_ str| -> Option<String> {
-        api::release::newest(environments.iter().filter(|env| env.package == package && !env.release.is_empty()).map(|env| env.release.as_str())).map(str::to_owned)
-    };
-    packages.into_iter().filter_map(|package| Some((package.to_owned(), releases(package)?))).collect()
-}
-
-/// The tools of the Hub's packages that fit `q`, each at its newest.
-async fn on_the_hub(api: &Arc<Api>, hub: &str, q: &str) -> Result<Vec<Tool>, Error> {
-    let reader = api.machines.hubs.reader(hub)?;
-    let found = reader.search_packages(Some(q), LISTED).await.map_err(cards::refusal)?;
-    let wanted = (found.packages.into_iter()).filter_map(|row| Some((format!("{}/{}", row.org, row.name), row.latest_release?))).collect();
-    Ok(read_all(api, hub, wanted).await)
-}
-
-/// Each Hub's catalog, its tools at rest: every package it lists, at its newest release, by its card. Kept on disk and read at start
-/// (`cards::kept_listed`); read again from the Hub when a page connects and each [`CATALOG_EVERY`] while one is open, and once for a Hub
-/// never read. A list never waits on it; a read that changed it is told as `tools.changed` (cl-1126).
-#[derive(Default)]
-pub(crate) struct Listing {
-    held: Mutex<HashMap<String, Arc<Vec<Tool>>>>,
-    following: std::sync::OnceLock<()>,
-}
-
-impl Listing {
-    /// `hub`'s catalog as last read. A Hub never read, or never answered, is read behind this.
-    pub(crate) fn tools(&self, api: &Arc<Api>, hub: &str) -> Arc<Vec<Tool>> {
-        let key = canonical(hub);
-        let read = self.held.lock().expect("listing lock").get(&key).cloned();
-        if let Some(tools) = read {
-            return tools;
-        }
-        match kept_listing(api, hub) {
-            Some(kept) => self.held.lock().expect("listing lock").entry(key).or_insert_with(|| Arc::new(kept)).clone(),
-            None => {
-                self.refresh(api, hub);
-                Arc::default()
-            }
-        }
-    }
-
-    /// Reads `hub`'s catalog again behind the caller, and the newest of each package you added that it lacks.
-    pub(crate) fn refresh(&self, api: &Arc<Api>, hub: &str) {
-        if !asking(&format!("{} catalog", canonical(hub))) {
-            return;
-        }
-        let (api, hub) = (api.clone(), hub.to_owned());
-        tokio::spawn(async move {
-            let read = tokio::time::timeout(CATALOG_MOST, every_tool(&api, &hub)).await;
-            asked(&format!("{} catalog", canonical(&hub)));
-            let tools = match read {
-                Ok(Ok(tools)) => tools,
-                Ok(Err(why)) => return tracing::debug!("{hub}'s catalog wasn't read: {}", why.message),
-                Err(_) => return tracing::debug!("{hub}'s catalog wasn't read in {} s", CATALOG_MOST.as_secs()),
-            };
-            let changed = {
-                let mut held = api.listing.held.lock().expect("listing lock");
-                let was = held.insert(canonical(&hub), tools.clone());
-                was.is_none_or(|was| was != tools)
-            };
-            if changed {
-                crate::events::tools_changed();
-            }
-            if let Ok(mine) = api.calcifer.store().tool_list() {
-                for package in mine.packages.iter().filter(|package| !tools.iter().any(|tool| tool.package == shown(package))) {
-                    read_newest(&api, &hub, package);
-                }
-            }
-        });
-    }
-
-    /// A page connected: each Hub it may list is read again now, and each [`CATALOG_EVERY`] while a page is open.
-    pub(crate) fn page_connected(&self, api: &Arc<Api>) {
-        for hub in self.hubs(api) {
-            self.refresh(api, &hub);
-        }
-        self.following.get_or_init(|| {
-            let api = api.clone();
-            tokio::spawn(async move {
-                loop {
-                    crate::events::page_open().await;
-                    tokio::time::sleep(CATALOG_EVERY).await;
-                    if crate::events::pages() {
-                        for hub in api.listing.hubs(&api) {
-                            api.listing.refresh(&api, &hub);
-                        }
-                    }
-                }
-            });
-        });
-    }
-
-    /// The default Hub, and every other a list asked for.
-    fn hubs(&self, api: &Api) -> Vec<String> {
-        let mut hubs: BTreeSet<String> = self.held.lock().expect("listing lock").keys().cloned().collect();
-        hubs.insert(canonical(&api.machines.hubs.default_origin()));
-        hubs.into_iter().collect()
-    }
-}
-
-/// The tools of every package `hub` lists with a release, each at its newest. Each page of the catalog is asked only if it changed
-/// since the one kept (cl-1174: `If-None-Match`); one the Hub says didn't is the kept one.
-async fn every_tool(api: &Arc<Api>, hub: &str) -> Result<Arc<Vec<Tool>>, Error> {
-    let reader = api.machines.hubs.reader(hub)?;
-    let root = api.machines.hubs.home().root();
-    let kept = cards::kept_pages(root, hub);
-    let (mut wanted, mut pages, mut unchanged) = (vec![], vec![], 0);
-    loop {
-        let offset = wanted.len() as u32;
-        let held = kept.iter().find(|page| page.offset == offset);
-        let page = match reader.catalog_page(MOST_BROWSED, offset, held.map(|page| page.etag.as_str())).await.map_err(cards::refusal)? {
-            Some((page, etag)) => cards::Page {
-                offset,
-                etag: etag.unwrap_or_default(),
-                rows: page.packages.into_iter().map(|row| (format!("{}/{}", row.org, row.name), row.latest_release)).collect(),
-                total: page.search.total,
-            },
-            None => {
-                unchanged += 1;
-                held.cloned().ok_or_else(|| Error::new(Kind::Unavailable, "hub_answer_invalid", format!("{hub} said its catalog was unchanged, asked nothing")))?
-            }
-        };
-        let (read, total) = (page.rows.len(), page.total);
-        wanted.extend(page.rows.iter().cloned());
-        pages.push(page);
-        if read == 0 || wanted.len() as i64 >= total {
-            break;
-        }
-    }
-    tracing::info!(hub, pages = pages.len(), unchanged, packages = wanted.len(), "catalog read");
-    let released: Vec<(String, String)> = wanted.into_iter().filter_map(|(package, release)| Some((package, release?))).collect();
-    let tools = Arc::new(read_all(api, hub, released.clone()).await);
-    pages.retain(|page| !page.etag.is_empty());
-    cards::keep_listed(root, hub, &released, &pages);
-    Ok(tools)
-}
-
-/// The last whole read of `hub`'s catalog that this computer kept, by the cards it kept. None: it never read one.
-fn kept_listing(api: &Api, hub: &str) -> Option<Vec<Tool>> {
-    let root = api.machines.hubs.home().root();
-    let (_, listed) = cards::kept_listed(root, hub)?;
-    let tools = listed.iter().filter_map(|(package, release)| {
-        let card = cards::kept(root, hub, package, release)?;
-        Some(tool::tools_of(package, &card.release, &card.interface, card.summary()))
-    });
-    Some(tools.flatten().collect())
-}
-
-/// Each `(package, release)`'s tools, in the order asked.
-async fn read_all(api: &Arc<Api>, hub: &str, wanted: Vec<(String, String)>) -> Vec<Tool> {
-    let root = api.machines.hubs.home().root();
-    let reads = wanted.into_iter().map(|(package, release)| async move {
-        let client = || api.machines.hubs.reader(hub);
-        match cards::card(client, root, hub, &package, &release).await {
-            Ok(card) => tool::tools_of(&package, &card.release, &card.interface, card.summary()),
-            Err(why) => {
-                tracing::debug!("{package}@{release}: {}", why.message);
-                vec![]
-            }
-        }
-    });
-    stream::iter(reads).buffered(READS).collect::<Vec<_>>().await.into_iter().flatten().collect()
 }
 
 /// What a box of `tool` asks for, read as `read` reads it. None: it can't be read.
@@ -576,71 +774,451 @@ pub(crate) fn declared_here(tool: &str) -> Option<Tool> {
     (api::calcifer::node::plain(tool.trim()).trim_start_matches("_/") == tool::EDIT).then(tool::edit)
 }
 
-/// `tool` as `GET /v1/tools` lists it, read as a run of it on this computer would be, from its package's declarations: nothing of it runs.
+/// `tool` as `GET /v1/tools` lists it, resolved from `cozy/edit`, installed `.wasm` packages,
+/// embedded built-in Strassen/LLM packages, or local code / Hub target description.
 pub(crate) async fn tool_of(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<Tool, Error> {
     if let Some(own) = declared_here(tool) {
         return Ok(own);
     }
-    let hub = api.machines.hubs.default_origin();
-    let found = match target::describe(api, &hub, tool, None, Some(dir), &runs::default_on(api)).await {
-        Ok(found) => found,
-        // This computer's machine can't run it (one held on an older Runtime): the Hub's card says what it asks for all the same.
-        // Not for a checkout's package, whose source is what runs.
-        Err(why) if checkout::named(tool).is_some() => return Err(why),
-        Err(why) => return listed_tool(api, &hub, tool).await.ok_or(why),
-    };
-    let interface = Interface::parse(&found.interface).map_err(|why| Error::new(Kind::Unavailable, "package_interface_invalid", format!("{tool}: {why}")))?;
-    let Some(function) = found.function.as_deref().or(target::only_function(&interface)).map(str::to_owned) else {
-        let functions = interface.public().iter().map(|name| format!("{}/{name}", shown(&found.package))).collect::<Vec<_>>().join(", ");
-        return Err(Error::new(Kind::Usage, "tool_names_no_function", format!("{tool} is a package, not a tool. Pick one of its functions: {functions}.")));
-    };
-    tool::tools_of(&found.package, &found.release, &interface, &found.summary).into_iter().find(|held| held.function == function)
-        .ok_or_else(|| Error::new(Kind::Usage, "tool_not_a_tool", format!("{tool} isn't a tool: its function has no @app.tool, or makes nothing a box can show.")))
-}
-
-/// `tool` as `GET /v1/tools` lists it from the Hub: its package's newest release, by its card. None for local code, or what the Hub hasn't.
-async fn listed_tool(api: &Arc<Api>, hub: &str, tool: &str) -> Option<Tool> {
-    let id = shown(api::calcifer::node::plain(tool.trim()));
-    if let Some(listed) = api.listing.tools(api, hub).iter().find(|listed| listed.id == id) {
-        return Some(listed.clone());
+    if let Some(wasm) = api.packages.tool_of(tool) {
+        return Ok(wasm);
     }
-    let (package, _) = id.rsplit_once('/')?;
-    on_the_hub(api, hub, package).await.ok()?.into_iter().find(|found| found.id == id)
+    if checkout::named(tool).is_none()
+        && let Some(builtin) = builtins::tool_of(tool)
+    {
+        return Ok(builtin);
+    }
+    let hub = api.machines.hubs.default_origin();
+    let found = target::describe(api, &hub, tool, None, Some(dir), &runs::default_on(api)).await?;
+    let interface = Interface::parse(&found.interface).map_err(|why| {
+        Error::new(
+            Kind::Unavailable,
+            "package_interface_invalid",
+            format!("{tool}: {why}"),
+        )
+    })?;
+    let Some(function) = found
+        .function
+        .as_deref()
+        .or(target::only_function(&interface))
+        .map(str::to_owned)
+    else {
+        let functions = interface
+            .public()
+            .iter()
+            .map(|name| format!("{}/{name}", shown(&found.package)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::new(
+            Kind::Usage,
+            "tool_names_no_function",
+            format!("{tool} is a package, not a tool. Pick one of its functions: {functions}."),
+        ));
+    };
+    tool::tools_of(&found.package, &found.release, &interface, &found.summary)
+        .into_iter()
+        .find(|held| held.function == function)
+        .ok_or_else(|| {
+            Error::new(
+                Kind::Usage,
+                "tool_not_a_tool",
+                format!(
+                    "{tool} isn't a tool: its function has no @app.tool, or makes nothing a box can show."
+                ),
+            )
+        })
 }
 
 /// A box's model choices, bound as a run binds them, refused where their slot can't take them (`checkpoints::check_choices`).
-pub(crate) async fn validate_models(api: &Arc<Api>, target: &str, dir: &Path, fields: &Map<String, Value>) -> Result<(), Error> {
+pub(crate) async fn validate_models(
+    api: &Arc<Api>,
+    target: &str,
+    dir: &Path,
+    fields: &Map<String, Value>,
+) -> Result<(), Error> {
     let hub = api.machines.hubs.default_origin();
-    let Ok(found) = runs::target::describe(api, &hub, target, None, Some(dir), &runs::default_on(api)).await else { return Ok(()) };
-    let Ok(interface) = Interface::parse(&found.interface) else { return Ok(()) };
-    let Some(function) = found.function.as_deref().or(target::only_function(&interface)) else { return Ok(()) };
-    let Some(callable) = interface.callables.iter().find(|callable| callable.name == function) else { return Ok(()) };
-    let mut document: Map<String, Value> = ["models", "lora"].into_iter()
-        .filter_map(|field| fields.get(field).filter(|value| !value.is_null()).map(|value| (field.to_owned(), value.clone()))).collect();
+    let resolved = if let Ok(parsed) = Published::parse(api::calcifer::node::plain(target.trim()))
+        && let Some((_, interface)) = api.packages.interface_of(&parsed.package)
+    {
+        Some((interface, parsed.function))
+    } else if checkout::named(target).is_none()
+        && let Ok(parsed) = Published::parse(api::calcifer::node::plain(target.trim()))
+        && let Some(builtin) = builtins::find(&parsed.package)
+    {
+        Some((builtin.interface(), parsed.function))
+    } else if let Ok(found) =
+        runs::target::describe(api, &hub, target, None, Some(dir), &runs::default_on(api)).await
+    {
+        Interface::parse(&found.interface)
+            .ok()
+            .map(|interface| (interface, found.function))
+    } else {
+        None
+    };
+
+    let Some((interface, function)) = resolved else {
+        return Ok(());
+    };
+    let Some(function) = function.as_deref().or(target::only_function(&interface)) else {
+        return Ok(());
+    };
+    let Some(callable) = interface.callables.iter().find(|c| c.name == function) else {
+        return Ok(());
+    };
+    let mut document: Map<String, Value> = ["models", "lora"]
+        .into_iter()
+        .filter_map(|field| {
+            fields
+                .get(field)
+                .filter(|value| !value.is_null())
+                .map(|value| (field.to_owned(), value.clone()))
+        })
+        .collect();
     let mut choices = Choices::new(target, function, &callable.models, interface.call_slots(callable));
     choices.take(&mut document)?;
     let choices = choices.into_choices();
     choices::wire(&choices)?;
-    crate::hub::checkpoints::check_choices(api, &hub, &crate::hub::checkpoints::slots_of(&interface, callable), &choices).await
+    crate::hub::checkpoints::check_choices(
+        api,
+        &hub,
+        &crate::hub::checkpoints::slots_of(&interface, callable),
+        &choices,
+    )
+    .await
 }
 
-/// What `tool` makes, `image`, `video`, `audio` or `text`, as its function's output says, and what a new box of it is called, read as a run of it
-/// on this computer would be. A tool can be local code, by a path from `dir`, and a package with one public function names that one.
+/// What `tool` makes (`image`, `video`, `audio` or `text`) and what a new box of it is called.
 pub(crate) async fn read(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<(String, String), Error> {
     if tool == tool::EDIT {
         let edit = tool::edit();
         return Ok((edit.makes, edit.name));
     }
+    if let Some(wasm) = api.packages.tool_of(tool) {
+        return Ok((wasm.makes, wasm.name));
+    }
+    if checkout::named(tool).is_none()
+        && let Some(builtin) = builtins::tool_of(tool)
+    {
+        return Ok((builtin.makes, builtin.name));
+    }
     let hub = api.machines.hubs.default_origin();
     let found = target::describe(api, &hub, tool, None, Some(dir), &runs::default_on(api)).await?;
-    let interface = Interface::parse(&found.interface).map_err(|why| Error::new(Kind::Unavailable, "package_interface_invalid", format!("{tool}: {why}")))?;
+    let interface = Interface::parse(&found.interface).map_err(|why| {
+        Error::new(
+            Kind::Unavailable,
+            "package_interface_invalid",
+            format!("{tool}: {why}"),
+        )
+    })?;
     let package = shown(&found.package);
-    let name = found.function.as_deref().map(str::to_owned).or_else(|| target::only_function(&interface).map(str::to_owned));
+    let name = found
+        .function
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| target::only_function(&interface).map(str::to_owned));
     let Some(name) = name else {
-        let functions = interface.public().iter().map(|name| format!("{package}/{name}")).collect::<Vec<_>>().join(", ");
-        return Err(Error::new(Kind::Usage, "tool_names_no_function", format!("{tool} is a package, not a tool. Pick one of its functions: {functions}.")).next(format!("cozy run {package}")));
+        let functions = interface
+            .public()
+            .iter()
+            .map(|name| format!("{package}/{name}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::new(
+            Kind::Usage,
+            "tool_names_no_function",
+            format!("{tool} is a package, not a tool. Pick one of its functions: {functions}."),
+        )
+        .next(format!("cozy run {package}")));
     };
-    let callable = interface.callables.iter().find(|callable| callable.name == name);
-    let made = callable.and_then(|callable| Some((tool::makes(callable)?.to_owned(), tool::box_name(&package, callable))));
-    made.ok_or_else(|| Error::new(Kind::Usage, "tool_makes_no_media", format!("{package}/{name} doesn't make an image, a video, a sound or text.")).next("cozy package ls"))
+    let callable = interface
+        .callables
+        .iter()
+        .find(|callable| callable.name == name);
+    let made = callable.and_then(|callable| {
+        Some((
+            tool::makes(callable)?.to_owned(),
+            tool::box_name(&package, callable),
+        ))
+    });
+    made.ok_or_else(|| {
+        Error::new(
+            Kind::Usage,
+            "tool_makes_no_media",
+            format!("{package}/{name} doesn't make an image, a video, a sound or text."),
+        )
+        .next("cozy package ls")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use serde_json::json;
+
+    fn test_api() -> (tempfile::TempDir, Arc<Api>) {
+        let root = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(root.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let config = api::config::Config::default();
+        let machines = crate::machines::Machines::start(calcifer.clone(), home, root.path(), &config);
+        machines.close();
+        let api = Api::new(calcifer, machines, "toolbox-wasm-test");
+        (root, api)
+    }
+
+    fn sample_wasm() -> Vec<u8> {
+        vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    }
+
+    fn sample_interface() -> Value {
+        json!({
+            "format": "cozy.package.interface/1",
+            "application": "acme_filter:app",
+            "entrypoints": [{
+                "name": "apply",
+                "tool": { "label": "Acme Filter", "named": "filter" },
+                "description": "Custom Wasm image filter",
+                "request": {
+                    "fields": [
+                        { "name": "prompt", "type": "str", "wire": "required" }
+                    ]
+                },
+                "result": {
+                    "fields": [
+                        { "name": "image", "type": { "asset": "image" } }
+                    ]
+                },
+                "invocable": {
+                    "module": "acme_filter",
+                    "export": "apply"
+                }
+            }]
+        })
+    }
+
+    #[tokio::test]
+    async fn tools_lists_installed_only_and_retires_tools_list_loudly() {
+        let (_root, api) = test_api();
+
+        // GET /v1/tools includes cozy/edit + embedded built-in Strassen/LLM tools only.
+        let Json(Tools { tools }) = list_tools(&api, Asked::default()).await.unwrap();
+        assert!(tools.iter().any(|t| t.id == tool::EDIT));
+        assert!(tools.iter().any(|t| t.id == "flux-2/image"));
+        assert!(tools.iter().any(|t| t.id == "qwen-image-2/image"));
+        assert!(tools.iter().any(|t| t.id == "minimax-h3/generate"));
+        assert!(tools.iter().any(|t| t.id == "qwen3/write"));
+
+        // Legacy uninstalled Tier-3 Python packages must NEVER appear in GET /v1/tools.
+        for legacy in ["hidream-o1", "hunyuan-image-3", "ideogram-4", "qwen-image", "seedvr2"] {
+            assert!(
+                !tools.iter().any(|t| t.package == legacy),
+                "uninstalled legacy package {legacy} leaked into GET /v1/tools"
+            );
+        }
+
+        // POST /v1/tools/list fails loudly with HTTP 410 Gone (Working Rule #2).
+        let refusal = change(State(api.clone()), Ok(Bytes::from_static(b"{}")))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.0.code, "tool_list_retired");
+        assert_eq!(refusal.0.http_status(), 410);
+        let response = refusal.into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::GONE);
+    }
+
+    #[tokio::test]
+    async fn install_and_uninstall_wasm_package_updates_tools_and_refuses_builtins() {
+        let (root, api) = test_api();
+
+        // Stage a local .wasm + sibling interface.json.
+        let src_dir = root.path().join("local-plugin");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let wasm_path = src_dir.join("module.wasm");
+        std::fs::write(&wasm_path, sample_wasm()).unwrap();
+        std::fs::write(
+            src_dir.join("interface.json"),
+            serde_json::to_vec(&sample_interface()).unwrap(),
+        )
+        .unwrap();
+
+        let body = serde_json::to_vec(&json!({
+            "package": "acme/filter",
+            "version": "0.3.0",
+            "summary": "Acme Wasm Filter",
+            "path": wasm_path.to_string_lossy(),
+        }))
+        .unwrap();
+        let Json(installed) = install_package(State(api.clone()), Ok(Bytes::from(body)))
+            .await
+            .unwrap();
+        assert_eq!(installed.package, "acme/filter");
+        assert_eq!(installed.source, tool::PackageSource::Wasm);
+        assert_eq!(installed.tools, vec!["acme/filter/apply"]);
+        let sha = installed.sha256.clone().expect("wasm sha256");
+
+        // Appears in GET /v1/packages/installed and GET /v1/tools.
+        let Json(all_installed) = installed_packages(State(api.clone())).await.unwrap();
+        assert!(all_installed.packages.iter().any(|p| p.package == "acme/filter"));
+        assert!(all_installed.packages.iter().any(|p| p.package == "_/flux-2" && !p.removable));
+
+        let Json(Tools { tools }) = list_tools(&api, Asked::default()).await.unwrap();
+        assert!(tools.iter().any(|t| t.id == "acme/filter/apply"));
+
+        // Offline tool_of / read resolve both built-in and installed .wasm tools.
+        let resolved_wasm = tool_of(&api, "acme/filter/apply", root.path()).await.unwrap();
+        assert_eq!(resolved_wasm.makes, "image");
+        let (makes, name) = read(&api, "flux-2/image", root.path()).await.unwrap();
+        assert_eq!(makes, "image");
+        assert!(!name.is_empty());
+
+        // Built-in uninstall is loudly refused with HTTP 409 Conflict.
+        let err = uninstall_package(
+            State(api.clone()),
+            AxumPath(("_".to_owned(), "flux-2".to_owned())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0.code, "builtin_package_cannot_uninstall");
+        assert_eq!(err.0.http_status(), 409);
+
+        // Uninstalling the .wasm package GCs its blob dir and removes it from GET /v1/tools.
+        let Json(removed) = uninstall_package(
+            State(api.clone()),
+            AxumPath(("acme".to_owned(), "filter".to_owned())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed.package, "acme/filter");
+        assert_eq!(removed.sha256, sha);
+        assert!(removed.removed_blob);
+
+        let Json(Tools { tools: after }) = list_tools(&api, Asked::default()).await.unwrap();
+        assert!(!after.iter().any(|t| t.id == "acme/filter/apply"));
+    }
+
+    #[test]
+    fn wasm_artifact_required_returns_http_422() {
+        let err = wasm_artifact_required_error("_/hidream-o1", "0.13.1");
+        assert_eq!(err.code, "wasm_artifact_required");
+        assert_eq!(err.http_status(), 422);
+        let resp = Refusal(err).into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn hub_wasm_metadata_rejects_empty_sha256_bypass_and_mismatch() {
+        let hub_sha = "a".repeat(64);
+        let other_sha = "b".repeat(64);
+        let wasm_meta = json!({
+            "url": "https://cdn.tensorhub.com/acme/filter/0.1.0/module.wasm",
+            "sha256": hub_sha,
+            "wit_version": "strassen:v1@0.1.0"
+        });
+
+        // Empty or whitespace caller sha256/wit_version MUST NOT bypass Hub metadata.
+        let (url, sha, wit, _) = resolve_hub_wasm_metadata(
+            "acme/filter",
+            "0.1.0",
+            &wasm_meta,
+            Some("   "),
+            Some(""),
+            None,
+        )
+        .unwrap();
+        assert_eq!(url, "https://cdn.tensorhub.com/acme/filter/0.1.0/module.wasm");
+        assert_eq!(sha.as_deref(), Some(hub_sha.as_str()));
+        assert_eq!(wit.as_deref(), Some("strassen:v1@0.1.0"));
+
+        // Matching caller sha256 succeeds.
+        let (_, sha, _, _) = resolve_hub_wasm_metadata(
+            "acme/filter",
+            "0.1.0",
+            &wasm_meta,
+            Some(&hub_sha),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sha.as_deref(), Some(hub_sha.as_str()));
+
+        // Disagreeing caller sha256 fails loudly instead of overriding Hub digest.
+        let err = resolve_hub_wasm_metadata(
+            "acme/filter",
+            "0.1.0",
+            &wasm_meta,
+            Some(&other_sha),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "wasm_sha256_mismatch");
+    }
+
+    #[test]
+    fn wasm_download_url_allowlist_supports_ipv6_loopback_and_blocks_ssrf() {
+        for ok in [
+            "https://cdn.tensorhub.com/acme/filter/module.wasm",
+            "http://127.0.0.1:8080/module.wasm",
+            "http://localhost:8080/module.wasm",
+            "http://[::1]:8080/module.wasm",
+        ] {
+            let parsed = url::Url::parse(ok).unwrap();
+            assert!(is_allowed_wasm_url(&parsed), "expected allowed URL: {ok}");
+        }
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://example.com/module.wasm",
+            "file:///etc/passwd",
+            "ftp://cdn.tensorhub.com/module.wasm",
+        ] {
+            let parsed = url::Url::parse(bad).unwrap();
+            assert!(!is_allowed_wasm_url(&parsed), "expected refused URL: {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_wasm_bounded_blocks_disallowed_redirect_and_allows_loopback_redirect() {
+        use axum::{Router, http::StatusCode, response::Redirect, routing::get};
+
+        let wasm = sample_wasm();
+        let wasm_body = wasm.clone();
+        let app = Router::new()
+            .route(
+                "/ssrf",
+                get(|| async { Redirect::temporary("http://169.254.169.254/latest/meta-data") }),
+            )
+            .route(
+                "/ok-redirect",
+                get(|| async { Redirect::temporary("/module.wasm") }),
+            )
+            .route(
+                "/module.wasm",
+                get(move || {
+                    let body = wasm_body.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Allowed loopback redirect succeeds and returns the exact Wasm bytes.
+        let downloaded = download_wasm_bounded(&format!("http://{addr}/ok-redirect"))
+            .await
+            .unwrap();
+        assert_eq!(downloaded, wasm);
+
+        // Redirect to link-local metadata IP is blocked by redirect policy.
+        let err = download_wasm_bounded(&format!("http://{addr}/ssrf"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "wasm_download_failed");
+
+        server.abort();
+    }
 }

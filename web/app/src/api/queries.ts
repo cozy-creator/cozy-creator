@@ -83,12 +83,19 @@ export const projectViewQuery = (client: Client, stream: EventStream, id: string
     },
   })
 
-/** Read once, and again only when Calcifer says it changed (`tools.changed`, cl-1126): one list for every machine (cl-1174). */
+/** Read once, and again only when Calcifer says it changed (`tools.changed`, cl-1126): installed tools only. */
 export const toolsQuery = (client: Client, q: string, project: string | null) =>
   queryOptions({
     queryKey: ["tools", q, project],
     queryFn: ({ signal }) => client.tools(q, project, signal),
     placeholderData: keepPreviousData,
+  })
+
+/** Built-in Strassen/LLM packages and locally installed `.wasm` packages (`GET /v1/packages/installed`). */
+export const installedPackagesQuery = (client: Client) =>
+  queryOptions({
+    queryKey: ["installed-packages"],
+    queryFn: ({ signal }) => client.installedPackages(signal),
   })
 
 export const canvasQuery = (client: Client, stream: EventStream, id: string) =>

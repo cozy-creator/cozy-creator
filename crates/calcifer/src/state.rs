@@ -504,12 +504,14 @@ impl Store {
         })
     }
 
-    /// Your tool list.
+    /// Legacy tool list (retired; kept for SQLite schema compatibility).
+    #[allow(dead_code)]
     pub(crate) fn tool_list(&self) -> Result<ToolList> {
         self.read(tool_list_in)
     }
 
-    /// One change of your tool list: `add`, a package and its tools' prefix, on it with all its tools, and `off` taken off.
+    /// Legacy tool list mutation (retired; kept for SQLite schema compatibility).
+    #[allow(dead_code)]
     pub(crate) fn change_tool_list(&self, add: Option<(&str, &str)>, off: &[String]) -> Result<ToolList> {
         self.write(|tx| {
             if let Some((package, prefix)) = add {

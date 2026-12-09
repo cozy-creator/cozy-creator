@@ -599,6 +599,12 @@ pub struct PackageRelease {
     /// `benchmarks` is all there is. The Hub derives both from the one list a publication declares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub benchmark_rows: Option<Vec<PackageBenchmark>>,
+    /// Wasm artifact descriptor (`{url, sha256, length, wit_version, signature}`), when this release ships a `.wasm` module.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm: Option<Value>,
+    /// Additional release artifacts (including `artifacts.wasm`), preserved across Hub card caching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<Value>,
 }
 
 /// One of a release's benchmarks (cl-1024), as the Hub serves it and a publication declares it.
@@ -612,6 +618,9 @@ pub struct PackageReleaseSummary {
     /// Its files' digest (`release_digest`); empty from a Hub before xs-196.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub digest: String,
+    /// Wasm artifact descriptor when nested under `release.wasm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm: Option<Value>,
 }
 
 /// One file a release declares before upload: its digest, length and release path.

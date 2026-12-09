@@ -31,6 +31,9 @@ import type {
   HistoryStepped,
   Import,
   Imported,
+  InstallPackageRequest,
+  InstalledPackage,
+  InstalledPackages,
   Keepalive,
   Machine,
   MachineList,
@@ -71,9 +74,8 @@ import type {
   SignedOut,
   Submitted,
   Target,
-  ToolList,
-  ToolListChange,
   Tools,
+  UninstalledPackage,
   Unpinned,
   Updating,
   VersionMoved,
@@ -601,7 +603,7 @@ export class Client {
     return this.write("POST", `${project(id)}/history/redo`, target, undefined, write)
   }
 
-  /** What can be dropped on a canvas: the Edit, the local code `project` names, what `on` has installed, then every package the Hub lists. */
+  /** What can be dropped on a canvas: installed tools only (`cozy/edit`, local code, built-in Strassen/LLM packages, and installed `.wasm` packages). */
   tools(q: string, project: string | null, signal?: AbortSignal): Promise<Tools> {
     const asked = new URLSearchParams()
     if (q) asked.set("q", q)
@@ -609,16 +611,26 @@ export class Client {
     return this.json(`/v1/tools?${asked}`, { signal })
   }
 
-  /** A package on your list, or tools off it. Nothing is installed or deleted. */
-  changeToolList(change: ToolListChange, once?: AbortSignal): Promise<ToolList> {
-    return this.write("POST", "/v1/tools/list", change, undefined, { once })
-  }
-
-  /** The Hub's packages that make media. */
+  /** The Hub's packages that make media, for the separate Browse & Install menu. */
   browseTools(q: string, limit: number, signal?: AbortSignal): Promise<Browsed> {
     const asked = new URLSearchParams({ limit: String(limit) })
     if (q) asked.set("q", q)
     return this.json(`/v1/tools/browse?${asked}`, { signal })
+  }
+
+  /** Every built-in Strassen/LLM package and locally installed `.wasm` package. */
+  installedPackages(signal?: AbortSignal): Promise<InstalledPackages> {
+    return this.json("/v1/packages/installed", { signal })
+  }
+
+  /** Install a `.wasm` package from TensorHub or a local `.wasm` path into `~/.cozy/packages/<sha256>/`. */
+  installPackage(request: InstallPackageRequest, once?: AbortSignal): Promise<InstalledPackage> {
+    return this.write("POST", "/v1/packages/install", request, undefined, { once })
+  }
+
+  /** Uninstall a locally installed `.wasm` package from `~/.cozy/packages/` (built-ins are refused with 409). */
+  uninstallPackage(name: string, once?: AbortSignal): Promise<UninstalledPackage> {
+    return this.write("DELETE", `/v1/packages/installed/${orgOf(name)}/${baseOf(name)}`, undefined, undefined, { once })
   }
 
   /** These assets' queued work dropped and their runs canceled. */

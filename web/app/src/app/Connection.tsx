@@ -311,9 +311,11 @@ class Bridge {
       case "projects.changed":
         void this.queries.invalidateQueries({ queryKey: ["projects"] })
         break
-      // What's listed changed (cl-1126): an install, a removal, local code's interface kept anew, a card read. The tools are read again.
+      // What's listed changed (cl-1126): an install, an uninstall, local code's interface kept anew. Refresh tools and package views.
       case "tools.changed":
         void this.queries.invalidateQueries({ queryKey: ["tools"] })
+        void this.queries.invalidateQueries({ queryKey: ["installed-packages"] })
+        void this.queries.invalidateQueries({ queryKey: ["tools-browse"] })
         break
       case "appearance":
         this.queries.setQueryData(["appearance"], event.appearance)

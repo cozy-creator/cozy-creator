@@ -38,6 +38,7 @@ mod machine_client;
 mod old_outputs;
 mod outputs;
 mod owed;
+mod packages_store;
 mod page;
 mod placement;
 mod plan;

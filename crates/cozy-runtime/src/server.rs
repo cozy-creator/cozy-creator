@@ -444,6 +444,8 @@ impl ExecutorSession {
             && let Ok(doc) = serde_json::from_str::<Value>(&raw)
         {
             self.package_interface = Some(doc);
+        } else if let Some(builtin) = api::builtins::find_by_application(&self.application) {
+            self.package_interface = Some(builtin.interface_value());
         }
         if let Some(limit) = start.gpu_memory_limit
             && limit > 0
@@ -8492,6 +8494,96 @@ mod tests {
             vae_comp.config.get("source"),
             Some(&json!("explicit_companion_vae")),
             "explicit `vae` slot must override implicit `vae` component on primary `model` checkpoint"
+        );
+    }
+
+    #[test]
+    fn embedded_builtin_manifests_match_every_strassen_model_family_one_to_one() {
+        // Exhaustively cover every `ModelFamily` supported by `cozy-runtime` so adding a new
+        // native family without embedding its `cozy.package.interface/1` manifest fails to compile.
+        let families = [
+            ModelFamily::Flux2,
+            ModelFamily::Flux3Klein,
+            ModelFamily::MinimaxH3,
+            ModelFamily::MinimaxH3Image,
+            ModelFamily::PH3Image,
+            ModelFamily::QwenImage2,
+            ModelFamily::Ltx25,
+            ModelFamily::Sdxl,
+            ModelFamily::Krea2,
+            ModelFamily::MossImage,
+            ModelFamily::Fibo2,
+            ModelFamily::RelayVsr,
+            ModelFamily::BiRefNet,
+            ModelFamily::UpscaleDat2,
+            ModelFamily::Anima,
+        ];
+        for family in families {
+            let expected_slug = match family {
+                ModelFamily::Flux2 => "flux2",
+                ModelFamily::Flux3Klein => "flux3-klein",
+                ModelFamily::MinimaxH3 => "minimax-h3",
+                ModelFamily::MinimaxH3Image => "minimax-h3-image",
+                ModelFamily::PH3Image => "p-h3-image",
+                ModelFamily::QwenImage2 => "qwen-image-2",
+                ModelFamily::Ltx25 => "ltx25",
+                ModelFamily::Sdxl => "sdxl",
+                ModelFamily::Krea2 => "krea2",
+                ModelFamily::MossImage => "moss-image",
+                ModelFamily::Fibo2 => "fibo-2",
+                ModelFamily::RelayVsr => "relay-vsr",
+                ModelFamily::BiRefNet => "bi-ref-net",
+                ModelFamily::UpscaleDat2 => "upscale-dat2",
+                ModelFamily::Anima => "anima",
+            };
+            let matches: Vec<_> = api::builtins::all()
+                .iter()
+                .filter(|b| b.model_family == Some(expected_slug))
+                .collect();
+            assert!(
+                !matches.is_empty(),
+                "missing embedded built-in manifest for ModelFamily::{family:?} ({expected_slug})"
+            );
+            for builtin in matches {
+                assert!(
+                    !builtin.tools().is_empty(),
+                    "built-in {} must declare at least one tool",
+                    builtin.package
+                );
+            }
+        }
+        // `orbit` shares `ModelFamily::MinimaxH3` and has its own built-in manifest.
+        assert!(api::builtins::find_by_application("orbit:app").is_some());
+    }
+
+    #[test]
+    fn on_start_falls_back_to_embedded_builtin_manifest_offline() {
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let reply = session
+            .handle_command(Command::Start(Start {
+                devices: "cuda:0".into(),
+                application: "flux_2:app".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+            }))
+            .expect("start reply");
+        assert!(reply.ok);
+        assert!(
+            session.package_interface.is_some(),
+            "built-in application must fall back to embedded manifest offline"
+        );
+        assert_eq!(
+            session.resolve_output_schema("image"),
+            OutputSchema::Single("image".into())
         );
     }
 }

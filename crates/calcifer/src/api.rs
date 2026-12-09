@@ -25,7 +25,7 @@ use axum::{
         IntoResponse, Response,
         sse::{self, KeepAlive, KeepAliveStream, Sse},
     },
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use api::{
     calcifer::{CalciferActivity, CalciferStatus, Down, Event, PROCESS_HEADER, Run, RunList, Status},
@@ -75,8 +75,8 @@ pub(crate) struct Api {
     pub projects: crate::project::Projects,
     /// What this computer last read of each package's releases.
     pub(crate) releases: crate::runs::target::Releases,
-    /// Each Hub's tools, as last read.
-    pub(crate) listing: crate::toolbox::Listing,
+    /// Locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/`.
+    pub(crate) packages: Arc<crate::packages_store::PackagesStore>,
     /// Emailed codes waiting for what arrived (`POST /v1/account/codes`).
     pub(crate) codes: crate::hub::Codes,
     pub(crate) browser_address: std::sync::OnceLock<std::net::SocketAddr>,
@@ -117,6 +117,7 @@ impl Api {
         machines: Arc<Machines>,
         token: &str,
     ) -> Arc<Self> {
+        let packages_dir = machines.hubs.home().packages();
         let api = Arc::new(Self {
             browser_address: std::sync::OnceLock::new(),
             development_web: std::sync::OnceLock::new(),
@@ -124,7 +125,7 @@ impl Api {
             machines,
             projects: Default::default(),
             releases: Default::default(),
-            listing: Default::default(),
+            packages: Arc::new(crate::packages_store::PackagesStore::new(packages_dir)),
             codes: Default::default(),
             activity: Activity::default(),
             bearer: Sha256::digest(token).into(),
@@ -290,6 +291,16 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/tools", get(crate::toolbox::list))
         .route("/v1/tools/list", post(crate::toolbox::change))
         .route("/v1/tools/browse", get(crate::toolbox::browse))
+        .route("/v1/packages/installed", get(crate::toolbox::installed_packages))
+        .route(
+            "/v1/packages/install",
+            post(crate::toolbox::install_package)
+                .layer(DefaultBodyLimit::max(crate::toolbox::MAX_INSTALL_BODY)),
+        )
+        .route(
+            "/v1/packages/installed/{org}/{name}",
+            delete(crate::toolbox::uninstall_package),
+        )
         .route("/v1/project-files/held", post(crate::runs::files::project_held_files))
         .route("/v1/files/held", post(crate::runs::files::held_files))
         .route(

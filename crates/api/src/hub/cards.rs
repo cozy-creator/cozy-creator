@@ -65,9 +65,24 @@ impl Card {
         serde_json::from_value(rows.clone()).unwrap_or_default()
     }
 
+    /// The Wasm artifact descriptor on this release card (`wasm`, `release.wasm`, or `artifacts.wasm`),
+    /// if this release ships a `.wasm` package module. Legacy Python-only releases have `None`.
+    pub fn wasm_artifact(&self) -> Option<&Value> {
+        self.document
+            .get("wasm")
+            .filter(|v| v.is_object())
+            .or_else(|| self.document.get("release").and_then(|r| r.get("wasm")).filter(|v| v.is_object()))
+            .or_else(|| self.document.get("artifacts").and_then(|a| a.get("wasm")).filter(|v| v.is_object()))
+    }
+
+    /// Whether this release ships a `.wasm` package artifact (as opposed to a legacy Python release).
+    pub fn has_wasm_artifact(&self) -> bool {
+        self.wasm_artifact().is_some()
+    }
 }
 
-/// Where `hub`'s cards live under `root`, the cozy home.
+/// Where `hub`'s cards live under `root`, the cozy home (`~/.cozy/cache/hub-cards/<host>/`,
+/// kept separate from `~/.cozy/packages/<sha256>/` where installed `.wasm` packages live).
 fn hub_dir(root: &Path, hub: &str) -> PathBuf {
     let host = hub.split_once("://").map_or(hub, |(_, rest)| rest);
     let host: String = host
@@ -75,7 +90,7 @@ fn hub_dir(root: &Path, hub: &str) -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
         .collect();
-    root.join("packages").join(host)
+    root.join("cache").join("hub-cards").join(host)
 }
 
 /// Where `(hub, package)`'s cards live under `root`.
@@ -291,4 +306,103 @@ pub(crate) fn read(document: &Value) -> Result<Card, Error> {
         interface,
         document: document.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::types::PackageRelease;
+    use serde_json::json;
+
+    fn sample_interface_doc() -> Value {
+        json!({
+            "format": "cozy.package.interface/1",
+            "application": "demo:app",
+            "entrypoints": [{
+                "name": "apply",
+                "tool": { "label": "Demo" },
+                "request": { "fields": [] },
+                "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] },
+                "invocable": { "module": "demo", "export": "apply" }
+            }]
+        })
+    }
+
+    #[test]
+    fn package_release_preserves_wasm_and_artifacts_through_card_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = "https://tensorhub.com";
+        let sha = "a".repeat(64);
+
+        // 1. Top-level `wasm` field survives PackageRelease serde + keep/kept.
+        let raw_top = json!({
+            "release": { "release": "1.0.0", "digest": "sha256:abc" },
+            "package_interface": sample_interface_doc(),
+            "summary": "Wasm top-level",
+            "wasm": {
+                "url": "https://cdn.tensorhub.com/acme/demo/1.0.0/module.wasm",
+                "sha256": sha,
+                "wit_version": "strassen:v1@0.1.0"
+            }
+        });
+        let parsed: PackageRelease = serde_json::from_value(raw_top).unwrap();
+        let value = serde_json::to_value(&parsed).unwrap();
+        let kept_card = keep(dir.path(), hub, "acme/demo-top", &value).unwrap();
+        assert!(kept_card.has_wasm_artifact());
+        assert_eq!(
+            kept_card.wasm_artifact().unwrap()["url"],
+            "https://cdn.tensorhub.com/acme/demo/1.0.0/module.wasm"
+        );
+        let reloaded = kept(dir.path(), hub, "acme/demo-top", "1.0.0").unwrap();
+        assert!(reloaded.has_wasm_artifact());
+        assert_eq!(reloaded.wasm_artifact().unwrap()["sha256"], sha);
+        // Verify cache lives under cache/hub-cards/, NOT packages/.
+        assert!(dir.path().join("cache").join("hub-cards").join("tensorhub.com").is_dir());
+        assert!(!dir.path().join("packages").exists());
+
+        // 2. Nested `artifacts.wasm` survives PackageRelease serde + keep/kept.
+        let raw_artifacts = json!({
+            "release": { "release": "1.1.0", "digest": "sha256:def" },
+            "package_interface": sample_interface_doc(),
+            "summary": "Wasm artifacts",
+            "artifacts": {
+                "wasm": {
+                    "url": "https://cdn.tensorhub.com/acme/demo/1.1.0/module.wasm",
+                    "sha256": sha
+                }
+            }
+        });
+        let parsed: PackageRelease = serde_json::from_value(raw_artifacts).unwrap();
+        let card = keep(dir.path(), hub, "acme/demo-art", &serde_json::to_value(&parsed).unwrap()).unwrap();
+        assert!(card.has_wasm_artifact());
+        assert_eq!(
+            card.wasm_artifact().unwrap()["url"],
+            "https://cdn.tensorhub.com/acme/demo/1.1.0/module.wasm"
+        );
+
+        // 3. Nested `release.wasm` survives PackageRelease serde + keep/kept.
+        let raw_nested = json!({
+            "release": {
+                "release": "1.2.0",
+                "digest": "sha256:ghi",
+                "wasm": { "url": "https://cdn.tensorhub.com/acme/demo/1.2.0/module.wasm", "sha256": sha }
+            },
+            "package_interface": sample_interface_doc(),
+            "summary": "Wasm nested"
+        });
+        let parsed: PackageRelease = serde_json::from_value(raw_nested).unwrap();
+        let card = keep(dir.path(), hub, "acme/demo-nested", &serde_json::to_value(&parsed).unwrap()).unwrap();
+        assert!(card.has_wasm_artifact());
+
+        // 4. Legacy release with no wasm metadata reports false / None.
+        let raw_legacy = json!({
+            "release": { "release": "0.1.0", "digest": "sha256:old" },
+            "package_interface": sample_interface_doc(),
+            "summary": "Legacy Python"
+        });
+        let parsed: PackageRelease = serde_json::from_value(raw_legacy).unwrap();
+        let card = keep(dir.path(), hub, "acme/legacy", &serde_json::to_value(&parsed).unwrap()).unwrap();
+        assert!(!card.has_wasm_artifact());
+        assert!(card.wasm_artifact().is_none());
+    }
 }
