@@ -89,6 +89,11 @@ fn try_resolve_dit_component(
             .map_err(|e| Error::Config(e.to_string()))?;
         return Ok(Some(Box::new(model)));
     }
+    if fibo_2::looks_like_fibo2_component(comp) {
+        let model =
+            fibo_2::Fibo2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
     if minimax_h3::looks_like_minimax_h3_component(comp) {
         // `p-h3-image` shares the 638-tensor `MiniMaxH3Transformer3DModel` (including
         // `audio_proj_in.weight` for 4 dummy audio rows). Disambiguate when the checkpoint carries
@@ -453,6 +458,7 @@ pub const SUPPORTED_MODEL_FAMILIES: &[ModelFamily] = &[
     ModelFamily::QwenImage2,
     ModelFamily::Krea2,
     ModelFamily::MossImage,
+    ModelFamily::Fibo2,
     ModelFamily::RelayVsr,
     ModelFamily::Sdxl,
     ModelFamily::UpscaleDat2,
@@ -601,6 +607,7 @@ mod tests {
                 ModelFamily::MossImage,
                 Box::new(moss_image::MossImageModel::production()),
             ),
+            (ModelFamily::Fibo2, Box::new(fibo_2::Fibo2Model::dev())),
             (
                 ModelFamily::RelayVsr,
                 Box::new(relayvsr::RelayVsrModel::canonical()),
@@ -705,6 +712,6 @@ mod tests {
             resolve_model_family(&biref_header).unwrap(),
             ModelFamily::BiRefNet
         );
-        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 13);
+        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 14);
     }
 }

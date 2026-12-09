@@ -16,6 +16,7 @@
 
 pub mod birefnet_app;
 pub mod dispatch;
+pub mod fibo2_app;
 pub mod flux2_app;
 pub mod flux3_klein_app;
 pub mod krea2_app;

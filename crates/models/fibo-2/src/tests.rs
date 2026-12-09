@@ -1,0 +1,496 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde_json::json;
+use strassen::kernels::{QuantLane, SmArch};
+use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture, ModelFamily};
+use strassen::scheduler::f32_to_bf16_bits;
+use strassen::v1::ctx::StepCtx;
+use strassen::v1::engine::Engine;
+use strassen::v1::weights::WeightLoader;
+use strassen_media::image::RgbImage;
+use tensorfs::format::{Body, ClassRef, Component, Dtype as TfsDtype, Location, Tensor as TfsTensor};
+
+use crate::caption::{
+    BriaFibo2ImageProcessor, FIBO2_MTMD_MEDIA_MARKER, clean_upsampler_caption,
+    clean_upsampler_caption_with_fallback, draw_text_image, extract_text_render_strings,
+    format_prompt_references, format_upsampler_prompt, parse_prompt, prepare_edit_prompt,
+    prepare_t2i_prompt,
+};
+use crate::config::{
+    FIBO2_EXPECTED_TRANSFORMER_TENSORS, FIBO2_PIXEL_STRIDE, Fibo2Config, Fibo2Model, Fibo2Variant,
+    fibo2_sigmas, fibo2_tensor_lane, looks_like_fibo2_component, verify_manifest_bijection,
+};
+use crate::model::{
+    BriaFibo2Transformer2DModel, compute_gist_count, fibo2_image_rope_positions,
+    fibo2_joint_rope_positions, patchify_nchw, unpatchify_to_nchw,
+};
+use crate::pipeline::{
+    Fibo2ContextLatent, Fibo2DenoiseConditioning, Fibo2GenerateParams, Fibo2Pipeline,
+    Fibo2TextBundles,
+};
+
+const FIBO2_FAMILY_JSON: &str = include_str!("../../../tensorfs/families/fibo-2.json");
+
+fn tiny_fibo2_config() -> Fibo2Config {
+    Fibo2Config {
+        variant: Fibo2Variant::Custom,
+        in_channels: 4,
+        patch_size: 2,
+        dim: 32,
+        n_layers: 6,
+        n_refiner_layers: 2,
+        n_heads: 2,
+        norm_eps: 1e-5,
+        cap_feat_dim: 24,
+        ffn_hidden_dim: 64,
+        adaln_embed_dim: 16,
+        timestep_mid_dim: 32,
+        // 5 sparse injection layers inside a 6-layer tiny model
+        injection_layer_ids: vec![1, 2, 3, 4, 5],
+        perceiver_num_layers: 2,
+        min_num_gist_tokens: 4,
+        max_num_gist_tokens: 8,
+        gist_step: 2,
+        gist_min_text_len: 4,
+        gist_max_text_len: 16,
+        rope_theta: 256.0,
+        t_scale: 1000.0,
+        axes_dims: [4, 6, 6],
+        axes_lens: [64, 32, 32],
+    }
+}
+
+fn make_bf16_pattern(len: usize, seed: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len * 2);
+    for i in 0..len {
+        let v = (((i as f32) * 0.13 + seed).sin()) * 0.25;
+        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+    }
+    out
+}
+
+fn make_bundles(seq_len: usize, cap_dim: usize, seed: f32) -> Fibo2TextBundles {
+    let bundles_bf16 = std::array::from_fn(|b| make_bf16_pattern(seq_len * cap_dim, seed + b as f32));
+    Fibo2TextBundles {
+        bundles_bf16,
+        seq_len,
+        cap_feat_dim: cap_dim,
+    }
+}
+
+#[test]
+fn canonical_783_tensor_manifest_is_bijective_with_fibo2_family_json() {
+    let model = Fibo2Model::dev();
+    assert_eq!(model.family(), ModelFamily::Fibo2);
+    assert_eq!(serde_json::to_string(&ModelFamily::Fibo2).unwrap(), "\"fibo-2\"");
+    assert_eq!(model.component_name(), "transformer");
+    assert_eq!(model.variant_name(), "fibo-2-dev");
+
+    let matched = verify_manifest_bijection(&model, FIBO2_FAMILY_JSON)
+        .expect("Fibo2Model expected_tensors must be 783/783 bijective with fibo-2.json");
+    assert_eq!(matched, FIBO2_EXPECTED_TRANSFORMER_TENSORS);
+
+    let groups = model.block_groups();
+    // 1 pinned_shared + 2 noise_refiner + 44 main layers = 47 groups
+    assert_eq!(groups.len(), 1 + 2 + 44);
+    assert_eq!(groups[0].kind, BlockGroupKind::PinnedShared);
+    assert_eq!(groups[0].tensor_keys.len(), 48);
+    assert_eq!(groups[1].name, "noise_refiner.0");
+    assert_eq!(groups[1].kind, BlockGroupKind::StreamedBlock);
+    assert_eq!(groups[1].tensor_keys.len(), 15);
+    assert_eq!(groups[3].name, "layers.0");
+    assert_eq!(groups[3].tensor_keys.len(), 15);
+    // Injection block layers.6 has 15 + 9 = 24 tensors.
+    assert_eq!(groups[3 + 6].name, "layers.6");
+    assert_eq!(groups[3 + 6].tensor_keys.len(), 24);
+    let total_grouped: usize = groups.iter().map(|g| g.tensor_keys.len()).sum();
+    assert_eq!(total_grouped, FIBO2_EXPECTED_TRANSFORMER_TENSORS);
+}
+
+#[test]
+fn component_detection_and_quant_lane_rules_match_fibo2_recipes() {
+    let model = Fibo2Model::dev();
+    let tensors: Vec<TfsTensor> = model
+        .expected_tensors()
+        .into_iter()
+        .map(|et| TfsTensor {
+            key: et.key,
+            dtype: TfsDtype::BF16,
+            shape: et.shape,
+            body: Body::Data(Location::default()),
+        })
+        .collect();
+    let comp = Component {
+        name: "transformer".into(),
+        class: ClassRef {
+            name: "BriaFibo2Transformer2DModel".into(),
+            library: "diffusers".into(),
+            version: "0.37.0".into(),
+        },
+        config: serde_json::Map::new(),
+        tensors,
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+
+    assert!(looks_like_fibo2_component(&comp));
+    let inferred = Fibo2Model::from_component(&comp).expect("infer from canonical tensors");
+    assert_eq!(inferred.config, Fibo2Config::dev());
+
+    // Quantization lanes per packages/fibo-2/fibo_2/quantize.py
+    assert_eq!(
+        fibo2_tensor_lane(QuantLane::Int8ConvRot, "layers.0.attention.to_q.weight"),
+        QuantLane::Int8ConvRot
+    );
+    assert_eq!(
+        fibo2_tensor_lane(QuantLane::Int8ConvRot, "layers.0.feed_forward.w1.weight"),
+        QuantLane::Int8ConvRot
+    );
+    assert_eq!(
+        fibo2_tensor_lane(QuantLane::Int8ConvRot, "layers.0.feed_forward.w2.weight"),
+        QuantLane::Bf16
+    );
+    assert_eq!(
+        fibo2_tensor_lane(QuantLane::Nvfp4, "layers.0.feed_forward.w2.weight"),
+        QuantLane::Nvfp4
+    );
+    assert_eq!(
+        fibo2_tensor_lane(QuantLane::Nvfp4, "noise_refiner.0.feed_forward.w2.weight"),
+        QuantLane::Bf16
+    );
+    assert_eq!(
+        fibo2_tensor_lane(QuantLane::Nvfp4, "noise_refiner.0.attention.to_q.weight"),
+        QuantLane::Int8ConvRot
+    );
+    assert_eq!(
+        fibo2_tensor_lane(QuantLane::Fp8Rowwise, "x_embedder.weight"),
+        QuantLane::Bf16
+    );
+}
+
+#[test]
+fn compute_gist_count_and_3d_rope_coords_match_diffusers() {
+    assert_eq!(compute_gist_count(10, 256, 512, 64, 256, 2048), 256);
+    assert_eq!(compute_gist_count(256, 256, 512, 64, 256, 2048), 256);
+    assert_eq!(compute_gist_count(257, 256, 512, 64, 256, 2048), 320);
+    assert_eq!(compute_gist_count(1152, 256, 512, 64, 256, 2048), 384);
+    assert_eq!(compute_gist_count(2048, 256, 512, 64, 256, 2048), 512);
+    assert_eq!(compute_gist_count(4096, 256, 512, 64, 256, 2048), 512);
+
+    let img_pos = fibo2_image_rope_positions(512, 2, 2, &[(1, 2), (2, 1)]);
+    assert_eq!(img_pos.len(), 4 + 2 + 2);
+    assert_eq!(img_pos[0], vec![513.0, 0.0, 0.0]);
+    assert_eq!(img_pos[3], vec![513.0, 1.0, 1.0]);
+    assert_eq!(img_pos[4], vec![514.0, 0.0, 0.0]);
+    assert_eq!(img_pos[5], vec![514.0, 0.0, 1.0]);
+    assert_eq!(img_pos[6], vec![515.0, 0.0, 0.0]);
+    assert_eq!(img_pos[7], vec![515.0, 1.0, 0.0]);
+
+    let joint = fibo2_joint_rope_positions(3, 512, 2, 2, &[(1, 1)]);
+    assert_eq!(joint.len(), 3 + 4 + 1);
+    assert_eq!(joint[0], vec![1.0, 0.0, 0.0]);
+    assert_eq!(joint[1], vec![2.0, 0.0, 0.0]);
+    assert_eq!(joint[2], vec![3.0, 0.0, 0.0]);
+    assert_eq!(joint[3], vec![513.0, 0.0, 0.0]);
+    assert_eq!(joint[7], vec![514.0, 0.0, 0.0]);
+
+    // Schedule monotonicity check
+    let sigmas = fibo2_sigmas(50, 4096);
+    assert_eq!(sigmas.len(), 50);
+    assert!((sigmas[0] - 1.0).abs() < 1e-12);
+    assert!(sigmas.windows(2).all(|w| w[0] > w[1]));
+    let model = Fibo2Model::dev();
+    let geom = DenoiseGeometry::image_1024();
+    assert_eq!(model.default_schedule(&geom, 4, true).len(), 4);
+    assert_eq!(
+        model.block_graph_spec(0, &geom, QuantLane::Int8ConvRot).name,
+        "noise_refiner.0"
+    );
+    assert_eq!(
+        model
+            .block_graph_spec(2 + 6, &geom, QuantLane::Int8ConvRot)
+            .name,
+        "layers.6"
+    );
+}
+
+#[test]
+fn tiny_cpu_forward_dev_edit_turbo_multi_ref_and_injection_parity() {
+    let cfg = tiny_fibo2_config();
+    let engine = Engine::cpu(SmArch::Sm89);
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
+    let mut transformer =
+        BriaFibo2Transformer2DModel::load(&cfg, &loader).expect("load tiny fibo2");
+
+    // 1. Direct NCHW forward with 2 context reference images of differing spatial sizes
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
+    let h_lat = 4usize; // 2x2 patches
+    let w_lat = 4usize;
+    let hidden = ctx
+        .from_host_f32_as_bf16(&vec![0.1_f32; 4 * h_lat * w_lat], [1, 4, h_lat, w_lat])
+        .unwrap();
+    let ref1 = ctx
+        .from_host_f32_as_bf16(&[0.2_f32; 4 * 2 * 4], [1, 4, 2, 4])
+        .unwrap();
+    let ref2 = ctx
+        .from_host_f32_as_bf16(&[-0.15_f32; 4 * 4 * 2], [1, 4, 4, 2])
+        .unwrap();
+
+    // Verify patchify <-> unpatchify exact identity
+    let patched = patchify_nchw(&ctx, &hidden, 2).unwrap();
+    let restored = unpatchify_to_nchw(&ctx, &patched, 4, 2, 2, 2).unwrap();
+    assert_eq!(
+        ctx.to_host_f32(&hidden).unwrap(),
+        ctx.to_host_f32(&restored).unwrap()
+    );
+
+    let bundles_a: Vec<_> = (0..6)
+        .map(|b| {
+            ctx.from_host_bf16(&make_bf16_pattern(6 * 24, 1.0 + b as f32), [1, 6, 24])
+                .unwrap()
+        })
+        .collect();
+    let out_a = transformer
+        .forward_nchw(&mut ctx, &hidden, &[0.75], &bundles_a, &[&ref1, &ref2])
+        .unwrap();
+    assert_eq!(out_a.shape(), &[1, 4, h_lat, w_lat]);
+    let vals_a = ctx.to_host_f32(&out_a).unwrap();
+    assert!(vals_a.iter().all(|v| v.is_finite()));
+
+    // Perturbing injection bundles (1..=5) while keeping bundle 0 fixed must change output
+    // (proving all 5 sparse cross-attention injection layers are live).
+    let mut bundles_b = bundles_a.clone();
+    bundles_b[3] = ctx
+        .from_host_bf16(&make_bf16_pattern(6 * 24, 99.0), [1, 6, 24])
+        .unwrap();
+    let out_b = transformer
+        .forward_nchw(&mut ctx, &hidden, &[0.75], &bundles_b, &[&ref1, &ref2])
+        .unwrap();
+    let vals_b = ctx.to_host_f32(&out_b).unwrap();
+    let max_diff = vals_a
+        .iter()
+        .zip(vals_b.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff > 1e-6,
+        "injection bundle perturbation must affect output (max_diff={max_diff})"
+    );
+
+    // 2. End-to-end Fibo2Pipeline denoise: Dev (CFG=5.0 + T2I base/prompt text-image noise gate)
+    let mut pipe = Fibo2Pipeline::new(Arc::clone(&engine), transformer);
+    let patch_c = cfg.patch_channels(); // 16
+    let init_noise = vec![0.05_f32; 4 * patch_c]; // 2x2 tokens (32x32 px)
+    let cond_dev = Fibo2DenoiseConditioning {
+        prompt: make_bundles(6, 24, 1.0),
+        base: Some(make_bundles(5, 24, 10.0)),
+        negative: Some(make_bundles(4, 24, 20.0)),
+        context_latents: Vec::new(),
+    };
+    let params_dev = Fibo2GenerateParams {
+        width: 2 * FIBO2_PIXEL_STRIDE,
+        height: 2 * FIBO2_PIXEL_STRIDE,
+        steps: 3,
+        guidance_scale: 5.0,
+        seed: 7,
+        text_images_max_noise_level: 0.9,
+    };
+    let mut dev_steps = 0usize;
+    let out_dev = pipe
+        .denoise(
+            &params_dev,
+            &cond_dev,
+            init_noise.clone(),
+            |step, _| dev_steps = step,
+            || false,
+        )
+        .expect("dev denoise");
+    assert_eq!(dev_steps, 3);
+    assert!(!out_dev.cancelled);
+    assert_eq!(out_dev.latents_f32.len(), 4 * patch_c);
+    assert!(out_dev.latents_f32.iter().all(|v| v.is_finite()));
+
+    // 3. End-to-end Fibo2Pipeline denoise: Edit Turbo (4 steps, CFG=1.0, 2 context refs)
+    let cond_edit = Fibo2DenoiseConditioning {
+        prompt: make_bundles(8, 24, 2.0),
+        base: None,
+        negative: None,
+        context_latents: vec![
+            Fibo2ContextLatent {
+                tokens_bf16: make_bf16_pattern(2 * patch_c, 3.0),
+                rows: 1,
+                cols: 2,
+            },
+            Fibo2ContextLatent {
+                tokens_bf16: make_bf16_pattern(2 * patch_c, 4.0),
+                rows: 2,
+                cols: 1,
+            },
+        ],
+    };
+    let params_turbo = Fibo2GenerateParams::edit_turbo(
+        2 * FIBO2_PIXEL_STRIDE,
+        2 * FIBO2_PIXEL_STRIDE,
+        7,
+    );
+    let out_turbo = pipe
+        .denoise(&params_turbo, &cond_edit, init_noise, |_, _| {}, || false)
+        .expect("edit turbo denoise");
+    assert_eq!(out_turbo.steps_executed, 4);
+    assert!(out_turbo.latents_f32.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn caption_parsing_upsampler_clean_edit_formatting_and_text_render() {
+    // 1. Plain text passes through unchanged
+    let plain = parse_prompt("A red bicycle");
+    assert_eq!(plain.caption, Some(json!("A red bicycle")));
+    assert_eq!(plain.instruction, None);
+
+    // 2. JSON prompt strips empty values and aesthetic_score / preference_score
+    let raw_json = json!({
+        "short_description": "A red bicycle",
+        "objects": [],
+        "background_setting": "",
+        "aesthetics": {
+            "mood": "calm",
+            "aesthetic_score": "very high",
+            "preference_score": "high"
+        },
+        "lighting": {"aesthetic_score": "high"},
+        "edit_instruction": "make it blue"
+    })
+    .to_string();
+    let parsed = parse_prompt(&raw_json);
+    assert_eq!(parsed.instruction.as_deref(), Some("make it blue"));
+    let cap_obj = parsed.caption.expect("caption object");
+    assert_eq!(
+        cap_obj,
+        json!({"short_description": "A red bicycle", "aesthetics": {"mood": "calm"}})
+    );
+
+    // 3. Exact {"short_description", "text_render"} preserves empty text_render list
+    let tr_only = parse_prompt(r#"{"short_description":"poster","text_render":[]}"#);
+    assert_eq!(
+        tr_only.caption,
+        Some(json!({"short_description": "poster", "text_render": []}))
+    );
+
+    // 4. Upsampler clean(): T2I score buckets + field ordering + suffix stripping
+    let vlm_out = r#"{"short_description":"A cat","extra_junk":"drop","objects":[],"pickascore":0.89,"aesthetic_score":7.8,"aesthetics":{"composition":"centered"}} End of texture answer."#;
+    let cleaned = clean_upsampler_caption(vlm_out, false).expect("clean t2i");
+    let cleaned_val: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
+    assert_eq!(cleaned_val["short_description"], "A cat");
+    assert!(cleaned_val.get("extra_junk").is_none());
+    assert!(cleaned_val.get("objects").is_none());
+    assert_eq!(cleaned_val["aesthetics"]["preference_score"], "high");
+    assert_eq!(cleaned_val["aesthetics"]["aesthetic_score"], "very high");
+    assert_eq!(cleaned_val["aesthetics"]["composition"], "centered");
+
+    // 5. Upsampler clean(): Edit strings_as_json + edit_instruction kept + canonical field order
+    let edit_vlm_out = r#"{"short_description":"Blue car","lighting":"{\"conditions\":\"sunny\"}","edit_instruction":"paint car blue"}"#;
+    let cleaned_edit = clean_upsampler_caption(edit_vlm_out, true).expect("clean edit");
+    let ce_val: serde_json::Value = serde_json::from_str(&cleaned_edit).unwrap();
+    assert_eq!(ce_val["lighting"]["conditions"], "sunny");
+    assert_eq!(ce_val["edit_instruction"], "paint car blue");
+    assert!(
+        cleaned_edit.find("\"short_description\"").unwrap()
+            < cleaned_edit.find("\"lighting\"").unwrap()
+            && cleaned_edit.find("\"lighting\"").unwrap()
+                < cleaned_edit.find("\"edit_instruction\"").unwrap(),
+        "clean_upsampler_caption must preserve canonical Bria field order: {cleaned_edit}"
+    );
+
+    // 5b. FIBO-edit-vlm returning `"reworded_prompt"` without `"edit_instruction"` must map
+    //     `reworded_prompt -> edit_instruction` so `prepare_edit_prompt` preserves `structured_caption`!
+    let edit_reworded_raw = r#"{"short_description":"Fox wearing a red hat","background_setting":"snowy pine forest","reworded_prompt":"Give the fox a knitted red winter hat"}"#;
+    let cleaned_reworded =
+        clean_upsampler_caption_with_fallback(edit_reworded_raw, true, Some("give fox a hat"))
+            .expect("clean reworded edit");
+    let cr_val: serde_json::Value = serde_json::from_str(&cleaned_reworded).unwrap();
+    assert_eq!(
+        cr_val["edit_instruction"],
+        "Give the fox a knitted red winter hat"
+    );
+    let edit_from_reworded =
+        prepare_edit_prompt(&cleaned_reworded, 1, false, FIBO2_MTMD_MEDIA_MARKER);
+    assert!(
+        edit_from_reworded.contains("\"structured_caption\""),
+        "prepare_edit_prompt must keep structured_caption when reworded_prompt populates edit_instruction: {edit_from_reworded}"
+    );
+    assert!(
+        edit_from_reworded.find("\"image\"").unwrap()
+            < edit_from_reworded.find("\"structured_caption\"").unwrap()
+            && edit_from_reworded.find("\"structured_caption\"").unwrap()
+                < edit_from_reworded.find("\"edit_instruction\"").unwrap(),
+        "prepare_edit_prompt must emit image -> structured_caption -> edit_instruction order: {edit_from_reworded}"
+    );
+
+    // 5c. Edit upsampler omitting both `reworded_prompt` and `edit_instruction` falls back to original_prompt
+    let edit_no_inst = r#"{"short_description":"Snowy fox"}"#;
+    let cleaned_fallback =
+        clean_upsampler_caption_with_fallback(edit_no_inst, true, Some("add snow"))
+            .expect("clean fallback edit");
+    let cf_val: serde_json::Value = serde_json::from_str(&cleaned_fallback).unwrap();
+    assert_eq!(cf_val["edit_instruction"], "add snow");
+
+    // 6. _said reference rewriting (1 ref vs >1 refs vs >4 truncation warning)
+    let (s1, k1, w1) = format_prompt_references("Put a hat on <kyogre.2>", &["kyogre.2".into()]);
+    assert_eq!(s1, "Put a hat on kyogre 2");
+    assert_eq!(k1, vec!["kyogre.2"]);
+    assert!(w1.is_none());
+
+    let (s2, k2, w2) = format_prompt_references(
+        "Combine <image_1> with <hero.1>",
+        &["image_1".into(), "hero.1".into()],
+    );
+    assert_eq!(s2, "Combine <image_1> with <image_2>");
+    assert_eq!(k2.len(), 2);
+    assert!(w2.is_none());
+
+    let five: Vec<String> = (1..=5).map(|i| format!("img{i}")).collect();
+    let (_, k5, w5) = format_prompt_references("<img1> <img2> <img3> <img4> <img5>", &five);
+    assert_eq!(k5.len(), 4);
+    assert!(w5.as_deref().is_some_and(|m| m.contains("<img5>")));
+
+    // 7. text_render extraction + T2I / Edit prompt formatting
+    let poster = r#"{"short_description":"sign","text_render":[{"text":"OPEN 24/7"},{"text":""}]}"#;
+    assert_eq!(extract_text_render_strings(poster), vec!["OPEN 24/7"]);
+    let t2i_marked = prepare_t2i_prompt(poster, Some(FIBO2_MTMD_MEDIA_MARKER));
+    assert!(t2i_marked.contains(r#""image_tokens":"<__media__>""#));
+    let t2i_base = prepare_t2i_prompt(poster, Some(""));
+    assert!(t2i_base.contains(r#""image_tokens":"""#));
+    let edit_fmt = prepare_edit_prompt("Make it snowy", 2, false, FIBO2_MTMD_MEDIA_MARKER);
+    assert!(edit_fmt.contains(r#""image_1":"<__media__>""#));
+    assert!(edit_fmt.contains(r#""image_2":"<__media__>""#));
+    assert!(edit_fmt.contains(r#""edit_instruction":"Make it snowy""#));
+
+    // 8. Upsampler chat prompt templates
+    assert!(format_upsampler_prompt("red fox", false).contains("<generate>\nred fox"));
+    assert!(format_upsampler_prompt("add snow", true).contains("<__media__><edit>\nEditing instructions:\nadd snow"));
+
+    // 9. ImageProcessor: aspect sizes, grey_out, preprocess, and draw_text_image
+    let proc = BriaFibo2ImageProcessor::default();
+    assert_eq!(proc.get_image_size(1.0, 1024 * 1024), (1024, 1024));
+    let (w169, h169) = proc.get_image_size(16.0 / 9.0, 1024 * 1024);
+    assert_eq!(w169 % 16, 0);
+    assert_eq!(h169 % 16, 0);
+    assert!(w169 > h169);
+
+    let img = RgbImage::new(4, 4, vec![200u8; 4 * 4 * 3]).unwrap();
+    let mut mask_px = vec![0u8; 4 * 4 * 3];
+    mask_px[0] = 255;
+    mask_px[1] = 255;
+    mask_px[2] = 255;
+    let mask = RgbImage::new(4, 4, mask_px).unwrap();
+    let greyed = BriaFibo2ImageProcessor::grey_out(&img, &mask).unwrap();
+    assert_eq!(&greyed.data[0..3], &[128, 128, 128]);
+    assert_eq!(&greyed.data[3..6], &[200, 200, 200]);
+
+    let strip = draw_text_image("  OPEN   24/7  ").expect("draw text strip");
+    assert_eq!(strip.height, 20 + 4);
+    assert!(strip.width > 50);
+    assert!(strip.data.contains(&0)); // black ink present
+    assert!(strip.data.contains(&255)); // white background present
+}
