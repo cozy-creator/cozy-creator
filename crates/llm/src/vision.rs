@@ -32,6 +32,10 @@ pub const VISION_END_TOKEN: &str = "<|vision_end|>";
 pub const IMAGE_PAD_TOKEN: &str = "<|image_pad|>";
 pub const VIDEO_PAD_TOKEN: &str = "<|video_pad|>";
 
+/// Canonical Qwen-Image 2.1 Qwen3-VL system prompt prefix dropped via dynamic `drop_idx`.
+pub const QWEN_IMAGE_2_SYS_PREFIX: &str =
+    "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+
 /// Default MiniMax-H3 / Qwen3-VL video conditioning sample rate (2 frames per second).
 pub const DEFAULT_VIDEO_SAMPLE_FPS: f64 = 2.0;
 
@@ -141,6 +145,10 @@ pub enum Qwen3VlPromptMode {
     /// Multi-reference conditioning: `<Audio j>: ` (text-only BEFORE `<Video k>: `),
     /// `<Picture i>: `, `<Video k>: ` with 2 fps timestamped frame pairs, then prompt verbatim.
     Ref2Va,
+    /// Qwen-Image 2.1 T2I & TI2I chat template with canonical system prefix and optional
+    /// `<image1>{media_marker} ... <imageN>{media_marker}` reference-image prefix.
+    #[serde(rename = "qwen_image_2")]
+    QwenImage2,
 }
 
 impl Qwen3VlPromptMode {
@@ -149,8 +157,9 @@ impl Qwen3VlPromptMode {
             "t2va" | "t2va_turbo" => Ok(Self::T2Va),
             "fl2va" | "fl2va_turbo" | "fl2va_regenerate" => Ok(Self::Fl2Va),
             "ref2va" | "ref2va_turbo" => Ok(Self::Ref2Va),
+            "qwen_image_2" => Ok(Self::QwenImage2),
             other => Err(VisionError::InvalidPrompt(format!(
-                "unsupported qwen3vl_mode `{other}` (expected `t2va`, `fl2va`, or `ref2va`)"
+                "unsupported qwen3vl_mode `{other}` (expected `t2va`, `fl2va`, `ref2va`, or `qwen_image_2`)"
             ))),
         }
     }
@@ -539,6 +548,73 @@ pub fn build_qwen3vl_multimodal_prompt(
             }
         }
         Qwen3VlPromptMode::Ref2Va => {}
+        Qwen3VlPromptMode::QwenImage2 => {
+            for r in references {
+                if !matches!(r, Qwen3VlReferenceSpec::Image) {
+                    return Err(VisionError::InvalidPrompt(
+                        "qwen_image_2 mode only accepts image references".into(),
+                    ));
+                }
+            }
+            let image_count = references.len();
+            let mut prompt_text = String::new();
+            let mut segments = Vec::new();
+            if image_count == 0 {
+                prompt_text = format!(
+                    "{QWEN_IMAGE_2_SYS_PREFIX}<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+                );
+                segments.push(PromptSegment::Text {
+                    text: prompt_text.clone(),
+                    tag: TOKEN_TAG_TEXT,
+                });
+            } else {
+                let header = format!("{QWEN_IMAGE_2_SYS_PREFIX}<|im_start|>user\n<image1>");
+                prompt_text.push_str(&header);
+                segments.push(PromptSegment::Text {
+                    text: header,
+                    tag: TOKEN_TAG_TEXT,
+                });
+                prompt_text.push_str(media_marker);
+                segments.push(PromptSegment::ImageVision {
+                    picture_index: 1,
+                    bitmap_index: 0,
+                    tag: TOKEN_TAG_VISION,
+                });
+                for n in 2..=image_count {
+                    let sep = format!(" <image{n}>");
+                    prompt_text.push_str(&sep);
+                    segments.push(PromptSegment::Text {
+                        text: sep,
+                        tag: TOKEN_TAG_TEXT,
+                    });
+                    prompt_text.push_str(media_marker);
+                    segments.push(PromptSegment::ImageVision {
+                        picture_index: n,
+                        bitmap_index: n - 1,
+                        tag: TOKEN_TAG_VISION,
+                    });
+                }
+                let tail = format!("{prompt}<|im_end|>\n<|im_start|>assistant\n");
+                prompt_text.push_str(&tail);
+                segments.push(PromptSegment::Text {
+                    text: tail,
+                    tag: TOKEN_TAG_TEXT,
+                });
+            }
+            return Ok(Qwen3VlPromptPlan {
+                mode,
+                prompt_text,
+                segments,
+                add_special_tokens: false,
+                parse_special: true,
+                use_chat_template: true,
+                media_bitmap_count: image_count,
+                audio_count: 0,
+                picture_count: image_count,
+                video_count: 0,
+                video_padded_frame_indices: Vec::new(),
+            });
+        }
     }
 
     let mut prompt_text = String::new();
@@ -1491,6 +1567,98 @@ mod tests {
         assert_eq!(
             build_image_pad_mask_from_mtmd_chunks(&spans, Some(IMAGE_PAD)),
             vec![false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn build_qwen3vl_prompt_qwen_image_2_formats_t2i_and_ti2i_and_round_trips_serde() {
+        assert_eq!(
+            Qwen3VlPromptMode::parse("qwen_image_2").unwrap(),
+            Qwen3VlPromptMode::QwenImage2
+        );
+        assert_eq!(
+            serde_json::to_string(&Qwen3VlPromptMode::QwenImage2).unwrap(),
+            "\"qwen_image_2\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Qwen3VlPromptMode>("\"qwen_image_2\"").unwrap(),
+            Qwen3VlPromptMode::QwenImage2
+        );
+
+        // 0 images (T2I)
+        let t2i = build_qwen3vl_multimodal_prompt(
+            Qwen3VlPromptMode::QwenImage2,
+            "ceramic teapot on warm oak",
+            &[],
+            DEFAULT_MEDIA_MARKER,
+        )
+        .expect("qwen_image_2 t2i");
+        assert_eq!(
+            t2i.prompt_text,
+            "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\nceramic teapot on warm oak<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert!(!t2i.add_special_tokens);
+        assert!(t2i.parse_special);
+        assert!(t2i.use_chat_template);
+        assert_eq!(t2i.media_bitmap_count, 0);
+        assert_eq!(t2i.picture_count, 0);
+
+        // 1 image (TI2I)
+        let ti2i_1 = build_qwen3vl_multimodal_prompt(
+            Qwen3VlPromptMode::QwenImage2,
+            "change the sky to twilight",
+            &[Qwen3VlReferenceSpec::Image],
+            DEFAULT_MEDIA_MARKER,
+        )
+        .expect("qwen_image_2 ti2i 1");
+        assert_eq!(
+            ti2i_1.prompt_text,
+            "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n<image1><__media__>change the sky to twilight<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(ti2i_1.media_bitmap_count, 1);
+        assert_eq!(ti2i_1.picture_count, 1);
+
+        // 2 images (TI2I)
+        let ti2i_2 = build_qwen3vl_multimodal_prompt(
+            Qwen3VlPromptMode::QwenImage2,
+            "combine both subjects",
+            &[Qwen3VlReferenceSpec::Image, Qwen3VlReferenceSpec::Image],
+            DEFAULT_MEDIA_MARKER,
+        )
+        .expect("qwen_image_2 ti2i 2");
+        assert_eq!(
+            ti2i_2.prompt_text,
+            "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n<image1><__media__> <image2><__media__>combine both subjects<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(ti2i_2.media_bitmap_count, 2);
+        assert_eq!(ti2i_2.picture_count, 2);
+
+        // Rejects non-image references loudly.
+        assert!(
+            build_qwen3vl_multimodal_prompt(
+                Qwen3VlPromptMode::QwenImage2,
+                "bad",
+                &[Qwen3VlReferenceSpec::Audio],
+                DEFAULT_MEDIA_MARKER,
+            )
+            .is_err()
+        );
+
+        // Wire JSON parsing + has_media_or_mode works for T2I (0 images) so T2I enters chat template path.
+        let mut obj = serde_json::Map::new();
+        obj.insert("qwen3vl_mode".into(), serde_json::json!("qwen_image_2"));
+        let mm = MultimodalPayload::from_json_object(&obj)
+            .expect("parse qwen_image_2")
+            .expect("present");
+        assert!(mm.has_media_or_mode());
+        let (built, bitmaps, plan) = mm
+            .build_prompt_and_bitmaps("sunlit studio", DEFAULT_MEDIA_MARKER)
+            .expect("build t2i");
+        assert!(bitmaps.is_empty());
+        assert_eq!(plan.unwrap().mode, Qwen3VlPromptMode::QwenImage2);
+        assert_eq!(
+            built,
+            "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\nsunlit studio<|im_end|>\n<|im_start|>assistant\n"
         );
     }
 

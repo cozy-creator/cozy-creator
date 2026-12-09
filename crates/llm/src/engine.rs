@@ -15,7 +15,9 @@ use tensorfs::sha256::hex_digest;
 use crate::ffi::{
     GgmlTypeId, LlamaFlashAttnType, MemoryBreakdown, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32,
 };
-use crate::vision::{TOKEN_TAG_TEXT, TOKEN_TAG_VISION};
+use crate::vision::{
+    Qwen3VlPromptMode, QWEN_IMAGE_2_SYS_PREFIX, TOKEN_TAG_TEXT, TOKEN_TAG_VISION,
+};
 
 /// Configuration for loading and running a `libllama` model/context pair.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1237,6 +1239,27 @@ pub struct HiddenStateOutput {
 /// Slice off `drop_idx` leading system-prompt token rows from an in-memory [`HiddenStateOutput`]
 /// (Qwen-Image-2 `_drop_idx` slicing), keeping `token_tags`, `attention_mask`, `image_pad_mask`,
 /// `shape[0]`, and `stats` aligned.
+/// Compute the effective `drop_idx` for hidden-state prefix slicing.
+///
+/// When `mode == Some(Qwen3VlPromptMode::QwenImage2)` and `spec_drop_idx == 0`, dynamically
+/// computes the token count of [`QWEN_IMAGE_2_SYS_PREFIX`] using the loaded model's tokenizer
+/// (`add_special = false, parse_special = true`). Explicit non-zero `spec_drop_idx` overrides
+/// are preserved unchanged.
+pub fn resolve_effective_drop_idx<F>(
+    spec_drop_idx: usize,
+    mode: Option<Qwen3VlPromptMode>,
+    tokenize_prefix_len: F,
+) -> Result<usize, EngineError>
+where
+    F: FnOnce(&str) -> Result<usize, EngineError>,
+{
+    if spec_drop_idx == 0 && mode == Some(Qwen3VlPromptMode::QwenImage2) {
+        tokenize_prefix_len(QWEN_IMAGE_2_SYS_PREFIX)
+    } else {
+        Ok(spec_drop_idx)
+    }
+}
+
 pub fn slice_hidden_state_prefix(
     mut output: HiddenStateOutput,
     drop_idx: usize,
@@ -1387,6 +1410,14 @@ pub struct HiddenStateCaptureState {
     /// Set once a node literally named `"result_norm"` is recorded so a downstream
     /// `"result_embd_pooled"` node (if any) never double-appends into the `FinalNorm` slot.
     captured_result_norm_directly: bool,
+    /// Set once `"inp_scaled"` is observed (Gemma 2/3/4 scales `inp_embd` by `sqrt(n_embd)`
+    /// in-graph); suppresses subsequent `"inp_embd"` captures on later microbatches so the
+    /// `"embd"` slot records only scaled token embeddings.
+    seen_inp_scaled: bool,
+    /// Snapshot `(slot_idx, prev_values_len, prev_seq_len)` recorded right before appending an
+    /// `"inp_embd"` chunk, so a subsequent `"inp_scaled"` node in the same microbatch replaces
+    /// the unscaled rows in place rather than double-appending.
+    last_unscaled_embd_append: Option<(usize, usize, usize)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1422,6 +1453,8 @@ impl HiddenStateCaptureState {
             early_exit_at_tokens: None,
             early_exited: false,
             captured_result_norm_directly: false,
+            seen_inp_scaled: false,
+            last_unscaled_embd_append: None,
         })
     }
 
@@ -1438,6 +1471,14 @@ impl HiddenStateCaptureState {
         let Some(expected) = self.early_exit_at_tokens else {
             return false;
         };
+        // Do not early-exit right after unscaled `"inp_embd"` when `"embd"` is the sole target
+        // so a downstream `"inp_scaled"` node (Gemma 2/3/4) still gets a chance to run.
+        if self.last_unscaled_embd_append.is_some()
+            && self.target_names.len() == 1
+            && self.target_names[0] == "embd"
+        {
+            return false;
+        }
         self.error.is_none()
             && self
                 .buffers
@@ -1462,19 +1503,26 @@ impl HiddenStateCaptureState {
 
     /// Resolve the target slot index for an evaluated ggml tensor name.
     ///
-    /// In `llama.cpp` `b12466`, `llm_graph_context::build_pooling` (called whenever
-    /// `llama_set_embeddings(ctx, true)` is active) aliases `cur = res->t_embd` under
-    /// `LLAMA_POOLING_TYPE_NONE` and invokes `cb(cur, "result_embd_pooled", -1)`, overwriting the
-    /// node's name in place from `"result_norm"` to `"result_embd_pooled"`. Matching
-    /// `"result_embd_pooled"` to the `"result_norm"` slot (unless `"result_norm"` was already
-    /// captured directly) captures post-final-RMSNorm states cleanly across mixed `l_out-* +
-    /// FinalNorm`, multimodal, and multi-batch runs.
+    /// - In `llama.cpp` `b12466`, `llm_graph_context::build_pooling` (called whenever
+    ///   `llama_set_embeddings(ctx, true)` is active) aliases `cur = res->t_embd` under
+    ///   `LLAMA_POOLING_TYPE_NONE` and invokes `cb(cur, "result_embd_pooled", -1)`, overwriting the
+    ///   node's name in place from `"result_norm"` to `"result_embd_pooled"`. Matching
+    ///   `"result_embd_pooled"` to the `"result_norm"` slot (unless `"result_norm"` was already
+    ///   captured directly) captures post-final-RMSNorm states cleanly across mixed `l_out-* +
+    ///   FinalNorm`, multimodal, and multi-batch runs.
+    /// - Similarly, `llama.cpp` emits `"inp_embd"` (raw lookup) followed by `"inp_scaled"`
+    ///   (`sqrt(n_embd)` scaled on Gemma 2/3/4), never literal `"embd"`. Mapping `"inp_scaled"`
+    ///   always and `"inp_embd"` until `"inp_scaled"` is observed matches HuggingFace
+    ///   `hidden_states[0]` on both Gemma and unscaled models.
     fn slot_for_tensor_name(&self, tensor_name: &str) -> Option<usize> {
         self.target_names.iter().position(|n| {
             n == tensor_name
                 || (n == "result_norm"
                     && tensor_name == "result_embd_pooled"
                     && !self.captured_result_norm_directly)
+                || (n == "embd"
+                    && (tensor_name == "inp_scaled"
+                        || (tensor_name == "inp_embd" && !self.seen_inp_scaled)))
         })
     }
 
@@ -1498,9 +1546,6 @@ impl HiddenStateCaptureState {
         let Some(slot_idx) = self.slot_for_tensor_name(tensor_name) else {
             return Ok(());
         };
-        if tensor_name == "result_norm" {
-            self.captured_result_norm_directly = true;
-        }
         if hidden_dim == 0 || n_tokens == 0 {
             let msg = format!(
                 "captured tensor `{tensor_name}` has zero dimension [{n_tokens}, {hidden_dim}]"
@@ -1521,6 +1566,9 @@ impl HiddenStateCaptureState {
             self.error = Some(msg.clone());
             return Err(EngineError::HiddenState(msg));
         }
+        if tensor_name == "result_norm" {
+            self.captured_result_norm_directly = true;
+        }
         let buf = &mut self.buffers[slot_idx];
         match buf.hidden_dim {
             None => buf.hidden_dim = Some(hidden_dim),
@@ -1532,6 +1580,18 @@ impl HiddenStateCaptureState {
                 return Err(EngineError::HiddenState(msg));
             }
             Some(_) => {}
+        }
+        if tensor_name == "inp_embd" {
+            self.last_unscaled_embd_append = Some((slot_idx, buf.values.len(), buf.seq_len));
+        } else if tensor_name == "inp_scaled" {
+            self.seen_inp_scaled = true;
+            if let Some((prev_slot, prev_values_len, prev_seq_len)) =
+                self.last_unscaled_embd_append.take()
+                && prev_slot == slot_idx
+            {
+                buf.values.truncate(prev_values_len);
+                buf.seq_len = prev_seq_len;
+            }
         }
         buf.values.extend_from_slice(data);
         buf.seq_len += n_tokens;
@@ -2354,10 +2414,10 @@ pub mod live {
 
     use super::{
         build_sampler_plan, check_final_norm_ith_fallback, plan_text_hidden_state_batch,
-        validate_ggml_2d_tensor_layout, EngineConfig, EngineError, GenerationOutput,
-        GenerationStats, HiddenStateCaptureState, HiddenStateOutput, HiddenStateSpec,
-        HiddenStateStats, HiddenStateTarget, LoadTimings, SamplerStep, StopStreamBuffer,
-        TextHiddenStateBatchPlan,
+        resolve_effective_drop_idx, validate_ggml_2d_tensor_layout, EngineConfig, EngineError,
+        GenerationOutput, GenerationStats, HiddenStateCaptureState, HiddenStateOutput,
+        HiddenStateSpec, HiddenStateStats, HiddenStateTarget, LoadTimings, SamplerStep,
+        StopStreamBuffer, TextHiddenStateBatchPlan,
     };
     use crate::allocator::AllocatorBridge;
     use crate::ffi;
@@ -3690,7 +3750,25 @@ pub mod live {
                 encode_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 memory_breakdown: self.memory_breakdown(),
             };
-            captured.assemble_with_options(spec, token_tags, attention_mask, image_pad_mask, stats)
+            let effective_drop_idx = resolve_effective_drop_idx(
+                spec.drop_idx,
+                multimodal.and_then(|m| m.qwen3vl_mode),
+                |prefix| Ok(self.tokenize(prefix, false, true)?.len()),
+            )?;
+            let effective_spec = if effective_drop_idx != spec.drop_idx {
+                let mut cloned = spec.clone();
+                cloned.drop_idx = effective_drop_idx;
+                std::borrow::Cow::Owned(cloned)
+            } else {
+                std::borrow::Cow::Borrowed(spec)
+            };
+            captured.assemble_with_options(
+                effective_spec.as_ref(),
+                token_tags,
+                attention_mask,
+                image_pad_mask,
+                stats,
+            )
         }
 
         fn prepare_text_hidden_state_batch(
@@ -4886,5 +4964,237 @@ mod tests {
         .expect("constant layer with positive eps");
         assert!(const_packed.iter().all(|v| v.is_finite()));
         assert_eq!(&const_packed[0..2], &[0.0, 0.0], "pad row must stay zero");
+    }
+
+    #[test]
+    fn input_embeddings_capture_handles_unscaled_gemma_scaled_multibatch_and_early_exit() {
+        let decode_f32 = |out: &HiddenStateOutput| -> Vec<f32> {
+            out.bytes()
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        };
+
+        // (a) Unscaled model emitting `"inp_embd"` only across 2 microbatches.
+        let mut unscaled = HiddenStateCaptureState::new(&[
+            HiddenStateTarget::InputEmbeddings,
+            HiddenStateTarget::LayerOut(0),
+        ])
+        .unwrap();
+        assert!(unscaled.should_observe("inp_embd"));
+        assert!(unscaled.should_observe("inp_scaled"));
+        assert!(unscaled.should_observe("embd"));
+        unscaled
+            .record_f32_rows("inp_embd", 2, 2, &[1.0, 2.0, 3.0, 4.0])
+            .unwrap();
+        unscaled
+            .record_f32_rows("l_out-0", 2, 2, &[10.0, 20.0, 30.0, 40.0])
+            .unwrap();
+        // Microbatch 2: still observes `"inp_embd"` because `"inp_scaled"` was never seen.
+        assert!(unscaled.should_observe("inp_embd"));
+        unscaled
+            .record_f32_rows("inp_embd", 2, 1, &[5.0, 6.0])
+            .unwrap();
+        unscaled
+            .record_f32_rows("l_out-0", 2, 1, &[50.0, 60.0])
+            .unwrap();
+        let unscaled_out = unscaled
+            .assemble_with_options(
+                &HiddenStateSpec {
+                    targets: vec![
+                        HiddenStateTarget::InputEmbeddings,
+                        HiddenStateTarget::LayerOut(0),
+                    ],
+                    dtype: HiddenStateDtype::F32,
+                    packing: HiddenStatePacking::GemmaInterleaved,
+                    ..HiddenStateSpec::default()
+                },
+                vec![TOKEN_TAG_TEXT; 3],
+                None,
+                None,
+                HiddenStateStats::default(),
+            )
+            .expect("assemble unscaled");
+        assert_eq!(unscaled_out.shape, [3, 4]);
+        assert_eq!(unscaled_out.captured_layers, vec!["embd", "l_out-0"]);
+        assert_eq!(
+            decode_f32(&unscaled_out),
+            vec![
+                1.0, 10.0, 2.0, 20.0, // tok 0
+                3.0, 30.0, 4.0, 40.0, // tok 1
+                5.0, 50.0, 6.0, 60.0, // tok 2
+            ]
+        );
+
+        // (b1) Gemma scaled model emitting `"inp_embd"` then `"inp_scaled"` in a single microbatch
+        //      with InputEmbeddings as the SOLE target + early-exit armed!
+        let mut sole =
+            HiddenStateCaptureState::new(&[HiddenStateTarget::InputEmbeddings]).unwrap();
+        sole.arm_early_exit(2);
+        sole.record_f32_rows("inp_embd", 2, 2, &[1.0, 2.0, 3.0, 4.0])
+            .unwrap();
+        assert!(
+            !sole.should_early_exit(),
+            "must NOT early-exit right after inp_embd before inp_scaled has a chance to run"
+        );
+        sole.record_f32_rows("inp_scaled", 2, 2, &[10.0, 20.0, 30.0, 40.0])
+            .unwrap();
+        assert!(
+            sole.should_early_exit(),
+            "must allow early-exit once inp_scaled replaces inp_embd"
+        );
+        assert!(
+            !sole.should_observe("inp_embd"),
+            "must ignore inp_embd once inp_scaled has been observed"
+        );
+        let sole_out = sole
+            .assemble(
+                HiddenStateDtype::F32,
+                true,
+                vec![TOKEN_TAG_TEXT; 2],
+                HiddenStateStats::default(),
+            )
+            .expect("assemble sole scaled");
+        assert_eq!(sole_out.shape, [2, 2]);
+        assert_eq!(sole_out.captured_layers, vec!["embd"]);
+        assert_eq!(decode_f32(&sole_out), vec![10.0, 20.0, 30.0, 40.0]);
+
+        // (b2) Gemma scaled model across MULTIPLE microbatches: microbatch 1 replaces unscaled
+        //      `"inp_embd"` with `"inp_scaled"`, microbatch 2 skips `"inp_embd"` and appends
+        //      `"inp_scaled"` cleanly.
+        let mut gemma_mb = HiddenStateCaptureState::new(&[
+            HiddenStateTarget::InputEmbeddings,
+            HiddenStateTarget::LayerOut(0),
+        ])
+        .unwrap();
+        // Microbatch 1 (2 tokens):
+        gemma_mb
+            .record_f32_rows("inp_embd", 2, 2, &[1.0, 1.0, 2.0, 2.0])
+            .unwrap();
+        gemma_mb
+            .record_f32_rows("inp_scaled", 2, 2, &[100.0, 101.0, 200.0, 201.0])
+            .unwrap();
+        gemma_mb
+            .record_f32_rows("l_out-0", 2, 2, &[10.0, 11.0, 20.0, 21.0])
+            .unwrap();
+        // Microbatch 2 (1 token): `"inp_embd"` must NOT be observed or recorded.
+        assert!(!gemma_mb.should_observe("inp_embd"));
+        assert!(gemma_mb.should_observe("inp_scaled"));
+        gemma_mb
+            .record_f32_rows("inp_embd", 2, 1, &[999.0, 999.0])
+            .unwrap();
+        gemma_mb
+            .record_f32_rows("inp_scaled", 2, 1, &[300.0, 301.0])
+            .unwrap();
+        gemma_mb
+            .record_f32_rows("l_out-0", 2, 1, &[30.0, 31.0])
+            .unwrap();
+        let mb_out = gemma_mb
+            .assemble_with_options(
+                &HiddenStateSpec {
+                    targets: vec![
+                        HiddenStateTarget::InputEmbeddings,
+                        HiddenStateTarget::LayerOut(0),
+                    ],
+                    dtype: HiddenStateDtype::F32,
+                    packing: HiddenStatePacking::GemmaInterleaved,
+                    ..HiddenStateSpec::default()
+                },
+                vec![TOKEN_TAG_TEXT; 3],
+                None,
+                None,
+                HiddenStateStats::default(),
+            )
+            .expect("assemble gemma multi-microbatch");
+        assert_eq!(mb_out.shape, [3, 4]);
+        assert_eq!(mb_out.captured_layers, vec!["embd", "l_out-0"]);
+        assert_eq!(
+            decode_f32(&mb_out),
+            vec![
+                100.0, 10.0, 101.0, 11.0, // tok 0
+                200.0, 20.0, 201.0, 21.0, // tok 1
+                300.0, 30.0, 301.0, 31.0, // tok 2
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_effective_drop_idx_computes_dynamic_qwen_image_2_prefix_and_preserves_overrides() {
+        let mut captured_prefix: Option<String> = None;
+        let dyn_drop = resolve_effective_drop_idx(0, Some(Qwen3VlPromptMode::QwenImage2), |p| {
+            captured_prefix = Some(p.to_owned());
+            Ok(11)
+        })
+        .expect("dynamic drop_idx");
+        assert_eq!(dyn_drop, 11);
+        assert_eq!(captured_prefix.as_deref(), Some(QWEN_IMAGE_2_SYS_PREFIX));
+
+        // Explicit non-zero drop_idx override is preserved without calling tokenizer.
+        let explicit = resolve_effective_drop_idx(7, Some(Qwen3VlPromptMode::QwenImage2), |_| {
+            panic!("tokenizer must not be invoked when explicit drop_idx > 0")
+        })
+        .expect("explicit drop_idx");
+        assert_eq!(explicit, 7);
+
+        // Non-QwenImage2 modes keep drop_idx = 0.
+        let other = resolve_effective_drop_idx(0, Some(Qwen3VlPromptMode::Ref2Va), |_| {
+            panic!("tokenizer must not be invoked for non-QwenImage2 mode")
+        })
+        .expect("ref2va drop_idx");
+        assert_eq!(other, 0);
+        let none_mode = resolve_effective_drop_idx(0, None, |_| {
+            panic!("tokenizer must not be invoked when mode is None")
+        })
+        .expect("none drop_idx");
+        assert_eq!(none_mode, 0);
+
+        // Verify slicing with dynamic drop_idx slices both hidden_states and image_pad_mask.
+        let mut cap = HiddenStateCaptureState::new(&[HiddenStateTarget::FinalNorm]).unwrap();
+        cap.record_f32_rows(
+            "result_norm",
+            2,
+            5,
+            &[
+                0.0, 0.0, // sys tok 0 (dropped)
+                1.0, 1.0, // sys tok 1 (dropped)
+                2.0, 3.0, // user tok 0
+                4.0, 5.0, // image_pad tok
+                6.0, 7.0, // user tok 1
+            ],
+        )
+        .unwrap();
+        let drop_len =
+            resolve_effective_drop_idx(0, Some(Qwen3VlPromptMode::QwenImage2), |_| Ok(2)).unwrap();
+        let spec = HiddenStateSpec {
+            targets: vec![HiddenStateTarget::FinalNorm],
+            dtype: HiddenStateDtype::F32,
+            drop_idx: drop_len,
+            return_image_pad_mask: true,
+            ..HiddenStateSpec::default()
+        };
+        let out = cap
+            .assemble_with_options(
+                &spec,
+                vec![
+                    TOKEN_TAG_TEXT,
+                    TOKEN_TAG_TEXT,
+                    TOKEN_TAG_TEXT,
+                    TOKEN_TAG_VISION,
+                    TOKEN_TAG_TEXT,
+                ],
+                None,
+                Some(vec![false, false, false, true, false]),
+                HiddenStateStats::default(),
+            )
+            .expect("assemble with dynamic drop_idx");
+        assert_eq!(out.shape, [3, 2]);
+        assert_eq!(out.image_pad_mask, Some(vec![false, true, false]));
+        assert_eq!(
+            out.token_tags,
+            vec![TOKEN_TAG_TEXT, TOKEN_TAG_VISION, TOKEN_TAG_TEXT]
+        );
     }
 }
