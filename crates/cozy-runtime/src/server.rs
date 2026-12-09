@@ -604,6 +604,7 @@ impl ExecutorSession {
             if latent_upsampler_checkpoint.is_none()
                 && (ck.header().component("latent_upsampler").is_some()
                     || ck.header().component("upsampler").is_some()
+                    || ck.header().component("upscaler").is_some()
                     || ck
                         .header()
                         .components()
@@ -8097,6 +8098,41 @@ mod tests {
         let cbor = build_header_cbor_for_dit(&minimax_h3::MinimaxH3Model::fl2va());
         fs::write(&ck_path, &cbor).unwrap();
 
+        // Companion `lbh-123-ai/h3-latent-upscaler` checkpoint with `"upscaler"` component.
+        let upscaler_ck_path = dir.path().join("h3-latent-upscaler.cozytensors");
+        let up_align = tensorfs::format::layout::ALIGN;
+        let up_len = tensorfs::format::Dtype::BF16
+            .byte_len(&[16, 16, 3, 3, 3])
+            .unwrap();
+        let up_chunk_len = (up_len + up_align - 1) & !(up_align - 1);
+        let upscaler_hdr = tensorfs::format::Header::new(
+            vec![ObjectRef {
+                sha256: "e".repeat(64),
+                length: up_chunk_len,
+            }],
+            None,
+            vec![tensorfs::format::Component {
+                name: "upscaler".into(),
+                class: tensorfs::format::ClassRef::new("cozy", "0.1.2", "LatentResizer3D"),
+                config: tensorfs::format::Config::new(),
+                tensors: vec![tensorfs::format::Tensor {
+                    key: "conv_in.weight".into(),
+                    dtype: tensorfs::format::Dtype::BF16,
+                    shape: vec![16, 16, 3, 3, 3],
+                    body: tensorfs::format::Body::Data(tensorfs::format::Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: up_len,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            tensorfs::format::Metadata::new(),
+        )
+        .unwrap();
+        fs::write(&upscaler_ck_path, upscaler_hdr.to_cbor().unwrap()).unwrap();
+
         let cfg = ServerConfig {
             cpu_smoke_mode: true,
             ..ServerConfig::default()
@@ -8130,16 +8166,32 @@ mod tests {
                 actor: String::new(),
                 devices: "cuda:0".into(),
                 sequence_parallel_degree: 1,
-                models: vec![Binding {
-                    model_class: String::new(),
-                    snapshot: ck_path.to_string_lossy().into_owned(),
-                    store: String::new(),
-                    ..Default::default()
-                }],
+                models: vec![
+                    Binding {
+                        model_class: String::new(),
+                        snapshot: ck_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        model_class: String::new(),
+                        snapshot: upscaler_ck_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                ],
                 attention_pin: String::new(),
             })))
             .unwrap();
         assert!(load.ok, "load failed: {load:?}");
+        let loaded = session
+            .constructions
+            .get("c-h3-up")
+            .expect("loaded c-h3-up construction");
+        assert!(
+            loaded.latent_upsampler_checkpoint.is_some(),
+            "companion `upscaler` checkpoint must be discovered into latent_upsampler_checkpoint"
+        );
 
         // 1. PrepareRequest with entrypoint="upscale" parses resolution/strength and plans steps!
         let prep = session

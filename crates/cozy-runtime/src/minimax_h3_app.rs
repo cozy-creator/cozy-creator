@@ -3963,13 +3963,7 @@ pub fn load_regenerate_2k_overlay_from_checkpoint(
                     "data_offsets": [start, end],
                 }),
             );
-        } else if stripped.ends_with(".lora_down")
-            || stripped.ends_with(".lora_up")
-            || stripped.ends_with(".lora_down.weight")
-            || stripped.ends_with(".lora_up.weight")
-            || stripped.ends_with(".lora_A.weight")
-            || stripped.ends_with(".lora_B.weight")
-        {
+        } else if minimax_h3::plates::parse_h3_adapter_key(stripped).is_some() {
             let start = lora_data.len();
             lora_data.extend_from_slice(&raw);
             let end = lora_data.len();
@@ -4166,7 +4160,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         cfg.patch_size[1] as u32,
         cfg.patch_size[2] as u32,
     ];
-    let draft_hw = resolve_upscale_draft_hw(src.orig_height, src.orig_width);
+    let mut draft_hw = resolve_upscale_draft_hw(src.orig_height, src.orig_width);
 
     // 2. Obtain draft normalized latents `[1, C, T, H_lat, W_lat]` (preferring supplied latents,
     //    falling back cleanly to encoding the video's frames via `H3VaeEncoder`).
@@ -4180,6 +4174,12 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
                     && let Some(t) = lat_text
                 {
                     effective_prompt = t;
+                }
+                if shape[3] > 0 && shape[4] > 0 {
+                    draft_hw = (
+                        (shape[3] * H3_VAE_SPATIAL_COMPRESSION as usize) as u32,
+                        (shape[4] * H3_VAE_SPATIAL_COMPRESSION as usize) as u32,
+                    );
                 }
                 (shape, vals)
             }
@@ -4269,19 +4269,26 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         cfg.text_dim as usize,
     )?;
 
-    // 6. Apply Regenerate-2K LoRA + baked AdaLN curve tables onto the FL2VA pipeline (and clear
-    //    any stale PDD-8 heads so base `proj_out` executes).
+    // 6. Apply Regenerate-2K LoRA + baked AdaLN curve tables onto the FL2VA pipeline (clearing
+    //    any stale PDD-8 heads, LoRAs, and AdaLN tables first so reused pipelines never leak).
     let mut adapter_names = Vec::new();
     pipeline.set_pdd8_heads(None);
+    pipeline.set_loras(None);
+    pipeline.set_adaln_tables(None);
+    let mut overlay_had_lora = false;
     if let Some(overlay) = prebuilt_overlay {
-        adapter_names.push(overlay.adapter_name);
+        if !overlay.adapter_name.is_empty() {
+            adapter_names.push(overlay.adapter_name);
+        }
         if let Some(loras) = overlay.lora_set {
             pipeline.set_loras(Some(loras));
+            overlay_had_lora = true;
         }
         if let Some(tables) = overlay.adaln_tables {
             pipeline.set_adaln_tables(Some(tables));
         }
-    } else if let Some(ref lora_path) = req.regenerate_lora_path {
+    }
+    if !overlay_had_lora && let Some(ref lora_path) = req.regenerate_lora_path {
         let bytes = fs::read(lora_path).map_err(|e| {
             Error::Config(format!(
                 "failed to read Regenerate-2K LoRA {}: {e}",
@@ -4724,14 +4731,16 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         Arc::clone(&engine),
         Arc::clone(primary_ck),
         trunk_name,
-        quant_policy.clone(),
+        quant_policy,
     )?
     .with_vram_budget(vram_budget_bytes, 512 * 1024 * 1024);
     let weights = MinimaxH3Weights::load(&cfg, &loader)?;
     let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
 
-    // Load Open-H3-Regenerate-2K LoRA + baked AdaLN tables from companion checkpoint if present.
-    let prebuilt_overlay = if let Some(ref reg_ck) = checkpoints.regenerate_lora {
+    // Load Open-H3-Regenerate-2K LoRA + baked AdaLN tables from companion checkpoint if present,
+    // falling back to base trunk `norm_out.table` when the regenerate overlay is absent or lacks
+    // baked AdaLN tables (matching `run_minimax_h3_gpu_pipeline_cached`).
+    let mut prebuilt_overlay = if let Some(ref reg_ck) = checkpoints.regenerate_lora {
         let fallback_plan = Regenerate2kPlan::build(
             2,
             (H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH),
@@ -4748,13 +4757,32 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
     } else {
         None
     };
+    let needs_base_adaln = prebuilt_overlay
+        .as_ref()
+        .is_none_or(|ov| ov.adaln_tables.is_none());
+    if needs_base_adaln
+        && let Some(base_tables) =
+            load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &cfg)?
+    {
+        if let Some(ref mut ov) = prebuilt_overlay {
+            ov.adaln_tables = Some(base_tables);
+        } else {
+            prebuilt_overlay = Some(LoadedRegenerate2kOverlay {
+                adapter_name: String::new(),
+                lora_set: None,
+                adaln_tables: Some(base_tables),
+            });
+        }
+    }
 
-    // Load 345M `LatentResizer3D` from companion `upscaler` / `latent_upsampler` checkpoint.
+    // Load 345M `LatentResizer3D` from companion `upscaler` / `latent_upsampler` / `upsampler` checkpoint.
     let resizer = if let Some(ref up_ck) = checkpoints.latent_upscaler {
         let up_comp_name = if up_ck.header().component("upscaler").is_some() {
             "upscaler"
         } else if up_ck.header().component("latent_upsampler").is_some() {
             "latent_upsampler"
+        } else if up_ck.header().component("upsampler").is_some() {
+            "upsampler"
         } else {
             return Err(Error::Weights(
                 "minimax-h3/upscale latent_upscaler checkpoint missing `upscaler` component".into(),
@@ -4800,7 +4828,7 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         Arc::clone(&engine),
         Arc::clone(vae_ck),
         vae_comp_name,
-        quant_policy,
+        QuantPolicy::force_bf16(),
     )?;
     let mut video_decoder = H3ViTDecoder::load(vae_dec_cfg, &vae_dec_loader)
         .map_err(|e| Error::Config(format!("upscale H3ViTDecoder init failed: {e}")))?;
@@ -6344,5 +6372,92 @@ mod tests {
         let probed = Mp4Reader::probe(&out_mp4).unwrap();
         assert_eq!((probed.width, probed.height), (64, 64));
         assert!(probed.has_audio, "upscaled MP4 must preserve original audio track");
+
+        // 5. `load_regenerate_2k_overlay_from_checkpoint` preserves `.lora.down.weight` /
+        //    `.lora.up.weight` / `.alpha` keys via `parse_h3_adapter_key`.
+        let store = tensorfs::store::Store::open(dir.path().join("reg-overlay-store")).unwrap();
+        let mut raw = Vec::<u8>::new();
+        let mut tensors = Vec::<tensorfs::format::Tensor>::new();
+        let mut add_t = |key: &str, shape: Vec<u64>, vals: &[f32]| {
+            let align = tensorfs::format::layout::ALIGN as usize;
+            let rem = raw.len() % align;
+            if rem != 0 {
+                raw.resize(raw.len() + (align - rem), 0);
+            }
+            let offset = raw.len() as u64;
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let length = (vals.len() * 4) as u64;
+            tensors.push(tensorfs::format::Tensor {
+                key: key.to_owned(),
+                dtype: tensorfs::format::Dtype::F32,
+                shape,
+                body: tensorfs::format::Body::Data(tensorfs::format::Location {
+                    chunk: 0,
+                    offset,
+                    length,
+                }),
+            });
+        };
+        let dim = pipeline.config().hidden_size as usize;
+        add_t(
+            "fl2va_regenerate.transformer_blocks.0.attn.to_q.lora.down.weight",
+            vec![2, dim as u64],
+            &vec![0.1_f32; 2 * dim],
+        );
+        add_t(
+            "fl2va_regenerate.transformer_blocks.0.attn.to_q.lora.up.weight",
+            vec![dim as u64, 2],
+            &vec![0.2_f32; dim * 2],
+        );
+        add_t(
+            "fl2va_regenerate.transformer_blocks.0.attn.to_q.alpha",
+            vec![1],
+            &[4.0_f32],
+        );
+        let chunk_ref = store.put_bytes(&raw).unwrap();
+        let hdr = tensorfs::format::Header::new(
+            vec![chunk_ref],
+            None,
+            vec![tensorfs::format::Component {
+                name: "fl2va_regenerate".into(),
+                class: tensorfs::format::ClassRef::new("cozy", "0.1.0", "H3Regenerate2kOverlay"),
+                config: tensorfs::format::Config::new(),
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            tensorfs::format::Metadata::new(),
+        )
+        .unwrap();
+        let reg_ck = store
+            .checkpoint(&store.put_bytes(&hdr.to_cbor().unwrap()).unwrap())
+            .unwrap();
+        let fallback_plan = Regenerate2kPlan::build(
+            2,
+            (64, 64),
+            RegenerateResolution::R768p,
+            0.7,
+            RegeneratePreset::Standard,
+        )
+        .unwrap();
+        let loaded_ov = load_regenerate_2k_overlay_from_checkpoint(
+            &reg_ck,
+            pipeline.config(),
+            &fallback_plan.adaln_layout,
+        )
+        .expect("overlay with .lora.down.weight/.lora.up.weight/.alpha must load cleanly");
+        let lora_set = loaded_ov
+            .lora_set
+            .expect("lora_set must preserve .lora.down/.lora.up/.alpha tensors");
+        let deltas = lora_set.deltas_for("transformer_blocks.0.attn.to_q");
+        assert_eq!(deltas.len(), 1);
+        // alpha=4.0, rank=2 -> lora_scale = 4.0 / 2.0 = 2.0 (proves `.alpha` was NOT dropped!).
+        assert!(
+            (deltas[0].lora_scale - 2.0).abs() < 1e-5,
+            "expected lora_scale=2.0 from preserved .alpha=4.0 / rank=2, got {}",
+            deltas[0].lora_scale
+        );
     }
 }
