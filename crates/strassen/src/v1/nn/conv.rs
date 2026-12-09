@@ -1032,9 +1032,7 @@ impl Conv3d {
             }
             let x_c = contiguous(ctx, x)?;
             let out = ctx.alloc([n, c_out, t_out, h_out, w_out], x_c.dtype())?;
-            let x_va = cuda.resolve_va(&x_c)?;
             let w_va = cuda.resolve_va(self.weight.as_tensor())?;
-            let out_va = cuda.resolve_va(&out)?;
             let bias_va = match &self.bias {
                 Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
                 None => None,
@@ -1080,10 +1078,10 @@ impl Conv3d {
                         )));
                     }
                     cuda.ops().conv3d_f32(
-                        x_va,
+                        cuda.resolve_va(&x_c)?,
                         w_va,
                         bias_va,
-                        out_va,
+                        cuda.resolve_va(&out)?,
                         n_i,
                         c_in_i,
                         t_in_i,
@@ -1156,11 +1154,13 @@ impl Conv3d {
                             Err(err) => return Err(err),
                         }
                     }
+                    // Re-resolve scratch VAs strictly AFTER `forward_bf16_temporal_unroll_cuda`
+                    // in case an inner scratch allocation grew and relocated the CUDA scratch slab.
                     cuda.ops().conv3d_bf16(
-                        x_va,
+                        cuda.resolve_va(&x_c)?,
                         w_va,
                         bias_va,
-                        out_va,
+                        cuda.resolve_va(&out)?,
                         n_i,
                         c_in_i,
                         t_in_i,
@@ -1426,11 +1426,9 @@ impl Conv3d {
                     } else {
                         contiguous(conv_s, &self.weight.as_tensor().permute(&[2, 0, 1, 3, 4])?)?
                     };
-                    let x_ntchw_va = cuda.resolve_va(&x_ntchw)?;
 
                     for tap in &taps {
                         let w_tap = w_kt.narrow(0, tap.dt, 1)?;
-                        let w_tap_va = cuda.resolve_va(&w_tap)?;
 
                         // Batched multi-item fast path when `N > 1` and all `N * tap.count` frames
                         // fit in one cuDNN NHWC chunk (e.g. `H3VaeEncoder` multi-tile image batch).
@@ -1439,6 +1437,8 @@ impl Conv3d {
                                 let total_f = n * tap.count;
                                 let x_gather =
                                     dt_s.alloc([total_f, c_in, h_in, w_in], DType::Bf16)?;
+                                // Resolve scratch VAs strictly AFTER `x_gather` alloc (slab may grow).
+                                let x_ntchw_va = cuda.resolve_va(&x_ntchw)?;
                                 let x_gather_va = cuda.resolve_va(&x_gather)?;
                                 if st == 1 {
                                     cuda.memcpy_2d_dtod_async(
@@ -1471,10 +1471,11 @@ impl Conv3d {
                                 }
                                 let y_bf16 =
                                     dt_s.alloc([total_f, c_out, h_out, w_out], DType::Bf16)?;
+                                // Re-resolve all scratch VAs strictly AFTER `y_bf16` alloc!
                                 run_conv2d_bf16_cuda(
                                     dt_s,
-                                    x_gather_va,
-                                    w_tap_va,
+                                    cuda.resolve_va(&x_gather)?,
+                                    cuda.resolve_va(&w_tap)?,
                                     cuda.resolve_va(&y_bf16)?,
                                     None,
                                     total_f,
@@ -1523,7 +1524,8 @@ impl Conv3d {
                                     } else {
                                         let gathered =
                                             dt_s.alloc([f_len, c_in, h_in, w_in], DType::Bf16)?;
-                                        let src_base = x_ntchw_va
+                                        // Resolve scratch VAs strictly AFTER `gathered` alloc!
+                                        let src_base = cuda.resolve_va(&x_ntchw)?
                                             + ((bi * t_in + it_chunk_start) * in_frame_bytes)
                                                 as u64;
                                         cuda.memcpy_2d_dtod_async(
@@ -1540,10 +1542,11 @@ impl Conv3d {
                                     };
                                     let y_bf16 =
                                         dt_s.alloc([f_len, c_out, h_out, w_out], DType::Bf16)?;
+                                    // Re-resolve all scratch VAs strictly AFTER `y_bf16` alloc!
                                     run_conv2d_bf16_cuda(
                                         dt_s,
                                         cuda.resolve_va(&x_chunk)?,
-                                        w_tap_va,
+                                        cuda.resolve_va(&w_tap)?,
                                         cuda.resolve_va(&y_bf16)?,
                                         None,
                                         f_len,
