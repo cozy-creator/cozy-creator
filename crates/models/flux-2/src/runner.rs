@@ -446,7 +446,8 @@ pub mod gpu {
 
     use super::{
         AttnBackend, BenchWeightLane, Flux2BenchConfig, Flux2BenchReport, build_flux2_rope_tables,
-        load_parity_inputs_dir, read_peak_host_rss_bytes, summarize_bf16_latent,
+        build_flux2_rope_tables_with_references, load_parity_inputs_dir, read_peak_host_rss_bytes,
+        summarize_bf16_latent,
     };
     use crate::{
         FLUX2_DEV_DEFAULT_GUIDANCE, FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE, Flux2Config,
@@ -480,6 +481,7 @@ pub mod gpu {
         graph: StepGraph,
         width: u32,
         height: u32,
+        ref_grids: Vec<(u32, u32)>,
         attn_backend: AttnBackend,
         weight_lane: QuantLane,
         synthetic: bool,
@@ -635,6 +637,7 @@ pub mod gpu {
                 graph: StepGraph::new(config.use_graphs),
                 width,
                 height,
+                ref_grids: Vec::new(),
                 attn_backend: config.attn_backend,
                 weight_lane,
                 synthetic,
@@ -669,8 +672,74 @@ pub mod gpu {
 
         /// Upload fresh BF16 latent noise and text embeddings onto a warm `Flux2GpuRunner`.
         pub fn set_inputs_bf16(&mut self, latent_bf16: &[u8], text_embeds_bf16: &[u8]) -> Result<()> {
-            self.ctx.upload_bf16_into(&mut self.state.latent_x, latent_bf16)?;
-            self.ctx.upload_bf16_into(&mut self.state.text_embeds, text_embeds_bf16)
+            self.set_inputs_with_references_bf16(latent_bf16, text_embeds_bf16, &[], &[])
+        }
+
+        /// Upload fresh BF16 latent noise, text embeddings, and optional packed reference image
+        /// tokens (`ref_grids` = per-reference `(rows, cols)` in 16 px latent patches) onto a warm
+        /// `Flux2GpuRunner`, rebuilding the 4D RoPE table and step state whenever `ref_grids` changes.
+        pub fn set_inputs_with_references_bf16(
+            &mut self,
+            latent_bf16: &[u8],
+            text_embeds_bf16: &[u8],
+            ref_tokens_bf16: &[u8],
+            ref_grids: &[(u32, u32)],
+        ) -> Result<()> {
+            let new_ref_tokens: usize = ref_grids
+                .iter()
+                .map(|&(r, c)| (r as usize) * (c as usize))
+                .sum();
+            let in_c = self.transformer.config.in_channels as usize;
+            let expected_ref_bytes = new_ref_tokens * in_c * 2;
+            if ref_tokens_bf16.len() != expected_ref_bytes {
+                return Err(Error::Config(format!(
+                    "FLUX.2 reference token bytes ({}) != expected ({expected_ref_bytes}) for {new_ref_tokens} tokens",
+                    ref_tokens_bf16.len()
+                )));
+            }
+
+            if self.ref_grids.as_slice() != ref_grids {
+                let rows = self.height / FLUX2_PATCH_PX;
+                let cols = self.width / FLUX2_PATCH_PX;
+                let img_tokens = self.state.img_tokens;
+                let txt_tokens = self.state.txt_tokens;
+                let (cos_host, sin_host) = build_flux2_rope_tables_with_references(
+                    rows,
+                    cols,
+                    txt_tokens as u32,
+                    ref_grids,
+                );
+                let s_total = txt_tokens + img_tokens + new_ref_tokens;
+                let half = (self.transformer.config.attention_head_dim / 2) as usize;
+                let rope = RopeTable::from_cos_sin(
+                    self.ctx.from_host_f32(&cos_host, [s_total, half])?,
+                    self.ctx.from_host_f32(&sin_host, [s_total, half])?,
+                    self.transformer.config.attention_head_dim as usize,
+                    RopeLayout::Interleaved,
+                )?;
+                self.state = Flux2StepState::allocate_with_references(
+                    &self.ctx,
+                    &self.transformer.config,
+                    img_tokens,
+                    new_ref_tokens,
+                    txt_tokens,
+                    rope,
+                )?;
+                self.graph = StepGraph::new(self.use_graphs);
+                self.ref_grids = ref_grids.to_vec();
+            }
+
+            self.ctx
+                .upload_bf16_into(&mut self.state.latent_x, latent_bf16)?;
+            self.ctx
+                .upload_bf16_into(&mut self.state.text_embeds, text_embeds_bf16)?;
+            if new_ref_tokens > 0 {
+                let ref_dst = self.state.ref_latents.as_mut().ok_or_else(|| {
+                    Error::Config("FLUX.2 step state missing ref_latents allocation".into())
+                })?;
+                self.ctx.upload_bf16_into(ref_dst, ref_tokens_bf16)?;
+            }
+            Ok(())
         }
 
         pub fn run_benchmark(&mut self, config: &Flux2BenchConfig) -> Result<Flux2BenchReport> {

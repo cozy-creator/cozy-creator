@@ -50,7 +50,8 @@ impl ImageFormat {
     }
 }
 
-/// Image input source supporting TensorD `Invoke.inputs` paths, inline RGB24, and inline RGBA32.
+/// Image input source supporting TensorD `Invoke.inputs` paths, inline RGB24, inline RGBA32,
+/// and base64 / data-URI encoded image files (PNG/JPEG/WebP/PPM).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageInputSource {
     Path(PathBuf),
@@ -64,10 +65,13 @@ pub enum ImageInputSource {
         height: u32,
         rgba: Vec<u8>,
     },
+    InlineEncoded(Vec<u8>),
 }
 
 impl ImageInputSource {
-    /// Parse an image input from a JSON string or object (`path`, `asset_ref`, `rgb_base64`, `rgba_base64`).
+    /// Parse an image input from a JSON string (file path, `Invoke.inputs` key, or
+    /// `data:image/...;base64,...` data URI) or object (`path`, `asset_ref`, `rgb_base64`,
+    /// `rgba_base64`, `base64`, `image_base64`, `data_uri`, or `url`).
     pub fn from_json(
         val: &Value,
         inputs_map: &BTreeMap<String, PathBuf>,
@@ -76,6 +80,9 @@ impl ImageInputSource {
         if let Some(s) = val.as_str() {
             if s.trim().is_empty() {
                 return Err(format!("`{field_name}` path must not be empty"));
+            }
+            if let Some(encoded) = try_decode_image_data_uri(s, field_name)? {
+                return Ok(Self::InlineEncoded(encoded));
             }
             if let Some(mapped) = inputs_map.get(s) {
                 return Ok(Self::Path(mapped.clone()));
@@ -117,6 +124,29 @@ impl ImageInputSource {
             }
             return Ok(Self::InlineRgb { width, height, rgb });
         }
+        if let Some(raw_b64) = obj
+            .get("base64")
+            .or_else(|| obj.get("image_base64"))
+            .or_else(|| obj.get("data_uri"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            let bytes = if let Some(decoded) = try_decode_image_data_uri(raw_b64, field_name)? {
+                decoded
+            } else {
+                decode_base64(raw_b64)
+                    .map_err(|e| format!("invalid `{field_name}` base64 payload: {e}"))?
+            };
+            if bytes.is_empty() {
+                return Err(format!("`{field_name}` base64 payload is empty"));
+            }
+            return Ok(Self::InlineEncoded(bytes));
+        }
+        if let Some(url) = obj.get("url").and_then(Value::as_str)
+            && let Some(decoded) = try_decode_image_data_uri(url, field_name)?
+        {
+            return Ok(Self::InlineEncoded(decoded));
+        }
         let path_str = obj
             .get("path")
             .or_else(|| obj.get("asset_ref"))
@@ -124,9 +154,12 @@ impl ImageInputSource {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
                 format!(
-                    "`{field_name}` object requires `path`, `asset_ref`, `rgb_base64`, or `rgba_base64`"
+                    "`{field_name}` object requires `path`, `asset_ref`, `rgb_base64`, `rgba_base64`, `base64`, or `data_uri`"
                 )
             })?;
+        if let Some(decoded) = try_decode_image_data_uri(path_str, field_name)? {
+            return Ok(Self::InlineEncoded(decoded));
+        }
         if let Some(mapped) = inputs_map.get(path_str) {
             return Ok(Self::Path(mapped.clone()));
         }
@@ -158,6 +191,7 @@ impl ImageInputSource {
                 }
                 Ok((*width, *height, rgba))
             }
+            Self::InlineEncoded(bytes) => decode_encoded_bytes_rgba(bytes),
             Self::Path(path) => decode_file_rgba(path),
         }
     }
@@ -177,9 +211,101 @@ impl ImageInputSource {
                 }
                 Ok((*width, *height, rgb))
             }
+            Self::InlineEncoded(bytes) => decode_encoded_bytes_rgb(bytes),
             Self::Path(path) => decode_file_rgb(path),
         }
     }
+}
+
+fn try_decode_image_data_uri(
+    raw: &str,
+    field_name: &str,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("data:image/") {
+        return Ok(None);
+    }
+    let Some((header, body)) = trimmed.split_once(',') else {
+        return Err(format!("`{field_name}` data URI missing ',' delimiter"));
+    };
+    if !header.to_ascii_lowercase().ends_with(";base64") {
+        return Err(format!(
+            "`{field_name}` data URI must use `;base64` encoding"
+        ));
+    }
+    let bytes = decode_base64(body)
+        .map_err(|e| format!("invalid `{field_name}` data URI base64 payload: {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("`{field_name}` data URI payload is empty"));
+    }
+    Ok(Some(bytes))
+}
+
+fn decode_encoded_bytes_with_temp<F>(bytes: &[u8], decode_fn: F) -> Result<(u32, u32, Vec<u8>)>
+where
+    F: FnOnce(&Path) -> Result<(u32, u32, Vec<u8>)>,
+{
+    use std::sync::atomic::AtomicU64;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ext = if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        "png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "jpg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "img"
+    };
+    let tmp_path = std::env::temp_dir().join(format!(
+        "cozy_runtime_inline_img_{}_{seq}.{ext}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, bytes).map_err(|e| {
+        Error::Config(format!(
+            "failed to stage inline image buffer for decoding: {e}"
+        ))
+    })?;
+    let res = decode_fn(&tmp_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    res
+}
+
+fn decode_encoded_bytes_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if let Some(ppm) = strassen_media::image::try_decode_ppm_p6(bytes) {
+        return Ok(ppm);
+    }
+    if bytes.len() >= 12
+        && &bytes[0..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+        && let Ok((rgba, w, h)) = strassen_media::image::decode_webp_lossless_rgba(bytes)
+    {
+        let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+        for px in rgba.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        return Ok((w, h, rgb));
+    }
+    decode_encoded_bytes_with_temp(bytes, decode_file_rgb)
+}
+
+fn decode_encoded_bytes_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if bytes.len() >= 12
+        && &bytes[0..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+        && let Ok((rgba, w, h)) = strassen_media::image::decode_webp_lossless_rgba(bytes)
+    {
+        return Ok((w, h, rgba));
+    }
+    if let Some((w, h, rgb)) = strassen_media::image::try_decode_ppm_p6(bytes) {
+        let mut rgba = Vec::with_capacity((rgb.len() / 3) * 4);
+        for px in rgb.as_chunks::<3>().0 {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        return Ok((w, h, rgba));
+    }
+    decode_encoded_bytes_with_temp(bytes, decode_file_rgba)
 }
 
 fn parse_dim(

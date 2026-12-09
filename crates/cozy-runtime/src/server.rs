@@ -34,7 +34,9 @@ use crate::birefnet_app::{
 use crate::dispatch::{ResolvedModel, resolve_model};
 #[cfg(feature = "cuda")]
 use crate::flux2_app;
-use crate::flux2_app::parse_flux2_precomputed_path;
+use crate::flux2_app::{Flux2RequestExtras, default_flux2_guidance};
+#[cfg(feature = "cuda")]
+use crate::flux2_app::extract_flux2_lora_slots;
 use crate::flux3_klein_app::Flux3KleinRequestExtras;
 use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{CozyLlamaClient, LlmClientConfig};
@@ -56,6 +58,8 @@ use crate::relayvsr_app::{
     RelayVsrRequest, run_relayvsr_synthetic_pipeline, write_relayvsr_spool_outputs,
 };
 use crate::sdxl_app::SdxlRequestExtras;
+#[cfg(feature = "cuda")]
+use crate::sdxl_app::WarmSdxlRunner;
 use crate::upscale_dat2_app::{
     UpscaleDat2Request, run_upscale_dat2_synthetic_pipeline, write_upscale_dat2_spool_outputs,
 };
@@ -165,6 +169,7 @@ pub(crate) struct WarmFlux2Runner {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) txt_tokens: usize,
+    pub(crate) lora_key: Vec<(String, String)>,
     pub(crate) runner: flux_2::runner::gpu::Flux2GpuRunner,
 }
 
@@ -204,6 +209,8 @@ struct LoadedConstruction {
     warm_level: Option<Level>,
     #[cfg(feature = "cuda")]
     warm_flux2: Option<WarmFlux2Runner>,
+    #[cfg(feature = "cuda")]
+    warm_sdxl: Option<WarmSdxlRunner>,
 }
 
 impl LoadedConstruction {
@@ -268,6 +275,7 @@ struct PreparedCall {
     relayvsr: Option<RelayVsrRequest>,
     upscale_dat2: Option<UpscaleDat2Request>,
     birefnet: Option<BiRefNetRequest>,
+    flux2_extras: Flux2RequestExtras,
     sdxl_extras: SdxlRequestExtras,
     precomputed_hidden_states: Option<PathBuf>,
     cancelled: Arc<AtomicBool>,
@@ -777,6 +785,8 @@ impl ExecutorSession {
                 warm_level: None,
                 #[cfg(feature = "cuda")]
                 warm_flux2: None,
+                #[cfg(feature = "cuda")]
+                warm_sdxl: None,
             },
         );
 
@@ -916,6 +926,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -985,6 +996,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -1052,6 +1064,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -1119,6 +1132,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -1188,6 +1202,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
+                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -1243,6 +1258,7 @@ impl ExecutorSession {
                     relayvsr: Some(rvsr_req),
                     upscale_dat2: None,
                     birefnet: None,
+                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -1294,6 +1310,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: Some(dat2_req),
                     birefnet: None,
+                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -1345,6 +1362,7 @@ impl ExecutorSession {
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: Some(biref_req),
+                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -1353,6 +1371,14 @@ impl ExecutorSession {
             return make_prepare_ok(prep.request_id, features);
         }
 
+        let flux2_extras = if family == ModelFamily::Flux2 {
+            match Flux2RequestExtras::from_payload(&prep.payload.0, &BTreeMap::new()) {
+                Ok(ex) => ex,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            }
+        } else {
+            Flux2RequestExtras::default()
+        };
         let sdxl_extras = if family == ModelFamily::Sdxl {
             match SdxlRequestExtras::from_payload(&prep.payload.0, &BTreeMap::new()) {
                 Ok(ex) => ex,
@@ -1406,7 +1432,7 @@ impl ExecutorSession {
             MossImageRequestExtras::default()
         };
         let precomputed_hidden_states = match family {
-            ModelFamily::Flux2 => parse_flux2_precomputed_path(&prep.payload.0),
+            ModelFamily::Flux2 => flux2_extras.hidden_states_path.clone(),
             ModelFamily::QwenImage2 => qwen_image_2_extras.hidden_states_path.clone(),
             ModelFamily::Flux3Klein => flux3_klein_extras.hidden_states_path.clone(),
             ModelFamily::Krea2 => krea2_extras.hidden_states_path.clone(),
@@ -1467,7 +1493,10 @@ impl ExecutorSession {
             frames: 1,
             batch: 1,
             text_tokens,
-            reference_tokens: qwen_image_2_extras.reference_images.len() as u32,
+            reference_tokens: match family {
+                ModelFamily::Flux2 => flux2_extras.references.len() as u32,
+                _ => qwen_image_2_extras.reference_images.len() as u32,
+            },
         };
         let timesteps = loaded
             .model
@@ -1497,6 +1526,12 @@ impl ExecutorSession {
             features.insert("residency_mode".into(), mode);
         }
 
+        if family == ModelFamily::Flux2 && !flux2_extras.references.is_empty() {
+            features.insert(
+                "reference_count".into(),
+                Value::from(flux2_extras.references.len()),
+            );
+        }
         if family == ModelFamily::Sdxl {
             features.insert("scheduler".into(), Value::from(sdxl_extras.scheduler.as_str()));
             if sdxl_extras.init_image.is_some() {
@@ -1579,6 +1614,7 @@ impl ExecutorSession {
                 relayvsr: None,
                 upscale_dat2: None,
                 birefnet: None,
+                flux2_extras,
                 sdxl_extras,
                 precomputed_hidden_states,
                 cancelled,
@@ -2165,6 +2201,7 @@ impl ExecutorSession {
             prompt_tokens,
             _negative_tokens,
             _geometry,
+            mut flux2_extras,
             mut sdxl_extras,
             mut qwen2_extras,
             mut flux3_klein_extras,
@@ -2180,6 +2217,7 @@ impl ExecutorSession {
                 p.prompt_tokens,
                 p.negative_tokens,
                 p.geometry,
+                p.flux2_extras,
                 p.sdxl_extras,
                 p.qwen_image_2_extras,
                 p.flux3_klein_extras,
@@ -2217,6 +2255,7 @@ impl ExecutorSession {
                         None,
                         None,
                         geom,
+                        Flux2RequestExtras::default(),
                         SdxlRequestExtras::default(),
                         QwenImage2RequestExtras::default(),
                         Flux3KleinRequestExtras::default(),
@@ -2258,6 +2297,7 @@ impl ExecutorSession {
                         None,
                         None,
                         geom,
+                        Flux2RequestExtras::default(),
                         SdxlRequestExtras::default(),
                         QwenImage2RequestExtras::default(),
                         Flux3KleinRequestExtras::default(),
@@ -2294,6 +2334,7 @@ impl ExecutorSession {
                         None,
                         None,
                         geom,
+                        Flux2RequestExtras::default(),
                         SdxlRequestExtras::default(),
                         QwenImage2RequestExtras::default(),
                         Flux3KleinRequestExtras::default(),
@@ -2307,6 +2348,7 @@ impl ExecutorSession {
             }
         };
 
+        flux2_extras.resolve_inputs(&input_paths);
         sdxl_extras.resolve_inputs(&input_paths);
         qwen2_extras.resolve_inputs(&input_paths);
         flux3_klein_extras.resolve_inputs(&input_paths);
@@ -2365,6 +2407,7 @@ impl ExecutorSession {
                 target_arch_explicit,
                 sidecar_override.as_deref(),
                 &params,
+                &flux2_extras,
                 &sdxl_extras,
                 &qwen2_extras,
                 &flux3_klein_extras,
@@ -3345,6 +3388,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
     _params: &GenerationParams,
+    _flux2_extras: &Flux2RequestExtras,
     _sdxl_extras: &SdxlRequestExtras,
     _qwen2_extras: &QwenImage2RequestExtras,
     _flux3_klein_extras: &Flux3KleinRequestExtras,
@@ -3376,6 +3420,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
     params: &GenerationParams,
+    flux2_extras: &Flux2RequestExtras,
     sdxl_extras: &SdxlRequestExtras,
     qwen2_extras: &QwenImage2RequestExtras,
     flux3_klein_extras: &Flux3KleinRequestExtras,
@@ -3400,16 +3445,27 @@ fn run_gpu_pipeline<W: Write + Send>(
 
     match loaded.family() {
         ModelFamily::Flux2 => {
+            let lora_slots = extract_flux2_lora_slots(
+                &variant_name,
+                params.turbo,
+                &loaded.primary_checkpoint,
+                loaded
+                    .slots
+                    .iter()
+                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+            );
             let (images, cancelled, peak_vram_bytes) = flux2_app::run_flux2_real_gpu_pipeline(
                 &invoke.request_id,
                 &variant_name,
                 Arc::clone(&loaded.primary_checkpoint),
                 loaded.vae_checkpoint.clone(),
+                &lora_slots,
                 &mut loaded.warm_flux2,
                 device_ordinal,
                 vram_budget_bytes,
                 &sidecar_path,
                 params,
+                flux2_extras,
                 llm_cfg,
                 llm_cache,
                 precomputed_override,
@@ -3435,6 +3491,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 &all_checkpoints,
                 loaded.tokenizer.clone(),
                 loaded.tokenizer_2.clone(),
+                &mut loaded.warm_sdxl,
                 device_ordinal,
                 vram_budget_bytes,
                 &sidecar_path,
@@ -4080,7 +4137,7 @@ fn parse_generation_params(
 
     let default_guidance = match family {
         ModelFamily::Sdxl => sdxl::scheduler::SDXL_DEFAULT_GUIDANCE,
-        ModelFamily::Flux2 if variant.contains("klein") => 1.0,
+        ModelFamily::Flux2 => default_flux2_guidance(variant, turbo),
         ModelFamily::Flux3Klein => Flux3KleinRequestExtras::default_guidance(variant, turbo),
         ModelFamily::Krea2 => Krea2RequestExtras::default_guidance(variant, turbo),
         ModelFamily::MossImage => MossImageRequestExtras::default_guidance(),
@@ -7227,5 +7284,52 @@ mod tests {
             assert!(rvsr_inv.ok, "relayvsr invoke failed: {rvsr_inv:?}");
             assert!(rvsr_spool.join("video-0").is_file());
         }
+    }
+
+    #[test]
+    fn flux2_dev_turbo_guidance_defaults_to_2_5_and_honors_explicit_override() {
+        // Turbo via payload flag -> guidance defaults to 2.5.
+        let p_turbo = parse_generation_params(
+            &json!({ "prompt": "a greenhouse", "turbo": true }),
+            "generate",
+            ModelFamily::Flux2,
+            "flux-2-dev",
+        )
+        .unwrap();
+        assert!(p_turbo.turbo);
+        assert_eq!(p_turbo.steps, 8);
+        assert!((p_turbo.guidance_scale - 2.5).abs() < 1e-6);
+
+        // Turbo via entrypoint name -> guidance defaults to 2.5.
+        let p_ep = parse_generation_params(
+            &json!({ "prompt": "a greenhouse" }),
+            "generate_turbo",
+            ModelFamily::Flux2,
+            "flux-2-dev",
+        )
+        .unwrap();
+        assert!(p_ep.turbo);
+        assert!((p_ep.guidance_scale - 2.5).abs() < 1e-6);
+
+        // Explicit `guidance_scale` overrides Turbo default.
+        let p_override = parse_generation_params(
+            &json!({ "prompt": "a greenhouse", "turbo": true, "guidance_scale": 3.75 }),
+            "generate_turbo",
+            ModelFamily::Flux2,
+            "flux-2-dev",
+        )
+        .unwrap();
+        assert!((p_override.guidance_scale - 3.75).abs() < 1e-6);
+
+        // Non-turbo FLUX.2 [dev] keeps default 4.0.
+        let p_base = parse_generation_params(
+            &json!({ "prompt": "a greenhouse" }),
+            "generate",
+            ModelFamily::Flux2,
+            "flux-2-dev",
+        )
+        .unwrap();
+        assert!(!p_base.turbo);
+        assert!((p_base.guidance_scale - 4.0).abs() < 1e-6);
     }
 }
