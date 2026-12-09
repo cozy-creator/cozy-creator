@@ -3,8 +3,7 @@
 
 use std::sync::Arc;
 
-use flux_2::{DecodedFlux2Image, Flux2Vae};
-use sdxl::vae::VaeTileConfig;
+use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae, VaeTileConfig};
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::v1::adapter::LoraSet;
 use strassen::v1::ctx::StepCtx;

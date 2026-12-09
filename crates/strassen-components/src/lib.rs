@@ -11,6 +11,8 @@
 //!   strict-FP32 masked ancestral Euler stepping.
 //! - [`rope`]: Shared 3D `(t, h, w)` RoPE grid builders, named 4D position builders (FLUX.2,
 //!   FLUX.3 Klein, MOSS-Image), persistent [`strassen::nn::RopeTable`] cloning, and aliasing checks.
+//! - [`vae`]: Shared Conv2d `AutoencoderKL` / `AutoencoderKLFlux2` ([`vae::autoencoder_kl`]) and
+//!   `AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage` ([`vae::qwen_image`]) VAEs.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -20,6 +22,7 @@ pub mod fixture;
 pub mod manifest;
 pub mod rope;
 pub mod schedule;
+pub mod vae;
 
 /// Crate-wide result alias unified with [`strassen::Result`].
 pub type Result<T> = strassen::Result<T>;

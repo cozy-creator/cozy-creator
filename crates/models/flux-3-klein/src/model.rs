@@ -3,8 +3,7 @@
 
 use std::sync::Arc;
 
-use flux_2::Flux2Vae;
-use sdxl::vae::VaeTileConfig;
+use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeTileConfig};
 pub(crate) use strassen_components::fixture::deterministic_bf16_vec;
 use strassen_components::fixture::noise_start_latent_bf16;
 use strassen_components::rope::{

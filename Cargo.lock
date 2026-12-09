@@ -39,7 +39,6 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 name = "anima"
 version = "0.29.0-dev"
 dependencies = [
- "qwen-image-2",
  "serde",
  "serde_json",
  "strassen",
@@ -1459,8 +1458,6 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 name = "fibo-2"
 version = "0.29.0-dev"
 dependencies = [
- "flux-2",
- "sdxl",
  "serde",
  "serde_json",
  "strassen",
@@ -1508,7 +1505,6 @@ name = "flux-2"
 version = "0.29.0-dev"
 dependencies = [
  "clap",
- "sdxl",
  "serde",
  "serde_json",
  "strassen",
@@ -1522,8 +1518,6 @@ dependencies = [
 name = "flux-3-klein"
 version = "0.29.0-dev"
 dependencies = [
- "flux-2",
- "sdxl",
  "serde",
  "serde_json",
  "strassen",
@@ -2265,7 +2259,6 @@ dependencies = [
 name = "krea-2"
 version = "0.29.0-dev"
 dependencies = [
- "qwen-image-2",
  "serde",
  "serde_json",
  "strassen",
@@ -2485,8 +2478,6 @@ dependencies = [
 name = "moss-image"
 version = "0.29.0-dev"
 dependencies = [
- "flux-2",
- "sdxl",
  "serde",
  "serde_json",
  "strassen",

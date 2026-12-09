@@ -1,7 +1,9 @@
 //! Anima Base 1.0 configuration, bijective 567+118 manifests, `DitArchitecture`,
 //! checkpoint detection, and quantization lane rules (`crates/models/anima`).
 
-use qwen_image_2::QwenImage21VaeConfig;
+use strassen_components::vae::qwen_image::{
+    QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QwenImage21VaeConfig,
+};
 use serde::{Deserialize, Serialize};
 use strassen::graph::BlockGraphSpec;
 use strassen::kernels::{BlockKernelOp, QuantLane};
@@ -58,7 +60,7 @@ pub const ANIMA_MIN_CONDITIONER_SEQ_LEN: usize = 512;
 /// Exact canonical tensor counts verified against `crates/tensorfs/families/anima.json`.
 pub const ANIMA_DIT_EXPECTED_TENSORS: usize = 567;
 pub const ANIMA_CONDITIONER_EXPECTED_TENSORS: usize = 118;
-pub const ANIMA_VAE_EXPECTED_TENSORS: usize = qwen_image_2::QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS;
+pub const ANIMA_VAE_EXPECTED_TENSORS: usize = QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS;
 
 /// Canonical 194-tensor lone-frame RGB `AutoencoderKLQwenImage` config reused by Anima.
 pub fn anima_vae_config() -> QwenImage21VaeConfig {

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use qwen_image_2::vae::{QwenImage21Vae, RowStripConfig};
+use strassen_components::vae::qwen_image::{QwenImage21Vae, RowStripConfig};
 use strassen::adapter::{AttentionPolicy, LoraSet};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -635,7 +635,9 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
-    use qwen_image_2::{QWEN2_VAE_RMS_NORM_EPS, QwenImage21VaeConfig, QwenImageVaeVariant};
+    use strassen_components::vae::qwen_image::{
+        QWEN2_VAE_RMS_NORM_EPS, QwenImage21VaeConfig, QwenImageVaeVariant,
+    };
     use serde_json::Value;
     use strassen::kernels::{QuantLane, SmArch};
     use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture, ModelFamily};

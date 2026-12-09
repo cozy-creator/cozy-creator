@@ -4,8 +4,6 @@
 
 use std::sync::Arc;
 
-use flux_2::{Flux2Vae, prepare_reference_rgb, truncate_schedule_for_denoise};
-use sdxl::vae::{VaeConfig, VaeTileConfig};
 use serde::{Deserialize, Serialize};
 pub(crate) use strassen_components::fixture::deterministic_bf16_vec;
 use strassen_components::fixture::{
@@ -15,7 +13,12 @@ pub use strassen_components::rope::{
     moss_4d_positions as moss_joint_positions, moss_image_positions, moss_reference_positions,
     moss_text_positions,
 };
-use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
+use strassen_components::schedule::{
+    SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16, truncate_schedule_for_denoise,
+};
+use strassen_components::vae::autoencoder_kl::{
+    Flux2Vae, VaeConfig, VaeTileConfig, prepare_reference_rgb,
+};
 use strassen_media::image::encode_png_rgb;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use strassen::ctx::StepCtx;

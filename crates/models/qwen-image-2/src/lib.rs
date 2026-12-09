@@ -56,7 +56,11 @@ pub use strassen_components::schedule::{
 };
 use tensorfs::format::Component;
 
-pub const QWEN2_VAE_SCALE_FACTOR: u32 = 16;
+pub use strassen_components::vae::qwen_image::{
+    QWEN2_EXPECTED_VAE_TENSORS, QWEN2_VAE_LATENTS_MEAN, QWEN2_VAE_LATENTS_STD,
+    QWEN2_VAE_SCALE_FACTOR, QwenImage2VaeMetadata, VaeRowStripPlan, VaeRowStripStage,
+};
+
 pub const QWEN2_SIZE_MULTIPLE: u32 = 32;
 pub const QWEN2_IMG_TOKENS_PER_SLOT: usize = 4;
 pub const QWEN2_ROPE_THETA: f64 = 10000.0;
@@ -68,7 +72,6 @@ pub const QWEN2_NORM_EPS: f32 = 1e-6;
 pub const QWEN2_TIMESTEP_TIME_FACTOR: f64 = 1000.0;
 pub const QWEN2_TIMESTEP_MAX_PERIOD: f64 = 10000.0;
 pub const QWEN2_EXPECTED_TRANSFORMER_TENSORS: usize = 297;
-pub const QWEN2_EXPECTED_VAE_TENSORS: usize = 238;
 pub const QWEN2_FUN_ACC_SIGMAS: [f64; 5] = [
     1.0,
     0.916_986_703_872_680_7,
@@ -77,25 +80,6 @@ pub const QWEN2_FUN_ACC_SIGMAS: [f64; 5] = [
     0.0,
 ];
 pub const QWEN2_TARGET_GPU_TIERS_GIB: [f64; 6] = [6.0, 8.0, 24.0, 32.0, 141.0, 180.0];
-
-#[allow(clippy::approx_constant)]
-pub const QWEN2_VAE_LATENTS_MEAN: [f32; 64] = [
-    0.5126, 0.7721, -0.0631, 1.3506, -0.7855, -2.1025, -0.3458, 1.3722, 1.8873, -1.7177, -0.6510,
-    0.2732, 0.7562, -0.6163, -1.0277, 3.8363, 2.0210, 0.0472, 0.9320, 2.0087, 2.4954, -0.1391,
-    -1.4249, 1.8464, -0.5236, 1.2826, 3.7046, -1.3035, 2.7286, -1.4518, -1.9036, -1.9955, -0.0342,
-    -1.0265, -0.7636, 3.0555, 0.0746, -3.0751, -0.1076, 1.7376, -1.0914, -1.9435, -0.2784, -1.3680,
-    0.4809, -0.4433, 0.3764, 0.5729, -2.0595, 1.0960, -1.3260, -2.0211, -5.0179, 0.5275, 4.0162,
-    1.8505, 0.3026, 1.9373, 1.4937, 0.2632, 0.5547, -1.7121, -0.1562, 0.0304,
-];
-
-pub const QWEN2_VAE_LATENTS_STD: [f32; 64] = [
-    3.2001, 3.2936, 3.4321, 3.0091, 3.1061, 4.0379, 4.0705, 3.7910, 3.0785, 3.6500, 3.9308, 3.0904,
-    2.8778, 3.7675, 3.7320, 5.0756, 3.2864, 4.0397, 3.1317, 4.0443, 2.9249, 3.9454, 3.0988, 4.2489,
-    3.4896, 3.8513, 3.9323, 3.4719, 3.7498, 4.2830, 3.5694, 4.2467, 3.9037, 3.2947, 5.0770, 3.5075,
-    3.2700, 3.4767, 2.8063, 5.1125, 3.5327, 4.7833, 3.1286, 4.1819, 3.8527, 3.8312, 3.5605, 4.3875,
-    3.9624, 4.0168, 3.5643, 4.0550, 5.5614, 4.2963, 4.4080, 3.4959, 3.8747, 3.7608, 3.5735, 3.1490,
-    3.7662, 3.6746, 3.4563, 3.8161,
-];
 
 #[derive(Debug, thiserror::Error)]
 pub enum QwenImage2Error {
@@ -1190,134 +1174,6 @@ impl PrefixKvCacheSpec {
             total_bytes,
             placement,
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QwenImage2VaeMetadata {
-    pub class_name: String,
-    pub z_dim: usize,
-    pub in_channels: usize,
-    pub out_channels: usize,
-    pub base_dim: usize,
-    pub decoder_base_dim: usize,
-    pub dim_mult: Vec<usize>,
-    pub num_res_blocks: usize,
-    pub spatial_scale_factor: u32,
-    pub temporal_scale_factor: u32,
-    pub preferred_cuda_dtype: String,
-    pub latents_mean: Vec<f32>,
-    pub latents_std: Vec<f32>,
-}
-
-impl Default for QwenImage2VaeMetadata {
-    fn default() -> Self {
-        Self {
-            class_name: "AutoencoderKLQwenImage21".into(),
-            z_dim: 64,
-            in_channels: 4,
-            out_channels: 4,
-            base_dim: 96,
-            decoder_base_dim: 144,
-            dim_mult: vec![1, 2, 4, 8, 8],
-            num_res_blocks: 2,
-            spatial_scale_factor: QWEN2_VAE_SCALE_FACTOR,
-            temporal_scale_factor: 8,
-            preferred_cuda_dtype: "bf16".into(),
-            latents_mean: QWEN2_VAE_LATENTS_MEAN.to_vec(),
-            latents_std: QWEN2_VAE_LATENTS_STD.to_vec(),
-        }
-    }
-}
-
-impl QwenImage2VaeMetadata {
-    #[inline]
-    pub fn normalize(&self, channel: usize, z: f32) -> f32 {
-        (z - self.latents_mean[channel]) / self.latents_std[channel]
-    }
-
-    #[inline]
-    pub fn denormalize(&self, channel: usize, z: f32) -> f32 {
-        z * self.latents_std[channel] + self.latents_mean[channel]
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaeRowStripStage {
-    pub name: String,
-    pub in_channels: usize,
-    pub out_channels: usize,
-    pub in_height: u32,
-    pub in_width: u32,
-    pub out_height: u32,
-    pub out_width: u32,
-    pub halo_rows: u32,
-    pub spatial_scale: u32,
-    pub strip_rows: u32,
-    pub strip_count: u32,
-    pub peak_strip_bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaeRowStripPlan {
-    pub canvas_width: u32,
-    pub canvas_height: u32,
-    pub latent_width: u32,
-    pub latent_height: u32,
-    pub strip_budget_bytes: u64,
-    pub stages: Vec<VaeRowStripStage>,
-}
-
-impl VaeRowStripPlan {
-    pub fn for_canvas(width: u32, height: u32, strip_budget_bytes: u64) -> Result<Self> {
-        if width == 0
-            || height == 0
-            || !width.is_multiple_of(QWEN2_VAE_SCALE_FACTOR)
-            || !height.is_multiple_of(QWEN2_VAE_SCALE_FACTOR)
-        {
-            return Err(QwenImage2Error::Config(format!(
-                "VAE canvas ({width}x{height}) must be non-zero multiples of {QWEN2_VAE_SCALE_FACTOR}"
-            )));
-        }
-        let meta = QwenImage2VaeMetadata::default();
-        let (lat_h, lat_w) = (height / QWEN2_VAE_SCALE_FACTOR, width / QWEN2_VAE_SCALE_FACTOR);
-        let budget = strip_budget_bytes.max(16 * 1024 * 1024);
-        let make_stage = |name: String, in_c: usize, out_c: usize, in_h: u32, in_w: u32, halo: u32, scale: u32| {
-            let bpr = (in_w as u64) * ((in_c + out_c * (scale as usize) * (scale as usize) * 2) as u64) * 2;
-            let strip_rows = ((budget / bpr.max(1)).clamp(4, in_h as u64) as u32).min(in_h).max(1);
-            VaeRowStripStage {
-                name,
-                in_channels: in_c,
-                out_channels: out_c,
-                in_height: in_h,
-                in_width: in_w,
-                out_height: in_h * scale,
-                out_width: in_w * scale,
-                halo_rows: halo,
-                spatial_scale: scale,
-                strip_rows,
-                strip_count: in_h.div_ceil(strip_rows),
-                peak_strip_bytes: ((strip_rows + 2 * halo).min(in_h) as u64) * bpr,
-            }
-        };
-        let dec = [8, 8, 4, 2, 1].map(|m| meta.decoder_base_dim * m);
-        let mut stages = vec![make_stage("mid_block".into(), dec[0], dec[0], lat_h, lat_w, 2, 1)];
-        let (mut ch, mut cw) = (lat_h, lat_w);
-        for i in 0..4 {
-            stages.push(make_stage(format!("up_blocks.{i}.resnets"), dec[i], dec[i + 1], ch, cw, 2, 1));
-            stages.push(make_stage(format!("up_blocks.{i}.upsampler"), dec[i + 1], dec[i + 1], ch, cw, 1, 2));
-            ch *= 2;
-            cw *= 2;
-        }
-        stages.push(make_stage("conv_out".into(), meta.decoder_base_dim, meta.out_channels, ch, cw, 1, 1));
-        Ok(Self {
-            canvas_width: width,
-            canvas_height: height,
-            latent_width: lat_w,
-            latent_height: lat_h,
-            strip_budget_bytes: budget,
-            stages,
-        })
     }
 }
 

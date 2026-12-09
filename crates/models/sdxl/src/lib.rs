@@ -159,6 +159,23 @@ impl From<strassen_media::MediaError> for SdxlError {
     }
 }
 
+impl From<strassen::Error> for SdxlError {
+    fn from(err: strassen::Error) -> Self {
+        match err {
+            strassen::Error::Config(msg)
+            | strassen::Error::UnsupportedArchitecture(msg)
+            | strassen::Error::Unsupported(msg) => Self::Config(msg),
+            strassen::Error::Weights(msg) => Self::Weights(msg),
+            strassen::Error::Schedule(msg) => Self::Schedule(msg),
+            strassen::Error::Kernel(msg) | strassen::Error::CudaUnavailable(msg) => Self::Cuda(msg),
+            strassen::Error::Store(e) => Self::Store(e),
+            strassen::Error::Format(e) => Self::Format(e),
+            strassen::Error::Io(e) => Self::Io(e),
+            strassen::Error::Json(e) => Self::Json(e),
+        }
+    }
+}
+
 /// Crate-wide result alias for `sdxl`.
 pub type Result<T> = std::result::Result<T, SdxlError>;
 

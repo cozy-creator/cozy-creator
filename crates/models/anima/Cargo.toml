@@ -17,11 +17,9 @@ default = []
 cuda = [
     "strassen/cuda",
     "strassen-components/cuda",
-    "qwen-image-2/cuda",
 ]
 
 [dependencies]
-qwen-image-2 = { path = "../qwen-image-2" }
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
