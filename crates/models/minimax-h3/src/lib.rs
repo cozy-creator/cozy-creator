@@ -54,7 +54,8 @@ pub use image_h3::{
     MinimaxH3ImageModel, MinimaxH3ImagePinned, MinimaxH3ImagePipeline, MinimaxH3ImageWeights,
     bound_short_edge, build_h3_image_packed_layout, draw_h3_image_rng,
     h3_image_adaln_table_layout, h3_image_dit_weight_manifest, h3_image_euler_step_f32,
-    h3_image_sigmas_f32, h3_image_step_timesteps, h3_image_timesteps,
+    h3_image_euler_step_f32_in_place, h3_image_recommended_ffn_chunk, h3_image_sigmas_f32,
+    h3_image_step_timesteps, h3_image_timesteps,
     looks_like_minimax_h3_image_component, pack_h3_image_latents, reference_latent_grid,
     unpatchify_h3_image_rows,
 };
@@ -78,9 +79,9 @@ pub use p_h3_image::{
     ph3_upscale_first_step, ph3_upscale_noise_start, size_at_area, size_in_range,
 };
 pub use pdd::{
-    AdalnPrunedHostTables, AdalnPrunedTables, AdalnTableLayout, H3_PDD8_DEFAULT_REF,
-    H3_PDD8_HEAD_ROW_CHUNK, H3_PDD8_LORA_RANK, H3_PDD8_LORA_ROW_CHUNK, Pdd8Schedule,
-    Pdd8TurboOverlay, PddOutputHeadBank, PddOutputHeads,
+    AdalnPrunedHostTables, AdalnPrunedTables, AdalnTableLayout, BoundPddOutputHeadBank,
+    H3_PDD8_DEFAULT_REF, H3_PDD8_HEAD_ROW_CHUNK, H3_PDD8_LORA_RANK, H3_PDD8_LORA_ROW_CHUNK,
+    Pdd8Schedule, Pdd8TurboOverlay, PddOutputHeadBank, PddOutputHeads,
 };
 pub use plates::{
     H3_ORB360_DEFAULT_REF, H3_ORB360_TRIGGER, H3AdalnCurveDelta, H3AdapterKind, H3AdapterStack,

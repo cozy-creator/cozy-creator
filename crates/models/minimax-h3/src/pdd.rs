@@ -23,14 +23,17 @@
 //!     cleanly with stacked plate / `orb360` / user LoRAs!
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::adapter::{LoraAdapter, LoraDelta, LoraFormat, LoraLayerDelta, LoraSet};
 use strassen::ctx::StepCtx;
-use strassen::nn::{AdalnTable, contiguous};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{WeightLoader, WeightTensor};
+use strassen::engine::Engine;
+use strassen::nn::{AdalnTable, Linear, contiguous, to_dtype};
+use strassen::v1::tensor::{DType, DimVec, Tensor};
+use strassen::v1::weights::{PinnedModule, WeightLoader, WeightTensor};
 
 use crate::plates::{
     H3AdapterKind, H3AdapterStack, H3LoadedAdapter, ParsedSafetensors,
@@ -890,9 +893,91 @@ impl Pdd8Schedule {
     }
 }
 
+/// Monotonic counter generating unique `Engine` weight-group names per [`BoundPddOutputHeadBank`]
+/// so multiple same-named banks on one `Engine` never collide or overwrite each other's weights.
+static NEXT_PDD_BANK_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Engine-bound strict-FP32 per-step PDD output head bank (`[evaluations, out_features, in_features]`).
+///
+/// Weights and biases are uploaded once into a uniquely named pinned `strassen::v1` weight group
+/// (`DType::F32`, `quantizable: false`) and released automatically on [`Drop`] via
+/// `Engine::release_weight_group_if_token`. [`Self::forward_tensor`] executes strict IEEE-754 FP32
+/// `cuBLASLt` (`CUBLAS_COMPUTE_32F` + `add_bias_f32`) on CUDA and FP64-accumulated FP32 on CPU
+/// with zero host round-trips.
+#[derive(Debug)]
+pub struct BoundPddOutputHeadBank {
+    pub name: String,
+    pub evaluations: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+    heads: PinnedModule<Vec<Linear>>,
+    engine: Arc<Engine>,
+    group_name: String,
+    release_token: u64,
+}
+
+impl Drop for BoundPddOutputHeadBank {
+    fn drop(&mut self) {
+        self.engine
+            .release_weight_group_if_token(&self.group_name, self.release_token);
+    }
+}
+
+impl BoundPddOutputHeadBank {
+    /// Execute strict IEEE-754 FP32 head `step_idx` over `[..., in_features]`, returning
+    /// `[..., out_features]` in `DType::F32` on-device (GPU on CUDA, CPU on mock/CPU engines).
+    ///
+    /// Note: acquires a temporary `PinnedModule` pin, so it must execute outside an active
+    /// `StepGraph` capture region (or inside `ctx.no_graph(...)`).
+    pub fn forward_tensor(
+        &self,
+        ctx: &StepCtx,
+        step_idx: usize,
+        x: &Tensor,
+    ) -> Result<Tensor> {
+        if ctx.is_capturing() {
+            return Err(MinimaxH3Error::Schedule(format!(
+                "BoundPddOutputHeadBank {:?} acquires a temporary pin and must run outside StepGraph capture (or inside ctx.no_graph(...))",
+                self.name
+            )));
+        }
+        if step_idx >= self.evaluations {
+            return Err(MinimaxH3Error::Schedule(format!(
+                "BoundPddOutputHeadBank {:?}: step_idx {step_idx} out of bounds for {} evaluations",
+                self.name, self.evaluations
+            )));
+        }
+        x.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "BoundPddOutputHeadBank {:?} requires rank >= 1 tensor",
+                self.name
+            )));
+        }
+        let last = x.dim(-1)?;
+        if last != self.in_features {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "BoundPddOutputHeadBank {:?}: tensor last dim {last} != in_features {}",
+                self.name, self.in_features
+            )));
+        }
+        let mut out_shape = x.dim_vec();
+        out_shape.as_mut_slice()[x.ndim() - 1] = self.out_features;
+        self.heads
+            .with_pinned(ctx, |heads| {
+                let head = &heads[step_idx];
+                ctx.scoped_out(out_shape, DType::F32, |s, out| {
+                    let x_f32 = to_dtype(s, x, DType::F32)?;
+                    head.forward_into(s, &x_f32, out)
+                })
+            })
+            .map_err(MinimaxH3Error::from)
+    }
+}
+
 /// One collapsed FP32 output head bank (`proj_out` or `audio_proj_out`):
 /// `weight` `[evaluations, out_features, in_features]` + `bias` `[evaluations, out_features]`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct PddOutputHeadBank {
     pub name: String,
     pub evaluations: usize,
@@ -902,6 +987,34 @@ pub struct PddOutputHeadBank {
     pub weight: Vec<f32>,
     /// Strict FP32 row-major `[evaluations, out_features]`.
     pub bias: Vec<f32>,
+    /// Lazily uploaded strict-FP32 GPU binding keyed by owning `Engine` (avoiding per-step host
+    /// round-trips on CUDA without duplicating weights across steps).
+    gpu_bound: Mutex<Option<(Weak<Engine>, Arc<BoundPddOutputHeadBank>)>>,
+}
+
+impl Clone for PddOutputHeadBank {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            evaluations: self.evaluations,
+            out_features: self.out_features,
+            in_features: self.in_features,
+            weight: self.weight.clone(),
+            bias: self.bias.clone(),
+            gpu_bound: Mutex::new(None),
+        }
+    }
+}
+
+impl PartialEq for PddOutputHeadBank {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.evaluations == other.evaluations
+            && self.out_features == other.out_features
+            && self.in_features == other.in_features
+            && self.weight == other.weight
+            && self.bias == other.bias
+    }
 }
 
 impl PddOutputHeadBank {
@@ -948,6 +1061,7 @@ impl PddOutputHeadBank {
             in_features,
             weight,
             bias,
+            gpu_bound: Mutex::new(None),
         })
     }
 
@@ -1113,18 +1227,106 @@ impl PddOutputHeadBank {
         Ok(output)
     }
 
-    /// Execute strict FP32 chunked output head projection on a `strassen::v1::tensor::Tensor`
+    /// Pre-upload all `evaluations` strict-FP32 `(weight, bias)` heads onto `engine` as a pinned
+    /// `strassen::v1` module (`DType::F32`, `quantizable: false`) so per-step projections run
+    /// directly via `cuBLASLt` `CUBLAS_COMPUTE_32F` on CUDA (or FP64-accumulated FP32 on CPU)
+    /// without downloading activations to host.
+    pub fn bind_on_engine(&self, engine: Arc<Engine>) -> Result<BoundPddOutputHeadBank> {
+        let encode_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            bytes
+        };
+        let w_shape = DimVec::from_slice(&[self.out_features, self.in_features])?;
+        let b_shape = DimVec::from_slice(&[self.out_features])?;
+        let mut map = BTreeMap::new();
+        for step in 0..self.evaluations {
+            let (w_slice, b_slice) = self.head_params(step)?;
+            map.insert(
+                format!("{}.{step}.weight", self.name),
+                (encode_f32(w_slice), w_shape, DType::F32),
+            );
+            map.insert(
+                format!("{}.{step}.bias", self.name),
+                (encode_f32(b_slice), b_shape, DType::F32),
+            );
+        }
+        let group_id = NEXT_PDD_BANK_GROUP_ID.fetch_add(1, Ordering::Relaxed);
+        let group_name = format!("pdd_head_bank_{}_{group_id}", self.name);
+        let loader = WeightLoader::from_host_bytes_on_engine(Arc::clone(&engine), map)?;
+        let heads = loader.pinned_group(&group_name, |g| {
+            let mut linears = Vec::with_capacity(self.evaluations);
+            for step in 0..self.evaluations {
+                let p = g.pp(format!("{}.{step}", self.name));
+                let weight =
+                    p.tensor_dtype("weight", [self.out_features, self.in_features], DType::F32)?;
+                let bias = p.tensor_dtype("bias", [self.out_features], DType::F32)?;
+                linears.push(Linear {
+                    weight,
+                    bias: Some(bias),
+                    in_features: self.in_features,
+                    out_features: self.out_features,
+                    quantizable: false,
+                    // Disjoint internal name so active runtime LoRAs on `proj_out` never mutate
+                    // distilled PDD heads.
+                    lora_target: format!("__pdd_head_bank_{}_{step}", self.name),
+                });
+            }
+            Ok(linears)
+        })?;
+        let release_token = engine.mark_weight_group(&group_name);
+        Ok(BoundPddOutputHeadBank {
+            name: self.name.clone(),
+            evaluations: self.evaluations,
+            out_features: self.out_features,
+            in_features: self.in_features,
+            heads,
+            engine,
+            group_name,
+            release_token,
+        })
+    }
+
+    /// Return the cached [`BoundPddOutputHeadBank`] for `engine`, uploading once if not yet bound.
+    pub fn preupload_on_engine(&self, engine: Arc<Engine>) -> Result<Arc<BoundPddOutputHeadBank>> {
+        {
+            let guard = self.gpu_bound.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ref weak, ref bound)) = *guard
+                && weak.upgrade().is_some_and(|e| Arc::ptr_eq(&e, &engine))
+            {
+                return Ok(Arc::clone(bound));
+            }
+        }
+        let bound = Arc::new(self.bind_on_engine(Arc::clone(&engine))?);
+        let mut guard = self.gpu_bound.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Arc::downgrade(&engine), Arc::clone(&bound)));
+        Ok(bound)
+    }
+
+    /// Execute strict FP32 output head projection on a `strassen::v1::tensor::Tensor`
     /// (`[..., in_features]` -> `[..., out_features]` in `DType::F32`).
     ///
-    /// Note: executes via host FP32 round-trip (`to_host_f32` + `from_host_f32`) to preserve exact
-    /// 1024-row padded FP32 reduction semantics; this method is therefore not valid inside an active
-    /// CUDA graph capture region (call outside `StepGraph` capture or inside `StepCtx::no_graph`).
+    /// - On CUDA (`ctx.engine().is_cuda()`): lazily pre-uploads the head bank once onto the GPU
+    ///   (via [`Self::preupload_on_engine`]) and executes strict IEEE-754 FP32 `cuBLASLt`
+    ///   (`CUBLAS_COMPUTE_32F` + `add_bias_f32`) directly on-device with zero host round-trips.
+    ///   Because GPU head execution acquires a temporary pin, it must be called outside an active
+    ///   `StepGraph` capture region (or inside `ctx.no_graph(...)`).
+    /// - On CPU (mock/unit tests without CUDA): falls back to the exact 1024-row chunked FP32 host
+    ///   reference (`forward_f32_chunked`).
     pub fn forward_tensor(
         &self,
         ctx: &StepCtx,
         step_idx: usize,
         x: &Tensor,
     ) -> Result<Tensor> {
+        if ctx.is_capturing() {
+            return Err(MinimaxH3Error::Schedule(format!(
+                "PddOutputHeadBank {:?} acquires a temporary pin and must run outside StepGraph capture (or inside ctx.no_graph(...))",
+                self.name
+            )));
+        }
         x.validate_live()?;
         if x.ndim() == 0 {
             return Err(MinimaxH3Error::Geometry(format!(
@@ -1138,6 +1340,21 @@ impl PddOutputHeadBank {
                 "PddOutputHeadBank {:?}: tensor last dim {last} != in_features {}",
                 self.name, self.in_features
             )));
+        }
+        if ctx.engine().is_cuda() {
+            let cached = {
+                let guard = self.gpu_bound.lock().unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().and_then(|(weak, bound)| {
+                    weak.upgrade()
+                        .filter(|e| Arc::ptr_eq(e, ctx.engine()))
+                        .map(|_| Arc::clone(bound))
+                })
+            };
+            let bound = match cached {
+                Some(b) => b,
+                None => self.preupload_on_engine(Arc::clone(ctx.engine()))?,
+            };
+            return bound.forward_tensor(ctx, step_idx, x);
         }
         let x_c = contiguous(ctx, x)?;
         let rows = x_c.numel() / last;
@@ -2148,5 +2365,194 @@ mod tests {
         );
         assert_eq!(fl2va.heads.video.bias[0], 1.0);
         assert_eq!(ref2va.heads.video.bias[0], -2.0);
+    }
+
+    #[test]
+    fn pdd_output_head_bank_bound_engine_matches_cpu_reference() {
+        let (steps, out_f, in_f, rows) = (6usize, 24usize, 64usize, 17usize);
+        let weight: Vec<f32> = (0..steps * out_f * in_f)
+            .map(|i| (((i * 19 + 7) % 101) as f32 - 50.0) * 0.015)
+            .collect();
+        let bias: Vec<f32> = (0..steps * out_f)
+            .map(|i| (((i * 13 + 3) % 47) as f32 - 23.0) * 0.03)
+            .collect();
+        let bank = PddOutputHeadBank::new("pdd_proj_out", steps, out_f, in_f, weight, bias)
+            .unwrap();
+
+        let engine_a = Engine::cpu(SmArch::Sm90);
+        let bound_a1 = bank.preupload_on_engine(Arc::clone(&engine_a)).unwrap();
+        let bound_a2 = bank.preupload_on_engine(Arc::clone(&engine_a)).unwrap();
+        assert!(
+            Arc::ptr_eq(&bound_a1, &bound_a2),
+            "preupload_on_engine must reuse cached binding on the same Engine"
+        );
+        let engine_b = Engine::cpu(SmArch::Sm120);
+        let bound_b = bank.preupload_on_engine(Arc::clone(&engine_b)).unwrap();
+        assert!(
+            !Arc::ptr_eq(&bound_a1, &bound_b),
+            "preupload_on_engine must rebind when Engine changes"
+        );
+
+        let ctx = StepCtx::with_engine(Arc::clone(&engine_a), 4 << 20).unwrap();
+        let x_host: Vec<f32> = (0..rows * in_f)
+            .map(|i| (((i * 31 + 11) % 89) as f32 - 44.0) * 0.02)
+            .collect();
+        let x_2d = ctx.from_host_f32(&x_host, [rows, in_f]).unwrap();
+        let x_3d = ctx.from_host_f32(&x_host, [1, rows, in_f]).unwrap();
+
+        for step in 0..steps {
+            let cpu_ref = bank
+                .forward_f32_chunked(step, &x_host, rows, H3_PDD8_HEAD_ROW_CHUNK)
+                .unwrap();
+            let y_2d = bound_a1.forward_tensor(&ctx, step, &x_2d).unwrap();
+            assert_eq!(y_2d.shape(), &[rows, out_f]);
+            assert_eq!(y_2d.dtype(), DType::F32);
+            let y_2d_host = ctx.to_host_f32(&y_2d).unwrap();
+            let max_diff = cpu_ref
+                .iter()
+                .zip(y_2d_host.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "step {step}: BoundPddOutputHeadBank vs CPU ref max_diff={max_diff} >= 1e-5"
+            );
+
+            let y_3d = bound_a1.forward_tensor(&ctx, step, &x_3d).unwrap();
+            assert_eq!(y_3d.shape(), &[1, rows, out_f]);
+            assert_eq!(y_3d.dtype(), DType::F32);
+            assert_eq!(ctx.to_host_f32(&y_3d).unwrap(), y_2d_host);
+        }
+        assert!(bound_a1.forward_tensor(&ctx, steps, &x_2d).is_err());
+
+        // BF16 input is transparently upcast to strict FP32 before projection.
+        let x_bf16 = ctx.from_host_f32_as_bf16(&x_host, [rows, in_f]).unwrap();
+        let y_from_bf16 = bound_a1.forward_tensor(&ctx, 0, &x_bf16).unwrap();
+        assert_eq!(y_from_bf16.dtype(), DType::F32);
+        let x_bf16_rt = ctx.to_host_f32(&x_bf16).unwrap();
+        let ref_bf16 = bank
+            .forward_f32_chunked(0, &x_bf16_rt, rows, H3_PDD8_HEAD_ROW_CHUNK)
+            .unwrap();
+        let y_from_bf16_host = ctx.to_host_f32(&y_from_bf16).unwrap();
+        let max_diff_bf16 = ref_bf16
+            .iter()
+            .zip(y_from_bf16_host.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff_bf16 < 1e-5, "BF16->F32 max_diff={max_diff_bf16}");
+    }
+
+    #[test]
+    fn bound_pdd_head_bank_releases_weight_group_avoids_name_collision_and_refuses_capture() {
+        use strassen::v1::graph::{GraphKey, StepGraph};
+
+        let (steps, out_f, in_f, rows) = (2usize, 8usize, 16usize, 4usize);
+        let engine = Engine::cpu(SmArch::Sm90);
+        assert_eq!(engine.weight_region_count(), 0);
+
+        let w_a: Vec<f32> = (0..steps * out_f * in_f)
+            .map(|i| 0.05 * ((i % 13) as f32 - 6.0))
+            .collect();
+        let b_a = vec![1.25f32; steps * out_f];
+        let w_b: Vec<f32> = (0..steps * out_f * in_f)
+            .map(|i| -0.07 * ((i % 11) as f32 - 5.0))
+            .collect();
+        let b_b = vec![-2.5f32; steps * out_f];
+
+        // Two distinct banks with the SAME name ("proj_out") bound to ONE Engine must not collide.
+        let bank_a = PddOutputHeadBank::new("proj_out", steps, out_f, in_f, w_a, b_a).unwrap();
+        let bank_b = PddOutputHeadBank::new("proj_out", steps, out_f, in_f, w_b, b_b).unwrap();
+
+        let bound_a = bank_a.bind_on_engine(Arc::clone(&engine)).unwrap();
+        let count_after_a = engine.weight_region_count();
+        assert!(count_after_a > 0);
+        let bound_b = bank_b.bind_on_engine(Arc::clone(&engine)).unwrap();
+        assert!(
+            engine.weight_region_count() > count_after_a,
+            "second same-named BoundPddOutputHeadBank must allocate a distinct weight group"
+        );
+
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 4 << 20).unwrap();
+        let x_host: Vec<f32> = (0..rows * in_f)
+            .map(|i| 0.1 * ((i % 7) as f32 - 3.0))
+            .collect();
+        let x_t = ctx.from_host_f32(&x_host, [rows, in_f]).unwrap();
+
+        let ref_a = bank_a
+            .forward_f32_chunked(0, &x_host, rows, H3_PDD8_HEAD_ROW_CHUNK)
+            .unwrap();
+        let ref_b = bank_b
+            .forward_f32_chunked(0, &x_host, rows, H3_PDD8_HEAD_ROW_CHUNK)
+            .unwrap();
+        assert_ne!(ref_a, ref_b);
+
+        let got_a = ctx
+            .to_host_f32(&bound_a.forward_tensor(&ctx, 0, &x_t).unwrap())
+            .unwrap();
+        let got_b = ctx
+            .to_host_f32(&bound_b.forward_tensor(&ctx, 0, &x_t).unwrap())
+            .unwrap();
+        let diff_a = ref_a
+            .iter()
+            .zip(got_a.iter())
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        let diff_b = ref_b
+            .iter()
+            .zip(got_b.iter())
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_a < 1e-5, "bank_a corrupted by bank_b: diff={diff_a}");
+        assert!(diff_b < 1e-5, "bank_b mismatch: diff={diff_b}");
+
+        // Dropping bound_a must NOT break bound_b and must release bound_a's weight group.
+        drop(bound_a);
+        assert_eq!(engine.weight_region_count(), count_after_a);
+        let got_b_after = ctx
+            .to_host_f32(&bound_b.forward_tensor(&ctx, 0, &x_t).unwrap())
+            .unwrap();
+        assert_eq!(got_b, got_b_after);
+
+        // Both BoundPddOutputHeadBank::forward_tensor and PddOutputHeadBank::forward_tensor
+        // must refuse loudly when invoked during an active StepGraph capture.
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(0, 0, 42);
+        // Step 0 warmup (not capturing): succeeds.
+        graph
+            .run(&mut ctx, key, |c| {
+                c.scope(|s| {
+                    let _ = bound_b
+                        .forward_tensor(s, 0, &x_t)
+                        .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        // Step 1 capture (`c.is_capturing() == true`): both entry points must refuse!
+        let err_bound = graph
+            .run(&mut ctx, key, |c| {
+                assert!(c.is_capturing());
+                assert!(
+                    bank_b.forward_tensor(c, 0, &x_t).is_err(),
+                    "PddOutputHeadBank::forward_tensor must refuse during StepGraph capture"
+                );
+                bound_b
+                    .forward_tensor(c, 0, &x_t)
+                    .map(|_| ())
+                    .map_err(|e| strassen::Error::Schedule(e.to_string()))
+            })
+            .expect_err("BoundPddOutputHeadBank::forward_tensor must refuse during StepGraph capture");
+        assert!(
+            err_bound.to_string().contains("StepGraph capture"),
+            "unexpected capture error: {err_bound}"
+        );
+
+        // Dropping bound_b returns engine weight region count cleanly to 0.
+        drop(bound_b);
+        assert_eq!(
+            engine.weight_region_count(),
+            0,
+            "dropping all BoundPddOutputHeadBank instances must release all engine weight groups"
+        );
     }
 }

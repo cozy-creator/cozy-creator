@@ -33,9 +33,10 @@ use strassen::model::RunCallbacks;
 use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, add_in_place, cat,
-    copy_into, gate_residual_in_place, swiglu, to_dtype,
+    copy_into, gate_residual_in_place, scale_in_place, silu, swiglu, to_dtype,
 };
 use strassen::v1::ctx::StepCtx;
+use strassen::v1::graph::{GraphStats, StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::Component;
@@ -368,6 +369,74 @@ pub fn h3_image_euler_step_f32(
         *x += dt * v;
     }
     Ok(())
+}
+
+/// On-device strict-FP32 Flow-Matching Euler update in-place on target image patch tokens:
+/// `target_latents_f32 += (sigma_i - sigma_{i+1}) * velocity_f32` (no CFG, keeping latents
+/// resident on GPU across all 6 denoising steps via `strassen::nn::{scale_in_place, add_in_place}`).
+pub fn h3_image_euler_step_f32_in_place(
+    ctx: &StepCtx,
+    target_latents_f32: &mut Tensor,
+    velocity_f32: &Tensor,
+    step_idx: usize,
+) -> Result<()> {
+    if step_idx >= H3_IMAGE_STEPS {
+        return Err(MinimaxH3Error::Schedule(format!(
+            "minimax-h3-image step_idx {step_idx} out of bounds (expected 0..{H3_IMAGE_STEPS})"
+        )));
+    }
+    if target_latents_f32.dtype() != DType::F32 || velocity_f32.dtype() != DType::F32 {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "h3_image_euler_step_f32_in_place requires F32 tensors (got latents={}, velocity={})",
+            target_latents_f32.dtype(),
+            velocity_f32.dtype()
+        )));
+    }
+    if target_latents_f32.shape() != velocity_f32.shape() {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "h3_image_euler_step_f32_in_place shape mismatch: latents={:?} vs velocity={:?}",
+            target_latents_f32.shape(),
+            velocity_f32.shape()
+        )));
+    }
+    let sigmas = h3_image_sigmas_f32();
+    let dt = sigmas[step_idx] - sigmas[step_idx + 1];
+    ctx.scope(|s| {
+        let mut scaled = s.alloc_like(velocity_f32)?;
+        copy_into(s, velocity_f32, &mut scaled)?;
+        scale_in_place(s, &mut scaled, dt)?;
+        add_in_place(s, target_latents_f32, &scaled)
+    })?;
+    Ok(())
+}
+
+/// Compute the FFN chunk row count for `minimax-h3-image`:
+/// - Uses full `seq` with zero splitting whenever `seq <= 4096` (or `<= 8192` on `>= 48 GiB` GPUs)
+///   and VRAM headroom permits.
+/// - For longer sequences (e.g. 16 MP = 16,384 tokens), targets `>= 4096` rows (`8192` on
+///   `>= 48 GiB` GPUs, `4096` on 16–32 GiB GPUs, scaling smoothly down to `64` on 6 GiB GPUs) to
+///   eliminate unnecessary FFN kernel splits while keeping peak scratch safely bounded.
+pub fn h3_image_recommended_ffn_chunk(
+    vram_budget_bytes: u64,
+    ffn_row_bytes: usize,
+    seq: usize,
+) -> usize {
+    let seq = seq.max(1);
+    let max_cap = if vram_budget_bytes >= 48 * (1u64 << 30) {
+        8192
+    } else {
+        4096
+    };
+    let budget = (vram_budget_bytes / 16) as usize;
+    let max_rows = budget
+        .checked_div(ffn_row_bytes)
+        .map_or(max_cap, |rows| rows.max(64));
+    let aligned = (max_rows / 64).max(1) * 64;
+    if seq <= max_cap && seq <= aligned {
+        seq
+    } else {
+        aligned.clamp(64, max_cap).min(seq)
+    }
 }
 
 // ============================================================================
@@ -1151,46 +1220,68 @@ impl H3ImageRefinerBlock {
     }
 }
 
+/// Declare a strict IEEE-754 FP32 non-quantizable [`Linear`] (`weight` + `bias` in `DType::F32`)
+/// executing via `cuBLASLt` `CUBLAS_COMPUTE_32F` + `add_bias_f32` on CUDA and FP64-accumulated
+/// FP32 on CPU.
+fn load_linear_f32(
+    g: &WeightLoader,
+    name: &str,
+    in_features: usize,
+    out_features: usize,
+) -> strassen::Result<Linear> {
+    let sub = g.pp(name);
+    let weight = sub.tensor_dtype("weight", [out_features, in_features], DType::F32)?;
+    let bias = sub.tensor_dtype("bias", [out_features], DType::F32)?;
+    Ok(Linear {
+        weight,
+        bias: Some(bias),
+        in_features,
+        out_features,
+        quantizable: false,
+        lora_target: name.to_owned(),
+    })
+}
+
 /// Full-checkpoint modulation weights (`time_embedder` + `norm_out.linear`).
 #[derive(Debug)]
 struct H3ImageFullModulation {
-    time_linear_1_w: WeightTensor,
-    time_linear_1_b: WeightTensor,
-    time_linear_2_w: WeightTensor,
-    time_linear_2_b: WeightTensor,
+    time_linear_1: Linear,
+    time_linear_2: Linear,
     norm_out_linear: Linear,
 }
 
 /// Pinned modulation weights for `MiniMaxH3ImageTransformer2DModel`: either live `time_embedder`
-/// + `norm_out.linear` (`Full`) or exact precomputed `norm_out.table` (`AdalnPruned`).
+/// and `norm_out.linear` (`Full`), or exact precomputed `norm_out.table` and per-block
+/// `transformer_blocks.{i}.adaln_proj.table` (`AdalnPruned`, pinned so per-step GPU-to-GPU row
+/// staging keeps `StepGraph` VAs 100% step-invariant).
 #[derive(Debug)]
 enum H3ImagePinnedModulation {
     Full(Box<H3ImageFullModulation>),
     AdalnPruned {
         layout: AdalnTableLayout,
         norm_out_table: Box<AdalnTable>,
+        block_tables: Vec<AdalnTable>,
     },
 }
 
-/// Per-block AdaLN modulation weights: either live `adaln_proj.linear` (`Full`) or precomputed
-/// `adaln_proj.table` (`AdalnPruned`).
+/// Per-block AdaLN modulation weights: either live `adaln_proj.linear` (`Full`) or staged from
+/// pinned per-block `adaln_proj.table` into a fixed-VA `StepGraph` modulation buffer (`AdalnPruned`).
 #[derive(Debug)]
 enum H3ImageBlockAdaln {
     Linear(Box<Linear>),
-    Table(Box<AdalnTable>),
+    PinnedTable,
 }
 
 /// Pinned non-block weights for `MiniMaxH3ImageTransformer2DModel`.
 #[derive(Debug)]
 pub struct MinimaxH3ImagePinned {
-    proj_in_w: WeightTensor,
-    proj_in_b: WeightTensor,
+    proj_in: Linear,
     context_embedder: Linear,
     norm_out_norm: RMSNorm,
     modulation: H3ImagePinnedModulation,
     refiner_blocks: Vec<H3ImageRefinerBlock>,
     refiner_final_norm: RMSNorm,
-    pdd_heads: Vec<(WeightTensor, WeightTensor)>,
+    pdd_heads: Vec<Linear>,
 }
 
 /// Single streamed transformer block for `MiniMaxH3ImageTransformer2DModel`.
@@ -1208,6 +1299,162 @@ pub struct MinimaxH3ImageBlock {
     ff_in: Linear,
     ff_out: Linear,
     attn: Attention,
+}
+
+impl MinimaxH3ImageBlock {
+    /// Execute one transformer block in-place over persistent `packed_hidden` (`[seq, hidden]`).
+    ///
+    /// Scoped tightly via `ctx.scope` so `StepGraph` capture/replay sees exact
+    /// `cursor_end == cursor_start` alignment and 100% step-invariant device VAs.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_in_place(
+        &self,
+        ctx: &StepCtx,
+        packed_hidden: &mut Tensor,
+        rope: &RopeTable,
+        temb_silu: Option<&Tensor>,
+        adaln_block_mod: Option<&Tensor>,
+        text_len: usize,
+        ref_rows: usize,
+        seq: usize,
+        text_t_slot: usize,
+        ref_t_slot: Option<usize>,
+        target_t_slot: usize,
+        num_ts: usize,
+        ffn_chunk: usize,
+    ) -> strassen::Result<()> {
+        let hidden = packed_hidden.dim(1)?;
+        let (heads, hd) = (self.attn.heads, self.attn.head_dim);
+        let ref_start = text_len;
+        let target_start = text_len + ref_rows;
+
+        ctx.scope(|bs| {
+            let (txt_mod, ref_mod, tgt_mod): ([Tensor; 6], Option<[Tensor; 6]>, [Tensor; 6]) =
+                match (&self.adaln, temb_silu, adaln_block_mod) {
+                    (H3ImageBlockAdaln::Linear(lin), Some(temb), _) => {
+                        let mod_all = lin.forward(bs, temb)?;
+                        let mod_4d =
+                            mod_all.view([num_ts, H3_MODALITY_NUM as usize, 6, hidden])?;
+                        let extract6 =
+                            |t_slot: usize, tag: u8| -> strassen::Result<[Tensor; 6]> {
+                                let base = mod_4d
+                                    .narrow(0, t_slot, 1)?
+                                    .squeeze(0)?
+                                    .narrow(0, usize::from(tag), 1)?
+                                    .squeeze(0)?;
+                                let mut v = Vec::with_capacity(6);
+                                for slot in 0..6 {
+                                    v.push(base.narrow(0, slot, 1)?.squeeze(0)?);
+                                }
+                                v.try_into().map_err(|_| {
+                                    strassen::Error::Config(
+                                        "expected 6 AdaLN modulation slots".into(),
+                                    )
+                                })
+                            };
+                        let tm = extract6(text_t_slot, H3_IMAGE_TEXT_TAG)?;
+                        let rm = match ref_t_slot {
+                            Some(rs) => Some(extract6(rs, H3_IMAGE_TAG)?),
+                            None => None,
+                        };
+                        let gm = extract6(target_t_slot, H3_IMAGE_TAG)?;
+                        (tm, rm, gm)
+                    }
+                    (H3ImageBlockAdaln::PinnedTable, _, Some(blk_mod)) => {
+                        let extract_seg = |seg_idx: usize| -> strassen::Result<[Tensor; 6]> {
+                            let base = blk_mod.narrow(0, seg_idx, 1)?.squeeze(0)?;
+                            let mut v = Vec::with_capacity(6);
+                            for slot in 0..6 {
+                                v.push(base.narrow(0, slot, 1)?.squeeze(0)?);
+                            }
+                            v.try_into().map_err(|_| {
+                                strassen::Error::Config(
+                                    "AdalnPruned block modulation expected 6 slots".into(),
+                                )
+                            })
+                        };
+                        let tm = extract_seg(0)?;
+                        let (rm, tgt_seg_idx) = if ref_rows > 0 {
+                            (Some(extract_seg(1)?), 2)
+                        } else {
+                            (None, 1)
+                        };
+                        let gm = extract_seg(tgt_seg_idx)?;
+                        (tm, rm, gm)
+                    }
+                    _ => {
+                        return Err(strassen::Error::Config(
+                            "MinimaxH3ImageWeights modulation mismatch between pinned and block layers"
+                                .into(),
+                        ));
+                    }
+                };
+
+            let mut segs: Vec<(Range<usize>, &[Tensor; 6])> = Vec::with_capacity(3);
+            segs.push((0..text_len, &txt_mod));
+            if let Some(ref rm) = ref_mod {
+                segs.push((ref_start..target_start, rm));
+            }
+            segs.push((target_start..seq, &tgt_mod));
+
+            // Sublayer 1: Pre-attention GPU RMSNorm+AdaLN -> QKV -> RoPE -> SDPA -> to_out -> residual.
+            // Scoped so Q/K/V/attn_out rewind BEFORE FFN starts!
+            bs.scope(|as_ctx| {
+                let h_attn_in = h3_image_norm_adaln_range(
+                    as_ctx,
+                    packed_hidden,
+                    &self.norm1,
+                    &segs,
+                    0..seq,
+                    0,
+                    1,
+                )?;
+                let q = self.to_q.forward(as_ctx, &h_attn_in)?;
+                let k = self.to_k.forward(as_ctx, &h_attn_in)?;
+                let v = self.to_v.forward(as_ctx, &h_attn_in)?;
+                let mut q4 = q.view([1, seq, heads, hd])?;
+                let mut k4 = k.view([1, seq, heads, hd])?;
+                rope.apply_qk_in_place(
+                    as_ctx,
+                    &mut q4,
+                    &mut k4,
+                    Some(&self.norm_q),
+                    Some(&self.norm_k),
+                )?;
+                let v4 = v.view([1, seq, heads, hd])?;
+                let attn_out = self.attn.forward(as_ctx, &q4, &k4, &v4, AttnSpec::new())?;
+                let attn_proj = self
+                    .to_out
+                    .forward(as_ctx, &attn_out.view([seq, heads * hd])?)?;
+                h3_image_gate_residual_range(
+                    as_ctx,
+                    packed_hidden,
+                    &attn_proj,
+                    &segs,
+                    0..seq,
+                    2,
+                )
+            })?;
+
+            // Sublayer 2: Chunked Pre-FFN GPU RMSNorm+AdaLN -> SwiGLU FFN -> residual.
+            // Chunking keeps peak `[chunk, 2 * ffn_dim]` scratch O(chunk) even at 16 MP!
+            bs.chunked(seq, ffn_chunk, |cs, range| {
+                let h_ffn_in = h3_image_norm_adaln_range(
+                    cs,
+                    packed_hidden,
+                    &self.norm2,
+                    &segs,
+                    range.clone(),
+                    3,
+                    4,
+                )?;
+                let ffn_out = self
+                    .ff_out
+                    .forward(cs, &swiglu(cs, &self.ff_in.forward(cs, &h_ffn_in)?, false)?)?;
+                h3_image_gate_residual_range(cs, packed_hidden, &ffn_out, &segs, range, 5)
+            })
+        })
+    }
 }
 
 /// Loaded weights for `MiniMaxH3ImageTransformer2DModel`.
@@ -1249,8 +1496,7 @@ impl MinimaxH3ImageWeights {
         };
 
         let pinned = loader.pinned_group("h3_image_dit_pinned", |g| {
-            let proj_in_w = g.tensor_dtype("proj_in.weight", [hidden, patch_dim], DType::F32)?;
-            let proj_in_b = g.tensor_dtype("proj_in.bias", [hidden], DType::F32)?;
+            let proj_in = load_linear_f32(g, "proj_in", patch_dim, hidden)?;
             let context_embedder = g.linear_bias("context_embedder", text_dim, hidden)?;
             let norm_out_norm = g
                 .pp("norm_out")
@@ -1279,48 +1525,46 @@ impl MinimaxH3ImageWeights {
                 .rms_norm("final_norm", hidden, dit.norm_eps)?;
             let modulation = match table_layout.clone() {
                 None => {
-                    let time_linear_1_w = g.tensor_dtype(
-                        "time_embedder.linear_1.weight",
-                        [t_hid, freq_dim],
-                        DType::F32,
-                    )?;
-                    let time_linear_1_b =
-                        g.tensor_dtype("time_embedder.linear_1.bias", [t_hid], DType::F32)?;
-                    let time_linear_2_w = g.tensor_dtype(
-                        "time_embedder.linear_2.weight",
-                        [t_dim, t_hid],
-                        DType::F32,
-                    )?;
-                    let time_linear_2_b =
-                        g.tensor_dtype("time_embedder.linear_2.bias", [t_dim], DType::F32)?;
+                    let time_linear_1 =
+                        load_linear_f32(g, "time_embedder.linear_1", freq_dim, t_hid)?;
+                    let time_linear_2 =
+                        load_linear_f32(g, "time_embedder.linear_2", t_hid, t_dim)?;
                     let norm_out_linear = g.linear_bias("norm_out.linear", t_dim, 2 * hidden)?;
                     H3ImagePinnedModulation::Full(Box::new(H3ImageFullModulation {
-                        time_linear_1_w,
-                        time_linear_1_b,
-                        time_linear_2_w,
-                        time_linear_2_b,
+                        time_linear_1,
+                        time_linear_2,
                         norm_out_linear,
                     }))
                 }
                 Some(layout) => {
                     let norm_out_table =
                         g.adaln_table("norm_out.table", layout.num_timesteps(), 2, hidden)?;
+                    let rows = layout.num_block_rows();
+                    let mut block_tables = Vec::with_capacity(dit.num_layers);
+                    for i in 0..dit.num_layers {
+                        let tbl = g
+                            .pp(format!("transformer_blocks.{i}.adaln_proj"))
+                            .adaln_table("table", rows, 6, hidden)?;
+                        block_tables.push(tbl);
+                    }
                     H3ImagePinnedModulation::AdalnPruned {
                         layout,
                         norm_out_table: Box::new(norm_out_table),
+                        block_tables,
                     }
                 }
             };
             let mut pdd_heads = Vec::with_capacity(config.num_pdd_heads);
             for i in 0..config.num_pdd_heads {
-                let p = g.pp(format!("pdd_proj_out.{i}"));
-                let w = p.tensor_dtype("weight", [patch_dim, hidden], DType::F32)?;
-                let b = p.tensor_dtype("bias", [patch_dim], DType::F32)?;
-                pdd_heads.push((w, b));
+                pdd_heads.push(load_linear_f32(
+                    g,
+                    &format!("pdd_proj_out.{i}"),
+                    hidden,
+                    patch_dim,
+                )?);
             }
             Ok(MinimaxH3ImagePinned {
-                proj_in_w,
-                proj_in_b,
+                proj_in,
                 context_embedder,
                 norm_out_norm,
                 modulation,
@@ -1330,7 +1574,7 @@ impl MinimaxH3ImageWeights {
             })
         })?;
 
-        let block_table_rows = table_layout.as_ref().map(AdalnTableLayout::num_block_rows);
+        let has_table = table_layout.is_some();
         let blocks = loader.streamed_blocks(
             dit.num_layers,
             |i| format!("h3_image_block_{i}"),
@@ -1338,13 +1582,12 @@ impl MinimaxH3ImageWeights {
                 let b = g.pp(format!("transformer_blocks.{i}"));
                 let ba = b.pp("attn");
                 let bf = b.pp("ff.net");
-                let adaln = match block_table_rows {
-                    None => H3ImageBlockAdaln::Linear(Box::new(
+                let adaln = if has_table {
+                    H3ImageBlockAdaln::PinnedTable
+                } else {
+                    H3ImageBlockAdaln::Linear(Box::new(
                         b.pp("adaln_proj").linear_bias("linear", t_dim, adaln_out)?,
-                    )),
-                    Some(rows) => H3ImageBlockAdaln::Table(Box::new(
-                        b.pp("adaln_proj").adaln_table("table", rows, 6, hidden)?,
-                    )),
+                    ))
                 };
                 Ok(MinimaxH3ImageBlock {
                     adaln,
@@ -1371,31 +1614,38 @@ impl MinimaxH3ImageWeights {
     }
 }
 
-fn fp32_linear_host(
+/// Copy one `[6, hidden]` row from a pinned `AdalnTable` into a contiguous persistent `[6, hidden]`
+/// destination slice (`dtod_async` on CUDA with zero scratch; scoped lookup on CPU).
+fn copy_adaln_row_into(
     ctx: &StepCtx,
-    input: &Tensor,
-    w: &Tensor,
-    b: &Tensor,
-) -> strassen::Result<Vec<f32>> {
-    let rows = input.dim(0)?;
-    let in_dim = input.dim(1)?;
-    let out_dim = w.dim(0)?;
-    let x = ctx.to_host_f32(&input.contiguous(ctx)?)?;
-    let wv = ctx.to_host_f32(&w.contiguous(ctx)?)?;
-    let bv = ctx.to_host_f32(&b.contiguous(ctx)?)?;
-    let mut out = vec![0.0f32; rows * out_dim];
-    for r in 0..rows {
-        let xr = &x[r * in_dim..(r + 1) * in_dim];
-        for o in 0..out_dim {
-            let wr = &wv[o * in_dim..(o + 1) * in_dim];
-            let mut acc = f64::from(bv[o]);
-            for k in 0..in_dim {
-                acc += f64::from(xr[k]) * f64::from(wr[k]);
-            }
-            out[r * out_dim + o] = acc as f32;
-        }
+    tbl: &AdalnTable,
+    row_idx: usize,
+    dst_row: &mut Tensor,
+) -> strassen::Result<()> {
+    if row_idx >= tbl.num_rows {
+        return Err(strassen::Error::Schedule(format!(
+            "AdalnPruned block table row {row_idx} out of bounds for num_rows={}",
+            tbl.num_rows
+        )));
     }
-    Ok(out)
+    if ctx.engine().is_cuda() {
+        let src_row = tbl.table.as_tensor().narrow(0, row_idx, 1)?.squeeze(0)?;
+        return copy_into(ctx, &src_row, dst_row);
+    }
+    ctx.scope(|s| {
+        let chunks = tbl.lookup(s, row_idx)?;
+        if chunks.len() != 6 {
+            return Err(strassen::Error::Config(format!(
+                "AdalnPruned block table expected 6 chunks, got {}",
+                chunks.len()
+            )));
+        }
+        for (slot, chunk) in chunks.iter().enumerate() {
+            let mut dst_slot = dst_row.narrow(0, slot, 1)?.squeeze(0)?;
+            copy_into(s, chunk, &mut dst_slot)?;
+        }
+        Ok(())
+    })
 }
 
 /// Apply per-segment learned affine RMSNorm + AdaLN modulation over `range` of `packed_hidden`,
@@ -1449,13 +1699,47 @@ fn h3_image_gate_residual_range(
     Ok(())
 }
 
+/// RAII guard draining the CUDA compute stream before `StepGraph` and persistent buffers tear down,
+/// even on early `?` error returns or panics.
+struct ComputeSyncGuard {
+    engine: Arc<Engine>,
+    synced: bool,
+}
+
+impl ComputeSyncGuard {
+    fn new(engine: Arc<Engine>) -> Self {
+        Self {
+            engine,
+            synced: false,
+        }
+    }
+
+    fn sync_now(&mut self) -> strassen::Result<()> {
+        if self.engine.is_cuda() && !self.synced {
+            self.synced = true;
+            self.engine.sync_compute()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ComputeSyncGuard {
+    fn drop(&mut self) {
+        if self.engine.is_cuda() && !self.synced {
+            let _ = self.engine.sync_compute();
+        }
+    }
+}
+
 /// End-to-end 6-step PDD image DiT pipeline for `minimax-h3-image` (`MiniMaxH3ImageTransformer2DModel`).
 #[derive(Debug)]
 pub struct MinimaxH3ImagePipeline {
     engine: Arc<Engine>,
     weights: MinimaxH3ImageWeights,
     scratch_bytes: usize,
+    graphs_enabled: bool,
     last_step_high_waters: Vec<usize>,
+    last_graph_stats: GraphStats,
 }
 
 impl MinimaxH3ImagePipeline {
@@ -1464,7 +1748,9 @@ impl MinimaxH3ImagePipeline {
             engine,
             weights,
             scratch_bytes: 64 * 1024 * 1024,
+            graphs_enabled: true,
             last_step_high_waters: Vec::new(),
+            last_graph_stats: GraphStats::default(),
         }
     }
 
@@ -1484,6 +1770,12 @@ impl MinimaxH3ImagePipeline {
         self
     }
 
+    /// Enable or disable per-block [`StepGraph`] capture/replay on CUDA (enabled by default).
+    pub fn with_graphs(mut self, enabled: bool) -> Self {
+        self.graphs_enabled = enabled;
+        self
+    }
+
     pub fn config(&self) -> &MinimaxH3ImageConfig {
         &self.weights.config
     }
@@ -1498,10 +1790,18 @@ impl MinimaxH3ImagePipeline {
         &self.last_step_high_waters
     }
 
+    /// [`StepGraph`] warmup/capture/replay counters from the most recent [`Self::denoise_6step`] call.
+    pub fn last_graph_stats(&self) -> GraphStats {
+        self.last_graph_stats
+    }
+
     /// Execute the exact 6-step PDD denoising loop for `minimax-h3-image`:
     /// - `text_hidden_bf16`: `[text_tokens, text_dim]` BF16 Qwen3-VL layer-50 embeddings.
     /// - `reference_rows_f32`: `[ref_rows, patch_dim]` FP32 noised reference rows (empty for T2I).
     /// - `target_rows_f32`: `[target_rows, patch_dim]` FP32 initial unit Gaussian target rows.
+    ///
+    /// Keeps latents resident on GPU in strict FP32 across all 6 steps (`proj_in` + `pdd_proj_out.{0..5}`
+    /// via `cuBLASLt` `CUBLAS_COMPUTE_32F` + GPU FP32 Euler + per-block `StepGraph` capture/replay).
     ///
     /// Returns `(denoised_target_rows_f32, step_ms_vec)`.
     #[allow(clippy::too_many_arguments)]
@@ -1520,11 +1820,13 @@ impl MinimaxH3ImagePipeline {
         let patch_dim = dit.video_patch_dim() as usize;
         let text_dim = dit.text_dim as usize;
         let freq_dim = dit.freq_dim as usize;
-        let heads = dit.num_attention_heads as usize;
-        let hd = dit.attention_head_dim as usize;
         let text_tokens = layout.text_indices.len();
         let ref_rows = layout.image_indices.len().saturating_sub(layout.output_indices.len());
         let target_rows = layout.output_indices.len();
+        let seq = layout.total_tokens;
+        let text_len = text_tokens;
+        let ref_start = text_len;
+        let target_start = text_len + ref_rows;
 
         if text_hidden_bf16.len() != text_tokens * text_dim * 2 {
             return Err(strassen::Error::Config(format!(
@@ -1550,417 +1852,356 @@ impl MinimaxH3ImagePipeline {
             .with_attn_policy(attn_policy)
             .with_cancel(cb.cancel_token());
 
-        // 1. Precompute exact FP64 rotary cos/sin tables over `[text | ref | target]`.
+        // 1. Precompute exact FP64 rotary cos/sin tables over `[text | ref | target]` as persistent
+        //    fixed-VA GPU tensors so `StepGraph` VAs remain 100% invariant across all 6 steps.
         let (cos_f32, sin_f32) =
             build_h3_rope_tables(&layout.position_ids, dit.rope_freq_dim, dit.rope_theta);
         let half_rot = dit.rotary_dim() / 2;
         let rope = RopeTable::from_cos_sin(
-            ctx.from_host_f32(&cos_f32, [layout.total_tokens, half_rot])?,
-            ctx.from_host_f32(&sin_f32, [layout.total_tokens, half_rot])?,
+            ctx.from_host_f32(&cos_f32, [seq, half_rot])?,
+            ctx.from_host_f32(&sin_f32, [seq, half_rot])?,
             dit.rotary_dim(),
             RopeLayout::SplitHalf,
         )?;
 
-        // 2. Embed text once (`context_embedder -> token_refiner -> final_norm`), optional
-        //    noised reference rows once (`proj_in` FP32 -> BF16), and load FP32 PDD head bank
-        //    onto host under an explicit `with_pinned` guard, rewinding all temporary tensors
-        //    before entering the 6-step denoising loop.
-        let (text_emb, ref_emb, pdd_bank) = self.weights.pinned.with_pinned(&ctx, |pinned| {
-            let text_emb = ctx.scoped_out([text_tokens, hidden], DType::Bf16, |s, out| {
+        let ffn_row_bytes = (dit.ffn_dim as usize)
+            .saturating_mul(8)
+            .max(hidden.saturating_mul(8));
+        let ffn_chunk =
+            h3_image_recommended_ffn_chunk(self.engine.vram_budget_bytes(), ffn_row_bytes, seq);
+        let head_chunk = ffn_chunk.clamp(64, 4096).min(target_rows.max(1));
+
+        // 2. Allocate step-invariant persistent buffers ONCE before the loop:
+        //    - `text_emb` (`[text_tokens, hidden]` BF16)
+        //    - `ref_emb` (optional `[ref_rows, hidden]` BF16, projected once in strict FP32 on GPU)
+        //    - `target_x_gpu` (`[target_rows, patch_dim]` F32, resident on GPU across all 6 steps)
+        //    - `packed_hidden` (`[seq, hidden]` BF16, fixed VA for `StepGraph`)
+        //    - `temb_silu_buf` (`Full`) or `adaln_step_buf` (`AdalnPruned`), fixed VA for `StepGraph`
+        let mut text_emb = ctx.alloc_persistent([text_tokens, hidden], DType::Bf16)?;
+        let mut ref_emb = if ref_rows > 0 {
+            Some(ctx.alloc_persistent([ref_rows, hidden], DType::Bf16)?)
+        } else {
+            None
+        };
+        let target_x_gpu = ctx.from_host_f32(target_rows_f32, [target_rows, patch_dim])?;
+        let mut packed_hidden = ctx.alloc_persistent([seq, hidden], DType::Bf16)?;
+
+        let is_pruned = dit.modulation == MinimaxH3Modulation::AdalnPruned;
+        let expected_num_ts = if ref_rows > 0 { 2 } else { 1 };
+        let num_segs = if ref_rows > 0 { 3 } else { 2 };
+        let mut temb_silu_buf = if !is_pruned {
+            Some(ctx.alloc_persistent([expected_num_ts, dit.time_embed_dim as usize], DType::Bf16)?)
+        } else {
+            None
+        };
+        let mut adaln_step_buf = if is_pruned {
+            Some(ctx.alloc_persistent([dit.num_layers, num_segs, 6, hidden], DType::Bf16)?)
+        } else {
+            None
+        };
+
+        // Embed text once (`context_embedder -> token_refiner -> final_norm`), optional noised
+        // reference rows once (strict-FP32 GPU `proj_in` -> BF16), and pre-stage constant
+        // reference AdaLN rows (`t = 0.999`) for `AdalnPruned`.
+        self.weights.pinned.with_pinned(&ctx, |pinned| {
+            ctx.scope(|s| {
                 let text_raw = s.from_host_bf16(text_hidden_bf16, [text_tokens, text_dim])?;
                 let mut h = pinned.context_embedder.forward(s, &text_raw)?;
                 for rb in &pinned.refiner_blocks {
                     rb.forward_in_place(s, &mut h)?;
                 }
                 let normed = pinned.refiner_final_norm.forward(s, &h)?;
-                copy_into(s, &normed, out)
+                copy_into(s, &normed, &mut text_emb)
             })?;
 
-            let ref_emb = if ref_rows > 0 {
-                let r_emb = ctx.scoped_out([ref_rows, hidden], DType::Bf16, |s, out| {
+            if let Some(ref mut r_dst) = ref_emb {
+                let ref_chunk = ffn_chunk.clamp(64, 4096).min(ref_rows.max(1));
+                ctx.scope(|s| {
                     let ref_t = s.from_host_f32(reference_rows_f32, [ref_rows, patch_dim])?;
-                    let ref_h_f32 = fp32_linear_host(
-                        s,
-                        &ref_t,
-                        pinned.proj_in_w.as_tensor(),
-                        pinned.proj_in_b.as_tensor(),
-                    )?;
-                    let uploaded = s.from_host_f32_as_bf16(&ref_h_f32, [ref_rows, hidden])?;
-                    copy_into(s, &uploaded, out)
+                    s.chunked(ref_rows, ref_chunk, |cs, range| {
+                        let r_sub = ref_t.narrow(0, range.start, range.len())?;
+                        let r_h_f32 = pinned.proj_in.forward(cs, &r_sub)?;
+                        let r_h_bf16 = to_dtype(cs, &r_h_f32, DType::Bf16)?;
+                        let mut dst_sub = r_dst.narrow(0, range.start, range.len())?;
+                        copy_into(cs, &r_h_bf16, &mut dst_sub)
+                    })
                 })?;
-                Some(r_emb)
-            } else {
-                None
-            };
+            }
 
-            // Load FP32 PDD head bank once onto host inside a scratch scope so contiguous views rewind.
-            let pdd_bank = ctx.scope(|s| {
-                let mut head_pairs = Vec::with_capacity(pinned.pdd_heads.len());
-                for (w, b) in &pinned.pdd_heads {
-                    head_pairs.push((
-                        s.to_host_f32(&w.as_tensor().contiguous(s)?)?,
-                        s.to_host_f32(&b.as_tensor().contiguous(s)?)?,
-                    ));
+            if ref_rows > 0
+                && let (
+                    H3ImagePinnedModulation::AdalnPruned {
+                        layout: tbl_layout,
+                        block_tables,
+                        ..
+                    },
+                    Some(buf),
+                ) = (&pinned.modulation, adaln_step_buf.as_mut())
+            {
+                let ref_row = tbl_layout
+                    .lookup_block_row(H3_IMAGE_NOISE_AUG, H3_IMAGE_TAG)
+                    .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                for (blk_idx, tbl) in block_tables.iter().enumerate() {
+                    let mut dst_row = buf
+                        .narrow(0, blk_idx, 1)?
+                        .squeeze(0)?
+                        .narrow(0, 1, 1)?
+                        .squeeze(0)?;
+                    copy_adaln_row_into(&ctx, tbl, ref_row, &mut dst_row)?;
                 }
-                H3ImagePddHeads::from_per_step_weights(patch_dim, hidden, head_pairs)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))
-            })?;
-            Ok((text_emb, ref_emb, pdd_bank))
+            }
+            Ok(())
         })?;
 
         let pre_loop_cursor = ctx.scratch().cursor();
         ctx.scratch().reset_high_water();
         self.last_step_high_waters.clear();
 
-        let mut target_x = target_rows_f32.to_vec();
+        // Scoped per-call StepGraph: bound strictly to this call's persistent buffers (preventing
+        // cross-call stale-VA UAF on CUDA) and disabled on CPU (preventing silent block skips).
+        // Declared immediately before `compute_sync_guard` so LIFO drop drains the CUDA compute
+        // stream BEFORE `step_graph` and persistent buffers drop even on early `?` error returns.
+        let mut step_graph = StepGraph::new(self.graphs_enabled && ctx.engine().is_cuda());
+        let mut compute_sync_guard = ComputeSyncGuard::new(Arc::clone(ctx.engine()));
+        let arena_id = ctx.scratch().arena_id() as usize;
+
         let mut step_ms = Vec::with_capacity(H3_IMAGE_STEPS);
         let step_timesteps = h3_image_timesteps();
-        let ffn_row_bytes = (dit.ffn_dim as usize)
-            .saturating_mul(8)
-            .max(hidden.saturating_mul(8));
 
         // 3. Exact 6-step PDD flow-matching denoising loop.
-        //    Every step runs inside `ctx.scope_mut` and every block's attention + chunked FFN runs
-        //    inside nested lexical scopes so the scratch cursor returns to `pre_loop_cursor` after
-        //    every step (constant bounded VRAM across all 6 steps and all 50 blocks).
+        //    Every step runs inside `ctx.scope_mut` and every block runs inside `StepGraph` +
+        //    nested lexical scopes so the scratch cursor returns to `pre_loop_cursor` after every
+        //    step (constant bounded VRAM across all 6 steps and all 50 blocks).
         for (step_idx, &sigma) in H3_IMAGE_SIGMAS.iter().enumerate().take(H3_IMAGE_STEPS) {
             if cb.cancel_token().load(Ordering::Acquire) {
-                return Ok((target_x, step_ms));
+                break;
             }
             let step_t0 = Instant::now();
             let step_plan = h3_image_step_timesteps(layout, step_idx)
                 .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
-            let text_len = text_tokens;
-            let ref_start = text_len;
-            let target_start = text_len + ref_rows;
-            let seq = layout.total_tokens;
             let target_t_slot = step_plan.timestep_indices[target_start];
             let text_t_slot = step_plan.timestep_indices[0];
-            let t_step = step_timesteps[step_idx];
-            let t_ref = if ref_rows > 0 {
-                Some(step_plan.unique_timesteps[step_plan.timestep_indices[ref_start]])
+            let ref_t_slot = if ref_rows > 0 {
+                Some(step_plan.timestep_indices[ref_start])
             } else {
                 None
             };
+            let t_step = step_timesteps[step_idx];
             let num_ts = step_plan.unique_timesteps.len();
+            if !is_pruned && num_ts != expected_num_ts {
+                return Err(strassen::Error::Schedule(format!(
+                    "minimax-h3-image step {step_idx} expected {expected_num_ts} unique timesteps, got {num_ts}"
+                )));
+            }
 
-            let pred_f32_opt: Option<Vec<f32>> = ctx.scope_mut(|step_ctx| {
-                // Compute timestep embedding (`Full`) or pre-resolve exact AdaLN table row indices
-                // (`AdalnPruned`), and embed current target image latents through FP32 `proj_in`.
-                let (temb_silu, table_rows, target_emb) =
-                    self.weights.pinned.with_pinned(step_ctx, |pinned| {
-                        let (temb_silu, table_rows) = match &pinned.modulation {
-                            H3ImagePinnedModulation::Full(full) => {
-                                let temb = step_ctx.scoped_out(
-                                    [num_ts, dit.time_embed_dim as usize],
-                                    DType::Bf16,
-                                    |s, out| {
-                                        let mut sin_all = Vec::with_capacity(num_ts * freq_dim);
-                                        for &tv in &step_plan.unique_timesteps {
-                                            sin_all.extend_from_slice(&timestep_sinusoidal_f32(
-                                                tv, freq_dim,
-                                            ));
-                                        }
-                                        let t_sin = s.from_host_f32(&sin_all, [num_ts, freq_dim])?;
-                                        let t1_f32 = fp32_linear_host(
-                                            s,
-                                            &t_sin,
-                                            full.time_linear_1_w.as_tensor(),
-                                            full.time_linear_1_b.as_tensor(),
-                                        )?;
-                                        let t1_silu: Vec<f32> = t1_f32
-                                            .into_iter()
-                                            .map(|v| v / (1.0 + (-v).exp()))
-                                            .collect();
-                                        let t1_t = s.from_host_f32(
-                                            &t1_silu,
-                                            [num_ts, dit.time_embed_hidden_dim as usize],
-                                        )?;
-                                        let t2_f32 = fp32_linear_host(
-                                            s,
-                                            &t1_t,
-                                            full.time_linear_2_w.as_tensor(),
-                                            full.time_linear_2_b.as_tensor(),
-                                        )?;
-                                        let t2_silu_f32: Vec<f32> = t2_f32
-                                            .iter()
-                                            .map(|&v| v / (1.0 + (-v).exp()))
-                                            .collect();
-                                        let uploaded = s.from_host_f32_as_bf16(
-                                            &t2_silu_f32,
-                                            [num_ts, dit.time_embed_dim as usize],
-                                        )?;
-                                        copy_into(s, &uploaded, out)
-                                    },
-                                )?;
-                                (Some(temb), None)
-                            }
-                            H3ImagePinnedModulation::AdalnPruned { layout: tbl, .. } => {
-                                let txt_row = tbl
-                                    .lookup_block_row(t_step, H3_IMAGE_TEXT_TAG)
-                                    .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
-                                let tgt_row = tbl
-                                    .lookup_block_row(t_step, H3_IMAGE_TAG)
-                                    .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
-                                let ref_row = match t_ref {
-                                    Some(tr) => Some(
-                                        tbl.lookup_block_row(tr, H3_IMAGE_TAG)
-                                            .map_err(|e| strassen::Error::Schedule(e.to_string()))?,
-                                    ),
-                                    None => None,
-                                };
-                                let out_row = tbl
-                                    .lookup_timestep_row(t_step)
-                                    .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
-                                (None, Some((txt_row, ref_row, tgt_row, out_row)))
-                            }
-                        };
+            let geom_hash = geometry_hash(&[
+                arena_id,
+                seq,
+                text_len,
+                ref_rows,
+                target_rows,
+                hidden,
+                ffn_chunk,
+                num_ts,
+                text_t_slot,
+                ref_t_slot.unwrap_or(usize::MAX),
+                target_t_slot,
+                usize::from(is_pruned),
+            ]);
 
-                        let target_emb = step_ctx.scoped_out(
-                            [target_rows, hidden],
-                            DType::Bf16,
-                            |s, out| {
-                                let target_t = s.from_host_f32(&target_x, [target_rows, patch_dim])?;
-                                let target_h_f32 = fp32_linear_host(
-                                    s,
-                                    &target_t,
-                                    pinned.proj_in_w.as_tensor(),
-                                    pinned.proj_in_b.as_tensor(),
-                                )?;
-                                let uploaded =
-                                    s.from_host_f32_as_bf16(&target_h_f32, [target_rows, hidden])?;
-                                copy_into(s, &uploaded, out)
-                            },
-                        )?;
-                        Ok((temb_silu, table_rows, target_emb))
+            let step_completed: bool = ctx.scope_mut(|step_ctx| {
+                // Phase A: Refresh persistent `packed_hidden` (`[text | ref? | proj_in(target)]`)
+                // and step modulation buffers (`temb_silu_buf` or `adaln_step_buf`) outside
+                // `StepGraph` so all block VAs remain 100% step-invariant.
+                let out_row_opt = self.weights.pinned.with_pinned(step_ctx, |pinned| {
+                    let mut txt_dst = packed_hidden.narrow(0, 0, text_len)?;
+                    copy_into(step_ctx, &text_emb, &mut txt_dst)?;
+                    if let Some(ref re) = ref_emb {
+                        let mut ref_dst = packed_hidden.narrow(0, ref_start, ref_rows)?;
+                        copy_into(step_ctx, re, &mut ref_dst)?;
+                    }
+                    // Strict-FP32 GPU `proj_in` on persistent `target_x_gpu` -> BF16 into `packed_hidden`.
+                    step_ctx.chunked(target_rows, head_chunk, |cs, range| {
+                        let tgt_sub = target_x_gpu.narrow(0, range.start, range.len())?;
+                        let tgt_h_f32 = pinned.proj_in.forward(cs, &tgt_sub)?;
+                        let tgt_h_bf16 = to_dtype(cs, &tgt_h_f32, DType::Bf16)?;
+                        let mut dst_sub =
+                            packed_hidden.narrow(0, target_start + range.start, range.len())?;
+                        copy_into(cs, &tgt_h_bf16, &mut dst_sub)
                     })?;
 
-                let mut packed_hidden = if let Some(ref re) = ref_emb {
-                    cat(step_ctx, &[&text_emb, re, &target_emb], 0)?
-                } else {
-                    cat(step_ctx, &[&text_emb, &target_emb], 0)?
-                };
-                let ffn_chunk = step_ctx
-                    .recommended_chunk_rows(ffn_row_bytes)
-                    .clamp(64, 1024)
-                    .min(seq.max(1));
-
-                // Stream through all DiT blocks via `StreamedBlocks::for_each`, scoping every
-                // block and separating attention and chunked-FFN scratch lifetimes!
-                self.weights.blocks.for_each(step_ctx, None, |s, _blk_idx, blk| {
-                    if cb.cancel_token().load(Ordering::Acquire) {
-                        return Ok(());
-                    }
-                    s.scope(|bs| {
-                        let (txt_mod, ref_mod, tgt_mod): (
-                            [Tensor; 6],
-                            Option<[Tensor; 6]>,
-                            [Tensor; 6],
-                        ) = match (&blk.adaln, temb_silu.as_ref(), table_rows) {
-                            (H3ImageBlockAdaln::Linear(lin), Some(temb), _) => {
-                                let mod_all = lin.forward(bs, temb)?;
-                                let mod_4d =
-                                    mod_all.view([num_ts, H3_MODALITY_NUM as usize, 6, hidden])?;
-                                let extract6 =
-                                    |t_slot: usize, tag: u8| -> strassen::Result<[Tensor; 6]> {
-                                        let base = mod_4d
-                                            .narrow(0, t_slot, 1)?
-                                            .squeeze(0)?
-                                            .narrow(0, usize::from(tag), 1)?
-                                            .squeeze(0)?;
-                                        let mut v = Vec::with_capacity(6);
-                                        for slot in 0..6 {
-                                            v.push(base.narrow(0, slot, 1)?.squeeze(0)?);
-                                        }
-                                        v.try_into().map_err(|_| {
-                                            strassen::Error::Config(
-                                                "expected 6 AdaLN modulation slots".into(),
-                                            )
-                                        })
-                                    };
-                                let tm = extract6(text_t_slot, H3_IMAGE_TEXT_TAG)?;
-                                let rm = if ref_rows > 0 {
-                                    Some(extract6(
-                                        step_plan.timestep_indices[ref_start],
-                                        H3_IMAGE_TAG,
-                                    )?)
-                                } else {
-                                    None
-                                };
-                                let gm = extract6(target_t_slot, H3_IMAGE_TAG)?;
-                                (tm, rm, gm)
-                            }
-                            (
-                                H3ImageBlockAdaln::Table(tbl),
-                                _,
-                                Some((txt_row, ref_row, tgt_row, _out_row)),
-                            ) => {
-                                let lookup6 = |row_idx: usize| -> strassen::Result<[Tensor; 6]> {
-                                    tbl.lookup(bs, row_idx)?.try_into().map_err(|_| {
-                                        strassen::Error::Config(
-                                            "AdalnPruned block table expected 6 chunks".into(),
-                                        )
-                                    })
-                                };
-                                let tm = lookup6(txt_row)?;
-                                let rm = match ref_row {
-                                    Some(rr) => Some(lookup6(rr)?),
-                                    None => None,
-                                };
-                                let gm = lookup6(tgt_row)?;
-                                (tm, rm, gm)
-                            }
-                            _ => {
-                                return Err(strassen::Error::Config(
-                                    "MinimaxH3ImageWeights modulation mismatch between pinned and block layers"
-                                        .into(),
-                                ));
-                            }
-                        };
-
-                        let mut segs: Vec<(Range<usize>, &[Tensor; 6])> = Vec::with_capacity(3);
-                        segs.push((0..text_len, &txt_mod));
-                        if let Some(ref rm) = ref_mod {
-                            segs.push((ref_start..target_start, rm));
+                    match &pinned.modulation {
+                        H3ImagePinnedModulation::Full(full) => {
+                            let temb_dst = temb_silu_buf.as_mut().expect("Full temb_silu_buf");
+                            step_ctx.scope(|s| {
+                                let mut sin_all = Vec::with_capacity(num_ts * freq_dim);
+                                for &tv in &step_plan.unique_timesteps {
+                                    sin_all.extend_from_slice(&timestep_sinusoidal_f32(
+                                        tv, freq_dim,
+                                    ));
+                                }
+                                let t_sin = s.from_host_f32(&sin_all, [num_ts, freq_dim])?;
+                                let t1 = silu(s, &full.time_linear_1.forward(s, &t_sin)?)?;
+                                let t2 = silu(s, &full.time_linear_2.forward(s, &t1)?)?;
+                                let t2_bf16 = to_dtype(s, &t2, DType::Bf16)?;
+                                copy_into(s, &t2_bf16, temb_dst)
+                            })?;
+                            Ok(None)
                         }
-                        segs.push((target_start..seq, &tgt_mod));
+                        H3ImagePinnedModulation::AdalnPruned {
+                            layout: tbl_layout,
+                            block_tables,
+                            ..
+                        } => {
+                            let txt_row = tbl_layout
+                                .lookup_block_row(t_step, H3_IMAGE_TEXT_TAG)
+                                .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                            let tgt_row = tbl_layout
+                                .lookup_block_row(t_step, H3_IMAGE_TAG)
+                                .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                            let out_row = tbl_layout
+                                .lookup_timestep_row(t_step)
+                                .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                            let buf = adaln_step_buf
+                                .as_mut()
+                                .expect("AdalnPruned adaln_step_buf");
+                            let tgt_seg_idx = if ref_rows > 0 { 2 } else { 1 };
+                            for (blk_idx, tbl) in block_tables.iter().enumerate() {
+                                let blk_view = buf.narrow(0, blk_idx, 1)?.squeeze(0)?;
+                                let mut dst_txt = blk_view.narrow(0, 0, 1)?.squeeze(0)?;
+                                copy_adaln_row_into(step_ctx, tbl, txt_row, &mut dst_txt)?;
+                                let mut dst_tgt = blk_view.narrow(0, tgt_seg_idx, 1)?.squeeze(0)?;
+                                copy_adaln_row_into(step_ctx, tbl, tgt_row, &mut dst_tgt)?;
+                            }
+                            Ok(Some(out_row))
+                        }
+                    }
+                })?;
 
-                        // Sublayer 1: Pre-attention GPU RMSNorm+AdaLN -> QKV -> RoPE -> SDPA -> to_out -> residual.
-                        // Scoped so Q/K/V/attn_out rewind BEFORE FFN starts!
-                        bs.scope(|as_ctx| {
-                            let h_attn_in = h3_image_norm_adaln_range(
-                                as_ctx,
-                                &packed_hidden,
-                                &blk.norm1,
-                                &segs,
-                                0..seq,
-                                0,
-                                1,
-                            )?;
-                            let q = blk.to_q.forward(as_ctx, &h_attn_in)?;
-                            let k = blk.to_k.forward(as_ctx, &h_attn_in)?;
-                            let v = blk.to_v.forward(as_ctx, &h_attn_in)?;
-                            let mut q4 = q.view([1, seq, heads, hd])?;
-                            let mut k4 = k.view([1, seq, heads, hd])?;
-                            rope.apply_qk_in_place(
-                                as_ctx,
-                                &mut q4,
-                                &mut k4,
-                                Some(&blk.norm_q),
-                                Some(&blk.norm_k),
-                            )?;
-                            let v4 = v.view([1, seq, heads, hd])?;
-                            let attn_out =
-                                blk.attn.forward(as_ctx, &q4, &k4, &v4, AttnSpec::new())?;
-                            let attn_proj = blk
-                                .to_out
-                                .forward(as_ctx, &attn_out.view([seq, heads * hd])?)?;
-                            h3_image_gate_residual_range(
-                                as_ctx,
-                                &mut packed_hidden,
-                                &attn_proj,
-                                &segs,
-                                0..seq,
-                                2,
-                            )
+                // Phase B: Stream through all DiT blocks via `StreamedBlocks::for_each_with_geometry`
+                // with `StepGraph` capture/replay (Step 0 warmup -> Step 1 capture -> Steps 2..5 replay).
+                let temb_ref = temb_silu_buf.as_ref();
+                let adaln_ref = adaln_step_buf.as_ref();
+                match self.weights.blocks.for_each_with_geometry(
+                    step_ctx,
+                    geom_hash,
+                    Some(&mut step_graph),
+                    |s, blk_idx, blk| {
+                        let blk_mod = match adaln_ref {
+                            Some(buf) => Some(buf.narrow(0, blk_idx, 1)?.squeeze(0)?),
+                            None => None,
+                        };
+                        blk.forward_in_place(
+                            s,
+                            &mut packed_hidden,
+                            &rope,
+                            temb_ref,
+                            blk_mod.as_ref(),
+                            text_len,
+                            ref_rows,
+                            seq,
+                            text_t_slot,
+                            ref_t_slot,
+                            target_t_slot,
+                            num_ts,
+                            ffn_chunk,
+                        )
+                    },
+                ) {
+                    Ok(()) => {}
+                    Err(_) if cb.cancel_token().load(Ordering::Acquire) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+
+                if cb.cancel_token().load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+
+                // Phase C: Final `norm_out` (GPU-native RMSNorm+AdaLN) + strict-FP32 GPU
+                // `pdd_proj_out.{step_idx}` + GPU FP32 Euler update in-place on `target_x_gpu`.
+                self.weights.pinned.with_pinned(step_ctx, |pinned| {
+                    step_ctx.scope(|out_ctx| {
+                        let (out_shift, out_scale) =
+                            match (&pinned.modulation, temb_silu_buf.as_ref(), out_row_opt) {
+                                (H3ImagePinnedModulation::Full(full), Some(temb), _) => {
+                                    let norm_out_mod = full
+                                        .norm_out_linear
+                                        .forward(out_ctx, &temb.narrow(0, target_t_slot, 1)?)?
+                                        .squeeze(0)?;
+                                    (
+                                        norm_out_mod.narrow(0, 0, hidden)?,
+                                        norm_out_mod.narrow(0, hidden, hidden)?,
+                                    )
+                                }
+                                (
+                                    H3ImagePinnedModulation::AdalnPruned { norm_out_table, .. },
+                                    _,
+                                    Some(out_row),
+                                ) => {
+                                    let mut chunks = norm_out_table.lookup(out_ctx, out_row)?;
+                                    if chunks.len() != 2 {
+                                        return Err(strassen::Error::Config(format!(
+                                            "AdalnPruned norm_out.table expected 2 chunks, got {}",
+                                            chunks.len()
+                                        )));
+                                    }
+                                    let scale = chunks.pop().expect("scale chunk");
+                                    let shift = chunks.pop().expect("shift chunk");
+                                    (shift, scale)
+                                }
+                                _ => {
+                                    return Err(strassen::Error::Config(
+                                        "MinimaxH3ImageWeights norm_out modulation mismatch".into(),
+                                    ));
+                                }
+                            };
+
+                        let pdd_head = pinned.pdd_heads.get(step_idx).ok_or_else(|| {
+                            strassen::Error::Schedule(format!(
+                                "minimax-h3-image missing pdd_proj_out.{step_idx} head"
+                            ))
                         })?;
 
-                        // Sublayer 2: Chunked Pre-FFN GPU RMSNorm+AdaLN -> SwiGLU FFN -> residual.
-                        // Chunking keeps peak `[chunk, 2 * ffn_dim]` scratch O(chunk) even at 16 MP!
-                        bs.chunked(seq, ffn_chunk, |cs, range| {
-                            let h_ffn_in = h3_image_norm_adaln_range(
+                        out_ctx.chunked(target_rows, head_chunk, |cs, range| {
+                            let tgt_h_sub =
+                                packed_hidden.narrow(0, target_start + range.start, range.len())?;
+                            let tgt_normed = pinned.norm_out_norm.forward_adaln(
                                 cs,
-                                &packed_hidden,
-                                &blk.norm2,
-                                &segs,
-                                range.clone(),
-                                3,
-                                4,
+                                &tgt_h_sub,
+                                &out_shift,
+                                &out_scale,
                             )?;
-                            let ffn_out = blk.ff_out.forward(
-                                cs,
-                                &swiglu(cs, &blk.ff_in.forward(cs, &h_ffn_in)?, false)?,
-                            )?;
-                            h3_image_gate_residual_range(
-                                cs,
-                                &mut packed_hidden,
-                                &ffn_out,
-                                &segs,
-                                range,
-                                5,
-                            )
+                            let tgt_normed_f32 = to_dtype(cs, &tgt_normed, DType::F32)?;
+                            let pred_f32 = pdd_head.forward(cs, &tgt_normed_f32)?;
+                            let mut tgt_x_sub = target_x_gpu.narrow(0, range.start, range.len())?;
+                            h3_image_euler_step_f32_in_place(cs, &mut tgt_x_sub, &pred_f32, step_idx)
+                                .map_err(|e| strassen::Error::Schedule(e.to_string()))
                         })
                     })
                 })?;
 
-                if cb.cancel_token().load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-
-                // 4. Final `norm_out` (GPU-native RMSNorm+AdaLN) + strict-FP32 `pdd_proj_out.{step_idx}`.
-                let tgt_hidden = packed_hidden.narrow(0, target_start, target_rows)?;
-                let tgt_normed = self.weights.pinned.with_pinned(step_ctx, |pinned| {
-                    let (out_shift, out_scale) =
-                        match (&pinned.modulation, temb_silu.as_ref(), table_rows) {
-                            (H3ImagePinnedModulation::Full(full), Some(temb), _) => {
-                                let norm_out_mod = full
-                                    .norm_out_linear
-                                    .forward(step_ctx, &temb.narrow(0, target_t_slot, 1)?)?
-                                    .squeeze(0)?;
-                                (
-                                    norm_out_mod.narrow(0, 0, hidden)?,
-                                    norm_out_mod.narrow(0, hidden, hidden)?,
-                                )
-                            }
-                            (
-                                H3ImagePinnedModulation::AdalnPruned { norm_out_table, .. },
-                                _,
-                                Some((_, _, _, out_row)),
-                            ) => {
-                                let mut chunks = norm_out_table.lookup(step_ctx, out_row)?;
-                                if chunks.len() != 2 {
-                                    return Err(strassen::Error::Config(format!(
-                                        "AdalnPruned norm_out.table expected 2 chunks, got {}",
-                                        chunks.len()
-                                    )));
-                                }
-                                let scale = chunks.pop().expect("scale chunk");
-                                let shift = chunks.pop().expect("shift chunk");
-                                (shift, scale)
-                            }
-                            _ => {
-                                return Err(strassen::Error::Config(
-                                    "MinimaxH3ImageWeights norm_out modulation mismatch".into(),
-                                ));
-                            }
-                        };
-                    pinned
-                        .norm_out_norm
-                        .forward_adaln(step_ctx, &tgt_hidden, &out_shift, &out_scale)
-                })?;
-                let tgt_normed_f32 = to_dtype(step_ctx, &tgt_normed, DType::F32)?;
-                let pred_t = pdd_bank
-                    .project_step_tensor(step_ctx, step_idx, &tgt_normed_f32)
-                    .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-                let pred_f32 = step_ctx.to_host_f32(&pred_t.contiguous(step_ctx)?)?;
-                Ok(Some(pred_f32))
+                Ok(true)
             })?;
 
             // Every per-step and per-block allocation MUST have rewound back to `pre_loop_cursor`!
             debug_assert_eq!(ctx.scratch().cursor(), pre_loop_cursor);
             self.last_step_high_waters.push(ctx.scratch().high_water_bytes());
 
-            let Some(pred_f32) = pred_f32_opt else {
-                return Ok((target_x, step_ms));
-            };
-            h3_image_euler_step_f32(&mut target_x, &pred_f32, step_idx)
-                .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+            if !step_completed {
+                break;
+            }
 
             let ms = step_t0.elapsed().as_secs_f64() * 1000.0;
             step_ms.push(ms);
             cb.on_progress(step_idx + 1, H3_IMAGE_STEPS, sigma);
         }
 
+        self.last_graph_stats = step_graph.stats();
+        // Drain the CUDA compute stream BEFORE `step_graph` and persistent buffers drop so no
+        // in-flight `cuGraphLaunch` can race with buffer teardown or graph slot reuse.
+        compute_sync_guard.sync_now()?;
+
+        let target_x = ctx.to_host_f32(&target_x_gpu)?;
         Ok((target_x, step_ms))
     }
 }
@@ -2585,6 +2826,299 @@ mod tests {
                 max_diff > 1e-2,
                 "learned RMSNorm weight {norm_key:?} must materially affect denoise_6step output (max_diff={max_diff})"
             );
+        }
+    }
+
+    #[test]
+    fn h3_image_gpu_heads_proj_in_and_euler_match_cpu_reference() {
+        use strassen::kernels::SmArch;
+
+        let engine = Engine::cpu(SmArch::Sm90);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+
+        // 1. Strict-FP32 `Linear` (`proj_in` & `pdd_proj_out.{0..5}`) matches scalar FP64 CPU reference.
+        let encode_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        let cpu_linear_ref =
+            |x: &[f32], w: &[f32], b: &[f32], rows: usize, in_d: usize, out_d: usize| -> Vec<f32> {
+                let mut y = vec![0.0f32; rows * out_d];
+                for r in 0..rows {
+                    for o in 0..out_d {
+                        let mut acc = f64::from(b[o]);
+                        for k in 0..in_d {
+                            acc += f64::from(x[r * in_d + k]) * f64::from(w[o * in_d + k]);
+                        }
+                        y[r * out_d + o] = acc as f32;
+                    }
+                }
+                y
+            };
+
+        let (rows, patch_dim, hidden) = (13usize, 96usize, 48usize);
+        let proj_in_w: Vec<f32> = (0..hidden * patch_dim)
+            .map(|i| (((i * 17 + 5) % 97) as f32 - 48.0) * 0.01)
+            .collect();
+        let proj_in_b: Vec<f32> = (0..hidden)
+            .map(|i| (((i * 7 + 1) % 31) as f32 - 15.0) * 0.02)
+            .collect();
+        let mut head_weights = Vec::new();
+        let mut map = BTreeMap::new();
+        map.insert(
+            "proj_in.weight".into(),
+            (
+                encode_f32(&proj_in_w),
+                strassen::v1::tensor::DimVec::from_slice(&[hidden, patch_dim]).unwrap(),
+                DType::F32,
+            ),
+        );
+        map.insert(
+            "proj_in.bias".into(),
+            (
+                encode_f32(&proj_in_b),
+                strassen::v1::tensor::DimVec::from_slice(&[hidden]).unwrap(),
+                DType::F32,
+            ),
+        );
+        for s in 0..H3_IMAGE_STEPS {
+            let w: Vec<f32> = (0..patch_dim * hidden)
+                .map(|i| (((i * 23 + s * 13 + 3) % 89) as f32 - 44.0) * 0.012)
+                .collect();
+            let b: Vec<f32> = (0..patch_dim)
+                .map(|i| (((i * 11 + s * 5 + 2) % 41) as f32 - 20.0) * 0.025)
+                .collect();
+            map.insert(
+                format!("pdd_proj_out.{s}.weight"),
+                (
+                    encode_f32(&w),
+                    strassen::v1::tensor::DimVec::from_slice(&[patch_dim, hidden]).unwrap(),
+                    DType::F32,
+                ),
+            );
+            map.insert(
+                format!("pdd_proj_out.{s}.bias"),
+                (
+                    encode_f32(&b),
+                    strassen::v1::tensor::DimVec::from_slice(&[patch_dim]).unwrap(),
+                    DType::F32,
+                ),
+            );
+            head_weights.push((w, b));
+        }
+
+        let loader = WeightLoader::from_host_bytes_on_engine(Arc::clone(&engine), map).unwrap();
+        let pinned = loader
+            .pinned_group("test_h3_img_fp32_heads", |g| {
+                let proj_in = load_linear_f32(g, "proj_in", patch_dim, hidden)?;
+                let mut heads = Vec::with_capacity(H3_IMAGE_STEPS);
+                for s in 0..H3_IMAGE_STEPS {
+                    heads.push(load_linear_f32(
+                        g,
+                        &format!("pdd_proj_out.{s}"),
+                        hidden,
+                        patch_dim,
+                    )?);
+                }
+                Ok((proj_in, heads))
+            })
+            .unwrap();
+
+        let x_in: Vec<f32> = (0..rows * patch_dim)
+            .map(|i| (((i * 29 + 7) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        let x_in_t = ctx.from_host_f32(&x_in, [rows, patch_dim]).unwrap();
+        let ref_proj_in = cpu_linear_ref(&x_in, &proj_in_w, &proj_in_b, rows, patch_dim, hidden);
+
+        let h_in_t = pinned
+            .with_pinned(&ctx, |(proj_in, _)| proj_in.forward(&ctx, &x_in_t))
+            .unwrap();
+        assert_eq!(h_in_t.dtype(), DType::F32);
+        let h_in_got = ctx.to_host_f32(&h_in_t).unwrap();
+        let max_in_diff = ref_proj_in
+            .iter()
+            .zip(h_in_got.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_in_diff < 1e-5,
+            "strict-FP32 proj_in max_diff={max_in_diff} >= 1e-5"
+        );
+
+        let pdd_cpu_bank =
+            H3ImagePddHeads::from_per_step_weights(patch_dim, hidden, head_weights).unwrap();
+        let mut x_cpu_euler = x_in.clone();
+        let mut x_gpu_euler = ctx.from_host_f32(&x_in, [rows, patch_dim]).unwrap();
+
+        for step in 0..H3_IMAGE_STEPS {
+            let ref_pred = pdd_cpu_bank.project_step_f32(step, &h_in_got, rows).unwrap();
+            let pred_t = pinned
+                .with_pinned(&ctx, |(_, heads)| heads[step].forward(&ctx, &h_in_t))
+                .unwrap();
+            assert_eq!(pred_t.dtype(), DType::F32);
+            let pred_got = ctx.to_host_f32(&pred_t).unwrap();
+            let max_head_diff = ref_pred
+                .iter()
+                .zip(pred_got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_head_diff < 1e-5,
+                "step {step} strict-FP32 pdd_proj_out max_diff={max_head_diff} >= 1e-5"
+            );
+
+            h3_image_euler_step_f32(&mut x_cpu_euler, &ref_pred, step).unwrap();
+            h3_image_euler_step_f32_in_place(&ctx, &mut x_gpu_euler, &pred_t, step).unwrap();
+            let x_gpu_host = ctx.to_host_f32(&x_gpu_euler).unwrap();
+            let max_euler_diff = x_cpu_euler
+                .iter()
+                .zip(x_gpu_host.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_euler_diff < 1e-4,
+                "step {step} cumulative FP32 Euler max_diff={max_euler_diff} >= 1e-4"
+            );
+        }
+    }
+
+    #[test]
+    fn h3_image_step_graph_capture_and_ffn_chunk_policy() {
+        use strassen::kernels::SmArch;
+        use strassen::model::NoopCallbacks;
+
+        // 1. Verify `ffn_chunk >= 4096` (full seq when `<= 4096` on standard/large GPUs,
+        //    8192 on >= 48 GiB GPUs for 16 MP, 4096 on 24 GiB GPUs, bounded on 6 GiB GPUs).
+        let ffn_row_bytes = 14_336usize * 8;
+        let h100_vram = 80 * (1u64 << 30);
+        let rtx24_vram = 24 * (1u64 << 30);
+        let low6_vram = 6 * (1u64 << 30);
+        assert_eq!(h3_image_recommended_ffn_chunk(h100_vram, ffn_row_bytes, 4096), 4096);
+        assert_eq!(h3_image_recommended_ffn_chunk(h100_vram, ffn_row_bytes, 4352), 4352);
+        assert_eq!(h3_image_recommended_ffn_chunk(h100_vram, ffn_row_bytes, 16_500), 8192);
+        assert_eq!(h3_image_recommended_ffn_chunk(rtx24_vram, ffn_row_bytes, 4096), 4096);
+        assert_eq!(h3_image_recommended_ffn_chunk(rtx24_vram, ffn_row_bytes, 16_500), 4096);
+        let chunk_6g = h3_image_recommended_ffn_chunk(low6_vram, ffn_row_bytes, 16_500);
+        assert!((64..=4096).contains(&chunk_6g));
+
+        // 2. Verify StepGraph Warmup -> Capture -> Replay passes all capture-mode guards
+        //    (frozen scratch, zero host transfers, exact cursor alignment) on BOTH
+        //    `AdalnPruned` and `Full` checkpoints!
+        let engine = Engine::cpu(SmArch::Sm90);
+        for modulation in [MinimaxH3Modulation::AdalnPruned, MinimaxH3Modulation::Full] {
+            let mut cfg = MinimaxH3ImageConfig::canonical();
+            cfg.dit.variant = crate::MinimaxH3Variant::Custom;
+            cfg.dit.modulation = modulation;
+            cfg.dit.hidden_size = 32;
+            cfg.dit.num_attention_heads = 2;
+            cfg.dit.attention_head_dim = 16;
+            cfg.dit.ffn_dim = 64;
+            cfg.dit.num_layers = 2;
+            cfg.dit.num_refiner_layers = 1;
+            cfg.dit.in_channels = 24;
+            cfg.dit.audio_in_channels = 0;
+            cfg.dit.text_dim = 32;
+            cfg.dit.rope_freq_dim = 2;
+            cfg.dit.time_embed_hidden_dim = 32;
+            cfg.dit.time_embed_dim = 32;
+            cfg.adaln_table_layout = if modulation == MinimaxH3Modulation::AdalnPruned {
+                Some(h3_image_adaln_table_layout().unwrap())
+            } else {
+                None
+            };
+
+            // Full 6-step denoise works end-to-end for both `AdalnPruned` and `Full`.
+            let mut pipe = MinimaxH3ImagePipeline::synthetic(
+                Arc::clone(&engine),
+                cfg.clone(),
+                QuantLane::Bf16,
+                55,
+            )
+            .unwrap()
+            .with_scratch_bytes(4 * 1024 * 1024);
+            let packed = build_h3_image_packed_layout(&[1, 1], &[(2, 2)], 2, 2).unwrap();
+            let text_bf16 = vec![0u8; 2 * 32 * 2];
+            let ref_rows = vec![0.1f32; 96];
+            let target_rows = vec![0.2f32; 96];
+            let mut cb = NoopCallbacks::new();
+            let (out, ms) = pipe
+                .denoise_6step(
+                    &packed,
+                    &text_bf16,
+                    &ref_rows,
+                    &target_rows,
+                    QuantPolicy::auto(),
+                    AttentionPolicy::auto(),
+                    &mut cb,
+                )
+                .unwrap();
+            assert_eq!(ms.len(), H3_IMAGE_STEPS);
+            assert!(out.iter().all(|v| v.is_finite()));
+
+            // Directly exercise `StepGraph::new(true)` Warmup -> Capture -> Replay over `blocks`.
+            let mut ctx =
+                StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+            let seq = packed.total_tokens;
+            let (cos_f32, sin_f32) = build_h3_rope_tables(
+                &packed.position_ids,
+                cfg.dit.rope_freq_dim,
+                cfg.dit.rope_theta,
+            );
+            let half_rot = cfg.dit.rotary_dim() / 2;
+            let rope = RopeTable::from_cos_sin(
+                ctx.from_host_f32(&cos_f32, [seq, half_rot]).unwrap(),
+                ctx.from_host_f32(&sin_f32, [seq, half_rot]).unwrap(),
+                cfg.dit.rotary_dim(),
+                RopeLayout::SplitHalf,
+            )
+            .unwrap();
+            let mut packed_hidden = ctx.alloc_persistent([seq, 32], DType::Bf16).unwrap();
+            let temb_buf = if modulation == MinimaxH3Modulation::Full {
+                Some(ctx.alloc_persistent([2, 32], DType::Bf16).unwrap())
+            } else {
+                None
+            };
+            let adaln_buf = if modulation == MinimaxH3Modulation::AdalnPruned {
+                Some(ctx.alloc_persistent([2, 3, 6, 32], DType::Bf16).unwrap())
+            } else {
+                None
+            };
+            let mut graph = StepGraph::new(true);
+            let geom = geometry_hash(&[ctx.scratch().arena_id() as usize, seq, 32]);
+            for _step in 0..3 {
+                pipe.weights
+                    .blocks
+                    .for_each_with_geometry(&mut ctx, geom, Some(&mut graph), |s, blk_idx, blk| {
+                        let blk_mod = match adaln_buf.as_ref() {
+                            Some(buf) => Some(buf.narrow(0, blk_idx, 1)?.squeeze(0)?),
+                            None => None,
+                        };
+                        blk.forward_in_place(
+                            s,
+                            &mut packed_hidden,
+                            &rope,
+                            temb_buf.as_ref(),
+                            blk_mod.as_ref(),
+                            2,
+                            1,
+                            seq,
+                            0,
+                            Some(1),
+                            0,
+                            2,
+                            seq,
+                        )
+                    })
+                    .unwrap();
+            }
+            let stats = graph.stats();
+            assert_eq!(stats.warmups, 2, "{modulation:?}: expected 2 warmups");
+            assert_eq!(stats.captures, 2, "{modulation:?}: expected 2 captures");
+            assert_eq!(stats.replays, 2, "{modulation:?}: expected 2 replays");
+            assert_eq!(stats.invalidations, 0, "{modulation:?}: expected 0 invalidations");
         }
     }
 }
