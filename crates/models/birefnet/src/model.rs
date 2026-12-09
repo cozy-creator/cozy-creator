@@ -233,140 +233,112 @@ impl BiRefNet {
 
 // ============================================================================
 // Image Buffers, Preprocessing & Alpha-Matte Compositing Pipeline
+// (delegated to `strassen_media::{image, mask, resize}`)
 // ============================================================================
 
-/// Packed RGB8 image buffer (`[H, W, 3]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RgbImage {
-    pub width: usize,
-    pub height: usize,
-    pub data: Vec<u8>,
+#[inline]
+fn media_err(err: strassen_media::MediaError) -> Error {
+    Error::Config(err.to_string())
 }
+
+/// Packed RGB8 image buffer (`[H, W, 3]`), delegated to [`strassen_media::RgbImage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbImage(pub strassen_media::RgbImage);
 
 impl RgbImage {
     pub fn new(width: usize, height: usize, data: Vec<u8>) -> Result<Self> {
-        let img = Self {
-            width,
-            height,
-            data,
-        };
-        img.validate()?;
-        Ok(img)
+        strassen_media::RgbImage::new(width, height, data)
+            .map(Self)
+            .map_err(media_err)
     }
 
     /// Validate that `width > 0`, `height > 0`, and `data.len() == width * height * 3` without copying.
     pub fn validate(&self) -> Result<()> {
-        let expected = self
-            .width
-            .checked_mul(self.height)
-            .and_then(|v| v.checked_mul(3))
-            .ok_or_else(|| Error::Config("RgbImage dimension overflow".into()))?;
-        if self.width == 0 || self.height == 0 || self.data.len() != expected {
-            return Err(Error::Config(format!(
-                "RgbImage invalid buffer: len={} for {}x{}x3",
-                self.data.len(),
-                self.width,
-                self.height
-            )));
-        }
-        Ok(())
+        self.0.validate().map_err(media_err)
     }
 }
 
-/// Packed RGBA8 image buffer (`[H, W, 4]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RgbaImage {
-    pub width: usize,
-    pub height: usize,
-    pub data: Vec<u8>,
+impl std::ops::Deref for RgbImage {
+    type Target = strassen_media::RgbImage;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
+
+impl std::ops::DerefMut for RgbImage {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// Packed RGBA8 image buffer (`[H, W, 4]`), delegated to [`strassen_media::RgbaImage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbaImage(pub strassen_media::RgbaImage);
 
 impl RgbaImage {
     pub fn new(width: usize, height: usize, data: Vec<u8>) -> Result<Self> {
-        let img = Self {
-            width,
-            height,
-            data,
-        };
-        img.validate()?;
-        Ok(img)
+        strassen_media::RgbaImage::new(width, height, data)
+            .map(Self)
+            .map_err(media_err)
     }
 
     /// Validate that `width > 0`, `height > 0`, and `data.len() == width * height * 4` without copying.
     pub fn validate(&self) -> Result<()> {
-        let expected = self
-            .width
-            .checked_mul(self.height)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| Error::Config("RgbaImage dimension overflow".into()))?;
-        if self.width == 0 || self.height == 0 || self.data.len() != expected {
-            return Err(Error::Config(format!(
-                "RgbaImage invalid buffer: len={} for {}x{}x4",
-                self.data.len(),
-                self.width,
-                self.height
-            )));
-        }
-        Ok(())
+        self.0.validate().map_err(media_err)
     }
 }
 
-/// Predicted soft alpha matte in both `[0.0, 1.0]` `f32` and `[0, 255]` `u8` representations.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AlphaMatte {
-    pub width: usize,
-    pub height: usize,
-    pub alpha_f32: Vec<f32>,
-    pub alpha_u8: Vec<u8>,
+impl std::ops::Deref for RgbaImage {
+    type Target = strassen_media::RgbaImage;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
+
+impl std::ops::DerefMut for RgbaImage {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// Predicted soft alpha matte in both `[0.0, 1.0]` `f32` and `[0, 255]` `u8` representations,
+/// delegated to [`strassen_media::AlphaMatte`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlphaMatte(pub strassen_media::AlphaMatte);
 
 impl AlphaMatte {
     /// Construct a validated [`AlphaMatte`] from `[H * W]` `f32` probabilities (clamped to `[0, 1]`).
     pub fn from_f32(width: usize, height: usize, alpha_f32: Vec<f32>) -> Result<Self> {
-        let pixels = width
-            .checked_mul(height)
-            .ok_or_else(|| Error::Config("AlphaMatte dimension overflow".into()))?;
-        if width == 0 || height == 0 || alpha_f32.len() != pixels {
-            return Err(Error::Config(format!(
-                "AlphaMatte invalid length {} for {width}x{height}",
-                alpha_f32.len()
-            )));
-        }
-        let mut clamped_f32 = Vec::with_capacity(pixels);
-        let mut alpha_u8 = Vec::with_capacity(pixels);
-        for v in alpha_f32 {
-            let c = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-            clamped_f32.push(c);
-            alpha_u8.push((c * 255.0).round_ties_even() as u8);
-        }
-        Ok(Self {
-            width,
-            height,
-            alpha_f32: clamped_f32,
-            alpha_u8,
-        })
+        strassen_media::AlphaMatte::from_f32(width, height, alpha_f32)
+            .map(Self)
+            .map_err(media_err)
     }
 
     /// Validate that `width > 0`, `height > 0`, and both alpha planes have length `width * height`.
     pub fn validate(&self) -> Result<()> {
-        let pixels = self
-            .width
-            .checked_mul(self.height)
-            .ok_or_else(|| Error::Config("AlphaMatte dimension overflow".into()))?;
-        if self.width == 0
-            || self.height == 0
-            || self.alpha_f32.len() != pixels
-            || self.alpha_u8.len() != pixels
-        {
-            return Err(Error::Config(format!(
-                "AlphaMatte invalid buffer lengths (f32={}, u8={}) for {}x{}",
-                self.alpha_f32.len(),
-                self.alpha_u8.len(),
-                self.width,
-                self.height
-            )));
-        }
-        Ok(())
+        self.0.validate().map_err(media_err)
+    }
+}
+
+impl std::ops::Deref for AlphaMatte {
+    type Target = strassen_media::AlphaMatte;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AlphaMatte {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
@@ -396,43 +368,15 @@ pub fn resize_bilinear_plane(
 /// Bilinear resize of a packed [`RgbImage`] (`align_corners = false`, matching `torchvision.transforms.Resize`).
 pub fn resize_bilinear_rgb8(image: &RgbImage, out_w: usize, out_h: usize) -> Result<RgbImage> {
     image.validate()?;
-    if out_w == 0 || out_h == 0 {
-        return Err(Error::Config(format!(
-            "resize_bilinear_rgb8 requires positive output dimensions, got {out_w}x{out_h}"
-        )));
-    }
-    if image.width == out_w && image.height == out_h {
-        return Ok(image.clone());
-    }
-    let pixels = image.width * image.height;
-    let expected = pixels * 3;
-
-    let mut planar = vec![0.0f32; expected];
-    let (r_p, rest) = planar.split_at_mut(pixels);
-    let (g_p, b_p) = rest.split_at_mut(pixels);
-    for (i, px) in image.data.as_chunks::<3>().0.iter().enumerate() {
-        r_p[i] = f32::from(px[0]);
-        g_p[i] = f32::from(px[1]);
-        b_p[i] = f32::from(px[2]);
-    }
-
-    let resized =
-        bilinear_interpolate_planes_f32(&planar, 3, image.height, image.width, out_h, out_w, false)?;
-    let out_pixels = out_w
-        .checked_mul(out_h)
-        .ok_or_else(|| Error::Config("resize_bilinear_rgb8 output pixels overflow".into()))?;
-    let out_bytes = out_pixels
-        .checked_mul(3)
-        .ok_or_else(|| Error::Config("resize_bilinear_rgb8 output bytes overflow".into()))?;
-    let mut rgb = vec![0u8; out_bytes];
-    let rr = &resized[0..out_pixels];
-    let rg = &resized[out_pixels..2 * out_pixels];
-    let rb = &resized[2 * out_pixels..3 * out_pixels];
-    for i in 0..out_pixels {
-        rgb[3 * i] = rr[i].clamp(0.0, 255.0).round_ties_even() as u8;
-        rgb[3 * i + 1] = rg[i].clamp(0.0, 255.0).round_ties_even() as u8;
-        rgb[3 * i + 2] = rb[i].clamp(0.0, 255.0).round_ties_even() as u8;
-    }
+    let rgb = strassen_media::resize::resize_bilinear_rgb8(
+        &image.data,
+        image.width,
+        image.height,
+        out_w,
+        out_h,
+        strassen_media::resize::RoundingMode::TiesToEven,
+    )
+    .map_err(media_err)?;
     RgbImage::new(out_w, out_h, rgb)
 }
 
@@ -449,86 +393,32 @@ pub fn preprocess_rgb_imagenet(
             "preprocess_rgb_imagenet input_size must be >= 1".into(),
         ));
     }
-    for (c, (&m, &s)) in mean.iter().zip(std.iter()).enumerate() {
-        if !m.is_finite() || !s.is_finite() || s <= 0.0 {
-            return Err(Error::Config(format!(
-                "preprocess_rgb_imagenet invalid mean/std at channel {c}: mean={m}, std={s}"
-            )));
-        }
-    }
     let resized = resize_bilinear_rgb8(image, input_size, input_size)?;
-    let pixels = input_size
-        .checked_mul(input_size)
-        .ok_or_else(|| Error::Config("preprocess_rgb_imagenet pixel count overflow".into()))?;
-    let total = pixels
-        .checked_mul(3)
-        .ok_or_else(|| Error::Config("preprocess_rgb_imagenet element count overflow".into()))?;
-    let mut nchw = vec![0.0f32; total];
-    let inv255 = 1.0f64 / 255.0f64;
-    let (r_p, rest) = nchw.split_at_mut(pixels);
-    let (g_p, b_p) = rest.split_at_mut(pixels);
-
-    for (i, px) in resized.data.as_chunks::<3>().0.iter().enumerate() {
-        r_p[i] = ((f64::from(px[0]) * inv255 - f64::from(mean[0])) / f64::from(std[0])) as f32;
-        g_p[i] = ((f64::from(px[1]) * inv255 - f64::from(mean[1])) / f64::from(std[1])) as f32;
-        b_p[i] = ((f64::from(px[2]) * inv255 - f64::from(mean[2])) / f64::from(std[2])) as f32;
-    }
-    Ok(nchw)
+    strassen_media::image::rgb8_to_nchw_imagenet(&resized.data, input_size, input_size, mean, std)
+        .map_err(media_err)
 }
 
 /// Build an RGBA8 cutout combining `image`'s RGB pixels with `alpha.alpha_u8`.
 pub fn composite_rgba_cutout(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbaImage> {
-    image.validate()?;
-    alpha.validate()?;
-    if image.width != alpha.width || image.height != alpha.height {
-        return Err(Error::Config(format!(
-            "composite_rgba_cutout dimension mismatch: image {}x{} vs alpha {}x{}",
-            image.width, image.height, alpha.width, alpha.height
-        )));
-    }
-    let pixels = image.width * image.height;
-    let out_bytes = pixels
-        .checked_mul(4)
-        .ok_or_else(|| Error::Config("composite_rgba_cutout output bytes overflow".into()))?;
-    let mut rgba = Vec::with_capacity(out_bytes);
-    for (i, px) in image.data.as_chunks::<3>().0.iter().enumerate() {
-        rgba.extend_from_slice(px);
-        rgba.push(alpha.alpha_u8[i]);
-    }
-    RgbaImage::new(image.width, image.height, rgba)
+    strassen_media::mask::composite_rgba_cutout(&image.0, &alpha.0)
+        .map(RgbaImage)
+        .map_err(media_err)
 }
 
 /// Alpha-composite `image` over a solid `bg_rgb` color using `alpha.alpha_u8`
 /// (`(fg * a + bg * (255 - a) + 127) / 255`, matching Pillow `Image.composite`).
 pub fn composite_on_rgb(image: &RgbImage, alpha: &AlphaMatte, bg_rgb: [u8; 3]) -> Result<RgbImage> {
-    image.validate()?;
-    alpha.validate()?;
-    if image.width != alpha.width || image.height != alpha.height {
-        return Err(Error::Config(format!(
-            "composite_on_rgb dimension mismatch: image {}x{} vs alpha {}x{}",
-            image.width, image.height, alpha.width, alpha.height
-        )));
-    }
-    let pixels = image.width * image.height;
-    let out_bytes = pixels
-        .checked_mul(3)
-        .ok_or_else(|| Error::Config("composite_on_rgb output bytes overflow".into()))?;
-    let mut out = Vec::with_capacity(out_bytes);
-    for (i, px) in image.data.as_chunks::<3>().0.iter().enumerate() {
-        let a = u32::from(alpha.alpha_u8[i]);
-        let inv_a = 255 - a;
-        for c in 0..3 {
-            let blended = (u32::from(px[c]) * a + u32::from(bg_rgb[c]) * inv_a + 127) / 255;
-            out.push(blended as u8);
-        }
-    }
-    RgbImage::new(image.width, image.height, out)
+    strassen_media::mask::composite_on_rgb(&image.0, &alpha.0, bg_rgb)
+        .map(RgbImage)
+        .map_err(media_err)
 }
 
 /// Alpha-composite `image` onto a solid white (`[255, 255, 255]`) background
 /// (`packages/birefnet/birefnet/__init__.py::white_background`).
 pub fn composite_on_white(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbImage> {
-    composite_on_rgb(image, alpha, [255, 255, 255])
+    strassen_media::mask::composite_on_white(&image.0, &alpha.0)
+        .map(RgbImage)
+        .map_err(media_err)
 }
 
 /// End-to-end background removal pipeline parameterized by an alpha-prediction callback

@@ -618,16 +618,11 @@ pub fn postprocess_decoded_nchw_f32(
     }
 
     // Integrity gate BEFORE clamping: reject any NaN or ±Inf loudly.
-    if let Some((bad_idx, &bad_val)) = pixels_chw
-        .iter()
-        .enumerate()
-        .find(|(_, v)| !v.is_finite())
-    {
-        return Err(QwenImage2Error::OutputIntegrity(format!(
-            "output_integrity: Qwen-Image 2.1 VAE decoder produced non-finite pixel {bad_val} \
-             at flat index {bad_idx}; refusing corrupt output (verify BF16/F32 execution lane)"
-        )));
-    }
+    strassen_media::image::check_finite_rgb(pixels_chw).map_err(|e| {
+        QwenImage2Error::OutputIntegrity(format!(
+            "output_integrity: Qwen-Image 2.1 VAE decoder {e}; refusing corrupt output (verify BF16/F32 execution lane)"
+        ))
+    })?;
 
     let quantize_u8 = |v: f32| -> u8 { (((v * 0.5 + 0.5).clamp(0.0, 1.0)) * 255.0).round() as u8 };
 
@@ -667,12 +662,9 @@ pub fn postprocess_decoded_nchw_f32(
         }
     }
 
-    let mut data = Vec::with_capacity(hw * 3);
-    for idx in 0..hw {
-        data.push(quantize_u8(pixels_chw[idx]));
-        data.push(quantize_u8(pixels_chw[hw + idx]));
-        data.push(quantize_u8(pixels_chw[2 * hw + idx]));
-    }
+    let (data, _) =
+        strassen_media::image::f32_chw_to_rgb_u8(&pixels_chw[..3 * hw], width as u32, height as u32)
+            .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
     Ok(DecodedImage {
         width: width as u32,
         height: height as u32,

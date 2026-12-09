@@ -267,80 +267,12 @@ pub fn center_crop_rgb(
     dst_w: u32,
     dst_h: u32,
 ) -> Result<Vec<u8>> {
-    let expected = (src_w as usize)
-        .checked_mul(src_h as usize)
-        .and_then(|p| p.checked_mul(3))
-        .ok_or_else(|| Flux2Error::Config("RGB image size overflow".into()))?;
-    if rgb.len() != expected {
-        return Err(Flux2Error::Config(format!(
-            "RGB buffer length {} != expected {expected} for {src_w}x{src_h}x3",
-            rgb.len()
-        )));
-    }
-    if dst_w > src_w || dst_h > src_h || dst_w == 0 || dst_h == 0 {
-        return Err(Flux2Error::Config(format!(
-            "invalid center crop {dst_w}x{dst_h} from {src_w}x{src_h}"
-        )));
-    }
-    if dst_w == src_w && dst_h == src_h {
-        return Ok(rgb.to_vec());
-    }
-    let left = ((src_w - dst_w) / 2) as usize;
-    let top = ((src_h - dst_h) / 2) as usize;
-    let dst_row_bytes = (dst_w as usize) * 3;
-    let src_row_bytes = (src_w as usize) * 3;
-    let mut out = vec![0u8; (dst_h as usize) * dst_row_bytes];
-    for y in 0..(dst_h as usize) {
-        let src_off = (top + y) * src_row_bytes + left * 3;
-        let dst_off = y * dst_row_bytes;
-        out[dst_off..dst_off + dst_row_bytes]
-            .copy_from_slice(&rgb[src_off..src_off + dst_row_bytes]);
-    }
-    Ok(out)
-}
-
-#[inline]
-fn lanczos3_kernel(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax < 1e-12 {
-        return 1.0;
-    }
-    if ax >= 3.0 {
-        return 0.0;
-    }
-    let pi_x = std::f64::consts::PI * ax;
-    let pi_x_3 = pi_x / 3.0;
-    (pi_x.sin() / pi_x) * (pi_x_3.sin() / pi_x_3)
-}
-
-fn build_lanczos3_taps(src_len: usize, dst_len: usize) -> Vec<(usize, Vec<f64>)> {
-    let scale = (src_len as f64) / (dst_len as f64);
-    let filter_scale = scale.max(1.0);
-    let support = 3.0 * filter_scale;
-    let mut taps = Vec::with_capacity(dst_len);
-    for dst_i in 0..dst_len {
-        let center = (dst_i as f64 + 0.5) * scale - 0.5;
-        let start = ((center - support).floor() as isize).max(0) as usize;
-        let end = ((center + support).ceil() as isize).min(src_len as isize - 1) as usize;
-        let mut weights = Vec::with_capacity(end - start + 1);
-        let mut wsum = 0.0_f64;
-        for src_i in start..=end {
-            let w = lanczos3_kernel((src_i as f64 - center) / filter_scale);
-            weights.push(w);
-            wsum += w;
-        }
-        if wsum.abs() > 1e-12 {
-            for w in &mut weights {
-                *w /= wsum;
-            }
-        }
-        taps.push((start, weights));
-    }
-    taps
+    strassen_media::resize::center_crop_rgb_u8(rgb, src_w, src_h, dst_w, dst_h)
+        .map_err(|e| Flux2Error::Config(e.to_string()))
 }
 
 /// Separable Lanczos-3 resampling of interleaved RGB8 `[src_h, src_w, 3]` -> `[dst_h, dst_w, 3]`
-/// (matching PIL `Image.Resampling.LANCZOS`).
+/// (matching PIL `Image.Resampling.LANCZOS`, preserving `RoundingMode::HalfAwayFromZero`).
 pub fn resize_rgb_lanczos(
     rgb: &[u8],
     src_w: u32,
@@ -348,68 +280,15 @@ pub fn resize_rgb_lanczos(
     dst_w: u32,
     dst_h: u32,
 ) -> Result<Vec<u8>> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return Err(Flux2Error::Config(format!(
-            "resize dimensions must be non-zero: {src_w}x{src_h} -> {dst_w}x{dst_h}"
-        )));
-    }
-    let expected = (src_w as usize)
-        .checked_mul(src_h as usize)
-        .and_then(|p| p.checked_mul(3))
-        .ok_or_else(|| Flux2Error::Config("RGB resize size overflow".into()))?;
-    if rgb.len() != expected {
-        return Err(Flux2Error::Config(format!(
-            "RGB buffer length {} != expected {expected} for {src_w}x{src_h}x3",
-            rgb.len()
-        )));
-    }
-    if src_w == dst_w && src_h == dst_h {
-        return Ok(rgb.to_vec());
-    }
-
-    let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
-    let h_taps = build_lanczos3_taps(sw, dw);
-    let v_taps = build_lanczos3_taps(sh, dh);
-
-    // Horizontal pass: [sh, sw, 3] -> [sh, dw, 3] in f64.
-    let mut horiz = vec![0.0_f64; sh * dw * 3];
-    for y in 0..sh {
-        let src_row = y * sw * 3;
-        let dst_row = y * dw * 3;
-        for (x, (start, weights)) in h_taps.iter().enumerate() {
-            let mut acc = [0.0_f64; 3];
-            for (k, &w) in weights.iter().enumerate() {
-                let off = src_row + (start + k) * 3;
-                acc[0] += f64::from(rgb[off]) * w;
-                acc[1] += f64::from(rgb[off + 1]) * w;
-                acc[2] += f64::from(rgb[off + 2]) * w;
-            }
-            let out_off = dst_row + x * 3;
-            horiz[out_off] = acc[0];
-            horiz[out_off + 1] = acc[1];
-            horiz[out_off + 2] = acc[2];
-        }
-    }
-
-    // Vertical pass: [sh, dw, 3] -> [dh, dw, 3] u8.
-    let mut out = vec![0u8; dh * dw * 3];
-    for (y, (start, weights)) in v_taps.iter().enumerate() {
-        let dst_row = y * dw * 3;
-        for x in 0..dw {
-            let mut acc = [0.0_f64; 3];
-            for (k, &w) in weights.iter().enumerate() {
-                let off = ((start + k) * dw + x) * 3;
-                acc[0] += horiz[off] * w;
-                acc[1] += horiz[off + 1] * w;
-                acc[2] += horiz[off + 2] * w;
-            }
-            let out_off = dst_row + x * 3;
-            out[out_off] = acc[0].round().clamp(0.0, 255.0) as u8;
-            out[out_off + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
-            out[out_off + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
-        }
-    }
-    Ok(out)
+    strassen_media::resize::resize_lanczos3_rgb8(
+        rgb,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        strassen_media::resize::RoundingMode::HalfAwayFromZero,
+    )
+    .map_err(|e| Flux2Error::Config(e.to_string()))
 }
 
 /// Apply FLUX.2's full BFL `default_prep` preprocessing pipeline to an RGB8 reference image:

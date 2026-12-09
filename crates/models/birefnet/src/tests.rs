@@ -666,11 +666,11 @@ fn negative_config_and_shape_validation_returns_config_errors() {
     ));
 
     // Struct-literal corrupted RgbImage / AlphaMatte rejected by composite_* without panicking.
-    let bad_rgb = RgbImage {
+    let bad_rgb = RgbImage(strassen_media::RgbImage {
         width: 4,
         height: 4,
         data: vec![0; 3],
-    };
+    });
     let good_alpha = AlphaMatte::from_f32(4, 4, vec![0.5; 16]).unwrap();
     assert!(matches!(
         composite_rgba_cutout(&bad_rgb, &good_alpha),
@@ -681,12 +681,12 @@ fn negative_config_and_shape_validation_returns_config_errors() {
         Err(Error::Config(_))
     ));
     let good_rgb = RgbImage::new(4, 4, vec![10; 48]).unwrap();
-    let bad_alpha = AlphaMatte {
+    let bad_alpha = AlphaMatte(strassen_media::AlphaMatte {
         width: 4,
         height: 4,
         alpha_f32: vec![0.5; 2],
         alpha_u8: vec![128; 2],
-    };
+    });
     assert!(matches!(
         composite_rgba_cutout(&good_rgb, &bad_alpha),
         Err(Error::Config(_))

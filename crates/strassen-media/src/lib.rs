@@ -91,8 +91,8 @@ pub use mux::{
 };
 pub use rational::Rational;
 pub use resize::{
-    CropRegion, RoundingMode, bilinear_interpolate_planes_f32, center_crop_rgb_u8, crop_rgb_u8,
-    downsample_rgb8_max_pixels, replicate_pad_nchw_f32, resize_area_chw_f32,
+    CropRegion, PadMode, RoundingMode, bilinear_interpolate_planes_f32, center_crop_rgb_u8,
+    crop_rgb_u8, downsample_rgb8_max_pixels, pad_rgb8, replicate_pad_nchw_f32, resize_area_chw_f32,
     resize_bicubic_interleaved_f32, resize_bilinear_rgb8, resize_lanczos3_chw_f32,
     resize_lanczos3_plane_u8, resize_lanczos3_rgb8, restore_rgb_u8,
 };

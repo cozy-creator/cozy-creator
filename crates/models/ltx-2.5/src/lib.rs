@@ -150,6 +150,20 @@ pub enum Ltx25Error {
     Runtime(String),
 }
 
+impl From<strassen_media::MediaError> for Ltx25Error {
+    fn from(err: strassen_media::MediaError) -> Self {
+        match err {
+            strassen_media::MediaError::Config(msg) => Self::Config(msg),
+            strassen_media::MediaError::Geometry(msg) => Self::Grid(msg),
+            strassen_media::MediaError::Codec(msg) | strassen_media::MediaError::Runtime(msg) => {
+                Self::Runtime(msg)
+            }
+            strassen_media::MediaError::Io(err) => Self::Io(err),
+            strassen_media::MediaError::Json(err) => Self::Json(err),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Ltx25Error>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -3,8 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use flux_2::{center_crop_rgb, resize_rgb_lanczos};
 use serde_json::{Map, Value};
+use strassen_media::resize::{
+    PadMode, RoundingMode, center_crop_rgb_u8, pad_rgb8, resize_lanczos3_rgb8,
+};
 
 use crate::config::{
     FLUX3_MATCH_MAX_PIXELS, FLUX3_MAX_SIDE, FLUX3_MIN_SIDE, FLUX3_MULTI_REFERENCE_MAX_PIXELS,
@@ -45,56 +47,6 @@ pub fn reference_canvas(width: u32, height: u32) -> strassen::Result<((u32, u32)
     }
 }
 
-/// Reflect- or symmetric-pad an interleaved RGB8 image `[src_h, src_w, 3]` into `[dst_h, dst_w, 3]`
-/// with `(top, left)` offsets, matching `numpy.pad(..., mode="reflect" if min(w,h) > 16 else "symmetric")`.
-fn pad_rgb8(
-    rgb: &[u8],
-    (src_w, src_h): (u32, u32),
-    (dst_w, dst_h): (u32, u32),
-    (left, top): (u32, u32),
-    reflect: bool,
-) -> Vec<u8> {
-    fn map_coord(i: i64, n: i64, reflect: bool) -> usize {
-        if n <= 1 {
-            return 0;
-        }
-        let mut idx = i;
-        if reflect {
-            // numpy mode="reflect": mirror around edge pixel (1, 0, 1, ...)
-            while idx < 0 || idx >= n {
-                if idx < 0 {
-                    idx = -idx;
-                } else {
-                    idx = 2 * (n - 1) - idx;
-                }
-            }
-        } else {
-            // numpy mode="symmetric": mirror including edge pixel (0, 0, 1, ...)
-            while idx < 0 || idx >= n {
-                if idx < 0 {
-                    idx = -idx - 1;
-                } else {
-                    idx = 2 * n - 1 - idx;
-                }
-            }
-        }
-        idx as usize
-    }
-
-    let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
-    let mut out = vec![0u8; dw * dh * 3];
-    for y in 0..dh {
-        let sy = map_coord(y as i64 - i64::from(top), sh as i64, reflect);
-        for x in 0..dw {
-            let sx = map_coord(x as i64 - i64::from(left), sw as i64, reflect);
-            let src_off = (sy * sw + sx) * 3;
-            let dst_off = (y * dw + x) * 3;
-            out[dst_off..dst_off + 3].copy_from_slice(&rgb[src_off..src_off + 3]);
-        }
-    }
-    out
-}
-
 /// Prepared single reference image (`rgb8`, `canvas_w`, `canvas_h`, optional `(left, top, right, bottom)` crop).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedSingleReference {
@@ -123,8 +75,15 @@ pub fn prepare_single_reference_rgb(
     }
     let ((fit_w, fit_h), (canvas_w, canvas_h)) = reference_canvas(width, height)?;
     let fitted = if fit_w != width || fit_h != height {
-        resize_rgb_lanczos(rgb8, width, height, fit_w, fit_h)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?
+        resize_lanczos3_rgb8(
+            rgb8,
+            width as usize,
+            height as usize,
+            fit_w as usize,
+            fit_h as usize,
+            RoundingMode::HalfAwayFromZero,
+        )
+        .map_err(|e| strassen::Error::Config(e.to_string()))?
     } else {
         rgb8.to_vec()
     };
@@ -138,8 +97,13 @@ pub fn prepare_single_reference_rgb(
     }
     let left = (canvas_w - fit_w) / 2;
     let top = (canvas_h - fit_h) / 2;
-    let reflect = fit_w.min(fit_h) > FLUX3_PATCH_PX;
-    let padded = pad_rgb8(&fitted, (fit_w, fit_h), (canvas_w, canvas_h), (left, top), reflect);
+    let mode = if fit_w.min(fit_h) > FLUX3_PATCH_PX {
+        PadMode::Reflect
+    } else {
+        PadMode::Symmetric
+    };
+    let padded = pad_rgb8(&fitted, (fit_w, fit_h), (canvas_w, canvas_h), (left, top), mode)
+        .map_err(|e| strassen::Error::Config(e.to_string()))?;
     Ok(PreparedSingleReference {
         rgb8: padded,
         width: canvas_w,
@@ -172,8 +136,15 @@ pub fn prepare_multi_reference_rgb(
         let scale = (FLUX3_MULTI_REFERENCE_MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt();
         let nw = ((f64::from(w) * scale) as u32).max(FLUX3_PATCH_PX);
         let nh = ((f64::from(h) * scale) as u32).max(FLUX3_PATCH_PX);
-        buf = resize_rgb_lanczos(&buf, w, h, nw, nh)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        buf = resize_lanczos3_rgb8(
+            &buf,
+            w as usize,
+            h as usize,
+            nw as usize,
+            nh as usize,
+            RoundingMode::HalfAwayFromZero,
+        )
+        .map_err(|e| strassen::Error::Config(e.to_string()))?;
         w = nw;
         h = nh;
     }
@@ -187,7 +158,7 @@ pub fn prepare_multi_reference_rgb(
     if crop_w == w && crop_h == h {
         return Ok((buf, w, h));
     }
-    let cropped = center_crop_rgb(&buf, w, h, crop_w, crop_h)
+    let cropped = center_crop_rgb_u8(&buf, w, h, crop_w, crop_h)
         .map_err(|e| strassen::Error::Config(e.to_string()))?;
     Ok((cropped, crop_w, crop_h))
 }
