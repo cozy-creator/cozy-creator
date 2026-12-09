@@ -3042,3 +3042,76 @@ fn vision_ops_birefnet_bf16_and_dat2_f32_numerical_parity() {
     );
     assert_close(&fused_dctb, &fused_dstb, 1e-6, "aim_gate_fuse_f32 DCTB symmetric gates");
 }
+
+#[test]
+fn nhwc_upsample_nearest_conv2d_and_lone_frame_conv3d_match_nchw_reference() {
+    let ctx = StepCtx::new(16 * 1024 * 1024);
+
+    // 1. upsample_nearest_2d & upsample_nearest_2d_hw: NHWC vs NCHW across N=2, asymmetric scales.
+    let (n, c, h, w) = (2usize, 3usize, 4usize, 5usize);
+    let data: Vec<f32> = (0..n * c * h * w).map(|i| ((i as f32) * 0.17).sin()).collect();
+    let x_nchw = ctx
+        .from_host_f32(&data, [n, c, h, w])
+        .unwrap()
+        .with_layout(Layout::Nchw);
+    let x_nhwc = nn::to_layout(&ctx, &x_nchw, Layout::Nhwc).unwrap();
+    for (sh, sw) in [(2usize, 2usize), (1, 2), (2, 1), (3, 2)] {
+        let y_nchw = nn::upsample_nearest_2d_hw(&ctx, &x_nchw, sh, sw).unwrap();
+        let y_nhwc = nn::upsample_nearest_2d_hw(&ctx, &x_nhwc, sh, sw).unwrap();
+        assert_eq!(y_nhwc.layout(), Layout::Nhwc);
+        assert_eq!(y_nhwc.shape(), &[n, h * sh, w * sw, c]);
+        let y_back = nn::to_layout(&ctx, &y_nhwc, Layout::Nchw).unwrap();
+        assert_close(
+            &ctx.to_host_f32(&y_back).unwrap(),
+            &ctx.to_host_f32(&y_nchw).unwrap(),
+            1e-6,
+            &format!("upsample_nearest_2d_hw ({sh},{sw})"),
+        );
+    }
+
+    // 2. Conv2d NHWC vs NCHW parity for 1x1 and 3x3 (with bias).
+    let loader = WeightLoader::synthetic(QuantLane::Bf16, 2026);
+    for (name, k, p) in [("c1x1", 1usize, 0usize), ("c3x3", 3usize, 1usize)] {
+        let conv = loader
+            .conv2d(name, nn::Conv2dConfig::new(c, 5, (k, k)).with_padding((p, p)))
+            .unwrap();
+        let y_nchw = conv.forward(&ctx, &x_nchw).unwrap();
+        let y_nhwc = conv.forward(&ctx, &x_nhwc).unwrap();
+        assert_eq!(y_nhwc.layout(), Layout::Nhwc);
+        assert_eq!(y_nhwc.shape(), &[n, h, w, 5]);
+        let y_back = nn::to_layout(&ctx, &y_nhwc, Layout::Nchw).unwrap();
+        assert_close(
+            &ctx.to_host_f32(&y_back).unwrap(),
+            &ctx.to_host_f32(&y_nchw).unwrap(),
+            1e-5,
+            &format!("Conv2d NHWC vs NCHW {name}"),
+        );
+    }
+
+    // 3. Conv3d lone-frame causal (T=1, kt=3, pad_t_left=2) NDHWC vs NCDHW parity.
+    let conv3 = loader
+        .conv3d("c3d_causal", nn::Conv3dConfig::causal(c, 5, (3, 3, 3), 2, 1, 1))
+        .unwrap();
+    let x_ncdhw = x_nchw.view([n, c, 1, h, w]).unwrap();
+    let x_ndhwc = x_nhwc
+        .view([n, 1, h, w, c])
+        .unwrap()
+        .with_layout(Layout::Nhwc);
+    let y3_ncdhw = conv3.forward(&ctx, &x_ncdhw).unwrap();
+    let y3_ndhwc = conv3.forward(&ctx, &x_ndhwc).unwrap();
+    assert_eq!(y3_ndhwc.layout(), Layout::Nhwc);
+    assert_eq!(y3_ndhwc.shape(), &[n, 1, h, w, 5]);
+    let y3_back = nn::to_layout(
+        &ctx,
+        &y3_ndhwc.view([n, h, w, 5]).unwrap().with_layout(Layout::Nhwc),
+        Layout::Nchw,
+    )
+    .unwrap();
+    let y3_ref = y3_ncdhw.view([n, 5, h, w]).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&y3_back).unwrap(),
+        &ctx.to_host_f32(&y3_ref).unwrap(),
+        1e-5,
+        "Conv3d lone-frame causal NDHWC vs NCDHW",
+    );
+}
