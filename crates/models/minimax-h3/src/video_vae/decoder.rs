@@ -212,6 +212,17 @@ impl H3ViTDecoderConfig {
         }
         if let Some(v) = get_usize(&["spatial_compression_ratio", "patch_size_s"]) {
             cfg.patch_size_s = v;
+        } else if let Some(factors) = json
+            .get("spatial_downsample_factors")
+            .and_then(serde_json::Value::as_array)
+            && !factors.is_empty()
+            && let Some(prod) = factors.iter().try_fold(1usize, |acc, v| {
+                let f = usize::try_from(v.as_u64()?).ok()?;
+                acc.checked_mul(f)
+            })
+            && prod > 0
+        {
+            cfg.patch_size_s = prod;
         }
         if let Some(v) = get_usize(&["patch_size_t"]) {
             cfg.patch_size_t = v;
@@ -232,11 +243,14 @@ impl H3ViTDecoderConfig {
         // Ground-truth tensor shape inference overrides stale/omitted config fields.
         let mut max_block_idx: Option<usize> = None;
         let mut proj_in_dim: Option<usize> = None;
+        let mut proj_out_dims: Option<(usize, usize)> = None;
         let mut ff_down_dims: Option<(usize, usize)> = None;
         for t in &comp.tensors {
             if t.key == "decoder.proj_in.weight" && t.shape.len() == 2 {
                 proj_in_dim = Some(t.shape[0] as usize);
                 cfg.latent_channels = t.shape[1] as usize;
+            } else if t.key == "decoder.proj_out.weight" && t.shape.len() == 2 {
+                proj_out_dims = Some((t.shape[0] as usize, t.shape[1] as usize));
             } else if t.key == "decoder.register_tokens" {
                 if t.shape.len() == 3 {
                     cfg.num_register_tokens = t.shape[1] as usize;
@@ -274,6 +288,39 @@ impl H3ViTDecoderConfig {
         }
 
         cfg.validate()?;
+
+        if let Some((out_dim, in_dim)) = proj_out_dims {
+            let expected_out = cfg.proj_out_dim();
+            let expected_in = cfg.dim();
+            if in_dim != expected_in {
+                return Err(MinimaxH3Error::Config(format!(
+                    "H3ViTDecoderConfig ({:?}): component `{}` decoder.proj_out.weight shape [{out_dim}, {in_dim}] has input dim {in_dim} != expected hidden dim {expected_in}",
+                    cfg.mode, comp.name,
+                )));
+            }
+            if out_dim != expected_out {
+                let per_frame_dim = cfg.out_channels * cfg.patch_size_s * cfg.patch_size_s;
+                let inferred_pt = (per_frame_dim > 0 && out_dim.is_multiple_of(per_frame_dim))
+                    .then_some(out_dim / per_frame_dim);
+                let hint = if cfg.mode == H3DecoderMode::Image2d && inferred_pt == Some(TEMPORAL_RATIO)
+                {
+                    format!(
+                        "; looks like a 3D `video_vae` checkpoint (patch_size_t = {TEMPORAL_RATIO}) was passed to H3DecoderMode::Image2d (expected 2D `vae_decoder`/`vae` with patch_size_t = 1)"
+                    )
+                } else {
+                    String::new()
+                };
+                return Err(MinimaxH3Error::Config(format!(
+                    "H3ViTDecoderConfig ({:?}): component `{}` decoder.proj_out.weight shape [{out_dim}, {in_dim}] has out_dim {out_dim} != expected {expected_out} (out_channels={} * patch_size_t={} * patch_size_s={}²){hint}",
+                    cfg.mode,
+                    comp.name,
+                    cfg.out_channels,
+                    cfg.patch_size_t,
+                    cfg.patch_size_s,
+                )));
+            }
+        }
+
         Ok(cfg)
     }
 
@@ -1213,5 +1260,99 @@ fn unpatchify(
         Ok(stage2.view([tiles, out_c, height * ps, width * ps])?)
     } else {
         Ok(stage2.view([tiles, out_c, frames * pt, height * ps, width * ps])?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+    use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfsTensor};
+
+    use super::*;
+
+    fn mk_tensor(key: &str, shape: &[u64]) -> TfsTensor {
+        TfsTensor {
+            key: key.to_owned(),
+            dtype: Dtype::BF16,
+            shape: shape.to_vec(),
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: shape.iter().product::<u64>() * 2,
+            }),
+        }
+    }
+
+    #[test]
+    fn from_component_reads_spatial_downsample_factors_and_validates_proj_out_shape() {
+        // 1. spatial_downsample_factors = [2, 2, 2] -> patch_size_s = 8, expected proj_out = 3 * 1 * 8 * 8 = 192.
+        let mut cfg_s8 = Config::new();
+        cfg_s8.insert("spatial_downsample_factors".into(), json!([2, 2, 2]));
+        let comp_s8 = Component {
+            name: "vae_decoder".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "AutoencoderKLMiniMaxH3Image"),
+            config: cfg_s8,
+            tensors: vec![
+                mk_tensor("decoder.proj_in.weight", &[2048, 24]),
+                mk_tensor("decoder.proj_out.weight", &[192, 2048]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let parsed = H3ViTDecoderConfig::from_component(&comp_s8, H3DecoderMode::Image2d).unwrap();
+        assert_eq!(parsed.patch_size_s, 8);
+        assert_eq!(parsed.proj_out_dim(), 192);
+
+        // 2. 3D video_vae (`[3072, 2048]`, patch_size_t = 4, patch_size_s = 16) passed to Image2d
+        //    MUST fail loudly with an explicit diagnostic flagging 3D video_vae / patch_size_t = 4.
+        let mut cfg_3d = Config::new();
+        cfg_3d.insert("spatial_downsample_factors".into(), json!([2, 2, 2, 2]));
+        let comp_3d = Component {
+            name: "video_vae".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "AutoencoderKLMiniMaxH3"),
+            config: cfg_3d,
+            tensors: vec![
+                mk_tensor("decoder.proj_in.weight", &[2048, 24]),
+                mk_tensor("decoder.proj_out.weight", &[3072, 2048]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let err = H3ViTDecoderConfig::from_component(&comp_3d, H3DecoderMode::Image2d)
+            .expect_err("3D video_vae proj_out [3072, 2048] must be rejected in Image2d mode");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("3072") && msg.contains("768") && msg.contains("patch_size_t = 4") && msg.contains("Image2d"),
+            "expected diagnostic flagging 3D patch_size_t=4 video_vae mismatch, got: {msg}"
+        );
+
+        // 3. Same 3D component succeeds in Video3d mode (3 * 4 * 16 * 16 = 3072).
+        let parsed_3d =
+            H3ViTDecoderConfig::from_component(&comp_3d, H3DecoderMode::Video3d).unwrap();
+        assert_eq!(parsed_3d.patch_size_s, 16);
+        assert_eq!(parsed_3d.patch_size_t, 4);
+        assert_eq!(parsed_3d.proj_out_dim(), 3072);
+
+        // 4. Valid 2D `vae_decoder` (`[768, 2048]`) succeeds in Image2d mode.
+        let mut cfg_2d = Config::new();
+        cfg_2d.insert("spatial_downsample_factors".into(), json!([2, 2, 2, 2]));
+        let comp_2d = Component {
+            name: "vae_decoder".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "AutoencoderKLMiniMaxH3Image"),
+            config: cfg_2d,
+            tensors: vec![
+                mk_tensor("decoder.proj_in.weight", &[2048, 24]),
+                mk_tensor("decoder.proj_out.weight", &[768, 2048]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let parsed_2d =
+            H3ViTDecoderConfig::from_component(&comp_2d, H3DecoderMode::Image2d).unwrap();
+        assert_eq!(parsed_2d.patch_size_s, 16);
+        assert_eq!(parsed_2d.patch_size_t, 1);
+        assert_eq!(parsed_2d.proj_out_dim(), 768);
     }
 }
