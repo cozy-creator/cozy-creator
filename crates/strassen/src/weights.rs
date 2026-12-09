@@ -571,7 +571,6 @@ pub mod varena_bind {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use tensorfs::format::Location;
     use tensorfs::store::Checkpoint;
 
     use super::{BlockRegionLayout, BoundTensor, QuantLane};
@@ -1026,14 +1025,7 @@ pub mod varena_bind {
     }
 
     fn primary_part_offset(tensor: &BoundTensor) -> Result<usize> {
-        let part = tensor
-            .parts
-            .iter()
-            .find(|p| p.role.is_empty() || p.role == "weight")
-            .or_else(|| tensor.parts.first())
-            .ok_or_else(|| Error::Weights(format!("tensor {:?} has no stored parts", tensor.key)))?;
-        usize::try_from(part.region_offset)
-            .map_err(|_| Error::Weights(format!("tensor {:?} offset overflow", tensor.key)))
+        super::primary_part_offset(tensor)
     }
 
     fn pack_checkpoint_region_host(
@@ -1067,70 +1059,8 @@ pub mod varena_bind {
             vec_opt.as_mut().expect("pageable fallback buffer").as_mut_slice()
         };
 
-        let mut disk_bytes_read = 0u64;
-        for tensor in &layout.tensors {
-            let single_role = if tensor.parts.len() == 1 {
-                tensor.parts[0].role.as_str()
-            } else {
-                ""
-            };
-            if matches!(single_role, "decoded_bf16" | "convert_bf16" | "convert_f32") {
-                let raw = checkpoint.read(component, &tensor.key)?;
-                disk_bytes_read = disk_bytes_read.saturating_add(raw.len() as u64);
-                let src_dtype = checkpoint
-                    .header()
-                    .component(component)
-                    .and_then(|c| c.tensors.iter().find(|t| t.key == tensor.key))
-                    .map(|t| t.dtype.name())
-                    .unwrap_or("BF16");
-                let bytes = super::convert_packed_tensor_bytes(
-                    single_role,
-                    src_dtype,
-                    raw,
-                    tensor.parts[0].length,
-                    &tensor.key,
-                )?;
-                let off = primary_part_offset(tensor)?;
-                let end = off.checked_add(bytes.len()).ok_or_else(|| {
-                    Error::Weights(format!("tensor {:?} decoded offset overflow", tensor.key))
-                })?;
-                if end > dst.len() {
-                    return Err(Error::Weights(format!(
-                        "tensor {:?} decoded bytes [{off}..{end}] exceed region {}",
-                        tensor.key,
-                        dst.len()
-                    )));
-                }
-                dst[off..end].copy_from_slice(&bytes);
-            } else {
-                for part in &tensor.parts {
-                    let off = usize::try_from(part.region_offset).map_err(|_| {
-                        Error::Weights(format!("tensor {:?} part offset overflow", tensor.key))
-                    })?;
-                    let len = usize::try_from(part.length).map_err(|_| {
-                        Error::Weights(format!("tensor {:?} part length overflow", tensor.key))
-                    })?;
-                    let end = off.checked_add(len).ok_or_else(|| {
-                        Error::Weights(format!("tensor {:?} part range overflow", tensor.key))
-                    })?;
-                    if end > dst.len() {
-                        return Err(Error::Weights(format!(
-                            "tensor {:?} part {:?} [{off}..{end}] exceeds region {}",
-                            tensor.key,
-                            part.role,
-                            dst.len()
-                        )));
-                    }
-                    let loc = Location {
-                        chunk: part.chunk,
-                        offset: part.chunk_offset,
-                        length: part.length,
-                    };
-                    checkpoint.bytes_into(&loc, &mut dst[off..end])?;
-                    disk_bytes_read = disk_bytes_read.saturating_add(part.length);
-                }
-            }
-        }
+        let disk_bytes_read =
+            super::pack_checkpoint_region_bytes(checkpoint, component, layout, dst)?;
 
         let region = if let Some(p) = pinned_opt {
             PackedHostRegion::Pinned(Arc::new(p))
@@ -1530,6 +1460,123 @@ pub(crate) fn convert_raw_to_f32(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u8
             "unsupported checkpoint weight dtype {other:?} for F32 conversion"
         ))),
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn primary_part_offset(tensor: &BoundTensor) -> Result<usize> {
+    let part = tensor
+        .parts
+        .iter()
+        .find(|p| p.role.is_empty() || p.role == "weight")
+        .or_else(|| tensor.parts.first())
+        .ok_or_else(|| Error::Weights(format!("tensor {:?} has no stored parts", tensor.key)))?;
+    usize::try_from(part.region_offset)
+        .map_err(|_| Error::Weights(format!("tensor {:?} offset overflow", tensor.key)))
+}
+
+#[allow(dead_code)]
+pub(crate) fn pack_checkpoint_region_bytes(
+    checkpoint: &tensorfs::store::Checkpoint,
+    component: &str,
+    layout: &BlockRegionLayout,
+    dst: &mut [u8],
+) -> Result<u64> {
+    let mut disk_bytes_read = 0u64;
+    let mut direct_copies: Vec<(usize, usize, Location)> = Vec::new();
+
+    for tensor in &layout.tensors {
+        let single_role = if tensor.parts.len() == 1 {
+            tensor.parts[0].role.as_str()
+        } else {
+            ""
+        };
+        if matches!(single_role, "decoded_bf16" | "convert_bf16" | "convert_f32") {
+            let raw = checkpoint.read(component, &tensor.key)?;
+            disk_bytes_read = disk_bytes_read.saturating_add(raw.len() as u64);
+            let src_dtype = checkpoint
+                .header()
+                .component(component)
+                .and_then(|c| c.tensors.iter().find(|t| t.key == tensor.key))
+                .map(|t| t.dtype.name())
+                .unwrap_or("BF16");
+            let bytes = convert_packed_tensor_bytes(
+                single_role,
+                src_dtype,
+                raw,
+                tensor.parts[0].length,
+                &tensor.key,
+            )?;
+            let off = primary_part_offset(tensor)?;
+            let end = off.checked_add(bytes.len()).ok_or_else(|| {
+                Error::Weights(format!("tensor {:?} decoded offset overflow", tensor.key))
+            })?;
+            if end > dst.len() {
+                return Err(Error::Weights(format!(
+                    "tensor {:?} decoded bytes [{off}..{end}] exceed region {}",
+                    tensor.key,
+                    dst.len()
+                )));
+            }
+            dst[off..end].copy_from_slice(&bytes);
+        } else {
+            for part in &tensor.parts {
+                let off = usize::try_from(part.region_offset).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} part offset overflow", tensor.key))
+                })?;
+                let len = usize::try_from(part.length).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} part length overflow", tensor.key))
+                })?;
+                let end = off.checked_add(len).ok_or_else(|| {
+                    Error::Weights(format!("tensor {:?} part range overflow", tensor.key))
+                })?;
+                if end > dst.len() {
+                    return Err(Error::Weights(format!(
+                        "tensor {:?} part {:?} [{off}..{end}] exceeds region {}",
+                        tensor.key,
+                        part.role,
+                        dst.len()
+                    )));
+                }
+                let loc = Location {
+                    chunk: part.chunk,
+                    offset: part.chunk_offset,
+                    length: part.length,
+                };
+                direct_copies.push((off, end, loc));
+                disk_bytes_read = disk_bytes_read.saturating_add(part.length);
+            }
+        }
+    }
+
+    if !direct_copies.is_empty() {
+        direct_copies.sort_unstable_by_key(|&(off, end, _)| (off, end));
+        let mut prev_end = 0usize;
+        for &(off, end, _) in &direct_copies {
+            if off < prev_end {
+                return Err(Error::Weights(format!(
+                    "region {:?} has overlapping direct-copy part ranges: previous end {prev_end} > next offset {off} ([{off}..{end}])",
+                    layout.name
+                )));
+            }
+            prev_end = end;
+        }
+
+        let mut cursor = 0usize;
+        let mut rest: &mut [u8] = dst;
+        let mut targets: Vec<(&Location, &mut [u8])> = Vec::with_capacity(direct_copies.len());
+        for (off, end, loc) in &direct_copies {
+            let gap = *off - cursor;
+            let len = *end - *off;
+            let (_, after_gap) = rest.split_at_mut(gap);
+            let (slot, tail) = after_gap.split_at_mut(len);
+            targets.push((loc, slot));
+            rest = tail;
+            cursor = *end;
+        }
+        checkpoint.read_targets_host(&mut targets)?;
+    }
+
+    Ok(disk_bytes_read)
 }
 
 #[allow(dead_code)]
@@ -2155,6 +2202,207 @@ mod tests {
         assert!(
             err.to_string().contains("unsupported plain dtype F64"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn pack_checkpoint_region_bytes_batches_multipart_reads_and_rejects_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+
+        // Two chunks (12 KiB each) with deterministic distinct byte patterns and 4 KiB-aligned offsets.
+        let c0: Vec<u8> = (0u32..12288).map(|i| ((i * 7 + 5) % 251) as u8).collect();
+        let mut c1: Vec<u8> = (0u32..12288).map(|i| ((i * 13 + 19) % 241) as u8).collect();
+        // Put two exact F32 values at offset 4096 in chunk 1 for the convert_bf16 tensor.
+        let conv_f32: Vec<u8> = [1.5f32, -3.25f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        c1[4096..4104].copy_from_slice(&conv_f32);
+
+        let o0 = store.put_bytes(&c0).unwrap();
+        let o1 = store.put_bytes(&c1).unwrap();
+
+        let weight_loc = Location {
+            chunk: 0,
+            offset: 0,
+            length: 192,
+        };
+        let scale_loc = Location {
+            chunk: 1,
+            offset: 0,
+            length: 32,
+        };
+        let plain_loc = Location {
+            chunk: 0,
+            offset: 4096,
+            length: 96,
+        };
+        let conv_loc = Location {
+            chunk: 1,
+            offset: 4096,
+            length: 8,
+        };
+
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("test", "1", "BatchPack"),
+            config: Config::default(),
+            tensors: vec![
+                Tensor {
+                    key: "blocks.0.attn.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![16, 12],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "int8.convrot".into(),
+                            params: BTreeMap::new(),
+                        },
+                        parts: vec![
+                            Part {
+                                role: "weight".into(),
+                                dtype: Dtype::I8,
+                                shape: vec![16, 12],
+                                chunk: weight_loc.chunk,
+                                offset: weight_loc.offset,
+                                length: weight_loc.length,
+                            },
+                            Part {
+                                role: "scale".into(),
+                                dtype: Dtype::F32,
+                                shape: vec![8],
+                                chunk: scale_loc.chunk,
+                                offset: scale_loc.offset,
+                                length: scale_loc.length,
+                            },
+                        ],
+                    },
+                },
+                Tensor {
+                    key: "blocks.0.norm.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![48],
+                    body: Body::Data(plain_loc),
+                },
+                Tensor {
+                    key: "blocks.0.conv.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2],
+                    body: Body::Data(conv_loc),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let header = Header::new(vec![o0, o1], None, vec![comp], Metadata::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint_by_digest(&header_ref.sha256).unwrap();
+
+        // Intentionally place region offsets out of order (768, 256, 0, 1024) to verify sorting.
+        let layout = BlockRegionLayout {
+            name: "block_0".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            aligned_bytes: 1280,
+            raw_stored_bytes: 192 + 32 + 96 + 4,
+            logical_bytes: 192 + 32 + 96 + 4,
+            dominant_lane: QuantLane::Int8ConvRot,
+            tensors: vec![
+                BoundTensor {
+                    key: "blocks.0.attn.weight".into(),
+                    logical_dtype: "BF16".into(),
+                    logical_shape: vec![16, 12],
+                    lane: QuantLane::Int8ConvRot,
+                    stored_bytes: 224,
+                    logical_bytes: 384,
+                    parts: vec![
+                        BoundPart {
+                            role: "weight".into(),
+                            dtype: "I8".into(),
+                            shape: vec![16, 12],
+                            region_offset: 768,
+                            length: 192,
+                            chunk: weight_loc.chunk,
+                            chunk_offset: weight_loc.offset,
+                        },
+                        BoundPart {
+                            role: "scale".into(),
+                            dtype: "F32".into(),
+                            shape: vec![8],
+                            region_offset: 256,
+                            length: 32,
+                            chunk: scale_loc.chunk,
+                            chunk_offset: scale_loc.offset,
+                        },
+                    ],
+                },
+                BoundTensor {
+                    key: "blocks.0.norm.weight".into(),
+                    logical_dtype: "BF16".into(),
+                    logical_shape: vec![48],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 96,
+                    logical_bytes: 96,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "BF16".into(),
+                        shape: vec![48],
+                        region_offset: 0,
+                        length: 96,
+                        chunk: plain_loc.chunk,
+                        chunk_offset: plain_loc.offset,
+                    }],
+                },
+                BoundTensor {
+                    key: "blocks.0.conv.weight".into(),
+                    logical_dtype: "BF16".into(),
+                    logical_shape: vec![2],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 4,
+                    logical_bytes: 4,
+                    parts: vec![BoundPart {
+                        role: "convert_bf16".into(),
+                        dtype: "BF16".into(),
+                        shape: vec![2],
+                        region_offset: 1024,
+                        length: 4,
+                        chunk: conv_loc.chunk,
+                        chunk_offset: conv_loc.offset,
+                    }],
+                },
+            ],
+        };
+
+        let mut dst = vec![0u8; 1280];
+        let bytes_read = pack_checkpoint_region_bytes(&ck, "transformer", &layout, &mut dst).unwrap();
+        assert_eq!(bytes_read, 192 + 32 + 96 + 8);
+
+        // Verify byte-for-byte match for every packed slot and zeroed gaps.
+        assert_eq!(&dst[0..96], &c0[4096..4096 + 96]);
+        assert!(dst[96..256].iter().all(|&b| b == 0));
+        assert_eq!(&dst[256..256 + 32], &c1[0..32]);
+        assert!(dst[288..768].iter().all(|&b| b == 0));
+        assert_eq!(&dst[768..768 + 192], &c0[0..192]);
+        assert!(dst[960..1024].iter().all(|&b| b == 0));
+        let expected_bf16 = convert_packed_tensor_bytes(
+            "convert_bf16",
+            "F32",
+            conv_f32,
+            4,
+            "blocks.0.conv.weight",
+        )
+        .unwrap();
+        assert_eq!(&dst[1024..1028], expected_bf16.as_slice());
+        assert!(dst[1028..].iter().all(|&b| b == 0));
+
+        // Overlapping direct-copy ranges must fail loudly with Error::Weights.
+        let mut overlapping = layout.clone();
+        overlapping.tensors[0].parts[1].region_offset = 64; // overlaps [0..96]
+        let mut overlap_dst = vec![0u8; 1280];
+        let err = pack_checkpoint_region_bytes(&ck, "transformer", &overlapping, &mut overlap_dst)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("overlapping"),
+            "expected overlap error, got: {err}"
         );
     }
 }
