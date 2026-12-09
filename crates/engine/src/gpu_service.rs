@@ -586,6 +586,9 @@ impl Session {
     fn lane(&self) -> std::ops::Range<usize> {
         self.start..self.start + self.degree as usize
     }
+    fn is_native(&self) -> bool {
+        self.launch.mode == "native"
+    }
 }
 
 #[derive(Clone)]
@@ -3594,6 +3597,86 @@ impl Pool {
                 let _ = thread.join();
             }
         }
+    }
+
+    /// Terminates all idle native executor sessions (`sessions` + `deviceless`) and waits
+    /// (bounded 5s) for process exit and GPU memory release without stopping the pool.
+    /// Called during live Strassen hot-swap after `Updates::drain()` has closed admission.
+    pub(crate) fn retire_native_executors(&self) -> io::Result<()> {
+        let mut victims: Vec<Session> = Vec::new();
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            let keys: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| session.is_native())
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in keys {
+                if let Some(session) = sessions.remove(&key) {
+                    victims.push(session);
+                }
+            }
+        }
+        {
+            let mut deviceless = self.deviceless.lock().unwrap();
+            let mut idx = 0;
+            while idx < deviceless.len() {
+                if deviceless[idx].is_native() {
+                    victims.push(deviceless.remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        if victims.is_empty() {
+            return Ok(());
+        }
+        let mut retired = Vec::with_capacity(victims.len());
+        let mut first_error = None;
+        for session in victims {
+            let (plan, start) = (session.env.clone(), session.start);
+            let births = executor_births(&session.executor.birth, &session.followers);
+            let terminated = session.executor.terminate();
+            self.retire(&plan, start, &births);
+            if let Err(error) = terminated {
+                tracing::warn!("retiring idle native executor of {plan}: {error}");
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            retired.push((plan, start, births));
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if retired
+                .iter()
+                .flat_map(|(_, _, births)| births.iter())
+                .all(|birth| birth.ended().unwrap_or(true))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        for (plan, start, births) in &retired {
+            self.retire(plan, *start, births);
+        }
+        self.ledgers_exited();
+        self.idle_changed();
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        let lingering: Vec<u32> = retired
+            .iter()
+            .flat_map(|(_, _, births)| births.iter())
+            .filter(|birth| !birth.ended().unwrap_or(true))
+            .map(|birth| birth.pid)
+            .collect();
+        if !lingering.is_empty() {
+            return Err(io::Error::other(format!(
+                "idle native executor(s) did not exit within 5s: {lingering:?}"
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn stop(&self) -> io::Result<()> {

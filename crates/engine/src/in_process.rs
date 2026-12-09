@@ -450,6 +450,12 @@ impl InProcessHost {
                     gpu_cfg,
                     store.clone(),
                 )?)?;
+                if let Some(pool) = service.pool() {
+                    let pool = Arc::downgrade(&pool);
+                    updates.on_retire_native(Arc::new(move || {
+                        pool.upgrade().map_or(Ok(()), |pool| pool.retire_native_executors())
+                    }));
+                }
                 if let Err(error) = service.import_installed() {
                     tracing::warn!("importing the installed environments: {error}");
                 }

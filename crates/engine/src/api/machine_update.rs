@@ -43,6 +43,9 @@ struct Cohort {
     tensorfs: Option<Member>,
     /// The `cozy` binary, Engine: a release version, or the `engine` input's dev binary.
     engine: Option<String>,
+    /// Zero-Python Strassen runtime binaries/bundle: a signed `strassen-v*`/`strassen-rc-*`
+    /// release tag, or the `strassen` input's staged binary or `.tar.gz`/`.zip` bundle.
+    strassen: Option<String>,
     /// `"install"`: the build toolchain, alone (a kernel's first need, `Updates::kernels`).
     toolchain: Option<String>,
     /// The `cozy` release the caller installed at the machine's launch path (`cozy update`).
@@ -259,6 +262,18 @@ fn stage(
         Ok(Some(held(member, file)?.unwrap_or(Choice { version: value, ..Default::default() })))
     };
     let binary = choose("engine", BINARY, cohort.engine)?;
+    let strassen = choose("strassen", "", cohort.strassen)?;
+    if let Some(choice) = &strassen {
+        if choice.file.is_empty() && !platform::release::strassen_tag_valid(&choice.version) {
+            return Err(Error::validation(
+                "invalid_update",
+                format!(
+                    "{:?} is not a Strassen release tag (expected strassen-v* or strassen-rc-*)",
+                    choice.version
+                ),
+            ));
+        }
+    }
     let toolchain = match cohort.toolchain.as_deref() {
         None => false,
         Some("install") => true,
@@ -285,6 +300,7 @@ fn stage(
         gpu_memory_limit: limit,
         mode: cohort.mode,
         binary,
+        strassen,
         toolchain,
         torch: cohort.torch,
         notes,
@@ -314,6 +330,12 @@ pub(crate) async fn cancel(identity: &MachineIdentity, id: &str) -> Result<v1::R
 
 /// An update's refusal, by the HTTP status `Updates` names it with.
 fn refusal(code: u16, message: String) -> Error {
+    if code == 400 && message.starts_with("strassen_sidecar_protected:") {
+        return Error::validation("strassen_sidecar_protected", message);
+    }
+    if code == 409 && message.starts_with("strassen_only_python_update_refused:") {
+        return Error::conflict("strassen_only_python_update_refused", message);
+    }
     match code {
         400 => Error::validation("invalid_update", message),
         409 => Error::conflict("update_refused", message),
@@ -395,5 +417,43 @@ fn step_event(update: &Update, step: &crate::machine::update::Step) -> v1::Event
             total: step.total.into(),
             ..Default::default()
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cohort_parses_strassen_tag_and_file_without_unknown_fields() {
+        let tag_cohort: Cohort =
+            serde_json::from_str(r#"{"strassen": "strassen-rc-0.29.0"}"#).unwrap();
+        assert_eq!(tag_cohort.strassen.as_deref(), Some("strassen-rc-0.29.0"));
+        assert!(tag_cohort.unknown.is_empty());
+
+        let combined: Cohort = serde_json::from_str(
+            r#"{"engine": "0.29.0-dev", "strassen": "strassen-bundle.tar.gz"}"#,
+        )
+        .unwrap();
+        assert_eq!(combined.engine.as_deref(), Some("0.29.0-dev"));
+        assert_eq!(combined.strassen.as_deref(), Some("strassen-bundle.tar.gz"));
+        assert!(combined.unknown.is_empty());
+    }
+
+    #[test]
+    fn refusal_preserves_strassen_sidecar_protected_code() {
+        let err = refusal(
+            400,
+            "strassen_sidecar_protected: refusing to stage libstrassen_kernels_sm89.so".into(),
+        );
+        assert_eq!(err.code, "strassen_sidecar_protected");
+        assert_eq!(err.kind, api::error::Kind::Validation);
+
+        let err_py = refusal(
+            409,
+            "strassen_only_python_update_refused: COZY_STRASSEN_ONLY=1".into(),
+        );
+        assert_eq!(err_py.code, "strassen_only_python_update_refused");
+        assert_eq!(err_py.kind, api::error::Kind::Conflict);
     }
 }

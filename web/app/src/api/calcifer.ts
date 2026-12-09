@@ -1452,7 +1452,12 @@ torch: string,
  * Native executor backend advertised by this machine (`"strassen"` on zero-Python Strassen
  * pods); empty from older machines or default Python/auto machines.
  */
-executor_backend?: string, started_at_ms: number,
+executor_backend?: string,
+/**
+ * SHA-256 hex digest of the active Strassen runtime binary/bundle on this machine; empty when
+ * none is installed or reported.
+ */
+strassen_sha256?: string, started_at_ms: number,
 /**
  * When a rental releases itself, or this computer's machine exits, if it stays idle; none
  * while it works or is kept up.
@@ -1536,6 +1541,10 @@ kept_alive_ms?: number | null, };
  * Hub's target.
  */
 export type MachineUpdate = { runtime?: Component | null, tensorfs?: Component | null, engine?: Component | null,
+/**
+ * Zero-Python Strassen runtime binaries/bundle (`strassen-v*`/`strassen-rc-*` release tag or dev build).
+ */
+strassen?: Component | null,
 /**
  * Development only: the most of each GPU's memory the machine uses, in bytes; 0 lifts it.
  */

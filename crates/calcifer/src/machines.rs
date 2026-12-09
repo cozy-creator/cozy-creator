@@ -2705,6 +2705,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         tensorfs: frame.tensorfs.clone(),
         torch: frame.torch.clone(),
         executor_backend: frame.executor_backend.clone(),
+        strassen_sha256: frame.strassen_sha256.clone(),
         started_at_ms: frame.started_at_unix_ms,
         idle_deadline_ms: deadline(frame),
         gpus: frame
