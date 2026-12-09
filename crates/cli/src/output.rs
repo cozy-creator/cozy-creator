@@ -16,6 +16,10 @@ pub(crate) fn set_json_mode(enabled: bool) {
     JSON_MODE.store(enabled, Ordering::Relaxed);
 }
 
+pub(crate) fn is_json_mode() -> bool {
+    JSON_MODE.load(Ordering::Relaxed)
+}
+
 use anstyle::{AnsiColor, Style};
 use comfy_table::{ContentArrangement, presets};
 use api::error::{Envelope, Error};

@@ -292,22 +292,42 @@ fn size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error>
     }
 }
 
-/// A size as people write it: bytes, or a number of `KiB`, `MiB`, `GiB` or `TiB` (any case,
-/// with or without a space): `8GiB`, `1.5 GiB`, `512MiB`.
+/// A size as people write it: bytes, or a number of `KiB`, `MiB`, `GiB`, `TiB` (binary) or
+/// `KB`, `MB`, `GB`, `TB` (decimal) in any case, with or without a space: `8GiB`, `8GB`, `1.5 GiB`, `512MB`.
 pub fn parse_size(text: &str) -> Result<u64, String> {
     let text = text.trim();
     let digits = text.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(text.len());
     let (number, unit) = text.split_at(digits);
-    let shift = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 0,
-        "kib" => 10,
-        "mib" => 20,
-        "gib" => 30,
-        "tib" => 40,
-        _ => return Err(format!("{text:?} is not a size: write bytes or KiB, MiB, GiB, TiB (8GiB)")),
+    let multiplier: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kib" => 1u64 << 10,
+        "mib" => 1u64 << 20,
+        "gib" => 1u64 << 30,
+        "tib" => 1u64 << 40,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "tb" => 1_000_000_000_000,
+        _ => return Err(format!("{text:?} is not a size: write bytes or KB/KiB, MB/MiB, GB/GiB, TB/TiB (e.g. 8GiB, 8GB)")),
     };
+    if !number.contains('.') {
+        let value: u64 = number.parse().map_err(|e: std::num::ParseIntError| match e.kind() {
+            std::num::IntErrorKind::PosOverflow => format!("{text:?} overflows the maximum size"),
+            _ => format!("{text:?} is not a size: no number"),
+        })?;
+        return value
+            .checked_mul(multiplier)
+            .ok_or_else(|| format!("{text:?} overflows the maximum size"));
+    }
     let value: f64 = number.parse().map_err(|_| format!("{text:?} is not a size: no number"))?;
-    Ok((value * (1u64 << shift) as f64) as u64)
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("{text:?} is not a valid size"));
+    }
+    let scaled = value * multiplier as f64;
+    if !scaled.is_finite() || scaled >= 18_446_744_073_709_551_616.0_f64 {
+        return Err(format!("{text:?} overflows the maximum size"));
+    }
+    Ok(scaled as u64)
 }
 
 fn split(text: &str) -> Vec<String> {
@@ -605,5 +625,21 @@ mod tests {
         assert!(saved.contains("future = true"));
         assert!(saved.contains("# keep"));
         assert_eq!(Config::parse(&saved, "test").unwrap().0.calcifer.port, Some(8819));
+    }
+
+    #[test]
+    fn parse_size_accepts_decimal_and_binary_units_and_rejects_overflow() {
+        assert_eq!(parse_size("8GB").unwrap(), 8_000_000_000);
+        assert_eq!(parse_size("8 GiB").unwrap(), 8 * (1u64 << 30));
+        assert_eq!(parse_size("512MB").unwrap(), 512_000_000);
+        assert_eq!(parse_size("1.5 GB").unwrap(), 1_500_000_000);
+        assert_eq!(parse_size("256kb").unwrap(), 256_000);
+        assert_eq!(parse_size("2TB").unwrap(), 2_000_000_000_000);
+        assert_eq!(parse_size("18446744073709551615").unwrap(), u64::MAX);
+        assert!(parse_size("18446744073709551616").is_err());
+        assert!(parse_size("999999999999TiB").is_err());
+        assert!(parse_size("999999999999.5TiB").is_err());
+        assert!(parse_size("8XB").is_err());
+        assert!(parse_size("GB").is_err());
     }
 }

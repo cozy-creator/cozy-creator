@@ -253,6 +253,16 @@ pub(crate) async fn update(
     mode: Option<api::config::MachineMode>,
 ) -> Result<ExitCode, Error> {
     api::calcifer::local_usable(name)?;
+    if runtime.is_some() || tensorfs.is_some() {
+        let target = machine(ctx, name).await?;
+        if target.status.as_ref().is_some_and(super::is_strassen) {
+            return Err(strassen_python_update_refusal(
+                target.handle(),
+                runtime.is_some(),
+                tensorfs.is_some(),
+            ));
+        }
+    }
     kernel_less(ctx, name, runtime.as_deref()).await?;
     let ask = MachineUpdate {
         runtime: component(ctx, runtime, "cozy_runtime").await?,
@@ -302,17 +312,46 @@ pub(crate) async fn update(
 /// False when `local` runs it already.
 pub(crate) async fn activate(ctx: &Context, version: &str) -> Result<bool, Error> {
     let m = machine(ctx, "local").await?;
-    if m.status.as_ref().is_some_and(|s| s.version == version) {
+    let Some(ask) = activate_request(version, m.status.as_ref()) else {
         return Ok(false);
-    }
-    let ask = MachineUpdate {
-        engine: Some(Component::Version(version.into())),
-        torch: true,
-        ..Default::default()
     };
     let path = format!("{}/update", route("local")?);
     let updating: Updating = ctx.calcifer().await?.post(&path, &ask, Some(&mint_key())).await?;
     Ok(updating.run.is_some())
+}
+
+fn activate_request(version: &str, status: Option<&MachineStatus>) -> Option<MachineUpdate> {
+    if status.is_some_and(|s| s.version == version) {
+        return None;
+    }
+    let strassen = status.is_some_and(super::is_strassen);
+    Some(MachineUpdate {
+        engine: Some(Component::Version(version.into())),
+        torch: !strassen,
+        ..Default::default()
+    })
+}
+
+fn torch_skip_message(status: Option<&MachineStatus>) -> Option<&'static str> {
+    status
+        .is_some_and(super::is_strassen)
+        .then_some("executor: strassen (zero-Python)")
+}
+
+fn strassen_python_update_refusal(handle: &str, runtime: bool, tensorfs: bool) -> Error {
+    let flags = match (runtime, tensorfs) {
+        (true, true) => "--runtime and --tensorfs",
+        (true, false) => "--runtime",
+        (false, true) => "--tensorfs",
+        (false, false) => "--runtime/--tensorfs",
+    };
+    Error::new(
+        Kind::Usage,
+        "strassen_no_python",
+        format!("{handle} runs the zero-Python Strassen executor and does not use {flags}"),
+    )
+    .remedy("Update its Cozy binary with --engine instead")
+    .next(format!("cozy machine update {handle} --engine <VERSION|PATH>"))
 }
 
 /// Asks `local` for its own PyTorch base at its Hub's version, installed now as an ordinary update run followed here rather
@@ -330,7 +369,7 @@ pub(crate) async fn torch(ctx: &Context) -> String {
                 let mut local = machine(ctx, "local").await?;
                 loop {
                     if local.status.as_ref().is_some_and(|status| status.phase == "ready") {
-                        break 'ready Ok(());
+                        break 'ready Ok(local);
                     }
                     if local.state == MachineState::Stopped {
                         return Err(Error::new(Kind::Unavailable, "machine_unready", "local stopped before it was ready"));
@@ -346,8 +385,11 @@ pub(crate) async fn torch(ctx: &Context) -> String {
                 }
             }
         };
-        tokio::time::timeout(TORCH_WAIT, ready).await
+        let local = tokio::time::timeout(TORCH_WAIT, ready).await
             .map_err(|_| Error::new(Kind::Unavailable, "machine_unready", "local did not start within 5 minutes"))??;
+        if let Some(skipped) = torch_skip_message(local.status.as_ref()) {
+            return Ok::<_, Error>(skipped.to_owned());
+        }
         let ask = MachineUpdate { torch: true, ..Default::default() };
         let path = format!("{}/update", route("local")?);
         let Updating { machine: m, run, .. } = ctx.calcifer().await?.post(&path, &ask, Some(&mint_key())).await?;
@@ -540,20 +582,50 @@ fn stamp(wheel: &Path, local: &str) -> std::io::Result<PathBuf> {
     Ok(out)
 }
 
-/// The machine's three components after an update.
+/// The machine's components after an update.
 fn updated(ctx: &Context, name: &str, s: &MachineStatus) {
     if ctx.json {
-        output::json(&serde_json::json!({"machine": name, "engine": s.version, "runtime": s.runtime, "tensorfs": s.tensorfs, "mode": s.mode}));
+        let mut doc = serde_json::json!({
+            "machine": name,
+            "engine": s.version,
+            "runtime": s.runtime,
+            "tensorfs": s.tensorfs,
+            "mode": s.mode,
+        });
+        if !s.executor_backend.is_empty() {
+            doc["executor"] = serde_json::Value::String(s.executor_backend.clone());
+        }
+        output::json(&doc);
     } else {
         let build = if s.dev { " (dev build)" } else { "" };
-        output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, Runtime {}, TensorFS {}, mode {}", s.version, s.runtime, s.tensorfs,
-            if s.mode.is_empty() { "unknown" } else { &s.mode }));
+        let mode = if s.mode.is_empty() { "unknown" } else { &s.mode };
+        if super::is_strassen(s) {
+            output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, executor {}, mode {mode}", s.version, s.executor_backend));
+        } else {
+            output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, Runtime {}, TensorFS {}, mode {mode}", s.version, s.runtime, s.tensorfs));
+        }
     }
 }
 
 fn up_to_date(ctx: &Context, m: &Machine, s: &MachineStatus) -> Result<ExitCode, Error> {
     if ctx.json {
-        output::json(&serde_json::json!({"machine": m.name, "changed": false, "engine": s.version, "runtime": s.runtime, "tensorfs": s.tensorfs, "mode": s.mode}));
+        let mut doc = serde_json::json!({
+            "machine": m.name,
+            "changed": false,
+            "engine": s.version,
+            "runtime": s.runtime,
+            "tensorfs": s.tensorfs,
+            "mode": s.mode,
+        });
+        if !s.executor_backend.is_empty() {
+            doc["executor"] = serde_json::Value::String(s.executor_backend.clone());
+        }
+        output::json(&doc);
+    } else if super::is_strassen(s) {
+        output::say(ctx, &format!(
+            "{} runs Engine (cozy) {}, executor {}: the Hub's target, nothing to update",
+            m.name, s.version, s.executor_backend
+        ));
     } else {
         output::say(ctx, &format!(
             "{} runs Engine (cozy) {}, Runtime {}, TensorFS {}: the Hub's target, nothing to update",
@@ -561,4 +633,54 @@ fn up_to_date(ctx: &Context, m: &Machine, s: &MachineStatus) -> Result<ExitCode,
         ));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activate_request_omits_torch_on_strassen_machines() {
+        let strassen = MachineStatus {
+            version: "0.28.0".into(),
+            executor_backend: "strassen".into(),
+            ..Default::default()
+        };
+        let req = activate_request("0.29.0", Some(&strassen)).unwrap();
+        assert!(!req.torch, "Strassen machines must not receive torch: true");
+
+        let legacy = MachineStatus {
+            version: "0.28.0".into(),
+            ..Default::default()
+        };
+        let req = activate_request("0.29.0", Some(&legacy)).unwrap();
+        assert!(req.torch, "legacy Python machines keep torch: true");
+
+        let current = MachineStatus {
+            version: "0.29.0".into(),
+            executor_backend: "strassen".into(),
+            ..Default::default()
+        };
+        assert!(activate_request("0.29.0", Some(&current)).is_none());
+    }
+
+    #[test]
+    fn torch_skip_message_skips_pytorch_on_strassen() {
+        let strassen = MachineStatus {
+            executor_backend: "strassen".into(),
+            ..Default::default()
+        };
+        let msg = torch_skip_message(Some(&strassen)).expect("Strassen skips PyTorch");
+        assert!(msg.contains("strassen (zero-Python)"));
+        assert!(torch_skip_message(Some(&MachineStatus::default())).is_none());
+    }
+
+    #[test]
+    fn strassen_refuses_runtime_and_tensorfs_flags_early() {
+        let err = strassen_python_update_refusal("pod-1", true, false);
+        assert_eq!(err.kind, Kind::Usage);
+        assert_eq!(err.code, "strassen_no_python");
+        assert!(err.message.contains("--runtime"));
+        assert!(err.next.iter().any(|cmd| cmd.contains("--engine")));
+    }
 }

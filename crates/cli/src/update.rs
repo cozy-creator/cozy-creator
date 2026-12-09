@@ -60,7 +60,11 @@ async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, 
         match moves(&version, current) {
             Move::Up => {}
             Move::Stay => {
-                println!("cozy {current} is the newest release");
+                if ctx.json {
+                    crate::output::json(&up_to_date_document(current, &version, &binary));
+                } else {
+                    println!("cozy {current} is the newest release");
+                }
                 return Ok(None);
             }
             Move::Down => {
@@ -173,7 +177,7 @@ pub(crate) async fn offer(ctx: &Context) {
         anstream::eprintln!();
         return;
     }
-    if !matches!(answer.trim(), "" | "y" | "Y" | "yes") {
+    if !is_yes(&answer) {
         offered.declined = offered.latest.clone();
         keep(&path, &offered);
         anstream::eprintln!("staying on cozy {current}; `cozy update` updates it later");
@@ -285,6 +289,45 @@ fn step(step: &Step) -> &'static str {
         Step::Restarted => "restarted on the new binary",
         Step::NotRunning => "not running",
         Step::NotPorted => "not in this build yet",
+    }
+}
+
+fn up_to_date_document(current: &str, latest: &str, binary: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "status": "up_to_date",
+        "changed": false,
+        "from": current,
+        "to": latest,
+        "binary": binary,
+    })
+}
+
+fn is_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn up_to_date_json_emits_structured_document() {
+        let doc = up_to_date_document("0.29.0", "0.29.0", Path::new("/usr/local/bin/cozy"));
+        assert_eq!(doc["status"], "up_to_date");
+        assert_eq!(doc["changed"], false);
+        assert_eq!(doc["from"], "0.29.0");
+        assert_eq!(doc["to"], "0.29.0");
+        assert_eq!(doc["binary"], "/usr/local/bin/cozy");
+    }
+
+    #[test]
+    fn update_offer_accepts_case_insensitive_yes() {
+        for yes in ["", "\n", "y", "Y", "yes", "Yes", "YES", " yes \n"] {
+            assert!(is_yes(yes), "expected yes for {yes:?}");
+        }
+        for no in ["n", "N", "no", "No", "nope"] {
+            assert!(!is_yes(no), "expected no for {no:?}");
+        }
     }
 }
 

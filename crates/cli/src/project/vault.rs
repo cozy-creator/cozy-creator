@@ -267,8 +267,8 @@ pub(super) fn show_recovery(ctx: &Context, secret: &str) {
 
 /// Whether the current folder's project is an encrypted one that is locked now: what a verb unlocks at a terminal before it goes on.
 /// Busy (a lock or a conversion going) is not locked.
-pub(crate) async fn locked(ctx: &Context) -> bool {
-    let (Ok(path), Ok(client)) = (vault_path(None), ctx.calcifer().await) else { return false };
+pub(crate) async fn locked_at(ctx: &Context, directory: Option<PathBuf>) -> bool {
+    let (Ok(path), Ok(client)) = (vault_path(directory), ctx.calcifer().await) else { return false };
     client.get::<VaultStatus>(&path).await.is_ok_and(|status| status.encrypted && status.state == "locked")
 }
 
@@ -390,8 +390,8 @@ async fn request_once(ctx: &Context, client: &crate::calcifer_client::Client, pa
 }
 
 /// Called only after Open verified an interactive terminal. No status or secret preamble reaches stdout.
-pub(crate) async fn unlock_for_open(ctx: &Context) -> Result<(), Error> {
-    let path = vault_path(None)?;
+pub(crate) async fn unlock_for_open_at(ctx: &Context, directory: Option<PathBuf>) -> Result<(), Error> {
+    let path = vault_path(directory)?;
     let request = ask("unlock");
     let client = ctx.calcifer().await?;
     let changed = request_vault(ctx, &client, &path, &request).await?;

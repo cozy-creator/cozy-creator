@@ -80,3 +80,86 @@ async fn xs159_resumed_file_put_keeps_its_range_and_part_length() {
     assert_eq!(sent.headers.get("content-length").map(String::as_str), Some("2"));
     assert_eq!(sent.headers.get("content-range").map(String::as_str), Some("bytes 3-4/5"));
 }
+
+#[tokio::test]
+async fn download_verified_preserves_existing_file_on_hash_mismatch_and_replaces_on_match() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0; 1024];
+            let _ = socket.read(&mut buf).unwrap();
+            let body = b"fresh-payload";
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(body).unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let client = Client(Arc::new(Inner {
+        http: tensorfs::fetch::http(&[]).unwrap().no_proxy().build().unwrap(),
+        home: Home::under(dir.path()),
+        user_home: dir.path().to_owned(),
+        json: true,
+        holder: Mutex::new(Some(Holder {
+            address,
+            token: "fixture-token".into(),
+            pid: std::process::id(),
+            version: ::api::VERSION.into(),
+            started_at_ms: 0,
+        })),
+    }));
+    let dest = dir.path().join("output.bin");
+    std::fs::write(&dest, b"existing-good-output").unwrap();
+
+    // Wrong digest must fail BEFORE persisting, leaving existing file untouched.
+    let wrong = Digest::of(b"different-content");
+    let err = client
+        .download_verified("/v1/files/out", &dest, &wrong, &|_, _| {})
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "download_mismatch");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"existing-good-output");
+
+    // Matching digest replaces destination cleanly.
+    let right = Digest::of(b"fresh-payload");
+    let written = client
+        .download_verified("/v1/files/out", &dest, &right, &|_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(written, b"fresh-payload".len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"fresh-payload");
+    server.join().unwrap();
+}
+
+#[test]
+fn lock_free_probe_uses_shared_lock_without_deleting_holder_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::under(dir.path());
+    home.open().unwrap();
+    std::fs::create_dir_all(home.calcifer()).unwrap();
+    let lock = LockFile::new(home.calcifer_lock());
+    let held = lock.lock(LockKind::Exclusive).unwrap();
+    held.publish(b"{\"pid\":1}").unwrap();
+    // Simulate a holder record remaining on disk when checking lock_free.
+    let holder_path = home.calcifer_lock().with_extension("lock.holder");
+    let client = Client(Arc::new(Inner {
+        http: tensorfs::fetch::http(&[]).unwrap().no_proxy().build().unwrap(),
+        home,
+        user_home: dir.path().to_owned(),
+        json: true,
+        holder: Mutex::new(None),
+    }));
+    assert!(!client.lock_free(), "lock held exclusively must report not free");
+    assert!(holder_path.exists());
+    // Keep the file open without deleting holder (simulates holder still publishing).
+    let file = held.keep();
+    drop(file);
+    assert!(client.lock_free(), "unlocked file must report free");
+    assert!(holder_path.exists(), "shared lock_free probe must not unlink holder record");
+}

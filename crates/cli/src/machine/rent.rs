@@ -1,11 +1,11 @@
 //! `cozy machine rent`: the catalog, and one paid order Calcifer places and keeps under its key.
 use std::{
-    io::{IsTerminal as _, Write as _},
+    io::Write as _,
     process::ExitCode,
 };
 
 use api::{
-    calcifer::{Agreed, Ended, Machine, MachineKind, MachineState, NewMachine, Quote, RentalSkus, Rented, RunQuote},
+    calcifer::{Agreed, Ended, Machine, MachineKind, MachineState, NewMachine, Quote, RentalSku, RentalSkus, Rented, RunQuote},
     config::Origin,
     error::{Error, Kind},
 };
@@ -80,18 +80,29 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         return Ok(ExitCode::SUCCESS);
     }
     let agreed = Some(quoted.quote.agreed);
-    let rented: Rented = match calcifer.post("/v1/machines", &ask(agreed), Some(&key)).await {
-        // An answer lost on the way back may still have placed the order, which Calcifer keeps.
-        Err(e) if matches!(e.kind, Kind::Unavailable | Kind::Internal) => {
-            let e = match e.remedy {
-                Some(_) => e,
-                None => e.remedy("The rental may have started. Check before renting again"),
-            };
-            let e = e.next("cozy machine ls");
-            output::refusal(ctx, &e);
-            return Ok(ExitCode::from(UNFOLLOWED));
+    // Register SIGINT/SIGTERM before POST /v1/machines so Ctrl-C while the order is in flight
+    // warns the user and exits UNFOLLOWED (3) rather than silently orphaning a paid rental.
+    let stop = stopped();
+    tokio::pin!(stop);
+    let order = ask(agreed);
+    let post = calcifer.post::<_, Rented>("/v1/machines", &order, Some(&key));
+    let rented: Rented = tokio::select! {
+        answer = post => match answer {
+            // An answer lost on the way back may still have placed the order, which Calcifer keeps.
+            Err(e) if matches!(e.kind, Kind::Unavailable | Kind::Internal) => {
+                let e = match e.remedy {
+                    Some(_) => e,
+                    None => e.remedy("The rental may have started. Check before renting again"),
+                };
+                let e = e.next("cozy machine ls");
+                output::refusal(ctx, &e);
+                return Ok(ExitCode::from(UNFOLLOWED));
+            }
+            answer => answer?,
+        },
+        _ = &mut stop => {
+            return Ok(interrupted_before_accept(ctx, &sku, gpus));
         }
-        answer => answer?,
     };
     if ctx.json {
         // The order stands from here, so a script that stops watching mid-boot can name and end it.
@@ -115,12 +126,12 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
             rented.quote.disk_gb
         ));
     }
-    let machine = match follow(ctx, rented.machine.clone(), notices).await? {
+    let machine = match follow_with_stop(ctx, rented.machine.clone(), notices, stop).await? {
         Followed::Ready(machine) => machine,
         Followed::Unfollowed => return Ok(ExitCode::from(UNFOLLOWED)),
     };
     if ctx.json {
-        output::json(&Rented { machine, ..rented });
+        output::ndjson(&rental_ready(Rented { machine, ..rented }));
         return Ok(ExitCode::SUCCESS);
     }
     let name = machine.handle();
@@ -244,16 +255,19 @@ fn placed(q: &RunQuote) -> String {
 pub(crate) fn agree(ctx: &Context, quoted: &RunQuote) -> Result<bool, Error> {
     quoted.quote.warnings.iter().chain(&quoted.warnings).for_each(|warning| output::warn(warning));
     if ctx.json {
-        output::ndjson(&serde_json::json!({"quote": {
-            "sku": quoted.sku,
-            "gpus": quoted.gpus.unwrap_or(1),
-            "usd_micros_per_hour": quoted.quote.usd_micros_per_hour,
-            "container_disk_gb": quoted.quote.disk_gb,
-            "provider": quoted.quote.provider,
-            "datacenter": quoted.quote.datacenter,
-            "why": quoted.why,
-            "alternatives": quoted.alternatives,
-        }}));
+        output::ndjson(&serde_json::json!({
+            "type": "rental.quote",
+            "quote": {
+                "sku": quoted.sku,
+                "gpus": quoted.gpus.unwrap_or(1),
+                "usd_micros_per_hour": quoted.quote.usd_micros_per_hour,
+                "container_disk_gb": quoted.quote.disk_gb,
+                "provider": quoted.quote.provider,
+                "datacenter": quoted.quote.datacenter,
+                "why": quoted.why,
+                "alternatives": quoted.alternatives,
+            }
+        }));
     }
     let said = placed(quoted);
     let (offer, why) = said.split_once('\n').unwrap_or((&said, ""));
@@ -264,7 +278,7 @@ pub(crate) fn agree(ctx: &Context, quoted: &RunQuote) -> Result<bool, Error> {
         }
         return Ok(true);
     }
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    if !output::can_ask(ctx) {
         return Err(Error::new(Kind::Usage, "quote_unagreed", format!("Rental not confirmed: {offer}. Nothing was rented"))
             .remedy("Run the same command with --yes to accept this price"));
     }
@@ -273,11 +287,51 @@ pub(crate) fn agree(ctx: &Context, quoted: &RunQuote) -> Result<bool, Error> {
     }
     anstream::eprint!("Rent {offer}? [Y/n] ");
     let _ = std::io::stderr().flush();
+    Ok(read_confirm(&mut std::io::stdin().lock()))
+}
+
+/// Reads a `[Y/n]` confirmation line; EOF (Ctrl-D), read errors, or any non-yes answer returns `false`.
+fn read_confirm(reader: &mut impl std::io::BufRead) -> bool {
     let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return Ok(false);
+    if !matches!(reader.read_line(&mut line), Ok(1..)) {
+        return false;
     }
-    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes"))
+    matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+}
+
+/// Consistent NDJSON envelope for a ready rental, matching `rental.quote`/`rental.accepted`/`rental.unfollowed`.
+#[derive(serde::Serialize)]
+struct RentalReady {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    rented: Rented,
+}
+
+fn rental_ready(rented: Rented) -> RentalReady {
+    RentalReady { kind: "rental.ready", rented }
+}
+
+/// Emitted when SIGINT/SIGTERM arrives while `POST /v1/machines` is still in flight.
+fn interrupted_before_accept(ctx: &Context, sku: &str, gpus: u32) -> ExitCode {
+    if ctx.json {
+        output::ndjson(&serde_json::json!({
+            "type": "rental.unfollowed",
+            "rental_id": serde_json::Value::Null,
+            "name": serde_json::Value::Null,
+            "sku": sku,
+            "gpus": gpus,
+            "lost": "interrupted while placing rental order; check `cozy machine ls` before renting again",
+        }));
+    } else {
+        output::warn("interrupted while placing the rental order; the rental may have started and may begin billing");
+        output::next(ctx, &["cozy machine ls"]);
+        anstream::println!(
+            "{gpus}× {}: rental order may still be live; check `cozy machine ls` before renting again",
+            sku.to_ascii_uppercase()
+        );
+    }
+    ExitCode::from(UNFOLLOWED)
 }
 
 /// The price a `new` run's or render's quote was agreed at (`agree`): none for one that rents nothing. Declined, it is refused
@@ -310,14 +364,22 @@ const UNFOLLOWED: u8 = 3;
 pub(crate) async fn follow(
     ctx: &Context,
     booting: Machine,
+    notices: Notices,
+) -> Result<Followed, Error> {
+    follow_with_stop(ctx, booting, notices, stopped()).await
+}
+
+async fn follow_with_stop(
+    ctx: &Context,
+    booting: Machine,
     mut notices: Notices,
+    stop: impl Future<Output = ()>,
 ) -> Result<Followed, Error> {
     let id = booting
         .rental_id
         .clone()
         .unwrap_or_else(|| booting.name.clone());
     let mut machine = booting;
-    let stop = stopped();
     tokio::pin!(stop);
     let calcifer = match ctx.calcifer().await {
         Ok(calcifer) => calcifer,
@@ -334,7 +396,7 @@ pub(crate) async fn follow(
         }
         Err(e) => return Ok(unfollowed(ctx, &machine, Some(e))),
     };
-    let interactive = ctx.term.stderr;
+    let interactive = !ctx.json && ctx.term.stderr;
     let status = crate::progress::Line::stderr(interactive, None, |s| {
         format!("{} {} · {}", s.spinner(), s.msg(), s.elapsed())
     });
@@ -366,7 +428,7 @@ pub(crate) async fn follow(
                         if interactive {
                             status.set_message(api::names::shown(&line));
                         } else {
-                            anstream::eprintln!("{}", api::names::shown(&line));
+                            output::say(ctx, &line);
                         }
                         (said, said_at) = (line, std::time::Instant::now());
                     }
@@ -489,28 +551,7 @@ async fn catalog(ctx: &Context, hub: &Origin) -> Result<ExitCode, Error> {
         ["NAME", "GPU", "GPUS", "COMPUTE", "VRAM", "$/HOUR"],
     );
     for sku in &skus {
-        let width = &sku.widths[0];
-        let counts: Vec<String> = sku
-            .widths
-            .iter()
-            .map(|w| w.accelerator_count.to_string())
-            .collect();
-        let compute = match sku.compute_capability.as_str() {
-            "" => "—".into(),
-            cc => format!("sm_{}", cc.replace('.', "")),
-        };
-        table = table.row([
-            sku.name.clone(),
-            sku.accelerator_model.clone(),
-            counts.join(", "),
-            compute,
-            if sku.vram_gb > 0 {
-                format!("{} GB", sku.vram_gb)
-            } else {
-                "—".into()
-            },
-            usd(width.price_usd_micros_per_hour),
-        ]);
+        table = table.row(catalog_row(sku));
     }
     table.print();
     match skus.is_empty() {
@@ -521,6 +562,39 @@ async fn catalog(ctx: &Context, hub: &Origin) -> Result<ExitCode, Error> {
         true => output::say(ctx, "No machine is for rent on this Hub right now."),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn catalog_row(sku: &RentalSku) -> [String; 6] {
+    let counts: Vec<String> = sku
+        .widths
+        .iter()
+        .map(|w| w.accelerator_count.to_string())
+        .collect();
+    let gpus = if counts.is_empty() {
+        "—".into()
+    } else {
+        counts.join(", ")
+    };
+    let compute = match sku.compute_capability.as_str() {
+        "" => "—".into(),
+        cc => format!("sm_{}", cc.replace('.', "")),
+    };
+    let price = sku
+        .widths
+        .first()
+        .map_or_else(|| "—".into(), |w| usd(w.price_usd_micros_per_hour));
+    [
+        sku.name.clone(),
+        sku.accelerator_model.clone(),
+        gpus,
+        compute,
+        if sku.vram_gb > 0 {
+            format!("{} GB", sku.vram_gb)
+        } else {
+            "—".into()
+        },
+        price,
+    ]
 }
 
 #[cfg(test)]
@@ -551,5 +625,91 @@ mod tests {
 
         // `--image` requires `sku`, matching `--gpus` / `--disk-gb` / `--provider`.
         assert!(TestCli::try_parse_from(["rent", "--image", "strassen-cu132-linux-x86"]).is_err());
+    }
+
+    #[test]
+    fn confirm_returns_false_on_eof_and_never_places_rental() {
+        assert!(!read_confirm(&mut std::io::Cursor::new(b"")));
+        assert!(!read_confirm(&mut std::io::Cursor::new(b"n\n")));
+        assert!(!read_confirm(&mut std::io::Cursor::new(b"no\n")));
+        assert!(read_confirm(&mut std::io::Cursor::new(b"\n")));
+        assert!(read_confirm(&mut std::io::Cursor::new(b"y\n")));
+        assert!(read_confirm(&mut std::io::Cursor::new(b"Yes\n")));
+    }
+
+    #[test]
+    fn agree_refuses_without_prompting_under_json_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(
+            true,
+            false,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(dir.path()),
+                user_home: dir.path().into(),
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        );
+        let quoted: RunQuote = serde_json::from_value(serde_json::json!({
+            "sku": "rtx-5090",
+            "gpus": 1,
+            "quote": {
+                "usd_micros_per_hour": 1_500_000,
+                "disk_gb": 300,
+                "expected_hours": 1.0,
+                "expected_download_gb": 0,
+                "expected_total_usd_micros": 1_500_000,
+                "agreed": { "usd_micros_per_hour": 1_500_000 }
+            }
+        }))
+        .unwrap();
+        let err = agree(&ctx, &quoted).unwrap_err();
+        assert_eq!(err.code, "quote_unagreed");
+    }
+
+    #[test]
+    fn catalog_row_handles_empty_widths_without_panicking() {
+        let sku: RentalSku = serde_json::from_value(serde_json::json!({
+            "name": "empty-sku",
+            "accelerator_model": "RTX 5090",
+            "compute_capability": "12.0",
+            "vram_gb": 32,
+            "widths": []
+        }))
+        .unwrap();
+        let row = catalog_row(&sku);
+        assert_eq!(row[0], "empty-sku");
+        assert_eq!(row[2], "—");
+        assert_eq!(row[3], "sm_120");
+        assert_eq!(row[4], "32 GB");
+        assert_eq!(row[5], "—");
+    }
+
+    #[test]
+    fn rental_ready_emits_type_and_flattened_rented_fields() {
+        let rented: Rented = serde_json::from_value(serde_json::json!({
+            "machine": {
+                "name": "ryuk",
+                "kind": "rental",
+                "state": "ready",
+                "hub": "https://tensorhub.com"
+            },
+            "quote": {
+                "usd_micros_per_hour": 1_500_000,
+                "disk_gb": 300,
+                "expected_hours": 1.0,
+                "expected_download_gb": 0,
+                "expected_total_usd_micros": 1_500_000,
+                "agreed": { "usd_micros_per_hour": 1_500_000 }
+            },
+            "replay": false
+        }))
+        .unwrap();
+        let value = serde_json::to_value(rental_ready(rented)).unwrap();
+        assert_eq!(value["type"], "rental.ready");
+        assert_eq!(value["machine"]["name"], "ryuk");
+        assert_eq!(value["replay"], false);
     }
 }

@@ -103,21 +103,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         _ => None,
     };
     if let Some(m) = &machine {
-        checks.push(match (&m.status, &m.unreachable) {
-            (Some(_), None) => Check::ok("machine", format!("{} reports itself", m.name)),
-            (Some(_), Some(why)) => Check::ok(
-                "machine",
-                format!("{} did not answer just now ({why}); its last report follows", m.name),
-            ),
-            (None, why) => Check::bad(
-                "machine",
-                format!(
-                    "{} cannot be checked: {}",
-                    m.name,
-                    why.as_deref().unwrap_or("it has not reported its status yet")
-                ),
-            ),
-        });
+        checks.push(machine_check(m));
     }
     if let Some((m, status)) = machine.as_ref().and_then(|m| Some((m, m.status.as_ref()?))).filter(|(_, status)| status.disk_total_bytes > 0) {
         checks.push(disk(&m.name, status));
@@ -454,5 +440,57 @@ fn service(ctx: &Context) -> Check {
     match services.ensure(&spec) {
         Ok(_) => Check::fixed("service", "defined for the installed cozy", "rewrote its definition"),
         Err(e) => Check::bad("service", format!("not defined for the installed cozy, and writing it failed: {e}")),
+    }
+}
+
+fn machine_check(m: &Machine) -> Check {
+    match (&m.status, &m.unreachable) {
+        (Some(_), None) => Check::ok("machine", format!("{} reports itself", m.name)),
+        (Some(_), Some(why)) => Check::bad(
+            "machine",
+            format!("{} did not answer just now ({why}); its last report follows", m.name),
+        ),
+        (None, why) => Check::bad(
+            "machine",
+            format!(
+                "{} cannot be checked: {}",
+                m.name,
+                why.as_deref().unwrap_or("it has not reported its status yet")
+            ),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use api::calcifer::{MachineKind, MachineState, MachineStatus};
+
+    fn sample_machine() -> Machine {
+        Machine {
+            name: "local".into(),
+            kind: MachineKind::Local,
+            state: MachineState::Ready,
+            status: Some(MachineStatus::default()),
+            unreachable: None,
+            ..serde_json::from_value(serde_json::json!({
+                "name": "local",
+                "kind": "local",
+                "state": "ready",
+                "hub": "https://tensorhub.com"
+            }))
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn unreachable_machine_with_cached_status_is_unhealthy() {
+        let mut m = sample_machine();
+        assert!(machine_check(&m).ok);
+
+        m.unreachable = Some("connection refused".into());
+        let check = machine_check(&m);
+        assert!(!check.ok, "unreachable machine must mark doctor unhealthy even with cached status");
+        assert!(check.state.contains("connection refused"));
     }
 }

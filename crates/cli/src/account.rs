@@ -34,6 +34,9 @@ fn at(hub: &Origin) -> At {
 pub(crate) async fn login(ctx: &Context, args: Login) -> Result<ExitCode, Error> {
     let hub = ctx.hub();
     let calcifer = ctx.calcifer().await?;
+    if args.key.is_some() || args.export.is_some() {
+        calcifer.own_account().await?;
+    }
     if let Some(file) = &args.key {
         let key = std::fs::read_to_string(file).map_err(|e| {
             Error::credential("hub_credential", format!("{}: {e}", file.display())).next(ctx.config.login(hub))
@@ -233,13 +236,28 @@ pub(crate) async fn whoami(ctx: &Context, _args: Whoami) -> Result<ExitCode, Err
 }
 
 /// One line from stdin after a prompt on stderr.
-fn ask_line(_ctx: &Context, prompt: &str, what: &str) -> Result<String, Error> {
+fn ask_line(ctx: &Context, prompt: &str, what: &str) -> Result<String, Error> {
+    if !output::can_ask(ctx) {
+        return Err(Error::new(
+            Kind::Usage,
+            "input_missing",
+            format!("Cannot prompt for {what} without an interactive terminal"),
+        )
+        .remedy("Run interactively without --json, or sign in with --key <file>"));
+    }
     anstream::eprint!("{prompt}");
     let _ = anstream::stderr().flush();
     let mut line = String::new();
-    std::io::stdin()
+    let read = std::io::stdin()
         .read_line(&mut line)
         .map_err(|e| Error::new(Kind::Usage, "input_unreadable", format!("the {what}: {e}")))?;
+    if read == 0 {
+        return Err(Error::new(
+            Kind::Usage,
+            "input_missing",
+            format!("Enter your {what}"),
+        ));
+    }
     let line = line.trim();
     if line.is_empty() {
         return Err(Error::new(
@@ -249,4 +267,29 @@ fn ask_line(_ctx: &Context, prompt: &str, what: &str) -> Result<String, Error> {
         ));
     }
     Ok(line.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ask_line_refuses_under_json_mode_without_prompting() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(
+            true,
+            false,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(dir.path()),
+                user_home: dir.path().into(),
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        );
+        let err = ask_line(&ctx, "Email: ", "email").unwrap_err();
+        assert_eq!(err.kind, Kind::Usage);
+        assert_eq!(err.code, "input_missing");
+    }
 }

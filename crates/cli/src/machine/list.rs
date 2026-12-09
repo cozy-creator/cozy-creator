@@ -22,7 +22,7 @@ pub(crate) const FIELDS: &[&str] = &[
     "machines.alias", "machines.unverified", "machines.broken", "machines.unreachable", "machines.boot", "machines.reason", "machines.end_failed",
     "machines.running", "machines.queued", "machines.rental.sku", "machines.rental.accelerator", "machines.rental.gpus",
     "machines.rental.usd_micros_per_hour", "machines.rental.spend_usd_micros", "machines.rental.spend_basis",
-    "machines.rental.rented_at_ms", "machines.status.version", "machines.status.phase", "machines.status.gpus.index",
+    "machines.rental.rented_at_ms", "machines.status.version", "machines.status.phase", "machines.status.executor_backend", "machines.status.gpus.index",
     "machines.status.gpus.name", "machines.status.gpus.memory_bytes", "machines.status.idle_deadline_ms", "machines.held", "machines.unheld",
     "machines.status.others", "machines.status.ssh_sessions", "machines.status.kept_alive_ms",
 ];
@@ -303,8 +303,14 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
             }
             let readings = gpus.map_or(&[][..], |gpus| &gpus.gpus[..]);
             let now = |gpu: &GpuReading| (format!("GPU {} now", gpu.index), gpu_now(gpu));
-            for (key, value) in status_fields(status) {
-                let versions = key == "tensorfs";
+            let fields = status_fields(status);
+            let rc_after = fields.iter().rposition(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    "version" | "platform" | "phase" | "executor" | "commit" | "runtime" | "tensorfs" | "torch"
+                )
+            });
+            for (idx, (key, value)) in fields.into_iter().enumerate() {
                 // Each GPU's use now under its own line (cl-1191).
                 let reading = readings.iter().find(|gpu| key == format!("GPU {}", gpu.index));
                 record = record.field(&key, value);
@@ -312,7 +318,9 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
                     record = record.field(&key, value);
                 }
                 // A dev home's rental and the open RC (cl-922), beside its versions.
-                if let Some(rc) = m.rc.as_ref().filter(|_| versions) {
+                if rc_after == Some(idx)
+                    && let Some(rc) = &m.rc
+                {
                     record = record.field("rc", format!("{} {}: {}", rc.rc, rc.state, rc.detail));
                 }
             }
@@ -459,6 +467,9 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
         ("platform".into(), status.platform.clone()),
         ("phase".into(), status.phase.clone()),
     ];
+    if !status.executor_backend.is_empty() {
+        fields.push(("executor".into(), status.executor_backend.clone()));
+    }
     if !status.update.is_empty() {
         fields.push(("update".into(), status.update.clone()));
     }
@@ -529,8 +540,22 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
         let kinds = [("models", status.disk_models_bytes), ("package environments", status.disk_environments_bytes), ("Runtime", status.disk_runtime_bytes), ("run files", status.disk_runs_bytes)];
         let measured: u64 = kinds.iter().map(|(_, bytes)| bytes).sum();
         if measured > 0 {
+            let strassen = super::is_strassen(status);
             let other = (status.disk_total_bytes.saturating_sub(status.disk_free_bytes)).saturating_sub(measured);
-            let parts: Vec<String> = kinds.into_iter().filter(|(kind, bytes)| *kind != "run files" || *bytes > 0).chain([("other", other)]).map(|(kind, bytes)| format!("{kind} {}", crate::output::bytes(bytes))).collect();
+            let parts: Vec<String> = kinds
+                .into_iter()
+                .filter(|(kind, bytes)| {
+                    if *bytes > 0 {
+                        return true;
+                    }
+                    if *kind == "run files" {
+                        return false;
+                    }
+                    !(strassen && matches!(*kind, "package environments" | "Runtime"))
+                })
+                .chain([("other", other)])
+                .map(|(kind, bytes)| format!("{kind} {}", crate::output::bytes(bytes)))
+                .collect();
             fields.push(("disk use".into(), parts.join(" · ")));
         }
     }
@@ -802,5 +827,86 @@ fn kind_cell(ctx: &Context, m: &Machine) -> String {
     match ctx.other_hub(&m.hub) {
         Some(hub) => format!("{}{dev} at {hub}", kind(m)),
         None => format!("{}{dev}", kind(m)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use api::calcifer::RcFollow;
+
+    fn test_ctx() -> Context {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        Context::new(
+            false,
+            false,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(&path),
+                user_home: path,
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        )
+    }
+
+    #[test]
+    fn strassen_machine_show_displays_executor_preserves_rc_and_omits_zero_python_disk_buckets() {
+        let ctx = test_ctx();
+        let status = MachineStatus {
+            version: "0.29.0".into(),
+            platform: "linux-x86_64".into(),
+            phase: "ready".into(),
+            commit: "abc1234".into(),
+            executor_backend: "strassen".into(),
+            runtime: String::new(),
+            tensorfs: String::new(),
+            torch: String::new(),
+            disk_total_bytes: 100 << 30,
+            disk_free_bytes: 80 << 30,
+            disk_models_bytes: 10 << 30,
+            disk_environments_bytes: 0,
+            disk_runtime_bytes: 0,
+            disk_runs_bytes: 0,
+            ..Default::default()
+        };
+        let fields = status_fields(&status);
+        assert!(
+            fields.iter().any(|(k, v)| k == "executor" && v == "strassen"),
+            "expected executor field in {fields:?}"
+        );
+        let disk_use = fields
+            .iter()
+            .find(|(k, _)| k == "disk use")
+            .map(|(_, v)| v.as_str())
+            .expect("disk use present");
+        assert!(disk_use.contains("models"));
+        assert!(!disk_use.contains("package environments"), "zero-byte Python bucket leaked: {disk_use}");
+        assert!(!disk_use.contains("Runtime"), "zero-byte Python bucket leaked: {disk_use}");
+
+        let m = Machine {
+            name: "pod-strassen".into(),
+            kind: MachineKind::Rental,
+            state: MachineState::Ready,
+            status: Some(status),
+            rc: Some(RcFollow {
+                rc: "rc/0.29.0".into(),
+                state: "current".into(),
+                detail: "matches open RC".into(),
+            }),
+            ..serde_json::from_value(serde_json::json!({
+                "name": "pod-strassen",
+                "kind": "rental",
+                "state": "ready",
+                "hub": "https://tensorhub.com"
+            }))
+            .unwrap()
+        };
+        let rendered = record(&ctx, &m, None).lines().join("\n");
+        assert!(rendered.contains("executor"), "rendered missing executor:\n{rendered}");
+        assert!(rendered.contains("strassen"), "rendered missing strassen:\n{rendered}");
+        assert!(rendered.contains("rc/0.29.0 current: matches open RC"), "rc line dropped on Strassen pod:\n{rendered}");
     }
 }

@@ -64,6 +64,7 @@ enum Verb {
     // Billing stops when the Hub confirms termination. Ctrl-C stops following
     // the request while Calcifer continues to carry it out.
     /// End a rental or remove an added machine after its outputs arrive.
+    #[command(aliases = ["rm", "remove"])]
     End {
         /// Machine name or rental ID.
         name: String,
@@ -84,16 +85,16 @@ enum Verb {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Update a machine's Runtime, TensorFS and Cozy binary.
+    /// Update a machine's Cozy binary (and legacy Python Runtime/TensorFS where used).
     Update {
         /// Machine name or rental ID.
         name: String,
         // Releases come from PyPI or GitHub prereleases. Updating only Runtime
         // keeps compatible TensorFS, otherwise it resolves a compatible release.
-        /// Runtime version or path to a wheel or source checkout.
+        /// Legacy Python Runtime version or path to a wheel or source checkout.
         #[arg(long, value_name = "VERSION|PATH")]
         runtime: Option<String>,
-        /// TensorFS version or path to a wheel or source checkout.
+        /// Legacy Python TensorFS version or path to a wheel or source checkout.
         #[arg(long, value_name = "VERSION|PATH")]
         tensorfs: Option<String>,
         // A dev binary on local also replaces the installed CLI and Calcifer.
@@ -356,6 +357,11 @@ async fn no_login(ctx: &Context, m: &Machine) -> Error {
     }
 }
 
+/// Whether a machine advertises the zero-Python Strassen native executor.
+pub(crate) fn is_strassen(status: &api::calcifer::MachineStatus) -> bool {
+    status.executor_backend.eq_ignore_ascii_case("strassen")
+}
+
 /// The line `machine ls` and `status` show where this OS runs no models itself (no `local`).
 pub(crate) fn local_note() -> Option<String> {
     let off = api::calcifer::local_usable("local").err()?;
@@ -375,7 +381,14 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::ssh_command;
+    use super::{Args, Verb, ssh_command};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct MachineCli {
+        #[command(flatten)]
+        args: Args,
+    }
 
     #[test]
     fn ssh_command_rejects_empty_login_args_without_panicking() {
@@ -386,5 +399,13 @@ mod tests {
         assert_eq!(cmd.get_program(), "ssh");
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args, ["root@example", "--", "uptime"]);
+    }
+
+    #[test]
+    fn machine_end_accepts_rm_and_remove_aliases() {
+        for alias in ["end", "rm", "remove"] {
+            let parsed = MachineCli::try_parse_from(["machine", alias, "ryuk"]).unwrap();
+            assert!(matches!(parsed.args.verb, Verb::End { ref name, force: false } if name == "ryuk"));
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! Status lines on stderr. `Line` can be hidden; `Transfer` uses one TTY line or sparse
-//! non-TTY snapshots, including with --json, without writing progress to stdout.
+//! non-TTY snapshots, and stays silent in `--json` mode so stdout/stderr stay clean for scripts.
 use std::{
     io::Write as _,
     sync::{Arc, Mutex},
@@ -131,8 +131,13 @@ impl Drop for Shared {
 pub(crate) struct Line(Option<Arc<Shared>>);
 
 impl Line {
-    /// A line on stderr when `shown`, laid out by `layout` ([`WIDE_BAR`] marks the bar), else hidden.
+    /// A line on stderr when `shown` (and not in `--json` mode), laid out by `layout` ([`WIDE_BAR`] marks the bar), else hidden.
     pub(crate) fn stderr(shown: bool, len: Option<u64>, layout: fn(&Shown) -> String) -> Self {
+        Self::stderr_with_json(shown, len, layout, crate::output::is_json_mode())
+    }
+
+    fn stderr_with_json(shown: bool, len: Option<u64>, layout: fn(&Shown) -> String, json: bool) -> Self {
+        let shown = shown && !json;
         let now = Instant::now();
         let state = State {
             msg: String::new(),
@@ -254,8 +259,10 @@ struct TransferShared {
     tty: bool,
     line: Line,
     state: Mutex<TransferState>,
-    /// Off a terminal, nothing: the caller says what it moved once, at its end.
+    /// Off a terminal (or under `--json`), nothing: the caller says what it moved once, at its end.
     muted: bool,
+    /// Suppresses all stderr progress/warnings in `--json` mode.
+    json: bool,
 }
 
 impl Drop for TransferShared {
@@ -280,18 +287,26 @@ impl Transfer {
     }
 
     fn shown(tty: bool, label: impl Into<String>, muted: bool) -> Self {
+        Self::shown_with_json(tty, label, muted, crate::output::is_json_mode())
+    }
+
+    fn shown_with_json(tty: bool, label: impl Into<String>, muted: bool, json: bool) -> Self {
+        let tty = tty && !json;
+        let muted = muted || json;
         let label: String = label.into();
-        let line = Line::stderr(tty, None, |shown| format!("{} {}", shown.spinner(), shown.msg()));
-        let meter = Self(Arc::new(TransferShared { label: single_line(&label), tty, line, muted, state: Mutex::new(TransferState {
+        let line = Line::stderr_with_json(tty, None, |shown| format!("{} {}", shown.spinner(), shown.msg()), json);
+        let meter = Self(Arc::new(TransferShared { label: single_line(&label), tty, line, muted, json, state: Mutex::new(TransferState {
             phase: "starting".into(), finalizing: false, counts: TransferCounts::default(),
             measured: None, last_moved: None, rate: None, logged: None, finished: false,
         }) }));
-        let weak = Arc::downgrade(&meter.0);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(100));
-            let Some(shared) = weak.upgrade() else { return };
-            if !shared.tick() { return; }
-        });
+        if tty || !muted {
+            let weak = Arc::downgrade(&meter.0);
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let Some(shared) = weak.upgrade() else { return };
+                if !shared.tick() { return; }
+            });
+        }
         meter
     }
 
@@ -324,6 +339,9 @@ impl Transfer {
 
     /// A warning belongs above the active meter, never in its counters or final JSON.
     pub(crate) fn println(&self, text: impl AsRef<str>) {
+        if self.0.json || crate::output::is_json_mode() {
+            return;
+        }
         let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let text = single_line(text.as_ref());
         if self.0.tty && !state.finished { self.0.line.println(text); }
@@ -593,5 +611,16 @@ mod transfer_tests {
         assert!(shown.contains("0.0 MB/s ETA —"));
         measure_transfer(&mut state, 1_500_000, began + Duration::from_secs(6));
         assert_eq!(state.rate, Some(500_000.0));
+    }
+
+    #[test]
+    fn json_mode_silences_line_and_transfer_stderr() {
+        let line = Line::stderr_with_json(true, None, |s| s.msg().to_owned(), true);
+        assert!(line.0.is_none());
+        let meter = Transfer::shown_with_json(true, "Downloading", false, true);
+        assert!(!meter.0.tty);
+        assert!(meter.0.muted);
+        assert!(meter.0.json);
+        assert!(meter.0.line.0.is_none());
     }
 }

@@ -113,7 +113,7 @@ pub(crate) async fn fix(ctx: &Context) {
             Err(why) => say(&format!("{name}: not fetched now ({why}); cozy fetches it when a feature first needs it")),
         }
     }
-    // This computer's machine holds its PyTorch before its first run (cl-1030).
+    // This computer's machine prepares its executor environment before its first run (cl-1030).
     if platform::Os::CURRENT.local_inference() {
         say(&crate::machine::torch(ctx).await);
     }
@@ -122,9 +122,18 @@ pub(crate) async fn fix(ctx: &Context) {
 /// Why `tool` is wanted, as the one question says it.
 fn why(tool: &Tool) -> String {
     match tool.name {
-        "cc" => "Triton kernels need a C compiler".into(),
+        "cc" => "JIT-compiled GPU kernels need a C compiler".into(),
         _ => format!("without it, {}", tool.cost),
     }
+}
+
+/// Reads a `[Y/n]` confirmation line; EOF (Ctrl-D), read errors, or any non-yes answer returns `false`.
+fn read_confirm(reader: &mut impl std::io::BufRead) -> bool {
+    let mut answer = String::new();
+    if !matches!(reader.read_line(&mut answer), Ok(1..)) {
+        return false;
+    }
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
 }
 
 /// Whether this computer has an NVIDIA GPU its driver serves.
@@ -223,11 +232,10 @@ fn linux(ctx: &Context, wanted: &[&'static Tool], path: &[PathBuf], listed: &str
                 say(&format!("cozy needs these on this computer:\n{listed}\nTo install them, run:\n  {said}"));
                 return;
             };
-            use std::io::{BufRead as _, Write as _};
+            use std::io::Write as _;
             let _ = write!(tty, "cozy needs these on this computer:\n{listed}\nInstall them now with sudo {manager}? [Y/n] ");
-            let mut answer = String::new();
-            let _ = std::io::BufReader::new(&tty).read_line(&mut answer);
-            if matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no") {
+            let _ = tty.flush();
+            if !read_confirm(&mut std::io::BufReader::new(&tty)) {
                 say(&format!("Not installed. To install them later, run:\n  {said}"));
                 return;
             }
@@ -278,20 +286,14 @@ async fn windows(ctx: &Context, wanted: &[&'static Tool], path: &[PathBuf], list
         .output()
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "True");
     if !admin {
-        if ctx.json && !ctx.yes {
-            say(&format!("cozy needs these on this computer:\n{listed}\nTo install them:\n  {}", said.join("\n  ")));
-            return;
-        }
         if !ctx.yes {
-            if !std::io::stdin().is_terminal() {
+            if !crate::output::can_ask(ctx) {
                 say(&format!("cozy needs these on this computer:\n{listed}\nTo install them:\n  {}", said.join("\n  ")));
                 return;
             }
             eprint!("cozy needs these on this computer:\n{listed}\nInstall them now? [Y/n] ");
             let _ = std::io::Write::flush(&mut std::io::stderr());
-            let mut answer = String::new();
-            let _ = std::io::stdin().read_line(&mut answer);
-            if matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no") {
+            if !read_confirm(&mut std::io::stdin().lock()) {
                 say(&format!("Not installed. To install them later:\n  {}", said.join("\n  ")));
                 return;
             }
@@ -342,5 +344,28 @@ async fn winfsp(admin: bool) -> bool {
             .arg(format!("exit (Start-Process msiexec -ArgumentList '/i','\"{}\"','/qn','/norestart','ADDLOCAL=ALL' -Verb RunAs -Wait -PassThru).ExitCode", msi.display()))
             .status()
             .is_ok_and(quiet),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirm_returns_false_on_eof_and_declines() {
+        assert!(!read_confirm(&mut std::io::Cursor::new(b"")));
+        assert!(!read_confirm(&mut std::io::Cursor::new(b"n\n")));
+        assert!(!read_confirm(&mut std::io::Cursor::new(b"no\n")));
+        assert!(!read_confirm(&mut std::io::Cursor::new(b"nope\n")));
+        assert!(read_confirm(&mut std::io::Cursor::new(b"\n")));
+        assert!(read_confirm(&mut std::io::Cursor::new(b"y\n")));
+        assert!(read_confirm(&mut std::io::Cursor::new(b"Yes\n")));
+    }
+
+    #[test]
+    fn cc_reason_is_not_triton_specific() {
+        let reason = why(platform::tools::tool("cc"));
+        assert!(!reason.contains("Triton"));
+        assert!(reason.contains("C compiler"));
     }
 }
