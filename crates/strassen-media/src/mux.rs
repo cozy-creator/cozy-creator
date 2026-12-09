@@ -709,8 +709,8 @@ fn create_new_file_no_follow(path: &Path) -> Result<File> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        // `O_NOFOLLOW` on Linux aarch64 (`0x10000`) atomically refuses symlink targets.
-        opts.custom_flags(0x10000);
+        // `O_NOFOLLOW` on Linux aarch64 (`0x8000` / `0o100000`) atomically refuses symlink targets.
+        opts.custom_flags(0x8000);
     }
     #[cfg(target_os = "macos")]
     {
@@ -783,6 +783,7 @@ impl TempDirGuard {
         for _ in 0..1024 {
             let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = parent.join(format!(".cozy_media_{tag}_{pid}_{id}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = DirBuilder::new();
             #[cfg(unix)]
             {
@@ -1342,6 +1343,8 @@ impl Mp4StreamWriter {
             ])
             .arg(&v_arg)
             .args([
+                "-protocol_whitelist",
+                "file",
                 "-f",
                 "f32le",
                 "-ar",
@@ -1982,6 +1985,24 @@ mod tests {
 
     #[cfg(feature = "ffmpeg")]
     #[test]
+    fn ffmpeg_path_and_concat_security_guards_run_without_ffmpeg_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ffmpeg_file_arg(Path::new("bad\0.mp4")).is_err());
+        assert_eq!(
+            ffmpeg_file_arg(Path::new("-dash.mp4")).unwrap(),
+            OsString::from("file:-dash.mp4")
+        );
+        let bad_nl = dir.path().join("evil\nfile 'other.mp4'");
+        if File::create(&bad_nl).is_ok() {
+            assert!(
+                format_concat_entry(&bad_nl).is_err(),
+                "newline in concat path must be refused"
+            );
+        }
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
     fn live_ffmpeg_bt709_mux_probe_read_splice_and_security_guards() {
         if !ffmpeg_available() || !ffprobe_available() {
             return;
@@ -2019,19 +2040,7 @@ mod tests {
         assert_eq!(aud_24k.sample_rate, 24_000);
         assert!(!aud_24k.left.is_empty());
 
-        // 2. Hardened symlink + NUL + aliasing + concat newline guards
-        assert!(ffmpeg_file_arg(Path::new("bad\0.mp4")).is_err());
-        assert_eq!(
-            ffmpeg_file_arg(Path::new("-dash.mp4")).unwrap(),
-            OsString::from("file:-dash.mp4")
-        );
-        let bad_nl = dir.path().join("evil\nfile 'other.mp4'");
-        if File::create(&bad_nl).is_ok() {
-            assert!(
-                format_concat_entry(&bad_nl).is_err(),
-                "newline in concat path must be refused"
-            );
-        }
+        // 2. Hardened symlink guards on live MP4 paths
         #[cfg(unix)]
         {
             let link = dir.path().join("link.mp4");

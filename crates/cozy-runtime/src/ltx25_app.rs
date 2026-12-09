@@ -8,7 +8,7 @@
 //!   [`ltx_2_5::LTX2LatentUpsamplerModel`] -> [`ltx_2_5::runner::Ltx25Pipeline`] (Stage 2 refine) ->
 //!   [`ltx_2_5::AutoencoderKLLTX2Video`] + [`ltx_2_5::AutoencoderKLLTX2Audio`] +
 //!   [`ltx_2_5::LTX2VocoderWithBWE`] (48 kHz stereo) via [`ltx_2_5::run_two_stage_av`].
-//! - Streaming BT.709 H.264 + 48 kHz stereo AAC MP4 muxing via [`minimax_h3::mux::Mp4StreamWriter`]
+//! - Streaming BT.709 H.264 + 48 kHz stereo AAC MP4 muxing via [`strassen_media::mux::Mp4StreamWriter`]
 //!   and canonical `result.canonical` + `ResultRef` spooling.
 
 use std::collections::BTreeMap;
