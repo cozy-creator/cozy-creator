@@ -53,7 +53,7 @@ use minimax_h3::looks_like_ph3_text_connector_component;
 #[cfg(feature = "cuda")]
 use minimax_h3::runner::MinimaxH3Weights;
 #[cfg(feature = "cuda")]
-use minimax_h3::video_vae::decoder::{H3ViTDecoder, H3ViTDecoderConfig};
+use minimax_h3::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderConfig};
 #[cfg(feature = "cuda")]
 use minimax_h3::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
 #[cfg(feature = "cuda")]
@@ -815,6 +815,11 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
     let weights = MinimaxH3Weights::load(&dit_cfg, &dit_loader)?;
     let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
 
+    let vae_comp = vae_ck
+        .component(vae_comp_name)
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    let dec_cfg = H3ViTDecoderConfig::from_component(vae_comp, H3DecoderMode::PH3Image3d)
+        .map_err(|e| Error::Config(format!("p-h3-image VAE PH3Image3d decoder config: {e}")))?;
     let vae_loader = WeightLoader::from_checkpoint_live(
         Arc::clone(&engine),
         vae_ck,
@@ -823,7 +828,7 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
     )?;
     let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &vae_loader)
         .map_err(|e| Error::Config(format!("p-h3-image VAE encoder init: {e}")))?;
-    let decoder = H3ViTDecoder::load(H3ViTDecoderConfig::ph3_image_3d(), &vae_loader)
+    let decoder = H3ViTDecoder::load(dec_cfg, &vae_loader)
         .map_err(|e| Error::Config(format!("p-h3-image VAE PH3Image3d decoder init: {e}")))?;
     let mut vae_bridge =
         PH3ImageVaeBridge::new(encoder, decoder).map_err(|e| Error::Config(e.to_string()))?;
@@ -1067,10 +1072,10 @@ mod tests {
         //    conditions[0], reused directly as `start` (matching target latent grid), and
         //    receives the `"Edit <Picture 1>. "` prompt prefix + `include_final_norm=true`.
         let dir = tempfile::tempdir().unwrap();
-        let src_png_bytes =
-            encode_rgb_with_format(&[128u8; 4 * 4 * 3], 4, 4, ImageFormat::Png).unwrap();
-        let src_png_path = dir.path().join("input_4x4.png");
-        std::fs::write(&src_png_path, &src_png_bytes).unwrap();
+        let src_webp_bytes =
+            strassen_media::image::encode_webp_rgb(&[128u8; 4 * 4 * 3], 4, 4).unwrap();
+        let src_webp_path = dir.path().join("input_4x4.webp");
+        std::fs::write(&src_webp_path, &src_webp_bytes).unwrap();
 
         let sock = dir.path().join("ph3-upscale-llm.ipc");
         let listener = LocalListener::bind(&sock).unwrap();
@@ -1180,7 +1185,7 @@ mod tests {
             height: 8,
             megapixels: 16.0,
             aspect_ratio: Some("1:1".into()),
-            references: vec![ImageInputSource::Path(src_png_path)],
+            references: vec![ImageInputSource::Path(src_webp_path)],
             upscale: true,
             denoise: PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
             seed: 19,

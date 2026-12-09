@@ -977,20 +977,20 @@ mod tests {
         let ctrl_rgb: Vec<u8> = (0..(side * side * 3) as usize)
             .map(|i| ((i * 37) % 251) as u8)
             .collect();
-        let ctrl_png = dir.path().join("ctrl.png");
+        let ctrl_webp = dir.path().join("ctrl.webp");
         std::fs::write(
-            &ctrl_png,
-            encode_rgb_with_format(&ctrl_rgb, side, side, ImageFormat::Png).unwrap(),
+            &ctrl_webp,
+            strassen_media::image::encode_webp_rgb(&ctrl_rgb, side, side).unwrap(),
         )
         .unwrap();
 
         let mask_rgb: Vec<u8> = (0..(side * side * 3) as usize)
             .map(|i| if i < (side * side * 3) as usize / 2 { 255 } else { 0 })
             .collect();
-        let mask_png = dir.path().join("mask.png");
+        let mask_webp = dir.path().join("mask.webp");
         std::fs::write(
-            &mask_png,
-            encode_rgb_with_format(&mask_rgb, side, side, ImageFormat::Png).unwrap(),
+            &mask_webp,
+            strassen_media::image::encode_webp_rgb(&mask_rgb, side, side).unwrap(),
         )
         .unwrap();
 
@@ -1070,7 +1070,7 @@ mod tests {
         //    and produces a distinct image from Base!
         let edit_extras = Krea2RequestExtras {
             control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit),
-            reference_images: vec![ImageInputSource::Path(ctrl_png.clone())],
+            reference_images: vec![ImageInputSource::Path(ctrl_webp.clone())],
             ..Krea2RequestExtras::default()
         };
         let edit_png = run_case(&mut pipeline, "edit", &edit_extras).unwrap();
@@ -1083,7 +1083,7 @@ mod tests {
         //    channel_control actually reached Krea2Transformer2DModel!).
         let depth_extras = Krea2RequestExtras {
             control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
-            control_image: Some(ImageInputSource::Path(ctrl_png.clone())),
+            control_image: Some(ImageInputSource::Path(ctrl_webp.clone())),
             ..Krea2RequestExtras::default()
         };
         assert!(
@@ -1121,8 +1121,8 @@ mod tests {
             .unwrap();
         let inpaint_extras = Krea2RequestExtras {
             control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint),
-            control_image: Some(ImageInputSource::Path(ctrl_png)),
-            mask_image: Some(ImageInputSource::Path(mask_png)),
+            control_image: Some(ImageInputSource::Path(ctrl_webp)),
+            mask_image: Some(ImageInputSource::Path(mask_webp)),
             ..Krea2RequestExtras::default()
         };
         let inpaint_png = run_case(&mut pipeline, "inpaint-ov", &inpaint_extras).unwrap();

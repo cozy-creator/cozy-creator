@@ -7,7 +7,7 @@
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn;
 use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::WeightLoader;
+use strassen::v1::weights::{PinnedModule, WeightLoader};
 use strassen::{Error, Result};
 
 use crate::config::{BiRefNetConfig, MulScaleInput, SqueezeBlock};
@@ -87,32 +87,43 @@ impl SqueezeModule {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BiRefNetInner {
+    bb: SwinTransformer,
+    squeeze_module: SqueezeModule,
+    decoder: BiRefNetDecoder,
+}
+
 /// Complete eval-mode BiRefNet architecture (`bb` + `squeeze_module` + `decoder`).
 #[derive(Debug, Clone)]
 pub struct BiRefNet {
     pub config: BiRefNetConfig,
-    pub bb: SwinTransformer,
-    pub squeeze_module: SqueezeModule,
-    pub decoder: BiRefNetDecoder,
+    inner: PinnedModule<Box<BiRefNetInner>>,
 }
 
 impl BiRefNet {
     /// Load all eval-mode weights from a `strassen::v1::weights::WeightLoader`.
     pub fn from_loader(wl: &WeightLoader, config: BiRefNetConfig) -> Result<Self> {
         config.validate()?;
-        let bb = SwinTransformer::from_loader(&wl.pp("bb"), &config)?;
-        let squeeze_module = SqueezeModule::from_loader(&wl.pp("squeeze_module"), &config)?;
-        let decoder = BiRefNetDecoder::from_loader(&wl.pp("decoder"), &config)?;
-        Ok(Self {
-            config,
-            bb,
-            squeeze_module,
-            decoder,
-        })
+        let inner = wl.pinned_group("birefnet", |g| {
+            let bb = SwinTransformer::from_loader(&g.pp("bb"), &config)?;
+            let squeeze_module = SqueezeModule::from_loader(&g.pp("squeeze_module"), &config)?;
+            let decoder = BiRefNetDecoder::from_loader(&g.pp("decoder"), &config)?;
+            Ok(Box::new(BiRefNetInner {
+                bb,
+                squeeze_module,
+                decoder,
+            }))
+        })?;
+        Ok(Self { config, inner })
     }
 
-    /// Run Swin backbone + optional `mul_scl_ipt` (`0.5×` multi-scale pass) + `cxt` fusion.
-    pub fn forward_enc(&self, ctx: &StepCtx, x: &Tensor) -> Result<[Tensor; 4]> {
+    fn forward_enc_inner(
+        &self,
+        m: &BiRefNetInner,
+        ctx: &StepCtx,
+        x: &Tensor,
+    ) -> Result<[Tensor; 4]> {
         if x.ndim() != 4 {
             return Err(Error::Config(format!(
                 "BiRefNet expects 4D NCHW input, got {:?}",
@@ -134,13 +145,13 @@ impl BiRefNet {
         }
 
         let x_bf16 = nn::to_dtype(ctx, x, DType::Bf16)?;
-        let [mut x1, mut x2, mut x3, mut x4] = self.bb.forward(ctx, &x_bf16)?;
+        let [mut x1, mut x2, mut x3, mut x4] = m.bb.forward(ctx, &x_bf16)?;
 
         match self.config.mul_scl_ipt {
             MulScaleInput::None => {}
             MulScaleInput::Cat => {
                 let x_half = bilinear_interpolate_nchw(ctx, &x_bf16, h / 2, w / 2, true)?;
-                let [x1_, x2_, x3_, x4_] = self.bb.forward(ctx, &x_half)?;
+                let [x1_, x2_, x3_, x4_] = m.bb.forward(ctx, &x_half)?;
                 let u1 = bilinear_interpolate_nchw(ctx, &x1_, x1.dim(2)?, x1.dim(3)?, true)?;
                 let u2 = bilinear_interpolate_nchw(ctx, &x2_, x2.dim(2)?, x2.dim(3)?, true)?;
                 let u3 = bilinear_interpolate_nchw(ctx, &x3_, x3.dim(2)?, x3.dim(3)?, true)?;
@@ -152,7 +163,7 @@ impl BiRefNet {
             }
             MulScaleInput::Add => {
                 let x_half = bilinear_interpolate_nchw(ctx, &x_bf16, h / 2, w / 2, true)?;
-                let [x1_, x2_, x3_, x4_] = self.bb.forward(ctx, &x_half)?;
+                let [x1_, x2_, x3_, x4_] = m.bb.forward(ctx, &x_half)?;
                 let u1 = bilinear_interpolate_nchw(ctx, &x1_, x1.dim(2)?, x1.dim(3)?, true)?;
                 let u2 = bilinear_interpolate_nchw(ctx, &x2_, x2.dim(2)?, x2.dim(3)?, true)?;
                 let u3 = bilinear_interpolate_nchw(ctx, &x3_, x3.dim(2)?, x3.dim(3)?, true)?;
@@ -181,12 +192,20 @@ impl BiRefNet {
         Ok([x1, x2, x3, x4])
     }
 
+    /// Run Swin backbone + optional `mul_scl_ipt` (`0.5×` multi-scale pass) + `cxt` fusion.
+    pub fn forward_enc(&self, ctx: &StepCtx, x: &Tensor) -> Result<[Tensor; 4]> {
+        self.inner
+            .with_pinned(ctx, |m| self.forward_enc_inner(m, ctx, x))
+    }
+
     /// Run full BiRefNet forward pass returning raw mask logits `[B, 1, H, W]` (`DType::Bf16`).
     pub fn forward_logits(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let x_bf16 = nn::to_dtype(ctx, x, DType::Bf16)?;
-        let [x1, x2, x3, x4] = self.forward_enc(ctx, &x_bf16)?;
-        let x4 = self.squeeze_module.forward(ctx, x4)?;
-        self.decoder.forward(ctx, &x_bf16, &x1, &x2, &x3, x4)
+        self.inner.with_pinned(ctx, |m| {
+            let x_bf16 = nn::to_dtype(ctx, x, DType::Bf16)?;
+            let [x1, x2, x3, x4] = self.forward_enc_inner(m, ctx, &x_bf16)?;
+            let x4 = m.squeeze_module.forward(ctx, x4)?;
+            m.decoder.forward(ctx, &x_bf16, &x1, &x2, &x3, x4)
+        })
     }
 
     /// Run full BiRefNet forward pass returning `sigmoid(logits)` alpha probabilities `[B, 1, H, W]`

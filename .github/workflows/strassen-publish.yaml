@@ -276,8 +276,9 @@ jobs:
             fi
           fi
 
-          # 2. Build varena shared core so cozy-llama links libvarena.so (C ABI v1).
-          cargo build --release --locked --target "$TARGET" -p varena --features cuda
+          # 2. Build self-contained varena cdylib (statically linking libstd) so cozy-llama links
+          #    libvarena.so without an unresolved libstd-*.so dependency.
+          cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda --crate-type cdylib
 
           # 3. Build cozy-llama against patched llama.cpp + libmtmd + libvarena.
           #    Provide libcuda.so.1 stub via link-time-only -rpath-link on GPU-less CI runners
@@ -493,11 +494,12 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          # 1. Build varena shared core first so cozy-llm/cozy-llama links libvarena.so cleanly.
-          cargo build --release --locked --target "$TARGET" -p varena --features cuda
-
-          # 2. Build cozy-runtime with native Rust Strassen CUDA support (zero Python).
+          # 1. Build cozy-runtime with native Rust Strassen CUDA support (zero Python).
           cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features cuda
+
+          # 2. Build self-contained libvarena.so via cdylib (statically linking libstd so
+          #    libvarena.so has zero libstd-*.so dependency on user machines).
+          cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda --crate-type cdylib
 
           # 3. Stage archive: strassen-runtime-<target>.tar.gz
           stage="dist/strassen-runtime-$TARGET"
@@ -527,6 +529,10 @@ jobs:
               fi
               if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
                 echo "::error::$bin has unresolved dynamic libraries"
+                exit 1
+              fi
+              if printf '%s\n' "$bin_ldd" | grep -E 'libstd-[0-9a-f]+\.so'; then
+                echo "::error::$bin unexpectedly links dynamic Rust libstd"
                 exit 1
               fi
             done
@@ -583,6 +589,10 @@ jobs:
                 echo "::error::$bin has unresolved dynamic libraries"
                 exit 1
               fi
+              if printf '%s\n' "$bin_ldd" | grep -E 'libstd-[0-9a-f]+\.so'; then
+                echo "::error::$bin unexpectedly links dynamic Rust libstd"
+                exit 1
+              fi
             done
           fi
 
@@ -597,16 +607,17 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = "Stop"
-          # 1. Build varena.dll (+ varena.dll.lib) first for cozy-llm linkage.
-          cargo build --release --locked --target $env:TARGET -p varena --features cuda
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          # 2. Build cozy-runtime.exe with native Rust Strassen CUDA support.
+          # 1. Build cozy-runtime.exe with native Rust Strassen CUDA support.
           cargo build --release --locked --target $env:TARGET -p cozy-runtime --bin cozy-runtime --features cuda
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # 2. Build self-contained varena.dll (+ varena.dll.lib) via cdylib (statically linking std)
+          #    for cozy-llm linkage without a missing std-*.dll runtime dependency.
+          cargo rustc --release --locked --target $env:TARGET -p varena --lib --features cuda --crate-type cdylib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           # 3. Build cozy-llm.exe linked against varena.
-          #    On MSVC, `varena` (crate-type = ["dylib", "rlib"]) emits `varena.dll.lib`, whereas
+          #    On MSVC, `varena` (`--crate-type cdylib`) emits `varena.dll` + `varena.dll.lib`, whereas
           #    `varena-client` links `#[link(name = "varena")]` (`varena.lib`). Copy the import lib
           #    so MSVC's linker resolves `varena.lib` directly.
           $VarenaDir = Join-Path $PWD "target\$($env:TARGET)\release"

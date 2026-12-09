@@ -2025,6 +2025,32 @@ impl WeightLoader {
     }
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn validate_checkpoint_tensor_numel(
+    key: &str,
+    ckpt_shape: &[u64],
+    expected_shape: &DimVec,
+    src_dtype: &str,
+    expected_dtype: DType,
+) -> Result<()> {
+    let expected_numel = expected_shape.numel()? as u64;
+    let ckpt_numel = ckpt_shape
+        .iter()
+        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| {
+            Error::Weights(format!(
+                "tensor {key:?}: checkpoint shape {ckpt_shape:?} element count overflows u64"
+            ))
+        })?;
+    if ckpt_numel != expected_numel {
+        return Err(Error::Weights(format!(
+            "tensor {key:?}: checkpoint shape {ckpt_shape:?} ({ckpt_numel} elements, {src_dtype}) != expected shape {:?} ({expected_numel} elements, {expected_dtype})",
+            expected_shape.as_slice()
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 fn build_cuda_region_layout(
     manifest: &BlockGroupManifest,
@@ -2058,6 +2084,13 @@ fn build_cuda_region_layout(
                 Body::Data(loc) => {
                     let off = align_up_256(cursor);
                     let src_dtype = t_hdr.dtype.name();
+                    validate_checkpoint_tensor_numel(
+                        &e.key,
+                        &t_hdr.shape,
+                        &e.shape,
+                        src_dtype,
+                        e.dtype,
+                    )?;
                     let (role, stored_dtype, len) = if e.dtype == DType::Bf16
                         && !src_dtype.eq_ignore_ascii_case("BF16")
                     {
@@ -2091,6 +2124,13 @@ fn build_cuda_region_layout(
                 }
                 Body::Encoded { parts: enc_parts, .. } => {
                     if e.lane == QuantLane::Bf16 {
+                        validate_checkpoint_tensor_numel(
+                            &e.key,
+                            &t_hdr.shape,
+                            &e.shape,
+                            t_hdr.dtype.name(),
+                            e.dtype,
+                        )?;
                         let off = align_up_256(cursor);
                         let (role, stored_dtype) = if e.dtype == DType::F32 {
                             ("convert_f32".to_owned(), "f32".to_owned())
@@ -2969,6 +3009,158 @@ mod tests {
         let err = wl.tensor_dtype("extra.unused_f64_meta", [2], DType::F32).unwrap_err();
         assert!(
             err.to_string().contains("unsupported plain dtype F64"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_checkpoint_tensor_numel_catches_shape_mismatch_with_clear_error() {
+        let expected_2048 = DimVec::from_slice(&[2048, 24]).unwrap();
+        let expected_1024 = DimVec::from_slice(&[1024, 24]).unwrap();
+
+        // Exact element count match succeeds (both for same-dtype and convert_bf16/convert_f32).
+        validate_checkpoint_tensor_numel(
+            "decoder.proj_in.weight",
+            &[2048, 24],
+            &expected_2048,
+            "F32",
+            DType::Bf16,
+        )
+        .expect("matching element count must succeed");
+
+        // Mismatched [2048, 24] vs [1024, 24] fails loudly with both shapes and element counts.
+        let err = validate_checkpoint_tensor_numel(
+            "decoder.proj_in.weight",
+            &[2048, 24],
+            &expected_1024,
+            "F32",
+            DType::Bf16,
+        )
+        .expect_err("mismatched element count must fail loudly");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("decoder.proj_in.weight")
+                && msg.contains("49152")
+                && msg.contains("24576")
+                && msg.contains("[2048, 24]")
+                && msg.contains("[1024, 24]"),
+            "unexpected error: {msg}"
+        );
+
+        // Overflowing checkpoint shape fails loudly.
+        let ovf = validate_checkpoint_tensor_numel(
+            "bad.overflow",
+            &[u64::MAX, 2],
+            &expected_1024,
+            "F32",
+            DType::F32,
+        )
+        .expect_err("overflowing shape must fail");
+        assert!(ovf.to_string().contains("overflow"));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn build_cuda_region_layout_rejects_shape_mismatch_on_convert_bf16_and_convert_f32() {
+        use std::collections::BTreeMap;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
+            Tensor as TfsTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let raw_f32 = vec![0u8; 2048 * 24 * 4];
+        let raw_bf16 = vec![0u8; 2048 * 24 * 2];
+        let mut chunk = Vec::with_capacity(raw_f32.len() + raw_bf16.len() + 4096);
+        chunk.extend_from_slice(&raw_f32);
+        let pad = (4096 - (chunk.len() % 4096)) % 4096;
+        chunk.resize(chunk.len() + pad, 0);
+        let bf16_off = chunk.len() as u64;
+        chunk.extend_from_slice(&raw_bf16);
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "vae".into(),
+                class: ClassRef::new("diffusers", "0.36.0", "AutoencoderKLMiniMaxH3Image"),
+                config: Config::new(),
+                tensors: vec![
+                    TfsTensor {
+                        key: "decoder.proj_in.weight".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![2048, 24],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: raw_f32.len() as u64,
+                        }),
+                    },
+                    TfsTensor {
+                        key: "decoder.norm_out.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![2048, 24],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: bf16_off,
+                            length: raw_bf16.len() as u64,
+                        }),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let ck = Arc::new(
+            store
+                .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+                .unwrap(),
+        );
+        let spec = Arc::new(CheckpointSpec::from_header(ck.header(), "vae").unwrap());
+        let mode = LoaderMode::Checkpoint {
+            spec,
+            policy: QuantPolicy::auto(),
+            live_checkpoint: Some(ck),
+        };
+        let manifest = BlockGroupManifest {
+            name: "vae_decoder_pinned".into(),
+            kind: BlockGroupKind::PinnedShared,
+            logical_bytes: 0,
+            aligned_bytes: 0,
+            weights: Vec::new(),
+            sub_phases: Vec::new(),
+        };
+
+        let bad_bf16_entry = ActiveWeightEntry {
+            key: "decoder.proj_in.weight".into(),
+            shape: DimVec::from_slice(&[1024, 24]).unwrap(),
+            dtype: DType::Bf16,
+            lane: QuantLane::Bf16,
+            logical_bytes: 1024 * 24 * 2,
+        };
+        let err = build_cuda_region_layout(&manifest, &[bad_bf16_entry], &mode)
+            .expect_err("convert_bf16 shape mismatch must fail loudly at layout time");
+        assert!(
+            err.to_string().contains("2048") && err.to_string().contains("1024"),
+            "unexpected error: {err}"
+        );
+
+        let bad_f32_entry = ActiveWeightEntry {
+            key: "decoder.norm_out.weight".into(),
+            shape: DimVec::from_slice(&[1024, 24]).unwrap(),
+            dtype: DType::F32,
+            lane: QuantLane::Bf16,
+            logical_bytes: 1024 * 24 * 4,
+        };
+        let err = build_cuda_region_layout(&manifest, &[bad_f32_entry], &mode)
+            .expect_err("convert_f32 shape mismatch must fail loudly at layout time");
+        assert!(
+            err.to_string().contains("2048") && err.to_string().contains("1024"),
             "unexpected error: {err}"
         );
     }

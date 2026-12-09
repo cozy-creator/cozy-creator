@@ -43,7 +43,7 @@ use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 #[cfg(feature = "cuda")]
 use minimax_h3::image_h3::MinimaxH3ImageWeights;
 #[cfg(feature = "cuda")]
-use minimax_h3::video_vae::decoder::{H3ViTDecoder, H3ViTDecoderConfig};
+use minimax_h3::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderConfig};
 #[cfg(feature = "cuda")]
 use minimax_h3::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
 #[cfg(feature = "cuda")]
@@ -558,6 +558,11 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     let weights = MinimaxH3ImageWeights::load(&cfg, &dit_loader)?;
     let mut pipeline = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights);
 
+    let dec_comp = dec_ck
+        .component(&dec_comp_name)
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    let dec_cfg = H3ViTDecoderConfig::from_component(dec_comp, H3DecoderMode::Image2d)
+        .map_err(|e| Error::Config(format!("minimax-h3-image VAE 2D decoder config: {e}")))?;
     let enc_loader = WeightLoader::from_checkpoint_live(
         Arc::clone(&engine),
         enc_ck,
@@ -572,7 +577,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     )?;
     let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader)
         .map_err(|e| Error::Config(format!("minimax-h3-image VAE encoder init: {e}")))?;
-    let decoder = H3ViTDecoder::load(H3ViTDecoderConfig::image_2d(), &dec_loader)
+    let decoder = H3ViTDecoder::load(dec_cfg, &dec_loader)
         .map_err(|e| Error::Config(format!("minimax-h3-image VAE 2D decoder init: {e}")))?;
     let mut vae_bridge =
         H3ImageVaeBridge::new(encoder, decoder).map_err(|e| Error::Config(e.to_string()))?;
