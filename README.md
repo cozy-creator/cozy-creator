@@ -201,3 +201,71 @@ For browser hot reload, put `dev = true` at the top of `~/.cozy/config.toml` and
 `development_web = "127.0.0.1:5173"` under `[calcifer]`, restart Calcifer, run `pnpm --dir web/app dev`,
 and open Calcifer's own address (`cozy open`). Calcifer fetches the page's code and HMR from Vite; the
 browser talks to Calcifer alone, and Vite answers no `/v1`. Remove the setting to use the embedded page.
+
+## Why "Strassen"
+
+Cozy's native Rust inference library (`crates/strassen`) is named **Strassen** for two reasons:
+
+1. **Volker Strassen**, whose 1969 paper [*Gaussian Elimination is not Optimal*](https://doi.org/10.1007/BF02165411)
+   proved that matrix multiplication can beat the textbook $O(n^3)$ bound — a fitting namesake for an
+   inference runtime built around fast matrix multiplication and architecture-specific GPU kernels.
+2. ***Straßen*** — the German word for "roads." Strassen is the road network underneath Cozy's models,
+   routing weights streamed through `varena`, deterministic scratch arenas, CUDA graphs, and multi-GPU
+   collectives so individual model crates stay small and free of low-level GPU plumbing.
+
+## Research & Acknowledgments
+
+Strassen, `varena`, and Cozy's native models draw on ideas from the following research and engineering work:
+
+- **Fast matrix multiplication (namesake):** Volker Strassen (1969),
+  [*Gaussian Elimination is not Optimal*](https://doi.org/10.1007/BF02165411), *Numerische Mathematik* 13, 354–356.
+- **Breakable CUDA graphs:** Frederik Gossen (Meta, 2026), *Breakable CUDA Graphs*, PyTorch Conference
+  North America 2026 ([`meta-pytorch/breakable-cuda-graphs`](https://github.com/meta-pytorch/breakable-cuda-graphs),
+  building on SGLang's breakable CUDA graphs) — inspired `StepCtx::no_graph` and Strassen's segmented
+  `StepGraph` replay tape, allowing eager ops (multi-GPU collectives, dynamic planning, host syncs) to
+  interleave with captured CUDA graph segments over a shared memory pool.
+- **CUDA graph memory safety & NCCL resilience:** Frank Lin (NVIDIA, 2026), *Memory Management in CUDA Graphs*,
+  and Bruce Chang (NVIDIA, 2026), *Resilient PyTorch Distributed with NCCL Shrink and Revoke*, PyTorch
+  Conference North America 2026 — informed Strassen's cross-stream lifetime rules, graph-aware pinned host
+  memory handling, and `ncclCommRevoke` teardown ordering.
+- **IO-aware and low-precision attention:**
+  - Tri Dao (2023), [*FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning*](https://arxiv.org/abs/2307.08691) (ICLR 2024).
+  - Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and Tri Dao (2024),
+    [*FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision*](https://arxiv.org/abs/2407.08608) (NeurIPS 2024).
+  - Jintao Zhang, Jia Wei, Pengle Zhang, Xiaoming Xu, Haofeng Huang, Haoxu Wang, Kai Jiang, Jianfei Chen,
+    and Jun Zhu (2025), [*SageAttention3: Microscaling FP4 Attention for Inference and An Exploration of 8-Bit Training*](https://arxiv.org/abs/2505.11594) (NeurIPS 2025).
+- **Multi-GPU sequence parallelism:** Sam Ade Jacobs, Masahiro Tanaka, Chengming Zhang, Minjia Zhang,
+  Shuaiwen Leon Song, Samyam Rajbhandari, and Yuxiong He (2023),
+  [*DeepSpeed Ulysses: System Optimizations for Enabling Training of Extreme Long Sequence Transformer Models*](https://arxiv.org/abs/2309.14509) —
+  extended in `strassen::dist` to arbitrary GPU counts.
+- **Low-bit quantization & Hadamard rotations:**
+  - Muyang Li, Yujun Lin, Zhekai Zhang, Tianle Cai, Xiuyu Li, Junxian Guo, Enze Xie, Chenlin Meng,
+    Jun-Yan Zhu, and Song Han (2024), [*SVDQuant: Absorbing Outliers by Low-Rank Components for 4-Bit Diffusion Models*](https://arxiv.org/abs/2411.05007)
+    (ICLR 2025; Nunchaku).
+  - Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Pashmina Cameron, Martin Jaggi,
+    Dan Alistarh, Torsten Hoefler, and James Hensman (2024),
+    [*QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs*](https://arxiv.org/abs/2404.00456) (NeurIPS 2024).
+- **Rotary embeddings, Diffusion Transformers, and Flow Matching:**
+  - Jianlin Su, Yu Lu, Shengfeng Pan, Ahmed Murtadha, Bo Wen, and Yunfeng Liu (2021),
+    [*RoFormer: Enhanced Transformer with Rotary Position Embedding*](https://arxiv.org/abs/2104.09864).
+  - William Peebles and Saining Xie (2022),
+    [*Scalable Diffusion Models with Transformers*](https://arxiv.org/abs/2212.09748) (ICCV 2023).
+  - Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le (2022),
+    [*Flow Matching for Generative Modeling*](https://arxiv.org/abs/2210.02747) (ICLR 2023).
+  - Xingchao Liu, Chengyue Gong, and Qiang Liu (2022),
+    [*Flow Straight and Fast: Learning to Generate and Transfer Data with Rectified Flow*](https://arxiv.org/abs/2209.03003) (ICLR 2023).
+
+## License
+
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or https://www.apache.org/licenses/LICENSE-2.0)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/licenses/MIT)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this
+repository by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.

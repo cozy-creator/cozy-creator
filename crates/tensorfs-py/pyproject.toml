@@ -9,7 +9,8 @@ name = "tensorfs"
 version = "0.29.0.dev0"
 description = "Load, store and share model weights: a self-describing tensor format, a deduplicating local store and the tfs CLI"
 readme = "README.md"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
 authors = [{ name = "Cozy Creator" }]
 requires-python = ">=3.10"
 keywords = ["model weights", "tensors", "safetensors", "quantization", "pytorch", "diffusers"]
