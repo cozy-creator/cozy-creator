@@ -50,7 +50,6 @@ use minimax_h3::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
 use strassen::v1::weights::WeightLoader;
-#[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
 /// Validated `minimax-h3-image` request parsed during `PrepareRequest` / `Invoke`.
@@ -495,6 +494,58 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     Ok((images, false, peak_vram_bytes))
 }
 
+/// Resolved encoder + decoder checkpoints and component names for `minimax-h3-image`.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct ResolvedH3ImageVae {
+    encoder_checkpoint: Arc<Checkpoint>,
+    encoder_component: String,
+    decoder_checkpoint: Arc<Checkpoint>,
+    decoder_component: String,
+}
+
+/// Resolve the `(encoder, decoder)` VAE checkpoints and component names for `minimax-h3-image`.
+///
+/// Always prefers `primary_checkpoint` over an optional companion `vae_checkpoint`, and explicitly
+/// excludes 3D `"video_vae"` (`patch_size_t = 4`, `Conv3d`) from `dec_ck` because it is never
+/// valid for [`minimax_h3::video_vae::decoder::H3DecoderMode::Image2d`].
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn resolve_h3_image_vae_components(
+    primary_checkpoint: &Arc<Checkpoint>,
+    vae_checkpoint: Option<&Arc<Checkpoint>>,
+) -> Result<ResolvedH3ImageVae> {
+    let find_comp = |names: &[&str]| -> Option<(Arc<Checkpoint>, String)> {
+        for ck in std::iter::once(primary_checkpoint).chain(vae_checkpoint) {
+            for &name in names {
+                if ck.header().component(name).is_some() {
+                    return Some((Arc::clone(ck), name.to_owned()));
+                }
+            }
+        }
+        None
+    };
+
+    let (encoder_checkpoint, encoder_component) =
+        find_comp(&["vae_encoder", "vae", "video_vae"]).ok_or_else(|| {
+            Error::Config(
+                "minimax-h3-image is missing required `vae_encoder`/`vae`/`video_vae` component in Load.models"
+                    .into(),
+            )
+        })?;
+    let (decoder_checkpoint, decoder_component) =
+        find_comp(&["vae_decoder", "vae"]).ok_or_else(|| {
+            Error::Config(
+                "minimax-h3-image is missing required 2D `vae_decoder`/`vae` component in Load.models (3D `video_vae` is incompatible with H3DecoderMode::Image2d)"
+                    .into(),
+            )
+        })?;
+    Ok(ResolvedH3ImageVae {
+        encoder_checkpoint,
+        encoder_component,
+        decoder_checkpoint,
+        decoder_component,
+    })
+}
+
 /// Live CUDA GPU execution for `ModelFamily::MinimaxH3Image`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -511,29 +562,12 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
-    let find_comp = |names: &[&str]| -> Option<(Arc<Checkpoint>, String)> {
-        for ck in vae_checkpoint.iter().chain(std::iter::once(&primary_checkpoint)) {
-            for &name in names {
-                if ck.header().component(name).is_some() {
-                    return Some((Arc::clone(ck), name.to_owned()));
-                }
-            }
-        }
-        None
-    };
-
-    let (enc_ck, enc_comp_name) = find_comp(&["vae_encoder", "vae", "video_vae"]).ok_or_else(|| {
-        Error::Config(
-            "minimax-h3-image is missing required `vae_encoder`/`vae`/`video_vae` component in Load.models"
-                .into(),
-        )
-    })?;
-    let (dec_ck, dec_comp_name) = find_comp(&["vae_decoder", "vae", "video_vae"]).ok_or_else(|| {
-        Error::Config(
-            "minimax-h3-image is missing required `vae_decoder`/`vae`/`video_vae` component in Load.models"
-                .into(),
-        )
-    })?;
+    let ResolvedH3ImageVae {
+        encoder_checkpoint: enc_ck,
+        encoder_component: enc_comp_name,
+        decoder_checkpoint: dec_ck,
+        decoder_component: dec_comp_name,
+    } = resolve_h3_image_vae_components(&primary_checkpoint, vae_checkpoint.as_ref())?;
 
     let engine = Engine::cuda(
         EngineConfig::new()
@@ -760,5 +794,61 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn resolve_h3_image_vae_prefers_primary_checkpoint_and_refuses_3d_video_vae_decoder() {
+        use tensorfs::format::{ClassRef, Component, Config, Header, Metadata};
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mk_ck = |comp_names: &[&str]| -> Arc<Checkpoint> {
+            let comps = comp_names
+                .iter()
+                .map(|&name| Component {
+                    name: name.to_owned(),
+                    class: ClassRef::new("diffusers", "0.36.0", "Dummy"),
+                    config: Config::new(),
+                    tensors: Vec::new(),
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                })
+                .collect();
+            let header = Header::new(Vec::new(), None, comps, Metadata::new()).unwrap();
+            let obj = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint(&obj).unwrap())
+        };
+
+        // 1. Primary has split `vae_encoder` + `vae_decoder`, companion has 3D `video_vae` (e.g. minimax-h3).
+        //    Must choose primary's `vae_encoder` and `vae_decoder` (NOT companion's `video_vae`).
+        let primary_split = mk_ck(&["transformer", "vae_encoder", "vae_decoder"]);
+        let companion_3d = mk_ck(&["video_vae"]);
+        let resolved = resolve_h3_image_vae_components(&primary_split, Some(&companion_3d)).unwrap();
+        assert!(Arc::ptr_eq(&resolved.encoder_checkpoint, &primary_split));
+        assert_eq!(resolved.encoder_component, "vae_encoder");
+        assert!(Arc::ptr_eq(&resolved.decoder_checkpoint, &primary_split));
+        assert_eq!(resolved.decoder_component, "vae_decoder");
+
+        // 2. Primary has only `transformer`, companion has only 3D `video_vae`:
+        //    encoder can fall back to `video_vae`, but decoder MUST refuse `video_vae` loudly!
+        let primary_dit_only = mk_ck(&["transformer"]);
+        let Err(err) = resolve_h3_image_vae_components(&primary_dit_only, Some(&companion_3d)) else {
+            panic!("3D video_vae must never be selected for Image2d decoder");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("video_vae") && msg.contains("Image2d"),
+            "unexpected error message: {msg}"
+        );
+
+        // 3. Companion with 2D `vae_decoder` + `vae_encoder` works when primary has only `transformer`.
+        let companion_2d = mk_ck(&["vae_encoder", "vae_decoder"]);
+        let resolved2 =
+            resolve_h3_image_vae_components(&primary_dit_only, Some(&companion_2d)).unwrap();
+        assert!(Arc::ptr_eq(&resolved2.encoder_checkpoint, &companion_2d));
+        assert_eq!(resolved2.encoder_component, "vae_encoder");
+        assert!(Arc::ptr_eq(&resolved2.decoder_checkpoint, &companion_2d));
+        assert_eq!(resolved2.decoder_component, "vae_decoder");
     }
 }

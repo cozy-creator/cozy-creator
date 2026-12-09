@@ -522,7 +522,9 @@ impl ExecutorSession {
             let store_path = (!binding.store.is_empty()).then(|| PathBuf::from(&binding.store));
             if vae_checkpoint.is_none()
                 && (ck.header().component("vae").is_some()
-                    || ck.header().component("video_vae").is_some())
+                    || ck.header().component("video_vae").is_some()
+                    || ck.header().component("vae_decoder").is_some()
+                    || ck.header().component("vae_encoder").is_some())
             {
                 vae_checkpoint = Some(Arc::clone(&ck));
             }

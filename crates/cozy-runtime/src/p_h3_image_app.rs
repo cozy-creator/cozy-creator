@@ -57,7 +57,7 @@ use minimax_h3::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderCo
 #[cfg(feature = "cuda")]
 use minimax_h3::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
 #[cfg(feature = "cuda")]
-use minimax_h3::MinimaxH3Config;
+use minimax_h3::{MinimaxH3Config, MinimaxH3Modulation};
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
@@ -814,6 +814,20 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
     .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
     let weights = MinimaxH3Weights::load(&dit_cfg, &dit_loader)?;
     let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
+    let adaln_tables = crate::minimax_h3_app::load_base_adaln_tables_from_checkpoint(
+        &primary_checkpoint,
+        "transformer",
+        &dit_cfg,
+    )?;
+    if dit_cfg.modulation == MinimaxH3Modulation::AdalnPruned && adaln_tables.is_none() {
+        return Err(Error::Config(
+            "p-h3-image AdaLN-pruned transformer checkpoint is missing required baked AdaLN tables (`norm_out.table` / `*.adaln_proj.table`)"
+                .into(),
+        ));
+    }
+    if let Some(tables) = adaln_tables {
+        pipeline.set_adaln_tables(Some(tables));
+    }
 
     let vae_comp = vae_ck
         .component(vae_comp_name)

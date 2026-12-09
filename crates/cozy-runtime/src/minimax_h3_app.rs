@@ -901,7 +901,8 @@ fn parse_pdd8_adaln_layout(
         }
     }
     if let Ok(comp) = checkpoint.component(comp_name)
-        && let Ok(cfg_val) = serde_json::to_value(&comp.config)
+        && let Ok(cfg_val) =
+            serde_json::from_slice::<Value>(&tensorfs::format::config_json(&comp.config))
         && json_has_adaln_layout_keys(&cfg_val)
     {
         let layout = AdalnTableLayout::from_config_json(&cfg_val).map_err(|e| {
@@ -4316,5 +4317,100 @@ mod tests {
         );
         let step_after_encode = audio_ctx.step_index();
         assert!(step_after_encode >= 2);
+    }
+
+    #[test]
+    fn load_base_adaln_tables_parses_layout_from_component_config_without_timestep_plan_asset() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let mut tiny_cfg = MinimaxH3Config::fl2va();
+        tiny_cfg.num_layers = 2;
+        tiny_cfg.hidden_size = 16;
+        let h = tiny_cfg.hidden_size as usize;
+
+        let mut chunk_bytes = Vec::<u8>::new();
+        let align = 4096usize;
+        let mut push_f32 = |key: &str, shape: Vec<u64>, vals: &[f32]| -> Tensor {
+            let pad = (align - (chunk_bytes.len() % align)) % align;
+            chunk_bytes.resize(chunk_bytes.len() + pad, 0);
+            let offset = chunk_bytes.len() as u64;
+            for &v in vals {
+                chunk_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::F32,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length: (vals.len() * 4) as u64,
+                }),
+            }
+        };
+
+        let sched = minimax_h3::pdd::Pdd8Schedule::canonical().unwrap();
+        let layout = sched.default_table_layout(true, true).unwrap();
+        let block_rows = layout.num_block_rows();
+        let ts_rows = layout.num_timesteps();
+
+        let tensors = vec![
+            push_f32(
+                "transformer_blocks.0.adaln_proj.table",
+                vec![block_rows as u64, 6, h as u64],
+                &vec![0.25f32; block_rows * 6 * h],
+            ),
+            push_f32(
+                "transformer_blocks.1.adaln_proj.table",
+                vec![block_rows as u64, 6, h as u64],
+                &vec![0.5f32; block_rows * 6 * h],
+            ),
+            push_f32(
+                "norm_out.table",
+                vec![ts_rows as u64, 2, h as u64],
+                &vec![0.75f32; ts_rows * 2 * h],
+            ),
+        ];
+        let pad = (align - (chunk_bytes.len() % align)) % align;
+        chunk_bytes.resize(chunk_bytes.len() + pad, 0);
+        let chunk_obj = store.put_bytes(&chunk_bytes).unwrap();
+
+        // Put AdaLN layout keys ONLY inside `comp.config` (no `timestep-plan.json` asset!).
+        let mut comp_cfg = Config::new();
+        let layout_doc = layout.to_config_json().unwrap();
+        for (k, v) in layout_doc.as_object().unwrap() {
+            comp_cfg.insert(k.clone(), v.clone());
+        }
+
+        let header = Header::new(
+            vec![chunk_obj],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0.36.0", "MiniMaxH3Transformer3DModel"),
+                config: comp_cfg,
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+
+        let tables = load_base_adaln_tables_from_checkpoint(&ck, "transformer", &tiny_cfg)
+            .expect("comp.config AdaLN layout must parse via tensorfs::format::config_json")
+            .expect("component with norm_out.table must return Some(AdalnPrunedHostTables)");
+        assert_eq!(tables.block_tables.len(), 2);
+        assert_eq!(tables.hidden_size, h);
+        assert!((tables.block_tables[0][0] - 0.25).abs() < 1e-6);
+        assert!((tables.block_tables[1][0] - 0.5).abs() < 1e-6);
+        assert!((tables.norm_out_table[0] - 0.75).abs() < 1e-6);
     }
 }

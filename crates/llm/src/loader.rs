@@ -638,6 +638,29 @@ pub enum F32ElementTransform {
     AddOne,
 }
 
+/// Qwen3.5 Gated DeltaNet V-head reordering (`_LinearAttentionVReorderBase` in `llama.cpp`).
+///
+/// HuggingFace groups linear-attention V heads per K head (`[num_k_heads, num_v_per_k, head_dim]`,
+/// matching PyTorch `repeat_interleave`), whereas `llama.cpp` tiles K/Q with `ggml_repeat`
+/// (`[num_v_per_k, num_k_heads, head_dim]`). Reorders the V axis via `transpose(1, 0, 2)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen35VReorder {
+    /// Reorder rows `row_offset .. row_offset + num_k_heads * num_v_per_k * head_dim`
+    /// along the outermost axis (`ne[1]` for 2D tensors, or `ne[0]` for 1D tensors).
+    Rows {
+        row_offset: u64,
+        num_k_heads: u64,
+        num_v_per_k: u64,
+        head_dim: u64,
+    },
+    /// Reorder the innermost axis (`ne[0]`, columns) of a 2D tensor (`blk.{i}.ssm_out.weight`).
+    Cols {
+        num_k_heads: u64,
+        num_v_per_k: u64,
+        head_dim: u64,
+    },
+}
+
 /// One tensor mapped from a `cozytensors` checkpoint into `libllama`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MappedTensor {
@@ -661,6 +684,8 @@ pub struct MappedTensor {
     pub read_mode: TensorReadMode,
     /// Optional post-read elementwise F32 transform (e.g. Qwen3.5 `ssm_a` / zero-centered norms).
     pub f32_transform: F32ElementTransform,
+    /// Optional Qwen3.5 linear-attention V-head reorder (`[num_k_heads, num_v_per_k, head_dim] -> transpose(1, 0, 2)`).
+    pub qwen35_v_reorder: Option<Qwen35VReorder>,
 }
 
 /// Options controlling in-memory [`GgufMetadataPlan`] construction and early-exit pruning.
@@ -746,6 +771,172 @@ fn is_qwen35_zero_centered_norm(llama_name: &str) -> bool {
         || llama_name.ends_with(".post_attention_norm.weight")
         || llama_name.ends_with(".attn_q_norm.weight")
         || llama_name.ends_with(".attn_k_norm.weight")
+}
+
+/// Resolve Qwen3.5 `_LinearAttentionVReorderBase` V-head reordering for the 8 Gated DeltaNet
+/// linear-attention tensors (`attn_qkv` V-slice rows, `attn_gate` rows, `ssm_alpha` rows,
+/// `ssm_beta` rows, `ssm_a` dim0, `ssm_dt.bias` dim0, `ssm_conv1d` V-slice rows, `ssm_out` cols;
+/// explicitly NOT `ssm_norm`) when `num_k_heads != num_v_heads`.
+fn resolve_qwen35_v_reorder(
+    llama_name: &str,
+    ne: &[u64],
+    kv: &[(String, GgufValue)],
+) -> Result<Option<Qwen35VReorder>> {
+    if parse_gguf_block_index(llama_name).is_none() {
+        return Ok(None);
+    }
+    let Some((_, suffix)) = llama_name.strip_prefix("blk.").and_then(|r| r.split_once('.')) else {
+        return Ok(None);
+    };
+
+    #[derive(Clone, Copy)]
+    enum TargetKind {
+        QkvSliceRows,
+        FullVRows,
+        HeadRows,
+        HeadDim0,
+        FullVCols,
+    }
+
+    let kind = match suffix {
+        "attn_qkv.weight" | "ssm_conv1d.weight" => TargetKind::QkvSliceRows,
+        "attn_gate.weight" => TargetKind::FullVRows,
+        "ssm_alpha.weight" | "ssm_beta.weight" => TargetKind::HeadRows,
+        "ssm_a" | "ssm_dt.bias" => TargetKind::HeadDim0,
+        "ssm_out.weight" => TargetKind::FullVCols,
+        _ => return Ok(None),
+    };
+
+    let num_k_heads = kv_u64(kv, "qwen35.ssm.group_count").ok_or_else(|| {
+        LoadError::Metadata(format!(
+            "missing `qwen35.ssm.group_count` KV entry required for V-head reorder on `{llama_name}`"
+        ))
+    })?;
+    let num_v_heads = kv_u64(kv, "qwen35.ssm.time_step_rank").ok_or_else(|| {
+        LoadError::Metadata(format!(
+            "missing `qwen35.ssm.time_step_rank` KV entry required for V-head reorder on `{llama_name}`"
+        ))
+    })?;
+    if num_k_heads == num_v_heads {
+        return Ok(None);
+    }
+    if num_k_heads == 0 || num_v_heads == 0 || !num_v_heads.is_multiple_of(num_k_heads) {
+        return Err(LoadError::Metadata(format!(
+            "invalid qwen35 linear-attention head counts for `{llama_name}`: num_k_heads={num_k_heads}, num_v_heads={num_v_heads}"
+        )));
+    }
+    let head_k_dim = kv_u64(kv, "qwen35.ssm.state_size").ok_or_else(|| {
+        LoadError::Metadata(format!(
+            "missing `qwen35.ssm.state_size` KV entry required for V-head reorder on `{llama_name}`"
+        ))
+    })?;
+    let inner_size = kv_u64(kv, "qwen35.ssm.inner_size").ok_or_else(|| {
+        LoadError::Metadata(format!(
+            "missing `qwen35.ssm.inner_size` KV entry required for V-head reorder on `{llama_name}`"
+        ))
+    })?;
+    if inner_size == 0 || !inner_size.is_multiple_of(num_v_heads) {
+        return Err(LoadError::Metadata(format!(
+            "invalid qwen35 ssm.inner_size={inner_size} for num_v_heads={num_v_heads} on `{llama_name}`"
+        )));
+    }
+
+    let num_v_per_k = num_v_heads / num_k_heads;
+    let head_v_dim = inner_size / num_v_heads;
+
+    let reorder = match kind {
+        TargetKind::QkvSliceRows => {
+            let key_dim = num_k_heads.checked_mul(head_k_dim).ok_or_else(|| {
+                LoadError::Metadata(format!("qwen35 key_dim overflow for `{llama_name}`"))
+            })?;
+            let qkv_v_offset = key_dim.checked_mul(2).ok_or_else(|| {
+                LoadError::Metadata(format!("qwen35 qkv_v_offset overflow for `{llama_name}`"))
+            })?;
+            let expected_rows = qkv_v_offset.checked_add(inner_size).ok_or_else(|| {
+                LoadError::Metadata(format!("qwen35 qkv rows overflow for `{llama_name}`"))
+            })?;
+            if ne.len() != 2 || ne[1] != expected_rows {
+                return Err(LoadError::InvalidShape {
+                    tensor: llama_name.to_owned(),
+                    shape: ne.to_vec(),
+                    ggml_type: "qwen35_v_reorder".into(),
+                    detail: format!(
+                        "expected 2D ne[1] == {expected_rows} (2*{key_dim} + {inner_size})"
+                    ),
+                });
+            }
+            Qwen35VReorder::Rows {
+                row_offset: qkv_v_offset,
+                num_k_heads,
+                num_v_per_k,
+                head_dim: head_v_dim,
+            }
+        }
+        TargetKind::FullVRows => {
+            if ne.len() != 2 || ne[1] != inner_size {
+                return Err(LoadError::InvalidShape {
+                    tensor: llama_name.to_owned(),
+                    shape: ne.to_vec(),
+                    ggml_type: "qwen35_v_reorder".into(),
+                    detail: format!("expected 2D ne[1] == {inner_size}"),
+                });
+            }
+            Qwen35VReorder::Rows {
+                row_offset: 0,
+                num_k_heads,
+                num_v_per_k,
+                head_dim: head_v_dim,
+            }
+        }
+        TargetKind::HeadRows => {
+            if ne.len() != 2 || ne[1] != num_v_heads {
+                return Err(LoadError::InvalidShape {
+                    tensor: llama_name.to_owned(),
+                    shape: ne.to_vec(),
+                    ggml_type: "qwen35_v_reorder".into(),
+                    detail: format!("expected 2D ne[1] == {num_v_heads}"),
+                });
+            }
+            Qwen35VReorder::Rows {
+                row_offset: 0,
+                num_k_heads,
+                num_v_per_k,
+                head_dim: 1,
+            }
+        }
+        TargetKind::HeadDim0 => {
+            if ne.len() != 1 || ne[0] != num_v_heads {
+                return Err(LoadError::InvalidShape {
+                    tensor: llama_name.to_owned(),
+                    shape: ne.to_vec(),
+                    ggml_type: "qwen35_v_reorder".into(),
+                    detail: format!("expected 1D ne[0] == {num_v_heads}"),
+                });
+            }
+            Qwen35VReorder::Rows {
+                row_offset: 0,
+                num_k_heads,
+                num_v_per_k,
+                head_dim: 1,
+            }
+        }
+        TargetKind::FullVCols => {
+            if ne.len() != 2 || ne[0] != inner_size {
+                return Err(LoadError::InvalidShape {
+                    tensor: llama_name.to_owned(),
+                    shape: ne.to_vec(),
+                    ggml_type: "qwen35_v_reorder".into(),
+                    detail: format!("expected 2D ne[0] == {inner_size}"),
+                });
+            }
+            Qwen35VReorder::Cols {
+                num_k_heads,
+                num_v_per_k,
+                head_dim: head_v_dim,
+            }
+        }
+    };
+    Ok(Some(reorder))
 }
 
 fn kv_u64(kv: &[(String, GgufValue)], key: &str) -> Option<u64> {
@@ -944,6 +1135,7 @@ impl GgufMetadataPlan {
                 permute_heads: row.permute,
                 read_mode: TensorReadMode::Direct,
                 f32_transform: F32ElementTransform::None,
+                qwen35_v_reorder: None,
             });
         }
 
@@ -1015,6 +1207,7 @@ impl GgufMetadataPlan {
                 permute_heads: None,
                 read_mode: TensorReadMode::SyntheticOnesF32,
                 f32_transform: F32ElementTransform::None,
+                qwen35_v_reorder: None,
             });
         }
 
@@ -1043,6 +1236,7 @@ impl GgufMetadataPlan {
                     freqs.into_iter().map(f32::to_bits).collect(),
                 ),
                 f32_transform: F32ElementTransform::None,
+                qwen35_v_reorder: None,
             });
         }
 
@@ -1205,6 +1399,12 @@ impl GgufMetadataPlan {
                 }
             };
 
+            let qwen35_v_reorder = if is_qwen35_hf {
+                resolve_qwen35_v_reorder(&llama_name, &ne, kv)?
+            } else {
+                None
+            };
+
             if f32_transform != F32ElementTransform::None && ty.name != "f32" {
                 return Err(LoadError::UnsupportedEncoding {
                     tensor: tensor.key.clone(),
@@ -1233,6 +1433,7 @@ impl GgufMetadataPlan {
                 permute_heads,
                 read_mode,
                 f32_transform,
+                qwen35_v_reorder,
             });
 
             // Companion parts (e.g. `ggml.nvfp4` `.scale` / `.input_scale`).
@@ -1290,6 +1491,7 @@ impl GgufMetadataPlan {
                     permute_heads: None,
                     read_mode: TensorReadMode::Direct,
                     f32_transform: F32ElementTransform::None,
+                    qwen35_v_reorder: None,
                 });
             }
         }
@@ -1503,11 +1705,33 @@ impl GgufMetadataPlan {
                     let permuted = permute_qk_rows(dst, rows, heads)?;
                     dst.copy_from_slice(&permuted);
                 }
+                if let Some(reorder) = info.qwen35_v_reorder {
+                    let ty = GgmlType::by_name(&info.ggml_type_name).ok_or_else(|| {
+                        LoadError::UnsupportedEncoding {
+                            tensor: llama_name.to_owned(),
+                            detail: format!("unknown ggml type `{}`", info.ggml_type_name),
+                        }
+                    })?;
+                    let elem_bytes = (ty.block == 1)
+                        .then(|| ty.bytes(1))
+                        .flatten()
+                        .and_then(|b| usize::try_from(b).ok())
+                        .ok_or_else(|| LoadError::UnsupportedEncoding {
+                            tensor: llama_name.to_owned(),
+                            detail: format!(
+                                "qwen35 V-head reorder requires unblocked direct dtype, got `{}`",
+                                ty.name
+                            ),
+                        })?;
+                    let reordered =
+                        reorder_qwen35_v_heads(dst, &info.ne, elem_bytes, reorder, llama_name)?;
+                    dst.copy_from_slice(&reordered);
+                }
             }
             TensorReadMode::DecodeEncodedLogical {
                 component,
                 cozy_key,
-                ..
+                logical_dtype,
             } => {
                 let mut decoded = ck.read(component, cozy_key)?;
                 if decoded.len() as u64 != info.nbytes {
@@ -1521,6 +1745,24 @@ impl GgufMetadataPlan {
                     let rows = info.ne.get(1).copied().unwrap_or(info.ne[0]);
                     decoded = permute_qk_rows(&decoded, rows, heads)?;
                 }
+                if let Some(reorder) = info.qwen35_v_reorder {
+                    let elem_bytes =
+                        logical_dtype_byte_width(logical_dtype).ok_or_else(|| {
+                            LoadError::UnsupportedEncoding {
+                                tensor: llama_name.to_owned(),
+                                detail: format!(
+                                    "cannot apply qwen35 V-head reorder to logical dtype {logical_dtype}"
+                                ),
+                            }
+                        })?;
+                    decoded = reorder_qwen35_v_heads(
+                        &decoded,
+                        &info.ne,
+                        elem_bytes,
+                        reorder,
+                        llama_name,
+                    )?;
+                }
                 dst.copy_from_slice(&decoded);
             }
             TensorReadMode::TranscodeEncodedToQ8_0 {
@@ -1528,7 +1770,9 @@ impl GgufMetadataPlan {
                 cozy_key,
                 logical_dtype,
             } => {
-                if info.permute_heads.is_none() || info.ne.len() == 2 {
+                if info.qwen35_v_reorder.is_none()
+                    && (info.permute_heads.is_none() || info.ne.len() == 2)
+                {
                     let handled = try_transcode_fp8_rowwise_to_q8_0(
                         ck,
                         component,
@@ -1587,6 +1831,15 @@ impl GgufMetadataPlan {
                     let rows = info.ne.get(1).copied().unwrap_or(info.ne[0]);
                     decoded = permute_qk_rows(&decoded, rows, heads)?;
                 }
+                if let Some(reorder) = info.qwen35_v_reorder {
+                    decoded = reorder_qwen35_v_heads(
+                        &decoded,
+                        &info.ne,
+                        elem_bytes,
+                        reorder,
+                        llama_name,
+                    )?;
+                }
                 pack_logical_to_q8_0(logical_dtype, &decoded, dst, llama_name)?;
             }
             TensorReadMode::PromoteDirectToF32 { source_dtype } => {
@@ -1612,6 +1865,11 @@ impl GgufMetadataPlan {
                 let mut raw = vec![0u8; src_total];
                 read_locations_into(ck, &info.sources, &mut raw, llama_name)?;
                 promote_16bit_to_f32(source_dtype, &raw, dst, llama_name)?;
+                if let Some(reorder) = info.qwen35_v_reorder {
+                    let reordered =
+                        reorder_qwen35_v_heads(dst, &info.ne, 4, reorder, llama_name)?;
+                    dst.copy_from_slice(&reordered);
+                }
             }
             TensorReadMode::PromoteEncodedToF32 {
                 component,
@@ -1620,6 +1878,11 @@ impl GgufMetadataPlan {
             } => {
                 let decoded = ck.read(component, cozy_key)?;
                 promote_16bit_to_f32(logical_dtype, &decoded, dst, llama_name)?;
+                if let Some(reorder) = info.qwen35_v_reorder {
+                    let reordered =
+                        reorder_qwen35_v_heads(dst, &info.ne, 4, reorder, llama_name)?;
+                    dst.copy_from_slice(&reordered);
+                }
             }
             TensorReadMode::SyntheticOnesF32 => {
                 if !dst.len().is_multiple_of(4) {
@@ -2458,6 +2721,181 @@ pub fn permute_qk_rows(upstream: &[u8], rows: u64, heads: u64) -> Result<Vec<u8>
         out[dst..dst + row_bytes].copy_from_slice(&upstream[src..src + row_bytes]);
     }
     Ok(out)
+}
+
+/// Apply Qwen3.5 `_LinearAttentionVReorderBase` V-head reordering
+/// (`[num_k_heads, num_v_per_k, head_dim] -> transpose(1, 0, 2)`) on contiguous unblocked tensor
+/// bytes (`elem_bytes` bytes per element, ggml `ne = [cols, rows]` or `[len]`).
+pub fn reorder_qwen35_v_heads(
+    src: &[u8],
+    ne: &[u64],
+    elem_bytes: usize,
+    reorder: Qwen35VReorder,
+    tensor_name: &str,
+) -> Result<Vec<u8>> {
+    if elem_bytes == 0 {
+        return Err(LoadError::Metadata(format!(
+            "qwen35 V-head reorder elem_bytes must be positive for `{tensor_name}`"
+        )));
+    }
+    match reorder {
+        Qwen35VReorder::Rows {
+            row_offset,
+            num_k_heads,
+            num_v_per_k,
+            head_dim,
+        } => {
+            let (rows_u64, row_elems_u64) = match ne {
+                [r] => (*r, 1u64),
+                [c, r] => (*r, *c),
+                _ => {
+                    return Err(LoadError::InvalidShape {
+                        tensor: tensor_name.to_owned(),
+                        shape: ne.to_vec(),
+                        ggml_type: "qwen35_v_reorder".into(),
+                        detail: "row V-head reorder requires 1D or 2D tensor".into(),
+                    });
+                }
+            };
+            let rows = usize::try_from(rows_u64).map_err(|_| {
+                LoadError::Metadata(format!("rows overflow usize for `{tensor_name}`"))
+            })?;
+            let row_elems = usize::try_from(row_elems_u64).map_err(|_| {
+                LoadError::Metadata(format!("row_elems overflow usize for `{tensor_name}`"))
+            })?;
+            let row_bytes = row_elems.checked_mul(elem_bytes).ok_or_else(|| {
+                LoadError::Metadata(format!("row_bytes overflow for `{tensor_name}`"))
+            })?;
+            let expected_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+                LoadError::Metadata(format!("tensor byte length overflow for `{tensor_name}`"))
+            })?;
+            if src.len() != expected_bytes {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: tensor_name.to_owned(),
+                    expected: expected_bytes as u64,
+                    found: src.len() as u64,
+                });
+            }
+            let row_offset = usize::try_from(row_offset).map_err(|_| {
+                LoadError::Metadata(format!("row_offset overflow for `{tensor_name}`"))
+            })?;
+            let k_heads = usize::try_from(num_k_heads).map_err(|_| {
+                LoadError::Metadata(format!("num_k_heads overflow for `{tensor_name}`"))
+            })?;
+            let v_per_k = usize::try_from(num_v_per_k).map_err(|_| {
+                LoadError::Metadata(format!("num_v_per_k overflow for `{tensor_name}`"))
+            })?;
+            let h_dim = usize::try_from(head_dim).map_err(|_| {
+                LoadError::Metadata(format!("head_dim overflow for `{tensor_name}`"))
+            })?;
+            let v_rows = k_heads
+                .checked_mul(v_per_k)
+                .and_then(|v| v.checked_mul(h_dim))
+                .ok_or_else(|| {
+                    LoadError::Metadata(format!("v_rows overflow for `{tensor_name}`"))
+                })?;
+            let slice_end = row_offset.checked_add(v_rows).ok_or_else(|| {
+                LoadError::Metadata(format!("row slice end overflow for `{tensor_name}`"))
+            })?;
+            if slice_end > rows {
+                return Err(LoadError::InvalidShape {
+                    tensor: tensor_name.to_owned(),
+                    shape: ne.to_vec(),
+                    ggml_type: "qwen35_v_reorder".into(),
+                    detail: format!(
+                        "V-head row slice {row_offset}..{slice_end} exceeds rows={rows}"
+                    ),
+                });
+            }
+            let head_bytes = h_dim.checked_mul(row_bytes).ok_or_else(|| {
+                LoadError::Metadata(format!("head_bytes overflow for `{tensor_name}`"))
+            })?;
+            let mut out = src.to_vec();
+            for k in 0..k_heads {
+                for r in 0..v_per_k {
+                    let src_row = row_offset + (k * v_per_k + r) * h_dim;
+                    let dst_row = row_offset + (r * k_heads + k) * h_dim;
+                    let src_off = src_row * row_bytes;
+                    let dst_off = dst_row * row_bytes;
+                    out[dst_off..dst_off + head_bytes]
+                        .copy_from_slice(&src[src_off..src_off + head_bytes]);
+                }
+            }
+            Ok(out)
+        }
+        Qwen35VReorder::Cols {
+            num_k_heads,
+            num_v_per_k,
+            head_dim,
+        } => {
+            if ne.len() != 2 {
+                return Err(LoadError::InvalidShape {
+                    tensor: tensor_name.to_owned(),
+                    shape: ne.to_vec(),
+                    ggml_type: "qwen35_v_reorder".into(),
+                    detail: "column V-head reorder requires a 2D tensor".into(),
+                });
+            }
+            let cols = usize::try_from(ne[0]).map_err(|_| {
+                LoadError::Metadata(format!("cols overflow usize for `{tensor_name}`"))
+            })?;
+            let rows = usize::try_from(ne[1]).map_err(|_| {
+                LoadError::Metadata(format!("rows overflow usize for `{tensor_name}`"))
+            })?;
+            let k_heads = usize::try_from(num_k_heads).map_err(|_| {
+                LoadError::Metadata(format!("num_k_heads overflow for `{tensor_name}`"))
+            })?;
+            let v_per_k = usize::try_from(num_v_per_k).map_err(|_| {
+                LoadError::Metadata(format!("num_v_per_k overflow for `{tensor_name}`"))
+            })?;
+            let h_dim = usize::try_from(head_dim).map_err(|_| {
+                LoadError::Metadata(format!("head_dim overflow for `{tensor_name}`"))
+            })?;
+            let v_cols = k_heads
+                .checked_mul(v_per_k)
+                .and_then(|v| v.checked_mul(h_dim))
+                .ok_or_else(|| {
+                    LoadError::Metadata(format!("v_cols overflow for `{tensor_name}`"))
+                })?;
+            if cols != v_cols {
+                return Err(LoadError::InvalidShape {
+                    tensor: tensor_name.to_owned(),
+                    shape: ne.to_vec(),
+                    ggml_type: "qwen35_v_reorder".into(),
+                    detail: format!("expected ne[0] == {v_cols}, got {cols}"),
+                });
+            }
+            let row_bytes = cols.checked_mul(elem_bytes).ok_or_else(|| {
+                LoadError::Metadata(format!("row_bytes overflow for `{tensor_name}`"))
+            })?;
+            let expected_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+                LoadError::Metadata(format!("tensor byte length overflow for `{tensor_name}`"))
+            })?;
+            if src.len() != expected_bytes {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: tensor_name.to_owned(),
+                    expected: expected_bytes as u64,
+                    found: src.len() as u64,
+                });
+            }
+            let head_bytes = h_dim.checked_mul(elem_bytes).ok_or_else(|| {
+                LoadError::Metadata(format!("head_bytes overflow for `{tensor_name}`"))
+            })?;
+            let mut out = vec![0u8; src.len()];
+            for row in 0..rows {
+                let base = row * row_bytes;
+                for k in 0..k_heads {
+                    for r in 0..v_per_k {
+                        let src_off = base + (k * v_per_k + r) * head_bytes;
+                        let dst_off = base + (r * k_heads + k) * head_bytes;
+                        out[dst_off..dst_off + head_bytes]
+                            .copy_from_slice(&src[src_off..src_off + head_bytes]);
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
 }
 
 // --------------------------------------------------------------------------- live libllama bridge
@@ -4420,5 +4858,496 @@ mod tests {
 
         // 4. ssm_norm MUST NOT have `+1.0` applied.
         assert_eq!(read_f32("blk.0.ssm_norm.weight"), ssm_norm_vals);
+    }
+
+    #[test]
+    fn qwen35_hf_reorders_all_8_linear_attention_v_head_tensors_and_guards_q8_0_fast_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // Asymmetric head counts: num_k_heads = 2, num_v_heads = 6 (num_v_per_k = 3)
+        // so transpose(1, 0, 2) is NOT an involution (`[0, 3, 1, 4, 2, 5]` vs inverse `[0, 2, 4, 1, 3, 5]`).
+        let num_k_heads = 2usize;
+        let num_v_heads = 6usize;
+        let num_v_per_k = 3usize;
+        let head_k_dim = 4usize;
+        let head_v_dim = 16usize;
+        let key_dim = num_k_heads * head_k_dim; // 8
+        let qk_rows = 2 * key_dim; // 16
+        let value_dim = num_v_heads * head_v_dim; // 96 (multiple of 32 for Q8_0)
+        let qkv_rows = qk_rows + value_dim; // 112
+        let hidden = 32usize; // multiple of 32 for Q8_0
+        let conv_k = 4usize;
+
+        let mut chunk = Vec::<u8>::new();
+        let mut tensors = Vec::<Tensor>::new();
+        let push_bf16 =
+            |buf: &mut Vec<u8>, ts: &mut Vec<Tensor>, key: &str, shape: Vec<u64>, vals: &[f32]| {
+                let pad = (4096 - (buf.len() % 4096)) % 4096;
+                buf.resize(buf.len() + pad, 0);
+                let offset = buf.len() as u64;
+                for &v in vals {
+                    let bits = ((v.to_bits() + 0x7fff + ((v.to_bits() >> 16) & 1)) >> 16) as u16;
+                    buf.extend_from_slice(&bits.to_le_bytes());
+                }
+                let length = buf.len() as u64 - offset;
+                ts.push(Tensor {
+                    key: key.to_owned(),
+                    dtype: Dtype::BF16,
+                    shape,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset,
+                        length,
+                    }),
+                });
+            };
+        let push_f32 =
+            |buf: &mut Vec<u8>, ts: &mut Vec<Tensor>, key: &str, shape: Vec<u64>, vals: &[f32]| {
+                let pad = (4096 - (buf.len() % 4096)) % 4096;
+                buf.resize(buf.len() + pad, 0);
+                let offset = buf.len() as u64;
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                let length = buf.len() as u64 - offset;
+                ts.push(Tensor {
+                    key: key.to_owned(),
+                    dtype: Dtype::F32,
+                    shape,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset,
+                        length,
+                    }),
+                });
+            };
+
+        // Helper for expected HF->GGUF head order: dst_head = r * num_k_heads + k takes src_head = k * num_v_per_k + r.
+        let expected_head_src_order = [0usize, 3, 1, 4, 2, 5];
+        let permute_rows_ref = |src: &[f32], cols: usize, row_offset: usize, h_dim: usize| -> Vec<f32> {
+            let mut out = src.to_vec();
+            for (dst_h, &src_h) in expected_head_src_order.iter().enumerate() {
+                for d in 0..h_dim {
+                    let s = (row_offset + src_h * h_dim + d) * cols;
+                    let t = (row_offset + dst_h * h_dim + d) * cols;
+                    out[t..t + cols].copy_from_slice(&src[s..s + cols]);
+                }
+            }
+            out
+        };
+        let permute_cols_ref = |src: &[f32], rows: usize, cols: usize, h_dim: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; src.len()];
+            for row in 0..rows {
+                let base = row * cols;
+                for (dst_h, &src_h) in expected_head_src_order.iter().enumerate() {
+                    let s = base + src_h * h_dim;
+                    let t = base + dst_h * h_dim;
+                    out[t..t + h_dim].copy_from_slice(&src[s..s + h_dim]);
+                }
+            }
+            out
+        };
+
+        // Distinct per-head/per-element values so any mis-permutation fails loudly.
+        let qkv_vals: Vec<f32> = (0..qkv_rows * hidden)
+            .map(|i| {
+                let r = i / hidden;
+                let c = i % hidden;
+                if r < qk_rows {
+                    -100.0 - (r as f32) - (c as f32) * 0.01
+                } else {
+                    let vr = r - qk_rows;
+                    let head = vr / head_v_dim;
+                    let d = vr % head_v_dim;
+                    (head as f32 + 1.0) * 10.0 + (d as f32) * 0.25 + (c as f32) * 0.001
+                }
+            })
+            .collect();
+        let gate_vals: Vec<f32> = (0..value_dim * hidden)
+            .map(|i| {
+                let r = i / hidden;
+                let c = i % hidden;
+                ((r / head_v_dim) as f32 + 1.0) * 5.0 + (r % head_v_dim) as f32 * 0.1 + c as f32 * 0.002
+            })
+            .collect();
+        let alpha_vals: Vec<f32> = (0..num_v_heads * hidden)
+            .map(|i| ((i / hidden) as f32 + 1.0) * 3.0 + (i % hidden) as f32 * 0.01)
+            .collect();
+        let beta_vals: Vec<f32> = (0..num_v_heads * hidden)
+            .map(|i| -(((i / hidden) as f32 + 1.0) * 2.0) + (i % hidden) as f32 * 0.01)
+            .collect();
+        let a_log_vals: Vec<f32> = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let dt_bias_vals: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let conv_vals: Vec<f32> = (0..qkv_rows * conv_k)
+            .map(|i| {
+                let r = i / conv_k;
+                let k = i % conv_k;
+                let raw = if r < qk_rows {
+                    -50.0 - (r as f32) - (k as f32) * 0.25
+                } else {
+                    let vr = r - qk_rows;
+                    ((vr / head_v_dim) as f32 + 1.0) * 4.0
+                        + (vr % head_v_dim) as f32 * 0.25
+                        + k as f32 * 0.0625
+                };
+                decode::elem::bf16(decode::bf16(raw))
+            })
+            .collect();
+        let out_vals: Vec<f32> = (0..hidden * value_dim)
+            .map(|i| {
+                let r = i / value_dim;
+                let c = i % value_dim;
+                let head = c / head_v_dim;
+                let d = c % head_v_dim;
+                (head as f32 + 1.0) * 7.0 + (d as f32) * 0.125 + (r as f32) * 0.01
+            })
+            .collect();
+        let ssm_norm_vals: Vec<f32> = (0..head_v_dim).map(|i| 0.5 + (i as f32) * 0.25).collect();
+
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.embed_tokens.weight",
+            vec![8, hidden as u64],
+            &vec![0.25; 8 * hidden],
+        );
+        // Layer 0: Direct F32 + PromoteDirectToF32 covering all 8 linear-attention tensors + ssm_norm.
+        push_f32(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+            vec![qkv_rows as u64, hidden as u64],
+            &qkv_vals,
+        );
+        push_f32(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+            vec![value_dim as u64, hidden as u64],
+            &gate_vals,
+        );
+        push_f32(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+            vec![num_v_heads as u64, hidden as u64],
+            &alpha_vals,
+        );
+        push_f32(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+            vec![num_v_heads as u64, hidden as u64],
+            &beta_vals,
+        );
+        push_f32(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.A_log",
+            vec![num_v_heads as u64],
+            &a_log_vals,
+        );
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.dt_bias",
+            vec![num_v_heads as u64],
+            &dt_bias_vals,
+        );
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.conv1d.weight",
+            vec![qkv_rows as u64, 1, conv_k as u64],
+            &conv_vals,
+        );
+        push_f32(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.out_proj.weight",
+            vec![hidden as u64, value_dim as u64],
+            &out_vals,
+        );
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.norm.weight",
+            vec![head_v_dim as u64],
+            &ssm_norm_vals,
+        );
+
+        // Layer 1: `fp8.rowwise` encoded `in_proj_qkv` (V-slice rows) & `out_proj` (cols) -> Q8_0,
+        // verifying the Q8_0 fast path is bypassed when `qwen35_v_reorder.is_some()`!
+        // Keep values tightly bounded in [-0.5, 0.5] with distinct per-head signatures.
+        let fp8_qkv_vals: Vec<f32> = (0..qkv_rows * hidden)
+            .map(|i| {
+                let r = i / hidden;
+                let c = i % hidden;
+                if r < qk_rows {
+                    -0.4 + (r as f32) * 0.01 + (c as f32) * 0.001
+                } else {
+                    let head = (r - qk_rows) / head_v_dim;
+                    ((head as f32) - 2.5) * 0.12 + (c as f32) * 0.001
+                }
+            })
+            .collect();
+        let fp8_out_vals: Vec<f32> = (0..hidden * value_dim)
+            .map(|i| {
+                let r = i / value_dim;
+                let c = i % value_dim;
+                let head = c / head_v_dim;
+                ((head as f32) - 2.5) * 0.14 + (r as f32) * 0.002
+            })
+            .collect();
+        let fp8_qkv_shape = vec![qkv_rows as u64, hidden as u64];
+        let fp8_qkv_parts: Vec<Part> = encode_fp8_rowwise_parts(&fp8_qkv_shape, &Dtype::BF16, &fp8_qkv_vals)
+            .into_iter()
+            .map(|p| append_aligned_part(&mut chunk, &p.role, p.dtype, p.shape, &p.bytes))
+            .collect();
+        tensors.push(Tensor {
+            key: "model.language_model.layers.1.linear_attn.in_proj_qkv.weight".into(),
+            dtype: Dtype::BF16,
+            shape: fp8_qkv_shape,
+            body: Body::Encoded {
+                encoding: Encoding::fp8_rowwise(),
+                parts: fp8_qkv_parts,
+            },
+        });
+        let fp8_out_shape = vec![hidden as u64, value_dim as u64];
+        let fp8_out_parts: Vec<Part> = encode_fp8_rowwise_parts(&fp8_out_shape, &Dtype::BF16, &fp8_out_vals)
+            .into_iter()
+            .map(|p| append_aligned_part(&mut chunk, &p.role, p.dtype, p.shape, &p.bytes))
+            .collect();
+        tensors.push(Tensor {
+            key: "model.language_model.layers.1.linear_attn.out_proj.weight".into(),
+            dtype: Dtype::BF16,
+            shape: fp8_out_shape,
+            body: Body::Encoded {
+                encoding: Encoding::fp8_rowwise(),
+                parts: fp8_out_parts,
+            },
+        });
+        // Also test `PromoteEncodedToF32` on a non-multiple-of-32 2D `fp8.rowwise` `conv1d` `[112, 4]`.
+        let fp8_conv_vals: Vec<f32> = (0..qkv_rows * conv_k)
+            .map(|i| {
+                let r = i / conv_k;
+                if r < qk_rows {
+                    -0.35 + (r as f32) * 0.01
+                } else {
+                    let head = (r - qk_rows) / head_v_dim;
+                    ((head as f32) - 2.5) * 0.15
+                }
+            })
+            .collect();
+        let fp8_conv_shape = vec![qkv_rows as u64, conv_k as u64];
+        let fp8_conv_parts: Vec<Part> = encode_fp8_rowwise_parts(&fp8_conv_shape, &Dtype::BF16, &fp8_conv_vals)
+            .into_iter()
+            .map(|p| append_aligned_part(&mut chunk, &p.role, p.dtype, p.shape, &p.bytes))
+            .collect();
+        tensors.push(Tensor {
+            key: "model.language_model.layers.1.linear_attn.conv1d.weight".into(),
+            dtype: Dtype::BF16,
+            shape: fp8_conv_shape,
+            body: Body::Encoded {
+                encoding: Encoding::fp8_rowwise(),
+                parts: fp8_conv_parts,
+            },
+        });
+
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+        let tok_json = serde_json::to_vec(&serde_json::json!({
+            "model": {
+                "vocab": {"<|endoftext|>": 0, "a": 1, "b": 2},
+                "merges": []
+            }
+        }))
+        .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert("tokenizer.json".into(), store.put_bytes(&tok_json).unwrap());
+
+        let mut cfg = Config::new();
+        cfg.insert(
+            "architectures".into(),
+            serde_json::json!(["Qwen3_5ForConditionalGeneration"]),
+        );
+        cfg.insert("model_type".into(), serde_json::json!("qwen3_5"));
+        cfg.insert(
+            "text_config".into(),
+            serde_json::json!({
+                "model_type": "qwen3_5_text",
+                "vocab_size": 8,
+                "hidden_size": hidden,
+                "intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 64,
+                "linear_conv_kernel_dim": conv_k,
+                "linear_key_head_dim": head_k_dim,
+                "linear_value_head_dim": head_v_dim,
+                "linear_num_key_heads": num_k_heads,
+                "linear_num_value_heads": num_v_heads,
+                "layer_types": ["linear_attention", "linear_attention"],
+                "rope_parameters": {
+                    "rope_theta": 1000000.0,
+                    "partial_rotary_factor": 0.5,
+                    "mrope_section": [1, 1, 0]
+                }
+            }),
+        );
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "4", "Qwen3_5ForConditionalGeneration"),
+                config: cfg,
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("qwen35 plan");
+
+        let read_f32 = |name: &str| -> Vec<f32> {
+            let info = plan.tensor(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(info.ggml_type_name, "f32", "{name} must be f32");
+            let mut buf = vec![0u8; info.nbytes as usize];
+            plan.read_tensor_bytes(&ck, name, &mut buf).unwrap();
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+
+        // Verify metadata tags on all 8 tensors + exclusion of ssm_norm.
+        assert_eq!(
+            plan.tensor("blk.0.attn_qkv.weight").unwrap().qwen35_v_reorder,
+            Some(Qwen35VReorder::Rows {
+                row_offset: qk_rows as u64,
+                num_k_heads: num_k_heads as u64,
+                num_v_per_k: num_v_per_k as u64,
+                head_dim: head_v_dim as u64,
+            })
+        );
+        assert_eq!(
+            plan.tensor("blk.0.ssm_out.weight").unwrap().qwen35_v_reorder,
+            Some(Qwen35VReorder::Cols {
+                num_k_heads: num_k_heads as u64,
+                num_v_per_k: num_v_per_k as u64,
+                head_dim: head_v_dim as u64,
+            })
+        );
+        assert_eq!(
+            plan.tensor("blk.0.ssm_norm.weight").unwrap().qwen35_v_reorder,
+            None
+        );
+
+        // 1. attn_qkv.weight (Q/K untouched, V-slice rows reordered).
+        let expected_qkv = permute_rows_ref(&qkv_vals, hidden, qk_rows, head_v_dim);
+        assert_eq!(read_f32("blk.0.attn_qkv.weight"), expected_qkv);
+
+        // 2. attn_gate.weight (full V rows reordered).
+        let expected_gate = permute_rows_ref(&gate_vals, hidden, 0, head_v_dim);
+        assert_eq!(read_f32("blk.0.attn_gate.weight"), expected_gate);
+
+        // 3. ssm_alpha.weight & 4. ssm_beta.weight (head rows reordered).
+        assert_eq!(
+            read_f32("blk.0.ssm_alpha.weight"),
+            permute_rows_ref(&alpha_vals, hidden, 0, 1)
+        );
+        assert_eq!(
+            read_f32("blk.0.ssm_beta.weight"),
+            permute_rows_ref(&beta_vals, hidden, 0, 1)
+        );
+
+        // 5. ssm_a (1D dim0 reordered + `-exp(x)`).
+        let got_a = read_f32("blk.0.ssm_a");
+        let expected_a: Vec<f32> = expected_head_src_order
+            .iter()
+            .map(|&h| -a_log_vals[h].exp())
+            .collect();
+        for (g, e) in got_a.iter().zip(&expected_a) {
+            assert!((g - e).abs() < 1e-5, "ssm_a mismatch: got {g}, expected {e}");
+        }
+
+        // 6. ssm_dt.bias (1D BF16 promoted to F32 + dim0 reordered).
+        let expected_dt: Vec<f32> = expected_head_src_order
+            .iter()
+            .map(|&h| dt_bias_vals[h])
+            .collect();
+        assert_eq!(read_f32("blk.0.ssm_dt.bias"), expected_dt);
+
+        // 7. ssm_conv1d.weight (3D->2D BF16 promoted to F32 + V-slice rows reordered).
+        let expected_conv = permute_rows_ref(&conv_vals, conv_k, qk_rows, head_v_dim);
+        assert_eq!(read_f32("blk.0.ssm_conv1d.weight"), expected_conv);
+
+        // 8. ssm_out.weight (2D columns reordered).
+        let expected_out = permute_cols_ref(&out_vals, hidden, value_dim, head_v_dim);
+        assert_eq!(read_f32("blk.0.ssm_out.weight"), expected_out);
+
+        // 9. ssm_norm.weight MUST NOT be reordered or +1.0 shifted.
+        assert_eq!(read_f32("blk.0.ssm_norm.weight"), ssm_norm_vals);
+
+        // 10. Layer 1 Q8_0 fast-path guard: fp8.rowwise `attn_qkv` (V-slice rows) & `ssm_out` (cols)
+        // must decode logically -> reorder -> pack_logical_to_q8_0.
+        for (llama_name, expected_vals) in [
+            (
+                "blk.1.attn_qkv.weight",
+                permute_rows_ref(&fp8_qkv_vals, hidden, qk_rows, head_v_dim),
+            ),
+            (
+                "blk.1.ssm_out.weight",
+                permute_cols_ref(&fp8_out_vals, hidden, value_dim, head_v_dim),
+            ),
+        ] {
+            let info = plan.tensor(llama_name).unwrap();
+            assert_eq!(info.ggml_type_name, "q8_0");
+            assert!(info.qwen35_v_reorder.is_some());
+            assert!(matches!(
+                info.read_mode,
+                TensorReadMode::TranscodeEncodedToQ8_0 { .. }
+            ));
+            let mut q8_buf = vec![0u8; info.nbytes as usize];
+            plan.read_tensor_bytes(&ck, llama_name, &mut q8_buf).unwrap();
+            let got = dequantize_q8_0(&q8_buf);
+            let max_err = got
+                .iter()
+                .zip(&expected_vals)
+                .map(|(g, e)| (g - e).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 0.03,
+                "{llama_name} Q8_0 reordered values diverged from expected (max_err={max_err})"
+            );
+        }
+
+        // 11. Layer 1 `PromoteEncodedToF32` on fp8.rowwise `ssm_conv1d.weight`.
+        let conv1_info = plan.tensor("blk.1.ssm_conv1d.weight").unwrap();
+        assert!(matches!(
+            conv1_info.read_mode,
+            TensorReadMode::PromoteEncodedToF32 { .. }
+        ));
+        let got_conv1 = read_f32("blk.1.ssm_conv1d.weight");
+        let expected_conv1 = permute_rows_ref(&fp8_conv_vals, conv_k, qk_rows, head_v_dim);
+        let conv1_err = got_conv1
+            .iter()
+            .zip(&expected_conv1)
+            .map(|(g, e)| (g - e).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            conv1_err < 0.03,
+            "blk.1.ssm_conv1d.weight PromoteEncodedToF32 V-slice reorder diverged (max_err={conv1_err})"
+        );
     }
 }

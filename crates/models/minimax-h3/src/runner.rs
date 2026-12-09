@@ -1012,6 +1012,12 @@ impl MinimaxH3Pipeline {
             [num_t_slots, te_dim],
         )?;
         let mut norm_out_mod = ctx.alloc_persistent([num_t_slots, 2 * h], DType::Bf16)?;
+        if cfg.modulation == MinimaxH3Modulation::AdalnPruned && self.adaln_tables.is_none() {
+            return Err(strassen::Error::Config(
+                "MinimaxH3Pipeline::denoise requires AdalnPrunedHostTables when modulation is AdalnPruned; attach tables via with_adaln_tables() or set_adaln_tables() before denoising"
+                    .into(),
+            ));
+        }
         let (mut adaln_block_backing, mut adaln_host_bf16) =
             if let Some(ref tbls) = self.adaln_tables {
                 if tbls.block_tables.len() != cfg.num_layers || tbls.hidden_size != h {
@@ -1361,6 +1367,12 @@ impl MinimaxH3Pipeline {
         let temb_silu_backing =
             ctx.from_host_bf16(&vec![0u8; 4 * te_dim * 2], [4, te_dim])?;
         let norm_out_mod_backing = ctx.alloc_persistent([4, 2 * h], DType::Bf16)?;
+        if cfg.modulation == MinimaxH3Modulation::AdalnPruned && self.adaln_tables.is_none() {
+            return Err(strassen::Error::Config(
+                "MinimaxH3Pipeline::denoise_ref2va requires AdalnPrunedHostTables when modulation is AdalnPruned; attach tables via with_adaln_tables() or set_adaln_tables() before denoising"
+                    .into(),
+            ));
+        }
         let (mut adaln_block_backing, mut adaln_host_bf16) =
             if let Some(ref tbls) = self.adaln_tables {
                 if tbls.block_tables.len() != cfg.num_layers || tbls.hidden_size != h {
@@ -3386,16 +3398,79 @@ mod tests {
         let engine = Engine::cpu(SmArch::Sm89);
         let ctx_read = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
 
-        // 1. Baseline without AdalnPrunedHostTables (unmodulated RMSNorm / residual).
-        let mut pipe_none =
+        // 1. AdalnPruned without AdalnPrunedHostTables MUST fail loudly (never silently unmodulated).
+        let mut pipe_missing =
             MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 88, false)
                 .unwrap()
                 .with_scratch_bytes(8 * 1024 * 1024);
-        let mut plan_none = make_plan();
+        let mut plan_missing = make_plan();
         let mut cb = NoopCallbacks::new();
-        let out_none = pipe_none
+        let err_ref2va = pipe_missing
             .denoise_ref2va(
-                &mut plan_none,
+                &mut plan_missing,
+                None,
+                &schedule,
+                &prompt_embeds,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .err()
+            .expect("AdalnPruned denoise_ref2va without adaln_tables must fail loudly");
+        assert!(
+            matches!(err_ref2va, strassen::Error::Config(_)),
+            "expected Config error, got {err_ref2va:?}"
+        );
+
+        let mut cfg_fl2va = mini_h3_config();
+        cfg_fl2va.modulation = MinimaxH3Modulation::AdalnPruned;
+        let mut pipe_fl2va_missing = MinimaxH3Pipeline::synthetic(
+            Arc::clone(&engine),
+            cfg_fl2va.clone(),
+            QuantLane::Bf16,
+            88,
+            false,
+        )
+        .unwrap()
+        .with_scratch_bytes(8 * 1024 * 1024);
+        let geom = H3SequenceGeometry::build(64, 64, 5, 4, vec![]).unwrap();
+        let v_lat = f32_slice_to_bf16_bytes(&vec![0.1f32; geom.target_video_tokens * cfg_fl2va.video_patch_dim() as usize]);
+        let a_lat = f32_slice_to_bf16_bytes(&vec![0.1f32; geom.audio_tokens * cfg_fl2va.audio_in_channels as usize]);
+        let err_fl2va = pipe_fl2va_missing
+            .denoise(
+                &geom,
+                &schedule,
+                &v_lat,
+                &a_lat,
+                &prompt_embeds,
+                None,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .expect_err("AdalnPruned denoise (FL2VA) without adaln_tables must fail loudly");
+        assert!(
+            matches!(err_fl2va, strassen::Error::Config(_)),
+            "expected Config error, got {err_fl2va:?}"
+        );
+
+        // 2. Baseline with zero-valued AdalnPrunedHostTables vs active non-zero tables.
+        let block_rows = layout.num_block_rows();
+        let zero_tables = Arc::new(AdalnPrunedHostTables {
+            layout: layout.clone(),
+            hidden_size: h,
+            block_tables: vec![vec![0.0f32; block_rows * 6 * h]; cfg.num_layers],
+            norm_out_table: vec![0.0f32; layout.num_timesteps() * 2 * h],
+        });
+        let mut pipe_zero =
+            MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 88, false)
+                .unwrap()
+                .with_adaln_tables(zero_tables)
+                .with_scratch_bytes(8 * 1024 * 1024);
+        let mut plan_zero = make_plan();
+        let out_none = pipe_zero
+            .denoise_ref2va(
+                &mut plan_zero,
                 None,
                 &schedule,
                 &prompt_embeds,
@@ -3405,8 +3480,7 @@ mod tests {
             )
             .unwrap();
 
-        // 2. Active non-zero AdalnPrunedHostTables modulating both blocks and `norm_out`.
-        let block_rows = layout.num_block_rows();
+        // 3. Active non-zero AdalnPrunedHostTables modulating both blocks and `norm_out`.
         let block_tables: Vec<Vec<f32>> = (0..cfg.num_layers)
             .map(|l| {
                 (0..block_rows * 6 * h)
