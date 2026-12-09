@@ -278,7 +278,7 @@ jobs:
 
           # 2. Build self-contained varena cdylib (statically linking libstd) so cozy-llama links
           #    libvarena.so without an unresolved libstd-*.so dependency.
-          cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda -- --crate-type cdylib
+          cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda --crate-type cdylib
 
           # 3. Build cozy-llama against patched llama.cpp + libmtmd + libvarena.
           #    Provide libcuda.so.1 stub via link-time-only -rpath-link on GPU-less CI runners
@@ -499,7 +499,7 @@ jobs:
 
           # 2. Build self-contained libvarena.so via cdylib (statically linking libstd so
           #    libvarena.so has zero libstd-*.so dependency on user machines).
-          cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda -- --crate-type cdylib
+          cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda --crate-type cdylib
 
           # 3. Stage archive: strassen-runtime-<target>.tar.gz
           stage="dist/strassen-runtime-$TARGET"
@@ -613,7 +613,7 @@ jobs:
 
           # 2. Build self-contained varena.dll (+ varena.dll.lib) via cdylib (statically linking std)
           #    for cozy-llm linkage without a missing std-*.dll runtime dependency.
-          cargo rustc --release --locked --target $env:TARGET -p varena --lib --features cuda -- --crate-type cdylib
+          cargo rustc --release --locked --target $env:TARGET -p varena --lib --features cuda --crate-type cdylib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # 3. Build cozy-llm.exe linked against varena.
