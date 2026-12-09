@@ -66,6 +66,7 @@ crates/tensorfs/src/raw.rs
 crates/tensorfs/src/session/checkpoint.rs
 crates/tensorfs/src/session/file.rs
 crates/tensorfs/src/store/checkpoint.rs
+crates/tensorfs/src/store/mod.rs
 crates/varena-client/examples/engine.rs
 crates/varena-client/examples/mixed.rs
 crates/varena-client/examples/parts.rs

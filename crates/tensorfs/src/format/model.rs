@@ -402,6 +402,7 @@ impl Model {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod compatibility_tests {
     #[test]
     fn model_names_preserve_legacy_persisted_bytes() {

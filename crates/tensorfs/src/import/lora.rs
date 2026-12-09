@@ -121,6 +121,7 @@ fn saved_key(key: &str, config: &Config) -> Option<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod saved_tests {
     #[test]
     fn ordinary_saved_tensors_are_part_of_the_declared_adapter() {

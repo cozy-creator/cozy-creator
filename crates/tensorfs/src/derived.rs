@@ -216,7 +216,19 @@ pub fn find(slot: &str, page: Option<&str>) -> io::Result<Option<Found>> {
             None => return Ok(None),
         },
     };
-    let file = match File::open(&path) {
+    #[cfg(windows)]
+    let opened = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_GENERIC_READ: u32 = 0x8000_0000;
+        OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES | FILE_GENERIC_READ)
+            .open(&path)
+            .or_else(|_| File::open(&path))
+    };
+    #[cfg(not(windows))]
+    let opened = File::open(&path);
+    let file = match opened {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -241,16 +253,37 @@ pub fn keep(slot: &str, page: &str, bytes: &[u8]) -> io::Result<bool> {
         }
         fs::create_dir_all(&dir)?;
         let path = dir.join(format!(".{page}.{}.{}.part", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
-        let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
         file.lock()?;
         // Counted from here on (`Cache::pages`), before the lock lets another writer judge the room.
         file.set_len(len)?;
         (path, file)
     };
-    let written = file.write_all(bytes).and_then(|()| fs::rename(&path, dir.join(page)));
-    if written.is_err() {
-        let _ = fs::remove_file(&path);
-    }
+    let write_res = file.write_all(bytes);
+    #[cfg(windows)]
+    let written = {
+        // Hold the cache lock while closing and renaming/unlinking on Windows so `Cache::pages`
+        // cannot race on the unlocked `.part` file and open handles never cause sharing violations.
+        let _held = cache.lock()?;
+        drop(file);
+        let res = match write_res {
+            Ok(()) => fs::rename(&path, dir.join(page)),
+            Err(error) => Err(error),
+        };
+        if res.is_err() {
+            let _ = fs::remove_file(&path);
+        }
+        res
+    };
+    #[cfg(not(windows))]
+    let written = {
+        let res = write_res.and_then(|()| fs::rename(&path, dir.join(page)));
+        if res.is_err() {
+            let _ = fs::remove_file(&path);
+        }
+        drop(file);
+        res
+    };
     written.map(|()| true)
 }
 

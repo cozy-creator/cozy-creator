@@ -7,9 +7,6 @@ mod host;
 #[cfg(unix)]
 pub(crate) mod metrics;
 mod plan;
-// `probe.rs` retains its `cfg(feature = "cuda")` guard so this slice stays disjoint from Slice 1's
-// `io/probe.rs` changes; GPU ceilings are provided by `tensorfs_cuda::ceiling`.
-#[allow(unexpected_cfgs)]
 mod probe;
 pub mod source;
 pub mod view;

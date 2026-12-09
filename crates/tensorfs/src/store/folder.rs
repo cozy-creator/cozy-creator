@@ -128,7 +128,13 @@ pub fn copy_checked(from: &mut dyn Read, dest: &Path, expected: Option<&ObjectRe
         let _ = fs::remove_file(&temp);
     }
     done?;
-    super::sync_dir(dest.parent().expect("a file has a directory"))
+    super::sync_dir(parent_dir(dest))
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 struct Hashing<'a> {
@@ -164,4 +170,16 @@ pub fn files(dir: &Path, prefix: &str) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_dir_falls_back_to_dot_for_bare_relative_filename() {
+        assert_eq!(parent_dir(Path::new("model.cozytensors")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("dir/model.cozytensors")), Path::new("dir"));
+        assert_eq!(parent_dir(Path::new("/abs/model.cozytensors")), Path::new("/abs"));
+    }
 }

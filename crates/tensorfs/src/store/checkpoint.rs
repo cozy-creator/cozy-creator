@@ -18,6 +18,8 @@ use crate::format::{
 };
 use crate::io::{Copy, Dst, ReadOpts, Src};
 
+type ChunkIndex = Arc<BTreeMap<String, (u64, usize)>>;
+
 /// One cozytensors: its parsed header, and where its chunks and assets are read. Opening one
 /// reads the header and nothing more; a chunk is found when it is read, so some may be absent
 /// (a pull of some components, a thin folder). While open, it holds what it reads from a store.
@@ -27,7 +29,7 @@ pub struct Checkpoint {
     id: ObjectRef,
     header: Arc<Header>,
     /// Each chunk's index and length by digest, built once for every read source of this open.
-    chunk_index: Arc<OnceLock<Arc<BTreeMap<String, (u64, usize)>>>>,
+    chunk_index: Arc<OnceLock<ChunkIndex>>,
     #[cfg_attr(not(feature = "net"), allow(dead_code))]
     header_file: Option<PathBuf>,
     _hold: Option<Arc<Hold>>,
@@ -50,6 +52,31 @@ impl Store {
     pub fn checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
         let fence = retention::acquire(self)?;
         let parsed = Header::from_cbor(&self.read(header)?)?;
+        let ck = Checkpoint::opened(Objects::Store(self.clone()), header.clone(), parsed, None)?;
+        drop(fence);
+        self.used(&header.sha256, ck.closure())?;
+        self.maintain(0)?;
+        Ok(ck)
+    }
+
+    /// The cozytensors whose header blob has digest `sha256` (strictly 64 lowercase hex chars).
+    /// Resolves through the store's GC-trash-aware blob reader instead of manual path joins.
+    pub fn checkpoint_by_digest(&self, sha256: &str) -> Result<Checkpoint> {
+        let path = self.blob(sha256)?;
+        let fence = retention::acquire(self)?;
+        let mut file = self.open_blob(sha256)?;
+        let length = file.metadata().map_err(fail("stat", &path))?.len();
+        if length > super::gc::MAX_DOCUMENT {
+            return Err(invalid(
+                &path,
+                format!("checkpoint header exceeds {} bytes", super::gc::MAX_DOCUMENT),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(length as usize);
+        file.read_to_end(&mut bytes).map_err(fail("read", &path))?;
+        drop(file);
+        let header = ObjectRef { sha256: sha256.to_owned(), length: bytes.len() as u64 };
+        let parsed = Header::from_cbor(&bytes)?;
         let ck = Checkpoint::opened(Objects::Store(self.clone()), header.clone(), parsed, None)?;
         drop(fence);
         self.used(&header.sha256, ck.closure())?;
@@ -136,16 +163,27 @@ impl Checkpoint {
         std::iter::once(&self.id).chain(self.header.objects())
     }
 
-    /// The plain folder `dir` (or a header file): its one header, and its chunks and assets from
+    /// The plain folder `dir` (or a thin header file): its one header, and its chunks and assets from
     /// `dir/chunks/`, else from `cache`. Lengths are checked; digests are checked where bytes
     /// enter a store ([`Store::admit_folder`]).
+    ///
+    /// Complete portable `.cozytensors` files with embedded payload are refused without reading the
+    /// payload into memory; open those with `Client::open` or admit them with [`Store::admit_file`].
     pub fn folder(dir: &Path, cache: Option<&Store>) -> Result<Checkpoint> {
         // No collection runs between reading the header and holding what it names.
         let _fence = cache.map(retention::acquire).transpose()?;
         if dir.is_file() {
-            let parent = dir.parent().unwrap_or_else(|| Path::new("."));
-            let bytes = fs::read(dir).map_err(fail("read", dir))?;
-            return Self::opened(Objects::Folder { dir: parent.to_path_buf(), cache: cache.cloned() }, ObjectRef::of(&bytes), Header::from_cbor(&bytes)?, Some(dir.to_path_buf()));
+            let parent = dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let (id, parsed) = read_thin_header(dir)?;
+            return Self::opened(
+                Objects::Folder { dir: parent.to_path_buf(), cache: cache.cloned() },
+                id,
+                parsed,
+                Some(dir.to_path_buf()),
+            );
         }
         let found: Vec<String> = super::folder_files(dir, "")?.into_iter().filter(|name| is_header(name)).collect();
         let name = match <[String; 1]>::try_from(found) {
@@ -153,11 +191,14 @@ impl Checkpoint {
             Err(found) => return Err(invalid(dir, format!("a model folder holds one .cozytensors file (has {found:?})"))),
         };
         let path = dir.join(&name);
-        let bytes = fs::read(&path).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => Error::Absent(path.display().to_string()),
-            _ => fail("read", &path)(e),
-        })?;
-        Self::opened(Objects::Folder { dir: dir.to_path_buf(), cache: cache.cloned() }, ObjectRef::of(&bytes), Header::from_cbor(&bytes)?, Some(path))
+        let (id, parsed) = match read_thin_header(&path) {
+            Ok(ok) => ok,
+            Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::Absent(path.display().to_string()));
+            }
+            Err(err) => return Err(err),
+        };
+        Self::opened(Objects::Folder { dir: dir.to_path_buf(), cache: cache.cloned() }, id, parsed, Some(path))
     }
 
     /// The header's object: the cozytensors' id.
@@ -344,27 +385,96 @@ impl Checkpoint {
 
     /// The stored bytes at `at` (a plain tensor's data or one part) into `buf`.
     pub fn bytes_into(&self, at: &Location, buf: &mut [u8]) -> Result<()> {
-        if buf.len() as u64 != at.length {
-            return Err(format::Error::Invalid(format!(
-                "a {} byte buffer for {} bytes",
-                buf.len(),
-                at.length
-            ))
-            .into());
+        self.read_targets_host(&mut [(at, buf)])
+    }
+
+    /// Reads multiple `(location, buffer)` host targets in one batched engine call:
+    /// each referenced chunk file is opened once, spans are sorted in chunk/offset order
+    /// and coalesced so `MERGE_GAP` and `O_DIRECT` work across targets.
+    pub fn read_targets_host(&self, targets: &mut [(&Location, &mut [u8])]) -> Result<()> {
+        self.read_targets_host_with(targets, &ReadOpts::default()).map(drop)
+    }
+
+    /// Like [`Checkpoint::read_targets_host`], with explicit [`ReadOpts`].
+    pub fn read_targets_host_with(
+        &self,
+        targets: &mut [(&Location, &mut [u8])],
+        opts: &ReadOpts,
+    ) -> Result<crate::io::ReadStats> {
+        if targets.is_empty() {
+            return Ok(crate::io::ReadStats::default());
         }
-        let spans = self.header.spans(at);
-        let files = spans.iter().map(|s| self.chunk(s.chunk)).collect::<Result<Vec<_>>>()?;
-        let (mut copies, mut filled) = (Vec::with_capacity(spans.len()), 0);
-        for (span, file) in spans.iter().zip(&files) {
-            let len = span.length as usize;
-            let dst = Dst::Host { ptr: buf[filled..filled + len].as_mut_ptr(), len };
-            copies.push(Copy { src: Src::File(file, span.start), dst });
-            filled += len;
+        let mut spans: Vec<(usize, u64, Dst)> = Vec::with_capacity(targets.len());
+        for (at, buf) in targets.iter_mut() {
+            if buf.len() as u64 != at.length {
+                return Err(format::Error::Invalid(format!(
+                    "a {} byte buffer for {} bytes",
+                    buf.len(),
+                    at.length
+                ))
+                .into());
+            }
+            if at.length == 0 {
+                continue;
+            }
+            self.check_location(at)?;
+            let loc_spans = self.header.spans(at);
+            let mut rest: &mut [u8] = buf;
+            for s in loc_spans {
+                let len = s.length as usize;
+                let (head, tail) = rest.split_at_mut(len);
+                spans.push((s.chunk, s.start, Dst::host(head)));
+                rest = tail;
+            }
         }
-        // SAFETY: the destinations are disjoint ranges of `buf`, borrowed until the read returns.
+        if spans.is_empty() {
+            return Ok(crate::io::ReadStats::default());
+        }
+        spans.sort_by_key(|&(chunk, start, _)| (chunk, start));
+        let mut files = BTreeMap::new();
+        for &(chunk, ..) in &spans {
+            if let std::collections::btree_map::Entry::Vacant(e) = files.entry(chunk) {
+                e.insert(self.chunk(chunk)?);
+            }
+        }
+        let copies: Vec<Copy> = spans
+            .iter()
+            .map(|&(chunk, offset, dst)| Copy { src: Src::File(&files[&chunk], offset), dst })
+            .collect();
+        // SAFETY: every destination comes from a distinct disjoint `&mut [u8]` slice in `targets`,
+        // borrowed exclusively for the duration of this synchronous read. Do NOT run
+        // `io::coalesce` here: callers pass arbitrary separate allocations whose addresses might
+        // happen to be adjacent, and coalescing them into one slice would be UB. `io::host::fill`
+        // already merges neighbouring file reads via `MERGE_GAP` while writing each destination
+        // slice separately.
         #[allow(unsafe_code)]
-        let read = unsafe { crate::io::read(&copies, &ReadOpts::default()) };
-        read.map(drop).map_err(|e| fail("read", self.chunk_path(spans[e.copy].chunk))(e.source))
+        unsafe { crate::io::read(&copies, opts) }.map_err(|e| {
+            fail("read", self.chunk_path(spans[e.copy].0))(e.source)
+        })
+    }
+
+    fn check_location(&self, at: &Location) -> Result<()> {
+        let mut chunk = usize::try_from(at.chunk)
+            .map_err(|_| format::Error::Invalid(format!("chunk index {} overflows", at.chunk)))?;
+        let mut start = at.offset;
+        let mut left = at.length;
+        while left > 0 {
+            let Some(c) = self.header.chunks.get(chunk) else {
+                return Err(format::Error::Invalid(format!("no chunk {chunk}")).into());
+            };
+            if start > c.length {
+                return Err(format::Error::Invalid(format!(
+                    "offset {start} exceeds chunk {chunk} length {}",
+                    c.length
+                ))
+                .into());
+            }
+            let take = left.min(c.length - start);
+            left -= take;
+            chunk += 1;
+            start = 0;
+        }
+        Ok(())
     }
 
     /// A tensor's logical bytes, in its dtype: encoded parts go through the reference decode.
@@ -399,8 +509,27 @@ impl Checkpoint {
     }
 }
 
+/// Reads a thin `.cozytensors` header using bounded CBOR framing (`MAX_DOCUMENT`), refusing
+/// complete portable archives with trailing embedded payload without reading them into memory.
+fn read_thin_header(path: &Path) -> Result<(ObjectRef, Header)> {
+    let (file, bytes, parsed) = super::file::header(path)?;
+    let file_len = file.metadata().map_err(fail("stat", path))?.len();
+    if file_len > bytes.len() as u64 {
+        return Err(invalid(
+            path,
+            format!(
+                "complete portable .cozytensors file ({file_len} bytes, {} byte header) has embedded payload; \
+                 open it with Client::open or admit it with Store::admit_file instead of Checkpoint::folder",
+                bytes.len()
+            ),
+        ));
+    }
+    Ok((ObjectRef::of(&bytes), parsed))
+}
+
 /// One of a memory view's own objects as a file: written inside its owning store and unlinked at
-/// once, so this descriptor is the only way to it and it is gone when that closes.
+/// once on Unix (or opened `FILE_FLAG_DELETE_ON_CLOSE` on Windows), so this descriptor is the
+/// only way to it and it is gone when that closes.
 fn frozen(store: &Store, bytes: &[u8]) -> Result<File> {
     use std::io::{Seek, SeekFrom, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -408,11 +537,21 @@ fn frozen(store: &Store, bytes: &[u8]) -> Result<File> {
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = store.root().join("tmp").join(format!(".tensorfs-view-{}-{n}", std::process::id()));
-        let mut file = match fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            opts.custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_TEMPORARY);
+        }
+        let mut file = match opts.open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(fail("create", &path)(e)),
         };
+        #[cfg(not(windows))]
         let _ = fs::remove_file(&path);
         file.write_all(bytes).map_err(fail("write", &path))?;
         file.seek(SeekFrom::Start(0)).map_err(fail("seek", &path))?;
@@ -488,4 +627,150 @@ pub fn wanted(header: &Header, components: Option<&[String]>) -> Result<Vec<Obje
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{ClassRef, Dtype, Tensor};
+    use std::io::Write;
+
+    #[test]
+    fn folder_rejects_complete_portable_file_without_oom_and_accepts_thin_header() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Real complete portable `.cozytensors` file (header + padded payload).
+        let portable = dir.path().join("complete.cozytensors");
+        let (header, weights, _, _) = super::super::file::tests::complete(&portable);
+        let err = Checkpoint::folder(&portable, None).unwrap_err().to_string();
+        assert!(
+            err.contains("Store::admit_file") && err.contains("Client::open"),
+            "expected actionable complete-file refusal, got: {err}"
+        );
+
+        // 2. Sparse 20 GiB file starting with a valid header CBOR: must refuse without OOM!
+        let giant = dir.path().join("giant.cozytensors");
+        let header_bytes = header.to_cbor().unwrap();
+        {
+            let mut f = File::create(&giant).unwrap();
+            f.write_all(&header_bytes).unwrap();
+            f.set_len(20u64 << 30).unwrap();
+        }
+        let err = Checkpoint::folder(&giant, None).unwrap_err().to_string();
+        assert!(
+            err.contains("Store::admit_file"),
+            "giant portable file must be rejected cleanly via bounded header read, got: {err}"
+        );
+
+        // 3. Thin header file beside `chunks/<sha256>` opens cleanly and reads tensor bytes.
+        let thin_dir = dir.path().join("thin");
+        fs::create_dir_all(thin_dir.join(CHUNKS_DIR)).unwrap();
+        let thin_header = thin_dir.join("model.cozytensors");
+        fs::write(&thin_header, &header_bytes).unwrap();
+        fs::write(thin_dir.join(CHUNKS_DIR).join(&header.chunks[0].sha256), &weights).unwrap();
+
+        let ck = Checkpoint::folder(&thin_header, None).unwrap();
+        assert_eq!(ck.read("model", "weight").unwrap(), weights);
+        let ck_dir = Checkpoint::folder(&thin_dir, None).unwrap();
+        assert_eq!(ck_dir.read("model", "weight").unwrap(), weights);
+    }
+
+    #[test]
+    fn checkpoint_by_digest_validates_hex_and_recovers_from_gc_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (header, weights, _, _) = super::super::file::tests::complete(&dir.path().join("src.cozytensors"));
+        let _chunk = store.put_bytes(&weights).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+
+        // Rejects malformed / uppercase / prefixed digests.
+        assert!(store.checkpoint_by_digest("not-a-digest").is_err());
+        assert!(store.checkpoint_by_digest(&header_ref.sha256.to_uppercase()).is_err());
+        assert!(store.checkpoint_by_digest(&format!("sha256:{}", header_ref.sha256)).is_err());
+        assert!(matches!(
+            store.checkpoint_by_digest(&"0".repeat(64)),
+            Err(Error::Absent(_))
+        ));
+
+        // Opens cleanly by strict lowercase 64-hex digest.
+        let ck = store.checkpoint_by_digest(&header_ref.sha256).unwrap();
+        assert_eq!(ck.id(), &header_ref);
+        assert_eq!(ck.read("model", "weight").unwrap(), weights);
+        drop(ck);
+
+        // Move header blob into `tmp/gc/<sha256>` to simulate an in-flight GC sweep:
+        // `checkpoint_by_digest` must still recover via `open_blob` trash lookup.
+        let blob_path = store.path(&header_ref).unwrap();
+        let trash_dir = store.root().join("tmp").join("gc");
+        fs::create_dir_all(&trash_dir).unwrap();
+        let trash_path = trash_dir.join(&header_ref.sha256);
+        fs::rename(&blob_path, &trash_path).unwrap();
+
+        let recovered = store.checkpoint_by_digest(&header_ref.sha256).unwrap();
+        assert_eq!(recovered.id(), &header_ref);
+        assert_eq!(recovered.read("model", "weight").unwrap(), weights);
+    }
+
+    #[test]
+    fn read_targets_host_batches_multiple_locations_and_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // Two chunks (12 KiB and 8 KiB) with distinct deterministic byte patterns.
+        let c0: Vec<u8> = (0u32..12288).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let c1: Vec<u8> = (0u32..8192).map(|i| ((i * 13 + 11) % 241) as u8).collect();
+        let o0 = store.put_bytes(&c0).unwrap();
+        let o1 = store.put_bytes(&c1).unwrap();
+
+        let l_a = Location { chunk: 0, offset: 0, length: 4096 };
+        let l_b = Location { chunk: 0, offset: 4096, length: 4096 };
+        // Cross-chunk spanning location (4 KiB aligned): last 4096 bytes of chunk 0 + first 2048 bytes of chunk 1.
+        let l_cross = Location { chunk: 0, offset: 8192, length: 6144 };
+        let l_c = Location { chunk: 1, offset: 4096, length: 4096 };
+
+        let component = Component {
+            name: "m".into(),
+            class: ClassRef::new("test", "1", "Batch"),
+            config: Default::default(),
+            tensors: vec![
+                Tensor { key: "a".into(), dtype: Dtype::U8, shape: vec![4096], body: Body::Data(l_a) },
+                Tensor { key: "b".into(), dtype: Dtype::U8, shape: vec![4096], body: Body::Data(l_b) },
+                Tensor { key: "cross".into(), dtype: Dtype::U8, shape: vec![6144], body: Body::Data(l_cross) },
+                Tensor { key: "c".into(), dtype: Dtype::U8, shape: vec![4096], body: Body::Data(l_c) },
+            ],
+            ..Default::default()
+        };
+        let header = Header::new(vec![o0, o1], None, vec![component], BTreeMap::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&header_ref).unwrap();
+
+        // Empty batch is a no-op.
+        ck.read_targets_host(&mut []).unwrap();
+
+        // Batched read in unsorted order across both chunks + cross-chunk span.
+        let mut buf_c = vec![0u8; 4096];
+        let mut buf_a = vec![0u8; 4096];
+        let mut buf_cross = vec![0u8; 6144];
+        let mut buf_b = vec![0u8; 4096];
+        ck.read_targets_host(&mut [
+            (&l_c, &mut buf_c),
+            (&l_a, &mut buf_a),
+            (&l_cross, &mut buf_cross),
+            (&l_b, &mut buf_b),
+        ])
+        .unwrap();
+
+        assert_eq!(buf_a, &c0[0..4096]);
+        assert_eq!(buf_b, &c0[4096..8192]);
+        assert_eq!(&buf_cross[..4096], &c0[8192..12288]);
+        assert_eq!(&buf_cross[4096..], &c1[0..2048]);
+        assert_eq!(buf_c, &c1[4096..8192]);
+
+        // Mismatched buffer length and out-of-bounds location return errors without panicking.
+        let mut wrong = vec![0u8; 10];
+        assert!(ck.read_targets_host(&mut [(&l_a, &mut wrong)]).is_err());
+        let oob = Location { chunk: 99, offset: 0, length: 16 };
+        let mut oob_buf = vec![0u8; 16];
+        assert!(ck.read_targets_host(&mut [(&oob, &mut oob_buf)]).is_err());
+    }
 }
