@@ -2464,7 +2464,7 @@ impl Shared {
             if let Ok(_writing) = shared.write_backs.acquire().await {
                 if volume.answering() {
                     let store = Arc::clone(&shared.store);
-                    let wrote = tokio::task::spawn_blocking(move || volume.write(&*store, &object, replace)).await;
+                    let wrote = tokio::task::spawn_blocking(move || volume.write(&store, &object, replace)).await;
                     match wrote {
                         Ok(Wrote::Written) => shared.stats.volume_written.fetch_add(1, Ordering::Relaxed),
                         Ok(Wrote::Skipped) => shared.stats.volume_skipped.fetch_add(1, Ordering::Relaxed),

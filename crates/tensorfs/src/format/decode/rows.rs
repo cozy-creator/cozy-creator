@@ -62,7 +62,7 @@ impl Rows {
     /// Each part's bytes for rows `[start, stop)`, in part order.
     pub fn range(&self, start: u64, stop: u64) -> Result<Vec<Span<'_>>> {
         let (tile, count) = (self.tile, self.count);
-        if start >= stop || stop > count || start % tile != 0 || (stop % tile != 0 && stop != count) {
+        if start >= stop || stop > count || !start.is_multiple_of(tile) || (!stop.is_multiple_of(tile) && stop != count) {
             return Err(Error::Invalid(format!(
                 "rows {start}..{stop} of {count}: a range starts on a multiple of {tile} and stops on one or at {count}"
             )));

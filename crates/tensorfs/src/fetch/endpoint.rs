@@ -148,11 +148,13 @@ impl Endpoint {
             client.policy().admit(&base)?;
             At::Http(base)
         } else {
-            let path = url.strip_prefix("file://").unwrap_or(&url);
-            if !path.starts_with('/') {
-                return refuse(Code::SOURCE_NOT_ALLOWED, format!("{url}: not an https://, declared-local http:// or file:/// endpoint"));
-            }
-            At::Dir(PathBuf::from(path), OnceLock::new())
+            let Some(path) = parse_local_endpoint(&url) else {
+                return refuse(
+                    Code::SOURCE_NOT_ALLOWED,
+                    format!("{url}: not an https://, declared-local http:// or file:/// endpoint"),
+                );
+            };
+            At::Dir(path, OnceLock::new())
         };
         let token = match at {
             At::Http(_) => token.or_else(|| default_for(&url)),
@@ -866,4 +868,73 @@ pub(crate) fn streaming_writer(store: &Store, stream: Arc<Stream>, name: &str, l
     let mut writer = crate::writer(store, base, key)?;
     writer.uploading(Arc::new(Streamed { stream, name: name.to_owned(), lane: lane.to_owned() }));
     Ok(writer)
+}
+
+/// Parses a local directory endpoint from either a `file://` URL or an absolute filesystem path
+/// (supporting both POSIX `/...` and Windows `C:\...`, `C:/...`, `\\server\share\...`, and
+/// `file:///C:/...`).
+fn parse_local_endpoint(url: &str) -> Option<PathBuf> {
+    if let Some(rest) = url.strip_prefix("file://") {
+        // Windows drive-letter file URL: `file:///C:/path` or `file:///C:`
+        if let Some(after_slash) = rest.strip_prefix('/') {
+            if is_windows_drive_path(after_slash) {
+                return Some(PathBuf::from(trim_windows_trailing_sep(after_slash)));
+            }
+        }
+        if rest.starts_with('/') {
+            return Some(PathBuf::from(rest));
+        }
+        return None;
+    }
+    if url.starts_with('/') {
+        return Some(PathBuf::from(url));
+    }
+    if is_windows_drive_path(url) {
+        return Some(PathBuf::from(trim_windows_trailing_sep(url)));
+    }
+    // Windows UNC path: `\\server\share[\...]`
+    if let Some(unc) = url.strip_prefix("\\\\") {
+        if let Some((host, rest)) = unc.split_once('\\') {
+            if !host.is_empty() && !rest.is_empty() {
+                return Some(PathBuf::from(url.trim_end_matches('\\')));
+            }
+        }
+    }
+    None
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn trim_windows_trailing_sep(s: &str) -> &str {
+    let mut out = s;
+    while out.len() > 3 && (out.ends_with('\\') || out.ends_with('/')) {
+        out = &out[..out.len() - 1];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_local_endpoint_handles_posix_and_windows_paths() {
+        assert_eq!(parse_local_endpoint("/var/tensorfs"), Some(PathBuf::from("/var/tensorfs")));
+        assert_eq!(parse_local_endpoint("file:///var/tensorfs"), Some(PathBuf::from("/var/tensorfs")));
+        assert_eq!(parse_local_endpoint(r"C:\models\store"), Some(PathBuf::from(r"C:\models\store")));
+        assert_eq!(parse_local_endpoint(r"C:\models\store\"), Some(PathBuf::from(r"C:\models\store")));
+        assert_eq!(parse_local_endpoint("C:/models/store"), Some(PathBuf::from("C:/models/store")));
+        assert_eq!(parse_local_endpoint("file:///C:/models/store"), Some(PathBuf::from("C:/models/store")));
+        assert_eq!(parse_local_endpoint(r"\\nas\models\store\"), Some(PathBuf::from(r"\\nas\models\store")));
+        assert_eq!(parse_local_endpoint(r"C:\"), Some(PathBuf::from(r"C:\")));
+
+        assert_eq!(parse_local_endpoint("relative/path"), None);
+        assert_eq!(parse_local_endpoint("file://relative/path"), None);
+        assert_eq!(parse_local_endpoint("ftp://example.com/store"), None);
+        assert_eq!(parse_local_endpoint("C:relative"), None);
+        assert_eq!(parse_local_endpoint(r"\\hostonly"), None);
+    }
 }

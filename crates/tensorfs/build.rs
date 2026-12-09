@@ -47,43 +47,9 @@ fn main() {
         None => version,
     };
     println!("cargo:rustc-env=TENSORFS_VERSION={version}");
-    match env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
-        "linux" => println!("cargo:rustc-link-arg-bin=tfs=-Wl,-rpath,$ORIGIN/../lib/varena-v1:$ORIGIN/../data/lib/varena-v1"),
-        "macos" => println!("cargo:rustc-link-arg-bin=tfs=-Wl,-rpath,@loader_path/../lib/varena-v1"),
-        _ => {},
-    }
-    println!("cargo:rustc-check-cfg=cfg(require_aot)");
-    println!("cargo:rerun-if-env-changed=TENSORFS_REQUIRE_AOT");
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let catalog = manifest_dir.join("kernels/aot/catalog.rs");
-    // A missing path reruns this script, and recompiles TensorFS, on every build: until the catalog exists, the
-    // crate's own directory stands for it.
-    println!("cargo:rerun-if-changed={}", if catalog.exists() { "kernels/aot" } else { "." });
-    println!("cargo:rerun-if-changed=../tensorfs-py/kernels");
     println!("cargo:rerun-if-changed=build.rs");
     emit_impl_hashes(&manifest_dir);
-    if env::var("TENSORFS_REQUIRE_AOT").is_ok_and(|v| v == "1") {
-        assert!(catalog.exists(), "CUDA wheels require prebuilt TensorFS kernels; run crates/tensorfs-py/kernels/build.py first");
-        println!("cargo:rustc-cfg=require_aot");
-    }
-    let source = if catalog.exists() {
-        for name in ["kernels.py", "build.py", "abi.py"] {
-            assert_eq!(
-                fs::read(manifest_dir.join("../tensorfs-py/kernels").join(name)).unwrap(),
-                fs::read(manifest_dir.join("kernels/aot").join(format!("source-{name}")))
-                    .expect("AOT source receipt"),
-                "prebuilt TensorFS kernels are stale; rebuild the AOT catalog"
-            );
-        }
-        fs::read_to_string(catalog).expect("read the prebuilt CUDA kernel catalog")
-    } else {
-        "pub static BINARIES: &[Binary] = &[];\n".into()
-    };
-    fs::write(
-        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("kernels.rs"),
-        source,
-    )
-    .unwrap();
 }
 
 fn emit_impl_hashes(manifest_dir: &Path) {
@@ -201,10 +167,10 @@ impl Sha256 {
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
+        for (&k, &word) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(k).wrapping_add(word);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);

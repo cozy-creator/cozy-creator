@@ -1067,6 +1067,7 @@ fn url_path(path: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod selection_tests {
     use super::*;
 

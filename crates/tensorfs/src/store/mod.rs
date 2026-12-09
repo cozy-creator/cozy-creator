@@ -452,21 +452,28 @@ impl Store {
         }
     }
 
-    /// Opens `object` to read. Its bytes were verified when admitted.
-    pub fn file(&self, object: &ObjectRef) -> Result<File> {
-        let path = self.path(object)?;
+    /// Opens blob `sha256` with GC trash recovery and acquires a shared lock.
+    pub(super) fn open_blob(&self, sha256: &str) -> Result<File> {
+        let path = self.blob(sha256)?;
         // One a sweep is moving right now still reads, from GC's trash.
         let opened = File::open(&path)
-            .or_else(|_| File::open(self.trash(&object.sha256)))
+            .or_else(|_| File::open(self.trash(sha256)))
             .or_else(|_| File::open(&path));
         let file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::Absent(object.sha256.clone()))
+                return Err(Error::Absent(sha256.to_owned()))
             }
             Err(error) => return Err(fail("open", &path)(error)),
         };
         file.lock_shared().map_err(fail("lock", &path))?;
+        Ok(file)
+    }
+
+    /// Opens `object` to read. Its bytes were verified when admitted.
+    pub fn file(&self, object: &ObjectRef) -> Result<File> {
+        let path = self.path(object)?;
+        let file = self.open_blob(&object.sha256)?;
         let length = file.metadata().map_err(fail("stat", &path))?.len();
         if length != object.length {
             return Err(Error::Mismatch {
@@ -851,10 +858,39 @@ impl Partial {
         Ok(Stretch { file, journal: self.journal.clone(), held: self.held.clone(), path: self.temp.clone(), paced: durable::Paced::default(), pending: None })
     }
 
+    /// Unlinks the `.held` journal while still owning its lock (Unix) or after verifying
+    /// file identity (Windows) so we never delete a concurrent fetcher's freshly created journal.
+    fn remove_journal(&mut self) {
+        let Some(journal) = self.journal.take() else {
+            return;
+        };
+        let jpath = journal_path(&self.temp);
+        match Arc::try_unwrap(journal) {
+            Ok(mutex) => {
+                let file = mutex.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                unlink_locked(&jpath, file);
+            }
+            Err(arc) => {
+                #[cfg(not(windows))]
+                {
+                    let guard = arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if FileId::of(&guard).ok().zip(FileId::at(&jpath).ok()).is_none_or(|(a, b)| a == b) {
+                        let _ = fs::remove_file(&jpath);
+                    }
+                    drop(guard);
+                }
+                #[cfg(windows)]
+                {
+                    drop(arc);
+                }
+            }
+        }
+    }
+
     /// Hashes what was written and installs it: only the object's digest lets it in.
     pub fn commit(mut self) -> crate::err::Result<()> {
         let mut file = self.file.take().expect("a partial has its file until it commits");
-        let got = (|| -> io::Result<ObjectRef> {
+        let hashed = (|| -> io::Result<ObjectRef> {
             file.seek(SeekFrom::Start(0))?;
             let (mut hash, mut length, mut buffer) = (Sha256::new(), 0u64, vec![0; 1 << 20]);
             loop {
@@ -868,15 +904,26 @@ impl Partial {
                 length += n as u64;
             }
             Ok(ObjectRef { length, sha256: hex(&hash.finish()) })
-        })()
-        .map_err(|error| fail("read", &self.temp)(error).refusal())?;
+        })();
+        let got = match hashed {
+            Ok(got) => got,
+            Err(error) => {
+                if !self.keep {
+                    self.remove_journal();
+                    unlink_locked(&self.temp, file);
+                }
+                return Err(fail("read", &self.temp)(error).refusal());
+            }
+        };
         if got != self.object {
             // Wrong bytes are as suspect as what an earlier fetch kept: nothing stays.
-            self.keep = false;
+            // Unlink while still holding the locks so a concurrent fetcher's fresh files are safe.
+            self.remove_journal();
+            unlink_locked(&self.temp, file);
             let expected = self.object.clone();
             return Err(Error::Mismatch { expected, got: format!("{} ({} bytes)", got.sha256, got.length) }.refusal());
         }
-        let installed = (|| -> Result<()> {
+        let prep = (|| -> Result<PathBuf> {
             if self.store.flushes() {
                 file.sync_data().map_err(fail("sync", &self.temp))?;
             }
@@ -885,22 +932,75 @@ impl Partial {
                 use std::os::unix::fs::PermissionsExt;
                 file.set_permissions(fs::Permissions::from_mode(0o444)).map_err(fail("protect", &self.temp))?;
             }
-            drop(file);
-            let blob = self.store.blob(&got.sha256)?;
-            self.store.install(&self.temp, &blob, &got)
+            self.store.blob(&got.sha256)
         })();
-        self.keep = false;
+        let blob = match prep {
+            Ok(blob) => blob,
+            Err(error) => {
+                self.remove_journal();
+                unlink_locked(&self.temp, file);
+                return Err(error.refusal());
+            }
+        };
+        // Unlink `.held` before releasing `file` / installing so no concurrent fetcher can
+        // observe a renamed `self.temp` beside a stale journal or lose its own fresh journal.
+        self.remove_journal();
+        #[cfg(not(windows))]
+        let installed = {
+            let res = self.store.install(&self.temp, &blob, &got);
+            if res.is_err() {
+                unlink_locked(&self.temp, file);
+            } else {
+                // `install` already renamed `self.temp` into `blobs/` (or removed it on reuse):
+                // never unlink `self.temp` after unlocking.
+                drop(file);
+            }
+            res
+        };
+        #[cfg(windows)]
+        let installed = {
+            let file_id = FileId::of(&file).ok();
+            drop(file);
+            let res = self.store.install(&self.temp, &blob, &got);
+            if res.is_err() && file_id.is_none_or(|id| FileId::at(&self.temp).ok() == Some(id)) {
+                let _ = fs::remove_file(&self.temp);
+            }
+            res
+        };
         installed.map_err(Error::refusal)
     }
 }
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        self.file.take();
-        self.journal.take();
         if !self.keep {
-            let _ = fs::remove_file(journal_path(&self.temp));
-            let _ = fs::remove_file(&self.temp);
+            self.remove_journal();
+            if let Some(file) = self.file.take() {
+                unlink_locked(&self.temp, file);
+            }
+        } else {
+            self.file.take();
+            self.journal.take();
+        }
+    }
+}
+
+/// Unlinks `path` only if it still names `file`, while keeping `file` locked on Unix (and
+/// checking `FileId` after closing on Windows where open handles cannot be unlinked).
+fn unlink_locked(path: &Path, file: File) {
+    #[cfg(not(windows))]
+    {
+        if FileId::of(&file).ok().zip(FileId::at(path).ok()).is_none_or(|(a, b)| a == b) {
+            let _ = fs::remove_file(path);
+        }
+        drop(file);
+    }
+    #[cfg(windows)]
+    {
+        let id = FileId::of(&file).ok();
+        drop(file);
+        if id.is_none_or(|held| FileId::at(path).ok() == Some(held)) {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -1061,7 +1161,47 @@ fn allocate(file: &File, length: u64) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn allocate(file: &File, length: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let allocated = file.metadata().map(|m| durable::allocated(&m)).unwrap_or(0);
+    let needed = length.saturating_sub(allocated);
+    if needed == 0 {
+        return Ok(());
+    }
+    let Ok(len) = libc::off_t::try_from(needed) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "allocation length overflows off_t",
+        ));
+    };
+    let mut store = libc::fstore_t {
+        fst_flags: libc::F_ALLOCATECONTIG,
+        fst_posmode: libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: len,
+        fst_bytesalloc: 0,
+    };
+    // SAFETY: `file` is a valid open file descriptor and `store` is a properly initialized `fstore_t`.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) } == -1 {
+        store.fst_flags = libc::F_ALLOCATEALL;
+        // SAFETY: same valid open file descriptor and initialized `fstore_t`.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) } == -1 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL)
+            ) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn allocate(_: &File, _: u64) -> io::Result<()> {
     Ok(())
 }
@@ -1226,6 +1366,52 @@ mod tests {
             }
         });
         assert_eq!(max_seen.load(Ordering::Acquire), 1, "at most one claim may be held at once");
+    }
+
+    #[test]
+    fn partial_commit_and_unlink_locked_never_delete_replaced_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // 1. Verify `unlink_locked` never unlinks a path that now points to a different inode.
+        let target = store.root().join("tmp").join("race-target");
+        let old_file = OpenOptions::new().read(true).write(true).create_new(true).open(&target).unwrap();
+        let renamed = store.root().join("tmp").join("race-moved");
+        fs::rename(&target, &renamed).unwrap();
+        fs::write(&target, b"fresh-concurrent-fetcher").unwrap();
+        unlink_locked(&target, old_file);
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"fresh-concurrent-fetcher",
+            "unlink_locked must never unlink a replacement inode created by another fetcher"
+        );
+        let _ = fs::remove_file(&renamed);
+
+        // 2. Successful commit removes `.held` under lock and moves `partial-<sha>` to `blobs/`.
+        let good = b"verified-partial-bytes";
+        let obj = ObjectRef::of(good);
+        let p = store.partial(&obj).unwrap();
+        let partial_path = store.root().join("tmp").join(format!("partial-{}", obj.sha256));
+        let jpath = journal_path(&partial_path);
+        let mut w = p.writer().unwrap();
+        w.write_at(0, good).unwrap();
+        drop(w);
+        p.commit().unwrap();
+        assert!(!partial_path.exists());
+        assert!(!jpath.exists());
+        assert_eq!(store.read(&obj).unwrap(), good);
+
+        // 3. Mismatched commit cleans up both `partial-<sha>` and `.held` while still holding locks.
+        let bad_obj = ObjectRef::of(b"expected-different-bytes");
+        let p_bad = store.partial(&bad_obj).unwrap();
+        let bad_path = store.root().join("tmp").join(format!("partial-{}", bad_obj.sha256));
+        let bad_jpath = journal_path(&bad_path);
+        let mut w = p_bad.writer().unwrap();
+        w.write_at(0, b"corrupted-wrong-payload!").unwrap();
+        drop(w);
+        assert!(p_bad.commit().is_err());
+        assert!(!bad_path.exists());
+        assert!(!bad_jpath.exists());
     }
 }
 

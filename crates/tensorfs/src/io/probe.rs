@@ -40,18 +40,21 @@ pub struct Ceiling {
     pub streams: Option<u32>,
 }
 
-/// What reads from `path`'s volume (and, with `device`, copies to that GPU) can reach.
+/// What reads from `path`'s volume can reach. Pure-CPU `tensorfs` does not probe GPUs
+/// (use `tensorfs_cuda::ceiling` for H2D ceilings), so passing `Some(device)` returns `Unsupported`.
 pub fn ceiling(device: Option<i32>, path: &Path) -> io::Result<Ceiling> {
-    #[cfg(all(unix, feature = "cuda"))]
-    let gpu = device.map(|device| super::metrics::h2d(device).ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, format!("CUDA device {device} has no measurable H2D ceiling")))).transpose()?;
-    #[cfg(not(all(unix, feature = "cuda")))]
-    let gpu: Option<(f64, u32)> = if device.is_some() { return Err(io::Error::new(io::ErrorKind::Unsupported, "H2D ceiling is unavailable on this platform")); } else { None };
+    if device.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "H2D ceiling is unavailable in pure-CPU tensorfs; use tensorfs_cuda::ceiling",
+        ));
+    }
     let (disk_gbps, disk_direct) = disk(path)?;
     Ok(Ceiling {
         disk_gbps,
         disk_direct,
-        h2d_gbps: gpu.map(|g| g.0),
-        streams: gpu.map(|g| g.1),
+        h2d_gbps: None,
+        streams: None,
     })
 }
 
@@ -98,11 +101,11 @@ fn written(path: &Path) -> io::Result<PathBuf> {
         let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(std::process::id());
         let mut chunk = vec![0u8; 8 << 20];
         for _ in 0..SCRATCH / chunk.len() as u64 {
-            for word in chunk.chunks_exact_mut(8) {
+            for word in chunk.as_chunks_mut::<8>().0 {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                word.copy_from_slice(&state.to_le_bytes());
+                *word = state.to_le_bytes();
             }
             f.write_all(&chunk)?;
         }

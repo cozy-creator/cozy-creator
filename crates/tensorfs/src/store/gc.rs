@@ -159,7 +159,7 @@ impl Store {
         }
         // Read every keeper before changing metadata: an unreadable retention source fails
         // closed. Cached refs count here too, even though ordinary pressure GC may evict them.
-        let mut keep: BTreeSet<String> = self.holders_except(Some(&model.name))?.into_keys().collect();
+        let mut keep: BTreeSet<String> = self.holders_except(Some(&model.name), true)?.into_keys().collect();
         let mut other_models = BTreeSet::new();
         for other in self.refs()?.into_iter().filter(|other| !other.name.eq_ignore_ascii_case(&model.name)) {
             for object in other.roots() {
@@ -167,7 +167,7 @@ impl Store {
             }
         }
         keep.extend(other_models.iter().cloned());
-        let uses = self.uses(&keep)?;
+        let uses = self.uses(&keep, true)?;
         let mut remove_uses = Vec::new();
         for used in uses {
             if own_uses.contains(&used.name) && !other_models.contains(&used.name) {
@@ -249,7 +249,7 @@ impl Store {
             keep.extend(self.closure(root)?.into_iter().map(|object| object.sha256));
         }
         let mut retired = RetiredObjects::default();
-        let uses = self.uses(&BTreeSet::new())?;
+        let uses = self.uses(&BTreeSet::new(), false)?;
         let expired = SystemTime::now().checked_sub(super::retention::TTL).unwrap_or(SystemTime::UNIX_EPOCH);
         let mut manifests = BTreeSet::new();
         for used in uses {
@@ -443,7 +443,7 @@ impl Store {
         let cutoff = now.checked_sub(self.grace).unwrap_or(SystemTime::UNIX_EPOCH);
         self.restore_trash()?;
         let mut marked = self.roots()?;
-        let mut uses = self.uses(&marked)?;
+        let mut uses = self.uses(&marked, true)?;
         let objects = self.objects()?;
         let (dropped, evicted, lanes) = self.drop_uses(&mut uses, &marked, &objects, need, older_than, cutoff, guessed_only)?;
         for kept in uses {
@@ -524,7 +524,7 @@ impl Store {
         let in_use: Vec<bool> = lanes.iter().map(|l| {
             l.uses.iter().any(|u| roots.contains(&u.name)) || l.digests.iter().any(|d| count[d] == 1 && roots.contains(*d))
         }).collect();
-        for (lane, _) in lanes.iter().zip(&in_use).filter(|(l, held)| l.used <= since && !**held && (!guessed_only || is_guess(*l))) {
+        for (lane, _) in lanes.iter().zip(&in_use).filter(|(l, held)| l.used <= since && !**held && (!guessed_only || is_guess(l))) {
             if free >= need {
                 break;
             }
@@ -532,7 +532,7 @@ impl Store {
             for digest in &lane.digests {
                 let n = count.get_mut(digest).expect("a lane counts what it keeps");
                 *n -= 1;
-                if *n == 0 && length(digest) > 0 {
+                if *n == 0 && !roots.contains(*digest) && length(digest) > 0 {
                     bytes += length(digest);
                     evicted.insert(digest.to_string());
                 }
@@ -750,14 +750,62 @@ fn exclusive(path: &std::path::Path) -> Result<Option<File>> {
     }
 }
 
-#[cfg(test)]
-#[path = "removal_tests.rs"]
-mod removal_tests;
-
 /// Bytes for people: MiB to a tenth below a GiB, else GiB to a hundredth.
 pub(super) fn size(bytes: u64) -> String {
     match bytes < 1 << 30 {
         true => format!("{:.1} MiB", bytes as f64 / (1u64 << 20) as f64),
         false => format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64),
+    }
+}
+
+#[cfg(test)]
+#[path = "removal_tests.rs"]
+mod removal_tests;
+
+#[cfg(test)]
+mod drop_uses_tests {
+    use super::*;
+
+    #[test]
+    fn drop_uses_does_not_count_root_pinned_shared_blob_as_freed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // Shared 64 KiB blob pinned by a live Hold (a root!).
+        let shared = store.put_bytes(&vec![0xABu8; 64 << 10]).unwrap();
+        let _hold = store.hold(std::slice::from_ref(&shared)).unwrap();
+
+        // Two older lanes that both reference `shared` plus their own tiny headers.
+        let h_a = store.put_bytes(b"header-lane-a").unwrap();
+        let h_b = store.put_bytes(b"header-lane-b").unwrap();
+        // A newer lane with a 32 KiB unrooted blob that CAN actually be freed.
+        let h_c = store.put_bytes(b"header-lane-c").unwrap();
+        let c_blob = store.put_bytes(&vec![0xCDu8; 32 << 10]).unwrap();
+
+        store.used(&h_a.sha256, [&h_a, &shared]).unwrap();
+        store.used(&h_b.sha256, [&h_b, &shared]).unwrap();
+        store.used(&h_c.sha256, [&h_c, &c_blob]).unwrap();
+
+        // Backdate uses in strict LRU order: A < B < C.
+        let now = SystemTime::now();
+        for (name, age_secs) in [(&h_a.sha256, 300u64), (&h_b.sha256, 200), (&h_c.sha256, 100)] {
+            let p = store.root().join("uses").join(name);
+            let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(now - Duration::from_secs(age_secs)).unwrap();
+        }
+
+        // Request 32 KiB freed: lanes A and B cannot free `shared` because it is root-pinned,
+        // so GC MUST NOT overcount `shared` and MUST proceed to evict lane C as well.
+        let _gc = super::super::retention::exclusive(&store).unwrap();
+        let collected = store.collect_locked(32 << 10, Duration::ZERO).unwrap();
+
+        assert!(
+            collected.uses.contains(&h_c.sha256),
+            "lane C must be evicted instead of stopping early by overcounting root-pinned shared blob; evicted uses={:?}",
+            collected.uses
+        );
+        assert!(collected.bytes >= 32 << 10, "must actually free >= 32 KiB, freed {}", collected.bytes);
+        assert!(store.holds(&shared), "root-pinned shared blob must remain intact");
+        assert!(!store.holds(&c_blob), "evicted lane C's unrooted blob must be deleted");
     }
 }

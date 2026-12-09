@@ -172,17 +172,39 @@ impl Store {
                 ));
             }
             // Do not use put(expect): it skips reading a source when its object is cached.
-            let mut admission = self.admit(Some(&object))?;
-            let mut left = object.length;
-            while left > 0 {
-                let n = left.min(buffer.len() as u64) as usize;
-                file.read_exact(&mut buffer[..n])
-                    .map_err(fail("read checkpoint object", path))?;
-                std::io::Write::write_all(&mut admission, &buffer[..n])
-                    .map_err(|e| admission.refusal(e))?;
-                left -= n as u64;
+            // When the object is already present in CAS, stream-verify its SHA-256 in RAM
+            // rather than allocating and writing a duplicate multi-GiB temp file on disk.
+            if self.reuse(&object)? {
+                let mut hash = crate::sha256::Sha256::new();
+                let mut left = object.length;
+                while left > 0 {
+                    let n = left.min(buffer.len() as u64) as usize;
+                    file.read_exact(&mut buffer[..n])
+                        .map_err(fail("read checkpoint object", path))?;
+                    hash.update(&buffer[..n]);
+                    left -= n as u64;
+                }
+                let got_sha = crate::sha256::hex(&hash.finish());
+                if got_sha != object.sha256 {
+                    let len = object.length;
+                    return Err(super::Error::Mismatch {
+                        expected: object,
+                        got: format!("{got_sha} ({len} bytes)"),
+                    });
+                }
+            } else {
+                let mut admission = self.admit(Some(&object))?;
+                let mut left = object.length;
+                while left > 0 {
+                    let n = left.min(buffer.len() as u64) as usize;
+                    file.read_exact(&mut buffer[..n])
+                        .map_err(fail("read checkpoint object", path))?;
+                    std::io::Write::write_all(&mut admission, &buffer[..n])
+                        .map_err(|e| admission.refusal(e))?;
+                    left -= n as u64;
+                }
+                admission.finish()?;
             }
-            admission.finish()?;
             cursor = start + object.length;
         }
         // Publish metadata only after all embedded bytes have passed verification.
@@ -243,7 +265,9 @@ pub(crate) mod tests {
         )
     }
 
-    pub(crate) fn complete(path: &Path) -> (Header, Vec<u8>, Vec<u8>, Vec<(u64, ObjectRef)>) {
+    pub(crate) type CompleteFixture = (Header, Vec<u8>, Vec<u8>, Vec<(u64, ObjectRef)>);
+
+    pub(crate) fn complete(path: &Path) -> CompleteFixture {
         let (header, weights, tokenizer) = fixture();
         let bytes = header.to_cbor().unwrap();
         let (objects, _) = layout(&header, bytes.len() as u64).unwrap();
@@ -291,8 +315,10 @@ pub(crate) mod tests {
         assert_eq!(actual, weights);
         // Tiny CPU inference from the admitted tensor, independent of source/provider caches.
         let values: Vec<_> = actual
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
             .collect();
         assert_eq!(
             [
@@ -381,5 +407,32 @@ pub(crate) mod tests {
 
         let err = header(&path).unwrap_err().to_string();
         assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn warm_cache_admit_file_verifies_in_ram_without_temp_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("warm.cozytensors");
+        let (_, weights, _, _) = complete(&path);
+        let store = Store::open(dir.path().join("store")).unwrap();
+
+        // First admission populates CAS.
+        let tree1 = store.admit_file(&path, "f32").unwrap();
+
+        // Second admission hits `self.reuse(&object)? == true` and verifies all objects in RAM
+        // without creating any `put-*` temp files on disk.
+        let tmp_dir = store.root().join("tmp");
+        let put_files = || -> usize {
+            fs::read_dir(&tmp_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with("put-"))
+                .count()
+        };
+        assert_eq!(put_files(), 0);
+        let tree2 = store.admit_file(&path, "f32").unwrap();
+        assert_eq!(tree1, tree2);
+        assert_eq!(put_files(), 0);
+        assert_eq!(store.read(&ObjectRef::of(&weights)).unwrap(), weights);
     }
 }

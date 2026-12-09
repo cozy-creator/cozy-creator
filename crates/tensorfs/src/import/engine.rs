@@ -1498,7 +1498,7 @@ fn plan_lokr(
 /// selection of whole rows.
 fn selected(target: &str, output: u64, ops: &Ops) -> Result<Vec<u64>> {
     match (&ops.view, &ops.take, &ops.permute) {
-        (Some(view), Some((0, blocks)), None) if view.len() == 2 && view[1] == -1 && view[0] > 0 && output % view[0] as u64 == 0 => {
+        (Some(view), Some((0, blocks)), None) if view.len() == 2 && view[1] == -1 && view[0] > 0 && output.is_multiple_of(view[0] as u64) => {
             let size = output / view[0] as u64;
             Ok(blocks.iter().flat_map(|j| j * size..(j + 1) * size).collect())
         }
