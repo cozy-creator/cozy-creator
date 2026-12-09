@@ -29,10 +29,8 @@ pub fn deterministic_f32_vec(seed: u64, count: usize, scale: f32) -> Vec<f32> {
     out
 }
 
-/// Deterministic xorshift64* uniform `[-scale, scale]` little-endian BF16 byte buffer (`elems * 2` B).
-pub fn deterministic_bf16_vec(seed: u64, elems: usize, scale: f32) -> Vec<u8> {
+fn deterministic_bf16_vec_from_state(mut state: u64, elems: usize, scale: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(elems * 2);
-    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     for _ in 0..elems {
         state ^= state >> 12;
         state ^= state << 25;
@@ -42,6 +40,18 @@ pub fn deterministic_bf16_vec(seed: u64, elems: usize, scale: f32) -> Vec<u8> {
         out.extend_from_slice(&f32_to_bf16_bits(unit * scale).to_le_bytes());
     }
     out
+}
+
+/// Deterministic xorshift64* uniform `[-scale, scale]` little-endian BF16 byte buffer (`elems * 2` B),
+/// initialized with `seed.wrapping_add(0x9e37_79b9_7f4a_7c15)`.
+pub fn deterministic_bf16_vec(seed: u64, elems: usize, scale: f32) -> Vec<u8> {
+    deterministic_bf16_vec_from_state(seed.wrapping_add(0x9e37_79b9_7f4a_7c15), elems, scale)
+}
+
+/// Deterministic xorshift64* uniform `[-scale, scale]` little-endian BF16 byte buffer (`elems * 2` B),
+/// initialized with `seed ^ 0x9e37_79b9_7f4a_7c15` (preserving exact `qwen-image-2` seed parity).
+pub fn deterministic_bf16_vec_xor(seed: u64, elems: usize, scale: f32) -> Vec<u8> {
+    deterministic_bf16_vec_from_state(seed ^ 0x9e37_79b9_7f4a_7c15, elems, scale)
 }
 
 /// Deterministic zero-dependency standard-normal `N(0, 1)` PRNG driven by SplitMix64 + Box-Muller.

@@ -1590,7 +1590,7 @@ pub fn summarize_qwen2_latent(raw: &[u8]) -> (Vec<f32>, LatentStats) {
     summarize_bf16_latent(raw)
 }
 
-pub use strassen_components::fixture::deterministic_bf16_vec;
+pub use strassen_components::fixture::deterministic_bf16_vec_xor as deterministic_bf16_vec;
 
 /// Run Qwen-Image 2.1 benchmark on a live CUDA `Engine` (zero raw pointers, 100% `strassen::v1`).
 #[cfg(feature = "cuda")]

@@ -139,8 +139,14 @@ pub fn sdxl_clip_safe_quant_policy() -> QuantPolicy {
 /// Parse an SDXL UNet quantization lane selector (`auto`, `bf16`, `fp8`, `int8`, `w4a8`) into a
 /// `strassen::v1::adapter::QuantPolicy`.
 pub fn parse_sdxl_quant_policy(raw: &str) -> Result<QuantPolicy> {
-    strassen_components::manifest::parse_quant_policy(raw)
-        .map_err(|e| SdxlError::Config(e.to_string()))
+    let policy = strassen_components::manifest::parse_quant_policy(raw)
+        .map_err(|e| SdxlError::Config(e.to_string()))?;
+    if policy == QuantPolicy::force_svdq() {
+        return Err(SdxlError::Config(format!(
+            "unsupported SDXL quantization lane {raw:?} (expected one of: auto, bf16, fp8, int8, w4a8)"
+        )));
+    }
+    Ok(policy)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use crate::{Error, Result};
 pub enum TrigPrecision {
     /// Compute frequencies, angles, and `cos`/`sin` in `f64`, then cast outputs to `f32`.
     F64,
-    /// Compute frequencies and evaluate `cos`/`sin` in `f32`.
+    /// Compute frequencies in `f64` (cast to `f32`) and evaluate angles and `cos`/`sin` in `f32`.
     F32,
 }
 
