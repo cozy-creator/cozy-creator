@@ -2,13 +2,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use strassen::kernels::QuantLane;
+use strassen::kernels::{QuantLane, SmArch};
 use strassen::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
+use strassen::v1::adapter::QuantPolicy;
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::WeightLoader;
+use strassen::v1::weights::{CheckpointSpec, WeightLoader};
 use strassen::Error;
-use tensorfs::format::{Body, ClassRef, Component, Config as TfsConfig, Dtype as TfsDtype, Location, Tensor as TfsTensor};
+use tensorfs::format::{
+    Body, ClassRef, Component, Config as TfsConfig, Dtype as TfsDtype, Encoding, Header, Location,
+    ObjectRef, Part, Tensor as TfsTensor,
+};
 
 use crate::attention::{SpatialWindow, local_attention, window_attention};
 use crate::config::{
@@ -970,4 +974,159 @@ fn relayvsr_cuda_spatial_macro_tiling_bounds_launches_and_covers_all_queries() {
         sc += g.q_len;
     }
     assert_eq!(sc, 32);
+}
+
+fn is_wan_block_linear_weight(key: &str) -> bool {
+    if !key.starts_with("blocks.") {
+        return false;
+    }
+    const SUFFIXES: &[&str] = &[
+        ".attn1.to_q.weight",
+        ".attn1.to_k.weight",
+        ".attn1.to_v.weight",
+        ".attn1.to_out.0.weight",
+        ".attn2.to_q.weight",
+        ".attn2.to_k.weight",
+        ".attn2.to_v.weight",
+        ".attn2.to_out.0.weight",
+        ".ffn.net.0.proj.weight",
+        ".ffn.net.2.weight",
+    ];
+    SUFFIXES.iter().any(|suffix| key.ends_with(suffix))
+}
+
+#[test]
+fn relayvsr_int8_convrot_header_spec_and_auto_quant_policy() {
+    let headers_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tensorfs/vectors/relayvsr-headers");
+    let wan_hdr = read_safetensors_header(&headers_dir.join("wan.safetensors.header"));
+    assert_eq!(wan_hdr.len(), WAN_VSR_EXPECTED_TENSOR_COUNT);
+
+    let mut int8_keys = Vec::new();
+    let mut plain_keys = Vec::new();
+    let mut tensors = Vec::with_capacity(wan_hdr.len());
+    let mut max_len = 0u64;
+
+    for (key, shape) in &wan_hdr {
+        if is_wan_block_linear_weight(key) {
+            assert_eq!(shape.len(), 2, "{key} expected rank-2 shape, got {shape:?}");
+            let (rows, cols) = (shape[0], shape[1]);
+            assert_eq!(
+                cols % 256,
+                0,
+                "{key} shape {shape:?} must be 256-aligned for int8.convrot(256)"
+            );
+            let weight_len = rows * cols;
+            let scale_len = rows * 4;
+            max_len = max_len.max(weight_len).max(scale_len);
+            tensors.push(TfsTensor {
+                key: key.clone(),
+                dtype: TfsDtype::BF16,
+                shape: shape.clone(),
+                body: Body::Encoded {
+                    encoding: Encoding::int8_convrot(256),
+                    parts: vec![
+                        Part {
+                            role: "weight".into(),
+                            dtype: TfsDtype::I8,
+                            shape: vec![rows, cols],
+                            chunk: 0,
+                            offset: 0,
+                            length: weight_len,
+                        },
+                        Part {
+                            role: "scale".into(),
+                            dtype: TfsDtype::F32,
+                            shape: vec![rows],
+                            chunk: 0,
+                            offset: 0,
+                            length: scale_len,
+                        },
+                    ],
+                },
+            });
+            int8_keys.push(key.clone());
+        } else {
+            let len = TfsDtype::BF16
+                .byte_len(shape)
+                .expect("valid BF16 tensor byte_len");
+            max_len = max_len.max(len);
+            tensors.push(TfsTensor {
+                key: key.clone(),
+                dtype: TfsDtype::BF16,
+                shape: shape.clone(),
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: len,
+                }),
+            });
+            plain_keys.push(key.clone());
+        }
+    }
+
+    assert_eq!(int8_keys.len(), 300);
+    assert_eq!(plain_keys.len(), 534);
+
+    let wan_comp = Component {
+        name: "wan".into(),
+        class: ClassRef::new("relayvsr", "0.2.0", "WanVSR"),
+        config: TfsConfig::new(),
+        tensors,
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let header = Header::new(
+        vec![ObjectRef {
+            sha256: "0".repeat(64),
+            length: max_len,
+        }],
+        None,
+        vec![wan_comp],
+        BTreeMap::new(),
+    )
+    .expect("construct synthetic RelayVSR int8.convrot header");
+
+    let comp = header.component("wan").expect("wan component");
+    assert!(looks_like_wan_vsr_component(comp));
+    assert_eq!(
+        WanVsrConfig::from_component(comp).expect("infer WanVsrConfig from int8 header"),
+        WanVsrConfig::canonical()
+    );
+
+    let spec = CheckpointSpec::from_header(&header, "wan").expect("CheckpointSpec::from_header");
+    assert!(spec.unsupported_keys.is_empty());
+    assert_eq!(spec.available_keys.len(), WAN_VSR_EXPECTED_TENSOR_COUNT);
+
+    let policy = QuantPolicy::auto();
+    for key in &int8_keys {
+        let stored = spec.lane_for(key);
+        assert_eq!(
+            stored,
+            QuantLane::Int8ConvRot,
+            "expected Int8ConvRot stored lane for {key}"
+        );
+        for arch in [SmArch::Sm86, SmArch::Sm89, SmArch::Sm120] {
+            assert_eq!(
+                policy.resolve_lane(key, stored, arch),
+                QuantLane::Int8ConvRot,
+                "expected QuantPolicy::auto to resolve Int8ConvRot for {key} on {arch:?}"
+            );
+        }
+    }
+    for key in &plain_keys {
+        let stored = spec.lane_for(key);
+        assert_eq!(
+            stored,
+            QuantLane::Bf16,
+            "expected Bf16 stored lane for {key}"
+        );
+        for arch in [SmArch::Sm86, SmArch::Sm89, SmArch::Sm120] {
+            assert_eq!(
+                policy.resolve_lane(key, stored, arch),
+                QuantLane::Bf16,
+                "expected QuantPolicy::auto to keep Bf16 for {key} on {arch:?}"
+            );
+        }
+    }
 }
