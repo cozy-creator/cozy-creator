@@ -47,11 +47,11 @@ pub(crate) async fn exec(
     }
     if ctx.json {
         output::json(&run);
-        return Ok(follow::exit_code(&run));
+        return Ok(snapshot_exit_code(&run));
     }
     if !ctx.full && matches!(run.status, Status::Failed | Status::Canceled) {
         follow::record(ctx, &run);
-        return Ok(follow::exit_code(&run));
+        return Ok(snapshot_exit_code(&run));
     }
     let measured = run.report.as_ref().map_or(&[][..], |report| &report.measured);
     let mut fields = follow::fields(ctx, &run);
@@ -67,7 +67,7 @@ pub(crate) async fn exec(
             follow::next(ctx, &run);
         }
         println!("its stages, memory, calls and log: cozy run watch {} --full", super::handle(&run));
-        return Ok(follow::exit_code(&run));
+        return Ok(snapshot_exit_code(&run));
     }
     grid(&["STAGE", "TIME", "DETAIL"], measured, stage_rows).print(ctx, "stages");
     grid(&["SLOT", "MODEL", "LANE"], measured, model_rows).print(ctx, "models");
@@ -75,7 +75,7 @@ pub(crate) async fn exec(
     let gpus = grid(&["GPU", "ARCH", "KERNEL", "STATE", "COMPILE", "DETAIL"], measured, gpu_rows);
     gpus.print(ctx, "attention kernels");
     let memory = grid(
-        &["GPU", "SCOPE", "KEPT", "LEASED", "STORE", "DERIVED", "STALL", "PEAK", "TORCH", "COMPUTE", "EVICTED", "LEFTOVER"],
+        &["GPU", "SCOPE", "KEPT", "LEASED", "STORE", "DERIVED", "STALL", "PEAK", "EXECUTOR", "COMPUTE", "EVICTED", "LEFTOVER"],
         measured,
         memory_rows,
     );
@@ -137,7 +137,15 @@ pub(crate) async fn exec(
     if !follow::settled(&run) {
         follow::next(ctx, &run);
     }
-    Ok(follow::exit_code(&run))
+    Ok(snapshot_exit_code(&run))
+}
+
+/// Exit code for a `--once` or already-settled snapshot (no follow was interrupted).
+fn snapshot_exit_code(run: &Run) -> ExitCode {
+    match run.status {
+        Status::Failed | Status::Canceled => ExitCode::FAILURE,
+        _ => ExitCode::SUCCESS,
+    }
 }
 
 /// What the run's machine had of the weights it loads and what it waited for, as its measurements say (`weights`, cl-1102): only
@@ -274,7 +282,7 @@ fn gpu_rows(measured: &Measured) -> Vec<Vec<String>> {
 }
 
 /// Each GPU's whole request: the bytes moved by source at their rate against the measured
-/// ceiling, the stall, the most it held, torch's own peak, the compute bytes, what make_room took
+/// ceiling, the stall, the most it held, the executor's own peak, the compute bytes, what make_room took
 /// and what it still held at the end.
 fn memory_rows(measured: &Measured) -> Vec<Vec<String>> {
     let bytes = |n: Option<u64>| n.map_or_else(|| "-".into(), output::bytes);

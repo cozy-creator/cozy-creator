@@ -460,19 +460,39 @@ impl Client {
         .await
     }
 
-    /// A file Calcifer serves (an output, one file of a folder output), written to `to` as it comes: what it wrote.
-    pub(crate) async fn download(&self, path: &str, to: &std::path::Path) -> Result<u64, Error> {
-        self.download_progress(path, to, &|_, _| {}).await
-    }
-
-    /// The same checked read, reporting this attempt's written bytes and Content-Length.
-    /// A restarted body reports zero again; callers keep logical completion separate from wire bytes.
+    /// A file Calcifer serves (an output, one file of a folder output), reporting this attempt's
+    /// written bytes and Content-Length. A restarted body reports zero again; callers keep logical
+    /// completion separate from wire bytes.
     pub(crate) async fn download_progress(
         &self,
         path: &str,
         to: &std::path::Path,
         moved: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<u64, Error> {
+        self.download_checked(path, to, None, moved).await
+    }
+
+    /// Streams `path` into a sibling temp file (respecting umask), verifies SHA-256 against
+    /// `expected` *before* persisting onto `to` via `platform::durable::rename_over`, so a hash
+    /// mismatch never corrupts or overwrites an existing file at `to`.
+    pub(crate) async fn download_verified(
+        &self,
+        path: &str,
+        to: &std::path::Path,
+        expected: &Digest,
+        moved: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<u64, Error> {
+        self.download_checked(path, to, Some(expected), moved).await
+    }
+
+    async fn download_checked(
+        &self,
+        path: &str,
+        to: &std::path::Path,
+        expected: Option<&Digest>,
+        moved: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<u64, Error> {
+        use sha2::Digest as _;
         self.read_whole(|| async {
             let mut answer = self
                 .opened(|c, base| c.get(format!("{base}{path}")))
@@ -490,12 +510,24 @@ impl Client {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(unwritable)?;
+            let mut temp = tempfile::Builder::new()
+                .prefix(".cozy-dl-")
+                .make_in(parent, |p| {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(p)
+                })
+                .map_err(unwritable)?;
+            let mut hasher = expected.map(|_| sha2::Sha256::new());
             let mut written = 0;
             loop {
                 match answer.chunk().await {
                     Ok(Some(chunk)) => {
-                        temp.write_all(&chunk).map_err(unwritable)?;
+                        temp.as_file_mut().write_all(&chunk).map_err(unwritable)?;
+                        if let Some(hasher) = &mut hasher {
+                            hasher.update(&chunk);
+                        }
                         written += chunk.len() as u64;
                         moved(written, total);
                     }
@@ -503,8 +535,20 @@ impl Client {
                     Err(e) => return Ok(Err(unreachable(e))),
                 }
             }
+            if let (Some(want), Some(hasher)) = (expected, hasher) {
+                let got = Digest::from_bytes(hasher.finalize().into());
+                if got != *want {
+                    return Err(Error::new(
+                        Kind::Unavailable,
+                        "download_mismatch",
+                        format!("{} came as {got}, not {want}", to.display()),
+                    ));
+                }
+            }
             temp.as_file().sync_all().map_err(unwritable)?;
-            temp.persist(to).map_err(|e| unwritable(e.error))?;
+            let temp_path = temp.into_temp_path();
+            platform::durable::rename_over(&temp_path, to).map_err(unwritable)?;
+            let _ = temp_path.keep();
             Ok(Ok(written))
         })
         .await
@@ -907,12 +951,16 @@ impl Client {
         self.record().as_ref() == Some(holder) && !self.lock_free()
     }
 
+    /// Checks whether `calcifer.lock` is free using a shared lock probe so this never unlinks
+    /// `calcifer.lock.holder` or conflicts with other readers.
     fn lock_free(&self) -> bool {
         let lock = LockFile::new(self.0.home.calcifer_lock());
-        matches!(lock.try_lock(LockKind::Exclusive), Ok(Some(_)))
+        matches!(lock.try_lock(LockKind::Shared), Ok(Some(_)))
     }
 
-    /// Starts Calcifer and waits for its record or its refusal.
+    /// Starts Calcifer and waits for its record or its refusal. Concurrent CLI startups serialize
+    /// on `calcifer-start.lock` so one CLI never deletes another's `refused` file or races with
+    /// Calcifer on `calcifer.lock`, and `services.start` is called at most once per start cycle.
     async fn start(&self) -> Result<Holder, Error> {
         let home = &self.0.home;
         let installed = installed(home)?;
@@ -922,6 +970,38 @@ impl Client {
         };
         home.open().map_err(failed)?;
         platform::durable::private_dir(&home.calcifer()).map_err(failed)?;
+        let start_lock = LockFile::new(home.calcifer().join("calcifer-start.lock"));
+        let began = Instant::now();
+        let mut reported = began;
+        let _start_guard = loop {
+            if let Some(holder) = self.live().await {
+                return Ok(holder);
+            }
+            if let Some(guard) = start_lock.try_lock(LockKind::Exclusive).map_err(failed)? {
+                break guard;
+            }
+            if began.elapsed() >= START_DEADLINE {
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    "calcifer_start_timeout",
+                    format!("Calcifer did not start within {}s", START_DEADLINE.as_secs()),
+                )
+                .next("cozy machine logs local calcifer")
+                .next("cozy doctor"));
+            }
+            if reported.elapsed() >= REPORT {
+                reported = Instant::now();
+                self.say(&format!(
+                    "waiting for Calcifer to start ({}s so far); `cozy machine logs local calcifer` shows what it is doing",
+                    began.elapsed().as_secs()
+                ));
+            }
+            tokio::time::sleep(SAMPLE).await;
+        };
+        // Re-check once we hold the startup lock: another CLI may have brought Calcifer up.
+        if let Some(holder) = self.live().await {
+            return Ok(holder);
+        }
         let refused = home.calcifer().join(REFUSED);
         if let Err(e) = std::fs::remove_file(&refused)
             && e.kind() != io::ErrorKind::NotFound
@@ -941,25 +1021,28 @@ impl Client {
         if managed && ours {
             services.ensure(&spec).map_err(failed)?;
         }
-        let (mut child, mut cleared) = (None, false);
-        let began = Instant::now();
-        let mut reported = began;
+        let (mut child, mut started_service, mut cleared) = (None, false, false);
         loop {
-            // Nobody holds the home: start one. Again too when the last start lost to a
-            // Calcifer that was stopping, which held the lock until it went.
-            if child.is_none() && self.lock_free() {
+            // Nobody holds the home: start one. Once `services.start` has been invoked on a
+            // managed service (systemd/launchd returns `Ok(None)`), do not spam `services.start`
+            // or touch `calcifer.lock` again while Calcifer boots.
+            if !started_service && child.is_none() && self.lock_free() {
                 child = match managed {
                     // The manager stops starting a service killed or failed too often lately
                     // (`Services::clear`): its refusal is cleared once a start, so a Calcifer that
                     // keeps failing by itself is still said. With no manager (Windows), the process
                     // started is watched as a detached one is (cl-989).
-                    true => services
-                        .start(&spec)
-                        .or_else(|refused| match std::mem::replace(&mut cleared, true) {
-                            true => Err(refused),
-                            false => services.clear(&spec).and_then(|()| services.start(&spec)),
-                        })
-                        .map_err(failed)?,
+                    true => {
+                        let started = services
+                            .start(&spec)
+                            .or_else(|refused| match std::mem::replace(&mut cleared, true) {
+                                true => Err(refused),
+                                false => services.clear(&spec).and_then(|()| services.start(&spec)),
+                            })
+                            .map_err(failed)?;
+                        started_service = true;
+                        started
+                    }
                     false => Some(spawn(&spec).map_err(failed)?),
                 };
             }
@@ -985,6 +1068,7 @@ impl Client {
                 }
                 // Another Calcifer held the lock: wait for its record, or for it to let go.
                 child = None;
+                started_service = false;
             }
             if began.elapsed() >= START_DEADLINE {
                 return Err(Error::new(

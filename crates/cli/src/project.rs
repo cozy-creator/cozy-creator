@@ -19,7 +19,26 @@ pub(crate) fn directory() -> Result<String, Error> {
 
 /// Identify the current project without evaluating its canvas or checking its files, unlocking it first at a terminal when it is locked.
 pub(crate) async fn identity(ctx: &Context) -> Result<api::calcifer::project::Address, Error> {
-    unlocking(ctx, || address(ctx)).await
+    unlocking(ctx, None, || address(ctx)).await
+}
+
+/// Identify the project at `dir`, unlocking it first at a terminal when it is locked.
+pub(crate) async fn identity_at(ctx: &Context, dir: &std::path::Path) -> Result<api::calcifer::project::Address, Error> {
+    let resolved = std::path::absolute(dir)
+        .map_err(|error| Error::new(Kind::Usage, "project_path", error.to_string()))?;
+    let utf8 = resolved
+        .clone()
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::new(Kind::Usage, "project_path", "the project directory is not a UTF-8 path"))?;
+    unlocking(ctx, Some(resolved), || async {
+        let path = crate::calcifer_client::path(&["v1", "projects", &utf8, "address"]);
+        ctx.calcifer().await?.get(&path).await.map_err(|error: Error| match error.code.as_str() {
+            "project_not_found" => not_in_a_project(&utf8),
+            _ => error,
+        })
+    })
+    .await
 }
 
 /// The current project's address as it stands, asking nothing: for what reads a project only when one is open.
@@ -35,17 +54,17 @@ pub(crate) async fn address(ctx: &Context) -> Result<api::calcifer::project::Add
 /// `read`, with a locked project unlocked first at a terminal, as `cozy open` does (cl-1002): every verb goes on. `--json` and pipes never
 /// ask for a credential: they get `project_locked`, which names `cozy vault unlock`. A project busy locking or converting is not locked:
 /// its refusal stands, and nothing is asked.
-async fn unlocking<T, F, Fut>(ctx: &Context, read: F) -> Result<T, Error>
+async fn unlocking<T, F, Fut>(ctx: &Context, directory: Option<PathBuf>, read: F) -> Result<T, Error>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T, Error>>,
 {
     match read().await {
         Err(error) if error.code == "project_locked" && !ctx.json && std::io::stdin().is_terminal() && ctx.term.stderr => {
-            if !vault::locked(ctx).await {
+            if !vault::locked_at(ctx, directory.clone()).await {
                 return Err(error);
             }
-            vault::unlock_for_open(ctx).await?;
+            vault::unlock_for_open_at(ctx, directory).await?;
             read().await
         }
         answer => answer,
@@ -74,7 +93,7 @@ pub(crate) async fn here(ctx: &Context) -> Result<Option<String>, Error> {
 pub(crate) async fn current(ctx: &Context) -> Result<State, Error> {
     let project = directory()?;
     let path = format!("{}?assets={}", crate::calcifer_client::path(&["v1", "projects", &project]), ctx.full);
-    unlocking(ctx, || async { ctx.calcifer().await?.get::<State>(&path).await }).await.map_err(|error| match error.code.as_str() {
+    unlocking(ctx, None, || async { ctx.calcifer().await?.get::<State>(&path).await }).await.map_err(|error| match error.code.as_str() {
         "project_not_found" => not_in_a_project(&project),
         _ => error,
     })
@@ -128,6 +147,9 @@ pub(crate) struct New {
     /// Save the recovery secret to a new private file outside the project. Otherwise it is shown once.
     #[arg(long, value_name = "FILE")]
     recovery_out: Option<PathBuf>,
+    /// Do not open the project in a browser after creating it.
+    #[arg(long)]
+    no_open: bool,
 }
 
 pub(crate) async fn create(ctx: &Context, args: New) -> Result<ExitCode, Error> {
@@ -204,15 +226,122 @@ pub(crate) async fn create(ctx: &Context, args: New) -> Result<ExitCode, Error> 
         recovery_secret = None;
         output::say(ctx, &format!("recovery secret saved to {}; keep a copy off this computer", output.display()));
     }
+    let url = crate::open::project_url(&client, &code).ok();
     let mut document = serde_json::json!({ "id": id, "code": code, "key": key, "path": path, "created": created, "message": message });
+    if let Some(url) = &url { document["url"] = serde_json::json!(url); }
     if let Some(view) = view { document["view"] = serde_json::json!(view); }
     if ctx.json {
         if let Some(secret) = recovery_secret { document["recovery_secret"] = secret.into(); }
         output::document(ctx, &document)?;
     } else {
-        output::view(ctx, &document, &["message"])?;
-        if let Some(view) = document["view"].as_str() { output::say(ctx, &format!("readable view: {}", output::link(ctx, std::path::Path::new(view)))); }
+        let mut browser = None;
+        if should_auto_open(ctx, args.no_open)
+            && let Some(url) = &url
+        {
+            match crate::open::open_browser(url).await {
+                Ok(launched) => browser = Some(launched),
+                Err(why) => output::warn(&format!("could not open browser ({why}); open {url} directly")),
+            }
+        }
+        anstream::println!("{message}");
+        let record = new_record(ctx, url.as_deref(), browser.as_deref(), document["view"].as_str());
+        record.print(ctx);
         if let Some(secret) = recovery_secret { vault::show_recovery(ctx, &secret); }
+        output::next(ctx, &[&next_open_hint(&args.directory)]);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn should_auto_open(ctx: &Context, no_open: bool) -> bool {
+    !no_open && !ctx.json && ctx.term.stdout
+}
+
+fn new_record(ctx: &Context, url: Option<&str>, browser: Option<&str>, view: Option<&str>) -> output::Record {
+    let mut record = output::Record::new();
+    if let Some(url) = url {
+        record = record.field("url", url);
+    }
+    if let Some(browser) = browser {
+        record = record.field("browser", browser);
+    }
+    if let Some(view) = view {
+        record = record.field("view", output::link(ctx, std::path::Path::new(view)));
+    }
+    record
+}
+
+fn next_open_hint(directory: &std::path::Path) -> String {
+    let display = directory.display().to_string();
+    if display.is_empty() || display == "." {
+        return "cozy open".into();
+    }
+    if display.chars().any(char::is_whitespace) {
+        format!("cozy open {display:?}")
+    } else {
+        format!("cozy open {display}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct NewCli {
+        #[command(flatten)]
+        args: New,
+    }
+
+    fn test_ctx(json: bool, stdout_tty: bool) -> Context {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        let mut term = output::Term::detect();
+        term.stdout = stdout_tty;
+        Context::new(
+            json,
+            false,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(&path),
+                user_home: path,
+                warnings: vec![],
+            },
+            term,
+        )
+    }
+
+    #[test]
+    fn new_cli_parses_no_open_flag() {
+        let default_args = NewCli::try_parse_from(["new", "first"]).unwrap().args;
+        assert_eq!(default_args.directory, PathBuf::from("first"));
+        assert!(!default_args.no_open);
+
+        let opted_out = NewCli::try_parse_from(["new", "first", "--no-open"]).unwrap().args;
+        assert!(opted_out.no_open);
+    }
+
+    #[test]
+    fn auto_open_respects_no_open_json_and_tty() {
+        assert!(should_auto_open(&test_ctx(false, true), false));
+        assert!(!should_auto_open(&test_ctx(false, true), true));
+        assert!(!should_auto_open(&test_ctx(true, true), false));
+        assert!(!should_auto_open(&test_ctx(false, false), false));
+    }
+
+    #[test]
+    fn new_record_prints_bare_unquoted_clickable_url() {
+        let ctx = test_ctx(false, false);
+        let url = "http://127.0.0.1:8818/p/abc123";
+        let lines = new_record(&ctx, Some(url), Some("chrome"), None).lines();
+        assert!(lines.iter().any(|line| line.contains(url) && !line.contains(&format!("\"{url}\""))));
+    }
+
+    #[test]
+    fn next_open_hint_formats_directory_cleanly() {
+        assert_eq!(next_open_hint(std::path::Path::new("first")), "cozy open first");
+        assert_eq!(next_open_hint(std::path::Path::new(".")), "cozy open");
+        assert_eq!(next_open_hint(std::path::Path::new("my project")), "cozy open \"my project\"");
+    }
 }

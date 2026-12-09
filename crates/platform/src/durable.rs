@@ -55,29 +55,82 @@ pub fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Puts a copy of the program `new` at `target`, with `target`'s permissions, also while `target`
 /// runs: the running process keeps its old file. On Windows, where a running program's file can be
-/// renamed but not removed, the old one moves aside to `.<name>.old` until the next replacement.
+/// renamed but not removed, the old one moves aside to a unique `.<name>.<pid>.<n>.old` until a
+/// later replacement prunes unlocked `.old` files; if placing the new file fails after moving
+/// `target` aside, the original is rolled back so `target` is never left missing.
 pub fn replace_program(target: &Path, new: &Path) -> io::Result<()> {
+    replace_program_impl(target, new, cfg!(windows), rename_over)
+}
+
+fn replace_program_impl(
+    target: &Path,
+    new: &Path,
+    move_aside: bool,
+    place: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let temp = target.with_file_name(format!(".{name}.swap"));
+    let pid = std::process::id();
+    let (temp, mut temp_file) = loop {
+        let n = TEMPS.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{name}.{pid}.{n}.swap"));
+        match create_new(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let mut moved_aside: Option<std::path::PathBuf> = None;
     let placed = (|| {
-        fs::copy(new, &temp)?;
-        if let Ok(meta) = fs::metadata(target) {
+        let mut src = File::open(new)?;
+        io::copy(&mut src, &mut temp_file)?;
+        temp_file.sync_all()?;
+        drop(temp_file);
+        if let Ok(meta) = fs::metadata(target).or_else(|_| fs::metadata(new)) {
             fs::set_permissions(&temp, meta.permissions())?;
         }
-        if cfg!(windows) {
-            let aside = target.with_file_name(format!(".{name}.old"));
-            match fs::remove_file(&aside) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
+        if move_aside {
+            prune_old_programs(dir, &name);
+            let aside = loop {
+                let n = TEMPS.fetch_add(1, Ordering::Relaxed);
+                let candidate = dir.join(format!(".{name}.{pid}.{n}.old"));
+                if !candidate.exists() {
+                    break candidate;
+                }
+            };
+            match rename_over(target, &aside) {
+                Ok(()) => moved_aside = Some(aside),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
-            rename_over(target, &aside)?;
         }
-        rename_over(&temp, target)
+        place(&temp, target)
     })();
     if placed.is_err() {
         let _ = fs::remove_file(&temp);
+        if let Some(aside) = moved_aside {
+            let _ = rename_over(&aside, target);
+        }
     }
     placed
+}
+
+/// Best-effort cleanup of stale unlocked `.<name>.*.old` (and legacy `.<name>.old`) files left by
+/// earlier Windows replacements. Files still held open by a running process are skipped silently.
+fn prune_old_programs(dir: &Path, name: &str) {
+    let legacy = format!(".{name}.old");
+    let prefix = format!(".{name}.");
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if file_name == legacy || (file_name.starts_with(&prefix) && file_name.ends_with(".old")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Replaces `path` with `bytes`: a reader sees the old file or the new one, never a part, and after
@@ -798,4 +851,84 @@ fn create_new(path: &Path) -> io::Result<File> {
         .create_new(true)
         .mode(0o600)
         .open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(label: &str) -> std::path::PathBuf {
+        let n = TEMPS.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cozy-platform-durable-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn replace_program_windows_rollback_restores_target_on_second_rename_failure() {
+        let dir = scratch_dir("rollback");
+        let target = dir.join("cozy.exe");
+        let staged = dir.join("cozy-new.exe");
+        fs::write(&target, b"original-cozy-v1").unwrap();
+        fs::write(&staged, b"updated-cozy-v2").unwrap();
+
+        let err = replace_program_impl(&target, &staged, true, |_from, _to| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "antivirus lock"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&target).unwrap(), b"original-cozy-v1");
+
+        // No leftover .swap or .old files remain after rollback.
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".swap") || name.ends_with(".old"))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected leftover files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_program_windows_creates_unique_old_and_prunes_unlocked_stale_old() {
+        let dir = scratch_dir("prune");
+        let target = dir.join("cozy.exe");
+        let staged_v2 = dir.join("cozy-v2.exe");
+        let staged_v3 = dir.join("cozy-v3.exe");
+        fs::write(&target, b"v1").unwrap();
+        fs::write(&staged_v2, b"v2").unwrap();
+        fs::write(&staged_v3, b"v3").unwrap();
+        // Seed a legacy .old file to verify it gets pruned too.
+        fs::write(dir.join(".cozy.exe.old"), b"v0").unwrap();
+
+        replace_program_impl(&target, &staged_v2, true, rename_over).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v2");
+        assert!(!dir.join(".cozy.exe.old").exists());
+        let old_after_v2: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".old"))
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(old_after_v2.len(), 1);
+        assert_eq!(fs::read(&old_after_v2[0]).unwrap(), b"v1");
+
+        replace_program_impl(&target, &staged_v3, true, rename_over).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v3");
+        assert!(!old_after_v2[0].exists(), "previous unlocked .old should be pruned");
+        let old_after_v3: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".old"))
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(old_after_v3.len(), 1);
+        assert_eq!(fs::read(&old_after_v3[0]).unwrap(), b"v2");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -143,12 +143,19 @@ pub(crate) fn mint_key() -> String {
     format!("idem-{}", hex::encode(bytes))
 }
 
-/// 0 for a run that completed or goes on (no longer followed), 1 for one that failed or was canceled. A run that makes no
-/// progress is followed on, its warning shown (cl-977): only its end, or Ctrl-C, ends the following.
+/// Exit code when following detaches on SIGINT/SIGTERM while the run or its outputs continue.
+pub(crate) const UNFOLLOWED: u8 = 3;
+
+/// 0 for a run that completed and saved its outputs, 1 for one that failed or was canceled,
+/// 3 (`UNFOLLOWED`) when detached while still running or saving outputs (matching `machine rent`).
+/// A run that makes no progress is followed on, its warning shown (cl-977): only its end, or
+/// Ctrl-C/SIGTERM, ends the following.
 pub(crate) fn exit_code(run: &Run) -> ExitCode {
     match run.status {
+        Status::Completed if !owed(run) => ExitCode::SUCCESS,
+        Status::Completed => ExitCode::from(UNFOLLOWED),
         Status::Failed | Status::Canceled => ExitCode::FAILURE,
-        _ => ExitCode::SUCCESS,
+        Status::Queued | Status::InProgress => ExitCode::from(UNFOLLOWED),
     }
 }
 
@@ -198,8 +205,19 @@ pub(crate) async fn carry_out(ctx: &Context, run: Run) -> Result<Run, Error> {
     }
 }
 
-/// Ctrl-C in a shell.
+/// Ctrl-C, or SIGTERM from a supervisor (`timeout`).
 async fn interrupt() {
+    #[cfg(unix)]
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut term) => tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        },
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+    #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
 
@@ -1042,5 +1060,50 @@ fn took(ms: f64) -> String {
     match ms < 60_000.0 {
         true => format!("{:.1}s", ms / 1000.0),
         false => output::span((ms / 1000.0) as i64),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_with_status(status: &str) -> Run {
+        serde_json::from_value(serde_json::json!({
+            "id": "run-1",
+            "number": 1,
+            "name": "CO-1",
+            "kind": "call",
+            "target": "sdxl/generate",
+            "hub": "https://tensorhub.com",
+            "machine": null,
+            "status": status,
+            "created_at_ms": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn exit_code_distinguishes_completed_failed_and_detached() {
+        assert_eq!(exit_code(&run_with_status("completed")), ExitCode::SUCCESS);
+        assert_eq!(exit_code(&run_with_status("failed")), ExitCode::FAILURE);
+        assert_eq!(exit_code(&run_with_status("canceled")), ExitCode::FAILURE);
+        assert_eq!(exit_code(&run_with_status("queued")), ExitCode::from(UNFOLLOWED));
+        assert_eq!(exit_code(&run_with_status("in_progress")), ExitCode::from(UNFOLLOWED));
+
+        // Completed run whose outputs are still landing when detached also exits 3.
+        let mut owed_run = run_with_status("completed");
+        owed_run.output.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "1/image",
+                "name": "image",
+                "index": 0,
+                "rev": 1,
+                "media_type": "image/png",
+                "length": 1024,
+                "status": "completed"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(exit_code(&owed_run), ExitCode::from(UNFOLLOWED));
     }
 }

@@ -4,6 +4,7 @@ mod window;
 
 use std::{
     net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -22,8 +23,11 @@ use crate::{
 };
 
 #[derive(clap::Args, Debug)]
-#[command(after_help = "It opens a private window of your browser ($BROWSER, else the default). Outside a project folder it opens Cozy Creator, where you can pick one. With --json it prints the link and opens no browser.\n\nExamples:\n  cd my-project && cozy open\n  cozy open --port 8818")]
+#[command(after_help = "It opens a private window of your browser ($BROWSER, else the default). Outside a project folder it opens Cozy Creator, where you can pick one. With --json it prints the link and opens no browser.\n\nExamples:\n  cozy open\n  cozy open my-project\n  cozy open --port 8818")]
 pub(crate) struct Args {
+    /// Project directory to open. Defaults to the current directory.
+    #[arg(value_hint = clap::ValueHint::DirPath)]
+    directory: Option<PathBuf>,
     /// Use this loopback port for Calcifer, and keep it for later commands.
     #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
     port: Option<u16>,
@@ -31,9 +35,9 @@ pub(crate) struct Args {
 
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     let (calcifer, project) = match args.port {
-        Some(port) => select_port(ctx, port).await?,
+        Some(port) => select_port(ctx, port, args.directory.as_deref()).await?,
         None => {
-            let project = here(ctx).await?;
+            let project = target(ctx, args.directory.as_deref()).await?;
             (ctx.calcifer().await?, project)
         }
     };
@@ -51,37 +55,61 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         output::say(ctx, OUTSIDE);
     }
     match window::open(&url).await {
-        Ok(browser) => output::document(ctx, &json!({ "url": url, "browser": browser }))?,
+        Ok(browser) => open_record(&url, Some(&browser)).print(ctx),
         Err(why) => {
             // Never a normal window: the point is that nothing of the project lands in the browser's history or cache.
             output::warn(&format!("no browser with a private window could be started ({why}): open this address in one"));
-            output::document(ctx, &json!({ "url": url }))?;
+            open_record(&url, None).print(ctx);
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn open_record(url: &str, browser: Option<&str>) -> output::Record {
+    let mut record = output::Record::new().field("url", url);
+    if let Some(browser) = browser {
+        record = record.field("browser", browser);
+    }
+    record
+}
+
+/// Opens `url` in a private window of the user's browser, returning the browser name on success.
+pub(crate) async fn open_browser(url: &str) -> Result<String, String> {
+    window::open(url).await
+}
+
+/// Direct URL to a project on this Calcifer (`/p/<code>`).
+pub(crate) fn project_url(calcifer: &Client, code: &str) -> Result<String, Error> {
+    let holder = calcifer.holder().ok_or_else(|| Error::new(Kind::Unavailable, "calcifer_unavailable", "Calcifer isn't running").next("cozy open"))?;
+    Ok(format!("http://{}/p/{code}", holder.address))
 }
 
 /// Paul, 11-17: "we should tell the user 'you are not in a project folder, please navigate to one or create one using cozy new' but we
 /// should also open the webui anyway, because they can select between different projects in it anyway" (cl-1179).
 const OUTSIDE: &str = "You're not in a project folder, so this opens Cozy Creator, where you can pick one. To open a project directly, run cozy open in its folder, or create one with cozy new <directory>.";
 
-/// The project here, None outside any: then the page opens at its start.
-async fn here(ctx: &Context) -> Result<Option<Address>, Error> {
-    match project::identity(ctx).await {
-        Ok(project) => Ok(Some(project)),
-        Err(error) if error.code == "not_in_a_project" => Ok(None),
-        Err(error) => Err(error),
+/// The project at `directory` when named (erroring if not a project), else the project here (`None` outside any).
+async fn target(ctx: &Context, directory: Option<&Path>) -> Result<Option<Address>, Error> {
+    match directory {
+        Some(dir) => project::identity_at(ctx, dir).await.map(Some),
+        None => match project::identity(ctx).await {
+            Ok(project) => Ok(Some(project)),
+            Err(error) if error.code == "not_in_a_project" => Ok(None),
+            Err(error) => Err(error),
+        },
     }
 }
 
 /// The project's page on this Calcifer, `/p/<code>`: a project's only address (cl-1171); with none, the page's start, `/`, its empty
 /// canvas under every project's tab. Any browser of this account opens it as Calcifer's own page.
 fn page_url(calcifer: &Client, project: Option<&Address>) -> Result<String, Error> {
-    let holder = calcifer.holder().ok_or_else(|| Error::new(Kind::Unavailable, "calcifer_unavailable", "Calcifer isn't running").next("cozy open"))?;
-    Ok(match project {
-        Some(project) => format!("http://{}/p/{}", holder.address, project.code),
-        None => format!("http://{}/", holder.address),
-    })
+    match project {
+        Some(project) => project_url(calcifer, &project.code),
+        None => {
+            let holder = calcifer.holder().ok_or_else(|| Error::new(Kind::Unavailable, "calcifer_unavailable", "Calcifer isn't running").next("cozy open"))?;
+            Ok(format!("http://{}/", holder.address))
+        }
+    }
 }
 
 fn reserve_port(port: u16) -> Result<TcpListener, Error> {
@@ -92,7 +120,7 @@ fn reserve_port(port: u16) -> Result<TcpListener, Error> {
     })
 }
 
-async fn select_port(ctx: &Context, port: u16) -> Result<(Client, Option<Address>), Error> {
+async fn select_port(ctx: &Context, port: u16, directory: Option<&Path>) -> Result<(Client, Option<Address>), Error> {
     let port_error = |error: platform::Error| Error::new(Kind::Unavailable, "calcifer_port", error.to_string());
     ctx.home.open().map_err(port_error)?;
     let _held = LockFile::new(ctx.home.root().join("calcifer-port.lock"))
@@ -118,7 +146,7 @@ async fn select_port(ctx: &Context, port: u16) -> Result<(Client, Option<Address
                 Kind::Conflict, "calcifer_port", format!("Calcifer did not start on the requested port {port}"),
             ));
         }
-        here(ctx).await
+        target(ctx, directory).await
     }.await;
     match selected {
         Ok(project) => Ok((calcifer, project)),
@@ -155,6 +183,14 @@ mod tests {
             assert!(Open::try_parse_from(["open", "--port", port]).is_err());
         }
         assert_eq!(Open::try_parse_from(["open"]).unwrap().args.port, None);
+        assert_eq!(Open::try_parse_from(["open", "first"]).unwrap().args.directory, Some(PathBuf::from("first")));
+    }
+
+    #[test]
+    fn open_record_renders_bare_unquoted_url() {
+        let url = "http://127.0.0.1:8818/p/xyz";
+        let lines = open_record(url, Some("firefox")).lines();
+        assert!(lines.iter().any(|line| line.contains(url) && !line.contains(&format!("\"{url}\""))));
     }
 
     #[test]

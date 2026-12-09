@@ -53,14 +53,14 @@ pub async fn install(dir: &str, download_url: bool, release: &Release, binary: &
     };
     let bundles = format!("{url}.sigstore.jsonl");
     let signer = release.signer(&bundles, &text(&bundles).await?).map_err(refused)?;
-    let part = binary.with_file_name(format!(".cozy-{}.part", release.sha256.get(..12).unwrap_or_default()));
+    let part = part_file(folder, &release.sha256).map_err(|e| unwritable(binary, "write next to", e))?;
     let (archive, sha256) = tensorfs::fetch::get_pinned_into(&url, &part, moved).await.map_err(|e| unavailable(&url, e))?;
     if sha256 != release.sha256 {
-        let _ = std::fs::remove_file(&part);
+        drop(archive);
         return Err(Error::new(Kind::Validation, "checksum_mismatch", format!("The download from {url} doesn't match its release (sha256 {sha256}). Try the update again.")));
     }
     let new = unpack(release, archive, binary).map_err(|e| unwritable(binary, "unpack the update next to", e))?;
-    let _ = std::fs::remove_file(&part);
+    drop(part);
     let version = &release.version;
     let runs = std::process::Command::new(&new).arg("--version").output().map_err(|e| local("run the new binary", e))?;
     if String::from_utf8_lossy(&runs.stdout).trim() != format!("cozy {version}") {
@@ -201,6 +201,39 @@ fn unwritable(binary: &Path, op: &str, error: io::Error) -> Error {
     }
 }
 
+/// A unique temporary `.part` path in `folder` so concurrent updates never collide on one name,
+/// automatically removed when dropped.
+fn part_file(folder: &Path, sha256: &str) -> io::Result<tempfile::TempPath> {
+    let prefix = format!(".cozy-{}-", sha256.get(..12).unwrap_or_default());
+    Ok(tempfile::Builder::new()
+        .prefix(&prefix)
+        .suffix(".part")
+        .tempfile_in(folder)?
+        .into_temp_path())
+}
+
 fn local(op: &str, error: io::Error) -> Error {
     Error::new(Kind::Internal, "update_failed", format!("The update couldn't {op}: {error}."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_file_uses_unique_names_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "abcdef0123456789abcdef";
+        let first = part_file(dir.path(), sha).unwrap();
+        let second = part_file(dir.path(), sha).unwrap();
+        assert_ne!(first.as_os_str(), second.as_os_str());
+        let first_path = first.to_path_buf();
+        let second_path = second.to_path_buf();
+        assert!(first_path.exists());
+        assert!(second_path.exists());
+        drop(first);
+        drop(second);
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
+    }
 }
