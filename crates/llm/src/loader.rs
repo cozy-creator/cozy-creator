@@ -548,6 +548,8 @@ pub(crate) fn is_vision_only_tensor_key(key: &str) -> bool {
         || key.starts_with("multi_modal_projector.")
         || key.starts_with("model.embed_vision.")
         || key.starts_with("embed_vision.")
+        || key.starts_with("model.embed_audio.")
+        || key.starts_with("embed_audio.")
         || key.starts_with("v.")
         || key.starts_with("mm.")
 }
@@ -588,6 +590,9 @@ pub enum TensorReadMode {
     /// Synthesize a 1D `F32` tensor filled with `1.0_f32` (used when an early-exit pre-norm
     /// HuggingFace checkpoint such as `cozy_h3.output == "pre_norm"` omits `output_norm.weight`).
     SyntheticOnesF32,
+    /// Synthesize a 1D `F32` tensor from exact IEEE-754 little-endian bit patterns (used e.g. for
+    /// Gemma 4 full-attention proportional `rope_freqs.weight` required by `llama.cpp` `b12466`).
+    SyntheticF32Bits(Vec<u32>),
 }
 
 /// One tensor mapped from a `cozytensors` checkpoint into `libllama`.
@@ -940,6 +945,33 @@ impl GgufMetadataPlan {
                 sources: Vec::new(),
                 permute_heads: None,
                 read_mode: TensorReadMode::SyntheticOnesF32,
+            });
+        }
+
+        // Gemma 4 checkpoints in HuggingFace safetensors layout do not store `rope_freqs.weight`,
+        // yet `llama.cpp` `b12466` `llama_model_gemma4::load_arch_tensors` requires it for every
+        // full-attention proportional RoPE layer (`[1.0; n_rot] + [1e30; n_unrot]`).
+        if let Some(freqs) = synth.rope_freqs_f32
+            && !tensor_index.contains_key("rope_freqs.weight")
+        {
+            let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
+            let count = freqs.len() as u64;
+            let nbytes = f32_ty
+                .bytes(count)
+                .ok_or_else(|| LoadError::Metadata("rope_freqs.weight byte length overflow".into()))?;
+            let idx = tensors.len();
+            tensor_index.insert("rope_freqs.weight".to_owned(), idx);
+            tensors.push(MappedTensor {
+                llama_name: "rope_freqs.weight".to_owned(),
+                ggml_type_id: f32_ty.id,
+                ggml_type_name: f32_ty.name.to_owned(),
+                ne: vec![count],
+                nbytes,
+                sources: Vec::new(),
+                permute_heads: None,
+                read_mode: TensorReadMode::SyntheticF32Bits(
+                    freqs.into_iter().map(f32::to_bits).collect(),
+                ),
             });
         }
 
@@ -1395,17 +1427,30 @@ impl GgufMetadataPlan {
                 cozy_key,
                 logical_dtype,
             } => {
-                if info.permute_heads.is_none()
-                    && try_transcode_fp8_rowwise_to_q8_0(
+                if info.permute_heads.is_none() || info.ne.len() == 2 {
+                    let handled = try_transcode_fp8_rowwise_to_q8_0(
                         ck,
                         component,
                         cozy_key,
                         logical_dtype,
                         &info.ne,
                         dst,
-                    )?
-                {
-                    return Ok(());
+                    )? || try_transcode_int8_to_q8_0(
+                        ck,
+                        component,
+                        cozy_key,
+                        logical_dtype,
+                        &info.ne,
+                        dst,
+                    )?;
+                    if handled {
+                        if let Some(heads) = info.permute_heads {
+                            let rows = info.ne[1];
+                            let permuted = permute_qk_rows(dst, rows, heads)?;
+                            dst.copy_from_slice(&permuted);
+                        }
+                        return Ok(());
+                    }
                 }
                 let mut decoded = ck.read(component, cozy_key)?;
                 let elem_bytes = logical_dtype_byte_width(logical_dtype).ok_or_else(|| {
@@ -1491,6 +1536,18 @@ impl GgufMetadataPlan {
                 let one = 1.0f32.to_le_bytes();
                 for chunk in dst.as_chunks_mut::<4>().0 {
                     *chunk = one;
+                }
+            }
+            TensorReadMode::SyntheticF32Bits(bits) => {
+                if bits.len().checked_mul(4) != Some(dst.len()) {
+                    return Err(LoadError::ByteLengthMismatch {
+                        tensor: llama_name.to_owned(),
+                        expected: (bits.len() as u64).saturating_mul(4),
+                        found: dst.len() as u64,
+                    });
+                }
+                for (word, chunk) in bits.iter().zip(dst.as_chunks_mut::<4>().0) {
+                    *chunk = word.to_le_bytes();
                 }
             }
         }
@@ -1774,6 +1831,356 @@ fn try_transcode_fp8_rowwise_to_q8_0(
                 .zip(dst.chunks_mut(d_chunk_bytes))
             {
                 scope.spawn(move || pack_rows(w_chunk, s_chunk, d_chunk));
+            }
+        });
+    }
+
+    Ok(true)
+}
+
+#[inline]
+fn decode_scales_f32(dtype: &Dtype, scale_bytes: &[u8]) -> Option<Vec<f32>> {
+    match dtype {
+        Dtype::F32 => Some(
+            scale_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect(),
+        ),
+        Dtype::BF16 => Some(
+            scale_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| decode::elem::bf16(u16::from_le_bytes(*b)))
+                .collect(),
+        ),
+        Dtype::F16 => Some(
+            scale_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| decode::elem::f16(u16::from_le_bytes(*b)))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Exact in-place Kronecker regular `H_4` Hadamard transform (`kron_regular_h4` in
+/// `tensorfs::format::decode::plan`), operating on a single `rotation_size`-element `i32` block.
+#[inline]
+fn kron_regular_h4_in_place(x: &mut [i32]) {
+    let mut stride = 1usize;
+    while stride < x.len() {
+        let step = stride * 4;
+        let mut group = 0usize;
+        while group < x.len() {
+            for offset in 0..stride {
+                let base = group + offset;
+                let q0 = x[base];
+                let q1 = x[base + stride];
+                let q2 = x[base + 2 * stride];
+                let q3 = x[base + 3 * stride];
+                let sum = q0 + q1 + q2 + q3;
+                x[base] = sum - 2 * q3;
+                x[base + stride] = sum - 2 * q2;
+                x[base + 2 * stride] = sum - 2 * q1;
+                x[base + 3 * stride] = sum - 2 * q0;
+            }
+            group += step;
+        }
+        stride = step;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Int8FastMode {
+    Rowwise,
+    Tensorwise,
+    Columnwise,
+    ConvRot { block: usize, unit: f32 },
+}
+
+/// Fused multi-threaded fast path for `int8.rowwise`, `int8.tensorwise`, `int8.columnwise`, and
+/// `int8.convrot` (`I8` weights + `F32` / `BF16` / `F16` scales) straight into `GGML_TYPE_Q8_0`
+/// blocks, bypassing single-threaded full-tensor `ck.read` allocations while remaining
+/// bit-identical to `ck.read` + `pack_logical_to_q8_0`.
+fn try_transcode_int8_to_q8_0(
+    ck: &Checkpoint,
+    component: &str,
+    cozy_key: &str,
+    logical_dtype: &Dtype,
+    ne: &[u64],
+    dst: &mut [u8],
+) -> Result<bool> {
+    if !matches!(logical_dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) || ne.len() < 2 {
+        return Ok(false);
+    }
+    let Ok(comp) = ck.component(component) else {
+        return Ok(false);
+    };
+    let Some(tensor) = comp.tensors.iter().find(|t| t.key == cozy_key) else {
+        return Ok(false);
+    };
+    let Body::Encoded { encoding, parts } = &tensor.body else {
+        return Ok(false);
+    };
+
+    let Ok(cols) = usize::try_from(ne[0]) else {
+        return Ok(false);
+    };
+    if cols == 0 || !cols.is_multiple_of(32) {
+        return Ok(false);
+    }
+    let Some(rows) = ne[1..].iter().try_fold(1usize, |acc, &d| {
+        usize::try_from(d).ok().and_then(|v| acc.checked_mul(v))
+    }) else {
+        return Ok(false);
+    };
+    if rows == 0 {
+        return Ok(false);
+    }
+
+    let (mode, expected_scales) = match encoding.scheme.as_str() {
+        "int8.rowwise" => {
+            if !encoding.params.is_empty() || parts.len() != 2 {
+                return Ok(false);
+            }
+            (Int8FastMode::Rowwise, rows)
+        }
+        "int8.tensorwise" => {
+            let valid_parts = parts.len() == 2
+                || (parts.len() == 3 && parts.iter().any(|p| p.role == "input_scale"));
+            if !encoding.params.is_empty() || !valid_parts {
+                return Ok(false);
+            }
+            (Int8FastMode::Tensorwise, 1)
+        }
+        "int8.columnwise" => {
+            if !encoding.params.is_empty() || parts.len() != 2 {
+                return Ok(false);
+            }
+            (Int8FastMode::Columnwise, cols)
+        }
+        "int8.convrot" => {
+            if encoding.params.len() != 2 || parts.len() != 2 {
+                return Ok(false);
+            }
+            let rot_ok = matches!(
+                encoding.params.get("rotation"),
+                Some(tensorfs::format::Value::Str(s)) if s == "kron_regular_h4"
+            );
+            let block = match encoding.params.get("rotation_size") {
+                Some(tensorfs::format::Value::Int(b))
+                    if matches!(*b, 4 | 16 | 64 | 256 | 1024 | 4096 | 16384 | 65536) =>
+                {
+                    *b as usize
+                }
+                _ => return Ok(false),
+            };
+            if !rot_ok || !cols.is_multiple_of(block) {
+                return Ok(false);
+            }
+            let unit = 2.0f32.powi(-(block.trailing_zeros() as i32 / 2));
+            (Int8FastMode::ConvRot { block, unit }, rows)
+        }
+        _ => return Ok(false),
+    };
+
+    let Some(wp) = parts.iter().find(|p| p.role == "weight") else {
+        return Ok(false);
+    };
+    let Some(sp) = parts.iter().find(|p| p.role == "scale") else {
+        return Ok(false);
+    };
+    if wp.shape != tensor.shape
+        || wp.dtype != Dtype::I8
+        || !matches!(sp.dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16)
+    {
+        return Ok(false);
+    }
+
+    let Some(total_elems) = rows.checked_mul(cols) else {
+        return Ok(false);
+    };
+    if wp.length != total_elems as u64 {
+        return Ok(false);
+    }
+    let scale_elem_bytes = match sp.dtype {
+        Dtype::F32 => 4usize,
+        Dtype::BF16 | Dtype::F16 => 2usize,
+        _ => return Ok(false),
+    };
+    let Some(expected_scale_bytes) = expected_scales.checked_mul(scale_elem_bytes) else {
+        return Ok(false);
+    };
+    if sp.length != expected_scale_bytes as u64 {
+        return Ok(false);
+    }
+    let blocks_per_row = cols / 32;
+    let Some(row_dst_bytes) = blocks_per_row.checked_mul(34) else {
+        return Ok(false);
+    };
+    let Some(expected_dst_bytes) = rows.checked_mul(row_dst_bytes) else {
+        return Ok(false);
+    };
+    if dst.len() != expected_dst_bytes {
+        return Ok(false);
+    }
+
+    let mut weight_bytes = vec![0u8; total_elems];
+    ck.bytes_into(&wp.at(), &mut weight_bytes)?;
+    let mut scale_bytes = vec![0u8; expected_scale_bytes];
+    ck.bytes_into(&sp.at(), &mut scale_bytes)?;
+
+    let Some(scales) = decode_scales_f32(&sp.dtype, &scale_bytes) else {
+        return Ok(false);
+    };
+    if scales.len() != expected_scales {
+        return Ok(false);
+    }
+
+    let pack_rows = |w_slice: &[u8], s_slice: &[f32], d_slice: &mut [u8]| match mode {
+        Int8FastMode::Rowwise => {
+            for ((row_w, &row_scale), row_dst) in w_slice
+                .chunks_exact(cols)
+                .zip(s_slice.iter())
+                .zip(d_slice.chunks_exact_mut(row_dst_bytes))
+            {
+                for (src_blk, dst_blk) in row_w
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(row_dst.as_chunks_mut::<34>().0)
+                {
+                    let mut vals = [0.0f32; 32];
+                    for (v, &code) in vals.iter_mut().zip(src_blk.iter()) {
+                        *v = round_logical_finite(logical_dtype, f32::from(code as i8) * row_scale);
+                    }
+                    pack_q8_0_block_f32(&vals, dst_blk);
+                }
+            }
+        }
+        Int8FastMode::Tensorwise => {
+            let tensor_scale = s_slice[0];
+            for (row_w, row_dst) in w_slice
+                .chunks_exact(cols)
+                .zip(d_slice.chunks_exact_mut(row_dst_bytes))
+            {
+                for (src_blk, dst_blk) in row_w
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(row_dst.as_chunks_mut::<34>().0)
+                {
+                    let mut vals = [0.0f32; 32];
+                    for (v, &code) in vals.iter_mut().zip(src_blk.iter()) {
+                        *v = round_logical_finite(
+                            logical_dtype,
+                            f32::from(code as i8) * tensor_scale,
+                        );
+                    }
+                    pack_q8_0_block_f32(&vals, dst_blk);
+                }
+            }
+        }
+        Int8FastMode::Columnwise => {
+            for (row_w, row_dst) in w_slice
+                .chunks_exact(cols)
+                .zip(d_slice.chunks_exact_mut(row_dst_bytes))
+            {
+                for ((src_blk, col_scales), dst_blk) in row_w
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(s_slice.as_chunks::<32>().0.iter())
+                    .zip(row_dst.as_chunks_mut::<34>().0)
+                {
+                    let mut vals = [0.0f32; 32];
+                    for ((v, &code), &cs) in vals
+                        .iter_mut()
+                        .zip(src_blk.iter())
+                        .zip(col_scales.iter())
+                    {
+                        *v = round_logical_finite(logical_dtype, f32::from(code as i8) * cs);
+                    }
+                    pack_q8_0_block_f32(&vals, dst_blk);
+                }
+            }
+        }
+        Int8FastMode::ConvRot { block, unit } => {
+            let mut row_q = vec![0i32; cols];
+            for ((row_w, &row_scale), row_dst) in w_slice
+                .chunks_exact(cols)
+                .zip(s_slice.iter())
+                .zip(d_slice.chunks_exact_mut(row_dst_bytes))
+            {
+                for (q, &code) in row_q.iter_mut().zip(row_w.iter()) {
+                    *q = i32::from(code as i8);
+                }
+                for h_blk in row_q.chunks_exact_mut(block) {
+                    kron_regular_h4_in_place(h_blk);
+                }
+                for (src_blk, dst_blk) in row_q
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(row_dst.as_chunks_mut::<34>().0)
+                {
+                    let mut vals = [0.0f32; 32];
+                    for (v, &y) in vals.iter_mut().zip(src_blk.iter()) {
+                        *v = round_logical_finite(logical_dtype, ((y as f32) * row_scale) * unit);
+                    }
+                    pack_q8_0_block_f32(&vals, dst_blk);
+                }
+            }
+        }
+    };
+
+    let total_blocks = rows.saturating_mul(blocks_per_row);
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(32);
+    let parallel_threshold = match mode {
+        Int8FastMode::ConvRot { .. } => 1024,
+        _ => 4096,
+    };
+    let threads = if total_blocks >= parallel_threshold {
+        max_threads.min(rows).max(1)
+    } else {
+        1
+    };
+
+    if threads <= 1 {
+        pack_rows(&weight_bytes, &scales, dst);
+    } else {
+        let rows_per_chunk = rows.div_ceil(threads);
+        let w_chunk_bytes = rows_per_chunk * cols;
+        let d_chunk_bytes = rows_per_chunk * row_dst_bytes;
+        let scales_ref = &scales;
+        std::thread::scope(|scope| {
+            match mode {
+                Int8FastMode::Rowwise | Int8FastMode::ConvRot { .. } => {
+                    for ((w_chunk, s_chunk), d_chunk) in weight_bytes
+                        .chunks(w_chunk_bytes)
+                        .zip(scales_ref.chunks(rows_per_chunk))
+                        .zip(dst.chunks_mut(d_chunk_bytes))
+                    {
+                        scope.spawn(move || pack_rows(w_chunk, s_chunk, d_chunk));
+                    }
+                }
+                Int8FastMode::Tensorwise | Int8FastMode::Columnwise => {
+                    for (w_chunk, d_chunk) in weight_bytes
+                        .chunks(w_chunk_bytes)
+                        .zip(dst.chunks_mut(d_chunk_bytes))
+                    {
+                        scope.spawn(move || pack_rows(w_chunk, scales_ref, d_chunk));
+                    }
+                }
             }
         });
     }
@@ -3464,6 +3871,172 @@ mod tests {
             assert_eq!(
                 fast_dst, ref_dst,
                 "case {name}: fused fp8.rowwise -> Q8_0 must be bit-identical to ck.read + pack_logical_to_q8_0"
+            );
+        }
+    }
+
+    #[test]
+    fn fused_int8_schemes_to_q8_0_are_bit_identical_to_generic_decode_and_pack() {
+        use tensorfs::format::{ClassRef, Component, Config, Encoding, Header, Part, Tensor, Value};
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let align = tensorfs::format::layout::ALIGN as usize;
+
+        enum CaseKind {
+            Rowwise,
+            Tensorwise,
+            Columnwise,
+            ConvRot(usize),
+        }
+
+        let cases: Vec<(&str, CaseKind, Dtype, Dtype, usize, usize)> = vec![
+            ("rowwise_bf16_f32_small", CaseKind::Rowwise, Dtype::F32, Dtype::BF16, 16, 64),
+            ("rowwise_f16_bf16_mt", CaseKind::Rowwise, Dtype::BF16, Dtype::F16, 256, 512),
+            ("tensorwise_f32_f16_mt", CaseKind::Tensorwise, Dtype::F16, Dtype::F32, 256, 512),
+            ("columnwise_bf16_f32_mt", CaseKind::Columnwise, Dtype::F32, Dtype::BF16, 256, 512),
+            ("convrot64_bf16_f32_small", CaseKind::ConvRot(64), Dtype::F32, Dtype::BF16, 16, 128),
+            ("convrot256_bf16_f32_mt", CaseKind::ConvRot(256), Dtype::F32, Dtype::BF16, 256, 512),
+            ("convrot256_f32_bf16_mt", CaseKind::ConvRot(256), Dtype::BF16, Dtype::F32, 128, 512),
+        ];
+
+        let mut chunk_bytes = Vec::new();
+        let mut tensors = Vec::new();
+
+        for (case_idx, (name, kind, s_dtype, l_dtype, rows, cols)) in cases.iter().enumerate() {
+            let pad = (align - (chunk_bytes.len() % align)) % align;
+            chunk_bytes.resize(chunk_bytes.len() + pad, 0);
+            let w_off = chunk_bytes.len() as u64;
+            let n = rows * cols;
+            for i in 0..n {
+                let code = (((i.wrapping_mul(37).wrapping_add(case_idx * 13)) % 255) as i32 - 127)
+                    as i8;
+                chunk_bytes.push(code as u8);
+            }
+            let w_len = n as u64;
+
+            let pad = (align - (chunk_bytes.len() % align)) % align;
+            chunk_bytes.resize(chunk_bytes.len() + pad, 0);
+            let s_off = chunk_bytes.len() as u64;
+            let s_start = chunk_bytes.len();
+            let (s_count, s_shape) = match kind {
+                CaseKind::Rowwise | CaseKind::ConvRot(_) => (*rows, vec![*rows as u64]),
+                CaseKind::Tensorwise => (1, vec![1]),
+                CaseKind::Columnwise => (*cols, vec![*cols as u64]),
+            };
+            for r in 0..s_count {
+                let scale = match r % 5 {
+                    0 => 0.0f32,
+                    1 => 1.0 / 64.0,
+                    2 => -0.17325,
+                    3 => 2.25,
+                    _ => 0.0078125 * ((r % 17 + 1) as f32),
+                };
+                match s_dtype {
+                    Dtype::F32 => chunk_bytes.extend_from_slice(&scale.to_le_bytes()),
+                    Dtype::BF16 => {
+                        chunk_bytes.extend_from_slice(&decode::bf16(scale).to_le_bytes())
+                    }
+                    Dtype::F16 => chunk_bytes
+                        .extend_from_slice(&crate::mmproj::f32_to_f16(scale).to_le_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+            let s_len = (chunk_bytes.len() - s_start) as u64;
+
+            let encoding = match kind {
+                CaseKind::Rowwise => Encoding {
+                    scheme: "int8.rowwise".into(),
+                    params: BTreeMap::new(),
+                },
+                CaseKind::Tensorwise => Encoding {
+                    scheme: "int8.tensorwise".into(),
+                    params: BTreeMap::new(),
+                },
+                CaseKind::Columnwise => Encoding {
+                    scheme: "int8.columnwise".into(),
+                    params: BTreeMap::new(),
+                },
+                CaseKind::ConvRot(block) => {
+                    let mut params = BTreeMap::new();
+                    params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
+                    params.insert("rotation_size".into(), Value::Int(*block as i128));
+                    Encoding {
+                        scheme: "int8.convrot".into(),
+                        params,
+                    }
+                }
+            };
+
+            tensors.push(Tensor {
+                key: format!("blk.{case_idx}.{name}.weight"),
+                dtype: l_dtype.clone(),
+                shape: vec![*rows as u64, *cols as u64],
+                body: Body::Encoded {
+                    encoding,
+                    parts: vec![
+                        Part {
+                            role: "weight".into(),
+                            dtype: Dtype::I8,
+                            shape: vec![*rows as u64, *cols as u64],
+                            chunk: 0,
+                            offset: w_off,
+                            length: w_len,
+                        },
+                        Part {
+                            role: "scale".into(),
+                            dtype: s_dtype.clone(),
+                            shape: s_shape,
+                            chunk: 0,
+                            offset: s_off,
+                            length: s_len,
+                        },
+                    ],
+                },
+            });
+        }
+
+        let pad = (align - (chunk_bytes.len() % align)) % align;
+        chunk_bytes.resize(chunk_bytes.len() + pad, 0);
+        let chunk_obj = store.put_bytes(&chunk_bytes).unwrap();
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "1.0.0", "TestInt8Model"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(
+            vec![chunk_obj],
+            None,
+            vec![comp],
+            tensorfs::format::Metadata::new(),
+        )
+        .unwrap();
+        let header_obj = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&header_obj).unwrap();
+
+        for (case_idx, (name, _, _, l_dtype, rows, cols)) in cases.iter().enumerate() {
+            let key = format!("blk.{case_idx}.{name}.weight");
+            let ne = vec![*cols as u64, *rows as u64];
+            let nbytes = rows * (cols / 32) * 34;
+
+            let mut fast_dst = vec![0u8; nbytes];
+            let handled =
+                try_transcode_int8_to_q8_0(&ck, "model", &key, l_dtype, &ne, &mut fast_dst)
+                    .expect("int8 fast path should succeed");
+            assert!(handled, "case {name} must hit fused int8 fast path");
+
+            let decoded = ck.read("model", &key).expect("generic ck.read");
+            let mut ref_dst = vec![0u8; nbytes];
+            pack_logical_to_q8_0(l_dtype, &decoded, &mut ref_dst, &key)
+                .expect("generic pack_logical_to_q8_0");
+
+            assert_eq!(
+                fast_dst, ref_dst,
+                "case {name}: fused int8 -> Q8_0 must be bit-identical to ck.read + pack_logical_to_q8_0"
             );
         }
     }

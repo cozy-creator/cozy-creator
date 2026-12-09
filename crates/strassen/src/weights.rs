@@ -26,6 +26,7 @@ pub fn quant_lane_from_tensor(tensor: &Tensor) -> Result<QuantLane> {
             Dtype::BF16 => Ok(QuantLane::Bf16),
             Dtype::F16 => Ok(QuantLane::Fp16),
             Dtype::F32 => Ok(QuantLane::Bf16), // small f32 buffers (e.g. norms/bn) ride in unquantized lane
+            Dtype::I64 | Dtype::I32 => Ok(QuantLane::Bf16), // integer index/counter buffers (e.g. relative_position_index, bn.num_batches_tracked) ride verbatim in unquantized lane
             Dtype::F8_E4M3 | Dtype::F8_E5M2 => Ok(QuantLane::Fp8Tensorwise),
             ref other => Err(Error::Weights(format!(
                 "tensor {:?}: unsupported plain dtype {other}",
@@ -1273,11 +1274,19 @@ pub mod varena_bind {
         for tensor in &layout.tensors {
             if tensor.logical_shape.len() == 1 {
                 let elems = tensor.logical_shape[0] as usize;
-                let ones = bf16_constant_bytes(1.0, elems);
-                let off = primary_part_offset(tensor)?;
-                let mut p = runtime.alloc_pinned_host(ones.len())?;
-                p.as_mut_slice().copy_from_slice(&ones);
-                overrides.push((off, Arc::new(p)));
+                let ones_opt = if tensor.logical_dtype.eq_ignore_ascii_case("bf16") {
+                    Some(bf16_constant_bytes(1.0, elems))
+                } else if tensor.logical_dtype.eq_ignore_ascii_case("f32") {
+                    Some(f32_constant_bytes(1.0, elems))
+                } else {
+                    None
+                };
+                if let Some(ones) = ones_opt {
+                    let off = primary_part_offset(tensor)?;
+                    let mut p = runtime.alloc_pinned_host(ones.len())?;
+                    p.as_mut_slice().copy_from_slice(&ones);
+                    overrides.push((off, Arc::new(p)));
+                }
             } else if matches!(tensor.lane, QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot)
                 && let Some(scale_part) = tensor.parts.iter().find(|p| p.role == "scale")
             {
@@ -2091,6 +2100,61 @@ mod tests {
         let mut strict_dst = vec![0u8; 512];
         assert!(
             varena_bind::fill_host_map_region_bytes(&layout, &mut strict_dst, &host, None).is_err()
+        );
+    }
+
+    #[test]
+    fn quant_lane_accepts_plain_i64_and_i32_buffers() {
+        let scalar_i64 = Tensor {
+            key: "bn.num_batches_tracked".into(),
+            dtype: Dtype::I64,
+            shape: vec![],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: 8,
+            }),
+        };
+        assert_eq!(quant_lane_from_tensor(&scalar_i64).unwrap(), QuantLane::Bf16);
+
+        let index_i64 = Tensor {
+            key: "bb.layers.0.blocks.0.attn.relative_position_index".into(),
+            dtype: Dtype::I64,
+            shape: vec![49, 49],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 4096,
+                length: 49 * 49 * 8,
+            }),
+        };
+        assert_eq!(quant_lane_from_tensor(&index_i64).unwrap(), QuantLane::Bf16);
+
+        let index_i32 = Tensor {
+            key: "pos_idx".into(),
+            dtype: Dtype::I32,
+            shape: vec![16],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 32768,
+                length: 16 * 4,
+            }),
+        };
+        assert_eq!(quant_lane_from_tensor(&index_i32).unwrap(), QuantLane::Bf16);
+
+        let unsupported_f64 = Tensor {
+            key: "unsupported_extra".into(),
+            dtype: Dtype::F64,
+            shape: vec![1],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 36864,
+                length: 8,
+            }),
+        };
+        let err = quant_lane_from_tensor(&unsupported_f64).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported plain dtype F64"),
+            "unexpected error: {err}"
         );
     }
 }

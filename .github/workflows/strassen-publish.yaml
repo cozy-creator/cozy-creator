@@ -57,6 +57,7 @@ jobs:
       publishing: ${{ steps.resolve.outputs.publishing }}
       version: ${{ steps.resolve.outputs.version }}
       sm_arches: ${{ steps.resolve.outputs.sm_arches }}
+      sm_arches_slug: ${{ steps.resolve.outputs.sm_arches_slug }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -114,11 +115,13 @@ jobs:
               *) echo "::error::unsupported SM architecture '$sm'"; exit 1 ;;
             esac
           done
+          sm_arches_slug="${arches//,/-}"
           {
             echo "tag=$tag"
             echo "publishing=$publishing"
             echo "version=$version"
             echo "sm_arches=$arches"
+            echo "sm_arches_slug=$sm_arches_slug"
           } >> "$GITHUB_OUTPUT"
           echo "Strassen build plan: version=$version publishing=$publishing tag=${tag:-<dry-run>} linux_sms=$arches" \
             | tee -a "$GITHUB_STEP_SUMMARY"
@@ -187,7 +190,7 @@ jobs:
             build-llama/llama.cpp/src
             build-llama/llama.cpp/ggml/include
             build-llama/llama.cpp/tools/mtmd
-          key: llama-b12466-cu132-${{ needs.plan.outputs.sm_arches }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
+          key: llama-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
 
       - name: Restore ccache for llama.cpp CUDA compilation
         if: ${{ steps.llama-prebuilt-cache.outputs.cache-hit != 'true' }}
@@ -195,10 +198,10 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: build-llama-ccache
-          key: llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
-            llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches }}-
+            llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
+            llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-
 
       - name: Build patched llama.cpp CUDA shared libraries and cozy-llama
         id: build-llama
@@ -391,7 +394,7 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: build-llama-ccache
-          key: llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Linux CUDA cozy-llama bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

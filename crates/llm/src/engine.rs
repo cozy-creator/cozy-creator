@@ -1297,6 +1297,9 @@ pub struct HiddenStateCaptureState {
     /// captured `n` tokens, `cb_eval` may abort remaining trailing layers cleanly.
     early_exit_at_tokens: Option<usize>,
     early_exited: bool,
+    /// Set once a node literally named `"result_norm"` is recorded so a downstream
+    /// `"result_embd_pooled"` node (if any) never double-appends into the `FinalNorm` slot.
+    captured_result_norm_directly: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1331,6 +1334,7 @@ impl HiddenStateCaptureState {
             error: None,
             early_exit_at_tokens: None,
             early_exited: false,
+            captured_result_norm_directly: false,
         })
     }
 
@@ -1369,12 +1373,30 @@ impl HiddenStateCaptureState {
         &self.target_names
     }
 
+    /// Resolve the target slot index for an evaluated ggml tensor name.
+    ///
+    /// In `llama.cpp` `b12466`, `llm_graph_context::build_pooling` (called whenever
+    /// `llama_set_embeddings(ctx, true)` is active) aliases `cur = res->t_embd` under
+    /// `LLAMA_POOLING_TYPE_NONE` and invokes `cb(cur, "result_embd_pooled", -1)`, overwriting the
+    /// node's name in place from `"result_norm"` to `"result_embd_pooled"`. Matching
+    /// `"result_embd_pooled"` to the `"result_norm"` slot (unless `"result_norm"` was already
+    /// captured directly) captures post-final-RMSNorm states cleanly across mixed `l_out-* +
+    /// FinalNorm`, multimodal, and multi-batch runs.
+    fn slot_for_tensor_name(&self, tensor_name: &str) -> Option<usize> {
+        self.target_names.iter().position(|n| {
+            n == tensor_name
+                || (n == "result_norm"
+                    && tensor_name == "result_embd_pooled"
+                    && !self.captured_result_norm_directly)
+        })
+    }
+
     /// Callback predicate (`ask == true` in `ggml_backend_sched_eval_callback`): returns `true`
     /// only for requested target tensor names so non-target ops incur zero copy overhead.
     pub fn should_observe(&self, tensor_name: &str) -> bool {
         !self.early_exited
             && self.error.is_none()
-            && self.target_names.iter().any(|n| n == tensor_name)
+            && self.slot_for_tensor_name(tensor_name).is_some()
     }
 
     /// Record an evaluated tensor's F32 values (shape `[n_tokens, hidden_dim]` row-major, matching
@@ -1386,9 +1408,12 @@ impl HiddenStateCaptureState {
         n_tokens: usize,
         data: &[f32],
     ) -> Result<(), EngineError> {
-        let Some(slot_idx) = self.target_names.iter().position(|n| n == tensor_name) else {
+        let Some(slot_idx) = self.slot_for_tensor_name(tensor_name) else {
             return Ok(());
         };
+        if tensor_name == "result_norm" {
+            self.captured_result_norm_directly = true;
+        }
         if hidden_dim == 0 || n_tokens == 0 {
             let msg = format!(
                 "captured tensor `{tensor_name}` has zero dimension [{n_tokens}, {hidden_dim}]"
@@ -3981,6 +4006,69 @@ mod tests {
             mixed_out.captured_layers,
             vec!["l_out-12", "l_out-18", "l_out-24", "l_out-30", "result_norm"]
         );
+
+        // Mixed decoder LayerOut + FinalNorm when `llama.cpp b12466` `build_pooling` renames
+        // `result_norm` in place to `result_embd_pooled` under `llama_set_embeddings(true)`.
+        let mut mixed_pooled =
+            HiddenStateCaptureState::new(&mixed_targets).expect("mixed pooled capture");
+        for (i, name) in [
+            "l_out-12",
+            "l_out-18",
+            "l_out-24",
+            "l_out-30",
+            "result_embd_pooled",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(mixed_pooled.should_observe(name), "must observe {name}");
+            let base = (i + 1) as f32;
+            mixed_pooled
+                .record_f32_rows(name, 2, 2, &[base, base + 0.5, base + 1.0, base + 1.5])
+                .expect("record mixed pooled");
+        }
+        assert!(mixed_pooled.all_captured());
+        let mixed_pooled_out = mixed_pooled
+            .assemble(
+                HiddenStateDtype::F32,
+                true,
+                vec![TOKEN_TAG_TEXT, TOKEN_TAG_VISION],
+                HiddenStateStats::default(),
+            )
+            .expect("assemble mixed pooled");
+        assert_eq!(mixed_pooled_out.shape, [2, 10]);
+        assert_eq!(
+            mixed_pooled_out.captured_layers,
+            vec!["l_out-12", "l_out-18", "l_out-24", "l_out-30", "result_norm"]
+        );
+        assert_eq!(mixed_pooled_out.bytes(), mixed_out.bytes());
+
+        // Guard against double-capture when a graph emits both `result_norm` and a downstream
+        // `result_embd_pooled` tensor.
+        let mut dedup =
+            HiddenStateCaptureState::new(&[HiddenStateTarget::FinalNorm]).expect("dedup capture");
+        assert!(dedup.should_observe("result_norm"));
+        assert!(dedup.should_observe("result_embd_pooled"));
+        dedup
+            .record_f32_rows("result_norm", 2, 1, &[1.0, 2.0])
+            .expect("record direct result_norm");
+        assert!(
+            !dedup.should_observe("result_embd_pooled"),
+            "must not double-capture result_embd_pooled after direct result_norm"
+        );
+        dedup
+            .record_f32_rows("result_embd_pooled", 2, 1, &[9.0, 9.0])
+            .expect("ignore redundant result_embd_pooled");
+        let dedup_out = dedup
+            .assemble(
+                HiddenStateDtype::F32,
+                true,
+                vec![TOKEN_TAG_TEXT],
+                HiddenStateStats::default(),
+            )
+            .expect("assemble dedup");
+        assert_eq!(dedup_out.shape, [1, 2]);
+        assert_eq!(dedup_out.bytes().unwrap(), &[0, 0, 128, 63, 0, 0, 0, 64]);
     }
 
     #[test]
