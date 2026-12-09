@@ -2838,11 +2838,19 @@ mod tests {
             QuantLane::Int8ConvRot
         );
 
-        // Target arch Sm90 resolves Int8ConvRot -> Bf16 under QuantPolicy::auto()
-        let w_sm90 =
-            WeightLoader::from_checkpoint(ck, QuantPolicy::auto()).with_target_arch(SmArch::Sm90);
+        // Target arch Sm90 / Sm100 preserve Int8ConvRot under QuantPolicy::auto() (WGMMA / tcgen05)
+        let w_sm90 = WeightLoader::from_checkpoint(ck.clone(), QuantPolicy::auto())
+            .with_target_arch(SmArch::Sm90);
         assert_eq!(
             w_sm90.linear("proj", 16, 32).unwrap().weight.lane,
+            QuantLane::Int8ConvRot
+        );
+
+        // Target arch Sm103 (B300, no hardware INT8 Tensor Cores) resolves Int8ConvRot -> Bf16
+        let w_sm103 =
+            WeightLoader::from_checkpoint(ck, QuantPolicy::auto()).with_target_arch(SmArch::Sm103);
+        assert_eq!(
+            w_sm103.linear("proj", 16, 32).unwrap().weight.lane,
             QuantLane::Bf16
         );
     }

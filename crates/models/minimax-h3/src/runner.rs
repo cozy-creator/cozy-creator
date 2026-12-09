@@ -2893,16 +2893,23 @@ mod tests {
     fn quant_policy_auto_and_explicit_resolution_matches_gpu_tiers() {
         let key = "transformer_blocks.0.attn.to_q.weight";
         let auto = parse_quant_policy("auto").unwrap();
+        for arch in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm90,
+            SmArch::Sm100,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ] {
+            assert_eq!(
+                auto.resolve_lane(key, QuantLane::Int8ConvRot, arch),
+                QuantLane::Int8ConvRot,
+                "expected auto policy to preserve Int8ConvRot on {arch:?}"
+            );
+        }
         assert_eq!(
-            auto.resolve_lane(key, QuantLane::Int8ConvRot, SmArch::Sm89),
-            QuantLane::Int8ConvRot
-        );
-        assert_eq!(
-            auto.resolve_lane(key, QuantLane::Int8ConvRot, SmArch::Sm120),
-            QuantLane::Int8ConvRot
-        );
-        assert_eq!(
-            auto.resolve_lane(key, QuantLane::Int8ConvRot, SmArch::Sm90),
+            auto.resolve_lane(key, QuantLane::Int8ConvRot, SmArch::Sm103),
             QuantLane::Bf16
         );
         assert_eq!(
