@@ -20,10 +20,11 @@ use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::nn::{
     Conv1d, Conv1dConfig, Conv3d, Conv3dConfig, GroupNorm, Linear, add_in_place, affine_modulate,
-    contiguous, silu,
+    contiguous, copy_into, silu, to_dtype,
 };
 use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{WeightLoader, WeightManifest, WeightTensor};
+use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use tensorfs::format::Component;
 
 use crate::pdd::AdalnTableLayout;
 use crate::{
@@ -187,6 +188,64 @@ impl LatentResizer3DConfig {
             )));
         }
         Ok(())
+    }
+
+    /// Infer `LatentResizer3DConfig` from a `cozytensors/1` `"upscaler"` component (reading
+    /// embedded JSON config first and falling back to tensor key/shape inspection).
+    pub fn from_component(component: &Component) -> Result<Self> {
+        let mut cfg = Self::canonical();
+        let json: serde_json::Value =
+            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
+                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let get_usize = |k: &str| {
+            json.get(k)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+        };
+        if let Some(v) = get_usize("in_channels") {
+            cfg.in_channels = v;
+        }
+        if let Some(v) = get_usize("channels") {
+            cfg.channels = v;
+        }
+        if let Some(v) = get_usize("in_blocks") {
+            cfg.in_blocks = v;
+        }
+        if let Some(v) = get_usize("out_blocks") {
+            cfg.out_blocks = v;
+        }
+        if let Some(v) = get_usize("embed_dim") {
+            cfg.embed_dim = v;
+        }
+        if let Some(v) = get_usize("norm_num_groups") {
+            cfg.norm_num_groups = v;
+        }
+        if let Some(v) = get_usize("temporal_every") {
+            cfg.temporal_every = v;
+        }
+        if let Some(v) = get_usize("temporal_kernel") {
+            cfg.temporal_kernel = v;
+        }
+        if let Some(eps) = json.get("norm_eps").and_then(serde_json::Value::as_f64) {
+            cfg.norm_eps = eps as f32;
+        }
+        for t in &component.tensors {
+            match t.key.as_str() {
+                "conv_in.weight" if t.shape.len() == 5 => {
+                    cfg.channels = t.shape[0] as usize;
+                    cfg.in_channels = t.shape[1] as usize;
+                }
+                "embed.0.weight" if t.shape.len() == 2 => {
+                    cfg.embed_dim = t.shape[0] as usize;
+                }
+                k if k.ends_with(".dwconv.weight") && t.shape.len() == 5 => {
+                    cfg.temporal_kernel = t.shape[2] as usize;
+                }
+                _ => {}
+            }
+        }
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Exact total scalar parameter count matching `latent_upscaler/config.json["param_count"]`.
@@ -374,17 +433,24 @@ pub enum ResizerBlock {
     Temporal(Box<TemporalConv>),
 }
 
-/// Complete 345M `LatentResizer3D` (`lbh-123-ai/h3-latent-upscaler@0.1.2`) on `strassen::v1::nn`.
+/// Inner pinned modules of [`LatentResizer3D`].
 #[derive(Debug, Clone)]
+struct LatentResizer3DInner {
+    conv_in: Conv3d,
+    embed_0: Linear,
+    embed_2: Linear,
+    in_blocks: Vec<ResizerBlock>,
+    out_blocks: Vec<ResizerBlock>,
+    norm_out: GroupNorm,
+    conv_out: Conv3d,
+}
+
+/// Complete 345M `LatentResizer3D` (`lbh-123-ai/h3-latent-upscaler@0.1.2`) on `strassen::v1::nn`.
+#[derive(Debug)]
 pub struct LatentResizer3D {
     pub config: LatentResizer3DConfig,
-    pub conv_in: Conv3d,
-    pub embed_0: Linear,
-    pub embed_2: Linear,
-    pub in_blocks: Vec<ResizerBlock>,
-    pub out_blocks: Vec<ResizerBlock>,
-    pub norm_out: GroupNorm,
-    pub conv_out: Conv3d,
+    weights: PinnedModule<LatentResizer3DInner>,
+    pub manifest: WeightManifest,
 }
 
 impl LatentResizer3D {
@@ -392,59 +458,73 @@ impl LatentResizer3D {
     pub fn load(config: &LatentResizer3DConfig, loader: &WeightLoader) -> Result<Self> {
         config.validate()?;
         let c = config.channels;
-        let conv_in = loader.conv3d(
-            "conv_in",
-            Conv3dConfig::symmetric(config.in_channels, c, (3, 3, 3), (1, 1, 1)),
-        )?;
-        let embed_0 = loader.linear_bias_no_quant("embed.0", 1, config.embed_dim)?;
-        let embed_2 = loader.linear_bias_no_quant("embed.2", config.embed_dim, config.embed_dim)?;
+        let weights = loader.pinned_group("latent_resizer_3d", |w| {
+            let conv_in = w.conv3d(
+                "conv_in",
+                Conv3dConfig::symmetric(config.in_channels, c, (3, 3, 3), (1, 1, 1)),
+            )?;
+            let embed_0 = w.linear_bias_no_quant("embed.0", 1, config.embed_dim)?;
+            let embed_2 = w.linear_bias_no_quant("embed.2", config.embed_dim, config.embed_dim)?;
 
-        let load_half = |stage_name: &str, count: usize| -> Result<Vec<ResizerBlock>> {
-            let mut blocks = Vec::new();
-            let mut list_idx = 0usize;
-            for b in 0..count {
-                let res_loader = loader.pp(format!("{stage_name}.{list_idx}"));
-                blocks.push(ResizerBlock::Res(Box::new(ResBlockEmb3D::load(
-                    c,
-                    c,
-                    config.embed_dim,
-                    config.norm_num_groups,
-                    config.norm_eps,
-                    &res_loader,
-                )?)));
-                list_idx += 1;
-                if config.temporal_every > 0 && b % config.temporal_every == 0 {
-                    let tmp_loader = loader.pp(format!("{stage_name}.{list_idx}"));
-                    blocks.push(ResizerBlock::Temporal(Box::new(TemporalConv::load(
-                        c,
-                        config.temporal_kernel,
-                        config.norm_num_groups,
-                        config.norm_eps,
-                        &tmp_loader,
-                    )?)));
+            let load_half = |stage_name: &str, count: usize| -> strassen::Result<Vec<ResizerBlock>> {
+                let mut blocks = Vec::new();
+                let mut list_idx = 0usize;
+                for b in 0..count {
+                    let res_loader = w.pp(format!("{stage_name}.{list_idx}"));
+                    blocks.push(ResizerBlock::Res(Box::new(
+                        ResBlockEmb3D::load(
+                            c,
+                            c,
+                            config.embed_dim,
+                            config.norm_num_groups,
+                            config.norm_eps,
+                            &res_loader,
+                        )
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?,
+                    )));
                     list_idx += 1;
+                    if config.temporal_every > 0 && b % config.temporal_every == 0 {
+                        let tmp_loader = w.pp(format!("{stage_name}.{list_idx}"));
+                        blocks.push(ResizerBlock::Temporal(Box::new(
+                            TemporalConv::load(
+                                c,
+                                config.temporal_kernel,
+                                config.norm_num_groups,
+                                config.norm_eps,
+                                &tmp_loader,
+                            )
+                            .map_err(|e| strassen::Error::Config(e.to_string()))?,
+                        )));
+                        list_idx += 1;
+                    }
                 }
-            }
-            Ok(blocks)
-        };
+                Ok(blocks)
+            };
 
-        let in_blocks = load_half("in_blocks", config.in_blocks)?;
-        let out_blocks = load_half("out_blocks", config.out_blocks)?;
-        let norm_out = loader.group_norm("norm_out", config.norm_num_groups, c, config.norm_eps)?;
-        let conv_out = loader.conv3d(
-            "conv_out",
-            Conv3dConfig::symmetric(c, config.in_channels, (3, 3, 3), (1, 1, 1)),
-        )?;
+            let in_blocks = load_half("in_blocks", config.in_blocks)?;
+            let out_blocks = load_half("out_blocks", config.out_blocks)?;
+            let norm_out = w.group_norm("norm_out", config.norm_num_groups, c, config.norm_eps)?;
+            let conv_out = w.conv3d(
+                "conv_out",
+                Conv3dConfig::symmetric(c, config.in_channels, (3, 3, 3), (1, 1, 1)),
+            )?;
+
+            Ok(LatentResizer3DInner {
+                conv_in,
+                embed_0,
+                embed_2,
+                in_blocks,
+                out_blocks,
+                norm_out,
+                conv_out,
+            })
+        })?;
+        let manifest = loader.finish_manifest();
 
         Ok(Self {
             config: config.clone(),
-            conv_in,
-            embed_0,
-            embed_2,
-            in_blocks,
-            out_blocks,
-            norm_out,
-            conv_out,
+            weights,
+            manifest,
         })
     }
 
@@ -461,7 +541,8 @@ impl LatentResizer3D {
     ///
     /// Accepts `[B, C, T, H, W]` latents and either an explicit `target_size = Some((t_out, h_out, w_out))`
     /// or `scale = Some(s)` (rounding `(T, H, W)` by `s`, or keeping `T` unchanged when `target_size`
-    /// preserves `T`). Returns `x` unchanged if neither resizes the tensor.
+    /// preserves `T`). Returns `x` unchanged if neither resizes the tensor. Runs natively on both
+    /// CPU and CUDA (`conv3d_bf16`/`conv3d_f32` + grouped `conv1d_f32`) with bounded O(1)-block scratch.
     pub fn forward(
         &self,
         ctx: &StepCtx,
@@ -470,13 +551,6 @@ impl LatentResizer3D {
         target_size: Option<(usize, usize, usize)>,
     ) -> Result<Tensor> {
         x.validate_live()?;
-        if ctx.engine().is_cuda() {
-            return Err(strassen::Error::Unsupported(
-                "CUDA LatentResizer3D::forward requires PR-K1 prerequisites (dense BF16/F32 Conv3d + grouped-BF16 Conv1d sidecar kernels)"
-                    .into(),
-            )
-            .into());
-        }
         if !matches!(x.dtype(), DType::Bf16 | DType::F32) {
             return Err(strassen::Error::Unsupported(format!(
                 "LatentResizer3D::forward supports BF16 and F32 inputs only, got {}",
@@ -517,42 +591,100 @@ impl LatentResizer3D {
             return Ok(contiguous(ctx, x)?);
         }
 
-        // `scale_emb = full((B, 1), scale - 1.0)` matching `architecture.py::_forward_seg`
-        let offset = scale.map_or(0.0_f32, |s| s - 1.0);
-        let emb_in_vals = vec![offset; b];
-        let emb_in = match x.dtype() {
-            DType::Bf16 => ctx.from_host_f32_as_bf16(&emb_in_vals, [b, 1])?,
-            DType::F32 => ctx.from_host_f32(&emb_in_vals, [b, 1])?,
-            other => {
-                return Err(strassen::Error::Unsupported(format!(
-                    "LatentResizer3D::forward supports BF16 and F32 inputs only, got {other}"
-                ))
-                .into());
-            }
-        };
-        let emb = self.embed_0.forward(ctx, &emb_in)?;
-        let emb = silu(ctx, &emb)?;
-        let emb = self.embed_2.forward(ctx, &emb)?;
+        let (t_out, h_out, w_out) = target;
+        let out_dtype = x.dtype();
+        let ch = self.config.channels;
 
-        let mut h = self.conv_in.forward(ctx, x)?;
-        for blk in &self.in_blocks {
-            h = match blk {
-                ResizerBlock::Res(r) => r.forward(ctx, &h, &emb)?,
-                ResizerBlock::Temporal(tc) => tc.forward(ctx, &h)?,
-            };
-        }
+        let res = ctx.scoped_out([b, c, t_out, h_out, w_out], out_dtype, |s, out| {
+            self.weights.with_pinned(s, |inner| {
+                // Match activation dtype to `conv_in` weights (BF16 on live CUDA checkpoints,
+                // F32/BF16 on CPU tests) and convert output back to `out_dtype`.
+                let work_dtype = match inner.conv_in.weight.dtype {
+                    DType::Bf16 | DType::F32 if s.engine().is_cuda() => inner.conv_in.weight.dtype,
+                    _ => out_dtype,
+                };
+                let x_work = if x.dtype() == work_dtype {
+                    contiguous(s, x)?
+                } else {
+                    to_dtype(s, x, work_dtype)?
+                };
 
-        h = interpolate_trilinear_5d(ctx, &h, target)?;
+                // `scale_emb = full((B, 1), scale - 1.0)` matching `architecture.py::_forward_seg`
+                let offset = scale.map_or(0.0_f32, |sc| sc - 1.0);
+                let emb_in_vals = vec![offset; b];
+                let emb_in = match work_dtype {
+                    DType::Bf16 => s.from_host_f32_as_bf16(&emb_in_vals, [b, 1])?,
+                    DType::F32 => s.from_host_f32(&emb_in_vals, [b, 1])?,
+                    other => {
+                        return Err(strassen::Error::Unsupported(format!(
+                            "LatentResizer3D::forward supports BF16 and F32 inputs only, got {other}"
+                        )));
+                    }
+                };
+                let emb = inner.embed_0.forward(s, &emb_in)?;
+                let emb = silu(s, &emb)?;
+                let emb = inner.embed_2.forward(s, &emb)?;
 
-        for blk in &self.out_blocks {
-            h = match blk {
-                ResizerBlock::Res(r) => r.forward(ctx, &h, &emb)?,
-                ResizerBlock::Temporal(tc) => tc.forward(ctx, &h)?,
-            };
-        }
+                // Stage 1: `conv_in` + `in_blocks` in ping-pong buffers so 18 blocks use O(1) scratch.
+                let up_init = s.scoped_out([b, ch, t_out, h_out, w_out], work_dtype, |s1, up_out| {
+                    let mut cur = s1.alloc([b, ch, t_in, h_in, w_in], work_dtype)?;
+                    let mut next = s1.alloc([b, ch, t_in, h_in, w_in], work_dtype)?;
+                    s1.scope(|cs| {
+                        let init = inner.conv_in.forward(cs, &x_work)?;
+                        copy_into(cs, &init, &mut cur)
+                    })?;
+                    for blk in &inner.in_blocks {
+                        s1.scope(|bs| {
+                            let y = match blk {
+                                ResizerBlock::Res(r) => r
+                                    .forward(bs, &cur, &emb)
+                                    .map_err(|e| strassen::Error::Kernel(e.to_string()))?,
+                                ResizerBlock::Temporal(tc) => tc
+                                    .forward(bs, &cur)
+                                    .map_err(|e| strassen::Error::Kernel(e.to_string()))?,
+                            };
+                            copy_into(bs, &y, &mut next)
+                        })?;
+                        std::mem::swap(&mut cur, &mut next);
+                    }
+                    s1.scope(|is| {
+                        let up = interpolate_trilinear_5d(is, &cur, target)
+                            .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+                        copy_into(is, &up, up_out)
+                    })
+                })?;
 
-        let h = self.norm_out.forward_silu(ctx, &h)?;
-        Ok(self.conv_out.forward(ctx, &h)?)
+                // Stage 2: `out_blocks` in ping-pong buffers + `norm_out -> silu -> conv_out`.
+                let mut cur = up_init;
+                let mut next = s.alloc([b, ch, t_out, h_out, w_out], work_dtype)?;
+                for blk in &inner.out_blocks {
+                    s.scope(|bs| {
+                        let y = match blk {
+                            ResizerBlock::Res(r) => r
+                                .forward(bs, &cur, &emb)
+                                .map_err(|e| strassen::Error::Kernel(e.to_string()))?,
+                            ResizerBlock::Temporal(tc) => tc
+                                .forward(bs, &cur)
+                                .map_err(|e| strassen::Error::Kernel(e.to_string()))?,
+                        };
+                        copy_into(bs, &y, &mut next)
+                    })?;
+                    std::mem::swap(&mut cur, &mut next);
+                }
+
+                s.scope(|fs| {
+                    let h = inner.norm_out.forward_silu(fs, &cur)?;
+                    let y = inner.conv_out.forward(fs, &h)?;
+                    if y.dtype() == out_dtype {
+                        copy_into(fs, &y, out)
+                    } else {
+                        let cast = to_dtype(fs, &y, out_dtype)?;
+                        copy_into(fs, &cast, out)
+                    }
+                })
+            })
+        })?;
+        Ok(res)
     }
 }
 
@@ -761,6 +893,18 @@ pub enum RegeneratePreset {
 }
 
 impl RegeneratePreset {
+    /// Parse a Regenerate-2K quality preset (`"full" | "standard" | "draft"`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "standard" | "" => Ok(Self::Standard),
+            "draft" | "fast" => Ok(Self::Draft),
+            other => Err(MinimaxH3Error::Config(format!(
+                "unknown Regenerate-2K preset {other:?}; expected full|standard|draft"
+            ))),
+        }
+    }
+
     /// `(dense_steps_opt, tau)`: `None` means every step runs dense.
     #[inline]
     pub const fn dense_and_tau(self) -> (Option<usize>, f32) {

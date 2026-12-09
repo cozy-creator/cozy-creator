@@ -1101,4 +1101,124 @@ mod tests {
             "caller LoRA on transformer + conditioner must shift latents (max_diff={max_diff})"
         );
     }
+
+    #[test]
+    fn cosmos_transformer_and_conditioner_strict_prefixed_key_loading() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use strassen::v1::tensor::{DType, DimVec};
+
+        // 1. Canonical 28-layer CosmosTransformer3DModel manifest MUST match every expected
+        //    `transformer_blocks.{0..27}.*` key in `AnimaConfig::canonical().expected_tensors()`.
+        let canon_cfg = AnimaConfig::canonical();
+        let dit_manifest_loader = WeightLoader::manifest();
+        let dit_manifest = CosmosTransformer3DModel::load(&canon_cfg, &dit_manifest_loader)
+            .expect("canonical CosmosTransformer3DModel manifest")
+            .manifest;
+        let actual_dit_keys: BTreeSet<String> = dit_manifest
+            .weights
+            .iter()
+            .map(|w| w.key.clone())
+            .collect();
+        let expected_dit_keys: BTreeSet<String> = canon_cfg
+            .expected_tensors()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(actual_dit_keys.len(), 567);
+        assert_eq!(
+            actual_dit_keys, expected_dit_keys,
+            "CosmosTransformer3DModel loaded keys must match canonical anima.json 1-to-1"
+        );
+        assert!(
+            !actual_dit_keys.contains("norm1.linear_1.weight"),
+            "unprefixed block key must never appear"
+        );
+        assert!(actual_dit_keys.contains("transformer_blocks.0.norm1.linear_1.weight"));
+        assert!(actual_dit_keys.contains("transformer_blocks.27.norm3.linear_2.weight"));
+
+        // 2. Canonical 6-layer AnimaTextConditioner manifest MUST emit all 118 `blocks.{0..5}.*` keys.
+        let canon_cond_cfg = AnimaTextConditionerConfig::canonical();
+        let cond_manifest_loader = WeightLoader::manifest();
+        let cond_manifest = AnimaTextConditioner::load(canon_cond_cfg, &cond_manifest_loader)
+            .expect("canonical AnimaTextConditioner manifest")
+            .manifest;
+        let actual_cond_keys: BTreeSet<String> = cond_manifest
+            .weights
+            .iter()
+            .map(|w| w.key.clone())
+            .collect();
+        assert_eq!(actual_cond_keys.len(), 118);
+        assert!(actual_cond_keys.contains("embed.weight"));
+        assert!(actual_cond_keys.contains("blocks.0.self_attn.q_proj.weight"));
+        assert!(actual_cond_keys.contains("blocks.5.mlp.2.bias"));
+        assert!(actual_cond_keys.contains("out_proj.weight"));
+        assert!(actual_cond_keys.contains("norm.weight"));
+
+        // 3. Strict host-bytes-map load (NO synthetic fallback!) for BOTH `CosmosTransformer3DModel`
+        //    (`transformer_blocks.{i}.*`) and `AnimaTextConditioner` (`blocks.{i}.*`) + forward pass.
+        let engine = Engine::cpu(SmArch::Sm120);
+        let tiny_dit_cfg = AnimaConfig {
+            in_channels: 16,
+            out_channels: 16,
+            num_attention_heads: 2,
+            attention_head_dim: 12,
+            num_layers: 2,
+            mlp_ratio: 2.0,
+            text_embed_dim: 16,
+            adaln_lora_dim: 8,
+            patch_size: [1, 2, 2],
+            concat_padding_mask: true,
+            ..AnimaConfig::canonical()
+        };
+        let mut dit_map = BTreeMap::new();
+        for exp in tiny_dit_cfg.expected_tensors() {
+            let shape_usize: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
+            let dims = DimVec::from_slice(&shape_usize).unwrap();
+            let byte_len = dims.byte_len(DType::Bf16).unwrap();
+            dit_map.insert(exp.key, (vec![0u8; byte_len], dims, DType::Bf16));
+        }
+        let strict_dit_loader =
+            WeightLoader::from_host_bytes_on_engine(Arc::clone(&engine), dit_map)
+                .expect("strict dit host map");
+        let mut dit = CosmosTransformer3DModel::load(&tiny_dit_cfg, &strict_dit_loader)
+            .expect("strict CosmosTransformer3DModel load from transformer_blocks.{i}.* map");
+
+        let tiny_cond_cfg = AnimaTextConditionerConfig {
+            source_dim: 16,
+            target_dim: 16,
+            model_dim: 16,
+            num_layers: 2,
+            num_attention_heads: 2,
+            mlp_ratio: 2.0,
+            target_vocab_size: 32,
+            min_sequence_length: 8,
+            ..AnimaTextConditionerConfig::canonical()
+        };
+        let tiny_cond_manifest =
+            AnimaTextConditioner::load(tiny_cond_cfg.clone(), &WeightLoader::manifest())
+                .unwrap()
+                .manifest;
+        let mut cond_map = BTreeMap::new();
+        for w in &tiny_cond_manifest.weights {
+            let byte_len = w.shape.byte_len(DType::Bf16).unwrap();
+            cond_map.insert(w.key.clone(), (vec![0u8; byte_len], w.shape, DType::Bf16));
+        }
+        let strict_cond_loader =
+            WeightLoader::from_host_bytes_on_engine(Arc::clone(&engine), cond_map)
+                .expect("strict cond host map");
+        let cond = AnimaTextConditioner::load(tiny_cond_cfg, &strict_cond_loader)
+            .expect("strict AnimaTextConditioner load from blocks.{i}.* map");
+
+        let mut ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
+        let src_hs = ctx.from_host_bf16(&[0u8; 4 * 16 * 2], [1, 4, 16]).unwrap();
+        let cond_out = cond.forward(&ctx, &src_hs, &[1, 2, 3]).unwrap();
+        assert_eq!(cond_out.shape(), &[1, 8, 16]);
+        let lat = ctx.from_host_bf16(&[0u8; 16 * 4 * 4 * 2], [1, 16, 4, 4]).unwrap();
+        let rope = crate::build_cosmos_3d_rope(&ctx, &tiny_dit_cfg, 1, 4, 4).unwrap();
+        let vel = dit
+            .forward(&mut ctx, &lat, 0.5, &cond_out, &rope, None, None, false)
+            .unwrap();
+        assert_eq!(vel.shape(), &[1, 16, 4, 4]);
+    }
 }

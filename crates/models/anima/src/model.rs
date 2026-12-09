@@ -630,7 +630,7 @@ impl CosmosTransformer3DModel {
         let blocks = w.streamed_blocks(
             config.num_layers,
             |i| format!("transformer_blocks.{i}"),
-            |_i, g| CosmosTransformerBlock::load(g, config),
+            |i, g| CosmosTransformerBlock::load(&g.pp(format!("transformer_blocks.{i}")), config),
         )?;
         let manifest = w.finish_manifest();
         Ok(Self {

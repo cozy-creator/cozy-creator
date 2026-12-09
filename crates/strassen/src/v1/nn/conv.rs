@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::v1::ctx::StepCtx;
 use crate::v1::nn::ops::{cat, contiguous};
+#[cfg(feature = "cuda")]
+use crate::v1::nn::ops::{copy_into, to_dtype};
 use crate::v1::tensor::{DType, Layout, Tensor};
 use crate::v1::weights::{CausalPad3d, Conv2dConfig, Conv3dConfig, WeightTensor};
 use crate::{Error, Result};
@@ -1494,6 +1496,71 @@ impl Conv1d {
                     )?;
                 }
                 return out_4d.view([n, c_out, l_out]);
+            }
+            if self.config.dtype == DType::Bf16 {
+                // Grouped / dilated / asymmetric BF16 Conv1d (e.g. LatentResizer3D depthwise
+                // TemporalConv): cast to FP32 inside a scratch scope, run `conv1d_f32`, cast back.
+                let to_i32 = |v: usize, label: &str| -> Result<i32> {
+                    i32::try_from(v).map_err(|_| {
+                        Error::Config(format!(
+                            "CUDA BF16 Conv1d {:?} {label}={v} exceeds i32::MAX",
+                            self.weight.key
+                        ))
+                    })
+                };
+                let n_i = to_i32(n, "batch")?;
+                let cin_i = to_i32(c_in, "c_in")?;
+                let lin_i = to_i32(l_in, "l_in")?;
+                let cout_i = to_i32(c_out, "c_out")?;
+                let k_i = to_i32(self.config.kernel, "kernel")?;
+                let st_i = to_i32(self.config.stride, "stride")?;
+                let pl_i = to_i32(pad_left, "pad_left")?;
+                let pr_i = to_i32(pad_right, "pad_right")?;
+                let dil_i = to_i32(self.config.dilation, "dilation")?;
+                let grp_i = to_i32(self.config.groups, "groups")?;
+                let mode_i = self.config.pad_mode.to_c_code();
+                return ctx.scoped_out([n, c_out, l_out], DType::Bf16, |s, out| {
+                    if out.numel() == 0 {
+                        return Ok(());
+                    }
+                    let x_f32 = to_dtype(s, &contiguous(s, x)?, DType::F32)?;
+                    let w_f32 = if self.weight.dtype == DType::F32 {
+                        contiguous(s, self.weight.as_tensor())?
+                    } else {
+                        to_dtype(s, self.weight.as_tensor(), DType::F32)?
+                    };
+                    let b_f32 = match &self.bias {
+                        Some(b) if b.dtype == DType::F32 => Some(contiguous(s, b.as_tensor())?),
+                        Some(b) => Some(to_dtype(s, b.as_tensor(), DType::F32)?),
+                        None => None,
+                    };
+                    let y_f32 = s.alloc([n, c_out, l_out], DType::F32)?;
+                    let cuda = s.engine().cuda_inner()?;
+                    let bias_va = match &b_f32 {
+                        Some(bt) => Some(cuda.resolve_va(bt)?),
+                        None => None,
+                    };
+                    cuda.ops().conv1d_f32(
+                        cuda.resolve_va(&x_f32)?,
+                        cuda.resolve_va(&w_f32)?,
+                        bias_va,
+                        cuda.resolve_va(&y_f32)?,
+                        n_i,
+                        cin_i,
+                        lin_i,
+                        cout_i,
+                        k_i,
+                        st_i,
+                        pl_i,
+                        pr_i,
+                        dil_i,
+                        grp_i,
+                        mode_i,
+                        cuda.compute_stream(),
+                    )?;
+                    let y_bf16 = to_dtype(s, &y_f32, DType::Bf16)?;
+                    copy_into(s, &y_bf16, out)
+                });
             }
             return Err(Error::Unsupported(format!(
                 "CUDA Conv1d does not support dtype={} groups={} dilation={} pad_mode={:?} pad=({pad_left},{pad_right})",
