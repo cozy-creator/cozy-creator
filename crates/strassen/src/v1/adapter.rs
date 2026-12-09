@@ -21,8 +21,9 @@ use crate::{Error, Result};
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum QuantPreference {
-    /// SM-aware automatic selection (preserves `fp8.rowwise`/`svdq.nvfp4`, uses `int8.convrot`
-    /// on `sm_86`/`sm_89`/`sm_120`, and BF16 on `sm_90`/`sm_100`/`sm_103` when stored BF16).
+    /// SM-aware automatic selection (preserves `fp8.rowwise`/`svdq.nvfp4`/`nvfp4`, uses native
+    /// `int8.convrot` on `sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120`/`sm_121`, and falls
+    /// back to BF16 on `sm_103` B300 which lacks hardware INT8 Tensor Cores).
     #[default]
     Auto,
     ForceBf16,
@@ -142,7 +143,14 @@ impl QuantPolicy {
             QuantPreference::Auto => match stored_lane {
                 QuantLane::Fp8Rowwise | QuantLane::SvdqNvfp4 | QuantLane::Nvfp4 => stored_lane,
                 QuantLane::Int8ConvRot => match arch {
-                    SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 => QuantLane::Int8ConvRot,
+                    SmArch::Sm80
+                    | SmArch::Sm86
+                    | SmArch::Sm89
+                    | SmArch::Sm90
+                    | SmArch::Sm100
+                    | SmArch::Sm120
+                    | SmArch::Sm121 => QuantLane::Int8ConvRot,
+                    // B300 (sm_103) lacks hardware INT8 Tensor Cores; fall back safely to BF16.
                     _ => QuantLane::Bf16,
                 },
                 other => other,
@@ -1683,12 +1691,26 @@ mod tests {
             qp.resolve_lane("blocks.0.attn.to_q", QuantLane::Int8ConvRot, SmArch::Sm89),
             QuantLane::Bf16
         );
+        // Native INT8 ConvRot is enabled on every SM with hardware INT8 Tensor Cores
+        // (SM80..SM89/SM120/SM121 mma.sync, SM90 WGMMA, SM100 tcgen05).
+        for arch in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm90,
+            SmArch::Sm100,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ] {
+            assert_eq!(
+                qp.resolve_lane("blocks.1.attn.to_q", QuantLane::Int8ConvRot, arch),
+                QuantLane::Int8ConvRot,
+                "expected QuantPreference::Auto to preserve Int8ConvRot on {arch:?}"
+            );
+        }
+        // B300 (sm_103) lacks hardware INT8 Tensor Cores and must stay on BF16.
         assert_eq!(
-            qp.resolve_lane("blocks.1.attn.to_q", QuantLane::Int8ConvRot, SmArch::Sm89),
-            QuantLane::Int8ConvRot
-        );
-        assert_eq!(
-            qp.resolve_lane("blocks.1.attn.to_q", QuantLane::Int8ConvRot, SmArch::Sm90),
+            qp.resolve_lane("blocks.1.attn.to_q", QuantLane::Int8ConvRot, SmArch::Sm103),
             QuantLane::Bf16
         );
 
