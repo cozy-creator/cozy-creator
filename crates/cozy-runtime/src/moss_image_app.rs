@@ -412,10 +412,13 @@ pub(crate) fn build_moss_image_warm_key(
 }
 
 /// Resident GPU runner for `ModelFamily::MossImage` cached across warm invokes.
+///
+/// Field declaration order is safety-critical: `pipeline` (which owns the cached `StepGraph`,
+/// persistent `MossStepState`/`MossRefKvCache`, and `StepCtx`) drops BEFORE `engine`.
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmMossImageRunner {
-    engine: Arc<Engine>,
     pipeline: MossImagePipeline,
+    engine: Arc<Engine>,
 }
 
 /// Live CUDA GPU execution for `ModelFamily::MossImage`.
@@ -493,7 +496,7 @@ pub(crate) fn run_moss_image_real_gpu_pipeline<W: Write + Send>(
             // Leave `start_denoise_override` unset so each request's `StartFrame` `ReferenceMedia.weight`
             // supplies its exact `extras.denoise` without leaking across cached invocations.
             let pipeline = MossImagePipeline::new(Arc::clone(&engine), transformer, true).with_vae(vae);
-            WarmMossImageRunner { engine, pipeline }
+            WarmMossImageRunner { pipeline, engine }
         }
     };
 

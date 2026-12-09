@@ -492,11 +492,42 @@ fn encode_krea2_conditioning(
 
 /// Execute Krea 2 end-to-end against an already-constructed [`Krea2Pipeline`]
 /// (with wired [`krea_2::Krea2Vae`]). Works identically on both CPU and CUDA engines.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
     request_id: &str,
     engine: Arc<Engine>,
     pipeline: &mut Krea2Pipeline,
+    params: &GenerationParams,
+    extras: &Krea2RequestExtras,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+    execute_krea2_with_ctx(
+        request_id,
+        engine,
+        pipeline,
+        None,
+        params,
+        extras,
+        llm_cfg,
+        llm_cache,
+        cancel_flag,
+        writer,
+    )
+}
+
+/// Core Krea 2 execution helper supporting an optional caller-owned persistent denoising
+/// [`StepCtx`] (cached on `WarmKrea2Runner`) so captured `StepGraph`s replay across warm
+/// requests with matching geometry without VAE encode/decode ever resizing denoising scratch.
+#[allow(clippy::too_many_arguments)]
+fn execute_krea2_with_ctx<W: Write + Send>(
+    request_id: &str,
+    engine: Arc<Engine>,
+    pipeline: &mut Krea2Pipeline,
+    warm_denoise_ctx: Option<&mut StepCtx>,
     params: &GenerationParams,
     extras: &Krea2RequestExtras,
     llm_cfg: &LlmClientConfig,
@@ -531,28 +562,45 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
         None
     };
 
-    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
+    // Keep VAE encode/decode & input upload on a separate `vae_ctx` so VAE scratch growth
+    // never reallocates the warm denoising `StepCtx` scratch slab (preserving captured graphs!).
+    let vae_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?
         .with_quant_policy(QuantPolicy::auto())
         .with_attn_policy(AttentionPolicy::auto())
         .with_cancel(Arc::clone(&cancel_flag));
 
+    let mut local_denoise_ctx = if warm_denoise_ctx.is_none() {
+        Some(
+            StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
+                .with_quant_policy(QuantPolicy::auto())
+                .with_attn_policy(AttentionPolicy::auto())
+                .with_cancel(Arc::clone(&cancel_flag)),
+        )
+    } else {
+        None
+    };
+    let denoise_ctx: &mut StepCtx = match warm_denoise_ctx {
+        Some(c) => c,
+        None => local_denoise_ctx.as_mut().expect("created above"),
+    };
+
     // Upload `[1, S_txt, text_num_layers, text_dim]` BF16 tensors (exact row-major match with
     // concatenated `[S_txt, text_num_layers * text_dim]`).
     let pos_t = {
-        let mut t = ctx.alloc_persistent(
+        let mut t = vae_ctx.alloc_persistent(
             [1, pos_hs.seq_len, cfg.text_num_layers, cfg.text_dim],
             DType::Bf16,
         )?;
-        ctx.upload_bf16_into(&mut t, &pos_hs.hidden_states_bf16)?;
+        vae_ctx.upload_bf16_into(&mut t, &pos_hs.hidden_states_bf16)?;
         t
     };
     let neg_t = match neg_hs {
         Some(ref hs) => {
-            let mut t = ctx.alloc_persistent(
+            let mut t = vae_ctx.alloc_persistent(
                 [1, hs.seq_len, cfg.text_num_layers, cfg.text_dim],
                 DType::Bf16,
             )?;
-            ctx.upload_bf16_into(&mut t, &hs.hidden_states_bf16)?;
+            vae_ctx.upload_bf16_into(&mut t, &hs.hidden_states_bf16)?;
             Some(t)
         }
         None => None,
@@ -578,7 +626,7 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
     let mut peak_vram_bytes = 0u64;
 
     let encoded_cond =
-        encode_krea2_conditioning(&ctx, pipeline, extras, params.width, params.height, stride)?;
+        encode_krea2_conditioning(&vae_ctx, pipeline, extras, params.width, params.height, stride)?;
 
     let cond = Krea2ForwardConditioning {
         mode: extras.control_mode,
@@ -600,20 +648,19 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
             .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
             .collect();
         let mut init_latents =
-            ctx.alloc_persistent([1, img_tokens, cfg.in_channels], DType::Bf16)?;
-        ctx.upload_bf16_into(&mut init_latents, &noise_bf16)?;
+            vae_ctx.alloc_persistent([1, img_tokens, cfg.in_channels], DType::Bf16)?;
+        vae_ctx.upload_bf16_into(&mut init_latents, &noise_bf16)?;
 
         let mut last_step_at = Instant::now();
         let mut io_err: Option<std::io::Error> = None;
         let strip_cfg = qwen_image_2::vae::RowStripConfig::default();
-        let gen_res = pipeline.generate(
-            &mut ctx,
+        let denoise_res = pipeline.denoise(
+            denoise_ctx,
             &init_latents,
             &pos_t,
             neg_t.as_ref(),
             &krea_params,
             &cond,
-            Some(&strip_cfg),
             |step_idx, _total, _sigma| {
                 if io_err.is_some() || cancel_flag.load(Ordering::Acquire) {
                     return;
@@ -641,18 +688,26 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
         if cancel_flag.load(Ordering::Acquire) {
             return Ok((Vec::new(), true, peak_vram_bytes));
         }
-        let out = gen_res?;
+        let denoise_out = denoise_res?;
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);
         }
 
         let decode_t0 = Instant::now();
-        let decoded = out.image.ok_or_else(|| {
-            Error::Config(
+        if pipeline.vae.is_none() {
+            return Err(Error::Config(
                 "Krea2Pipeline returned no decoded image (missing AutoencoderKLQwenImage VAE)"
                     .into(),
-            )
-        })?;
+            ));
+        }
+        vae_ctx.begin_step();
+        let decoded = pipeline.decode_latents_image(
+            &vae_ctx,
+            &denoise_out.latents,
+            krea_params.width,
+            krea_params.height,
+            Some(&strip_cfg),
+        )?;
         let encoded = match decoded.format {
             qwen_image_2::PixelFormat::Rgb8 => encode_rgb_with_format(
                 &decoded.data,
@@ -708,10 +763,14 @@ pub(crate) fn build_krea2_warm_key(
 }
 
 /// Resident GPU runner for `ModelFamily::Krea2` cached across warm invokes.
+///
+/// Field declaration order is safety-critical: `pipeline` (which owns the cached `StepGraph`
+/// and persistent staging buffers) MUST drop before `denoise_ctx` (scratch arena) and `engine`.
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmKrea2Runner {
-    engine: Arc<Engine>,
     pipeline: Krea2Pipeline,
+    denoise_ctx: StepCtx,
+    engine: Arc<Engine>,
 }
 
 /// Live CUDA GPU execution for `ModelFamily::Krea2`.
@@ -800,14 +859,26 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
                 .map_err(|e| Error::Weights(format!("Krea 2 VAE load failed: {e}")))?;
 
             let pipeline = Krea2Pipeline::new(transformer, Some(vae));
-            WarmKrea2Runner { engine, pipeline }
+            let denoise_ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
+                .with_quant_policy(QuantPolicy::auto())
+                .with_attn_policy(AttentionPolicy::auto());
+            WarmKrea2Runner {
+                pipeline,
+                denoise_ctx,
+                engine,
+            }
         }
     };
 
-    let res = execute_krea2_with_pipeline(
+    // Rebind the per-request cancellation token while preserving the exact same `ScratchArena`
+    // (`arena_id` + scratch VA) so cached `StepGraph`s replay on Step 0 of warm requests!
+    warm.denoise_ctx = warm.denoise_ctx.with_cancel(Arc::clone(&cancel_flag));
+
+    let res = execute_krea2_with_ctx(
         request_id,
         Arc::clone(&warm.engine),
         &mut warm.pipeline,
+        Some(&mut warm.denoise_ctx),
         params,
         extras,
         llm_cfg,

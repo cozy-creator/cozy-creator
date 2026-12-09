@@ -494,3 +494,281 @@ fn caption_parsing_upsampler_clean_edit_formatting_and_text_render() {
     assert!(strip.data.contains(&0)); // black ink present
     assert!(strip.data.contains(&255)); // white background present
 }
+
+#[test]
+fn fibo2_gpu_euler_step_graph_lifecycle_geometry_invalidation_and_cfg_parity() {
+    use strassen::v1::graph::StepGraph;
+    use strassen::v1::tensor::DType;
+    use strassen_components::rope::{persist_rope, persist_tensor};
+
+    use crate::config::fibo2_sigmas_with_terminal;
+    use crate::model::{build_fibo2_image_rope, build_fibo2_joint_rope};
+    use crate::pipeline::fibo2_gpu_cfg_euler_step_f32;
+
+    let cfg = tiny_fibo2_config();
+    let engine = Engine::cpu(SmArch::Sm90);
+
+    // 1. Direct parity check: `fibo2_gpu_cfg_euler_step_f32` vs host FP32 CFG + Euler formula.
+    {
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+        ctx.begin_step();
+        let x0: Vec<f32> = (0..32).map(|i| (i as f32) * 0.07 - 0.5).collect();
+        let vc_raw: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.19).sin() * 0.4).collect();
+        let vu_raw: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.23).cos() * 0.3).collect();
+        let mut lat_gpu = persist_tensor(&ctx, &ctx.from_host_f32(&x0, [1, 2, 16]).unwrap()).unwrap();
+        let pc = ctx.from_host_f32_as_bf16(&vc_raw, [1, 2, 16]).unwrap();
+        let pu = ctx.from_host_f32_as_bf16(&vu_raw, [1, 2, 16]).unwrap();
+        let pc_f32 = ctx.to_host_f32(&pc).unwrap();
+        let pu_f32 = ctx.to_host_f32(&pu).unwrap();
+
+        let guidance = 5.0_f32;
+        let dt = -0.25_f32;
+        fibo2_gpu_cfg_euler_step_f32(&ctx, &mut lat_gpu, &pc, Some(&pu), guidance, dt).unwrap();
+        let got = ctx.to_host_f32(&lat_gpu).unwrap();
+
+        let mut expected = x0.clone();
+        for i in 0..expected.len() {
+            let v = pu_f32[i] + guidance * (pc_f32[i] - pu_f32[i]);
+            expected[i] += dt * v;
+        }
+        let max_diff = got
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "fibo2_gpu_cfg_euler_step_f32 diverged from host FP32 CFG Euler: max_diff={max_diff}"
+        );
+    }
+
+    // 2. End-to-end CFG denoising parity: Fibo2Pipeline (single-pass CFG + on-device FP32 Euler)
+    //    vs manual sequential 2-pass `forward_tokens` + host FP32 Euler.
+    let loader_a = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 77);
+    let mut manual_tf = BriaFibo2Transformer2DModel::load(&cfg, &loader_a).unwrap();
+    let loader_b = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 77);
+    let pipe_tf = BriaFibo2Transformer2DModel::load(&cfg, &loader_b).unwrap();
+    let mut pipe = Fibo2Pipeline::new(Arc::clone(&engine), pipe_tf);
+
+    let patch_c = cfg.patch_channels();
+    let init_noise: Vec<f32> = (0..(4 * patch_c))
+        .map(|i| ((i as f32) * 0.17).sin() * 0.4)
+        .collect();
+    let cond = Fibo2DenoiseConditioning {
+        prompt: make_bundles(6, 24, 1.5),
+        base: Some(make_bundles(5, 24, 9.0)),
+        negative: Some(make_bundles(4, 24, 21.0)),
+        context_latents: Vec::new(),
+    };
+    let params = Fibo2GenerateParams {
+        width: 2 * FIBO2_PIXEL_STRIDE,
+        height: 2 * FIBO2_PIXEL_STRIDE,
+        steps: 3,
+        guidance_scale: 5.0,
+        seed: 13,
+        text_images_max_noise_level: 0.9,
+    };
+
+    let pipe_out = pipe
+        .denoise(&params, &cond, init_noise.clone(), |_, _| {}, || false)
+        .unwrap();
+
+    // Reference: manual sequential 2-pass `forward_tokens` + host FP32 Euler.
+    let mut ref_latents = init_noise.clone();
+    {
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
+        let prompt_pre = manual_tf
+            .precompute_text(&ctx, &cond.prompt.upload(&ctx).unwrap())
+            .unwrap();
+        let base_pre = manual_tf
+            .precompute_text(&ctx, &cond.base.as_ref().unwrap().upload(&ctx).unwrap())
+            .unwrap();
+        let neg_pre = manual_tf
+            .precompute_text(&ctx, &cond.negative.as_ref().unwrap().upload(&ctx).unwrap())
+            .unwrap();
+        let img_rope = persist_rope(
+            &ctx,
+            &build_fibo2_image_rope(&ctx, &cfg, 2, 2, &[]).unwrap(),
+        )
+        .unwrap();
+        let prompt_rope = persist_rope(
+            &ctx,
+            &build_fibo2_joint_rope(&ctx, &cfg, prompt_pre.num_gist_tokens, 2, 2, &[]).unwrap(),
+        )
+        .unwrap();
+        let base_rope = persist_rope(
+            &ctx,
+            &build_fibo2_joint_rope(&ctx, &cfg, base_pre.num_gist_tokens, 2, 2, &[]).unwrap(),
+        )
+        .unwrap();
+        let neg_rope = persist_rope(
+            &ctx,
+            &build_fibo2_joint_rope(&ctx, &cfg, neg_pre.num_gist_tokens, 2, 2, &[]).unwrap(),
+        )
+        .unwrap();
+        let sigmas = fibo2_sigmas_with_terminal(params.steps, 4);
+        for step_idx in 0..params.steps {
+            let sigma = sigmas[step_idx];
+            let dt = (sigmas[step_idx + 1] - sigma) as f32;
+            let use_base = sigma > params.text_images_max_noise_level;
+            let (at, ar) = if use_base {
+                (&base_pre, &base_rope)
+            } else {
+                (&prompt_pre, &prompt_rope)
+            };
+            ctx.begin_step();
+            let h_c = ctx.from_host_f32_as_bf16(&ref_latents, [1, 4, patch_c]).unwrap();
+            let vc_t = manual_tf
+                .forward_tokens(&mut ctx, &h_c, &[], &[sigma as f32], at, &img_rope, ar, step_idx, params.steps)
+                .unwrap();
+            let mut vel = ctx.to_host_f32(&vc_t).unwrap();
+            ctx.begin_step();
+            let h_u = ctx.from_host_f32_as_bf16(&ref_latents, [1, 4, patch_c]).unwrap();
+            let vu_t = manual_tf
+                .forward_tokens(&mut ctx, &h_u, &[], &[sigma as f32], &neg_pre, &img_rope, &neg_rope, step_idx, params.steps)
+                .unwrap();
+            let vu = ctx.to_host_f32(&vu_t).unwrap();
+            for (c, u) in vel.iter_mut().zip(vu.iter()) {
+                *c = *u + params.guidance_scale * (*c - *u);
+            }
+            for (x, v) in ref_latents.iter_mut().zip(vel.iter()) {
+                *x += dt * *v;
+            }
+        }
+    }
+    let parity_diff = pipe_out
+        .latents_f32
+        .iter()
+        .zip(ref_latents.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        parity_diff < 1e-5,
+        "Fibo2Pipeline single-pass CFG + GPU Euler diverged from 2-pass host FP32 ref: max_diff={parity_diff}"
+    );
+
+    // 3. Warm cache hit on repeated matching-geometry `denoise()`, and miss on geometry change.
+    let cond_no_base = Fibo2DenoiseConditioning {
+        prompt: make_bundles(6, 24, 1.5),
+        base: None,
+        negative: Some(make_bundles(4, 24, 21.0)),
+        context_latents: Vec::new(),
+    };
+    let _ = pipe
+        .denoise(&params, &cond_no_base, init_noise.clone(), |_, _| {}, || false)
+        .unwrap();
+    let hits_before = pipe.graph_cache_hits();
+    let misses_before = pipe.graph_cache_misses();
+
+    // Repeat with identical geometry (different prompt content / seed) -> MUST hit warm cache!
+    let cond_same_geom = Fibo2DenoiseConditioning {
+        prompt: make_bundles(6, 24, 99.0),
+        base: None,
+        negative: Some(make_bundles(4, 24, 42.0)),
+        context_latents: Vec::new(),
+    };
+    let _ = pipe
+        .denoise(&params, &cond_same_geom, init_noise.clone(), |_, _| {}, || false)
+        .unwrap();
+    assert_eq!(pipe.graph_cache_hits(), hits_before + 1);
+    assert_eq!(pipe.graph_cache_misses(), misses_before);
+
+    // Change text_len (6 -> 8) -> MUST miss & rebuild cleanly!
+    let cond_diff_txt = Fibo2DenoiseConditioning {
+        prompt: make_bundles(8, 24, 99.0),
+        base: None,
+        negative: Some(make_bundles(4, 24, 42.0)),
+        context_latents: Vec::new(),
+    };
+    let _ = pipe
+        .denoise(&params, &cond_diff_txt, init_noise, |_, _| {}, || false)
+        .unwrap();
+    assert_eq!(pipe.graph_cache_hits(), hits_before + 1);
+    assert_eq!(pipe.graph_cache_misses(), misses_before + 1);
+
+    // 4. Direct StepGraph warmup -> capture -> replay -> geometry-change invalidation across
+    //    BOTH `noise_refiner` (phase 0) and `layers` (phase 1, offset=2) on ONE shared StepGraph!
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+    let total_blocks = (cfg.n_refiner_layers + cfg.n_layers) as u64;
+    let prompt_6 = manual_tf
+        .precompute_text(&ctx, &make_bundles(6, 24, 1.0).upload(&ctx).unwrap())
+        .unwrap();
+    let prompt_8 = manual_tf
+        .precompute_text(&ctx, &make_bundles(8, 24, 2.0).upload(&ctx).unwrap())
+        .unwrap();
+    let neg_4 = manual_tf
+        .precompute_text(&ctx, &make_bundles(4, 24, 3.0).upload(&ctx).unwrap())
+        .unwrap();
+    let img_rope = persist_rope(&ctx, &build_fibo2_image_rope(&ctx, &cfg, 2, 2, &[]).unwrap()).unwrap();
+    let rope_6 = persist_rope(
+        &ctx,
+        &build_fibo2_joint_rope(&ctx, &cfg, prompt_6.num_gist_tokens, 2, 2, &[]).unwrap(),
+    )
+    .unwrap();
+    let rope_8 = persist_rope(
+        &ctx,
+        &build_fibo2_joint_rope(&ctx, &cfg, prompt_8.num_gist_tokens, 2, 2, &[]).unwrap(),
+    )
+    .unwrap();
+    let rope_neg = persist_rope(
+        &ctx,
+        &build_fibo2_joint_rope(&ctx, &cfg, neg_4.num_gist_tokens, 2, 2, &[]).unwrap(),
+    )
+    .unwrap();
+    let zero_shift = persist_tensor(
+        &ctx,
+        &ctx.from_host_f32_as_bf16(&vec![0.0_f32; cfg.dim], [1, cfg.dim]).unwrap(),
+    )
+    .unwrap();
+    let hidden = persist_tensor(
+        &ctx,
+        &ctx.from_host_f32_as_bf16(&vec![0.1_f32; 4 * patch_c], [1, 4, patch_c]).unwrap(),
+    )
+    .unwrap();
+    let mut v_c = ctx.alloc_persistent([1, 4, patch_c], DType::Bf16).unwrap();
+    let mut v_u = ctx.alloc_persistent([1, 4, patch_c], DType::Bf16).unwrap();
+    let mut graph = StepGraph::new(true);
+
+    // Step 0: Warmup all 8 blocks (2 refiner + 6 layers) with zero slot collision!
+    ctx.begin_step();
+    manual_tf
+        .forward_tokens_cfg_into(
+            &mut ctx, &hidden, &[], &[0.9], &prompt_6, Some(&neg_4), &img_rope, &rope_6,
+            Some(&rope_neg), &zero_shift, 0, 3, Some(&mut graph), &mut v_c, Some(&mut v_u),
+        )
+        .unwrap();
+    assert_eq!(graph.stats().warmups, total_blocks);
+    assert_eq!(graph.stats().captures, 0);
+    assert_eq!(graph.stats().replays, 0);
+
+    // Step 1: Capture all 8 blocks!
+    ctx.begin_step();
+    manual_tf
+        .forward_tokens_cfg_into(
+            &mut ctx, &hidden, &[], &[0.5], &prompt_6, Some(&neg_4), &img_rope, &rope_6,
+            Some(&rope_neg), &zero_shift, 1, 3, Some(&mut graph), &mut v_c, Some(&mut v_u),
+        )
+        .unwrap();
+    assert_eq!(graph.stats().captures, total_blocks);
+
+    // Step 2: Replay all 8 blocks!
+    ctx.begin_step();
+    manual_tf
+        .forward_tokens_cfg_into(
+            &mut ctx, &hidden, &[], &[0.2], &prompt_6, Some(&neg_4), &img_rope, &rope_6,
+            Some(&rope_neg), &zero_shift, 2, 3, Some(&mut graph), &mut v_c, Some(&mut v_u),
+        )
+        .unwrap();
+    assert_eq!(graph.stats().replays, total_blocks);
+
+    // Step 3: Change text_len (6 -> 8) -> invalidates all 8 blocks cleanly!
+    ctx.begin_step();
+    manual_tf
+        .forward_tokens_cfg_into(
+            &mut ctx, &hidden, &[], &[0.2], &prompt_8, Some(&neg_4), &img_rope, &rope_8,
+            Some(&rope_neg), &zero_shift, 0, 3, Some(&mut graph), &mut v_c, Some(&mut v_u),
+        )
+        .unwrap();
+    assert_eq!(graph.stats().invalidations, total_blocks);
+    assert_eq!(graph.stats().warmups, 2 * total_blocks);
+}

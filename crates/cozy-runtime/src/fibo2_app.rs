@@ -728,10 +728,13 @@ pub(crate) fn build_fibo2_warm_key(
 }
 
 /// Resident GPU runner for `ModelFamily::Fibo2` cached across warm invokes on `LoadedConstruction`.
+///
+/// Field declaration order is safety-critical: `pipeline` (which owns the cached `StepGraph`,
+/// persistent FP32 latents/staging buffers, and `StepCtx`) drops BEFORE `engine`.
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmFibo2Runner {
-    engine: Arc<Engine>,
     pipeline: Fibo2Pipeline,
+    engine: Arc<Engine>,
 }
 
 /// Live CUDA GPU execution for `ModelFamily::Fibo2` backed by unified [`ConstructionWarmCache`].
@@ -818,7 +821,7 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
             if let Some(lora_set) = load_fibo2_lora_set(lora_slots)? {
                 pipeline = pipeline.with_loras(lora_set);
             }
-            WarmFibo2Runner { engine, pipeline }
+            WarmFibo2Runner { pipeline, engine }
         }
     };
 

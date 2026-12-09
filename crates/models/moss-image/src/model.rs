@@ -32,10 +32,11 @@ use strassen::nn::{
     self, AttnSpec, Attention, KvCacheOp, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
 };
 use strassen::scheduler::MossSnappedSchedule;
-use strassen::v1::adapter::{LoraAdapter, LoraSet};
-use strassen::v1::graph::{StepGraph, geometry_hash};
+use strassen::v1::adapter::{AttentionPolicy, LoraAdapter, LoraSet, QuantPolicy};
+use strassen::v1::graph::{GraphStats, StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, StorageRef, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
+use strassen_components::rope::persist_rope;
 
 use crate::config::{MossImageConfig, MossImageModel};
 use crate::{MOSS_MAX_REFERENCES, MOSS_MAX_TEXT_TOKENS, MOSS_PATCH_PX};
@@ -123,6 +124,47 @@ pub fn moss_cfg_geometry_hash(
     dims.push(sorted.len());
     dims.extend(sorted);
     geometry_hash(&dims)
+}
+
+/// Deterministic fingerprint of active runtime `LoraSet` adapters for `StepGraph` invalidation.
+fn lora_set_fingerprint(loras: &LoraSet) -> usize {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET_BASIS;
+    let adapters = loras.adapters();
+    for b in (adapters.len() as u64).to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    for ad in adapters {
+        for &b in ad.name.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        for b in ad.strength.to_bits().to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        for b in (ad.len() as u64).to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+    }
+    h as usize
+}
+
+/// Mix `StepCtx` scratch arena identity and active `LoraSet` into a MOSS geometry hash so
+/// cached `StepGraph`s never alias across arenas or LoRA sets.
+fn moss_effective_geometry_hash(base_geom: u64, ctx: &StepCtx) -> u64 {
+    let arena_id = ctx.scratch().arena_id();
+    geometry_hash(&[
+        (base_geom & 0xffff_ffff) as usize,
+        (base_geom >> 32) as usize,
+        (arena_id & 0xffff_ffff) as usize,
+        (arena_id >> 32) as usize,
+        ctx.loras().len(),
+        lora_set_fingerprint(ctx.loras()),
+    ])
 }
 
 // ============================================================================
@@ -432,6 +474,137 @@ impl MossDiTBlock {
             nn::gate_residual_in_place(s, hidden, &mlp, Some(&m[5]))
         })
     }
+
+    /// Execute one non-skipped CFG DiT block in-place over packed `[s_cond + s_uncond, dim]`
+    /// (`[cond_tokens; uncond_tokens]`) using batched `M = s_cond + s_uncond` GEMMs, norms,
+    /// SiTU FFN, and gated residuals — and full `B = 2` batched QK-RMSNorm + 4D RoPE +
+    /// FlashAttention whenever `same_seq_and_rope && s_cond == s_uncond` (falling back to
+    /// zero-copy split SDPA when `cond_txt_tokens != uncond_txt_tokens` for exact zero-padding
+    /// numerical parity!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_cfg_batched(
+        &self,
+        ctx: &StepCtx,
+        joint_packed: &mut Tensor,
+        s_cond: usize,
+        s_uncond: usize,
+        modulation: &Tensor,
+        rope_cond: &RopeTable,
+        rope_uncond: &RopeTable,
+        same_seq_and_rope: bool,
+        ref_kv_layer: Option<(&Tensor, &Tensor)>,
+        layer_idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> strassen::Result<()> {
+        let total_seq = s_cond + s_uncond;
+        let d = self.dim;
+        let (h, hd) = (self.attn.heads, self.attn.head_dim);
+        let m = modulation.chunk(6, 1)?;
+
+        // 1. Batched attention sub-block (`M = s_cond + s_uncond` for Q/K/V/O; `B = 2` SDPA when equal length).
+        ctx.scope(|s| {
+            let attn_out = s.scoped_out([total_seq, d], joint_packed.dtype(), |in_s, out| {
+                let norm_a = self.norm1.forward_adaln(in_s, joint_packed, &m[0], &m[1])?;
+                let q_all = self.proj_q.forward(in_s, &norm_a)?;
+                let k_all = self.proj_k.forward(in_s, &norm_a)?;
+                let v_all = self.proj_v.forward(in_s, &norm_a)?;
+
+                if same_seq_and_rope && s_cond == s_uncond {
+                    let mut q = q_all.view([2, s_cond, h, hd])?;
+                    let mut k = k_all.view([2, s_cond, h, hd])?;
+                    let v = v_all.view([2, s_cond, h, hd])?;
+                    rope_cond.apply_qk_in_place(
+                        in_s,
+                        &mut q,
+                        &mut k,
+                        Some(&self.q_norm),
+                        Some(&self.k_norm),
+                    )?;
+                    let mut spec = AttnSpec::new()
+                        .with_layer(layer_idx)
+                        .with_step(step_idx)
+                        .with_total_steps(total_steps);
+                    let kv_rep = match ref_kv_layer {
+                        Some((kp, vp)) => Some((
+                            nn::cat(in_s, &[kp, kp], 0)?,
+                            nn::cat(in_s, &[vp, vp], 0)?,
+                        )),
+                        None => None,
+                    };
+                    if let Some((ref kr, ref vr)) = kv_rep {
+                        spec = spec.with_kv_cache(KvCacheOp::StaticPrefix {
+                            k_prefix: kr,
+                            v_prefix: vr,
+                        });
+                    }
+                    let mut out_4d = out.view([2, s_cond, h, hd])?;
+                    self.attn.forward_into(in_s, &q, &k, &v, spec, &mut out_4d)
+                } else {
+                    // Batched Q/K/V GEMMs + exact per-branch RoPE & SDPA (zero padding error).
+                    let mut q_c = q_all.narrow(0, 0, s_cond)?.view([1, s_cond, h, hd])?;
+                    let mut k_c = k_all.narrow(0, 0, s_cond)?.view([1, s_cond, h, hd])?;
+                    let v_c = v_all.narrow(0, 0, s_cond)?.view([1, s_cond, h, hd])?;
+                    rope_cond.apply_qk_in_place(
+                        in_s,
+                        &mut q_c,
+                        &mut k_c,
+                        Some(&self.q_norm),
+                        Some(&self.k_norm),
+                    )?;
+                    let mut spec_c = AttnSpec::new()
+                        .with_layer(layer_idx)
+                        .with_step(step_idx)
+                        .with_total_steps(total_steps);
+                    if let Some((kp, vp)) = ref_kv_layer {
+                        spec_c = spec_c.with_kv_cache(KvCacheOp::StaticPrefix {
+                            k_prefix: kp,
+                            v_prefix: vp,
+                        });
+                    }
+                    let mut out_c = out.narrow(0, 0, s_cond)?.view([1, s_cond, h, hd])?;
+                    self.attn
+                        .forward_into(in_s, &q_c, &k_c, &v_c, spec_c, &mut out_c)?;
+
+                    let mut q_u = q_all.narrow(0, s_cond, s_uncond)?.view([1, s_uncond, h, hd])?;
+                    let mut k_u = k_all.narrow(0, s_cond, s_uncond)?.view([1, s_uncond, h, hd])?;
+                    let v_u = v_all.narrow(0, s_cond, s_uncond)?.view([1, s_uncond, h, hd])?;
+                    rope_uncond.apply_qk_in_place(
+                        in_s,
+                        &mut q_u,
+                        &mut k_u,
+                        Some(&self.q_norm),
+                        Some(&self.k_norm),
+                    )?;
+                    let mut spec_u = AttnSpec::new()
+                        .with_layer(layer_idx)
+                        .with_step(step_idx)
+                        .with_total_steps(total_steps);
+                    if let Some((kp, vp)) = ref_kv_layer {
+                        spec_u = spec_u.with_kv_cache(KvCacheOp::StaticPrefix {
+                            k_prefix: kp,
+                            v_prefix: vp,
+                        });
+                    }
+                    let mut out_u = out.narrow(0, s_cond, s_uncond)?.view([1, s_uncond, h, hd])?;
+                    self.attn
+                        .forward_into(in_s, &q_u, &k_u, &v_u, spec_u, &mut out_u)
+                }
+            })?;
+            let o = self.proj_o.forward(s, &attn_out)?;
+            nn::gate_residual_in_place(s, joint_packed, &o, Some(&m[2]))
+        })?;
+
+        // 2. Batched FFN sub-block (`M = s_cond + s_uncond`, fused `LinearPrologue::SiTU`).
+        ctx.scope(|s| {
+            let norm_f = self.norm2.forward_adaln(s, joint_packed, &m[3], &m[4])?;
+            let up_gate = self.ffn_up_gate.forward(s, &norm_f)?;
+            let mlp = self
+                .ffn_down
+                .forward_with_prologue(s, &up_gate, LinearPrologue::SiTU)?;
+            nn::gate_residual_in_place(s, joint_packed, &mlp, Some(&m[5]))
+        })
+    }
 }
 
 /// Precomputed per-layer reference image K/V cache computed once at `t = 0` across all 42 layers
@@ -502,6 +675,9 @@ pub struct MossStepState {
     pub text_hidden_uncond: Option<Tensor>,
     /// Optional fixed-VA unconditional joint stream `[img_tokens + uncond_txt_tokens, dim]`.
     pub joint_hidden_uncond: Option<Tensor>,
+    /// Optional fixed-VA packed CFG joint stream `[2*img_tokens + cond_txt_tokens + uncond_txt_tokens, dim]`
+    /// enabling `B = 2` batched execution on non-skipped CFG blocks (`!= UNCOND_SKIP`).
+    pub joint_hidden_cfg_packed: Option<Tensor>,
     pub rope_uncond: Option<RopeTable>,
     pub img_tokens: usize,
     pub cond_txt_tokens: usize,
@@ -538,36 +714,45 @@ impl MossStepState {
             )));
         }
 
-        let (text_hidden_uncond, joint_hidden_uncond, pred_uncond, uncond_len) =
-            match (uncond_txt_tokens, &rope_uncond) {
-                (Some(ut), Some(ru)) => {
-                    if ut == 0 {
-                        return Err(strassen::Error::Config(
-                            "MossStepState::allocate requires uncond_txt_tokens > 0 when CFG is enabled"
-                                .into(),
-                        ));
-                    }
-                    if ru.seq_len() < img_tokens + ut {
-                        return Err(strassen::Error::Config(format!(
-                            "MossStepState rope_uncond len {} < img_tokens ({img_tokens}) + uncond_txt_tokens ({ut})",
-                            ru.seq_len()
-                        )));
-                    }
-                    (
-                        Some(ctx.alloc_persistent([ut, cfg.dim], DType::Bf16)?),
-                        Some(ctx.alloc_persistent([img_tokens + ut, cfg.dim], DType::Bf16)?),
-                        Some(ctx.alloc_persistent([img_tokens, cfg.latent_channels], DType::Bf16)?),
-                        ut,
-                    )
-                }
-                (None, None) => (None, None, None, 0),
-                _ => {
+        let (
+            text_hidden_uncond,
+            joint_hidden_uncond,
+            joint_hidden_cfg_packed,
+            pred_uncond,
+            uncond_len,
+        ) = match (uncond_txt_tokens, &rope_uncond) {
+            (Some(ut), Some(ru)) => {
+                if ut == 0 {
                     return Err(strassen::Error::Config(
-                        "MossStepState::allocate requires uncond_txt_tokens and rope_uncond to both be Some or both None"
+                        "MossStepState::allocate requires uncond_txt_tokens > 0 when CFG is enabled"
                             .into(),
                     ));
                 }
-            };
+                if ru.seq_len() < img_tokens + ut {
+                    return Err(strassen::Error::Config(format!(
+                        "MossStepState rope_uncond len {} < img_tokens ({img_tokens}) + uncond_txt_tokens ({ut})",
+                        ru.seq_len()
+                    )));
+                }
+                (
+                    Some(ctx.alloc_persistent([ut, cfg.dim], DType::Bf16)?),
+                    Some(ctx.alloc_persistent([img_tokens + ut, cfg.dim], DType::Bf16)?),
+                    Some(ctx.alloc_persistent(
+                        [2 * img_tokens + cond_txt_tokens + ut, cfg.dim],
+                        DType::Bf16,
+                    )?),
+                    Some(ctx.alloc_persistent([img_tokens, cfg.latent_channels], DType::Bf16)?),
+                    ut,
+                )
+            }
+            (None, None) => (None, None, None, None, 0),
+            _ => {
+                return Err(strassen::Error::Config(
+                    "MossStepState::allocate requires uncond_txt_tokens and rope_uncond to both be Some or both None"
+                        .into(),
+                ));
+            }
+        };
 
         Ok(Self {
             latent_x: ctx.alloc_persistent([img_tokens, cfg.latent_channels], DType::Bf16)?,
@@ -582,6 +767,7 @@ impl MossStepState {
             rope_cond,
             text_hidden_uncond,
             joint_hidden_uncond,
+            joint_hidden_cfg_packed,
             rope_uncond,
             img_tokens,
             cond_txt_tokens,
@@ -593,6 +779,7 @@ impl MossStepState {
     pub fn has_cfg(&self) -> bool {
         self.text_hidden_uncond.is_some()
             && self.joint_hidden_uncond.is_some()
+            && self.joint_hidden_cfg_packed.is_some()
             && self.rope_uncond.is_some()
             && self.pred_uncond.is_some()
     }
@@ -704,6 +891,31 @@ impl MOSSImageTransformer {
             )));
         }
         let ref_tokens = ref_latents.dim(0)?;
+        let mut cache = MossRefKvCache::allocate(ctx, &self.config, ref_tokens)?;
+        self.precompute_ref_kv_into(ctx, ref_latents, ref_rope, &mut cache, graphs)?;
+        Ok(cache)
+    }
+
+    /// Precompute per-layer reference image K/V cache at `t = 0.0` directly into an existing
+    /// fixed-VA [`MossRefKvCache`] (so warm edit/control/upscale requests keep cached `StepGraph`
+    /// VAs invariant!).
+    pub fn precompute_ref_kv_into(
+        &mut self,
+        ctx: &mut StepCtx,
+        ref_latents: &Tensor,
+        ref_rope: &RopeTable,
+        cache: &mut MossRefKvCache,
+        graphs: Option<&mut StepGraph>,
+    ) -> strassen::Result<()> {
+        ref_latents.validate_live()?;
+        if ref_latents.ndim() != 2 || ref_latents.dim(1)? != self.config.latent_channels {
+            return Err(strassen::Error::Config(format!(
+                "precompute_ref_kv expects [ref_tokens, {}], got {:?}",
+                self.config.latent_channels,
+                ref_latents.shape()
+            )));
+        }
+        let ref_tokens = ref_latents.dim(0)?;
         if ref_tokens == 0 {
             return Err(strassen::Error::Config(
                 "precompute_ref_kv requires ref_tokens > 0".into(),
@@ -715,15 +927,20 @@ impl MOSSImageTransformer {
                 ref_rope.seq_len()
             )));
         }
-
-        let mut cache = MossRefKvCache::allocate(ctx, &self.config, ref_tokens)?;
-        let mut t0_sin = ctx.alloc_persistent([1, self.config.freq_dim], DType::Bf16)?;
-        let mut mod_t0 = ctx.alloc_persistent([1, 6 * self.config.dim], DType::Bf16)?;
-        let mut ref_hidden = ctx.alloc_persistent([ref_tokens, self.config.dim], DType::Bf16)?;
+        if cache.ref_tokens != ref_tokens || cache.num_layers() != self.config.num_layers {
+            return Err(strassen::Error::Config(format!(
+                "precompute_ref_kv_into cache mismatch: cache(tokens={}, layers={}) != ({ref_tokens}, {})",
+                cache.ref_tokens,
+                cache.num_layers(),
+                self.config.num_layers
+            )));
+        }
 
         ctx.begin_step();
         let t0_bytes = moss_timestep_sinusoidal_bf16(0.0, self.config.freq_dim);
-        ctx.upload_bf16_into(&mut t0_sin, &t0_bytes)?;
+        let t0_sin = ctx.from_host_bf16(&t0_bytes, [1, self.config.freq_dim])?;
+        let mut mod_t0 = ctx.alloc([1, 6 * self.config.dim], DType::Bf16)?;
+        let mut ref_hidden = ctx.alloc([ref_tokens, self.config.dim], DType::Bf16)?;
 
         self.pinned.with_pinned(ctx, |p| {
             ctx.scope(|s| {
@@ -738,14 +955,17 @@ impl MOSSImageTransformer {
             })
         })?;
 
-        let geom = moss_step_geometry_hash(
-            MossForwardMode::RefKvPrecompute,
-            ref_tokens,
-            0,
-            ref_tokens,
-            self.config.dim,
-            false,
-            &[],
+        let geom = moss_effective_geometry_hash(
+            moss_step_geometry_hash(
+                MossForwardMode::RefKvPrecompute,
+                ref_tokens,
+                0,
+                ref_tokens,
+                self.config.dim,
+                false,
+                &[],
+            ),
+            ctx,
         );
 
         let k_layers = &mut cache.k_layers;
@@ -767,7 +987,7 @@ impl MOSSImageTransformer {
                 )
             })?;
 
-        Ok(cache)
+        Ok(())
     }
 
     /// Execute one DiT forward pass predicting velocity at model `timestep` (`0..=1000`).
@@ -824,14 +1044,17 @@ impl MOSSImageTransformer {
         };
         let ref_kv_len = ref_kv.map_or(0, |c| c.ref_tokens);
 
-        let geom = moss_step_geometry_hash(
-            MossForwardMode::Denoise,
-            img_tokens,
-            txt_tokens,
-            ref_kv_len,
-            d,
-            is_uncond,
-            &self.config.uncond_skip_layers,
+        let geom = moss_effective_geometry_hash(
+            moss_step_geometry_hash(
+                MossForwardMode::Denoise,
+                img_tokens,
+                txt_tokens,
+                ref_kv_len,
+                d,
+                is_uncond,
+                &self.config.uncond_skip_layers,
+            ),
+            ctx,
         );
 
         ctx.begin_step();
@@ -987,27 +1210,36 @@ impl MOSSImageTransformer {
         let img_tokens = state.img_tokens;
         let cond_txt_tokens = state.cond_txt_tokens;
         let uncond_txt_tokens = state.uncond_txt_tokens;
+        let s_cond = img_tokens + cond_txt_tokens;
+        let s_uncond = img_tokens + uncond_txt_tokens;
+        let same_seq_and_rope = cond_txt_tokens == uncond_txt_tokens;
         let ref_kv_len = ref_kv.map_or(0, |c| c.ref_tokens);
-        let geom_cfg = moss_cfg_geometry_hash(
-            img_tokens,
-            cond_txt_tokens,
-            uncond_txt_tokens,
-            ref_kv_len,
-            d,
-            &self.config.uncond_skip_layers,
+        let geom_cfg = moss_effective_geometry_hash(
+            moss_cfg_geometry_hash(
+                img_tokens,
+                cond_txt_tokens,
+                uncond_txt_tokens,
+                ref_kv_len,
+                d,
+                &self.config.uncond_skip_layers,
+            ),
+            ctx,
         );
 
         ctx.begin_step();
 
         // 1. Pinned prefix computed ONCE: timestep modulation + shared `video_embedder(latent_x)`
-        // assembled into both `joint_hidden_cond` and `joint_hidden_uncond`.
+        // assembled into packed `joint_hidden_cfg_packed` (`[0..s_cond)` = cond,
+        // `[s_cond..s_cond + s_uncond)` = uncond).
         let t_bytes = moss_timestep_sinusoidal_bf16(timestep, self.config.freq_dim);
         ctx.upload_bf16_into(&mut state.t_sin, &t_bytes)?;
 
         let text_cond = &state.text_hidden_cond;
         let text_uncond = state.text_hidden_uncond.as_ref().expect("checked has_cfg");
-        let joint_cond = &mut state.joint_hidden_cond;
-        let joint_uncond = state.joint_hidden_uncond.as_mut().expect("checked has_cfg");
+        let joint_packed = state
+            .joint_hidden_cfg_packed
+            .as_mut()
+            .expect("checked has_cfg");
 
         self.pinned.with_pinned(ctx, |p| {
             ctx.scope(|s| {
@@ -1020,58 +1252,65 @@ impl MOSSImageTransformer {
                 p.video_head_modulation
                     .forward_into(s, &time, &mut state.mod_head)?;
 
-                let mut img_cond_dst = joint_cond.narrow(0, 0, img_tokens)?;
-                let mut txt_cond_dst = joint_cond.narrow(0, img_tokens, cond_txt_tokens)?;
+                let mut img_cond_dst = joint_packed.narrow(0, 0, img_tokens)?;
+                let mut txt_cond_dst = joint_packed.narrow(0, img_tokens, cond_txt_tokens)?;
                 p.video_embedder
                     .forward_into(s, &state.latent_x, &mut img_cond_dst)?;
                 nn::copy_into(s, text_cond, &mut txt_cond_dst)?;
 
-                let mut img_uncond_dst = joint_uncond.narrow(0, 0, img_tokens)?;
-                let mut txt_uncond_dst = joint_uncond.narrow(0, img_tokens, uncond_txt_tokens)?;
+                let mut img_uncond_dst = joint_packed.narrow(0, s_cond, img_tokens)?;
+                let mut txt_uncond_dst =
+                    joint_packed.narrow(0, s_cond + img_tokens, uncond_txt_tokens)?;
                 nn::copy_into(s, &img_cond_dst, &mut img_uncond_dst)?;
                 nn::copy_into(s, text_uncond, &mut txt_uncond_dst)
             })
         })?;
 
-        // 2. Single streamed pass over all 42 DiT blocks: each block executes `cond` unconditionally
-        // and `uncond` unless `idx` is in `uncond_skip_layers` (default `{22}`).
+        // 2. Single streamed pass over all 42 DiT blocks:
+        //    - Non-skipped blocks (`!= UNCOND_SKIP`, 41/42): batched `B = 2` execution over
+        //      `joint_packed` (`[s_cond + s_uncond, dim]`).
+        //    - Skipped blocks (`UNCOND_SKIP`, default `{22}`): `B = 1` cond-only execution on
+        //      zero-copy slice `joint_packed[0..s_cond]`, leaving `uncond` bit-for-bit untouched!
         let mod_block = &state.mod_block;
         let rope_cond = &state.rope_cond;
         let rope_uncond = state.rope_uncond.as_ref().expect("checked has_cfg");
         let skip_layers = &self.config.uncond_skip_layers;
         self.blocks
             .for_each_with_geometry(ctx, geom_cfg, graphs, |c, idx, block| {
-                let kv_cond = ref_kv.map(|cache| KvCacheOp::StaticPrefix {
-                    k_prefix: &cache.k_layers[idx],
-                    v_prefix: &cache.v_layers[idx],
-                });
-                block.forward(
-                    c,
-                    joint_cond,
-                    mod_block,
-                    rope_cond,
-                    kv_cond,
-                    idx,
-                    step_idx,
-                    total_steps,
-                )?;
-                if !skip_layers.contains(&idx) {
-                    let kv_uncond = ref_kv.map(|cache| KvCacheOp::StaticPrefix {
+                if skip_layers.contains(&idx) {
+                    let mut cond_only = joint_packed.narrow(0, 0, s_cond)?;
+                    let kv_cond = ref_kv.map(|cache| KvCacheOp::StaticPrefix {
                         k_prefix: &cache.k_layers[idx],
                         v_prefix: &cache.v_layers[idx],
                     });
                     block.forward(
                         c,
-                        joint_uncond,
+                        &mut cond_only,
                         mod_block,
-                        rope_uncond,
-                        kv_uncond,
+                        rope_cond,
+                        kv_cond,
                         idx,
                         step_idx,
                         total_steps,
-                    )?;
+                    )
+                } else {
+                    let ref_kv_layer =
+                        ref_kv.map(|cache| (&cache.k_layers[idx], &cache.v_layers[idx]));
+                    block.forward_cfg_batched(
+                        c,
+                        joint_packed,
+                        s_cond,
+                        s_uncond,
+                        mod_block,
+                        rope_cond,
+                        rope_uncond,
+                        same_seq_and_rope,
+                        ref_kv_layer,
+                        idx,
+                        step_idx,
+                        total_steps,
+                    )
                 }
-                Ok(())
             })?;
 
         // 3. Pinned velocity head on both image token slices + CFG blend + Euler update.
@@ -1082,14 +1321,14 @@ impl MOSSImageTransformer {
                 let head_shift = state.mod_head.narrow(1, 0, d)?;
                 let head_scale = state.mod_head.narrow(1, d, d)?;
 
-                let img_cond = joint_cond.narrow(0, 0, img_tokens)?;
+                let img_cond = joint_packed.narrow(0, 0, img_tokens)?;
                 let normed_cond =
                     p.final_norm_video
                         .forward_adaln(s, &img_cond, &head_shift, &head_scale)?;
                 p.final_linear_video
                     .forward_into(s, &normed_cond, pred_cond)?;
 
-                let img_uncond = joint_uncond.narrow(0, 0, img_tokens)?;
+                let img_uncond = joint_packed.narrow(0, s_cond, img_tokens)?;
                 let normed_uncond =
                     p.final_norm_video
                         .forward_adaln(s, &img_uncond, &head_shift, &head_scale)?;
@@ -1111,11 +1350,46 @@ impl MOSSImageTransformer {
 // Standard `strassen::model::Pipeline` Implementation (`MossImagePipeline`)
 // ============================================================================
 
+/// Geometry key determining whether cached persistent staging buffers, `MossStepState`,
+/// optional `MossRefKvCache`, and captured `StepGraph` in [`MossImagePipeline`] can be reused
+/// verbatim across warm requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MossCachedGeometry {
+    rows: usize,
+    cols: usize,
+    cond_txt_tokens: usize,
+    uncond_txt_tokens: Option<usize>,
+    ref_grids: Vec<(usize, usize)>,
+    quant_policy: QuantPolicy,
+    attn_policy: AttentionPolicy,
+    lora_count: usize,
+    lora_fingerprint: usize,
+}
+
+/// Fixed-VA persistent buffers, `StepCtx`, and captured [`StepGraph`] cached across warm
+/// invocations on [`MossImagePipeline`].
+///
+/// Field declaration order is safety-critical: `graph` MUST drop FIRST so `cuGraphExecDestroy`
+/// always runs before freeing persistent buffers or `ctx`'s scratch arena.
+struct MossWarmGraphState {
+    graph: StepGraph,
+    geometry: MossCachedGeometry,
+    captured_scratch_capacity: usize,
+    state: MossStepState,
+    ref_kv: Option<MossRefKvCache>,
+    ref_lat: Option<Tensor>,
+    ref_rope: Option<RopeTable>,
+    ctx: StepCtx,
+}
+
 /// Full MOSS-Image pipeline with [`MossSnappedSchedule`] (`shift = 5.0` snapped to `1000`-step
 /// `training_shift = 1.0` grid), multi-endpoint router (`text_to_image` / `edit` / `control` /
-/// `image_to_image` / `upscale`), `t = 0` reference KV caching, `UNCOND_SKIP = {22}` CFG, and
-/// shared asymmetric `[96, 192, 384, 384]` `AutoencoderKLFlux2` encode/decode hookup.
+/// `image_to_image` / `upscale`), `t = 0` reference KV caching, `UNCOND_SKIP = {22}` `B = 2`
+/// batched CFG, warm cross-request [`StepGraph`] caching, and shared asymmetric
+/// `[96, 192, 384, 384]` `AutoencoderKLFlux2` (`MossVae`) encode/decode hookup.
 pub struct MossImagePipeline {
+    /// Dropped FIRST so cached `StepGraph` destroys `CUgraphExec` before transformer/engine teardown.
+    warm_state: Option<MossWarmGraphState>,
     engine: Arc<Engine>,
     transformer: MOSSImageTransformer,
     vae: Option<MossVae>,
@@ -1125,6 +1399,9 @@ pub struct MossImagePipeline {
     start_denoise_override: Option<f64>,
     variant_label: String,
     use_graphs: bool,
+    last_graph_stats: GraphStats,
+    graph_cache_hits: u64,
+    graph_cache_misses: u64,
 }
 
 impl MossImagePipeline {
@@ -1133,6 +1410,7 @@ impl MossImagePipeline {
             .map(|m| strassen::models::DitArchitecture::variant_name(&m))
             .unwrap_or_else(|_| "moss-image-sft".to_owned());
         Self {
+            warm_state: None,
             engine,
             transformer,
             vae: None,
@@ -1142,7 +1420,42 @@ impl MossImagePipeline {
             start_denoise_override: None,
             variant_label,
             use_graphs,
+            last_graph_stats: GraphStats::default(),
+            graph_cache_hits: 0,
+            graph_cache_misses: 0,
         }
+    }
+
+    /// Drop any cached warm `StepGraph` + persistent staging buffers cleanly.
+    pub fn clear_graph_cache(&mut self) {
+        if self.warm_state.is_some() && self.engine.is_cuda() {
+            let _ = self.engine.sync_compute();
+        }
+        self.warm_state = None;
+    }
+
+    /// [`StepGraph`] statistics from the most recent [`Pipeline::generate`] call.
+    #[inline]
+    pub fn last_graph_stats(&self) -> GraphStats {
+        self.last_graph_stats
+    }
+
+    /// Number of warm graph-cache hits across [`Pipeline::generate`] calls.
+    #[inline]
+    pub fn graph_cache_hits(&self) -> u64 {
+        self.graph_cache_hits
+    }
+
+    /// Number of warm graph-cache misses / geometry rebuilds across [`Pipeline::generate`] calls.
+    #[inline]
+    pub fn graph_cache_misses(&self) -> u64 {
+        self.graph_cache_misses
+    }
+
+    /// Whether a warm [`StepGraph`] + persistent state is currently cached on this pipeline.
+    #[inline]
+    pub fn has_cached_graph(&self) -> bool {
+        self.warm_state.is_some()
     }
 
     /// Attach the shared asymmetric `[96, 192, 384, 384]` `AutoencoderKLFlux2` VAE for
@@ -1167,6 +1480,7 @@ impl MossImagePipeline {
 
     /// Attach a runtime [`LoraSet`] applied on every generation request.
     pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
+        self.clear_graph_cache();
         self.loras = loras;
         self
     }
@@ -1476,10 +1790,14 @@ impl Pipeline for MossImagePipeline {
         };
 
         let effective_loras = self.build_effective_loras(req)?;
-        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?
+        let lora_count = effective_loras.len();
+        let lora_fingerprint = lora_set_fingerprint(&effective_loras);
+
+        // Keep VAE encode/decode strictly on a dedicated `vae_ctx` so VAE scratch growth never
+        // reallocates the warm denoising `StepCtx` scratch slab (preserving captured graphs!).
+        let vae_ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?
             .with_quant_policy(req.quant_policy.clone())
             .with_attn_policy(req.attn_policy.clone())
-            .with_loras(effective_loras)
             .with_cancel(cb.cancel_token());
 
         // Partition StartFrame (img2img / upscale) vs reference conditioning images (edit / control).
@@ -1530,15 +1848,16 @@ impl Pipeline for MossImagePipeline {
             cond_refs.push(canvas_media);
         }
 
-        // Precompute reference KV cache once at `t = 0` for `edit` / `control` / `upscale`.
-        let ref_kv = if !cond_refs.is_empty() {
-            ctx.begin_step();
-            let mut ref_tokens_bf16 = Vec::new();
-            let mut ref_grids: Vec<(usize, usize)> = Vec::with_capacity(cond_refs.len());
-            let mut total_ref_tokens = 0usize;
+        // Encode optional reference conditioning images on `vae_ctx` before warm-cache lookup
+        // so `ref_grids` is known for the geometry key!
+        let mut ref_tokens_bf16 = Vec::new();
+        let mut ref_grids: Vec<(usize, usize)> = Vec::with_capacity(cond_refs.len());
+        let mut total_ref_tokens = 0usize;
+        if !cond_refs.is_empty() {
+            vae_ctx.begin_step();
             for media in &cond_refs {
                 let (tok_bytes, rr, rc) = self.encode_reference_media(
-                    &ctx,
+                    &vae_ctx,
                     media,
                     cond_refs.len(),
                     patch_px,
@@ -1548,18 +1867,7 @@ impl Pipeline for MossImagePipeline {
                 ref_grids.push((rr, rc));
                 total_ref_tokens += rr * rc;
             }
-            let mut ref_lat =
-                ctx.alloc_persistent([total_ref_tokens, cfg.latent_channels], DType::Bf16)?;
-            ctx.upload_bf16_into(&mut ref_lat, &ref_tokens_bf16)?;
-            let ref_pos = moss_reference_positions(&ref_grids);
-            let ref_rope = build_moss_rope_table(&ctx, &cfg, &ref_pos)?;
-            Some(
-                self.transformer
-                    .precompute_ref_kv(&mut ctx, &ref_lat, &ref_rope, None)?,
-            )
-        } else {
-            None
-        };
+        }
 
         // Build snapped MOSS sigma schedule and optional start-latent noising for img2img/upscale.
         let mut sigmas = self.schedule.sigmas(req.steps.max(1));
@@ -1577,7 +1885,7 @@ impl Pipeline for MossImagePipeline {
                 )));
             }
             if denoise < 1.0 {
-                ctx.begin_step();
+                vae_ctx.begin_step();
                 let start_bf16 = if let Some(ref canvas_media) = upscale_canvas {
                     let vae = self.vae.as_ref().ok_or_else(|| {
                         strassen::Error::Unsupported(
@@ -1586,7 +1894,7 @@ impl Pipeline for MossImagePipeline {
                         )
                     })?;
                     let (toks, _, _) = vae.encode_rgb8_to_tokens(
-                        &ctx,
+                        &vae_ctx,
                         &canvas_media.bytes,
                         req.width,
                         req.height,
@@ -1594,7 +1902,7 @@ impl Pipeline for MossImagePipeline {
                     toks
                 } else {
                     self.encode_start_frame(
-                        &ctx,
+                        &vae_ctx,
                         sm,
                         req.width,
                         req.height,
@@ -1612,95 +1920,215 @@ impl Pipeline for MossImagePipeline {
             noise_bytes
         };
 
-        // Build step-invariant split-half 4D RoPE tables and project text streams ONCE.
-        let cond_pos = moss_joint_positions(rows, cols, cond_txt_tokens);
-        let rope_cond = build_moss_rope_table(&ctx, &cfg, &cond_pos)?;
-        let rope_uncond = match uncond_txt_tokens {
-            Some(ut) => {
-                let uncond_pos = moss_joint_positions(rows, cols, ut);
-                Some(build_moss_rope_table(&ctx, &cfg, &uncond_pos)?)
+        let target_geom = MossCachedGeometry {
+            rows,
+            cols,
+            cond_txt_tokens,
+            uncond_txt_tokens,
+            ref_grids: ref_grids.clone(),
+            quant_policy: req.quant_policy.clone(),
+            attn_policy: req.attn_policy.clone(),
+            lora_count,
+            lora_fingerprint,
+        };
+        let graphs_enabled = self.use_graphs && self.engine.is_cuda();
+
+        let mut warm = match self.warm_state.take() {
+            Some(mut w)
+                if w.geometry == target_geom
+                    && w.ctx.scratch().capacity_bytes() == w.captured_scratch_capacity
+                    && w.graph.is_enabled() == graphs_enabled =>
+            {
+                // Warm cache HIT: preserve exact `StepCtx` (`arena_id` + scratch VA), persistent
+                // `MossStepState`, optional `MossRefKvCache`, and captured `StepGraph`!
+                w.ctx = w.ctx.with_cancel(cb.cancel_token());
+                self.graph_cache_hits += 1;
+                w
             }
-            None => None,
+            other => {
+                // Warm cache MISS: invalidate old StepGraph BEFORE dropping old persistent buffers,
+                // reusing the same StepCtx + StepGraph owner (zero slot collision or leak!).
+                let (mut graph, reused_ctx) = match other {
+                    Some(mut old) => {
+                        if self.engine.is_cuda() {
+                            self.engine.sync_compute()?;
+                        }
+                        old.graph.invalidate_all();
+                        let g = if old.graph.is_enabled() == graphs_enabled {
+                            old.graph
+                        } else {
+                            drop(old.graph);
+                            StepGraph::new(graphs_enabled)
+                        };
+                        let c = old
+                            .ctx
+                            .with_quant_policy(req.quant_policy.clone())
+                            .with_attn_policy(req.attn_policy.clone())
+                            .with_loras(Arc::clone(&effective_loras))
+                            .with_cancel(cb.cancel_token());
+                        (g, c)
+                    }
+                    None => (
+                        StepGraph::new(graphs_enabled),
+                        StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?
+                            .with_quant_policy(req.quant_policy.clone())
+                            .with_attn_policy(req.attn_policy.clone())
+                            .with_loras(Arc::clone(&effective_loras))
+                            .with_cancel(cb.cancel_token()),
+                    ),
+                };
+                graph.invalidate_all();
+                reused_ctx.begin_step();
+
+                let cond_pos = moss_joint_positions(rows, cols, cond_txt_tokens);
+                let rope_cond = persist_rope(
+                    &reused_ctx,
+                    &build_moss_rope_table(&reused_ctx, &cfg, &cond_pos)?,
+                )?;
+                let rope_uncond = match uncond_txt_tokens {
+                    Some(ut) if ut == cond_txt_tokens => Some(rope_cond.clone()),
+                    Some(ut) => {
+                        let uncond_pos = moss_joint_positions(rows, cols, ut);
+                        Some(persist_rope(
+                            &reused_ctx,
+                            &build_moss_rope_table(&reused_ctx, &cfg, &uncond_pos)?,
+                        )?)
+                    }
+                    None => None,
+                };
+                let state = MossStepState::allocate(
+                    &reused_ctx,
+                    &cfg,
+                    img_tokens,
+                    cond_txt_tokens,
+                    rope_cond,
+                    uncond_txt_tokens,
+                    rope_uncond,
+                )?;
+
+                let (ref_kv, ref_lat, ref_rope) = if total_ref_tokens > 0 {
+                    let kv = MossRefKvCache::allocate(&reused_ctx, &cfg, total_ref_tokens)?;
+                    let rlat = reused_ctx
+                        .alloc_persistent([total_ref_tokens, cfg.latent_channels], DType::Bf16)?;
+                    let ref_pos = moss_reference_positions(&ref_grids);
+                    let rrope = persist_rope(
+                        &reused_ctx,
+                        &build_moss_rope_table(&reused_ctx, &cfg, &ref_pos)?,
+                    )?;
+                    (Some(kv), Some(rlat), Some(rrope))
+                } else {
+                    (None, None, None)
+                };
+
+                self.graph_cache_misses += 1;
+                let cap = reused_ctx.scratch().capacity_bytes();
+                MossWarmGraphState {
+                    graph,
+                    geometry: target_geom,
+                    captured_scratch_capacity: cap,
+                    state,
+                    ref_kv,
+                    ref_lat,
+                    ref_rope,
+                    ctx: reused_ctx,
+                }
+            }
         };
 
-        let mut state = MossStepState::allocate(
-            &ctx,
-            &cfg,
-            img_tokens,
-            cond_txt_tokens,
-            rope_cond,
-            uncond_txt_tokens,
-            rope_uncond,
-        )?;
-        ctx.upload_bf16_into(&mut state.latent_x, &init_latent_bytes)?;
+        // Precompute reference KV cache once at `t = 0` directly into fixed-VA `warm.ref_kv`!
+        if total_ref_tokens > 0 {
+            let ref_lat = warm.ref_lat.as_mut().expect("allocated ref_lat");
+            let ref_rope = warm.ref_rope.as_ref().expect("allocated ref_rope");
+            let ref_kv = warm.ref_kv.as_mut().expect("allocated ref_kv");
+            warm.ctx.upload_bf16_into(ref_lat, &ref_tokens_bf16)?;
+            self.transformer.precompute_ref_kv_into(
+                &mut warm.ctx,
+                ref_lat,
+                ref_rope,
+                ref_kv,
+                None,
+            )?;
+        }
 
-        ctx.begin_step();
+        // Upload initial latents & project prompt embeddings directly into fixed-VA `warm.state`.
+        warm.ctx
+            .upload_bf16_into(&mut warm.state.latent_x, &init_latent_bytes)?;
+
+        warm.ctx.begin_step();
         if let Some(ref pe) = req.prompt_embeds {
             self.transformer
-                .encode_text_into(&ctx, pe, &mut state.text_hidden_cond)?;
+                .encode_text_into(&warm.ctx, pe, &mut warm.state.text_hidden_cond)?;
         } else {
             let txt_bytes = deterministic_bf16_vec(
                 req.seed ^ 0x4d4f_5353_0000_0002,
                 cond_txt_tokens * cfg.text_dim,
                 0.1,
             );
-            let raw_txt = ctx.from_host_bf16(&txt_bytes, [cond_txt_tokens, cfg.text_dim])?;
+            let raw_txt = warm
+                .ctx
+                .from_host_bf16(&txt_bytes, [cond_txt_tokens, cfg.text_dim])?;
             self.transformer
-                .encode_text_into(&ctx, &raw_txt, &mut state.text_hidden_cond)?;
+                .encode_text_into(&warm.ctx, &raw_txt, &mut warm.state.text_hidden_cond)?;
         }
         if use_cfg {
             let npe = req.neg_prompt_embeds.as_ref().expect("checked use_cfg");
-            let dst = state.text_hidden_uncond.as_mut().expect("checked has_cfg");
-            self.transformer.encode_text_into(&ctx, npe, dst)?;
+            let dst = warm
+                .state
+                .text_hidden_uncond
+                .as_mut()
+                .expect("checked has_cfg");
+            self.transformer.encode_text_into(&warm.ctx, npe, dst)?;
         }
 
         let total_steps = sigmas.len().saturating_sub(1);
         let time_scale = self.schedule.num_train_timesteps.max(1) as f64;
-        let graphs_enabled = self.use_graphs && self.engine.is_cuda();
-        let mut graph = StepGraph::new(graphs_enabled);
 
         for (step_idx, win) in sigmas.windows(2).enumerate() {
-            ctx.check_cancelled()?;
+            warm.ctx.check_cancelled()?;
             let timestep = (win[0] * time_scale) as f32;
             let dt = (win[1] - win[0]) as f32;
             if use_cfg {
                 self.transformer.denoise_step_cfg(
-                    &mut ctx,
-                    &mut state,
-                    Some(&mut graph),
+                    &mut warm.ctx,
+                    &mut warm.state,
+                    Some(&mut warm.graph),
                     timestep,
                     req.guidance,
                     dt,
-                    ref_kv.as_ref(),
+                    warm.ref_kv.as_ref(),
                     step_idx,
                     total_steps,
                 )?;
             } else {
                 self.transformer.denoise_step(
-                    &mut ctx,
-                    &mut state,
-                    Some(&mut graph),
+                    &mut warm.ctx,
+                    &mut warm.state,
+                    Some(&mut warm.graph),
                     timestep,
                     dt,
-                    ref_kv.as_ref(),
+                    warm.ref_kv.as_ref(),
                     step_idx,
                     total_steps,
                 )?;
             }
+            warm.captured_scratch_capacity = warm.ctx.scratch().capacity_bytes();
             cb.on_progress(step_idx + 1, total_steps, win[0]);
         }
 
         self.engine.sync_compute()?;
-        let lat_out = ctx.to_host_bytes(&state.latent_x)?;
-        let lat_tensor = Tensor::from_host_bf16(&lat_out, [img_tokens, cfg.latent_channels])?;
+        self.last_graph_stats = warm.graph.stats();
+        let lat_out = warm.ctx.to_host_bytes(&warm.state.latent_x)?;
+        let telemetry = warm.ctx.telemetry();
+        self.warm_state = Some(warm);
 
-        let mut out = GenerateOutput::new(ctx.telemetry()).with_latents(lat_tensor);
+        let lat_tensor = Tensor::from_host_bf16(&lat_out, [img_tokens, cfg.latent_channels])?;
+        let mut out = GenerateOutput::new(telemetry).with_latents(lat_tensor);
         if let Some(ref vae) = self.vae
             && vae.has_decoder()
         {
-            ctx.begin_step();
+            vae_ctx.begin_step();
             let decoded = vae.decode_tokens_to_rgb8(
-                &ctx,
+                &vae_ctx,
                 &lat_out,
                 rows as u32,
                 cols as u32,

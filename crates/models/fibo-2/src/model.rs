@@ -12,6 +12,7 @@
 //!   gated cross-attention injection blocks at `{6, 14, 22, 30, 38}` (`tanh(cross_attn_gate)`).
 
 use strassen::v1::ctx::StepCtx;
+use strassen::v1::graph::{StepGraph, geometry_hash};
 use strassen::v1::nn::{
     self, Attention, AttnSpec, GateMode, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
 };
@@ -927,6 +928,33 @@ pub struct Fibo2PrecomputedText {
     pub injection_bundles: Vec<Tensor>,
 }
 
+/// Deterministic fingerprint of active runtime `LoraSet` adapters for `StepGraph` invalidation.
+pub(crate) fn lora_set_fingerprint(ctx: &StepCtx) -> usize {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET_BASIS;
+    let adapters = ctx.loras().adapters();
+    for b in (adapters.len() as u64).to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    for ad in adapters {
+        for &b in ad.name.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        for b in ad.strength.to_bits().to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        for b in (ad.len() as u64).to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+    }
+    h as usize
+}
+
 /// Complete 783-tensor `BriaFibo2Transformer2DModel`.
 pub struct BriaFibo2Transformer2DModel {
     pub config: Fibo2Config,
@@ -956,20 +984,25 @@ impl BriaFibo2Transformer2DModel {
             })
         })?;
 
-        let noise_refiner = loader.streamed_blocks(
-            config.n_refiner_layers,
-            |i| format!("noise_refiner.{i}"),
-            |i, g| Fibo2TransformerBlock::load(&g.pp(format!("noise_refiner.{i}")), config, false),
-        )?;
+        let noise_refiner = loader
+            .streamed_blocks(
+                config.n_refiner_layers,
+                |i| format!("noise_refiner.{i}"),
+                |i, g| Fibo2TransformerBlock::load(&g.pp(format!("noise_refiner.{i}")), config, false),
+            )?
+            .with_phase_id(0);
 
-        let layers = loader.streamed_blocks(
-            config.n_layers,
-            |i| format!("layers.{i}"),
-            |i, g| {
-                let has_inj = config.injection_bundle_index(i).is_some();
-                Fibo2TransformerBlock::load(&g.pp(format!("layers.{i}")), config, has_inj)
-            },
-        )?;
+        let layers = loader
+            .streamed_blocks(
+                config.n_layers,
+                |i| format!("layers.{i}"),
+                |i, g| {
+                    let has_inj = config.injection_bundle_index(i).is_some();
+                    Fibo2TransformerBlock::load(&g.pp(format!("layers.{i}")), config, has_inj)
+                },
+            )?
+            .with_block_id_offset(config.n_refiner_layers)
+            .with_phase_id(1);
 
         Ok(Self {
             config: config.clone(),
@@ -1018,6 +1051,290 @@ impl BriaFibo2Transformer2DModel {
         })
     }
 
+    /// Compute the full `StepGraph` geometry hash covering scratch arena identity, batch,
+    /// image/context token counts, conditional/unconditional gist & text bundle lengths,
+    /// CFG mode, hidden dim, and active `LoraSet`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_geometry_hash(
+        &self,
+        ctx: &StepCtx,
+        batch: usize,
+        num_image_tokens: usize,
+        num_context_tokens: usize,
+        cond_gist_tokens: usize,
+        cond_text_len: usize,
+        neg_gist_tokens: usize,
+        neg_text_len: usize,
+        do_cfg: bool,
+    ) -> u64 {
+        let arena_id = ctx.scratch().arena_id();
+        geometry_hash(&[
+            (arena_id & 0xffff_ffff) as usize,
+            (arena_id >> 32) as usize,
+            batch,
+            num_image_tokens,
+            num_context_tokens,
+            cond_gist_tokens,
+            cond_text_len,
+            neg_gist_tokens,
+            neg_text_len,
+            usize::from(do_cfg),
+            self.config.dim,
+            ctx.loras().len(),
+            lora_set_fingerprint(ctx),
+        ])
+    }
+
+    /// Execute conditional (and optional unconditional CFG) token-space forward passes inside
+    /// a **single** block-streaming pass with a **single** [`StepGraph`], writing velocities
+    /// directly into caller-provided `v_cond_out` (and optional `v_uncond_out`).
+    ///
+    /// - `noise_refiner.{0..1}` runs ONCE per step because it operates strictly on
+    ///   `[image, context...]` (text-independent!).
+    /// - `layers.{0..43}` runs both conditional and optional unconditional streams per streamed
+    ///   block inside one `StepGraph` pass (`phase_id = 0` for `noise_refiner`, `phase_id = 1` +
+    ///   `block_id_offset = n_refiner_layers` for `layers`), avoiding dual-`StepGraph` slot
+    ///   collisions and streaming every block once per step under CFG.
+    /// - `PinnedModule::with_pinned` is called strictly outside `for_each_with_geometry` capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_cfg_into(
+        &mut self,
+        ctx: &mut StepCtx,
+        image_tokens: &Tensor,
+        context_tokens: &[&Tensor],
+        timesteps: &[f32],
+        cond_text: &Fibo2PrecomputedText,
+        neg_text: Option<&Fibo2PrecomputedText>,
+        image_rope: &RopeTable,
+        cond_joint_rope: &RopeTable,
+        neg_joint_rope: Option<&RopeTable>,
+        zero_shift: &Tensor,
+        step_idx: usize,
+        total_steps: usize,
+        mut graph: Option<&mut StepGraph>,
+        v_cond_out: &mut Tensor,
+        v_uncond_out: Option<&mut Tensor>,
+    ) -> Result<()> {
+        let b = image_tokens.dim(0)?;
+        let num_image_tokens = image_tokens.dim(1)?;
+        let dtype = image_tokens.dtype();
+        if timesteps.len() != b {
+            return Err(Error::Config(format!(
+                "timesteps length ({}) != batch size ({b})",
+                timesteps.len()
+            )));
+        }
+        if cond_text.injection_bundles.len() != self.config.injection_layer_ids.len() {
+            return Err(Error::Config(format!(
+                "injection_bundles len ({}) != injection_layer_ids len ({})",
+                cond_text.injection_bundles.len(),
+                self.config.injection_layer_ids.len()
+            )));
+        }
+        let expected_out = [b, num_image_tokens, self.config.patch_channels()];
+        if v_cond_out.shape() != expected_out || v_cond_out.dtype() != dtype {
+            return Err(Error::Config(format!(
+                "Fibo2 v_cond_out shape {:?} ({}) != expected {expected_out:?} ({dtype})",
+                v_cond_out.shape(),
+                v_cond_out.dtype()
+            )));
+        }
+        if let Some(nt) = neg_text {
+            if nt.injection_bundles.len() != self.config.injection_layer_ids.len() {
+                return Err(Error::Config(format!(
+                    "neg injection_bundles len ({}) != injection_layer_ids len ({})",
+                    nt.injection_bundles.len(),
+                    self.config.injection_layer_ids.len()
+                )));
+            }
+            if neg_joint_rope.is_none() {
+                return Err(Error::Config(
+                    "Fibo2 CFG forward requires neg_joint_rope when neg_text is Some".into(),
+                ));
+            }
+            let Some(ref u_out) = v_uncond_out else {
+                return Err(Error::Config(
+                    "Fibo2 CFG forward requires v_uncond_out when neg_text is Some".into(),
+                ));
+            };
+            if u_out.shape() != expected_out || u_out.dtype() != dtype {
+                return Err(Error::Config(format!(
+                    "Fibo2 v_uncond_out shape {:?} ({}) != expected {expected_out:?} ({dtype})",
+                    u_out.shape(),
+                    u_out.dtype()
+                )));
+            }
+        }
+
+        let num_context_tokens: usize = context_tokens
+            .iter()
+            .try_fold(0usize, |acc, t| Ok::<usize, Error>(acc + t.dim(1)?))?;
+        let cond_text_len = cond_text
+            .injection_bundles
+            .first()
+            .map_or(Ok(0), |t| t.dim(1))?;
+        let (neg_gist_tokens, neg_text_len) = match neg_text {
+            Some(nt) => (
+                nt.num_gist_tokens,
+                nt.injection_bundles
+                    .first()
+                    .map_or(Ok(0), |t| t.dim(1))?,
+            ),
+            None => (0, 0),
+        };
+        let geom_hash = self.compute_geometry_hash(
+            ctx,
+            b,
+            num_image_tokens,
+            num_context_tokens,
+            cond_text.num_gist_tokens,
+            cond_text_len,
+            neg_gist_tokens,
+            neg_text_len,
+            neg_text.is_some(),
+        );
+
+        let t_scale = self.config.t_scale as f32;
+        let t_noisy_scaled: Vec<f32> = timesteps.iter().map(|&t| t * t_scale).collect();
+        let t_clean_scaled = vec![0.0_f32; b];
+
+        ctx.scope_mut(|s| {
+            // 1. Timestep embeddings + x_embedder on `[image, context...]` (shared across CFG!).
+            let (adaln_noisy, adaln_clean, mut img_stream) = self.pinned.with_pinned(s, |p| {
+                let an = p.t_embedder.forward(s, &t_noisy_scaled, dtype)?;
+                let ac = p.t_embedder.forward(s, &t_clean_scaled, dtype)?;
+                let packed = if context_tokens.is_empty() {
+                    image_tokens.clone()
+                } else {
+                    let mut parts: Vec<&Tensor> = Vec::with_capacity(1 + context_tokens.len());
+                    parts.push(image_tokens);
+                    parts.extend_from_slice(context_tokens);
+                    nn::cat(s, &parts, 1)?
+                };
+                let emb = p.x_embedder.forward(s, &packed)?;
+                Ok((an, ac, emb))
+            })?;
+
+            // 2. Noise refiner on `[image (noisy), context (clean)]` (runs ONCE even under CFG!).
+            let refiner_layout = if num_context_tokens == 0 {
+                TokenModLayout::GlobalNoisy
+            } else {
+                TokenModLayout::SplitSlices {
+                    prefix_clean: 0,
+                    noisy_len: num_image_tokens,
+                    suffix_clean: num_context_tokens,
+                }
+            };
+            self.noise_refiner.for_each_with_geometry(
+                s,
+                geom_hash,
+                graph.as_deref_mut(),
+                |c, idx, blk| {
+                    blk.forward_in_place(
+                        c,
+                        &mut img_stream,
+                        image_rope,
+                        zero_shift,
+                        refiner_layout,
+                        &adaln_noisy,
+                        Some(&adaln_clean),
+                        None,
+                        idx,
+                        step_idx,
+                        total_steps,
+                    )
+                },
+            )?;
+
+            // 3. Single stream(s) `[gist (clean), image (noisy), context (clean)]`
+            let mut hidden_cond = nn::cat(s, &[&cond_text.gist, &img_stream], 1)?;
+            let cond_layout = TokenModLayout::SplitSlices {
+                prefix_clean: cond_text.num_gist_tokens,
+                noisy_len: num_image_tokens,
+                suffix_clean: num_context_tokens,
+            };
+            let mut hidden_uncond = match neg_text {
+                Some(nt) => Some(nn::cat(s, &[&nt.gist, &img_stream], 1)?),
+                None => None,
+            };
+            let neg_layout = neg_text.map(|nt| TokenModLayout::SplitSlices {
+                prefix_clean: nt.num_gist_tokens,
+                noisy_len: num_image_tokens,
+                suffix_clean: num_context_tokens,
+            });
+
+            // 4. 44 main blocks (with sparse injection at `{6, 14, 22, 30, 38}`).
+            let cfg = &self.config;
+            self.layers
+                .for_each_with_geometry(s, geom_hash, graph, |c, layer_id, blk| {
+                    let cond_bundle = cfg
+                        .injection_bundle_index(layer_id)
+                        .map(|bundle_1based| &cond_text.injection_bundles[bundle_1based - 1]);
+                    blk.forward_in_place(
+                        c,
+                        &mut hidden_cond,
+                        cond_joint_rope,
+                        zero_shift,
+                        cond_layout,
+                        &adaln_noisy,
+                        Some(&adaln_clean),
+                        cond_bundle,
+                        cfg.n_refiner_layers + layer_id,
+                        step_idx,
+                        total_steps,
+                    )?;
+                    if let (Some(hu), Some(nt), Some(nr), Some(nl)) = (
+                        hidden_uncond.as_mut(),
+                        neg_text,
+                        neg_joint_rope,
+                        neg_layout,
+                    ) {
+                        let neg_bundle = cfg
+                            .injection_bundle_index(layer_id)
+                            .map(|bundle_1based| &nt.injection_bundles[bundle_1based - 1]);
+                        blk.forward_in_place(
+                            c,
+                            hu,
+                            nr,
+                            zero_shift,
+                            nl,
+                            &adaln_noisy,
+                            Some(&adaln_clean),
+                            neg_bundle,
+                            cfg.n_refiner_layers + layer_id,
+                            step_idx,
+                            total_steps,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+
+            // 5. Final layer on target image tokens only (`gist_len .. gist_len + num_image_tokens`)
+            let img_cond = nn::contiguous(
+                s,
+                &hidden_cond.narrow(1, cond_text.num_gist_tokens, num_image_tokens)?,
+            )?;
+            let vel_cond = self
+                .pinned
+                .with_pinned(s, |p| p.final_layer.forward(s, &img_cond, &adaln_noisy))?;
+            nn::copy_into(s, &vel_cond, v_cond_out)?;
+
+            if let (Some(hu), Some(nt), Some(u_out)) =
+                (hidden_uncond.as_ref(), neg_text, v_uncond_out)
+            {
+                let img_uncond = nn::contiguous(
+                    s,
+                    &hu.narrow(1, nt.num_gist_tokens, num_image_tokens)?,
+                )?;
+                let vel_uncond = self
+                    .pinned
+                    .with_pinned(s, |p| p.final_layer.forward(s, &img_uncond, &adaln_noisy))?;
+                nn::copy_into(s, &vel_uncond, u_out)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Token-space forward pass with precomputed gist tokens and precomputed 3D RoPE tables.
     ///
     /// - `image_tokens`: `[B, img_rows * img_cols, patch_channels]` (BF16 or F32)
@@ -1040,42 +1357,8 @@ impl BriaFibo2Transformer2DModel {
         let b = image_tokens.dim(0)?;
         let num_image_tokens = image_tokens.dim(1)?;
         let dtype = image_tokens.dtype();
-        if timesteps.len() != b {
-            return Err(Error::Config(format!(
-                "timesteps length ({}) != batch size ({b})",
-                timesteps.len()
-            )));
-        }
-        if text.injection_bundles.len() != self.config.injection_layer_ids.len() {
-            return Err(Error::Config(format!(
-                "injection_bundles len ({}) != injection_layer_ids len ({})",
-                text.injection_bundles.len(),
-                self.config.injection_layer_ids.len()
-            )));
-        }
-
-        let t_scale = self.config.t_scale as f32;
-        let t_noisy_scaled: Vec<f32> = timesteps.iter().map(|&t| t * t_scale).collect();
-        let t_clean_scaled = vec![0.0_f32; b];
-
         let mut out = ctx.alloc([b, num_image_tokens, self.config.patch_channels()], dtype)?;
         ctx.scope_mut(|s| {
-            // 1. Timestep embeddings + x_embedder on `[image, context...]`
-            let (adaln_noisy, adaln_clean, mut img_stream) = self.pinned.with_pinned(s, |p| {
-                let an = p.t_embedder.forward(s, &t_noisy_scaled, dtype)?;
-                let ac = p.t_embedder.forward(s, &t_clean_scaled, dtype)?;
-                let packed = if context_tokens.is_empty() {
-                    image_tokens.clone()
-                } else {
-                    let mut parts: Vec<&Tensor> = Vec::with_capacity(1 + context_tokens.len());
-                    parts.push(image_tokens);
-                    parts.extend_from_slice(context_tokens);
-                    nn::cat(s, &parts, 1)?
-                };
-                let emb = p.x_embedder.forward(s, &packed)?;
-                Ok((an, ac, emb))
-            })?;
-
             let zero_shift = match dtype {
                 DType::Bf16 => s.from_host_f32_as_bf16(&vec![0.0_f32; self.config.dim], [1, self.config.dim])?,
                 DType::F32 => s.from_host_f32(&vec![0.0_f32; self.config.dim], [1, self.config.dim])?,
@@ -1084,70 +1367,23 @@ impl BriaFibo2Transformer2DModel {
                     nn::to_dtype(s, &z, other)?
                 }
             };
-
-            // 2. Noise refiner on `[image (noisy), context (clean)]`
-            let num_context_tokens = img_stream.dim(1)? - num_image_tokens;
-            let refiner_layout = if num_context_tokens == 0 {
-                TokenModLayout::GlobalNoisy
-            } else {
-                TokenModLayout::SplitSlices {
-                    prefix_clean: 0,
-                    noisy_len: num_image_tokens,
-                    suffix_clean: num_context_tokens,
-                }
-            };
-            self.noise_refiner.for_each(s, None, |c, idx, blk| {
-                blk.forward_in_place(
-                    c,
-                    &mut img_stream,
-                    image_rope,
-                    &zero_shift,
-                    refiner_layout,
-                    &adaln_noisy,
-                    Some(&adaln_clean),
-                    None,
-                    idx,
-                    step_idx,
-                    total_steps,
-                )
-            })?;
-
-            // 3. Single stream `[gist (clean), image (noisy), context (clean)]`
-            let mut hidden = nn::cat(s, &[&text.gist, &img_stream], 1)?;
-            let main_layout = TokenModLayout::SplitSlices {
-                prefix_clean: text.num_gist_tokens,
-                noisy_len: num_image_tokens,
-                suffix_clean: num_context_tokens,
-            };
-
-            // 4. 44 main blocks (with sparse injection at `{6, 14, 22, 30, 38}`)
-            let cfg = &self.config;
-            self.layers.for_each(s, None, |c, layer_id, blk| {
-                let text_bundle = cfg
-                    .injection_bundle_index(layer_id)
-                    .map(|bundle_1based| &text.injection_bundles[bundle_1based - 1]);
-                blk.forward_in_place(
-                    c,
-                    &mut hidden,
-                    joint_rope,
-                    &zero_shift,
-                    main_layout,
-                    &adaln_noisy,
-                    Some(&adaln_clean),
-                    text_bundle,
-                    cfg.n_refiner_layers + layer_id,
-                    step_idx,
-                    total_steps,
-                )
-            })?;
-
-            // 5. Final layer on target image tokens only (`gist_len .. gist_len + num_image_tokens`)
-            let img_only =
-                nn::contiguous(s, &hidden.narrow(1, text.num_gist_tokens, num_image_tokens)?)?;
-            let vel = self
-                .pinned
-                .with_pinned(s, |p| p.final_layer.forward(s, &img_only, &adaln_noisy))?;
-            nn::copy_into(s, &vel, &mut out)
+            self.forward_tokens_cfg_into(
+                s,
+                image_tokens,
+                context_tokens,
+                timesteps,
+                text,
+                None,
+                image_rope,
+                joint_rope,
+                None,
+                &zero_shift,
+                step_idx,
+                total_steps,
+                None,
+                &mut out,
+                None,
+            )
         })?;
         Ok(out)
     }

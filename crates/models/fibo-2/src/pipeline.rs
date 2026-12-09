@@ -8,7 +8,9 @@ use strassen::scheduler::f32_to_bf16_bits;
 use strassen::v1::adapter::LoraSet;
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::engine::Engine;
-use strassen::v1::tensor::Tensor;
+use strassen::v1::graph::{GraphStats, StepGraph};
+use strassen::v1::nn::{self, RopeTable};
+use strassen::v1::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 use strassen_components::rope::{persist_rope, persist_tensor};
 use strassen_media::image::{RgbImage, encode_png_rgb};
@@ -19,7 +21,8 @@ use crate::config::{
     fibo2_sigmas_with_terminal,
 };
 use crate::model::{
-    BriaFibo2Transformer2DModel, build_fibo2_image_rope, build_fibo2_joint_rope,
+    BriaFibo2Transformer2DModel, Fibo2PrecomputedText, build_fibo2_image_rope,
+    build_fibo2_joint_rope, lora_set_fingerprint,
 };
 
 /// Generation parameters for [`Fibo2Pipeline::denoise`] / [`Fibo2Pipeline::generate_rgb8`].
@@ -143,23 +146,135 @@ pub struct Fibo2GenerateOutput {
     pub cancelled: bool,
 }
 
-/// End-to-end Bria Fibo 2.0 pipeline (transformer + optional `Flux2Vae` + optional caller `LoraSet`).
+/// Strict-FP32 CFG + FlowMatch Euler update executed entirely on-device (GPU or CPU),
+/// eliminating per-step D2H/H2D round-trips while keeping `latents_f32` in exact FP32:
+/// - Non-CFG: `latents_f32 += dt * f32(pred_cond)`
+/// - CFG: `latents_f32 += dt * (f32(pred_uncond) + guidance_scale * (f32(pred_cond) - f32(pred_uncond)))`
+pub fn fibo2_gpu_cfg_euler_step_f32(
+    ctx: &StepCtx,
+    latents_f32: &mut Tensor,
+    pred_cond: &Tensor,
+    pred_uncond: Option<&Tensor>,
+    guidance_scale: f32,
+    dt: f32,
+) -> Result<()> {
+    ctx.scope(|s| {
+        let mut v_cond = nn::to_dtype(s, pred_cond, DType::F32)?;
+        if let Some(pu) = pred_uncond {
+            let mut v_uncond = nn::to_dtype(s, pu, DType::F32)?;
+            nn::scale_in_place(s, &mut v_cond, guidance_scale * dt)?;
+            nn::scale_in_place(s, &mut v_uncond, (1.0 - guidance_scale) * dt)?;
+            nn::add_in_place(s, &mut v_cond, &v_uncond)?;
+            nn::add_in_place(s, latents_f32, &v_cond)
+        } else {
+            nn::scale_in_place(s, &mut v_cond, dt)?;
+            nn::add_in_place(s, latents_f32, &v_cond)
+        }
+    })
+}
+
+/// Geometry key determining whether cached persistent staging buffers and captured
+/// `StepGraph` instances in [`Fibo2Pipeline`] can be reused verbatim across steps & warm requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fibo2CachedGeometry {
+    rows: usize,
+    cols: usize,
+    cond_text_len: usize,
+    cond_gist_tokens: usize,
+    neg_text_len: usize,
+    neg_gist_tokens: usize,
+    do_cfg: bool,
+    ctx_grids: Vec<(usize, usize)>,
+    lora_count: usize,
+    lora_fingerprint: usize,
+}
+
+/// Fixed-VA persistent buffers, `StepCtx`, and captured [`StepGraph`] cached across steps and
+/// warm requests on [`Fibo2Pipeline`].
+///
+/// Field declaration order is safety-critical: `graph` MUST drop before persistent tensors and
+/// `ctx` so `cuGraphExecDestroy` always runs before freeing any device VAs baked into the graph.
+struct Fibo2WarmGraphState {
+    graph: StepGraph,
+    geometry: Fibo2CachedGeometry,
+    captured_scratch_capacity: usize,
+    latents_f32: Tensor,
+    pred_cond_bf16: Tensor,
+    pred_uncond_bf16: Option<Tensor>,
+    zero_shift: Tensor,
+    img_rope: RopeTable,
+    cond_rope: RopeTable,
+    neg_rope: Option<RopeTable>,
+    cond_text: Fibo2PrecomputedText,
+    neg_text: Option<Fibo2PrecomputedText>,
+    ctx_tensors: Vec<Tensor>,
+    ctx: StepCtx,
+}
+
+fn copy_precomputed_text_into(
+    ctx: &StepCtx,
+    src: &Fibo2PrecomputedText,
+    dst: &mut Fibo2PrecomputedText,
+) -> Result<()> {
+    nn::copy_into(ctx, &src.gist, &mut dst.gist)?;
+    for (s, d) in src
+        .injection_bundles
+        .iter()
+        .zip(dst.injection_bundles.iter_mut())
+    {
+        nn::copy_into(ctx, s, d)?;
+    }
+    Ok(())
+}
+
+fn allocate_staged_text(
+    ctx: &StepCtx,
+    src: &Fibo2PrecomputedText,
+) -> Result<Fibo2PrecomputedText> {
+    let mut gist = ctx.alloc_persistent(src.gist.dim_vec(), src.gist.dtype())?;
+    nn::copy_into(ctx, &src.gist, &mut gist)?;
+    let mut injection_bundles = Vec::with_capacity(src.injection_bundles.len());
+    for b in &src.injection_bundles {
+        let mut dst = ctx.alloc_persistent(b.dim_vec(), b.dtype())?;
+        nn::copy_into(ctx, b, &mut dst)?;
+        injection_bundles.push(dst);
+    }
+    Ok(Fibo2PrecomputedText {
+        gist,
+        num_gist_tokens: src.num_gist_tokens,
+        injection_bundles,
+    })
+}
+
+/// End-to-end Bria Fibo 2.0 pipeline (transformer + optional `Flux2Vae` + optional caller `LoraSet`
+/// + persistent `StepGraph` & strict-FP32 GPU Euler state).
 pub struct Fibo2Pipeline {
+    /// Dropped before `transformer`/`engine` so cached `StepGraph` and persistent buffers release cleanly.
+    warm_state: Option<Fibo2WarmGraphState>,
     engine: Arc<Engine>,
     transformer: BriaFibo2Transformer2DModel,
     vae: Option<Flux2Vae>,
     tile_config: VaeTileConfig,
     loras: Option<Arc<LoraSet>>,
+    graphs_enabled: bool,
+    last_graph_stats: GraphStats,
+    graph_cache_hits: u64,
+    graph_cache_misses: u64,
 }
 
 impl Fibo2Pipeline {
     pub fn new(engine: Arc<Engine>, transformer: BriaFibo2Transformer2DModel) -> Self {
         Self {
+            warm_state: None,
             engine,
             transformer,
             vae: None,
             tile_config: VaeTileConfig::default(),
             loras: None,
+            graphs_enabled: true,
+            last_graph_stats: GraphStats::default(),
+            graph_cache_hits: 0,
+            graph_cache_misses: 0,
         }
     }
 
@@ -174,8 +289,41 @@ impl Fibo2Pipeline {
     }
 
     pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
+        self.clear_graph_cache();
         self.loras = Some(loras);
         self
+    }
+
+    /// Enable or disable per-block [`StepGraph`] capture/replay on CUDA.
+    pub fn with_graphs_enabled(mut self, enabled: bool) -> Self {
+        if self.graphs_enabled != enabled {
+            self.clear_graph_cache();
+            self.graphs_enabled = enabled;
+        }
+        self
+    }
+
+    /// Drop any cached warm `StepGraph` + persistent staging buffers cleanly.
+    pub fn clear_graph_cache(&mut self) {
+        if self.warm_state.is_some() && self.engine.is_cuda() {
+            let _ = self.engine.sync_compute();
+        }
+        self.warm_state = None;
+    }
+
+    /// [`StepGraph`] statistics from the most recent [`Self::denoise`] call.
+    pub fn last_graph_stats(&self) -> GraphStats {
+        self.last_graph_stats
+    }
+
+    /// Number of warm graph-cache hits across [`Self::denoise`] calls.
+    pub fn graph_cache_hits(&self) -> u64 {
+        self.graph_cache_hits
+    }
+
+    /// Number of warm graph-cache misses / geometry rebuilds across [`Self::denoise`] calls.
+    pub fn graph_cache_misses(&self) -> u64 {
+        self.graph_cache_misses
     }
 
     pub fn transformer(&self) -> &BriaFibo2Transformer2DModel {
@@ -213,15 +361,18 @@ impl Fibo2Pipeline {
     /// Run Fibo 2.0's `FlowMatchEulerDiscreteScheduler` denoising loop on initial FP32 noise
     /// `initial_latents_f32` (`[rows * cols * patch_channels]`, exact `(c, dy, dx)` patch order).
     ///
-    /// - Keeps `latents_f32` in strict FP32 across all steps (`latents += (sigma_next - sigma) * v`).
+    /// - Keeps `latents_f32` resident on-device in strict FP32 across all steps
+    ///   (`latents += (sigma_next - sigma) * v`, zero per-step D2H/H2D round-trips!).
     /// - Precomputes Perceiver gist tokens & 3D RoPE tables ONCE before the loop.
-    /// - Runs 2 separate batch=1 passes when `guidance_scale > 1.0`.
+    /// - Captures/replays a single cached [`StepGraph`] across `noise_refiner` + `layers`
+    ///   (running both CFG branches inside one block-streaming pass) and reuses persistent
+    ///   staging buffers across warm requests with matching geometry.
     /// - Switches between `base` and `prompt` at `sigma <= text_images_max_noise_level`.
     pub fn denoise<F, C>(
         &mut self,
         params: &Fibo2GenerateParams,
         cond: &Fibo2DenoiseConditioning,
-        mut latents_f32: Vec<f32>,
+        latents_f32: Vec<f32>,
         mut on_step: F,
         mut is_cancelled: C,
     ) -> Result<Fibo2DenoiseOutput>
@@ -258,100 +409,246 @@ impl Fibo2Pipeline {
             ));
         }
 
-        let scratch_bytes = 256 * 1024 * 1024;
-        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), scratch_bytes)?;
-        if let Some(ref loras) = self.loras {
-            ctx = ctx.with_loras(Arc::clone(loras));
-        }
+        let ctx_grids: Vec<(usize, usize)> = cond
+            .context_latents
+            .iter()
+            .map(|c| (c.rows, c.cols))
+            .collect();
 
-        // Upload & persist context reference latents once.
-        let mut ctx_tensors = Vec::with_capacity(cond.context_latents.len());
-        let mut ctx_grids = Vec::with_capacity(cond.context_latents.len());
-        for clat in &cond.context_latents {
-            let t = ctx.from_host_bf16(&clat.tokens_bf16, [1, clat.rows * clat.cols, patch_c])?;
-            ctx_tensors.push(persist_tensor(&ctx, &t)?);
-            ctx_grids.push((clat.rows, clat.cols));
-        }
-        let ctx_refs: Vec<&Tensor> = ctx_tensors.iter().collect();
-
-        // Precompute Perceiver gist tokens + persistent 3D RoPE tables ONCE before stepping.
-        let prompt_bundles = cond.prompt.upload(&ctx)?;
-        let prompt_pre = self.transformer.precompute_text(&ctx, &prompt_bundles)?;
-        let base_pre = match cond.base {
-            Some(ref b) => {
-                let bb = b.upload(&ctx)?;
-                Some(self.transformer.precompute_text(&ctx, &bb)?)
+        // Take or build the reusable StepCtx (keeping the same scratch arena across warm calls!).
+        let prev_warm = self.warm_state.take();
+        let mut ctx = match prev_warm {
+            Some(ref w) => {
+                // Keep `prev_warm` intact until we know whether geometry hits or misses.
+                let _ = w;
+                None
             }
-            None => None,
-        };
-        let neg_pre = if do_cfg {
-            let nb = cond
-                .negative
-                .as_ref()
-                .expect("checked above")
-                .upload(&ctx)?;
-            Some(self.transformer.precompute_text(&ctx, &nb)?)
-        } else {
-            None
+            None => {
+                let mut c = StepCtx::with_engine(Arc::clone(&self.engine), 256 * 1024 * 1024)?;
+                if let Some(ref loras) = self.loras {
+                    c = c.with_loras(Arc::clone(loras));
+                }
+                Some(c)
+            }
         };
 
-        let img_rope = persist_rope(
-            &ctx,
-            &build_fibo2_image_rope(&ctx, &self.transformer.config, rows, cols, &ctx_grids)?,
-        )?;
-        let prompt_rope = persist_rope(
-            &ctx,
-            &build_fibo2_joint_rope(
-                &ctx,
-                &self.transformer.config,
-                prompt_pre.num_gist_tokens,
-                rows,
-                cols,
-                &ctx_grids,
-            )?,
-        )?;
-        let base_rope = match base_pre {
-            Some(ref bp) => Some(persist_rope(
-                &ctx,
-                &build_fibo2_joint_rope(
-                    &ctx,
-                    &self.transformer.config,
-                    bp.num_gist_tokens,
-                    rows,
-                    cols,
-                    &ctx_grids,
-                )?,
-            )?),
-            None => None,
-        };
-        let neg_rope = match neg_pre {
-            Some(ref np) => Some(persist_rope(
-                &ctx,
-                &build_fibo2_joint_rope(
-                    &ctx,
-                    &self.transformer.config,
-                    np.num_gist_tokens,
-                    rows,
-                    cols,
-                    &ctx_grids,
-                )?,
-            )?),
-            None => None,
+        // Precompute Perceiver gist tokens ONCE before stepping using the active StepCtx.
+        let (prompt_pre, base_pre, neg_pre, lora_count, lora_fp) = {
+            let prep_ctx = match prev_warm {
+                Some(ref w) => &w.ctx,
+                None => ctx.as_ref().expect("created above"),
+            };
+            prep_ctx.begin_step();
+            let prompt_bundles = cond.prompt.upload(prep_ctx)?;
+            let prompt_pre = self.transformer.precompute_text(prep_ctx, &prompt_bundles)?;
+            let base_pre = match cond.base {
+                Some(ref b) => {
+                    prep_ctx.begin_step();
+                    let bb = b.upload(prep_ctx)?;
+                    Some(self.transformer.precompute_text(prep_ctx, &bb)?)
+                }
+                None => None,
+            };
+            let neg_pre = if do_cfg {
+                prep_ctx.begin_step();
+                let nb = cond
+                    .negative
+                    .as_ref()
+                    .expect("checked above")
+                    .upload(prep_ctx)?;
+                Some(self.transformer.precompute_text(prep_ctx, &nb)?)
+            } else {
+                None
+            };
+            (
+                prompt_pre,
+                base_pre,
+                neg_pre,
+                prep_ctx.loras().len(),
+                lora_set_fingerprint(prep_ctx),
+            )
         };
 
         let sigmas = fibo2_sigmas_with_terminal(params.steps, img_tokens);
         let total_steps = params.steps.max(1);
+
+        let initial_use_base =
+            base_pre.is_some() && sigmas[0] > params.text_images_max_noise_level;
+        let initial_cond_pre = if initial_use_base {
+            base_pre.as_ref().expect("checked")
+        } else {
+            &prompt_pre
+        };
+        let initial_cond_text_len = initial_cond_pre
+            .injection_bundles
+            .first()
+            .map_or(Ok(0), |t| t.dim(1))?;
+        let (neg_text_len, neg_gist_tokens) = match neg_pre {
+            Some(ref np) => (
+                np.injection_bundles
+                    .first()
+                    .map_or(Ok(0), |t| t.dim(1))?,
+                np.num_gist_tokens,
+            ),
+            None => (0, 0),
+        };
+
+        let target_geom = Fibo2CachedGeometry {
+            rows,
+            cols,
+            cond_text_len: initial_cond_text_len,
+            cond_gist_tokens: initial_cond_pre.num_gist_tokens,
+            neg_text_len,
+            neg_gist_tokens,
+            do_cfg,
+            ctx_grids: ctx_grids.clone(),
+            lora_count,
+            lora_fingerprint: lora_fp,
+        };
+
+        let graphs_active = self.graphs_enabled && self.engine.is_cuda();
+        let mut warm = match prev_warm {
+            Some(mut w)
+                if w.geometry == target_geom
+                    && w.ctx.scratch().capacity_bytes() == w.captured_scratch_capacity
+                    && w.graph.is_enabled() == graphs_active =>
+            {
+                // Warm cache HIT: update existing fixed-VA persistent staging buffers in-place!
+                w.ctx.begin_step();
+                let lat_tmp = w.ctx.from_host_f32(&latents_f32, [1, img_tokens, patch_c])?;
+                nn::copy_into(&w.ctx, &lat_tmp, &mut w.latents_f32)?;
+                for (clat, dst) in cond.context_latents.iter().zip(w.ctx_tensors.iter_mut()) {
+                    w.ctx.upload_bf16_into(dst, &clat.tokens_bf16)?;
+                }
+                copy_precomputed_text_into(&w.ctx, initial_cond_pre, &mut w.cond_text)?;
+                if let (Some(src_n), Some(dst_n)) = (neg_pre.as_ref(), w.neg_text.as_mut()) {
+                    copy_precomputed_text_into(&w.ctx, src_n, dst_n)?;
+                }
+                self.graph_cache_hits += 1;
+                w
+            }
+            other => {
+                // Warm cache MISS: invalidate old StepGraph BEFORE dropping old persistent buffers,
+                // reusing the same StepCtx + StepGraph owner (zero slot collision or leak!).
+                let (mut graph, reused_ctx) = match other {
+                    Some(mut old) => {
+                        if self.engine.is_cuda() {
+                            self.engine.sync_compute()?;
+                        }
+                        old.graph.invalidate_all();
+                        let g = if old.graph.is_enabled() == graphs_active {
+                            old.graph
+                        } else {
+                            drop(old.graph);
+                            StepGraph::new(graphs_active)
+                        };
+                        (g, old.ctx)
+                    }
+                    None => (
+                        StepGraph::new(graphs_active),
+                        ctx.take().expect("created above"),
+                    ),
+                };
+                // Clear any stale entries just in case.
+                graph.invalidate_all();
+                reused_ctx.begin_step();
+
+                let mut latents_gpu =
+                    reused_ctx.alloc_persistent([1, img_tokens, patch_c], DType::F32)?;
+                let lat_tmp = reused_ctx.from_host_f32(&latents_f32, [1, img_tokens, patch_c])?;
+                nn::copy_into(&reused_ctx, &lat_tmp, &mut latents_gpu)?;
+
+                let pred_cond_bf16 =
+                    reused_ctx.alloc_persistent([1, img_tokens, patch_c], DType::Bf16)?;
+                let pred_uncond_bf16 = if do_cfg {
+                    Some(reused_ctx.alloc_persistent([1, img_tokens, patch_c], DType::Bf16)?)
+                } else {
+                    None
+                };
+                let zero_shift_tmp = reused_ctx.from_host_f32_as_bf16(
+                    &vec![0.0_f32; self.transformer.config.dim],
+                    [1, self.transformer.config.dim],
+                )?;
+                let zero_shift = persist_tensor(&reused_ctx, &zero_shift_tmp)?;
+
+                let mut ctx_tensors = Vec::with_capacity(cond.context_latents.len());
+                for clat in &cond.context_latents {
+                    let mut dst = reused_ctx
+                        .alloc_persistent([1, clat.rows * clat.cols, patch_c], DType::Bf16)?;
+                    reused_ctx.upload_bf16_into(&mut dst, &clat.tokens_bf16)?;
+                    ctx_tensors.push(dst);
+                }
+
+                let img_rope = persist_rope(
+                    &reused_ctx,
+                    &build_fibo2_image_rope(
+                        &reused_ctx,
+                        &self.transformer.config,
+                        rows,
+                        cols,
+                        &ctx_grids,
+                    )?,
+                )?;
+                let cond_rope = persist_rope(
+                    &reused_ctx,
+                    &build_fibo2_joint_rope(
+                        &reused_ctx,
+                        &self.transformer.config,
+                        initial_cond_pre.num_gist_tokens,
+                        rows,
+                        cols,
+                        &ctx_grids,
+                    )?,
+                )?;
+                let neg_rope = match neg_pre {
+                    Some(ref np) => Some(persist_rope(
+                        &reused_ctx,
+                        &build_fibo2_joint_rope(
+                            &reused_ctx,
+                            &self.transformer.config,
+                            np.num_gist_tokens,
+                            rows,
+                            cols,
+                            &ctx_grids,
+                        )?,
+                    )?),
+                    None => None,
+                };
+                let cond_text = allocate_staged_text(&reused_ctx, initial_cond_pre)?;
+                let neg_text = match neg_pre {
+                    Some(ref np) => Some(allocate_staged_text(&reused_ctx, np)?),
+                    None => None,
+                };
+
+                self.graph_cache_misses += 1;
+                let cap = reused_ctx.scratch().capacity_bytes();
+                Fibo2WarmGraphState {
+                    graph,
+                    geometry: target_geom,
+                    captured_scratch_capacity: cap,
+                    latents_f32: latents_gpu,
+                    pred_cond_bf16,
+                    pred_uncond_bf16,
+                    zero_shift,
+                    img_rope,
+                    cond_rope,
+                    neg_rope,
+                    cond_text,
+                    neg_text,
+                    ctx_tensors,
+                    ctx: reused_ctx,
+                }
+            }
+        };
+
+        let mut active_is_base = initial_use_base;
         let mut steps_executed = 0usize;
+        let mut cancelled = false;
 
         for step_idx in 0..total_steps {
             if is_cancelled() {
-                return Ok(Fibo2DenoiseOutput {
-                    latents_f32,
-                    rows,
-                    cols,
-                    steps_executed,
-                    cancelled: true,
-                });
+                cancelled = true;
+                break;
             }
 
             let sigma = sigmas[step_idx];
@@ -359,69 +656,99 @@ impl Fibo2Pipeline {
             let dt = (next_sigma - sigma) as f32;
             let t_f32 = [sigma as f32];
 
-            // T2I text-image noise gate: use `base` while sigma > text_images_max_noise_level.
+            // T2I text-image noise gate: switch `base` -> `prompt` once `sigma <= max_noise_level`.
             let use_base = base_pre.is_some() && sigma > params.text_images_max_noise_level;
-            let (active_text, active_rope) = if use_base {
-                (
-                    base_pre.as_ref().expect("checked"),
-                    base_rope.as_ref().expect("checked"),
-                )
-            } else {
-                (&prompt_pre, &prompt_rope)
-            };
+            if use_base != active_is_base {
+                let next_pre = if use_base {
+                    base_pre.as_ref().expect("checked")
+                } else {
+                    &prompt_pre
+                };
+                let next_text_len = next_pre
+                    .injection_bundles
+                    .first()
+                    .map_or(Ok(0), |t| t.dim(1))?;
+                if next_text_len == warm.geometry.cond_text_len
+                    && next_pre.num_gist_tokens == warm.geometry.cond_gist_tokens
+                {
+                    // Matching text geometry: update staging buffers in-place with ZERO graph invalidation!
+                    copy_precomputed_text_into(&warm.ctx, next_pre, &mut warm.cond_text)?;
+                } else {
+                    // Text length or gist count changed: invalidate StepGraph cleanly while preserving
+                    // on-device FP32 `latents_f32`, `neg_text`, and `ctx_tensors`!
+                    if self.engine.is_cuda() {
+                        self.engine.sync_compute()?;
+                    }
+                    warm.graph.invalidate_all();
+                    warm.ctx.begin_step();
+                    warm.cond_text = allocate_staged_text(&warm.ctx, next_pre)?;
+                    warm.cond_rope = persist_rope(
+                        &warm.ctx,
+                        &build_fibo2_joint_rope(
+                            &warm.ctx,
+                            &self.transformer.config,
+                            next_pre.num_gist_tokens,
+                            rows,
+                            cols,
+                            &ctx_grids,
+                        )?,
+                    )?;
+                    warm.geometry.cond_text_len = next_text_len;
+                    warm.geometry.cond_gist_tokens = next_pre.num_gist_tokens;
+                    self.graph_cache_misses += 1;
+                }
+                active_is_base = use_base;
+            }
 
-            ctx.begin_step();
-            let hidden_bf16 = ctx.from_host_f32_as_bf16(&latents_f32, [1, img_tokens, patch_c])?;
-            let pred_cond_t = self.transformer.forward_tokens(
-                &mut ctx,
+            warm.ctx.begin_step();
+            let hidden_bf16 = nn::to_dtype(&warm.ctx, &warm.latents_f32, DType::Bf16)?;
+            let ctx_refs: Vec<&Tensor> = warm.ctx_tensors.iter().collect();
+            self.transformer.forward_tokens_cfg_into(
+                &mut warm.ctx,
                 &hidden_bf16,
                 &ctx_refs,
                 &t_f32,
-                active_text,
-                &img_rope,
-                active_rope,
+                &warm.cond_text,
+                warm.neg_text.as_ref(),
+                &warm.img_rope,
+                &warm.cond_rope,
+                warm.neg_rope.as_ref(),
+                &warm.zero_shift,
                 step_idx,
                 total_steps,
+                Some(&mut warm.graph),
+                &mut warm.pred_cond_bf16,
+                warm.pred_uncond_bf16.as_mut(),
             )?;
-            let mut vel = ctx.to_host_f32(&pred_cond_t)?;
 
-            if do_cfg {
-                ctx.begin_step();
-                let hidden_uncond =
-                    ctx.from_host_f32_as_bf16(&latents_f32, [1, img_tokens, patch_c])?;
-                let pred_uncond_t = self.transformer.forward_tokens(
-                    &mut ctx,
-                    &hidden_uncond,
-                    &ctx_refs,
-                    &t_f32,
-                    neg_pre.as_ref().expect("checked"),
-                    &img_rope,
-                    neg_rope.as_ref().expect("checked"),
-                    step_idx,
-                    total_steps,
-                )?;
-                let vel_uncond = ctx.to_host_f32(&pred_uncond_t)?;
-                let g = params.guidance_scale;
-                for (vc, vu) in vel.iter_mut().zip(vel_uncond.iter()) {
-                    *vc = *vu + g * (*vc - *vu);
-                }
-            }
+            // Strict-FP32 CFG blend + FlowMatch Euler update 100% on-device!
+            fibo2_gpu_cfg_euler_step_f32(
+                &warm.ctx,
+                &mut warm.latents_f32,
+                &warm.pred_cond_bf16,
+                warm.pred_uncond_bf16.as_ref(),
+                params.guidance_scale,
+                dt,
+            )?;
 
-            // Strict FP32 FlowMatch Euler update: x_{i+1} = x_i + (sigma_{i+1} - sigma_i) * v
-            for (x, v) in latents_f32.iter_mut().zip(vel.iter()) {
-                *x += dt * *v;
-            }
-
+            warm.captured_scratch_capacity = warm.ctx.scratch().capacity_bytes();
             steps_executed += 1;
             on_step(steps_executed, total_steps);
         }
 
+        if self.engine.is_cuda() {
+            self.engine.sync_compute()?;
+        }
+        self.last_graph_stats = warm.graph.stats();
+        let out_latents_f32 = warm.ctx.to_host_f32(&warm.latents_f32)?;
+        self.warm_state = Some(warm);
+
         Ok(Fibo2DenoiseOutput {
-            latents_f32,
+            latents_f32: out_latents_f32,
             rows,
             cols,
             steps_executed,
-            cancelled: false,
+            cancelled,
         })
     }
 
