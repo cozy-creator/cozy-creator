@@ -337,19 +337,20 @@ export function Player({ field, path, machine, sound, seek, auto, from, onTime, 
   const onlyShown = useRef(shows && !auto)
   const [drawn, setDrawn] = useState(false)
   const sourceKey = JSON.stringify([path ?? null, machine?.project ?? null, machine?.run ?? null, machine?.output ?? null, soundProject ?? null, soundSha ?? null])
-  const lastSource = useRef(sourceKey)
+  const [prevSource, setPrevSource] = useState(sourceKey)
 
-  // Reset player state cleanly whenever the underlying source props change.
-  useEffect(() => {
-    if (lastSource.current === sourceKey) return
-    lastSource.current = sourceKey
+  // Reset player state synchronously during render when source props change so effects never fire a spurious open() on the new source.
+  if (prevSource !== sourceKey) {
+    setPrevSource(sourceKey)
     setConverted(false)
     setDrawn(false)
     setWhy("This browser can't play it")
+    setState(auto || shows ? "waiting" : "idle")
+  }
+  useLayoutEffect(() => {
     onlyShown.current = shows && !auto
     wanted.current = from ?? null
-    setState(auto || shows ? "waiting" : "idle")
-  }, [sourceKey, auto, shows, from])
+  }, [sourceKey])
 
   // Closed, it drives nothing.
   useEffect(() => {

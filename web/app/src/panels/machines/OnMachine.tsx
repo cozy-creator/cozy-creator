@@ -74,10 +74,15 @@ export function OnMachine<Body extends object, Answer>({
     const { key } = sent.current
     const work = () => ask(placed(stated?.agreed), key)
     void sending.run(async () => {
-      const answer = await work()
-      sent.current = null
-      setQuoted(null)
-      onDone(answer)
+      try {
+        const answer = await work()
+        sent.current = null
+        setQuoted(null)
+        onDone(answer)
+      } catch (error) {
+        if (!lost(error)) sent.current = null
+        throw error
+      }
     })
   }
 
@@ -85,8 +90,8 @@ export function OnMachine<Body extends object, Answer>({
   const stated = current?.answer
   const priced = stated && offered(stated)
   const busy = pricing.busy || sending.busy
-  // Hold auto-reload while quoting, quoted, sending, or keeping an uncertain retry idempotency key.
-  useReloadHold(Boolean(current) || busy || Boolean(sent.current))
+  // Hold auto-reload while quoting, quoted, sending, or keeping an uncertain retry idempotency key for the current ask.
+  useReloadHold(Boolean(current) || busy || (sent.current?.asked === asked && lost(sending.error)))
   const blocked = disabled || busy || (isNew(on) && Boolean(stated) && !stated?.quote.agreed)
 
   return (

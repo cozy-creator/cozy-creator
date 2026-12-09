@@ -134,15 +134,17 @@ test("P0-6: cozy-webrtc parseLink and answer reject SDP injection and malformed 
     assert.throws(() => webrtc.answer("a=mid:0", { address: bad, fingerprint: fpColon }, "cred"), { name: "Error", code: "link" })
   }
 
-  // Session closes with protocol error instead of throwing on invalid JSON.
-  let closedPc = false
-  const fakePc = { addEventListener() {}, close() { closedPc = true } }
-  const fakeDc = { readyState: "open", send() {}, close() {} }
-  const session = new webrtc.Session(fakePc, fakeDc, 1024)
-  fakeDc.onmessage({ data: "{not valid json" })
-  const reason = await session.closed
-  assert.equal(reason.code, "protocol")
-  assert.equal(closedPc, true)
+  // Session closes with protocol error instead of throwing on invalid JSON or non-object JSON (e.g. "null").
+  for (const payload of ["{not valid json", "null", "123", "[]"]) {
+    let closedPc = false
+    const fakePc = { addEventListener() {}, close() { closedPc = true } }
+    const fakeDc = { readyState: "open", send() {}, close() {} }
+    const session = new webrtc.Session(fakePc, fakeDc, 1024)
+    fakeDc.onmessage({ data: payload })
+    const reason = await session.closed
+    assert.equal(reason.code, "protocol")
+    assert.equal(closedPc, true)
+  }
 })
 
 // P1-1: Strassen native stages & media-agnostic decoding

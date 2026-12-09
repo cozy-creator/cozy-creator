@@ -367,7 +367,7 @@ export function Stage(props: StageProps) {
     const sameCards = (a: CardSummary[], b: CardSummary[]) =>
       a.length === b.length && a.every((one, i) => {
         const other = b[i]
-        return one.name === other.name && one.label === other.label && one.selected === other.selected && one.cancel === other.cancel
+        return one.id === other.id && one.name === other.name && one.label === other.label && one.selected === other.selected && one.cancel === other.cancel
       })
     const publishOverlays = () => {
       const next: typeof overlays = []
@@ -384,7 +384,8 @@ export function Stage(props: StageProps) {
     const publishCards = (changed?: ReadonlySet<string>) => {
       const nodes = board.getNodes()
       // Fast path during drags: if count is unchanged and no changed node altered its name or selection, skip O(N) rebuild.
-      if (changed && nodes.length === prevCards.length) {
+      // Pure reorders emit changed.size === 0 and must still rebuild order.
+      if (changed && changed.size > 0 && nodes.length === prevCards.length) {
         let relevant = false
         for (const id of changed) {
           const node = board.getNode(id)

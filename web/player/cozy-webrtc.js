@@ -110,6 +110,9 @@ export class Session {
       let msg;
       try { msg = JSON.parse(e.data); }
       catch { return this.#close(new CozyError("protocol", "The machine sent malformed control JSON.")); }
+      if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+        return this.#close(new CozyError("protocol", "The machine sent a non-object control message."));
+      }
       this.#control(msg);
     };
     dc.onclose = () => this.#close(new CozyError("lost", "The connection to the machine closed."));

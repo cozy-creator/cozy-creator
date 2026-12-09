@@ -43,8 +43,8 @@ function Connectivity() {
   const owed = useSignal(outbox.owed)
   const version = useSignal(bridge.newVersion)
   const paidOrder = useSignal(rentalOrder)
-  // Keep auto-reload held across the whole tab while any rental order is active/uncertain, even if the drawer is closed.
-  useReloadHold(paidOrder.state !== "idle")
+  // Keep auto-reload held across the whole tab while a rental order is in-flight or uncertain, even if the drawer is closed.
+  useReloadHold(paidOrder.state === "quoting" || paidOrder.state === "placing" || paidOrder.state === "uncertain")
   useEffect(() => {
     if (version) reloadWhenSafe(outbox)
   }, [version, outbox])
