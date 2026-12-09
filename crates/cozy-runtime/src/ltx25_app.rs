@@ -1120,7 +1120,7 @@ pub fn run_ltx25_synthetic_pipeline<W: Write + Send>(
 }
 
 /// Write LTX-2.5 MP4 artifact into `<spool>/video-0` and canonical `result.canonical`,
-/// returning `(ResultRef, Vec<Output>)` matching TensorD's wire contract.
+/// returning `(ResultRef, Vec<Output>)` matching Engine's wire contract.
 pub fn write_ltx25_spool_outputs(
     invoke: &executor_api::Invoke,
     variant_name: &str,

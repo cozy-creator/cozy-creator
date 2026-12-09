@@ -14,8 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// `cozy machine serve` (and the `engine` binary's run modes): this computer's machine, which
-/// Calcifer starts when something uses it, or with `--rental` a provider's pod.
+/// `cozy machine serve`: this computer's standalone machine, or with `--rental` a provider's pod.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::Args)]
 pub struct Flags {
     /// A provider's pod: Hub lease, readiness receipt, idle release.

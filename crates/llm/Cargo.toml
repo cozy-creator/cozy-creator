@@ -13,7 +13,7 @@ publish.workspace = true
 name = "cozy-llama"
 path = "src/main.rs"
 
-# Temporary compatibility alias kept until strassen-publish.yaml & tensord native_executor.rs
+# Temporary compatibility alias kept until strassen-publish.yaml & engine's native_executor.rs
 # finish switching to `cozy-llama` in a dedicated follow-up cleanup PR.
 [[bin]]
 name = "cozy-llm"

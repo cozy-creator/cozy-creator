@@ -13,7 +13,6 @@ members = [
     "crates/engine",
     "crates/executor-api",
     "crates/llm",
-    "crates/machine-daemon",
     "crates/models/anima",
     "crates/models/birefnet",
     "crates/models/fibo-2",

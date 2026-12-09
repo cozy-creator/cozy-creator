@@ -157,7 +157,7 @@ impl Flux2RequestExtras {
         })
     }
 
-    /// Resolve any reference asset paths against TensorD's `Invoke.inputs` map.
+    /// Resolve any reference asset paths against Engine's `Invoke.inputs` map.
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
         for r in &mut self.references {
             r.resolve_inputs(inputs_map);

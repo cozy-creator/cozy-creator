@@ -1,6 +1,5 @@
-//! The machine role: `cozy machine serve` on this computer (Calcifer starts it when something
-//! uses it), `--rental` on a pod; and the `engine` binary's modes, which Engine's and
-//! Calcifer's tests run.
+//! The machine role: `cozy machine serve` (standalone on this computer, or `--rental` on a pod)
+//! and the shared wiring used by in-process local hosting inside Calcifer.
 use crate::{
     config::{self, Flags},
     machine::grant::Lifetime,
@@ -126,30 +125,10 @@ pub(crate) fn own(root: &std::path::Path, store: &std::path::Path, stuck: Option
     Ok(((lock, claim), store))
 }
 
-/// `cozy machine probe-gpus` (the `machine-daemon` binary's `probe-gpus`): a process of its own opening the GPUs for the machine
+/// `cozy machine probe-gpus`: a process of its own opening the GPUs for the machine
 /// (`machine::receipt::gpus`). Not for people.
 pub fn probe_gpus(args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
     crate::machine::receipt::probe_gpus(args)
-}
-
-/// `machine-daemon version --json`: what a candidate binary declares to the machine's update.
-pub fn version() -> io::Result<()> {
-    #[derive(serde::Serialize)]
-    struct Version {
-        name: &'static str,
-        version: &'static str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        commit: Option<&'static str>,
-        api: [&'static str; 1],
-    }
-    let record = Version {
-        name: "machine-daemon",
-        version: ::api::VERSION,
-        commit: Some(::api::COMMIT),
-        api: ["cozy.machine.v1"],
-    };
-    println!("{}", serde_json::to_string(&record)?);
-    Ok(())
 }
 
 /// Runs the machine from its grant: identity and readiness under the machine root, the engine

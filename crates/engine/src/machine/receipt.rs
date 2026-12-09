@@ -150,7 +150,7 @@ fn opened(gpus: &[platform::gpu::Gpu], contexts: bool) -> Result<Vec<Option<plat
     };
     let mut command = std::process::Command::new(program);
     // `cozy machine probe-gpus` (from `cozy machine serve` or in-process `cozy calcifer`,
-    // matching `crates/cozy/src/main.rs` which ignores `--json`), or the `engine` binary's `probe-gpus`.
+    // matching `crates/cozy/src/main.rs` which ignores `--json`).
     if std::env::args_os()
         .skip(1)
         .find(|word| word != "--json")

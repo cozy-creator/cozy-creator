@@ -1,6 +1,7 @@
 # Cozy machine
 
-Engine (executable `engine`) is the Rust daemon that owns the machine API, execution journal,
+Engine is the Rust library crate embedded in the `cozy` binary (`cozy machine serve` on a pod,
+and in-process inside `cozy calcifer` locally) that owns the machine API, execution journal,
 scheduling and executor supervision. It uses embedded TensorFS to make selected
 model weights and metadata available to Runtime and to fill, retain and release shared CPU weight buffers.
 Python cozy-runtime executors run package code, construct models and use their own TensorFS
@@ -22,15 +23,11 @@ cargo clippy -p engine --all-targets -- -D warnings
 
 ## Release
 
-Engine releases nothing on its own while it moves into the `cozy` binary as `cozy machine serve`
-(xs-043 T). Until then cozy-runtime's Linux wheel bundles the output of `task release`
-(manylinux_2_28 container: glibc 2.28 floor, `version --json` names the commit) at its `engine.pin`,
-which names a `cozy-creator/engine` commit until Runtime fetches this tree instead. cozy's dev-build
-makes the same binary with `build=machine-daemon`.
+Engine ships inside the `cozy` binary (`cozy machine serve` on pods, and in-process inside
+`cozy calcifer` locally). Use `dev-build.yaml` with `build=cozy` for dev builds.
 
 ## Run
 
 ```sh
-target/debug/machine-daemon version --json
-target/debug/machine-daemon run [--rental]   # what `cozy machine serve` runs
+cargo run -p cozy -- machine serve [--rental]
 ```

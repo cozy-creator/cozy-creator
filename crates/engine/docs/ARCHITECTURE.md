@@ -1,6 +1,6 @@
 # Architecture
 
-Engine (executable `engine`) is the Rust daemon that owns the API, execution journal,
+Engine (`cozy machine serve` on a pod, or in-process inside Calcifer locally) owns the API, execution journal,
 node scheduling and executor supervision. Package code runs in Python executors (cozy-runtime)
 inside each package environment. TensorFS is a library embedded in Engine and used inside
 Runtime; it is not a separate daemon. Engine has no CUDA context: executors own device
@@ -73,7 +73,7 @@ code is still not sandboxed.
 
 | Module | Owns | Main types | Owner |
 |---|---|---|---|
-| `main.rs`, `serve.rs` | `serve`/`version` commands, the state root's owner lock and store claim, wiring | — | D2 (rental config) |
+| `serve.rs` | `cozy machine serve` / `probe-gpus` commands, the state root's owner lock and store claim, wiring | — | D2 (rental config) |
 | `api/server.rs` | The pinned-TLS listener (h2 and http/1.1) and the readiness self-probe | `MachineIdentity`, `serve` | D1 |
 | `api/http.rs` | The machine API's Router (`MACHINE-API.md`): auth, refusals as the error envelope, SSE, ranged outputs, object parts | `router`, `Refusal` | H |
 | `api/auth.rs` | Admitted keys (a rental's Hub lease) and each open stream's authority | `Authority`, `Keys`, `StreamAuthority` | D1 |

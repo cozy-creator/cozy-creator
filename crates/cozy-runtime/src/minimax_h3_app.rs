@@ -103,7 +103,7 @@ pub const H3_DEFAULT_FULL_STEPS: usize = 50;
 /// Default PDD-8 Turbo denoising steps for MiniMax-H3.
 pub const H3_DEFAULT_TURBO_STEPS: usize = 8;
 
-/// Input media source accepted in MiniMax-H3 requests (local path / TensorD asset input, or
+/// Input media source accepted in MiniMax-H3 requests (local path / Engine asset input, or
 /// inline decoded buffers for deterministic tests).
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaSource {
@@ -131,7 +131,7 @@ pub enum MediaSource {
 }
 
 impl MediaSource {
-    /// Resolve any asset reference key stored as a `MediaSource::Path` against TensorD's
+    /// Resolve any asset reference key stored as a `MediaSource::Path` against Engine's
     /// `Invoke.inputs` map (where `PrepareRequest` had an empty map and `Invoke` supplies the
     /// materialized local file paths).
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
@@ -210,7 +210,7 @@ pub struct MinimaxH3Request {
 }
 
 impl MinimaxH3Request {
-    /// Parse and validate a Cozy `minimax-h3` JSON payload + optional TensorD `invoke.inputs` map.
+    /// Parse and validate a Cozy `minimax-h3` JSON payload + optional Engine `invoke.inputs` map.
     pub fn from_payload(
         payload: &Value,
         entrypoint: &str,
@@ -578,7 +578,7 @@ impl MinimaxH3Request {
         f
     }
 
-    /// Resolve all media/context/adapter asset keys in this request against TensorD's
+    /// Resolve all media/context/adapter asset keys in this request against Engine's
     /// `Invoke.inputs` path map.
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
         if inputs_map.is_empty() {
@@ -3275,7 +3275,7 @@ fn cancelled_h3_output(req: &MinimaxH3Request) -> MinimaxH3Output {
 
 /// Write a `minimax-h3` video artifact (`attempt:<id>/video/0` -> `<spool>/video-0`, `video/mp4`),
 /// optional `AVContext` v3 sidecar (`<spool>/tensor-av_context.safetensors`), and `result.canonical`
-/// matching TensorD's exact `device_executor::read_result` + `spool_name` custody contract.
+/// matching Engine's exact `device_executor::read_result` + `spool_name` custody contract.
 pub fn write_minimax_h3_spool_outputs(
     invoke: &executor_api::Invoke,
     variant_name: &str,

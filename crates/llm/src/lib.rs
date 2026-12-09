@@ -20,7 +20,7 @@
 //! - [`engine`]: Real `libllama` tokenize / chunked prefill / decode / stop-sequence streaming
 //!   and intermediate hidden-state extraction (`cb_eval` `l_out-{layer}` / multi-layer /
 //!   `result_norm` + BF16/F32 safetensors spool writer) with strict teardown order.
-//! - [`server`]: `executor-api` IPC harness speaking TensorD's length-prefixed JSON seam for
+//! - [`server`]: `executor-api` IPC harness speaking Engine's length-prefixed JSON seam for
 //!   `"generate"`, `"chat"`, and `"encode_hidden_states"`.
 
 #![deny(unsafe_code, clippy::undocumented_unsafe_blocks)]

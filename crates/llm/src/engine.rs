@@ -138,7 +138,7 @@ pub struct GenerationOutput {
     pub stats: GenerationStats,
 }
 
-/// Resolve the logical CUDA device ordinal given TensorD's `devices` string (e.g. `"0"`,
+/// Resolve the logical CUDA device ordinal given Engine's `devices` string (e.g. `"0"`,
 /// `"cuda:1"`, `"1,2"`, `"GPU-..."`, `""`) and an optional `CUDA_VISIBLE_DEVICES` mask.
 pub fn resolve_cuda_device_ordinal(devices: &str, cuda_visible_devices: Option<&str>) -> i32 {
     let token = devices
@@ -174,7 +174,7 @@ pub fn resolve_cuda_device_ordinal(devices: &str, cuda_visible_devices: Option<&
     token.parse::<i32>().ok().filter(|&d| d >= 0).unwrap_or(0)
 }
 
-/// Parse the first logical CUDA device ordinal from TensorD's `devices` string (e.g. `"0"`,
+/// Parse the first logical CUDA device ordinal from Engine's `devices` string (e.g. `"0"`,
 /// `"cuda:1"`, `"1,2"`, `""`), accounting for `CUDA_VISIBLE_DEVICES` isolation.
 pub fn parse_first_device(devices: &str) -> i32 {
     let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();

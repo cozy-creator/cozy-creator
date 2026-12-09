@@ -1,6 +1,6 @@
 //! `executor-api` IPC server for `cozy-llama` (`crates/llm`).
 //!
-//! Speaks TensorD's exact 4-byte big-endian length-prefixed JSON wire seam (`crates/tensord/src/seam.rs`)
+//! Speaks Engine's exact 4-byte big-endian length-prefixed JSON wire seam (`crates/engine/src/seam.rs`)
 //! over cross-platform `platform::ipc` transport (Unix domain sockets on Linux/macOS, overlapped
 //! Windows Named Pipes on Windows), making `cozy-llama` a drop-in zero-Python native executor binary
 //! for text/multimodal generation (`generate`/`chat`) and intermediate hidden-state extraction
@@ -524,7 +524,7 @@ type TestHiddenStateHook = Box<
         + Send,
 >;
 
-/// Stateful executor handling `executor_api::Command` messages from TensorD.
+/// Stateful executor handling `executor_api::Command` messages from Engine.
 pub struct ExecutorServer {
     root: PathBuf,
     allocator: Arc<AllocatorBridge>,
@@ -771,7 +771,7 @@ impl ExecutorServer {
         res
     }
 
-    /// Connect to a TensorD / Calcifer listening IPC endpoint (Unix domain socket on Linux/macOS,
+    /// Connect to an Engine / Calcifer listening IPC endpoint (Unix domain socket on Linux/macOS,
     /// Windows Named Pipe via `platform::ipc` on Windows) and serve `executor-api` commands until
     /// clean EOF.
     pub fn serve_connect(&mut self, endpoint: &Path) -> io::Result<()> {
@@ -1454,7 +1454,7 @@ impl ExecutorServer {
             ));
         }
 
-        // Exact TensorD spool naming convention (`crates/tensord/src/device_executor.rs::spool_name`):
+        // Exact Engine spool naming convention (`crates/engine/src/device_executor.rs::spool_name`):
         // `attempt:<request_id>/tensor/<name>` -> `<spool>/tensor-<name>`.
         let asset_ref = format!("attempt:{}/tensor/{base_name}", invoke.request_id);
         let spool_filename = format!("tensor-{base_name}");
