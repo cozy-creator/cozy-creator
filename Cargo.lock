@@ -1282,6 +1282,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "ember-dit"
+version = "0.28.0-dev"
+dependencies = [
+ "clap",
+ "ember-kernels",
+ "executor-api",
+ "flux-2",
+ "libloading 0.9.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+ "varena",
+]
+
+[[package]]
+name = "ember-kernels"
+version = "0.28.0-dev"
+dependencies = [
+ "libloading 0.9.0",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "enum-as-inner"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1446,6 +1474,17 @@ dependencies = [
  "crc32fast",
  "miniz_oxide",
  "zlib-rs",
+]
+
+[[package]]
+name = "flux-2"
+version = "0.28.0-dev"
+dependencies = [
+ "ember-kernels",
+ "serde",
+ "serde_json",
+ "tensorfs",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -1,0 +1,42 @@
+[package]
+name = "ember-dit"
+description = "Zero-Python Rust DiT diffusion & video executor (xs-232): TensorFS + varena VMM + explicit per-block cuGraphLaunch behind executor-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ember_dit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ember-dit"
+path = "src/main.rs"
+
+[features]
+default = []
+# Dynamic CUDA Driver / cuBLASLt / precompiled Ember kernel sidecar FFI + varena VMM residency.
+cuda = ["dep:varena", "dep:libloading", "tensorfs/cuda", "ember-kernels/cuda"]
+
+[dependencies]
+clap.workspace = true
+ember-kernels = { path = "../kernels" }
+executor-api.workspace = true
+flux-2 = { path = "../models/flux-2" }
+serde.workspace = true
+serde_json.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+libloading = { workspace = true, optional = true }
+varena = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
