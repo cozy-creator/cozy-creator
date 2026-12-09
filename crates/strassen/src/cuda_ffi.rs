@@ -2250,9 +2250,9 @@ impl CublasLt {
             destroy: self.desc_destroy,
         };
 
-        let trans_a: c_int = CUBLAS_OP_T;
+        let trans_a: c_int = if trans_w { CUBLAS_OP_T } else { CUBLAS_OP_N };
         let trans_b: c_int = CUBLAS_OP_N;
-        // SAFETY: Setting TRANSA=T, TRANSB=N for column-major `(W @ X^T) = Y^T`.
+        // SAFETY: Setting TRANSA (`T` for `X @ W^T`, `N` for `X @ B`), TRANSB=N.
         check_cublas("cublasLtMatmulDescSetAttribute(TRANSA)", unsafe {
             (self.desc_set_attr)(
                 desc_guard.raw,
@@ -2297,13 +2297,18 @@ impl CublasLt {
         }
 
         let mut a_layout: CublasLtMatrixLayout = std::ptr::null_mut();
-        // SAFETY: Valid layout parameters.
+        let (a_rows, a_cols) = if trans_w {
+            (k as u64, n as u64)
+        } else {
+            (n as u64, k as u64)
+        };
+        // SAFETY: Valid layout parameters for A_col (`W^T [K, N]` when `trans_w`, `B^T [N, K]` otherwise).
         check_cublas("cublasLtMatrixLayoutCreate(A)", unsafe {
             (self.layout_create)(
                 &mut a_layout,
                 a_type as c_int,
-                k as u64,
-                n as u64,
+                a_rows,
+                a_cols,
                 w_stride as i64,
             )
         })?;

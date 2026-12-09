@@ -506,7 +506,22 @@ impl StepGraph {
                 record(ctx)?;
                 let cursor_end = ctx.scratch().cursor();
                 let (segments, segment_cursors) = guard.finish(cursor_start, cursor_end)?;
-                entry.scratch_gen = ctx.engine().graph_scratch_generation();
+                let post_scratch_gen = ctx.engine().graph_scratch_generation();
+                if post_scratch_gen != current_scratch_gen {
+                    // An eager break (e.g. `ctx.no_graph(...)`) reallocated scratch mid-capture,
+                    // so earlier captured segments may have baked now-freed VAs. Stay WarmedUp and
+                    // recapture cleanly on the next step at `post_scratch_gen`.
+                    entry.scratch_gen = post_scratch_gen;
+                    entry.state = GraphState::WarmedUp;
+                    entry.cursor_start = cursor_start;
+                    entry.cursor_end = cursor_end;
+                    entry.segments.clear();
+                    entry.segment_cursors.clear();
+                    self.stats.invalidations += 1;
+                    self.stats.warmups += 1;
+                    return Ok(GraphRunOutcome::Warmup);
+                }
+                entry.scratch_gen = post_scratch_gen;
                 entry.state = GraphState::Captured;
                 entry.cursor_start = cursor_start;
                 entry.cursor_end = cursor_end;
@@ -739,6 +754,61 @@ mod tests {
         );
         assert_eq!(runs, 4);
         assert_eq!(graph.stats().invalidations, 1);
+    }
+
+    #[test]
+    fn step_graph_mid_capture_scratch_generation_bump_defers_capture() {
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(4, 0, geometry_hash(&[1, 64, 64]));
+
+        // Step 0 -> Warmup
+        ctx.begin_step();
+        assert_eq!(
+            graph.run(&mut ctx, key, |_| Ok(())).unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        assert_eq!(graph.state_of(4, 0), Some(GraphState::WarmedUp));
+
+        // Step 1 -> Capture attempt where a `no_graph` eager break bumps scratch generation
+        // mid-capture: MUST NOT mark Captured (returns Warmup and clears stale segments)!
+        ctx.begin_step();
+        let o1 = graph
+            .run(&mut ctx, key, |c| {
+                c.no_graph(|ec| {
+                    ec.engine().bump_graph_scratch_generation_for_test();
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(o1, GraphRunOutcome::Warmup);
+        assert_eq!(graph.state_of(4, 0), Some(GraphState::WarmedUp));
+        assert_eq!(graph.segment_count(4, 0), Some(0));
+        assert_eq!(graph.stats().captures, 0);
+        assert_eq!(graph.stats().invalidations, 1);
+
+        // Step 2 -> Clean capture at the new stable generation -> Step 3 replays cleanly!
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |c| {
+                    assert!(c.is_capturing());
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Captured
+        );
+        assert_eq!(graph.state_of(4, 0), Some(GraphState::Captured));
+
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |_| {
+                    panic!("captured graph should replay without re-running closure")
+                })
+                .unwrap(),
+            GraphRunOutcome::Replayed
+        );
     }
 
     #[test]

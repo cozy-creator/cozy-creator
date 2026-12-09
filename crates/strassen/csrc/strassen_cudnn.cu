@@ -857,13 +857,51 @@ cudnnBackendDescriptor_t make_reduction_op(
     return op;
 }
 
+// RAII helper declared BEFORE `std::lock_guard<std::mutex> lock(g.mu);` so C++ reverse-order
+// destruction guarantees `g.mu` is unlocked BEFORE `cudaDeviceSynchronize()` + `cudaFree(...)`
+// runs (preventing multi-GPU NCCL / peer-stream deadlocks while still eliminating UAFs).
+struct DeferredDeviceFrees {
+    int device = -1;
+    std::vector<void*> ptrs;
+
+    void push(int dev, void* ptr) {
+        if (ptr != nullptr) {
+            if (device < 0) {
+                device = dev;
+            }
+            ptrs.push_back(ptr);
+        }
+    }
+
+    ~DeferredDeviceFrees() {
+        if (ptrs.empty()) {
+            return;
+        }
+        int prev_dev = -1;
+        bool switched = false;
+        if (device >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device) {
+            if (cudaSetDevice(device) == cudaSuccess) {
+                switched = true;
+            }
+        }
+        (void)cudaDeviceSynchronize();
+        for (void* p : ptrs) {
+            (void)cudaFree(p);
+        }
+        if (switched) {
+            (void)cudaSetDevice(prev_dev);
+        }
+    }
+};
+
 // Build and finalize a cuDNN 9 Composite SDPA execution plan matching NVIDIA `cudnn-frontend`'s
 // canonical 10-op graph (BMM1 -> MUL(scale) -> MAX -> SUB -> EXP -> SUM -> LOG -> ADD(stats) ->
 // DIV(bf16) -> BMM2), which cuDNN 9 fuses into WGMMA FA3 on sm_90 and tcgen05 UMMA on sm_100/103.
 CachedSdpaPlan build_sdpa_plan_locked(
     GlobalState& g,
     DeviceCudnnState& ds,
-    const SdpaPlanKey& key) {
+    const SdpaPlanKey& key,
+    DeferredDeviceFrees& deferred_frees) {
     CachedSdpaPlan result;
     const auto& api = g.api;
     DescScope scope(api);
@@ -1061,8 +1099,7 @@ CachedSdpaPlan build_sdpa_plan_locked(
                         continue;
                     }
                     if (ds.workspace != nullptr) {
-                        cudaDeviceSynchronize();
-                        cudaFree(ds.workspace);
+                        deferred_frees.push(key.device, ds.workspace);
                         ds.scratch_generation += 1;
                     }
                     ds.workspace = new_ws;
@@ -1086,7 +1123,8 @@ CachedSdpaPlan build_sdpa_plan_locked(
 CachedConvPlan build_conv2d_nhwc_plan_locked(
     GlobalState& g,
     DeviceCudnnState& ds,
-    const ConvPlanKey& key) {
+    const ConvPlanKey& key,
+    DeferredDeviceFrees& deferred_frees) {
     CachedConvPlan result;
     const auto& api = g.api;
     DescScope scope(api);
@@ -1233,8 +1271,7 @@ CachedConvPlan build_conv2d_nhwc_plan_locked(
                         continue;
                     }
                     if (ds.workspace != nullptr) {
-                        cudaDeviceSynchronize();
-                        cudaFree(ds.workspace);
+                        deferred_frees.push(key.device, ds.workspace);
                         ds.scratch_generation += 1;
                     }
                     ds.workspace = new_ws;
@@ -1253,9 +1290,11 @@ CachedConvPlan build_conv2d_nhwc_plan_locked(
 }
 
 bool ensure_conv_nhwc_scratch_locked(
+    int dev,
     DeviceCudnnState& ds,
     size_t needed_bytes,
-    bool allow_alloc) {
+    bool allow_alloc,
+    DeferredDeviceFrees& deferred_frees) {
     if (needed_bytes <= ds.conv_nhwc_scratch_cap) {
         return true;
     }
@@ -1267,8 +1306,7 @@ bool ensure_conv_nhwc_scratch_locked(
         return false;
     }
     if (ds.conv_nhwc_scratch != nullptr) {
-        cudaDeviceSynchronize();
-        cudaFree(ds.conv_nhwc_scratch);
+        deferred_frees.push(dev, ds.conv_nhwc_scratch);
         ds.scratch_generation += 1;
     }
     ds.conv_nhwc_scratch = new_buf;
@@ -1286,7 +1324,8 @@ int execute_conv2d_nhwc_graph_locked(
     void* caller_ws,
     size_t caller_ws_bytes,
     bool capturing,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    DeferredDeviceFrees& deferred_frees) {
     if (!g.api.graph_ready) {
         return static_cast<int>(cudaErrorNotSupported);
     }
@@ -1295,7 +1334,7 @@ int execute_conv2d_nhwc_graph_locked(
         if (capturing) {
             return static_cast<int>(cudaErrorNotSupported);
         }
-        auto built = build_conv2d_nhwc_plan_locked(g, ds, key);
+        auto built = build_conv2d_nhwc_plan_locked(g, ds, key, deferred_frees);
         it = g.conv_plans.emplace(key, built).first;
     }
     if (!it->second.supported || it->second.plan == nullptr) {
@@ -1491,6 +1530,7 @@ int prepare_sdpa_impl(
         return static_cast<int>(cudaErrorNotSupported);
     }
     auto& g = state();
+    DeferredDeviceFrees deferred_frees;
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     if (!g.api.graph_ready) {
@@ -1517,7 +1557,7 @@ int prepare_sdpa_impl(
     };
     auto it = g.sdpa_plans.find(key);
     if (it == g.sdpa_plans.end()) {
-        auto built = build_sdpa_plan_locked(g, *ds, key);
+        auto built = build_sdpa_plan_locked(g, *ds, key, deferred_frees);
         it = g.sdpa_plans.emplace(key, built).first;
     }
     return it->second.supported ? static_cast<int>(cudaSuccess)
@@ -1567,6 +1607,7 @@ int execute_sdpa_bf16_impl(
 
     const bool capturing = stream_is_capturing(stream);
     auto& g = state();
+    DeferredDeviceFrees deferred_frees;
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     if (!g.api.graph_ready) {
@@ -1586,7 +1627,7 @@ int execute_sdpa_bf16_impl(
             // Never finalize new cuDNN plans or allocate workspace during CUDA Graph capture.
             return static_cast<int>(cudaErrorNotSupported);
         }
-        auto built = build_sdpa_plan_locked(g, *ds, key);
+        auto built = build_sdpa_plan_locked(g, *ds, key, deferred_frees);
         it = g.sdpa_plans.emplace(key, built).first;
     }
     if (!it->second.supported || it->second.plan == nullptr) {
@@ -1795,6 +1836,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_prepare(
     }
 
     auto& g = strassen_cudnn::state();
+    strassen_cudnn::DeferredDeviceFrees deferred_frees;
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     if (!g.api.graph_ready) {
@@ -1814,7 +1856,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_prepare(
     };
     auto it = g.conv_plans.find(key);
     if (it == g.conv_plans.end()) {
-        auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key);
+        auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key, deferred_frees);
         it = g.conv_plans.emplace(key, built).first;
     }
     return it->second.supported ? static_cast<int>(cudaSuccess)
@@ -1854,6 +1896,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_prepare(
     const size_t scratch_needed = x_bytes + w_bytes + y_bytes;
 
     auto& g = strassen_cudnn::state();
+    strassen_cudnn::DeferredDeviceFrees deferred_frees;
     std::lock_guard<std::mutex> lock(g.mu);
     const int dev = strassen_cudnn::current_cuda_device();
     auto* ds = strassen_cudnn::ensure_device_handle_locked(g, dev, true);
@@ -1861,7 +1904,8 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_prepare(
         return static_cast<int>(cudaErrorNotSupported);
     }
     if (scratch_needed <= strassen_cudnn::kMaxAutoConvScratchBytes) {
-        return strassen_cudnn::ensure_conv_nhwc_scratch_locked(*ds, scratch_needed, true)
+        return strassen_cudnn::ensure_conv_nhwc_scratch_locked(
+                   dev, *ds, scratch_needed, true, deferred_frees)
                    ? static_cast<int>(cudaSuccess)
                    : static_cast<int>(cudaErrorNotSupported);
     }
@@ -1904,6 +1948,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_bf16(
 
     const bool capturing = strassen_cudnn::stream_is_capturing(stream);
     auto& g = strassen_cudnn::state();
+    strassen_cudnn::DeferredDeviceFrees deferred_frees;
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     const int dev = strassen_cudnn::current_cuda_device();
@@ -1921,7 +1966,8 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_bf16(
             strassen_cudnn::align_for_nhwc(c_out, reinterpret_cast<uintptr_t>(y_nhwc)),
         };
         const int rc = strassen_cudnn::execute_conv2d_nhwc_graph_locked(
-            g, *ds, key, x_nhwc, w_nhwc, y_nhwc, workspace, workspace_bytes, capturing, stream);
+            g, *ds, key, x_nhwc, w_nhwc, y_nhwc, workspace, workspace_bytes, capturing, stream,
+            deferred_frees);
         if (rc == static_cast<int>(cudaSuccess)) {
             return rc;
         }
@@ -1969,6 +2015,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16(
 
     const bool capturing = strassen_cudnn::stream_is_capturing(stream);
     auto& g = strassen_cudnn::state();
+    strassen_cudnn::DeferredDeviceFrees deferred_frees;
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     const int dev = strassen_cudnn::current_cuda_device();
@@ -1999,13 +2046,14 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16(
         // wastes zero VRAM or GPU work.
         auto it = g.conv_plans.find(key);
         if (it == g.conv_plans.end() && !capturing) {
-            auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key);
+            auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key, deferred_frees);
             it = g.conv_plans.emplace(key, built).first;
         }
         if (it != g.conv_plans.end() && it->second.supported && it->second.plan != nullptr) {
             void* scratch_base = nullptr;
             bool transient_scratch = false;
-            if (strassen_cudnn::ensure_conv_nhwc_scratch_locked(*ds, scratch_needed, !capturing)) {
+            if (strassen_cudnn::ensure_conv_nhwc_scratch_locked(
+                    dev, *ds, scratch_needed, !capturing, deferred_frees)) {
                 scratch_base = ds->conv_nhwc_scratch;
             } else if (!capturing && scratch_needed <= strassen_cudnn::kMaxTransientConvScratchBytes) {
                 size_t free_bytes = 0;
@@ -2038,7 +2086,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16(
                 if (tx_err == cudaSuccess && tw_err == cudaSuccess) {
                     const int conv_rc = strassen_cudnn::execute_conv2d_nhwc_graph_locked(
                         g, *ds, key, x_nhwc, w_nhwc, y_nhwc,
-                        workspace, workspace_bytes, capturing, stream);
+                        workspace, workspace_bytes, capturing, stream, deferred_frees);
                     if (conv_rc == static_cast<int>(cudaSuccess)) {
                         const cudaError_t ty_err = strassen_cudnn::launch_batched_transpose_bf16(
                             y_nhwc, y, n, static_cast<int64_t>(h_out) * w_out, c_out, stream);

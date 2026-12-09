@@ -698,6 +698,7 @@ impl ParityStats {
 #[cfg(feature = "cuda")]
 pub mod gpu {
     use std::path::Path;
+    use std::sync::OnceLock;
 
     use super::UlyssesPlan;
     use crate::cuda_ffi::{CuDevicePtr, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps};
@@ -713,6 +714,7 @@ pub mod gpu {
         rank: usize,
         elem_bytes: usize,
         arch: Option<SmArch>,
+        cudnn_avail: OnceLock<bool>,
         send_slab_offsets: Vec<usize>,
         recv_slab_offsets: Vec<usize>,
         /// Contiguous packed send staging buffer for `(Q, K, V)` forward All-to-All:
@@ -770,6 +772,7 @@ pub mod gpu {
                 rank,
                 elem_bytes,
                 arch,
+                cudnn_avail: OnceLock::new(),
                 send_slab_offsets,
                 recv_slab_offsets,
                 send_qkv_buf,
@@ -1092,6 +1095,17 @@ pub mod gpu {
             Ok(())
         }
 
+        #[inline]
+        fn use_cudnn_sdpa(&self, kernels: &StrassenKernelOps) -> bool {
+            let cudnn_avail = *self
+                .cudnn_avail
+                .get_or_init(|| kernels.cudnn_sdpa_available());
+            self.arch.is_some_and(|arch| {
+                select_sdpa_backend(arch, self.plan.head_dim(), cudnn_avail)
+                    == SdpaBackend::Cudnn9Flash
+            })
+        }
+
         /// Pre-build and cache the cuDNN 9 SDPA execution plan for this rank's local head shard
         /// outside CUDA Graph capture when cuDNN 9 is preferred for `(arch, head_dim)`.
         pub fn prepare_cudnn_sdpa_bf16(&self, kernels: &StrassenKernelOps) {
@@ -1100,17 +1114,10 @@ pub mod gpu {
             } else {
                 self.plan.head_count(self.rank)
             };
-            if h_local == 0 {
+            if h_local == 0 || !self.use_cudnn_sdpa(kernels) {
                 return;
             }
             let head_dim = self.plan.head_dim();
-            let cudnn_avail = kernels.cudnn_sdpa_available();
-            let use_cudnn = self.arch.is_some_and(|arch| {
-                select_sdpa_backend(arch, head_dim, cudnn_avail) == SdpaBackend::Cudnn9Flash
-            });
-            if !use_cudnn {
-                return;
-            }
             if let (Ok(seq), Ok(heads), Ok(hd)) = (
                 i32::try_from(self.plan.seq_len()),
                 i32::try_from(h_local),
@@ -1144,11 +1151,7 @@ pub mod gpu {
                 .map_err(|_| Error::Config("head_dim overflows i32".to_owned()))?;
             let stride = (heads_usize * head_dim_usize) as i64;
             let stream = runtime.compute_stream_handle();
-            let cudnn_avail = kernels.cudnn_sdpa_available();
-            let use_cudnn = self.arch.is_some_and(|arch| {
-                select_sdpa_backend(arch, head_dim_usize, cudnn_avail) == SdpaBackend::Cudnn9Flash
-            });
-            if use_cudnn {
+            if self.use_cudnn_sdpa(kernels) {
                 return kernels.cudnn_sdpa_bf16(
                     q, k, v, out, 1, heads, seq, seq, head_dim, stride, stride, stride, stride,
                     scale, stream,
