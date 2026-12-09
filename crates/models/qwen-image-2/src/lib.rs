@@ -51,6 +51,9 @@ use strassen::kernels::{BlockKernelOp, QuantLane};
 use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits, quantize_bf16};
 use strassen::v1::weights::{WeightLoader, WeightManifest};
+pub use strassen_components::schedule::{
+    linear_seq_shift as calculate_shift, stretch_shift_to_terminal,
+};
 use tensorfs::format::Component;
 
 pub const QWEN2_VAE_SCALE_FACTOR: u32 = 16;
@@ -1020,29 +1023,6 @@ impl QwenImage2SchedulerConfig {
     }
 }
 
-pub fn calculate_shift(
-    image_seq_len: usize,
-    base_seq_len: usize,
-    max_seq_len: usize,
-    base_shift: f64,
-    max_shift: f64,
-) -> f64 {
-    let m = (max_shift - base_shift) / ((max_seq_len as f64) - (base_seq_len as f64));
-    let b = base_shift - m * (base_seq_len as f64);
-    (image_seq_len as f64) * m + b
-}
-
-pub fn stretch_shift_to_terminal(sigmas: &mut [f64], shift_terminal: f64) {
-    let Some(&last) = sigmas.last() else { return };
-    let scale = (1.0 - last) / (1.0 - shift_terminal);
-    if scale == 0.0 || !scale.is_finite() {
-        return;
-    }
-    for s in sigmas.iter_mut() {
-        *s = 1.0 - ((1.0 - *s) / scale);
-    }
-}
-
 pub fn build_qwen2_schedule(
     cfg: &QwenImage2SchedulerConfig,
     steps: usize,
@@ -1403,25 +1383,12 @@ pub fn plan_vmm_matrix(
 // ============================================================================
 
 pub fn timestep_sinusoidal_bf16(values: &[f32], dim: usize) -> Vec<u8> {
-    let half = dim / 2;
-    let neg_log = -(QWEN2_TIMESTEP_MAX_PERIOD.ln());
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| ((neg_log * (i as f64) / (half as f64)).exp()) as f32)
-        .collect();
-    let mut out = Vec::with_capacity(values.len() * dim * 2);
-    for &v in values {
-        let scaled = (QWEN2_TIMESTEP_TIME_FACTOR as f32) * v;
-        for &freq in &freqs {
-            out.extend_from_slice(&f32_to_bf16_bits((scaled * freq).cos()).to_le_bytes());
-        }
-        for &freq in &freqs {
-            out.extend_from_slice(&f32_to_bf16_bits((scaled * freq).sin()).to_le_bytes());
-        }
-        if !dim.is_multiple_of(2) {
-            out.extend_from_slice(&0u16.to_le_bytes());
-        }
-    }
-    out
+    strassen_components::schedule::sinusoidal_timestep_embedding_bf16(
+        values,
+        dim,
+        strassen_components::schedule::SinusoidalTimestepConfig::qwen_f32(),
+    )
+    .expect("qwen-image-2 timestep_sinusoidal_bf16 requires finite timesteps and non-zero dim")
 }
 
 pub fn zero_center_rms_norm_bf16(

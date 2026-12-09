@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    FLUX2_ROPE_AXES_DIMS, FLUX2_ROPE_THETA, Flux2Config, grid_position_ids, reference_time_index,
-    text_position_ids,
+    FLUX2_REFERENCE_TIME_STEP, FLUX2_ROPE_AXES_DIMS, FLUX2_ROPE_THETA, Flux2Config,
+    grid_position_ids, text_position_ids,
 };
-use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::scheduler::f32_to_bf16_bits;
 use strassen::{Error, Result};
+use strassen_components::rope::flux2_4d_positions;
+use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 
 pub use strassen::ops::{AttnBackend, BenchWeightLane};
 pub use strassen::tensor::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
@@ -382,52 +384,19 @@ pub fn build_flux2_rope_tables_with_references(
     txt_len: u32,
     ref_grids: &[(u32, u32)],
 ) -> (Vec<f32>, Vec<f32>) {
-    let ref_tokens: usize = ref_grids
-        .iter()
-        .map(|&(r, c)| (r as usize) * (c as usize))
-        .sum();
-    let mut ids: Vec<[f64; 4]> =
-        Vec::with_capacity((txt_len as usize) + (rows as usize) * (cols as usize) + ref_tokens);
-    ids.extend(
-        text_position_ids(txt_len)
+    let ids: Vec<[f64; 4]> =
+        flux2_4d_positions(rows, cols, txt_len, ref_grids, FLUX2_REFERENCE_TIME_STEP)
             .into_iter()
-            .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])]),
-    );
-    ids.extend(
-        grid_position_ids(rows, cols, 0)
-            .into_iter()
-            .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])]),
-    );
-    for (idx, &(r, c)) in ref_grids.iter().enumerate() {
-        let t = reference_time_index(idx as u32);
-        ids.extend(
-            grid_position_ids(r, c, t)
-                .into_iter()
-                .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])]),
-        );
-    }
+            .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])])
+            .collect();
     build_flux2_rope_tables_from_ids(&ids)
 }
 
 /// Exact Diffusers `Timesteps(num_channels=dim, flip_sin_to_cos=True, downscale_freq_shift=0)`
 /// encoding of `bf16(bf16(value) * 1000.0)` returned as little-endian BF16 bytes (`dim * 2` B).
 pub fn timestep_sinusoidal_bf16(value: f32, dim: usize) -> Vec<u8> {
-    let half = dim / 2;
-    let t_bf16 = bf16_bits_to_f32(f32_to_bf16_bits(value));
-    let scaled = f64::from(bf16_bits_to_f32(f32_to_bf16_bits(t_bf16 * 1000.0)));
-    let neg_log_max = -(10000.0_f64.ln());
-    let mut cos_part = Vec::with_capacity(half);
-    let mut sin_part = Vec::with_capacity(half);
-    for i in 0..half {
-        let arg = scaled * (neg_log_max * (i as f64) / (half as f64)).exp();
-        cos_part.push(arg.cos() as f32);
-        sin_part.push(arg.sin() as f32);
-    }
-    let mut out = Vec::with_capacity(dim * 2);
-    for v in cos_part.into_iter().chain(sin_part) {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-    }
-    out
+    sinusoidal_timestep_embedding_bf16(&[value], dim, SinusoidalTimestepConfig::flux_bf16())
+        .expect("flux-2 timestep_sinusoidal_bf16 requires finite timestep and positive even dim")
 }
 
 #[cfg(feature = "cuda")]
@@ -922,6 +891,8 @@ pub mod gpu {
 
 #[cfg(test)]
 mod tests {
+    use strassen::scheduler::bf16_bits_to_f32;
+
     use super::*;
     use crate::Flux2Model;
     use strassen::weights::CheckpointResolver;

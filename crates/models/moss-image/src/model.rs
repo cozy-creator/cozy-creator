@@ -4,11 +4,16 @@
 
 use std::sync::Arc;
 
-use flux_2::{
-    Flux2Vae, noise_start_latent_bf16, prepare_reference_rgb, truncate_schedule_for_denoise,
-};
+use flux_2::{Flux2Vae, prepare_reference_rgb, truncate_schedule_for_denoise};
 use sdxl::vae::{VaeConfig, VaeTileConfig};
 use serde::{Deserialize, Serialize};
+pub(crate) use strassen_components::fixture::deterministic_bf16_vec;
+use strassen_components::fixture::noise_start_latent_bf16;
+pub use strassen_components::rope::{
+    moss_4d_positions as moss_joint_positions, moss_image_positions, moss_reference_positions,
+    moss_text_positions,
+};
+use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 use strassen_media::image::encode_png_rgb;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use strassen::ctx::StepCtx;
@@ -21,7 +26,7 @@ use strassen::models::ModelFamily;
 use strassen::nn::{
     self, AttnSpec, Attention, KvCacheOp, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
 };
-use strassen::scheduler::{MossSnappedSchedule, f32_to_bf16_bits};
+use strassen::scheduler::MossSnappedSchedule;
 use strassen::v1::adapter::{LoraAdapter, LoraSet};
 use strassen::v1::graph::{StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, StorageRef, Tensor};
@@ -119,72 +124,6 @@ pub fn moss_cfg_geometry_hash(
 // Split-Half 4D RoPE `(r, f, h, w)` Position Builders & Sinusoidal Timestep
 // ============================================================================
 
-/// 4D `(r, f, h, w)` RoPE coordinates for `text_len` text tokens: `[0, 0..text_len, 0, 0]`.
-pub fn moss_text_positions(text_len: usize) -> Vec<[f32; 4]> {
-    (0..text_len).map(|f| [0.0, f as f32, 0.0, 0.0]).collect()
-}
-
-/// 4D `(r, f, h, w)` RoPE coordinates for a target image grid `(rows, cols)` centered on its
-/// canvas with `r = 0`, `f = text_len` (`packages/moss-image/moss_image/model.py::positions`).
-pub fn moss_image_positions(rows: usize, cols: usize, text_len: usize) -> Vec<[f32; 4]> {
-    let mut out = Vec::with_capacity(rows * cols);
-    let h_center = if rows > 0 {
-        (rows - 1) as f32 * 0.5
-    } else {
-        0.0
-    };
-    let w_center = if cols > 0 {
-        (cols - 1) as f32 * 0.5
-    } else {
-        0.0
-    };
-    let f_val = text_len as f32;
-    for r in 0..rows {
-        let h = (r as f32) - h_center;
-        for c in 0..cols {
-            let w = (c as f32) - w_center;
-            out.push([0.0, f_val, h, w]);
-        }
-    }
-    out
-}
-
-/// Joint 4D `(r, f, h, w)` coordinates for MOSS-Image's single stream: image tokens FIRST,
-/// followed by text tokens (`cat((image, text), 0)`).
-pub fn moss_joint_positions(rows: usize, cols: usize, text_len: usize) -> Vec<[f32; 4]> {
-    let mut out = moss_image_positions(rows, cols, text_len);
-    out.extend(moss_text_positions(text_len));
-    out
-}
-
-/// 4D `(r, f, h, w)` coordinates for one or more reference image grids encoded at `t = 0`:
-/// each reference `i` gets `r = 1 + i`, `f = 0`, and centered `(h, w)` on its own grid.
-pub fn moss_reference_positions(ref_grids: &[(usize, usize)]) -> Vec<[f32; 4]> {
-    let total: usize = ref_grids.iter().map(|&(r, c)| r * c).sum();
-    let mut out = Vec::with_capacity(total);
-    for (ref_idx, &(rows, cols)) in ref_grids.iter().enumerate() {
-        let r_axis = (ref_idx + 1) as f32;
-        let h_center = if rows > 0 {
-            (rows - 1) as f32 * 0.5
-        } else {
-            0.0
-        };
-        let w_center = if cols > 0 {
-            (cols - 1) as f32 * 0.5
-        } else {
-            0.0
-        };
-        for row in 0..rows {
-            let h = (row as f32) - h_center;
-            for col in 0..cols {
-                let w = (col as f32) - w_center;
-                out.push([r_axis, 0.0, h, w]);
-            }
-        }
-    }
-    out
-}
-
 /// Build a split-half 4D RoPE table from `(r, f, h, w)` coordinates matching
 /// `packages/moss-image/moss_image/model.py::MossTransformer::phase` + `rotate`.
 pub fn build_moss_rope_table(
@@ -206,21 +145,8 @@ pub fn build_moss_rope_table(
 /// Exact f64 sinusoidal timestep embedding matching `MossTransformer::modulation`:
 /// `freq[i] = 10000^(-i / (freq_dim / 2))`, `[cos(t * freq); sin(t * freq)]` cast to BF16.
 pub fn moss_timestep_sinusoidal_bf16(timestep: f32, freq_dim: usize) -> Vec<u8> {
-    let half = freq_dim / 2;
-    let t = f64::from(timestep);
-    let mut cos_part = Vec::with_capacity(half);
-    let mut sin_part = Vec::with_capacity(half);
-    for i in 0..half {
-        let freq = 10_000.0_f64.powf(-(i as f64) / (half as f64));
-        let phase = t * freq;
-        cos_part.push(phase.cos() as f32);
-        sin_part.push(phase.sin() as f32);
-    }
-    let mut out = Vec::with_capacity(freq_dim * 2);
-    for v in cos_part.into_iter().chain(sin_part) {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-    }
-    out
+    sinusoidal_timestep_embedding_bf16(&[timestep], freq_dim, SinusoidalTimestepConfig::unscaled_f64())
+        .expect("moss_timestep_sinusoidal_bf16 requires finite timestep and positive even freq_dim")
 }
 
 // ============================================================================
@@ -1771,18 +1697,4 @@ impl Pipeline for MossImagePipeline {
         }
         Ok(out)
     }
-}
-
-pub(crate) fn deterministic_bf16_vec(seed: u64, elems: usize, scale: f32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(elems * 2);
-    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    for _ in 0..elems {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let sample = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        let unit = ((sample >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
-        out.extend_from_slice(&f32_to_bf16_bits(unit * scale).to_le_bytes());
-    }
-    out
 }

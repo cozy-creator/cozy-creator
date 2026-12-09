@@ -10,7 +10,8 @@ use strassen::model::{
 };
 use strassen::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
 use strassen::nn::{self, AttnSpec, LinearPrologue};
-use strassen::scheduler::{MossSnappedSchedule, bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::scheduler::MossSnappedSchedule;
+use strassen_components::fixture::{bf16_bytes_to_f32, f32_to_bf16_bytes};
 use strassen::v1::graph::StepGraph;
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::WeightLoader;
@@ -48,23 +49,6 @@ fn tiny_config(uncond_skip_layers: Vec<usize>) -> MossImageConfig {
         text_encoder_model: "Qwen3.5-9B".into(),
         text_encoder_norm_key: "language_model.norm.weight".into(),
     }
-}
-
-fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
-        .collect()
-}
-
-fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-    }
-    out
 }
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {

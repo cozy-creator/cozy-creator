@@ -118,22 +118,16 @@ pub fn build_wan_rope_table(
     width: usize,
     frames: &[usize],
 ) -> Result<RopeTable> {
-    let total = frames
-        .len()
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(width))
-        .ok_or_else(|| Error::Config("build_wan_rope_table token count overflow".into()))?;
-    let mut positions = Vec::with_capacity(total);
-    for &t in frames {
-        let tf = t as f32;
-        for y in 0..height {
-            let yf = y as f32;
-            for x in 0..width {
-                positions.push(vec![tf, yf, x as f32]);
-            }
-        }
-    }
-    RopeTable::from_nd_axes(ctx, &positions, &rope_spans, 10_000.0, RopeLayout::Interleaved)
+    let frames_f32: Vec<f32> = frames.iter().map(|&t| t as f32).collect();
+    strassen_components::rope::build_3d_grid_rope(
+        ctx,
+        &frames_f32,
+        height,
+        width,
+        rope_spans,
+        10_000.0,
+        RopeLayout::Interleaved,
+    )
 }
 
 /// Low-quality frame token projection (`lq_proj`):

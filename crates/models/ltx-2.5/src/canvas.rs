@@ -21,6 +21,7 @@ use strassen::engine::ProcessGroup;
 use strassen::model::RunCallbacks;
 use strassen::nn::{AttnSpec, Attention, UlyssesMode};
 use strassen::v1::tensor::{DType, Tensor};
+use strassen_components::fixture::splitmix64;
 
 use crate::audio_vae::AutoencoderKLLTX2Audio;
 use crate::connectors::Ltx25TextConnectors;
@@ -65,14 +66,6 @@ impl Ltx25NoiseDraw {
     pub const fn new(seed: u64, step: u64, stream: u64) -> Self {
         Self { seed, step, stream }
     }
-}
-
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
 }
 
 #[inline]
@@ -181,80 +174,22 @@ pub fn ancestral_euler_step(
             mask.len()
         )));
     }
-    if !sigma.is_finite() || sigma <= 0.0 {
-        return Err(Ltx25Error::Config(format!(
-            "ancestral_euler_step sigma ({sigma}) must be finite and > 0"
-        )));
-    }
-    if !next_sigma.is_finite() || next_sigma < 0.0 || next_sigma > sigma {
-        return Err(Ltx25Error::Config(format!(
-            "ancestral_euler_step next_sigma ({next_sigma}) must be finite and in [0, {sigma}]"
-        )));
-    }
-    if !eta.is_finite() || eta < 0.0 {
-        return Err(Ltx25Error::Config(format!(
-            "ancestral_euler_step eta ({eta}) must be finite and >= 0"
-        )));
-    }
-    if !mask.iter().any(|&m| m > 0.0) {
-        return Ok(());
-    }
-
-    let s_f32 = sigma as f32;
-    if next_sigma == 0.0 {
-        for i in 0..n {
-            let m = mask[i];
-            sample[i] = if m <= 0.0 {
-                clean[i]
-            } else {
-                let x0 = sample[i] - velocity[i] * s_f32;
-                clean[i] + m * (x0 - clean[i])
-            };
-        }
-        return Ok(());
-    }
-
-    let down = next_sigma * (1.0 + (next_sigma / sigma - 1.0) * eta);
-    let ratio = (down / sigma) as f32;
-    let one_minus_ratio = (1.0 - down / sigma) as f32;
-
-    if eta <= 0.0 {
-        for i in 0..n {
-            let m = mask[i];
-            if m <= 0.0 {
-                sample[i] = clean[i];
-                continue;
-            }
-            let x0 = sample[i] - velocity[i] * s_f32;
-            let denoised = clean[i] + m * (x0 - clean[i]);
-            sample[i] = ratio * sample[i] + one_minus_ratio * denoised;
-        }
-        return Ok(());
-    }
-
-    let kept = 1.0 - next_sigma;
-    let lowered = 1.0 - down;
-    let (scale_kept, renoise) = if lowered.abs() <= 1e-12 {
-        (1.0_f32, 0.0_f32)
+    let noise = if eta > 0.0 && next_sigma > 0.0 && mask.iter().any(|&m| m > 0.0) {
+        Some(counter_gaussian_f32(n, draw))
     } else {
-        let ratio_kl = kept / lowered;
-        let var = (next_sigma * next_sigma - down * down * ratio_kl * ratio_kl).max(0.0);
-        (ratio_kl as f32, var.sqrt() as f32)
+        None
     };
-    let noise = counter_gaussian_f32(n, draw);
-    for i in 0..n {
-        let m = mask[i];
-        if m <= 0.0 {
-            sample[i] = clean[i];
-            continue;
-        }
-        let x0 = sample[i] - velocity[i] * s_f32;
-        let denoised = clean[i] + m * (x0 - clean[i]);
-        let stepped = ratio * sample[i] + one_minus_ratio * denoised;
-        let updated = scale_kept * stepped + noise[i] * renoise;
-        sample[i] = clean[i] + m * (updated - clean[i]);
-    }
-    Ok(())
+    strassen_components::schedule::ancestral_euler_step(
+        sample,
+        velocity,
+        clean,
+        mask,
+        sigma,
+        next_sigma,
+        eta,
+        noise.as_deref(),
+    )
+    .map_err(|e| Ltx25Error::Config(e.to_string()))
 }
 
 /// Two-stage LTX-2.5 `canvas()` scheduler (`eta = 1.0` ancestral Stage 1 over the 8 distilled

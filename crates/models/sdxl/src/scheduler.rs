@@ -7,8 +7,11 @@
 //! `algorithm_type = "dpmsolver++"`, `solver_order = 2`, `use_karras_sigmas = true`) and
 //! `UNet2DConditionModel` `Timesteps(flip_sin_to_cos=True, downscale_freq_shift=0)`.
 
-use strassen::scheduler::f32_to_bf16_bits;
 use serde::{Deserialize, Serialize};
+use strassen::scheduler::f32_to_bf16_bits;
+use strassen_components::schedule::{
+    SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16, sinusoidal_timestep_embedding_f32,
+};
 
 /// SDXL Base 1.0 default training timestep count.
 pub const SDXL_NUM_TRAIN_TIMESTEPS: usize = 1000;
@@ -300,28 +303,14 @@ pub fn sdxl_time_ids(height: u32, width: u32) -> [f32; 6] {
 /// Exact Diffusers `Timesteps(num_channels=dim, flip_sin_to_cos=True, downscale_freq_shift=0)`
 /// sinusoidal embedding of scalar `value` (note: SDXL passes raw `t` without `* 1000.0`).
 pub fn sdxl_sinusoidal_embedding_f32(value: f64, dim: usize) -> Vec<f32> {
-    let half = dim / 2;
-    let neg_log_max_period = -(10000.0_f64.ln());
-    let mut cos_part = Vec::with_capacity(half);
-    let mut sin_part = Vec::with_capacity(half);
-    for i in 0..half {
-        let exponent = neg_log_max_period * (i as f64) / (half as f64);
-        let arg = value * exponent.exp();
-        cos_part.push(arg.cos() as f32);
-        sin_part.push(arg.sin() as f32);
-    }
-    // `flip_sin_to_cos = True`: `[cos; sin]`.
-    cos_part.into_iter().chain(sin_part).collect()
+    sinusoidal_timestep_embedding_f32(&[value], dim, SinusoidalTimestepConfig::unscaled_f64())
+        .expect("sdxl_sinusoidal_embedding_f32 requires finite value and positive even dim")
 }
 
 /// Same as [`sdxl_sinusoidal_embedding_f32`], encoded directly as little-endian BF16 bytes.
 pub fn sdxl_sinusoidal_embedding_bf16(value: f64, dim: usize) -> Vec<u8> {
-    let f32s = sdxl_sinusoidal_embedding_f32(value, dim);
-    let mut out = Vec::with_capacity(f32s.len() * 2);
-    for v in f32s {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-    }
-    out
+    sinusoidal_timestep_embedding_bf16(&[value], dim, SinusoidalTimestepConfig::unscaled_f64())
+        .expect("sdxl_sinusoidal_embedding_bf16 requires finite value and positive even dim")
 }
 
 /// Project SDXL's 6 micro-conditioning `time_ids` scalars through `Timesteps(256)` -> `1536` floats,

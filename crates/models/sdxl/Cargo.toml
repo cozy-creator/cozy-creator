@@ -18,11 +18,12 @@ path = "src/bin/bench_sdxl.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar / varena VMM execution for UNet & Conv2d VAE.
-cuda = ["strassen/cuda"]
+cuda = ["strassen/cuda", "strassen-components/cuda"]
 
 [dependencies]
 clap.workspace = true
 strassen = { path = "../../strassen" }
+strassen-components.workspace = true
 strassen-media.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn::cat;
 use strassen::v1::tensor::{DType, Tensor};
+pub use strassen_components::fixture::{
+    DeterministicNormalRng, f16_bits_to_f32, f32_to_f16_bits,
+};
 
 use crate::{MinimaxH3Error, Result};
 
@@ -556,91 +559,6 @@ pub fn denormalize_ncthw_to_rgb8_frames(
     Ok(out)
 }
 
-/// Exact IEEE-754 binary32 -> binary16 (round-to-nearest-even) conversion in safe Rust.
-pub fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-
-    if exp == 0xFF {
-        // Inf or NaN.
-        if mant == 0 {
-            return sign | 0x7C00;
-        }
-        let payload = ((mant >> 13) as u16) | 0x0200;
-        return sign | 0x7C00 | payload;
-    }
-
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        return sign | 0x7C00; // Overflow -> Inf
-    }
-    if unbiased < -25 {
-        return sign; // Strictly below half the smallest subnormal (2^-25) -> signed zero
-    }
-    if unbiased < -14 {
-        // Subnormal binary16.
-        let shift = (-14 - unbiased) as u32;
-        let full_mant = mant | 0x0080_0000;
-        let total_shift = shift + 13;
-        let half_mant = full_mant >> total_shift;
-        let rem_mask = (1u32 << total_shift) - 1;
-        let rem = full_mant & rem_mask;
-        let halfway = 1u32 << (total_shift - 1);
-        let rounded = if rem > halfway || (rem == halfway && (half_mant & 1) != 0) {
-            half_mant + 1
-        } else {
-            half_mant
-        };
-        return sign | (rounded as u16);
-    }
-
-    // Normal binary16.
-    let f16_exp = (unbiased + 15) as u32;
-    let half_mant = mant >> 13;
-    let rem = mant & 0x1FFF;
-    let mut combined = (f16_exp << 10) | half_mant;
-    if rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0) {
-        combined += 1;
-    }
-    sign | (combined as u16)
-}
-
-/// Exact IEEE-754 binary16 -> binary32 conversion in safe Rust.
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let mant = u32::from(bits & 0x03FF);
-
-    let f32_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            // Subnormal -> normalize.
-            let mut m = mant;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            let f32_exp = ((e + 127) as u32) << 23;
-            sign | f32_exp | (m << 13)
-        }
-    } else if exp == 31 {
-        if mant == 0 {
-            sign | 0x7F80_0000
-        } else {
-            sign | 0x7FC0_0000 | (mant << 13)
-        }
-    } else {
-        let f32_exp = (exp + 112) << 23;
-        sign | f32_exp | (mant << 13)
-    };
-    f32::from_bits(f32_bits)
-}
-
 /// Round-trip an `f32` value through IEEE-754 FP16 (`x.to(torch.float16).float()`).
 #[inline]
 pub fn round_trip_f16_f32(val: f32) -> f32 {
@@ -659,51 +577,6 @@ pub fn round_trip_f16_tensor(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     let mut vals = ctx.to_host_f32(&x.contiguous(ctx)?)?;
     round_trip_f16_slice(&mut vals);
     upload_tensor_matching_dtype(ctx, &vals, x.shape(), x.dtype())
-}
-
-/// Deterministic standard-normal `N(0, 1)` stream driven by SplitMix64 + Box-Muller.
-#[derive(Debug, Clone)]
-pub struct DeterministicNormalRng {
-    state: u64,
-    spare: Option<f64>,
-}
-
-impl DeterministicNormalRng {
-    pub fn new(seed: u64) -> Self {
-        Self {
-            state: seed,
-            spare: None,
-        }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn next_open_unit(&mut self) -> f64 {
-        // Uniform in (0, 1) with 53-bit precision, guaranteed strictly positive for `ln`.
-        let u = (self.next_u64() >> 11) as f64;
-        (u + 0.5) * (1.0 / ((1u64 << 53) as f64))
-    }
-
-    /// Draw one `N(0, 1)` variate.
-    pub fn next_f32(&mut self) -> f32 {
-        if let Some(s) = self.spare.take() {
-            return s as f32;
-        }
-        let u1 = self.next_open_unit();
-        let u2 = self.next_open_unit();
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = 2.0 * std::f64::consts::PI * u2;
-        self.spare = Some(r * theta.sin());
-        (r * theta.cos()) as f32
-    }
 }
 
 /// Sample from a diagonal Gaussian posterior `[B, 2*C, ...]` using deterministic `seed`

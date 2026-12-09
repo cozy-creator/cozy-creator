@@ -139,16 +139,14 @@ pub fn sdxl_clip_safe_quant_policy() -> QuantPolicy {
 /// Parse an SDXL UNet quantization lane selector (`auto`, `bf16`, `fp8`, `int8`, `w4a8`) into a
 /// `strassen::v1::adapter::QuantPolicy`.
 pub fn parse_sdxl_quant_policy(raw: &str) -> Result<QuantPolicy> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok(QuantPolicy::auto()),
-        "bf16" | "bfloat16" => Ok(QuantPolicy::force_bf16()),
-        "fp8" | "fp8.rowwise" | "fp8_rowwise" => Ok(QuantPolicy::force_fp8()),
-        "int8" | "int8.convrot" | "int8_convrot" => Ok(QuantPolicy::force_int8()),
-        "w4a8" | "w4a8.convrot" | "w4a8_convrot" => Ok(QuantPolicy::force_w4a8()),
-        other => Err(SdxlError::Config(format!(
-            "unsupported SDXL quantization lane {other:?}; expected one of auto, bf16, fp8, int8, w4a8"
-        ))),
+    let policy = strassen_components::manifest::parse_quant_policy(raw)
+        .map_err(|e| SdxlError::Config(e.to_string()))?;
+    if policy == QuantPolicy::force_svdq() {
+        return Err(SdxlError::Config(format!(
+            "unsupported SDXL quantization lane {raw:?} (expected one of: auto, bf16, fp8, int8, w4a8)"
+        )));
     }
+    Ok(policy)
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ path = "src/lib.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar execution.
-cuda = ["strassen/cuda", "flux-2/cuda", "sdxl/cuda"]
+cuda = ["strassen/cuda", "strassen-components/cuda", "flux-2/cuda", "sdxl/cuda"]
 
 [dependencies]
 flux-2 = { path = "../flux-2" }
@@ -22,6 +22,7 @@ sdxl = { path = "../sdxl" }
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
+strassen-components.workspace = true
 strassen-media.workspace = true
 tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true

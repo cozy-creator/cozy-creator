@@ -7,130 +7,23 @@
 
 use std::path::Path;
 
-use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+pub use strassen_components::fixture::f16_bits_to_f32;
 pub use strassen_media::image::{
     ImageOutputFormat, PixelIntegrityStats, WEBP_VP8L_MAX_DIMENSION, WebpHeader,
 };
 
 use crate::{Result, SdxlError};
 
-/// Exact IEEE-754 binary16 (`f16`) to `f32` conversion (handles normals, subnormals, inf, NaN).
-#[inline]
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut m = mant;
-        let mut e: i32 = -14;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03ff;
-        let f_exp = ((e + 127) as u32) << 23;
-        let f_mant = m << 13;
-        f32::from_bits(sign | f_exp | f_mant)
-    } else if exp == 31 {
-        let f_mant = mant << 13;
-        f32::from_bits(sign | 0x7f80_0000 | f_mant)
-    } else {
-        let f_exp = (exp + (127 - 15)) << 23;
-        let f_mant = mant << 13;
-        f32::from_bits(sign | f_exp | f_mant)
-    }
-}
-
 /// Convert raw little-endian bytes of `F16`, `BF16`, or `F32` tensor data into little-endian BF16 bytes.
 pub fn convert_bytes_to_bf16(dtype_name: &str, raw: &[u8]) -> Result<Vec<u8>> {
-    match dtype_name {
-        "BF16" | "bf16" => Ok(raw.to_vec()),
-        "F16" | "f16" => {
-            if !raw.len().is_multiple_of(2) {
-                return Err(SdxlError::Config(format!(
-                    "F16 tensor byte length {} is not even",
-                    raw.len()
-                )));
-            }
-            let mut out = Vec::with_capacity(raw.len());
-            for &[lo, hi] in raw.as_chunks::<2>().0 {
-                let f = f16_bits_to_f32(u16::from_le_bytes([lo, hi]));
-                out.extend_from_slice(&f32_to_bf16_bits(f).to_le_bytes());
-            }
-            Ok(out)
-        }
-        "F32" | "f32" => {
-            if !raw.len().is_multiple_of(4) {
-                return Err(SdxlError::Config(format!(
-                    "F32 tensor byte length {} is not a multiple of 4",
-                    raw.len()
-                )));
-            }
-            let mut out = Vec::with_capacity(raw.len() / 2);
-            for &[b0, b1, b2, b3] in raw.as_chunks::<4>().0 {
-                let f = f32::from_le_bytes([b0, b1, b2, b3]);
-                out.extend_from_slice(&f32_to_bf16_bits(f).to_le_bytes());
-            }
-            Ok(out)
-        }
-        other => Err(SdxlError::Config(format!(
-            "unsupported tensor dtype {other:?} for BF16 conversion"
-        ))),
-    }
+    strassen_components::fixture::convert_bytes_to_bf16(dtype_name, raw)
+        .map_err(|e| SdxlError::Config(e.to_string()))
 }
 
 /// Convert raw little-endian bytes of `F32`, `BF16`, or `F16` tensor data into `Vec<f32>`.
 pub fn convert_bytes_to_f32(dtype_name: &str, raw: &[u8]) -> Result<Vec<f32>> {
-    match dtype_name {
-        "F32" | "f32" => {
-            if !raw.len().is_multiple_of(4) {
-                return Err(SdxlError::Config(format!(
-                    "F32 tensor byte length {} is not a multiple of 4",
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| f32::from_le_bytes(b))
-                .collect())
-        }
-        "BF16" | "bf16" => {
-            if !raw.len().is_multiple_of(2) {
-                return Err(SdxlError::Config(format!(
-                    "BF16 tensor byte length {} is not even",
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
-                .collect())
-        }
-        "F16" | "f16" => {
-            if !raw.len().is_multiple_of(2) {
-                return Err(SdxlError::Config(format!(
-                    "F16 tensor byte length {} is not even",
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| f16_bits_to_f32(u16::from_le_bytes(b)))
-                .collect())
-        }
-        other => Err(SdxlError::Config(format!(
-            "unsupported tensor dtype {other:?} for F32 conversion"
-        ))),
-    }
+    strassen_components::fixture::convert_bytes_to_f32(dtype_name, raw)
+        .map_err(|e| SdxlError::Config(e.to_string()))
 }
 
 /// Convert decoded VAE `[3, H, W]` f32 pixels in `[-1, 1]` to interleaved RGB `[H, W, 3]` u8

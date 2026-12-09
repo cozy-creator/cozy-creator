@@ -1002,17 +1002,12 @@ pub fn build_h3_rope_tables(
 /// Exact Diffusers `Timesteps(num_channels=freq_dim, flip_sin_to_cos=True, downscale_freq_shift=0)`
 /// evaluated at **unscaled** MiniMax-H3 timestep `t in [0, 1]`, returned in `f32`.
 pub fn timestep_sinusoidal_f32(t: f32, freq_dim: usize) -> Vec<f32> {
-    let half = freq_dim / 2;
-    let neg_log_max_period = -(10_000.0_f32.ln());
-    let mut out = vec![0.0_f32; freq_dim];
-    for i in 0..half {
-        let exponent = neg_log_max_period * (i as f32) / (half as f32);
-        let arg = t * exponent.exp();
-        // `flip_sin_to_cos = True`: `[cos; sin]`.
-        out[i] = arg.cos();
-        out[half + i] = arg.sin();
-    }
-    out
+    strassen_components::schedule::sinusoidal_timestep_embedding_f32(
+        &[t],
+        freq_dim,
+        strassen_components::schedule::SinusoidalTimestepConfig::unscaled_f32(),
+    )
+    .expect("minimax-h3 timestep_sinusoidal_f32 requires finite timestep and positive even freq_dim")
 }
 
 /// Patchify `[C, F, H, W]` video latents into `[F * (H/2) * (W/2), C * 4]` rows

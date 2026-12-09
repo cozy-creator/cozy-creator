@@ -15,12 +15,17 @@ pub mod runner;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use sdxl::png::{convert_bytes_to_bf16, convert_bytes_to_f32};
 use sdxl::vae::{
     VaeConfig, VaeDecoder, VaeEncoder, VaeTileConfig, flux2_patchify_bn_f32,
     flux2_unpatchify_bn_f32,
 };
 use serde::{Deserialize, Serialize};
+use strassen_components::fixture::{convert_bytes_to_bf16, convert_bytes_to_f32};
+pub(crate) use strassen_components::fixture::deterministic_bf16_vec;
+pub use strassen_components::fixture::{noise_start_latent_bf16, noise_start_latent_f32_to_bf16};
+pub use strassen_components::rope::{
+    flux2_grid_positions as grid_position_ids, flux2_text_positions as text_position_ids,
+};
 use strassen_media::image::{
     PixelIntegrityStats, check_finite_rgb, encode_png_rgb, f32_chw_to_rgb_u8,
 };
@@ -369,22 +374,6 @@ pub fn flux2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
         }
         other => other,
     }
-}
-
-/// 4D RoPE position IDs `(t, h, w, l)` for a packed image latent grid.
-pub fn grid_position_ids(rows: u32, cols: u32, time: u32) -> Vec<[u32; 4]> {
-    let mut ids = Vec::with_capacity((rows as usize) * (cols as usize));
-    for r in 0..rows {
-        for c in 0..cols {
-            ids.push([time, r, c, 0]);
-        }
-    }
-    ids
-}
-
-/// 4D RoPE position IDs `(0, 0, 0, l)` for text conditioning tokens.
-pub fn text_position_ids(length: u32) -> Vec<[u32; 4]> {
-    (0..length).map(|l| [0, 0, 0, l]).collect()
 }
 
 /// Reference image time coordinate (`10 * (1 + index)`).
@@ -875,70 +864,6 @@ pub fn truncate_schedule_for_denoise(timesteps: &[f64], denoise: f64) -> Result<
         truncated.push(0.0);
     }
     Ok(truncated)
-}
-
-/// Rectified-flow img2img / `upscale` start latent noising matching Python `Flux2.denoise`:
-/// `x = bf16((1.0 - t0) * start_f32 + t0 * noise_f32)`.
-pub fn noise_start_latent_bf16(
-    start_bf16: &[u8],
-    noise_bf16: &[u8],
-    t0: f64,
-) -> strassen::Result<Vec<u8>> {
-    if !t0.is_finite() || !(0.0..=1.0).contains(&t0) {
-        return Err(strassen::Error::Config(format!(
-            "start noising timestep t0 must be in [0, 1], got {t0}"
-        )));
-    }
-    if start_bf16.len() != noise_bf16.len() || !start_bf16.len().is_multiple_of(2) {
-        return Err(strassen::Error::Config(format!(
-            "start_bf16 ({} B) and noise_bf16 ({} B) must have equal even byte lengths",
-            start_bf16.len(),
-            noise_bf16.len()
-        )));
-    }
-    let keep = (1.0 - t0) as f32;
-    let add = t0 as f32;
-    let mut out = Vec::with_capacity(start_bf16.len());
-    for (&s_b, &n_b) in start_bf16
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(noise_bf16.as_chunks::<2>().0.iter())
-    {
-        let s = bf16_bits_to_f32(u16::from_le_bytes(s_b));
-        let n = bf16_bits_to_f32(u16::from_le_bytes(n_b));
-        out.extend_from_slice(&f32_to_bf16_bits(keep * s + add * n).to_le_bytes());
-    }
-    Ok(out)
-}
-
-/// Rectified-flow img2img / `upscale` start latent noising directly from f32 start latents
-/// (`flux2_patchify_bn_f32`) and BF16 Gaussian noise: `x = bf16((1.0 - t0) * start_f32 + t0 * noise_f32)`.
-pub fn noise_start_latent_f32_to_bf16(
-    start_f32: &[f32],
-    noise_bf16: &[u8],
-    t0: f64,
-) -> strassen::Result<Vec<u8>> {
-    if !t0.is_finite() || !(0.0..=1.0).contains(&t0) {
-        return Err(strassen::Error::Config(format!(
-            "start noising timestep t0 must be in [0, 1], got {t0}"
-        )));
-    }
-    if start_f32.len() * 2 != noise_bf16.len() {
-        return Err(strassen::Error::Config(format!(
-            "start_f32 ({} elems) does not match noise_bf16 ({} B)",
-            start_f32.len(),
-            noise_bf16.len()
-        )));
-    }
-    let keep = (1.0 - t0) as f32;
-    let add = t0 as f32;
-    let mut out = Vec::with_capacity(noise_bf16.len());
-    for (&s, &n_b) in start_f32.iter().zip(noise_bf16.as_chunks::<2>().0.iter()) {
-        let n = bf16_bits_to_f32(u16::from_le_bytes(n_b));
-        out.extend_from_slice(&f32_to_bf16_bits(keep * s + add * n).to_le_bytes());
-    }
-    Ok(out)
 }
 
 /// Guard matching `packages/flux-2/flux_2/turbo.py::Flux2TurboLoRA.applied`:
@@ -2400,20 +2325,6 @@ impl Pipeline for Flux2Pipeline {
         }
         Ok(out)
     }
-}
-
-pub(crate) fn deterministic_bf16_vec(seed: u64, elems: usize, scale: f32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(elems * 2);
-    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    for _ in 0..elems {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let sample = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        let unit = ((sample >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
-        out.extend_from_slice(&f32_to_bf16_bits(unit * scale).to_le_bytes());
-    }
-    out
 }
 
 #[cfg(feature = "cuda")]

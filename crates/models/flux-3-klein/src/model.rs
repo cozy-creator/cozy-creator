@@ -3,8 +3,15 @@
 
 use std::sync::Arc;
 
-use flux_2::{Flux2Vae, noise_start_latent_bf16};
+use flux_2::Flux2Vae;
 use sdxl::vae::VaeTileConfig;
+pub(crate) use strassen_components::fixture::deterministic_bf16_vec;
+use strassen_components::fixture::noise_start_latent_bf16;
+use strassen_components::rope::{
+    flux3_4d_positions, flux3_image_positions, flux3_reference_positions, flux3_text_positions,
+    rope_tables_alias,
+};
+use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 use strassen_media::image::encode_png_rgb;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use strassen::ctx::StepCtx;
@@ -17,12 +24,10 @@ use strassen::models::ModelFamily;
 use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
 };
-use strassen::scheduler::{
-    Flux3AlphaSchedule, bf16_bits_to_f32, f32_to_bf16_bits,
-};
+use strassen::scheduler::{Flux3AlphaSchedule, f32_to_bf16_bits};
 use strassen::v1::adapter::{LoraAdapter, LoraSet};
 use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, StorageRef, Tensor};
+use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 
 use crate::config::{
@@ -38,35 +43,18 @@ use crate::layout::{prepare_multi_reference_rgb, prepare_single_reference_rgb};
 /// 4D RoPE position IDs `(t, h, w, l)` for the target image token grid:
 /// `(0, 0.5 * r, 0.5 * c, 0)` (`packages/flux-3-klein/flux_3_klein/klein.py::image_ids`).
 pub fn image_position_ids(rows: u32, cols: u32) -> Vec<[f32; 4]> {
-    let mut ids = Vec::with_capacity((rows as usize) * (cols as usize));
-    for r in 0..rows {
-        let h = (r as f32) * FLUX3_IMAGE_ROPE_SCALE;
-        for c in 0..cols {
-            let w = (c as f32) * FLUX3_IMAGE_ROPE_SCALE;
-            ids.push([0.0, h, w, 0.0]);
-        }
-    }
-    ids
+    flux3_image_positions(rows, cols, FLUX3_IMAGE_ROPE_SCALE)
 }
 
 /// 4D RoPE position IDs `(t, h, w, l)` for reference image `ref_idx` (`0, 1, ...`):
 /// `(0, 0.5 * r, 0.5 * c, -(1 + ref_idx))`.
 pub fn reference_position_ids(rows: u32, cols: u32, ref_idx: usize) -> Vec<[f32; 4]> {
-    let layer = -((1 + ref_idx) as f32);
-    let mut ids = Vec::with_capacity((rows as usize) * (cols as usize));
-    for r in 0..rows {
-        let h = (r as f32) * FLUX3_IMAGE_ROPE_SCALE;
-        for c in 0..cols {
-            let w = (c as f32) * FLUX3_IMAGE_ROPE_SCALE;
-            ids.push([0.0, h, w, layer]);
-        }
-    }
-    ids
+    flux3_reference_positions(rows, cols, ref_idx, FLUX3_IMAGE_ROPE_SCALE)
 }
 
 /// 4D RoPE position IDs `(t, h, w, l)` for text tokens: `(0, 0, 0, k)` for `k in 0..length`.
 pub fn text_position_ids(length: usize) -> Vec<[f32; 4]> {
-    (0..length).map(|k| [0.0, 0.0, 0.0, k as f32]).collect()
+    flux3_text_positions(length)
 }
 
 /// Assemble BFL's joint 4D RoPE coordinate list in `[image, text, ref_0, ref_1, ...]` order.
@@ -76,55 +64,13 @@ pub fn joint_position_ids(
     txt_tokens: usize,
     ref_grids: &[(u32, u32)],
 ) -> Vec<Vec<f32>> {
-    let ref_total: usize = ref_grids
-        .iter()
-        .map(|&(r, c)| (r as usize) * (c as usize))
-        .sum();
-    let mut positions =
-        Vec::with_capacity((img_rows as usize) * (img_cols as usize) + txt_tokens + ref_total);
-    for p in image_position_ids(img_rows, img_cols) {
-        positions.push(p.to_vec());
-    }
-    for p in text_position_ids(txt_tokens) {
-        positions.push(p.to_vec());
-    }
-    for (idx, &(r, c)) in ref_grids.iter().enumerate() {
-        for p in reference_position_ids(r, c, idx) {
-            positions.push(p.to_vec());
-        }
-    }
-    positions
+    flux3_4d_positions(img_rows, img_cols, txt_tokens, ref_grids, FLUX3_IMAGE_ROPE_SCALE)
 }
 
 /// Diffusers `Timesteps(num_channels=dim, flip_sin_to_cos=True, downscale_freq_shift=0)`
 /// matching `packages/flux-3-klein/flux_3_klein/klein.py::_embed` (`now = bf16(t); time_proj(now * 1000).to(bf16)`).
 pub fn timestep_sinusoidal_bf16(value: f32, dim: usize) -> strassen::Result<Vec<u8>> {
-    if dim == 0 || !dim.is_multiple_of(2) {
-        return Err(strassen::Error::Config(format!(
-            "timestep_sinusoidal_bf16 requires even non-zero dim, got {dim}"
-        )));
-    }
-    if !value.is_finite() {
-        return Err(strassen::Error::Config(format!(
-            "timestep_sinusoidal_bf16 requires finite timestep, got {value}"
-        )));
-    }
-    let half = dim / 2;
-    let t_bf16 = bf16_bits_to_f32(f32_to_bf16_bits(value));
-    let scaled = f64::from(bf16_bits_to_f32(f32_to_bf16_bits(t_bf16 * 1000.0)));
-    let neg_log_max = -(10_000.0_f64.ln());
-    let mut cos_part = Vec::with_capacity(half);
-    let mut sin_part = Vec::with_capacity(half);
-    for i in 0..half {
-        let arg = scaled * (neg_log_max * (i as f64) / (half as f64)).exp();
-        cos_part.push(arg.cos() as f32);
-        sin_part.push(arg.sin() as f32);
-    }
-    let mut out = Vec::with_capacity(dim * 2);
-    for v in cos_part.into_iter().chain(sin_part) {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-    }
-    Ok(out)
+    sinusoidal_timestep_embedding_bf16(&[value], dim, SinusoidalTimestepConfig::flux_bf16())
 }
 
 /// Complete `StepGraph` geometry hash for FLUX.3 Klein, incorporating image/text/reference
@@ -155,28 +101,6 @@ pub fn flux3_geometry_hash(
         usize::from(with_cfg),
         usize::from(use_uncond_text),
     ])
-}
-
-fn tensors_alias(a: &Tensor, b: &Tensor) -> bool {
-    if a.shape() != b.shape()
-        || a.strides() != b.strides()
-        || a.dtype() != b.dtype()
-        || a.view_byte_offset() != b.view_byte_offset()
-    {
-        return false;
-    }
-    match (a.storage(), b.storage()) {
-        (StorageRef::Persistent(ha), StorageRef::Persistent(hb)) => ha.id() == hb.id(),
-        _ => false,
-    }
-}
-
-fn rope_tables_alias(a: &RopeTable, b: &RopeTable) -> bool {
-    a.seq_len() == b.seq_len()
-        && a.rotary_dim() == b.rotary_dim()
-        && a.layout() == b.layout()
-        && tensors_alias(a.cos(), b.cos())
-        && tensors_alias(a.sin(), b.sin())
 }
 
 fn checked_rgb8_len(width: u32, height: u32) -> strassen::Result<usize> {
@@ -2062,18 +1986,4 @@ impl Pipeline for Flux3KleinPipeline {
         }
         Ok(out)
     }
-}
-
-pub(crate) fn deterministic_bf16_vec(seed: u64, elems: usize, scale: f32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(elems * 2);
-    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    for _ in 0..elems {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let sample = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        let unit = ((sample >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
-        out.extend_from_slice(&f32_to_bf16_bits(unit * scale).to_le_bytes());
-    }
-    out
 }

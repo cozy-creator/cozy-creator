@@ -13,6 +13,7 @@ use strassen::v1::nn::{
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
+use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_f32};
 
 use crate::config::{Krea2BuiltinAdapter, Krea2Config};
 
@@ -258,32 +259,11 @@ pub fn sinusoidal_timestep_emb_f32(timesteps: &[f32], embed_dim: usize) -> Resul
             "sinusoidal_timestep_emb_f32 requires at least one timestep".into(),
         ));
     }
-    if embed_dim == 0 || !embed_dim.is_multiple_of(2) {
-        return Err(Error::Config(format!(
-            "sinusoidal_timestep_emb_f32 requires positive even embed_dim, got {embed_dim}"
-        )));
-    }
-    let half = embed_dim / 2;
-    let log_max = 10_000.0f64.ln();
-    let freqs: Vec<f64> = (0..half)
-        .map(|i| (-log_max * (i as f64) / (half as f64)).exp())
-        .collect();
-    let mut out = Vec::with_capacity(timesteps.len() * embed_dim);
-    for &t in timesteps {
-        if !t.is_finite() {
-            return Err(Error::Config(format!(
-                "Krea 2 timestep must be finite, got {t}"
-            )));
-        }
-        let scaled = f64::from(t) * 1000.0;
-        for &f in &freqs {
-            out.push((scaled * f).cos() as f32);
-        }
-        for &f in &freqs {
-            out.push((scaled * f).sin() as f32);
-        }
-    }
-    Ok(out)
+    sinusoidal_timestep_embedding_f32(
+        timesteps,
+        embed_dim,
+        SinusoidalTimestepConfig::scaled_1000_f64(),
+    )
 }
 
 /// Build Krea 2 3D `(t, h, w)` position IDs for `[text, target_image, ref_images...]`.

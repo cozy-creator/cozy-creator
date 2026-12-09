@@ -7,6 +7,7 @@ use strassen::v1::nn::{self, Conv2dConfig};
 use strassen::v1::tensor::DType;
 use strassen::v1::weights::WeightLoader;
 use strassen::Error;
+use strassen_components::fixture::f32_to_bf16_bytes as f32_to_bf16_le_bytes;
 
 use crate::config::{
     BiRefNetConfig, DecChannelsInter, DecoderAttention, MulScaleInput, SqueezeBlock,
@@ -23,18 +24,6 @@ fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
         out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn f32_to_bf16_le_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        let bits = v.to_bits();
-        let lsb = (bits >> 16) & 1;
-        let rounded = bits.wrapping_add(0x7fff + lsb);
-        let bf16 = (rounded >> 16) as u16;
-        out.extend_from_slice(&bf16.to_le_bytes());
     }
     out
 }

@@ -1583,19 +1583,7 @@ impl Pipeline for SdxlPipeline {
     }
 }
 
-pub(crate) fn deterministic_f32_vec(seed: u64, count: usize, scale: f32) -> Vec<f32> {
-    let mut out = Vec::with_capacity(count);
-    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    for _ in 0..count {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let s = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        let unit = ((s >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
-        out.push(unit * scale);
-    }
-    out
-}
+pub(crate) use strassen_components::fixture::deterministic_f32_vec;
 
 // ============================================================================
 // SdxlModel topology & DitArchitecture (powered by WeightLoader::manifest())

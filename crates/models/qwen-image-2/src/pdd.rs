@@ -979,11 +979,7 @@ mod tests {
         out
     }
 
-    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-        vals.iter()
-            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
-            .collect()
-    }
+    use strassen_components::fixture::f32_to_bf16_bytes as bf16_bytes;
 
     #[test]
     fn fun_acc_231_sites_match_base_21_manifest_and_exclude_proj_out() {

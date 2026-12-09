@@ -24,6 +24,7 @@ default = []
 # Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution across all Tier-1 + Tier-2 models.
 cuda = [
     "strassen/cuda",
+    "strassen-components/cuda",
     "birefnet/cuda",
     "flux-2/cuda",
     "flux-3-klein/cuda",
@@ -42,6 +43,7 @@ birefnet = { path = "../models/birefnet" }
 clap.workspace = true
 platform = { workspace = true, features = ["seams-core"] }
 strassen = { path = "../strassen" }
+strassen-components.workspace = true
 strassen-media.workspace = true
 executor-api.workspace = true
 flux-2 = { path = "../models/flux-2" }

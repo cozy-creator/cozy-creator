@@ -19,7 +19,8 @@ use strassen::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::engine::Engine;
 use strassen::v1::graph::StepGraph;
-use strassen::v1::scheduler::{Krea2ShiftSchedule, f32_to_bf16_bits, krea_cfg_combine};
+use strassen::v1::scheduler::{Krea2ShiftSchedule, krea_cfg_combine};
+use strassen_components::fixture::f32_to_bf16_bytes;
 use strassen::v1::tensor::DType;
 use strassen::v1::weights::WeightLoader;
 use strassen::Error;
@@ -60,14 +61,6 @@ fn load_family_component_keys(component_name: &str) -> Vec<(String, Vec<u64>)> {
             (k, shape)
         })
         .collect()
-}
-
-fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-    }
-    out
 }
 
 fn tiny_cpu_engine() -> Arc<Engine> {
