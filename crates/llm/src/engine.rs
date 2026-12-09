@@ -637,6 +637,93 @@ pub fn build_right_padded_batch(
     })
 }
 
+/// Planned text-only hidden-state decode batch produced from tokenized input + [`HiddenStateSpec`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextHiddenStateBatchPlan {
+    /// Exact token IDs fed to `llama_decode` (strictly `real_len` unpadded tokens when
+    /// `spec.right_pad` is set).
+    pub decode_tokens: Vec<i32>,
+    /// Optional explicit `position_ids`. Always `None` when `spec.right_pad` is set so
+    /// `llama_decode` uses `llama_batch_get_one` (safe for 4-plane M-RoPE Qwen3-VL).
+    pub position_ids: Option<Vec<i32>>,
+    /// Optional binary attention mask of length `padded_len` (`[1; real_len] + [0; pad_count]`).
+    pub attention_mask: Option<Vec<u8>>,
+    /// Number of real decoded tokens (`decode_tokens.len()`).
+    pub real_len: usize,
+    /// Output sequence length after post-decode zero-padding (`>= real_len`).
+    pub padded_len: usize,
+}
+
+/// Plan text-only hidden-state prefill tokens, positions, and post-decode zero-padding.
+///
+/// When `spec.right_pad` is set, ONLY the `real_len` unpadded tokens are decoded with
+/// `position_ids = None` (`llama_batch_get_one`, avoiding 4-plane M-RoPE `llama_batch_init`
+/// under-allocation on Qwen3-VL), and extracted hidden states are subsequently zero-padded from
+/// `real_len` to `padded_len` (`next_multiple_of(pad_multiple)` capped at `max_length`) while
+/// preserving `attention_mask = [1; real_len] + [0; pad_count]`.
+pub fn plan_text_hidden_state_batch(
+    tokens: Vec<i32>,
+    spec: &HiddenStateSpec,
+    n_ctx: u32,
+) -> Result<TextHiddenStateBatchPlan, EngineError> {
+    if tokens.is_empty() {
+        return Err(EngineError::HiddenState(
+            "prompt tokenized to 0 tokens".into(),
+        ));
+    }
+    let plan = if let Some(rp) = spec.right_pad {
+        rp.validate()?;
+        let real_len = tokens.len().min(rp.max_length);
+        let padded_len = real_len
+            .div_ceil(rp.pad_multiple)
+            .saturating_mul(rp.pad_multiple)
+            .min(rp.max_length);
+        let pad_count = padded_len - real_len;
+        let mut attn_mask = Vec::with_capacity(padded_len);
+        attn_mask.extend(std::iter::repeat_n(1u8, real_len));
+        attn_mask.extend(std::iter::repeat_n(0u8, pad_count));
+        TextHiddenStateBatchPlan {
+            decode_tokens: tokens[..real_len].to_vec(),
+            position_ids: None,
+            attention_mask: Some(attn_mask),
+            real_len,
+            padded_len,
+        }
+    } else if let Some(ref custom_pos) = spec.position_ids {
+        if custom_pos.len() != tokens.len() {
+            return Err(EngineError::HiddenState(format!(
+                "explicit position_ids length ({}) does not match tokenized prompt length ({})",
+                custom_pos.len(),
+                tokens.len()
+            )));
+        }
+        let n = tokens.len();
+        TextHiddenStateBatchPlan {
+            decode_tokens: tokens,
+            position_ids: Some(custom_pos.clone()),
+            attention_mask: None,
+            real_len: n,
+            padded_len: n,
+        }
+    } else {
+        let n = tokens.len();
+        TextHiddenStateBatchPlan {
+            decode_tokens: tokens,
+            position_ids: None,
+            attention_mask: None,
+            real_len: n,
+            padded_len: n,
+        }
+    };
+    if plan.decode_tokens.len() > n_ctx as usize {
+        return Err(EngineError::ContextExceeded {
+            prompt_tokens: plan.decode_tokens.len(),
+            n_ctx,
+        });
+    }
+    Ok(plan)
+}
+
 // --------------------------------------------------------------------------- Gemma 4 / LTX-2 packing
 
 /// Gemma 4 12B transformer layer count (`l_out-0..47`).
@@ -1551,6 +1638,33 @@ impl HiddenStateCaptureState {
         self.error.take()
     }
 
+    /// Zero-pad every captured layer buffer on the right from its captured `seq_len` up to
+    /// `padded_len` (no-op when `padded_len == seq_len`).
+    pub fn zero_pad_right(&mut self, padded_len: usize) -> Result<(), EngineError> {
+        for (name, buf) in self.target_names.iter().zip(self.buffers.iter_mut()) {
+            let Some(h) = buf.hidden_dim else {
+                continue;
+            };
+            if padded_len < buf.seq_len {
+                return Err(EngineError::HiddenState(format!(
+                    "zero_pad_right target padded_len ({padded_len}) < captured seq_len ({}) for `{name}`",
+                    buf.seq_len
+                )));
+            }
+            if padded_len == buf.seq_len {
+                continue;
+            }
+            let target_elems = padded_len.checked_mul(h).ok_or_else(|| {
+                EngineError::HiddenState(format!(
+                    "zero_pad_right element count overflow for `{name}` ({padded_len} x {h})"
+                ))
+            })?;
+            buf.values.resize(target_elems, 0.0);
+            buf.seq_len = padded_len;
+        }
+        Ok(())
+    }
+
     /// Assemble captured layer buffers into a typed [`HiddenStateOutput`].
     pub fn assemble(
         self,
@@ -2239,10 +2353,11 @@ pub mod live {
     use tensorfs::store::Checkpoint;
 
     use super::{
-        build_right_padded_batch, build_sampler_plan, check_final_norm_ith_fallback,
+        build_sampler_plan, check_final_norm_ith_fallback, plan_text_hidden_state_batch,
         validate_ggml_2d_tensor_layout, EngineConfig, EngineError, GenerationOutput,
         GenerationStats, HiddenStateCaptureState, HiddenStateOutput, HiddenStateSpec,
         HiddenStateStats, HiddenStateTarget, LoadTimings, SamplerStep, StopStreamBuffer,
+        TextHiddenStateBatchPlan,
     };
     use crate::allocator::AllocatorBridge;
     use crate::ffi;
@@ -3331,27 +3446,6 @@ pub mod live {
             Ok(false)
         }
 
-        /// Resolve pad token ID: explicit override -> `llama_vocab_pad` -> `llama_vocab_eos`.
-        fn resolve_pad_token_id(&self, override_id: Option<i32>) -> Result<i32, EngineError> {
-            if let Some(id) = override_id {
-                return Ok(id);
-            }
-            // SAFETY: `self.vocab` is valid.
-            let pad = unsafe { ffi::llama_vocab_pad(self.vocab) };
-            if pad != ffi::LLAMA_TOKEN_NULL {
-                return Ok(pad);
-            }
-            // SAFETY: `self.vocab` is valid.
-            let eos = unsafe { ffi::llama_vocab_eos(self.vocab) };
-            if eos != ffi::LLAMA_TOKEN_NULL {
-                return Ok(eos);
-            }
-            Err(EngineError::HiddenState(
-                "vocab defines neither pad_token nor eos_token; specify `pad_token_id` explicitly"
-                    .into(),
-            ))
-        }
-
         /// Extract intermediate or final hidden states (`[seq_len, hidden_dim]`) via
         /// `llama_set_embeddings` + `cb_eval` tensor capture (`l_out-{layer}` / multi-layer
         /// `[9, 18, 27]` / `result_norm` / `embd`) with optional `libmtmd` vision/video
@@ -3404,7 +3498,7 @@ pub mod live {
                 && spec.required_layer_count().is_some()
                 && (self.n_layer == 0 || spec.max_layer.is_some_and(|cap| cap < self.n_layer));
 
-            let (n_tokens, token_tags, attention_mask, image_pad_mask, used_multimodal) =
+            let (n_tokens, padded_len, token_tags, attention_mask, image_pad_mask, used_multimodal) =
                 if let Some(mm) = multimodal.filter(|m| m.has_media_or_mode()) {
                     let default_marker = self
                         .mtmd
@@ -3473,12 +3567,13 @@ pub mod live {
                             )
                         }
                         .map_err(|e| EngineError::Vision(crate::vision::VisionError::Mtmd(e)))?;
-                        (total_tokens, token_tags, None, imask, true)
+                        (total_tokens, total_tokens, token_tags, None, imask, true)
                     } else {
                         let raw_tokens = self.tokenize(&mm_prompt, add_special, parse_special)?;
-                        let (mut tokens, pos_ids, attn_mask) =
-                            self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
-                        let n_tokens = tokens.len();
+                        let plan = self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
+                        let mut tokens = plan.decode_tokens;
+                        let n_tokens = plan.real_len;
+                        let padded_len = plan.padded_len;
                         if can_early_exit && n_tokens <= self.n_batch as usize {
                             if let Ok(mut guard) = capture_slot.lock()
                                 && let Some(st) = guard.as_mut()
@@ -3486,12 +3581,15 @@ pub mod live {
                                 st.arm_early_exit(n_tokens);
                             }
                         }
-                        let imask = self.compute_text_image_pad_mask(&tokens, spec);
+                        let mut imask = self.compute_text_image_pad_mask(&tokens, spec);
+                        if let Some(ref mut mask) = imask {
+                            mask.resize(padded_len, false);
+                        }
                         let need_all_logits =
                             spec.targets.contains(&HiddenStateTarget::FinalNorm);
                         if self.prefill_text_tokens_with_positions(
                             &mut tokens,
-                            pos_ids.as_deref(),
+                            plan.position_ids.as_deref(),
                             need_all_logits,
                             cancel,
                             &t_start,
@@ -3500,14 +3598,22 @@ pub mod live {
                                 "hidden-state extraction cancelled".into(),
                             ));
                         }
-                        (n_tokens, vec![TOKEN_TAG_TEXT; n_tokens], attn_mask, imask, false)
+                        (
+                            n_tokens,
+                            padded_len,
+                            vec![TOKEN_TAG_TEXT; padded_len],
+                            plan.attention_mask,
+                            imask,
+                            false,
+                        )
                     }
                 } else {
                     let raw_tokens =
                         self.tokenize(prompt, spec.add_special_tokens, spec.parse_special)?;
-                    let (mut tokens, pos_ids, attn_mask) =
-                        self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
-                    let n_tokens = tokens.len();
+                    let plan = self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
+                    let mut tokens = plan.decode_tokens;
+                    let n_tokens = plan.real_len;
+                    let padded_len = plan.padded_len;
                     if can_early_exit && n_tokens <= self.n_batch as usize {
                         if let Ok(mut guard) = capture_slot.lock()
                             && let Some(st) = guard.as_mut()
@@ -3515,11 +3621,14 @@ pub mod live {
                             st.arm_early_exit(n_tokens);
                         }
                     }
-                    let imask = self.compute_text_image_pad_mask(&tokens, spec);
+                    let mut imask = self.compute_text_image_pad_mask(&tokens, spec);
+                    if let Some(ref mut mask) = imask {
+                        mask.resize(padded_len, false);
+                    }
                     let need_all_logits = spec.targets.contains(&HiddenStateTarget::FinalNorm);
                     if self.prefill_text_tokens_with_positions(
                         &mut tokens,
-                        pos_ids.as_deref(),
+                        plan.position_ids.as_deref(),
                         need_all_logits,
                         cancel,
                         &t_start,
@@ -3528,7 +3637,14 @@ pub mod live {
                             "hidden-state extraction cancelled".into(),
                         ));
                     }
-                    (n_tokens, vec![TOKEN_TAG_TEXT; n_tokens], attn_mask, imask, false)
+                    (
+                        n_tokens,
+                        padded_len,
+                        vec![TOKEN_TAG_TEXT; padded_len],
+                        plan.attention_mask,
+                        imask,
+                        false,
+                    )
                 };
 
             let mut captured = capture_guard.disarm_and_take()?;
@@ -3563,8 +3679,12 @@ pub mod live {
                 }
             }
 
+            if padded_len > n_tokens {
+                captured.zero_pad_right(padded_len)?;
+            }
+
             let stats = HiddenStateStats {
-                prompt_tokens: n_tokens as u32,
+                prompt_tokens: padded_len as u32,
                 vision_tokens: 0,
                 text_tokens: 0,
                 encode_ms: t_start.elapsed().as_secs_f64() * 1000.0,
@@ -3577,39 +3697,8 @@ pub mod live {
             &self,
             tokens: Vec<ffi::LlamaToken>,
             spec: &HiddenStateSpec,
-        ) -> Result<(Vec<ffi::LlamaToken>, Option<Vec<i32>>, Option<Vec<u8>>), EngineError> {
-            if tokens.is_empty() {
-                return Err(EngineError::HiddenState(
-                    "prompt tokenized to 0 tokens".into(),
-                ));
-            }
-            let (final_tokens, pos_ids, attn_mask) = if let Some(rp) = spec.right_pad {
-                let pad_id = self.resolve_pad_token_id(rp.pad_token_id)?;
-                let padded = build_right_padded_batch(&tokens, pad_id, rp)?;
-                (
-                    padded.tokens,
-                    Some(padded.position_ids),
-                    Some(padded.attention_mask),
-                )
-            } else if let Some(ref custom_pos) = spec.position_ids {
-                if custom_pos.len() != tokens.len() {
-                    return Err(EngineError::HiddenState(format!(
-                        "explicit position_ids length ({}) does not match tokenized prompt length ({})",
-                        custom_pos.len(),
-                        tokens.len()
-                    )));
-                }
-                (tokens, Some(custom_pos.clone()), None)
-            } else {
-                (tokens, None, None)
-            };
-            if final_tokens.len() > self.n_ctx as usize {
-                return Err(EngineError::ContextExceeded {
-                    prompt_tokens: final_tokens.len(),
-                    n_ctx: self.n_ctx,
-                });
-            }
-            Ok((final_tokens, pos_ids, attn_mask))
+        ) -> Result<TextHiddenStateBatchPlan, EngineError> {
+            plan_text_hidden_state_batch(tokens, spec, self.n_ctx)
         }
 
         fn compute_text_image_pad_mask(
@@ -4460,6 +4549,83 @@ mod tests {
         assert_eq!(b5.real_len, 4096);
         assert_eq!(b5.padded_len, 4096);
         assert!(b5.attention_mask.iter().all(|&m| m == 1));
+    }
+
+    #[test]
+    fn right_pad_plan_decodes_only_real_len_with_no_pos_ids_and_zero_pads_captured_hidden_states() {
+        let spec = HiddenStateSpec {
+            targets: vec![
+                HiddenStateTarget::LayerOut(9),
+                HiddenStateTarget::LayerOut(18),
+            ],
+            dtype: HiddenStateDtype::F32,
+            concat_layers: true,
+            right_pad: Some(RightPadConfig::flux3_klein()),
+            ..HiddenStateSpec::default()
+        };
+        let raw_tokens = vec![101, 102, 103, 104, 105];
+        let plan = plan_text_hidden_state_batch(raw_tokens.clone(), &spec, 4096)
+            .expect("plan flux3_klein right-pad batch");
+
+        // Must decode strictly `real_len` unpadded tokens with `position_ids = None`
+        // (`llama_batch_get_one`, safe for 4-plane M-RoPE Qwen3-VL).
+        assert_eq!(plan.real_len, 5);
+        assert_eq!(plan.padded_len, 80);
+        assert_eq!(plan.decode_tokens, raw_tokens);
+        assert_eq!(plan.position_ids, None);
+        let mask = plan
+            .attention_mask
+            .clone()
+            .expect("right-pad plan must emit attention_mask");
+        assert_eq!(mask.len(), 80);
+        assert!(mask[..5].iter().all(|&m| m == 1));
+        assert!(mask[5..].iter().all(|&m| m == 0));
+
+        // Capture `real_len = 5` decoded rows per target, then zero-pad to `padded_len = 80`.
+        let mut cap = HiddenStateCaptureState::new(&spec.targets).unwrap();
+        let l9_rows: Vec<f32> = (0..10).map(|i| 1.0 + i as f32).collect();
+        let l18_rows: Vec<f32> = (0..10).map(|i| 100.0 + i as f32).collect();
+        cap.record_f32_rows("l_out-9", 2, 5, &l9_rows).unwrap();
+        cap.record_f32_rows("l_out-18", 2, 5, &l18_rows).unwrap();
+        cap.zero_pad_right(plan.padded_len)
+            .expect("zero-pad captured layers to 80");
+
+        let out = cap
+            .assemble_with_options(
+                &spec,
+                vec![TOKEN_TAG_TEXT; plan.padded_len],
+                plan.attention_mask,
+                None,
+                HiddenStateStats::default(),
+            )
+            .expect("assemble right-padded output");
+        assert_eq!(out.shape, [80, 4]);
+        assert_eq!(out.attention_mask.as_deref(), Some(mask.as_slice()));
+        assert_eq!(out.stats.prompt_tokens, 80);
+
+        let decoded: Vec<f32> = out
+            .bytes()
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(decoded.len(), 80 * 4);
+        // Real rows [0..5] preserve exact concatenated [l9, l18] values.
+        for tok in 0..5 {
+            assert_eq!(
+                &decoded[tok * 4..(tok + 1) * 4],
+                &[
+                    l9_rows[tok * 2],
+                    l9_rows[tok * 2 + 1],
+                    l18_rows[tok * 2],
+                    l18_rows[tok * 2 + 1],
+                ]
+            );
+        }
+        // Padded rows [5..80] are strictly zero-filled.
+        assert!(decoded[5 * 4..].iter().all(|&v| v == 0.0));
     }
 
     #[test]

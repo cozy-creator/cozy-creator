@@ -787,6 +787,28 @@ struct ManagedLlamaProcess {
 }
 
 impl ManagedLlamaProcess {
+    /// Capture companion exit status (polling briefly if the child is still flushing on crash)
+    /// and the trailing excerpt of `stderr.log` BEFORE `Drop` deletes `socket_dir`.
+    fn crash_diagnostics(&mut self) -> String {
+        let mut exit_status = None;
+        for _ in 0..8 {
+            match self.child.try_wait() {
+                Ok(Some(st)) => {
+                    exit_status = Some(st);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+        let status_note = match exit_status {
+            Some(st) => format!(" (companion exited with {st})"),
+            None => " (companion still running)".to_owned(),
+        };
+        let stderr_excerpt = read_stderr_excerpt(&self.socket_dir.join("stderr.log"));
+        format!("{status_note}{stderr_excerpt}")
+    }
+
     #[cfg(test)]
     fn id(&self) -> u32 {
         self.child.id()
@@ -894,6 +916,7 @@ impl CozyLlamaClient<LocalStream> {
             *cache = None;
         }
 
+        let was_cached = cache.is_some();
         if let Some(client) = cache.as_mut() {
             let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
             let binding_changed = config.model_snapshot.is_some()
@@ -906,7 +929,7 @@ impl CozyLlamaClient<LocalStream> {
             if needs_load {
                 client.construction = config.construction.clone();
                 client.loaded = false;
-                match client.handshake(
+                match client.handshake_inner(
                     config.model_snapshot.as_deref(),
                     config.model_store.as_deref(),
                     config.model_component.as_deref(),
@@ -924,21 +947,32 @@ impl CozyLlamaClient<LocalStream> {
         } else {
             *cache = Some(Self::connect(config)?);
         }
-        let first_try = cache
-            .as_mut()
-            .expect("client initialized above")
-            .extract_hidden_states(query);
-        match first_try {
-            Ok(hs) => Ok(hs),
-            Err(Error::Io(_)) => {
-                // Cached connection closed/broken: reconnect once and retry cleanly.
-                *cache = None;
-                let mut fresh = Self::connect(config)?;
-                let hs = fresh.extract_hidden_states(query)?;
-                *cache = Some(fresh);
-                Ok(hs)
+        if was_cached {
+            let first_try = cache
+                .as_mut()
+                .expect("client initialized above")
+                .extract_hidden_states_inner(query);
+            match first_try {
+                Ok(hs) => Ok(hs),
+                Err(Error::Io(_)) => {
+                    // Cached connection closed/broken: reconnect once and retry cleanly.
+                    *cache = None;
+                    let mut fresh = Self::connect(config)?;
+                    let hs = fresh.extract_hidden_states(query)?;
+                    *cache = Some(fresh);
+                    Ok(hs)
+                }
+                Err(other) => Err(other),
             }
-            Err(other) => Err(other),
+        } else {
+            let res = cache
+                .as_mut()
+                .expect("client initialized above")
+                .extract_hidden_states(query);
+            if res.is_err() {
+                *cache = None;
+            }
+            res
         }
     }
 }
@@ -983,8 +1017,34 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         }
     }
 
+    fn enrich_io_error(&mut self, context: &str, err: Error) -> Error {
+        match err {
+            Error::Io(io_err) => {
+                let diag = self
+                    .managed_child
+                    .as_mut()
+                    .map(ManagedLlamaProcess::crash_diagnostics)
+                    .unwrap_or_default();
+                Error::Config(format!(
+                    "cozy-llama IPC error during {context}: {io_err}{diag}"
+                ))
+            }
+            other => other,
+        }
+    }
+
     /// Perform the `executor-api` `Hello -> Start` (and optional `Load`) handshake.
     pub fn handshake(
+        &mut self,
+        model_snapshot: Option<&Path>,
+        model_store: Option<&Path>,
+        model_component: Option<&str>,
+    ) -> Result<()> {
+        self.handshake_inner(model_snapshot, model_store, model_component)
+            .map_err(|e| self.enrich_io_error("handshake", e))
+    }
+
+    fn handshake_inner(
         &mut self,
         model_snapshot: Option<&Path>,
         model_store: Option<&Path>,
@@ -1069,8 +1129,16 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         &mut self,
         query: &LlmHiddenStateQuery,
     ) -> Result<ExtractedHiddenStates> {
+        self.extract_hidden_states_inner(query)
+            .map_err(|e| self.enrich_io_error("extract_hidden_states", e))
+    }
+
+    fn extract_hidden_states_inner(
+        &mut self,
+        query: &LlmHiddenStateQuery,
+    ) -> Result<ExtractedHiddenStates> {
         if !self.started {
-            self.handshake(None, None, None)?;
+            self.handshake_inner(None, None, None)?;
         }
 
         let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -3819,5 +3887,55 @@ pub(crate) mod tests {
         assert!(resolve_flux3_klein_hidden_states(&empty, None, "p", 20_480).is_err());
         assert!(resolve_krea2_hidden_states(&empty, None, "p", 30_720).is_err());
         assert!(resolve_moss_image_hidden_states(&empty, None, "p", 4096).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_eof_captures_stderr_tail_and_exit_status_as_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("companion-crash");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let stderr_path = sock_dir.join("stderr.log");
+        fs::write(&stderr_path, "GGML_ABORT: simulated ssm_conv1d rank mismatch\n").unwrap();
+
+        let child = ProcessCommand::new("/bin/sh")
+            .args(["-c", "exit 134"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let (client_stream, server_stream) = platform::ipc::pair().unwrap();
+        drop(server_stream); // Immediate EOF on read/write.
+
+        let mut client = CozyLlamaClient::from_stream(client_stream, "test", 0, None);
+        client.managed_child = Some(ManagedLlamaProcess {
+            child,
+            socket_dir: sock_dir.clone(),
+            binary: PathBuf::from("/bin/sh"),
+        });
+
+        let err = client
+            .handshake(None, None, None)
+            .expect_err("EOF on dead companion must fail");
+        match err {
+            Error::Config(msg) => {
+                assert!(
+                    msg.contains("134"),
+                    "expected companion exit status in error, got: {msg}"
+                );
+                assert!(
+                    msg.contains("simulated ssm_conv1d rank mismatch"),
+                    "expected stderr.log excerpt in error, got: {msg}"
+                );
+            }
+            other => panic!("expected Error::Config (never raw Error::Io), got: {other:?}"),
+        }
+        drop(client);
+        assert!(
+            !sock_dir.exists(),
+            "ManagedLlamaProcess::drop must still clean up socket_dir after capturing diagnostics"
+        );
     }
 }

@@ -595,6 +595,18 @@ pub enum TensorReadMode {
     SyntheticF32Bits(Vec<u32>),
 }
 
+/// Post-read elementwise transform applied to `GGML_TYPE_F32` tensors during HF-to-GGUF
+/// synthesis (e.g. Qwen3.5 `ssm_a = -exp(A_log)` and zero-centered RMSNorm `w + 1.0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum F32ElementTransform {
+    #[default]
+    None,
+    /// Transform each F32 element via `-x.exp()` (`qwen35` `blk.{i}.ssm_a` from HF `A_log`).
+    NegExp,
+    /// Transform each F32 element via `x + 1.0` (`qwen35` zero-centered `Qwen3_5RMSNorm`).
+    AddOne,
+}
+
 /// One tensor mapped from a `cozytensors` checkpoint into `libllama`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MappedTensor {
@@ -616,6 +628,8 @@ pub struct MappedTensor {
     pub permute_heads: Option<u64>,
     /// Strategy used by [`GgufMetadataPlan::read_tensor_bytes`] to populate this tensor.
     pub read_mode: TensorReadMode,
+    /// Optional post-read elementwise F32 transform (e.g. Qwen3.5 `ssm_a` / zero-centered norms).
+    pub f32_transform: F32ElementTransform,
 }
 
 /// Options controlling in-memory [`GgufMetadataPlan`] construction and early-exit pruning.
@@ -678,6 +692,29 @@ pub fn parse_gguf_block_index(llama_name: &str) -> Option<usize> {
         return None;
     }
     digits.parse::<usize>().ok()
+}
+
+fn is_qwen35_ssm_conv1d_weight(llama_name: &str) -> bool {
+    parse_gguf_block_index(llama_name).is_some() && llama_name.ends_with(".ssm_conv1d.weight")
+}
+
+fn is_qwen35_ssm_a_tensor(llama_name: &str) -> bool {
+    parse_gguf_block_index(llama_name).is_some() && llama_name.ends_with(".ssm_a")
+}
+
+/// True for Qwen3.5 zero-centered `Qwen3_5RMSNorm` weights (`1.0 + weight` in HF, plain `weight`
+/// in llama.cpp). Explicitly excludes `blk.{i}.ssm_norm.weight` (`Qwen3_5RMSNormGated`).
+fn is_qwen35_zero_centered_norm(llama_name: &str) -> bool {
+    if llama_name == "output_norm.weight" {
+        return true;
+    }
+    if parse_gguf_block_index(llama_name).is_none() {
+        return false;
+    }
+    llama_name.ends_with(".attn_norm.weight")
+        || llama_name.ends_with(".post_attention_norm.weight")
+        || llama_name.ends_with(".attn_q_norm.weight")
+        || llama_name.ends_with(".attn_k_norm.weight")
 }
 
 fn kv_u64(kv: &[(String, GgufValue)], key: &str) -> Option<u64> {
@@ -875,6 +912,7 @@ impl GgufMetadataPlan {
                 sources,
                 permute_heads: row.permute,
                 read_mode: TensorReadMode::Direct,
+                f32_transform: F32ElementTransform::None,
             });
         }
 
@@ -945,6 +983,7 @@ impl GgufMetadataPlan {
                 sources: Vec::new(),
                 permute_heads: None,
                 read_mode: TensorReadMode::SyntheticOnesF32,
+                f32_transform: F32ElementTransform::None,
             });
         }
 
@@ -972,6 +1011,7 @@ impl GgufMetadataPlan {
                 read_mode: TensorReadMode::SyntheticF32Bits(
                     freqs.into_iter().map(f32::to_bits).collect(),
                 ),
+                f32_transform: F32ElementTransform::None,
             });
         }
 
@@ -1034,15 +1074,38 @@ impl GgufMetadataPlan {
             if tensor.shape.len() > GGML_MAX_DIMS && is_vision_only_tensor_key(&tensor.key) {
                 continue;
             }
-            let ne = cozy_shape_to_ggml_ne(&tensor.key, ty, &tensor.shape)?;
+            let is_qwen35_hf = skip_all_vision && arch_name == Some("qwen35");
+            let is_qwen35_ssm_conv1d = is_qwen35_hf && is_qwen35_ssm_conv1d_weight(&llama_name);
+            let is_qwen35_ssm_a = is_qwen35_hf && is_qwen35_ssm_a_tensor(&llama_name);
+            let is_qwen35_zero_norm = is_qwen35_hf && is_qwen35_zero_centered_norm(&llama_name);
+
+            // Qwen3.5 HF stores depthwise `linear_attn.conv1d.weight` as 3D `[d_inner, 1, d_conv]`
+            // (typically BF16), whereas `llama.cpp` expects 2D `ne = [d_conv, d_inner]` in `F32`.
+            let effective_shape: Vec<u64> =
+                if is_qwen35_ssm_conv1d && tensor.shape.len() == 3 && tensor.shape[1] == 1 {
+                    vec![tensor.shape[0], tensor.shape[2]]
+                } else {
+                    tensor.shape.clone()
+                };
+            let ne = cozy_shape_to_ggml_ne(&tensor.key, ty, &effective_shape)?;
             let numel: u64 = ne.iter().product();
             let src_nbytes = ty.bytes(numel).expect("validated by cozy_shape_to_ggml_ne");
-            // In `llama.cpp`, 1D norm & bias tensors must be `GGML_TYPE_F32` (never `BF16`/`F16`);
-            // keeping 1D norms as `BF16` pushes them off CUDA0 onto CPU and triggers
-            // `ggml-cpu/binary-ops.cpp` aborts on `dst: f32, src0: f32, src1: bf16`.
-            let promote_1d_f32 = skip_all_vision
-                && tensor.shape.len() == 1
+            // In `llama.cpp`, 1D norm & bias tensors (plus Qwen3.5 `ssm_conv1d.weight`, `ssm_a`,
+            // and zero-centered RMSNorm weights) must be `GGML_TYPE_F32` (never `BF16`/`F16`);
+            // keeping them as `BF16` triggers `GGML_ABORT` / CPU binary-ops aborts.
+            let promote_to_f32 = skip_all_vision
+                && (tensor.shape.len() == 1
+                    || is_qwen35_ssm_conv1d
+                    || is_qwen35_ssm_a
+                    || is_qwen35_zero_norm)
                 && matches!(tensor.dtype, Dtype::BF16 | Dtype::F16);
+            let f32_transform = if is_qwen35_ssm_a {
+                F32ElementTransform::NegExp
+            } else if is_qwen35_zero_norm {
+                F32ElementTransform::AddOne
+            } else {
+                F32ElementTransform::None
+            };
             let mut nbytes = src_nbytes;
             let (sources, read_mode) = match resolved.source {
                 ResolvedSource::Direct(loc) => {
@@ -1053,11 +1116,11 @@ impl GgufMetadataPlan {
                             found: loc.length,
                         });
                     }
-                    if promote_1d_f32 {
+                    if promote_to_f32 {
                         let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
                         nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
                             tensor: tensor.key.clone(),
-                            shape: tensor.shape.clone(),
+                            shape: effective_shape.clone(),
                             ggml_type: f32_ty.name.to_owned(),
                             detail: "promoted f32 byte length overflows u64".into(),
                         })?;
@@ -1081,11 +1144,11 @@ impl GgufMetadataPlan {
                     },
                 ),
                 ResolvedSource::DecodeEncodedLogical { logical_dtype } => {
-                    if promote_1d_f32 && matches!(logical_dtype, Dtype::BF16 | Dtype::F16) {
+                    if promote_to_f32 && matches!(logical_dtype, Dtype::BF16 | Dtype::F16) {
                         let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
                         nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
                             tensor: tensor.key.clone(),
-                            shape: tensor.shape.clone(),
+                            shape: effective_shape.clone(),
                             ggml_type: f32_ty.name.to_owned(),
                             detail: "promoted f32 byte length overflows u64".into(),
                         })?;
@@ -1111,6 +1174,16 @@ impl GgufMetadataPlan {
                 }
             };
 
+            if f32_transform != F32ElementTransform::None && ty.name != "f32" {
+                return Err(LoadError::UnsupportedEncoding {
+                    tensor: tensor.key.clone(),
+                    detail: format!(
+                        "qwen35 transform {f32_transform:?} requires F32 output, got `{}`",
+                        ty.name
+                    ),
+                });
+            }
+
             if tensor_index.contains_key(&llama_name) {
                 return Err(LoadError::Metadata(format!(
                     "duplicate GGUF tensor name `{llama_name}` (from `{}`)",
@@ -1128,6 +1201,7 @@ impl GgufMetadataPlan {
                 sources,
                 permute_heads,
                 read_mode,
+                f32_transform,
             });
 
             // Companion parts (e.g. `ggml.nvfp4` `.scale` / `.input_scale`).
@@ -1184,6 +1258,7 @@ impl GgufMetadataPlan {
                     sources: vec![extra_loc],
                     permute_heads: None,
                     read_mode: TensorReadMode::Direct,
+                    f32_transform: F32ElementTransform::None,
                 });
             }
         }
@@ -1548,6 +1623,35 @@ impl GgufMetadataPlan {
                 }
                 for (word, chunk) in bits.iter().zip(dst.as_chunks_mut::<4>().0) {
                     *chunk = word.to_le_bytes();
+                }
+            }
+        }
+        match info.f32_transform {
+            F32ElementTransform::None => {}
+            F32ElementTransform::NegExp => {
+                if !dst.len().is_multiple_of(4) {
+                    return Err(LoadError::ByteLengthMismatch {
+                        tensor: llama_name.to_owned(),
+                        expected: (dst.len() as u64).next_multiple_of(4),
+                        found: dst.len() as u64,
+                    });
+                }
+                for chunk in dst.as_chunks_mut::<4>().0 {
+                    let v = f32::from_le_bytes(*chunk);
+                    *chunk = (-v.exp()).to_le_bytes();
+                }
+            }
+            F32ElementTransform::AddOne => {
+                if !dst.len().is_multiple_of(4) {
+                    return Err(LoadError::ByteLengthMismatch {
+                        tensor: llama_name.to_owned(),
+                        expected: (dst.len() as u64).next_multiple_of(4),
+                        found: dst.len() as u64,
+                    });
+                }
+                for chunk in dst.as_chunks_mut::<4>().0 {
+                    let v = f32::from_le_bytes(*chunk);
+                    *chunk = (v + 1.0).to_le_bytes();
                 }
             }
         }
@@ -4039,5 +4143,253 @@ mod tests {
                 "case {name}: fused int8 -> Q8_0 must be bit-identical to ck.read + pack_logical_to_q8_0"
             );
         }
+    }
+
+    #[test]
+    fn qwen35_hf_transforms_ssm_conv1d_2d_f32_ssm_a_neg_exp_and_zero_centered_norms_not_ssm_norm() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let mut chunk = Vec::<u8>::new();
+        let mut tensors = Vec::<Tensor>::new();
+        let push_bf16 =
+            |buf: &mut Vec<u8>, ts: &mut Vec<Tensor>, key: &str, shape: Vec<u64>, vals: &[f32]| {
+                let pad = (4096 - (buf.len() % 4096)) % 4096;
+                buf.resize(buf.len() + pad, 0);
+                let offset = buf.len() as u64;
+                for &v in vals {
+                    let bits = ((v.to_bits() + 0x7fff + ((v.to_bits() >> 16) & 1)) >> 16) as u16;
+                    buf.extend_from_slice(&bits.to_le_bytes());
+                }
+                let length = buf.len() as u64 - offset;
+                ts.push(Tensor {
+                    key: key.to_owned(),
+                    dtype: Dtype::BF16,
+                    shape,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset,
+                        length,
+                    }),
+                });
+            };
+        let push_f32 =
+            |buf: &mut Vec<u8>, ts: &mut Vec<Tensor>, key: &str, shape: Vec<u64>, vals: &[f32]| {
+                let pad = (4096 - (buf.len() % 4096)) % 4096;
+                buf.resize(buf.len() + pad, 0);
+                let offset = buf.len() as u64;
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                let length = buf.len() as u64 - offset;
+                ts.push(Tensor {
+                    key: key.to_owned(),
+                    dtype: Dtype::F32,
+                    shape,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset,
+                        length,
+                    }),
+                });
+            };
+
+        let conv_vals: Vec<f32> = (0..12).map(|i| (i as f32) * 0.25 - 1.0).collect();
+        let a_log_vals = vec![0.0_f32, 0.5, -1.0, 2.0];
+        let attn_norm_vals = vec![0.25_f32, -0.5, 0.0, 1.5];
+        let post_norm_vals = vec![-0.25_f32, 0.75, 0.5, -1.0];
+        let q_norm_vals = vec![0.125_f32, -0.125];
+        let k_norm_vals = vec![0.5_f32, 0.25];
+        let out_norm_vals = vec![0.0_f32, 0.5, -0.25, 2.0];
+        let ssm_norm_vals = vec![1.25_f32, 0.75, 1.5, 0.5];
+
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.embed_tokens.weight",
+            vec![8, 4],
+            &[0.5; 32],
+        );
+        // 1. 3D BF16 conv1d `[d_inner=3, 1, d_conv=4]` -> 2D F32 `ne=[4, 3]`.
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.conv1d.weight",
+            vec![3, 1, 4],
+            &conv_vals,
+        );
+        // 2. `A_log` -> `blk.0.ssm_a` transformed via `-exp(x)` in F32.
+        push_f32(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.A_log",
+            vec![4],
+            &a_log_vals,
+        );
+        // 3. `ssm_norm` (`Qwen3_5RMSNormGated`) -> promoted to F32, MUST NOT add +1.0!
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.norm.weight",
+            vec![4],
+            &ssm_norm_vals,
+        );
+        // 4. All 5 zero-centered `Qwen3_5RMSNorm` weights -> promoted to F32 AND `+ 1.0`.
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.input_layernorm.weight",
+            vec![4],
+            &attn_norm_vals,
+        );
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            vec![4],
+            &post_norm_vals,
+        );
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.1.self_attn.q_norm.weight",
+            vec![2],
+            &q_norm_vals,
+        );
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.1.self_attn.k_norm.weight",
+            vec![2],
+            &k_norm_vals,
+        );
+        push_f32(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.norm.weight",
+            vec![4],
+            &out_norm_vals,
+        );
+
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+        let tok_json = serde_json::to_vec(&serde_json::json!({
+            "model": {
+                "vocab": {"<|endoftext|>": 0, "a": 1, "b": 2},
+                "merges": []
+            }
+        }))
+        .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert("tokenizer.json".into(), store.put_bytes(&tok_json).unwrap());
+
+        let mut cfg = Config::new();
+        cfg.insert(
+            "architectures".into(),
+            serde_json::json!(["Qwen3_5ForConditionalGeneration"]),
+        );
+        cfg.insert("model_type".into(), serde_json::json!("qwen3_5"));
+        cfg.insert(
+            "text_config".into(),
+            serde_json::json!({
+                "model_type": "qwen3_5_text",
+                "vocab_size": 8,
+                "hidden_size": 4,
+                "intermediate_size": 8,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 2,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 64,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 2,
+                "linear_value_head_dim": 2,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 2,
+                "layer_types": ["linear_attention", "full_attention"],
+                "rope_parameters": {
+                    "rope_theta": 1000000.0,
+                    "partial_rotary_factor": 0.5,
+                    "mrope_section": [1, 0, 0]
+                }
+            }),
+        );
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "4", "Qwen3_5ForConditionalGeneration"),
+                config: cfg,
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("qwen35 plan");
+        assert_eq!(plan.architecture(), Some("qwen35"));
+
+        let read_f32 = |name: &str| -> Vec<f32> {
+            let info = plan
+                .tensor(name)
+                .unwrap_or_else(|| panic!("missing tensor {name}"));
+            assert_eq!(info.ggml_type_name, "f32", "{name} must be F32");
+            let mut buf = vec![0u8; info.nbytes as usize];
+            plan.read_tensor_bytes(&ck, name, &mut buf)
+                .unwrap_or_else(|e| panic!("read {name}: {e}"));
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+
+        // 1. ssm_conv1d squeezed to 2D ne=[4, 3] and promoted to F32.
+        let conv_info = plan.tensor("blk.0.ssm_conv1d.weight").expect("ssm_conv1d");
+        assert_eq!(conv_info.ne, vec![4, 3]);
+        assert_eq!(conv_info.ggml_type_name, "f32");
+        assert_eq!(conv_info.nbytes, 12 * 4);
+        assert_eq!(read_f32("blk.0.ssm_conv1d.weight"), conv_vals);
+
+        // 2. ssm_a transformed via `-exp(x)`.
+        let got_a = read_f32("blk.0.ssm_a");
+        for (got, &raw) in got_a.iter().zip(&a_log_vals) {
+            let expected = -raw.exp();
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "ssm_a mismatch: got {got}, expected {expected}"
+            );
+        }
+
+        // 3. Zero-centered RMSNorm weights have `+1.0` applied.
+        assert_eq!(
+            read_f32("blk.0.attn_norm.weight"),
+            attn_norm_vals.iter().map(|v| v + 1.0).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read_f32("blk.0.post_attention_norm.weight"),
+            post_norm_vals.iter().map(|v| v + 1.0).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read_f32("blk.1.attn_q_norm.weight"),
+            q_norm_vals.iter().map(|v| v + 1.0).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read_f32("blk.1.attn_k_norm.weight"),
+            k_norm_vals.iter().map(|v| v + 1.0).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read_f32("output_norm.weight"),
+            out_norm_vals.iter().map(|v| v + 1.0).collect::<Vec<_>>()
+        );
+
+        // 4. ssm_norm MUST NOT have `+1.0` applied.
+        assert_eq!(read_f32("blk.0.ssm_norm.weight"), ssm_norm_vals);
     }
 }

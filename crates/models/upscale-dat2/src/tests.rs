@@ -39,6 +39,15 @@ fn config_canonical_dat2_manifest_roundtrip_and_rpe_check() {
     Dat2Model::from_loader(&wl, cfg.clone()).expect("build canonical DAT2 manifest");
     let manifest = wl.finish_manifest();
     assert!(!manifest.weights.is_empty());
+    assert!(
+        manifest.weights.iter().all(|w| w.group == "upscale_dat2"),
+        "all DAT2 weights must be registered in pinned group \"upscale_dat2\" (never \"ungrouped\")"
+    );
+    assert!(
+        manifest.groups.iter().any(|g| g.name == "upscale_dat2")
+            && manifest.groups.iter().all(|g| g.name != "ungrouped"),
+        "DAT2 manifest must bind pinned group \"upscale_dat2\" with zero ungrouped tensors"
+    );
 
     let inferred = Dat2Config::from_manifest(&manifest).expect("infer canonical DAT2 config");
     assert_eq!(inferred, cfg);

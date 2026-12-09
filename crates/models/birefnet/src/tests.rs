@@ -52,6 +52,15 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
         .canonical_manifest()
         .expect("build canonical Swin-L BiRefNet manifest");
     assert!(!manifest.weights.is_empty());
+    assert!(
+        manifest.weights.iter().all(|w| w.group == "birefnet"),
+        "all BiRefNet weights must be registered in pinned group \"birefnet\" (never \"ungrouped\")"
+    );
+    assert!(
+        manifest.groups.iter().any(|g| g.name == "birefnet")
+            && manifest.groups.iter().all(|g| g.name != "ungrouped"),
+        "BiRefNet manifest must bind pinned group \"birefnet\" with zero ungrouped tensors"
+    );
 
     let shapes: BTreeMap<&str, &[usize]> = manifest
         .weights

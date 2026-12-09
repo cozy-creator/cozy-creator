@@ -2588,10 +2588,9 @@ enum InvokeError {
 }
 
 fn map_strassen_invoke_err(err: Error) -> InvokeError {
-    match err {
-        Error::Io(io_err) => InvokeError::Io(io_err),
-        other => InvokeError::ExecutionFailed(other.to_string()),
-    }
+    // Reserve `InvokeError::Io` strictly for outer IPC socket writer failures so clients always
+    // receive an explicit error frame instead of raw EOF when an internal call hits an I/O error.
+    InvokeError::ExecutionFailed(err.to_string())
 }
 
 fn invoke_error_to_frame(

@@ -13,7 +13,7 @@
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn::{self, Conv2dConfig};
 use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{WeightLoader, WeightTensor};
+use strassen::v1::weights::{PinnedModule, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 use crate::config::{Dat2Config, ResiConnection, Upsampler};
@@ -1486,16 +1486,21 @@ impl UpsampleHead {
 // Top-Level Dat2Model
 // ============================================================================
 
+#[derive(Debug, Clone)]
+struct Dat2Inner {
+    conv_first: nn::Conv2d,
+    before_rg_norm: nn::LayerNorm,
+    layers: Vec<ResidualGroup>,
+    norm: nn::LayerNorm,
+    conv_after_body: ResiConv,
+    upsample_head: UpsampleHead,
+}
+
 /// Complete strict-FP32 DAT2 super-resolution model on `strassen::v1`.
 #[derive(Debug, Clone)]
 pub struct Dat2Model {
     config: Dat2Config,
-    pub conv_first: nn::Conv2d,
-    pub before_rg_norm: nn::LayerNorm,
-    pub layers: Vec<ResidualGroup>,
-    pub norm: nn::LayerNorm,
-    pub conv_after_body: ResiConv,
-    pub upsample_head: UpsampleHead,
+    inner: PinnedModule<Box<Dat2Inner>>,
     is_synthetic: bool,
 }
 
@@ -1504,37 +1509,43 @@ impl Dat2Model {
     pub fn from_loader(wl: &WeightLoader, config: Dat2Config) -> Result<Self> {
         config.validate()?;
         let dim = config.embed_dim;
-        let conv_first = load_conv2d_f32(
-            wl,
-            "conv_first",
-            Conv2dConfig::new(config.in_chans, dim, (3, 3))
-                .with_padding((1, 1))
-                .with_bias(true),
-        )?;
-        let before_rg_norm = load_layer_norm_f32(wl, "before_RG.1", dim, LAYER_NORM_EPS)?;
+        let inner = wl.pinned_group("upscale_dat2", |g| {
+            let conv_first = load_conv2d_f32(
+                g,
+                "conv_first",
+                Conv2dConfig::new(config.in_chans, dim, (3, 3))
+                    .with_padding((1, 1))
+                    .with_bias(true),
+            )?;
+            let before_rg_norm = load_layer_norm_f32(g, "before_RG.1", dim, LAYER_NORM_EPS)?;
 
-        let mut layers = Vec::with_capacity(config.num_layers());
-        for rg_idx in 0..config.num_layers() {
-            layers.push(ResidualGroup::from_loader(
-                &wl.pp(format!("layers.{rg_idx}")),
-                &config,
-                rg_idx,
-            )?);
-        }
+            let mut layers = Vec::with_capacity(config.num_layers());
+            for rg_idx in 0..config.num_layers() {
+                layers.push(ResidualGroup::from_loader(
+                    &g.pp(format!("layers.{rg_idx}")),
+                    &config,
+                    rg_idx,
+                )?);
+            }
 
-        let norm = load_layer_norm_f32(wl, "norm", dim, LAYER_NORM_EPS)?;
-        let conv_after_body =
-            ResiConv::from_loader(wl, "conv_after_body", dim, config.resi_connection)?;
-        let upsample_head = UpsampleHead::from_loader(wl, &config)?;
+            let norm = load_layer_norm_f32(g, "norm", dim, LAYER_NORM_EPS)?;
+            let conv_after_body =
+                ResiConv::from_loader(g, "conv_after_body", dim, config.resi_connection)?;
+            let upsample_head = UpsampleHead::from_loader(g, &config)?;
+
+            Ok(Box::new(Dat2Inner {
+                conv_first,
+                before_rg_norm,
+                layers,
+                norm,
+                conv_after_body,
+                upsample_head,
+            }))
+        })?;
 
         Ok(Self {
             config,
-            conv_first,
-            before_rg_norm,
-            layers,
-            norm,
-            conv_after_body,
-            upsample_head,
+            inner,
             is_synthetic: wl.synthetic_seed().is_some(),
         })
     }
@@ -1544,15 +1555,11 @@ impl Dat2Model {
         &self.config
     }
 
-    /// Strictly verify stored `layers.0.blocks.0.attn.attns.0.rpe_biases[-1] + 1 == split_size`
-    /// (matching `upscale_models/model.py::UpscaleNetwork._check`).
-    ///
-    /// Returns `Ok(())` immediately for synthetic test models (whose buffers are RNG-synthesized).
-    pub fn verify_rpe_biases(&self, ctx: &StepCtx) -> Result<()> {
+    fn verify_rpe_biases_inner(&self, m: &Dat2Inner, ctx: &StepCtx) -> Result<()> {
         if self.is_synthetic {
             return Ok(());
         }
-        let first_block = self
+        let first_block = m
             .layers
             .first()
             .and_then(|rg| rg.blocks.first())
@@ -1570,6 +1577,15 @@ impl Dat2Model {
         }
         let last = [vals[vals.len() - 2], vals[vals.len() - 1]];
         self.config.verify_rpe_biases_last(last)
+    }
+
+    /// Strictly verify stored `layers.0.blocks.0.attn.attns.0.rpe_biases[-1] + 1 == split_size`
+    /// (matching `upscale_models/model.py::UpscaleNetwork._check`).
+    ///
+    /// Returns `Ok(())` immediately for synthetic test models (whose buffers are RNG-synthesized).
+    pub fn verify_rpe_biases(&self, ctx: &StepCtx) -> Result<()> {
+        self.inner
+            .with_pinned(ctx, |m| self.verify_rpe_biases_inner(m, ctx))
     }
 
     fn channel_mean(&self) -> Vec<f32> {
@@ -1594,7 +1610,6 @@ impl Dat2Model {
     /// Single-tile strict-FP32 forward pass on `[B, C, H, W]` -> `[B, C, H * scale, W * scale]`.
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
         self.guard_runtime_ctx(ctx)?;
-        self.verify_rpe_biases(ctx)?;
         x.validate_live()?;
         if x.ndim() != 4 {
             return Err(Error::Config(format!(
@@ -1617,58 +1632,62 @@ impl Dat2Model {
             )));
         }
 
-        let mean = self.channel_mean();
-        let img_range = self.config.img_range;
-        let hw = h * w;
-        let mut x_norm = ctx.to_host_f32(&nn::contiguous(ctx, x)?)?;
-        for bi in 0..b {
-            for ci in 0..c {
-                let m = mean[ci];
-                let slice = &mut x_norm[(bi * c + ci) * hw..(bi * c + ci + 1) * hw];
-                for v in slice.iter_mut() {
-                    *v = (*v - m) * img_range;
+        self.inner.with_pinned(ctx, |m| {
+            self.verify_rpe_biases_inner(m, ctx)?;
+
+            let mean = self.channel_mean();
+            let img_range = self.config.img_range;
+            let hw = h * w;
+            let mut x_norm = ctx.to_host_f32(&nn::contiguous(ctx, x)?)?;
+            for bi in 0..b {
+                for ci in 0..c {
+                    let m_c = mean[ci];
+                    let slice = &mut x_norm[(bi * c + ci) * hw..(bi * c + ci + 1) * hw];
+                    for v in slice.iter_mut() {
+                        *v = (*v - m_c) * img_range;
+                    }
                 }
             }
-        }
-        let x_in = ctx.from_host_f32(&x_norm, [b, c, h, w])?;
+            let x_in = ctx.from_host_f32(&x_norm, [b, c, h, w])?;
 
-        // 1. Shallow feature extraction
-        let feat = self.conv_first.forward(ctx, &x_in)?;
-        let dim = self.config.embed_dim;
+            // 1. Shallow feature extraction
+            let feat = m.conv_first.forward(ctx, &x_in)?;
+            let dim = self.config.embed_dim;
 
-        // 2. Deep feature extraction
-        let feat_vals = ctx.to_host_f32(&feat)?;
-        let feat_blc = nchw_to_blc(&feat_vals, b, dim, h, w);
-        let feat_blc_t = ctx.from_host_f32(&feat_blc, [b, hw, dim])?;
-        let mut body = self.before_rg_norm.forward(ctx, &feat_blc_t)?;
-        for rg in &self.layers {
-            ctx.check_cancelled()?;
-            body = rg.forward(ctx, &body, h, w)?;
-        }
-        body = self.norm.forward(ctx, &body)?;
-        let body_vals = ctx.to_host_f32(&body)?;
-        let body_nchw = blc_to_nchw(&body_vals, b, dim, h, w);
-        let body_nchw_t = ctx.from_host_f32(&body_nchw, [b, dim, h, w])?;
+            // 2. Deep feature extraction
+            let feat_vals = ctx.to_host_f32(&feat)?;
+            let feat_blc = nchw_to_blc(&feat_vals, b, dim, h, w);
+            let feat_blc_t = ctx.from_host_f32(&feat_blc, [b, hw, dim])?;
+            let mut body = m.before_rg_norm.forward(ctx, &feat_blc_t)?;
+            for rg in &m.layers {
+                ctx.check_cancelled()?;
+                body = rg.forward(ctx, &body, h, w)?;
+            }
+            body = m.norm.forward(ctx, &body)?;
+            let body_vals = ctx.to_host_f32(&body)?;
+            let body_nchw = blc_to_nchw(&body_vals, b, dim, h, w);
+            let body_nchw_t = ctx.from_host_f32(&body_nchw, [b, dim, h, w])?;
 
-        let mut deep = self.conv_after_body.forward(ctx, &body_nchw_t)?;
-        nn::add_in_place(ctx, &mut deep, &feat)?;
+            let mut deep = m.conv_after_body.forward(ctx, &body_nchw_t)?;
+            nn::add_in_place(ctx, &mut deep, &feat)?;
 
-        // 3. Reconstruction head
-        let out_t = self.upsample_head.forward(ctx, &deep)?;
-        let [ob, oc, oh, ow] = [out_t.dim(0)?, out_t.dim(1)?, out_t.dim(2)?, out_t.dim(3)?];
-        let ohw = oh * ow;
-        let inv_range = 1.0 / img_range;
-        let mut out_vals = ctx.to_host_f32(&out_t)?;
-        for bi in 0..ob {
-            for ci in 0..oc {
-                let m = mean[ci];
-                let slice = &mut out_vals[(bi * oc + ci) * ohw..(bi * oc + ci + 1) * ohw];
-                for v in slice.iter_mut() {
-                    *v = *v * inv_range + m;
+            // 3. Reconstruction head
+            let out_t = m.upsample_head.forward(ctx, &deep)?;
+            let [ob, oc, oh, ow] = [out_t.dim(0)?, out_t.dim(1)?, out_t.dim(2)?, out_t.dim(3)?];
+            let ohw = oh * ow;
+            let inv_range = 1.0 / img_range;
+            let mut out_vals = ctx.to_host_f32(&out_t)?;
+            for bi in 0..ob {
+                for ci in 0..oc {
+                    let m_c = mean[ci];
+                    let slice = &mut out_vals[(bi * oc + ci) * ohw..(bi * oc + ci + 1) * ohw];
+                    for v in slice.iter_mut() {
+                        *v = *v * inv_range + m_c;
+                    }
                 }
             }
-        }
-        ctx.from_host_f32(&out_vals, [ob, oc, oh, ow])
+            ctx.from_host_f32(&out_vals, [ob, oc, oh, ow])
+        })
     }
 
     /// Overlap-tiled FP32 forward pass using canonical `TILE=512, OVERLAP=32, ALIGN=32` +

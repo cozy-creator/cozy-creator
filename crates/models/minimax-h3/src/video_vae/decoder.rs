@@ -1,7 +1,7 @@
 //! Parameterized 4-for-1 MiniMax-H3 ViT Decoder (`H3ViTDecoder`), serving:
 //! - `H3DecoderMode::Video3d` (`minimax-h3`, `orbit`, Regenerate-2K): 36L, dim 2048 (32×64),
 //!   3D RoPE (`theta = 100.0`, 48/64 rotated), `Conv3d post_quant_conv`, `patch_size_t = 4`.
-//! - `H3DecoderMode::Image2d` (`minimax-h3-image`): 24L, dim 1024 (16×64),
+//! - `H3DecoderMode::Image2d` (`minimax-h3-image`): 24L, dim 2048 (32×64),
 //!   2D RoPE (`theta = 100.0`, 32/64 rotated), `Conv2d post_quant_conv`, `patch_size_t = 1`.
 //! - `H3DecoderMode::PH3Image3d` (`p-h3-image`): 36L, dim 2048 (32×64),
 //!   3D RoPE with fixed temporal coord `PH3_IMAGE_FRAME_POSITION = 2.0 * (0.5 / 7.0) - 1.0`,
@@ -20,6 +20,7 @@ use strassen::v1::nn::{
 };
 use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader};
+use tensorfs::format::Component;
 
 use crate::video_vae::tiling::{
     CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD, LatentStats,
@@ -120,15 +121,15 @@ impl H3ViTDecoderConfig {
         }
     }
 
-    /// Canonical `minimax-h3-image` 2D ViT decoder
-    /// (24L, dim 1024, 16×64, 2D RoPE `theta=100` 32/64 rot, `Conv2d post_quant_conv`, `patch_size_t=1`).
+    /// Canonical `minimax-h3-image` 2D ViT decoder (`AutoencoderKLMiniMaxH3Image`:
+    /// 24L, dim 2048, 32×64, 2D RoPE `theta=100` 32/64 rot, `Conv2d post_quant_conv`, `patch_size_t=1`).
     pub fn image_2d() -> Self {
         Self {
             mode: H3DecoderMode::Image2d,
             latent_channels: DEFAULT_LATENT_CHANNELS,
             out_channels: 3,
             num_layers: 24,
-            num_attention_heads: 16,
+            num_attention_heads: 32,
             attention_head_dim: 64,
             ffn_mult: 4,
             num_register_tokens: 4,
@@ -145,6 +146,135 @@ impl H3ViTDecoderConfig {
             latents_mean: H3_VIDEO_LATENTS_MEAN.to_vec(),
             latents_std: H3_VIDEO_LATENTS_STD.to_vec(),
         }
+    }
+
+    /// Infer [`H3ViTDecoderConfig`] from a `tensorfs` VAE [`Component`] by reading config fields
+    /// and verifying/inferring `dim`, `latent_channels`, `num_layers`, `num_register_tokens`, and
+    /// `ffn_mult` directly from the checkpoint's stored tensor shapes.
+    pub fn from_component(comp: &Component, mode: H3DecoderMode) -> Result<Self> {
+        let mut cfg = match mode {
+            H3DecoderMode::Video3d => Self::video_3d(),
+            H3DecoderMode::Image2d => Self::image_2d(),
+            H3DecoderMode::PH3Image3d => Self::ph3_image_3d(),
+        };
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
+                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let get_usize = |keys: &[&str]| -> Option<usize> {
+            keys.iter()
+                .find_map(|k| json.get(*k).and_then(serde_json::Value::as_u64))
+                .map(|v| v as usize)
+        };
+        let get_f64 = |keys: &[&str]| -> Option<f64> {
+            keys.iter()
+                .find_map(|k| json.get(*k).and_then(serde_json::Value::as_f64))
+        };
+        let get_f32_vec = |key: &str| -> Option<Vec<f32>> {
+            json.get(key)
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_f64().map(|x| x as f32))
+                        .collect::<Option<Vec<f32>>>()
+                })
+        };
+
+        if let Some(v) = get_usize(&["latent_channels"]) {
+            cfg.latent_channels = v;
+        }
+        if let Some(v) = get_usize(&["out_channels"]) {
+            cfg.out_channels = v;
+        }
+        if let Some(v) = get_usize(&["decoder_num_layers", "num_layers"]) {
+            cfg.num_layers = v;
+        }
+        if let Some(v) = get_usize(&["decoder_num_attention_heads", "num_attention_heads"]) {
+            cfg.num_attention_heads = v;
+        }
+        if let Some(v) = get_usize(&["decoder_attention_head_dim", "attention_head_dim"]) {
+            cfg.attention_head_dim = v;
+        }
+        if let Some(v) = get_usize(&["decoder_ffn_mult", "ffn_mult"]) {
+            cfg.ffn_mult = v;
+        }
+        if let Some(v) = get_usize(&["decoder_num_register_tokens", "num_register_tokens"]) {
+            cfg.num_register_tokens = v;
+        }
+        if let Some(v) = get_f64(&["decoder_rope_theta", "rope_theta"]) {
+            cfg.rope_theta = v;
+        }
+        if let Some(v) = get_f64(&["decoder_rope_dim_ratio", "rope_dim_ratio"]) {
+            cfg.rope_dim_ratio = v as f32;
+        }
+        if let Some(v) = get_f64(&["decoder_norm_eps", "norm_eps"]) {
+            cfg.norm_eps = v as f32;
+        }
+        if let Some(v) = get_usize(&["spatial_compression_ratio", "patch_size_s"]) {
+            cfg.patch_size_s = v;
+        }
+        if let Some(v) = get_usize(&["patch_size_t"]) {
+            cfg.patch_size_t = v;
+        }
+        if let Some(v) = get_usize(&["clip_length"]) {
+            cfg.clip_length = v;
+        }
+        if let Some(v) = get_usize(&["token_drop"]) {
+            cfg.token_drop = v;
+        }
+        if let Some(v) = get_f32_vec("latents_mean") {
+            cfg.latents_mean = v;
+        }
+        if let Some(v) = get_f32_vec("latents_std") {
+            cfg.latents_std = v;
+        }
+
+        // Ground-truth tensor shape inference overrides stale/omitted config fields.
+        let mut max_block_idx: Option<usize> = None;
+        let mut proj_in_dim: Option<usize> = None;
+        let mut ff_down_dims: Option<(usize, usize)> = None;
+        for t in &comp.tensors {
+            if t.key == "decoder.proj_in.weight" && t.shape.len() == 2 {
+                proj_in_dim = Some(t.shape[0] as usize);
+                cfg.latent_channels = t.shape[1] as usize;
+            } else if t.key == "decoder.register_tokens" {
+                if t.shape.len() == 3 {
+                    cfg.num_register_tokens = t.shape[1] as usize;
+                } else if t.shape.len() == 2 {
+                    cfg.num_register_tokens = t.shape[0] as usize;
+                }
+            } else if let Some(rest) = t.key.strip_prefix("decoder.transformer_blocks.")
+                && let Some((idx_str, suffix)) = rest.split_once('.')
+                && let Ok(idx) = idx_str.parse::<usize>()
+            {
+                max_block_idx = Some(max_block_idx.map_or(idx, |m| m.max(idx)));
+                if idx == 0 && suffix == "ff.net.2.weight" && t.shape.len() == 2 {
+                    ff_down_dims = Some((t.shape[0] as usize, t.shape[1] as usize));
+                }
+            }
+        }
+
+        if let Some(max_idx) = max_block_idx {
+            cfg.num_layers = max_idx + 1;
+        }
+        if let Some(dim) = proj_in_dim {
+            if cfg.attention_head_dim == 0 || !dim.is_multiple_of(cfg.attention_head_dim) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "H3ViTDecoderConfig: decoder.proj_in.weight dim ({dim}) is not divisible by attention_head_dim ({})",
+                    cfg.attention_head_dim
+                )));
+            }
+            cfg.num_attention_heads = dim / cfg.attention_head_dim;
+        }
+        if let Some((dim, ffn_dim)) = ff_down_dims
+            && dim > 0
+            && ffn_dim.is_multiple_of(dim)
+        {
+            cfg.ffn_mult = ffn_dim / dim;
+        }
+
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Canonical `p-h3-image` 1-frame 3D ViT decoder

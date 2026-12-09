@@ -968,4 +968,72 @@ mod tests {
         assert_eq!(emitted, 9);
         assert_eq!(total_bytes, 9 * 8 * 8 * 3);
     }
+
+    #[test]
+    fn h3_vit_decoder_config_from_component_infers_dim_heads_and_layers() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfsTensor};
+
+        // 1. Canonical image_2d() defaults to 32 heads (dim = 2048), matching real AutoencoderKLMiniMaxH3Image.
+        let def = H3ViTDecoderConfig::image_2d();
+        assert_eq!(def.num_attention_heads, 32);
+        assert_eq!(def.attention_head_dim, 64);
+        assert_eq!(def.dim(), 2048);
+        assert_eq!(def.num_layers, 24);
+
+        let mk_t = |key: &str, shape: &[u64]| TfsTensor {
+            key: key.to_owned(),
+            dtype: Dtype::BF16,
+            shape: shape.to_vec(),
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: shape.iter().product::<u64>() * 2,
+            }),
+        };
+
+        // 2. Real AutoencoderKLMiniMaxH3Image component with dim=2048 (32x64), 24 layers, 4 registers.
+        let comp_2048 = Component {
+            name: "vae_decoder".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "AutoencoderKLMiniMaxH3Image"),
+            config: Config::new(),
+            tensors: vec![
+                mk_t("decoder.proj_in.weight", &[2048, 24]),
+                mk_t("decoder.register_tokens", &[1, 4, 2048]),
+                mk_t("decoder.transformer_blocks.0.ff.net.2.weight", &[2048, 8192]),
+                mk_t("decoder.transformer_blocks.23.attn.to_q.weight", &[2048, 2048]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let cfg_2048 =
+            H3ViTDecoderConfig::from_component(&comp_2048, H3DecoderMode::Image2d).unwrap();
+        assert_eq!(cfg_2048.dim(), 2048);
+        assert_eq!(cfg_2048.num_attention_heads, 32);
+        assert_eq!(cfg_2048.num_layers, 24);
+        assert_eq!(cfg_2048.num_register_tokens, 4);
+        assert_eq!(cfg_2048.ffn_mult, 4);
+
+        // 3. Smaller 16-head / 12-layer component infers dim=1024 and 12 layers from tensors even
+        //    if default preset has 32 heads / 24 layers.
+        let comp_1024 = Component {
+            name: "vae_decoder".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "AutoencoderKLMiniMaxH3Image"),
+            config: Config::new(),
+            tensors: vec![
+                mk_t("decoder.proj_in.weight", &[1024, 24]),
+                mk_t("decoder.register_tokens", &[1, 2, 1024]),
+                mk_t("decoder.transformer_blocks.0.ff.net.2.weight", &[1024, 2048]),
+                mk_t("decoder.transformer_blocks.11.attn.to_q.weight", &[1024, 1024]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let cfg_1024 =
+            H3ViTDecoderConfig::from_component(&comp_1024, H3DecoderMode::Image2d).unwrap();
+        assert_eq!(cfg_1024.dim(), 1024);
+        assert_eq!(cfg_1024.num_attention_heads, 16);
+        assert_eq!(cfg_1024.num_layers, 12);
+        assert_eq!(cfg_1024.num_register_tokens, 2);
+        assert_eq!(cfg_1024.ffn_mult, 2);
+    }
 }

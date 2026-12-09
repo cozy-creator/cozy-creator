@@ -242,19 +242,18 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         )));
     }
 
-    // 1. Decode optional reference images and img2img init canvas.
+    // 1. Decode optional reference images (snapped to Diffusers 1024x1024 area / 32-aligned dims)
+    //    and img2img init canvas (resized to output canvas dimensions if needed).
     let mut ref_sources: Vec<SourceImage> = Vec::with_capacity(extras.reference_images.len());
     let mut ref_rgb_for_llm: Vec<(u32, u32, Vec<u8>)> =
         Vec::with_capacity(extras.reference_images.len());
     for src in &extras.reference_images {
         let (w, h, rgba) = src.decode_rgba()?;
-        let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-        for px in rgba.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&px[..3]);
-        }
-        ref_rgb_for_llm.push((w, h, rgb));
+        let (target_w, target_h) = calculate_qwen2_reference_dimensions(w, h)?;
+        let (resized_rgba, resized_rgb) = resize_rgba8_and_rgb8(&rgba, w, h, target_w, target_h)?;
+        ref_rgb_for_llm.push((target_w, target_h, resized_rgb));
         ref_sources.push(
-            SourceImage::rgba8(w as usize, h as usize, rgba)
+            SourceImage::rgba8(target_w as usize, target_h as usize, resized_rgba)
                 .map_err(|e| Error::Config(e.to_string()))?,
         );
     }
@@ -262,8 +261,13 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     let init_source = match extras.init_image {
         Some(ref src) => {
             let (w, h, rgba) = src.decode_rgba()?;
+            let final_rgba = if (w, h) != (params.width, params.height) {
+                resize_rgba8_and_rgb8(&rgba, w, h, params.width, params.height)?.0
+            } else {
+                rgba
+            };
             Some(
-                SourceImage::rgba8(w as usize, h as usize, rgba)
+                SourceImage::rgba8(params.width as usize, params.height as usize, final_rgba)
                     .map_err(|e| Error::Config(e.to_string()))?,
             )
         }
@@ -521,6 +525,86 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
     )
 }
 
+const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;
+const QWEN2_REFERENCE_ALIGN: u32 = 32;
+
+/// Diffusers `calculate_dimensions(1024 * 1024, w / h)` snapped to multiples of `32` (min `32`).
+pub(crate) fn calculate_qwen2_reference_dimensions(width: u32, height: u32) -> Result<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return Err(Error::Config(format!(
+            "Qwen-Image 2.1 reference image has zero dimension: {width}x{height}"
+        )));
+    }
+    let ratio = f64::from(width) / f64::from(height);
+    let raw_w = (QWEN2_REFERENCE_TARGET_AREA * ratio).sqrt();
+    let raw_h = raw_w / ratio;
+    let align_f = f64::from(QWEN2_REFERENCE_ALIGN);
+    let snapped_w = ((raw_w / align_f).round() as u32)
+        .saturating_mul(QWEN2_REFERENCE_ALIGN)
+        .max(QWEN2_REFERENCE_ALIGN);
+    let snapped_h = ((raw_h / align_f).round() as u32)
+        .saturating_mul(QWEN2_REFERENCE_ALIGN)
+        .max(QWEN2_REFERENCE_ALIGN);
+    Ok((snapped_w, snapped_h))
+}
+
+fn resize_rgba8_and_rgb8(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let pixels = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .ok_or_else(|| Error::Config("Qwen-Image 2.1 image pixel count overflow".into()))?;
+    let expected_rgba = pixels
+        .checked_mul(4)
+        .ok_or_else(|| Error::Config("Qwen-Image 2.1 RGBA byte length overflow".into()))?;
+    if rgba.len() != expected_rgba {
+        return Err(Error::Config(format!(
+            "Qwen-Image 2.1 RGBA buffer length {} != expected {expected_rgba} for {src_w}x{src_h}",
+            rgba.len()
+        )));
+    }
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut alpha = Vec::with_capacity(pixels);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+        alpha.push(px[3]);
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok((rgba.to_vec(), rgb));
+    }
+    let resized_rgb = strassen_media::resize::resize_lanczos3_rgb8(
+        &rgb,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        strassen_media::resize::RoundingMode::TiesToEven,
+    )
+    .map_err(|e| Error::Config(format!("Qwen-Image 2.1 RGB resize failed: {e}")))?;
+    let resized_alpha = strassen_media::resize::resize_lanczos3_plane_u8(
+        &alpha,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        strassen_media::resize::RoundingMode::TiesToEven,
+    )
+    .map_err(|e| Error::Config(format!("Qwen-Image 2.1 alpha resize failed: {e}")))?;
+    let dst_pixels = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .ok_or_else(|| Error::Config("Qwen-Image 2.1 resized pixel count overflow".into()))?;
+    let mut resized_rgba = Vec::with_capacity(dst_pixels * 4);
+    for (i, px) in resized_rgb.as_chunks::<3>().0.iter().enumerate() {
+        resized_rgba.extend_from_slice(px);
+        resized_rgba.push(resized_alpha[i]);
+    }
+    Ok((resized_rgba, resized_rgb))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -642,5 +726,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn qwen_image_2_reference_dimensions_snap_1500x2000_to_896x1184_multiple_of_32() {
+        let (w, h) = calculate_qwen2_reference_dimensions(1500, 2000).unwrap();
+        assert_eq!((w, h), (896, 1184));
+        assert_eq!(w % 32, 0);
+        assert_eq!(h % 32, 0);
+        assert_eq!(w % 16, 0);
+        assert_eq!(h % 16, 0);
+
+        // Square input snaps to 1024x1024; extreme aspect ratios clamp to min 32; zero dims fail.
+        assert_eq!(calculate_qwen2_reference_dimensions(1024, 1024).unwrap(), (1024, 1024));
+        let (min_w, min_h) = calculate_qwen2_reference_dimensions(1, 5000).unwrap();
+        assert!(min_w >= 32 && min_w % 32 == 0);
+        assert!(min_h >= 32 && min_h % 32 == 0);
+        assert!(calculate_qwen2_reference_dimensions(0, 100).is_err());
+
+        // Resizing RGBA8 produces aligned RGBA + RGB buffers with alpha preserved.
+        let src_rgba = [64u8, 128, 192, 200].repeat(15 * 20);
+        let (out_rgba, out_rgb) = resize_rgba8_and_rgb8(&src_rgba, 15, 20, 32, 64).unwrap();
+        assert_eq!(out_rgba.len(), 32 * 64 * 4);
+        assert_eq!(out_rgb.len(), 32 * 64 * 3);
+        assert!(out_rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 200));
     }
 }
