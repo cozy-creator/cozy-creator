@@ -102,14 +102,14 @@ impl Drop for Hold {
         {
             let id = self.file.as_ref().and_then(|f| FileId::of(f).ok());
             self.file.take();
-            if id.is_none_or(|held| FileId::at(&self.path).ok() == Some(held)) {
+            if id.is_some_and(|held| FileId::at(&self.path).ok() == Some(held)) {
                 let _ = fs::remove_file(&self.path);
             }
         }
         #[cfg(not(windows))]
         {
             if let Some(file) = self.file.take() {
-                if FileId::of(&file).ok().zip(FileId::at(&self.path).ok()).is_none_or(|(a, b)| a == b) {
+                if FileId::of(&file).ok().zip(FileId::at(&self.path).ok()).is_some_and(|(a, b)| a == b) {
                     let _ = fs::remove_file(&self.path);
                 }
                 drop(file);
@@ -380,13 +380,13 @@ impl Store {
                         {
                             let id = FileId::of(&file).ok();
                             drop(file);
-                            if id.is_none_or(|held| FileId::at(&path).ok() == Some(held)) {
+                            if id.is_some_and(|held| FileId::at(&path).ok() == Some(held)) {
                                 let _ = fs::remove_file(&path);
                             }
                         }
                         #[cfg(not(windows))]
                         {
-                            if FileId::of(&file).ok().zip(FileId::at(&path).ok()).is_none_or(|(a, b)| a == b) {
+                            if FileId::of(&file).ok().zip(FileId::at(&path).ok()).is_some_and(|(a, b)| a == b) {
                                 let _ = fs::remove_file(&path);
                             }
                             drop(file);

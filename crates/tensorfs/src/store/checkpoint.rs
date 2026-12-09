@@ -419,12 +419,12 @@ impl Checkpoint {
             }
             self.check_location(at)?;
             let loc_spans = self.header.spans(at);
-            let mut filled = 0usize;
+            let mut rest: &mut [u8] = buf;
             for s in loc_spans {
                 let len = s.length as usize;
-                let dst = Dst::Host { ptr: buf[filled..filled + len].as_mut_ptr(), len };
-                spans.push((s.chunk, s.start, dst));
-                filled += len;
+                let (head, tail) = rest.split_at_mut(len);
+                spans.push((s.chunk, s.start, Dst::host(head)));
+                rest = tail;
             }
         }
         if spans.is_empty() {
@@ -437,16 +437,19 @@ impl Checkpoint {
                 e.insert(self.chunk(chunk)?);
             }
         }
-        let raw_copies: Vec<Copy> = spans
+        let copies: Vec<Copy> = spans
             .iter()
             .map(|&(chunk, offset, dst)| Copy { src: Src::File(&files[&chunk], offset), dst })
             .collect();
-        let (copies, firsts) = crate::io::coalesce(raw_copies);
-        // SAFETY: every destination comes from a distinct `&mut [u8]` slice in `targets`,
-        // borrowed exclusively for the duration of this synchronous read.
+        // SAFETY: every destination comes from a distinct disjoint `&mut [u8]` slice in `targets`,
+        // borrowed exclusively for the duration of this synchronous read. Do NOT run
+        // `io::coalesce` here: callers pass arbitrary separate allocations whose addresses might
+        // happen to be adjacent, and coalescing them into one slice would be UB. `io::host::fill`
+        // already merges neighbouring file reads via `MERGE_GAP` while writing each destination
+        // slice separately.
         #[allow(unsafe_code)]
         unsafe { crate::io::read(&copies, opts) }.map_err(|e| {
-            fail("read", self.chunk_path(spans[firsts[e.copy]].0))(e.source)
+            fail("read", self.chunk_path(spans[e.copy].0))(e.source)
         })
     }
 

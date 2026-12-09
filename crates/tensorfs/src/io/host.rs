@@ -487,10 +487,11 @@ mod pool {
     #[cfg(unix)]
     fn global() -> Option<&'static Pool> {
         use std::ptr;
-        use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        use std::sync::OnceLock;
 
         static SLOT: AtomicPtr<Pool> = AtomicPtr::new(ptr::null_mut());
-        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        static REGISTERED: OnceLock<bool> = OnceLock::new();
 
         extern "C" fn after_fork() {
             // Only an atomic store: abandon the inherited pool (whose workers do not exist
@@ -498,12 +499,12 @@ mod pool {
             SLOT.store(ptr::null_mut(), Ordering::Release);
         }
 
-        if !REGISTERED.load(Ordering::Acquire) {
+        let registered = *REGISTERED.get_or_init(|| {
             // SAFETY: `after_fork` has C ABI and performs only an atomic pointer store.
-            if unsafe { libc::pthread_atfork(None, None, Some(after_fork)) } != 0 {
-                return None;
-            }
-            REGISTERED.store(true, Ordering::Release);
+            unsafe { libc::pthread_atfork(None, None, Some(after_fork)) == 0 }
+        });
+        if !registered {
+            return None;
         }
         let mut slot = SLOT.load(Ordering::Acquire);
         if slot.is_null() {

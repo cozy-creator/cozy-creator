@@ -874,7 +874,7 @@ impl Partial {
                 #[cfg(not(windows))]
                 {
                     let guard = arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if FileId::of(&guard).ok().zip(FileId::at(&jpath).ok()).is_none_or(|(a, b)| a == b) {
+                    if FileId::of(&guard).ok().zip(FileId::at(&jpath).ok()).is_some_and(|(a, b)| a == b) {
                         let _ = fs::remove_file(&jpath);
                     }
                     drop(guard);
@@ -962,7 +962,7 @@ impl Partial {
             let file_id = FileId::of(&file).ok();
             drop(file);
             let res = self.store.install(&self.temp, &blob, &got);
-            if res.is_err() && file_id.is_none_or(|id| FileId::at(&self.temp).ok() == Some(id)) {
+            if res.is_err() && file_id.is_some_and(|id| FileId::at(&self.temp).ok() == Some(id)) {
                 let _ = fs::remove_file(&self.temp);
             }
             res
@@ -990,7 +990,7 @@ impl Drop for Partial {
 fn unlink_locked(path: &Path, file: File) {
     #[cfg(not(windows))]
     {
-        if FileId::of(&file).ok().zip(FileId::at(path).ok()).is_none_or(|(a, b)| a == b) {
+        if FileId::of(&file).ok().zip(FileId::at(path).ok()).is_some_and(|(a, b)| a == b) {
             let _ = fs::remove_file(path);
         }
         drop(file);
@@ -999,7 +999,7 @@ fn unlink_locked(path: &Path, file: File) {
     {
         let id = FileId::of(&file).ok();
         drop(file);
-        if id.is_none_or(|held| FileId::at(path).ok() == Some(held)) {
+        if id.is_some_and(|held| FileId::at(path).ok() == Some(held)) {
             let _ = fs::remove_file(path);
         }
     }
@@ -1177,7 +1177,7 @@ fn allocate(file: &File, length: u64) -> io::Result<()> {
         ));
     };
     let mut store = libc::fstore_t {
-        fst_flags: libc::F_ALLOCATECONTIG,
+        fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
         fst_posmode: libc::F_PEOFPOSMODE,
         fst_offset: 0,
         fst_length: len,

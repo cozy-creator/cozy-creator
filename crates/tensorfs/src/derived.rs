@@ -266,10 +266,14 @@ pub fn keep(slot: &str, page: &str, bytes: &[u8]) -> io::Result<bool> {
         // cannot race on the unlocked `.part` file and open handles never cause sharing violations.
         let _held = cache.lock()?;
         drop(file);
-        match write_res {
+        let res = match write_res {
             Ok(()) => fs::rename(&path, dir.join(page)),
             Err(error) => Err(error),
+        };
+        if res.is_err() {
+            let _ = fs::remove_file(&path);
         }
+        res
     };
     #[cfg(not(windows))]
     let written = {
@@ -280,10 +284,6 @@ pub fn keep(slot: &str, page: &str, bytes: &[u8]) -> io::Result<bool> {
         drop(file);
         res
     };
-    #[cfg(windows)]
-    if written.is_err() {
-        let _ = fs::remove_file(&path);
-    }
     written.map(|()| true)
 }
 
