@@ -48,6 +48,18 @@ pub fn parse_quant_policy(raw: &str) -> Result<QuantPolicy> {
         .map_err(|e| MinimaxH3Error::Config(e.to_string()))
 }
 
+/// Data-ward Euler step scale `(1 - sigma_next / sigma) * (1 - t)`, safely returning `0.0`
+/// for clean fixed modalities (`sigma <= 0.0`, such as Regenerate-2K silent audio) so `0.0 / 0.0`
+/// can never produce `NaN`.
+#[inline]
+fn euler_dt(sigma: f32, sigma_next: f32, t: f32) -> f32 {
+    if sigma <= 0.0 {
+        0.0
+    } else {
+        (1.0 - sigma_next / sigma) * (1.0 - t)
+    }
+}
+
 /// Human-readable canonical lane label for telemetry JSON.
 pub fn lane_report_name(lane: QuantLane) -> &'static str {
     match lane {
@@ -1182,12 +1194,20 @@ impl MinimaxH3Pipeline {
                 }
                 let has_norm_out_mod =
                     self.weights.pinned.norm_out_linear.is_some() || self.adaln_tables.is_some();
-                let v_dt = (1.0 - schedule.video.sigmas[step_idx + 1] / schedule.video.sigmas[step_idx])
-                    * (1.0 - t_video);
-                let a_dt = (1.0 - schedule.audio.sigmas[step_idx + 1] / schedule.audio.sigmas[step_idx])
-                    * (1.0 - t_audio);
+                let v_dt = euler_dt(
+                    schedule.video.sigmas[step_idx],
+                    schedule.video.sigmas[step_idx + 1],
+                    t_video,
+                );
+                let a_dt = euler_dt(
+                    schedule.audio.sigmas[step_idx],
+                    schedule.audio.sigmas[step_idx + 1],
+                    t_audio,
+                );
 
-                if let Some(ref mut vl) = video_lat {
+                if v_dt != 0.0
+                    && let Some(ref mut vl) = video_lat
+                {
                     let v_hid = packed_hidden.narrow(
                         0,
                         shard.target_video.local_offset,
@@ -1212,7 +1232,9 @@ impl MinimaxH3Pipeline {
                     })?;
                 }
 
-                if let Some(ref mut al) = audio_lat {
+                if a_dt != 0.0
+                    && let Some(ref mut al) = audio_lat
+                {
                     let a_hid = packed_hidden.narrow(0, shard.audio.local_offset, shard.audio.len)?;
                     let a_mod = norm_out_mod.narrow(0, 1, 1)?.squeeze(0)?;
                     let (a_sh, a_sc) = (a_mod.narrow(0, 0, h)?, a_mod.narrow(0, h, h)?);
@@ -1691,10 +1713,16 @@ impl MinimaxH3Pipeline {
                 }
                 let has_norm_out_mod =
                     self.weights.pinned.norm_out_linear.is_some() || self.adaln_tables.is_some();
-                let v_dt = (1.0 - schedule.video.sigmas[step_idx + 1] / schedule.video.sigmas[step_idx])
-                    * (1.0 - t_video);
-                let a_dt = (1.0 - schedule.audio.sigmas[step_idx + 1] / schedule.audio.sigmas[step_idx])
-                    * (1.0 - t_audio);
+                let v_dt = euler_dt(
+                    schedule.video.sigmas[step_idx],
+                    schedule.video.sigmas[step_idx + 1],
+                    t_video,
+                );
+                let a_dt = euler_dt(
+                    schedule.audio.sigmas[step_idx],
+                    schedule.audio.sigmas[step_idx + 1],
+                    t_audio,
+                );
 
                 let v_slot = step_plan.slot_for(t_video).ok_or_else(|| {
                     strassen::Error::Schedule(format!(
@@ -1707,7 +1735,9 @@ impl MinimaxH3Pipeline {
                     ))
                 })?;
 
-                if let Some(ref mut vl) = target_video {
+                if v_dt != 0.0
+                    && let Some(ref mut vl) = target_video
+                {
                     let v_mod = norm_out_mod.narrow(0, v_slot, 1)?.squeeze(0)?;
                     let (v_sh, v_sc) = (v_mod.narrow(0, 0, h)?, v_mod.narrow(0, h, h)?);
                     for run in &stage.target_video_runs {
@@ -1747,7 +1777,9 @@ impl MinimaxH3Pipeline {
                     }
                 }
 
-                if let Some(ref mut al) = target_audio {
+                if a_dt != 0.0
+                    && let Some(ref mut al) = target_audio
+                {
                     let a_mod = norm_out_mod.narrow(0, a_slot, 1)?.squeeze(0)?;
                     let (a_sh, a_sc) = (a_mod.narrow(0, 0, h)?, a_mod.narrow(0, h, h)?);
                     for run in &stage.target_audio_runs {
@@ -3540,6 +3572,93 @@ mod tests {
         assert!(
             a_diff > 1e-4,
             "AdalnPrunedHostTables must measurably modulate target audio output (max_diff={a_diff})"
+        );
+    }
+
+    #[test]
+    fn denoise_ref2va_regenerate_2k_zero_audio_sigma_stays_finite_and_preserves_audio() {
+        use crate::regenerate::{Regenerate2kPlan, RegeneratePreset, RegenerateResolution};
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut cfg = mini_h3_config();
+        cfg.variant = MinimaxH3Variant::Fl2va;
+        let mut pipe = MinimaxH3Pipeline::synthetic(
+            Arc::clone(&engine),
+            cfg.clone(),
+            QuantLane::Bf16,
+            91,
+            false,
+        )
+        .unwrap()
+        .with_scratch_bytes(8 * 1024 * 1024);
+
+        // 2-step Regenerate-2K schedule (`strength = 0.7`, `audio.sigmas == [0.0, 0.0, 0.0]`).
+        let regen_plan = Regenerate2kPlan::build(
+            2,
+            (64, 64),
+            RegenerateResolution::R768p,
+            0.7,
+            RegeneratePreset::Standard,
+        )
+        .unwrap();
+        let schedule = H3DualSchedule::regenerate_2k(&regen_plan).unwrap();
+        assert_eq!(schedule.video.num_evaluations(), 2);
+        assert_eq!(schedule.audio.sigmas, vec![0.0_f32, 0.0, 0.0]);
+
+        let patch_u32 = [
+            cfg.patch_size[0] as u32,
+            cfg.patch_size[1] as u32,
+            cfg.patch_size[2] as u32,
+        ];
+        let mut packed_plan = Ref2VaPackedPlan::build(
+            &[H3_TEXT_TAG; 4],
+            &[],
+            64,
+            64,
+            5,
+            patch_u32,
+            cfg.video_patch_dim() as usize,
+            cfg.audio_in_channels as usize,
+        )
+        .unwrap();
+        packed_plan.video_latents = (0..packed_plan.video_latents.len())
+            .map(|i| 0.3 * ((i as f32) * 0.11).sin())
+            .collect();
+        // Use exact BF16-representable values so we can assert bit-exact audio preservation!
+        let init_audio_bf16 = f32_slice_to_bf16_bytes(
+            &(0..packed_plan.audio_latents.len())
+                .map(|i| 0.25 * ((i as f32) * 0.07).cos())
+                .collect::<Vec<f32>>(),
+        );
+        let init_audio_f32 = bf16_bytes_to_f32(&init_audio_bf16);
+        packed_plan.audio_latents = init_audio_f32.clone();
+        packed_plan.build_timestep_plan(&schedule).unwrap();
+
+        let prompt_embeds = deterministic_bf16_vec(41, 4 * cfg.text_dim as usize, 0.2);
+        let mut cb = NoopCallbacks::new();
+        let out = pipe
+            .denoise_ref2va(
+                &mut packed_plan,
+                None,
+                &schedule,
+                &prompt_embeds,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .unwrap();
+
+        let ctx_read = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
+        let out_video = out.target_video.to_host_f32(&ctx_read).unwrap();
+        let out_audio = out.target_audio.to_host_f32(&ctx_read).unwrap();
+
+        assert!(
+            !out_video.is_empty() && out_video.iter().all(|v| v.is_finite()),
+            "Regenerate-2K target_video must be 100% finite (zero NaNs from audio 0.0/0.0)"
+        );
+        assert_eq!(
+            out_audio, init_audio_f32,
+            "Regenerate-2K target_audio (sigma=0.0) must remain bit-exact unchanged"
         );
     }
 }

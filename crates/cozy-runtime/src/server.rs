@@ -433,8 +433,9 @@ impl ExecutorSession {
     fn on_start(&mut self, start: executor_api::Start) -> Frame {
         self.started = true;
         self.devices = start.devices;
-        if self.config.llm_client.devices.is_empty() && !self.devices.is_empty() {
-            self.config.llm_client.devices = self.devices.clone();
+        if self.config.llm_client.devices.is_empty() && !self.devices.trim().is_empty() {
+            self.config.llm_client.devices =
+                format!("cuda:{}", parse_first_cuda_device(&self.devices));
         }
         self.refresh_live_target_arch();
         self.application = start.application;
@@ -488,8 +489,9 @@ impl ExecutorSession {
         }
         if !load.devices.is_empty() && self.devices.is_empty() {
             self.devices = load.devices.clone();
-            if self.config.llm_client.devices.is_empty() {
-                self.config.llm_client.devices = self.devices.clone();
+            if self.config.llm_client.devices.is_empty() && !self.devices.trim().is_empty() {
+                self.config.llm_client.devices =
+                    format!("cuda:{}", parse_first_cuda_device(&self.devices));
             }
             self.refresh_live_target_arch();
         }
@@ -519,15 +521,21 @@ impl ExecutorSession {
         let mut slots = BTreeMap::new();
         let mut primary: Option<(Arc<Checkpoint>, ResolvedModel)> = None;
         let mut vae_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut vae_explicit = false;
         let mut audio_vae_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut audio_vae_explicit = false;
         let mut pdd8_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut regenerate_lora_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut connectors_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut connectors_explicit = false;
         let mut text_connector_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut flash_vsr_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut latent_upsampler_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut latent_upsampler_explicit = false;
         let mut vocoder_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut vocoder_explicit = false;
         let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
+        let mut text_encoder_explicit = false;
         let mut upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
         let mut edit_upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
         let mut tokenizer: Option<Arc<Tokenizer>> = None;
@@ -541,18 +549,39 @@ impl ExecutorSession {
             };
 
             let slot_name = binding_slot_name(binding, idx);
+            let slot_lower = slot_name.to_ascii_lowercase();
             let store_path = (!binding.store.is_empty()).then(|| PathBuf::from(&binding.store));
-            if vae_checkpoint.is_none()
-                && (ck.header().component("vae").is_some()
-                    || ck.header().component("video_vae").is_some()
-                    || ck.header().component("vae_decoder").is_some()
-                    || ck.header().component("vae_encoder").is_some())
-            {
-                vae_checkpoint = Some(Arc::clone(&ck));
+
+            let is_explicit_vae_slot = slot_lower == "vae"
+                || slot_lower == "video_vae"
+                || slot_lower == "vae_decoder"
+                || slot_lower == "vae_encoder"
+                || slot_lower.ends_with(".vae");
+            let has_vae_comp = ck.header().component("vae").is_some()
+                || ck.header().component("video_vae").is_some()
+                || ck.header().component("vae_decoder").is_some()
+                || ck.header().component("vae_encoder").is_some();
+            if has_vae_comp {
+                if is_explicit_vae_slot {
+                    vae_checkpoint = Some(Arc::clone(&ck));
+                    vae_explicit = true;
+                } else if !vae_explicit && vae_checkpoint.is_none() {
+                    vae_checkpoint = Some(Arc::clone(&ck));
+                }
             }
-            if audio_vae_checkpoint.is_none() && ck.header().component("audio_vae").is_some() {
-                audio_vae_checkpoint = Some(Arc::clone(&ck));
+
+            let is_explicit_audio_vae_slot = slot_lower == "audio_vae"
+                || slot_lower == "audio"
+                || slot_lower.ends_with(".audio_vae");
+            if ck.header().component("audio_vae").is_some() {
+                if is_explicit_audio_vae_slot {
+                    audio_vae_checkpoint = Some(Arc::clone(&ck));
+                    audio_vae_explicit = true;
+                } else if !audio_vae_explicit && audio_vae_checkpoint.is_none() {
+                    audio_vae_checkpoint = Some(Arc::clone(&ck));
+                }
             }
+
             if pdd8_checkpoint.is_none()
                 && (ck.header().component("fl2va_turbo").is_some()
                     || ck.header().component("ref2va_turbo").is_some())
@@ -564,17 +593,26 @@ impl ExecutorSession {
             {
                 regenerate_lora_checkpoint = Some(Arc::clone(&ck));
             }
-            if connectors_checkpoint.is_none()
-                && (ck.header().component("connectors").is_some()
-                    || ck.header().component("text_connectors").is_some()
-                    || ck
-                        .header()
-                        .components()
-                        .iter()
-                        .any(ltx_2_5::looks_like_ltx25_connectors_component))
-            {
-                connectors_checkpoint = Some(Arc::clone(&ck));
+
+            let is_explicit_connectors_slot = slot_lower == "connectors"
+                || slot_lower == "text_connectors"
+                || slot_lower.ends_with(".connectors");
+            let has_connectors_comp = ck.header().component("connectors").is_some()
+                || ck.header().component("text_connectors").is_some()
+                || ck
+                    .header()
+                    .components()
+                    .iter()
+                    .any(ltx_2_5::looks_like_ltx25_connectors_component);
+            if has_connectors_comp {
+                if is_explicit_connectors_slot {
+                    connectors_checkpoint = Some(Arc::clone(&ck));
+                    connectors_explicit = true;
+                } else if !connectors_explicit && connectors_checkpoint.is_none() {
+                    connectors_checkpoint = Some(Arc::clone(&ck));
+                }
             }
+
             if text_connector_checkpoint.is_none()
                 && (ck
                     .header()
@@ -601,46 +639,79 @@ impl ExecutorSession {
             {
                 flash_vsr_checkpoint = Some(Arc::clone(&ck));
             }
-            if latent_upsampler_checkpoint.is_none()
-                && (ck.header().component("latent_upsampler").is_some()
-                    || ck.header().component("upsampler").is_some()
-                    || ck.header().component("upscaler").is_some()
-                    || ck
-                        .header()
-                        .components()
-                        .iter()
-                        .any(ltx_2_5::looks_like_ltx25_latent_upsampler_component))
-            {
-                latent_upsampler_checkpoint = Some(Arc::clone(&ck));
+
+            let is_explicit_latent_upsampler_slot = slot_lower == "latent_upsampler"
+                || slot_lower == "latent_upscaler"
+                || slot_lower == "upsampler"
+                || slot_lower == "upscaler"
+                || slot_lower.ends_with(".latent_upsampler")
+                || slot_lower.ends_with(".upscaler");
+            let has_latent_upsampler_comp = ck.header().component("latent_upsampler").is_some()
+                || ck.header().component("upsampler").is_some()
+                || ck.header().component("upscaler").is_some()
+                || ck
+                    .header()
+                    .components()
+                    .iter()
+                    .any(ltx_2_5::looks_like_ltx25_latent_upsampler_component);
+            if has_latent_upsampler_comp {
+                if is_explicit_latent_upsampler_slot {
+                    latent_upsampler_checkpoint = Some(Arc::clone(&ck));
+                    latent_upsampler_explicit = true;
+                } else if !latent_upsampler_explicit && latent_upsampler_checkpoint.is_none() {
+                    latent_upsampler_checkpoint = Some(Arc::clone(&ck));
+                }
             }
-            if vocoder_checkpoint.is_none()
-                && (ck.header().component("vocoder").is_some()
-                    || ck
-                        .header()
-                        .components()
-                        .iter()
-                        .any(ltx_2_5::looks_like_ltx25_vocoder_component))
-            {
-                vocoder_checkpoint = Some(Arc::clone(&ck));
+
+            let is_explicit_vocoder_slot =
+                slot_lower == "vocoder" || slot_lower.ends_with(".vocoder");
+            let has_vocoder_comp = ck.header().component("vocoder").is_some()
+                || ck
+                    .header()
+                    .components()
+                    .iter()
+                    .any(ltx_2_5::looks_like_ltx25_vocoder_component);
+            if has_vocoder_comp {
+                if is_explicit_vocoder_slot {
+                    vocoder_checkpoint = Some(Arc::clone(&ck));
+                    vocoder_explicit = true;
+                } else if !vocoder_explicit && vocoder_checkpoint.is_none() {
+                    vocoder_checkpoint = Some(Arc::clone(&ck));
+                }
             }
-            if text_encoder_binding.is_none() && !binding.snapshot.is_empty() {
-                if ck.header().component("text_encoder").is_some() {
-                    text_encoder_binding = Some((
-                        PathBuf::from(&binding.snapshot),
-                        store_path.clone().or_else(|| self.config.root.clone()),
-                        "text_encoder".to_owned(),
-                    ));
-                } else if slot_name == "text_encoder"
-                    && let Some(comp) = ck
-                        .header()
+
+            let is_explicit_text_encoder_slot = slot_lower == "text_encoder"
+                || slot_lower == "text_encoder_2"
+                || slot_lower == "llm"
+                || slot_lower == "clip"
+                || slot_lower.ends_with(".text_encoder");
+            if !binding.snapshot.is_empty() {
+                let te_candidate = if ck.header().component("text_encoder").is_some() {
+                    Some("text_encoder".to_owned())
+                } else if is_explicit_text_encoder_slot {
+                    ck.header()
                         .component("model")
                         .or_else(|| ck.header().components().first())
-                {
-                    text_encoder_binding = Some((
-                        PathBuf::from(&binding.snapshot),
-                        store_path.clone().or_else(|| self.config.root.clone()),
-                        comp.name.clone(),
-                    ));
+                        .map(|comp| comp.name.clone())
+                } else {
+                    None
+                };
+                if let Some(comp_name) = te_candidate {
+                    let should_assign = if is_explicit_text_encoder_slot {
+                        !text_encoder_explicit
+                    } else {
+                        !text_encoder_explicit && text_encoder_binding.is_none()
+                    };
+                    if should_assign {
+                        text_encoder_binding = Some((
+                            PathBuf::from(&binding.snapshot),
+                            store_path.clone().or_else(|| self.config.root.clone()),
+                            comp_name,
+                        ));
+                        if is_explicit_text_encoder_slot {
+                            text_encoder_explicit = true;
+                        }
+                    }
                 }
             }
             if upsampler_binding.is_none()
@@ -2925,8 +2996,8 @@ fn resolve_llm_client_config(
     text_encoder_binding: Option<&(PathBuf, Option<PathBuf>, String)>,
 ) -> LlmClientConfig {
     let mut cfg = base.clone();
-    if cfg.devices.is_empty() && !devices.is_empty() {
-        cfg.devices = devices.to_owned();
+    if cfg.devices.is_empty() && !devices.trim().is_empty() {
+        cfg.devices = format!("cuda:{}", parse_first_cuda_device(devices));
     }
     if matches!(
         family,
@@ -4229,16 +4300,50 @@ fn run_gpu_pipeline<W: Write + Send>(
     }
 }
 
-#[cfg(feature = "cuda")]
-fn parse_first_cuda_device(devices: &str) -> i32 {
-    for part in devices.split(',') {
-        let trimmed = part.trim();
-        let num = trimmed.strip_prefix("cuda:").unwrap_or(trimmed);
-        if let Ok(idx) = num.parse::<i32>() {
-            return idx.max(0);
+/// Resolve the logical CUDA device ordinal (for `cuDeviceGet`) given `Start.devices` and an
+/// optional `CUDA_VISIBLE_DEVICES` mask.
+///
+/// When `launch_identity` isolates a multi-GPU worker for physical GPU 1 via
+/// `CUDA_VISIBLE_DEVICES=1` while passing `Start.devices = "1"` (or `"cuda:1"`), GPU 1 is logical
+/// ordinal `0` inside the child process. Passing raw `1` to `cuDeviceGet` would fail with
+/// `CUDA_ERROR_INVALID_DEVICE (101)`.
+fn resolve_cuda_device_ordinal(devices: &str, cuda_visible_devices: Option<&str>) -> i32 {
+    let token = devices
+        .split(',')
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("cuda:").unwrap_or(s))
+        .unwrap_or("");
+    if token.is_empty() {
+        return 0;
+    }
+
+    if let Some(cvd) = cuda_visible_devices {
+        let visible: Vec<&str> = cvd
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !visible.is_empty() {
+            if let Some(pos) = visible.iter().position(|&v| v == token) {
+                return pos as i32;
+            }
+            if let Ok(idx) = token.parse::<i32>()
+                && idx >= 0
+                && (idx as usize) < visible.len()
+            {
+                return idx;
+            }
+            return 0;
         }
     }
-    0
+
+    token.parse::<i32>().ok().filter(|&d| d >= 0).unwrap_or(0)
+}
+
+fn parse_first_cuda_device(devices: &str) -> i32 {
+    let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    resolve_cuda_device_ordinal(devices, cvd.as_deref())
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -8234,5 +8339,159 @@ mod tests {
             ))
             .unwrap();
         assert!(!bad_prep.ok, "missing video must fail PrepareRequest");
+    }
+
+    #[test]
+    fn resolve_cuda_device_ordinal_maps_visible_devices_to_logical_ordinal() {
+        // Isolated GPU 1 (`CUDA_VISIBLE_DEVICES=1`) -> logical ordinal 0!
+        assert_eq!(resolve_cuda_device_ordinal("1", Some("1")), 0);
+        assert_eq!(resolve_cuda_device_ordinal("cuda:1", Some("1")), 0);
+        // Multi-GPU subset (`CUDA_VISIBLE_DEVICES=2,3`): physical GPU 3 -> logical ordinal 1.
+        assert_eq!(resolve_cuda_device_ordinal("3", Some("2,3")), 1);
+        assert_eq!(resolve_cuda_device_ordinal("cuda:3", Some("2,3")), 1);
+        assert_eq!(resolve_cuda_device_ordinal("2", Some("2,3")), 0);
+        // Already-logical ordinal inside multi-GPU mask.
+        assert_eq!(resolve_cuda_device_ordinal("0", Some("2,3")), 0);
+        assert_eq!(resolve_cuda_device_ordinal("cuda:1", Some("2,3")), 1);
+        // Unmasked (`CUDA_VISIBLE_DEVICES` unset or empty) preserves physical ordinal.
+        assert_eq!(resolve_cuda_device_ordinal("1", None), 1);
+        assert_eq!(resolve_cuda_device_ordinal("cuda:1", None), 1);
+        assert_eq!(resolve_cuda_device_ordinal("1", Some("")), 1);
+        // GPU UUID matching.
+        assert_eq!(resolve_cuda_device_ordinal("GPU-abc", Some("GPU-abc")), 0);
+        assert_eq!(
+            resolve_cuda_device_ordinal("GPU-def", Some("GPU-abc, GPU-def")),
+            1
+        );
+        // Single isolated GPU fallback when unmapped token is passed.
+        assert_eq!(resolve_cuda_device_ordinal("7", Some("1")), 0);
+        assert_eq!(resolve_cuda_device_ordinal("", Some("1")), 0);
+    }
+
+    #[test]
+    fn on_load_prefers_explicit_companion_vae_over_implicit_primary_model_vae() {
+        use tensorfs::format::{ClassRef, Component, Config, Header, Metadata};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Primary `"model"` checkpoint declares BOTH `"transformer"` (Qwen-Image-2.1) AND an
+        //    unfetched `"vae"` component (with a distinct sentinel config value).
+        let primary_path = dir.path().join("qwen_model.cbor");
+        let base_cbor = build_header_cbor_for_dit(&qwen_image_2::QwenImage2Model::base_21());
+        let base_hdr = Header::from_cbor(&base_cbor).unwrap();
+        let mut primary_vae_cfg = Config::new();
+        primary_vae_cfg.insert("source".into(), json!("primary_model_vae"));
+        let mut primary_comps = base_hdr.components().to_vec();
+        primary_comps.push(Component {
+            name: "vae".into(),
+            class: ClassRef::new("cozy", "0.1.0", "AutoencoderKLQwenImage"),
+            config: primary_vae_cfg,
+            tensors: vec![],
+            assets: BTreeMap::new(),
+            config_file: None,
+        });
+        let primary_hdr = Header::new(
+            base_hdr.chunks.to_vec(),
+            None,
+            primary_comps,
+            Metadata::new(),
+        )
+        .unwrap();
+        fs::write(&primary_path, primary_hdr.to_cbor().unwrap()).unwrap();
+
+        // 2. Explicit `"vae"` companion binding (`texture-fix-vae`) declares `"vae"` with its own
+        //    distinct config marker.
+        let vae_path = dir.path().join("explicit_vae.cbor");
+        let mut explicit_vae_cfg = Config::new();
+        explicit_vae_cfg.insert("source".into(), json!("explicit_companion_vae"));
+        let vae_hdr = Header::new(
+            vec![],
+            None,
+            vec![Component {
+                name: "vae".into(),
+                class: ClassRef::new("cozy", "0.1.0", "AutoencoderKLQwenImage"),
+                config: explicit_vae_cfg,
+                tensors: vec![],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        fs::write(&vae_path, vae_hdr.to_cbor().unwrap()).unwrap();
+
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        };
+        let mut session = ExecutorSession::new(cfg);
+        assert!(session.handle_command(Command::Hello).unwrap().ok);
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "cuda:0".into(),
+                    application: "cozy-qwen-image-2".into(),
+                    package_interface: Default::default(),
+                    sequence_parallel_degree: 1,
+                    import_only: false,
+                    call_interfaces: vec![],
+                    constructions: vec![],
+                    memo: None,
+                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    shared: false,
+                    display_limit: vec![],
+                    display_pace: None,
+                    dev: false,
+                }))
+                .unwrap()
+                .ok
+        );
+
+        // Bind `"model"` FIRST and explicit `"vae"` SECOND (exact order hit on live 2x H200).
+        let load = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "c-qwen-vae-priority".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![
+                    Binding {
+                        model_parameter_name: "model".into(),
+                        model_class: String::new(),
+                        snapshot: primary_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        model_parameter_name: "vae".into(),
+                        model_class: String::new(),
+                        snapshot: vae_path.to_string_lossy().into_owned(),
+                        store: String::new(),
+                        ..Default::default()
+                    },
+                ],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load.ok, "load failed: {load:?}");
+
+        let loaded = session
+            .constructions
+            .get("c-qwen-vae-priority")
+            .expect("loaded construction");
+        let chosen_vae = loaded
+            .vae_checkpoint
+            .as_ref()
+            .expect("vae_checkpoint must be populated");
+        let vae_comp = chosen_vae
+            .header()
+            .component("vae")
+            .expect("chosen vae checkpoint must contain vae component");
+        assert_eq!(
+            vae_comp.config.get("source"),
+            Some(&json!("explicit_companion_vae")),
+            "explicit `vae` slot must override implicit `vae` component on primary `model` checkpoint"
+        );
     }
 }

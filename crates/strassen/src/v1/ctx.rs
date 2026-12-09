@@ -767,15 +767,17 @@ impl StepCtx {
                             return Err(err);
                         }
                     };
-                    let next_slot =
-                        match cuda.graph_slot_for((st.block_id, st.phase_id, st.next_seg_idx)) {
-                            Ok(s) => s,
-                            Err(err) => {
-                                self.capturing.store(false, Ordering::Release);
-                                st.failed = true;
-                                return Err(err);
-                            }
-                        };
+                    let next_slot = match cuda.graph_slot_for(
+                        (st.slot_namespace, st.block_id, st.phase_id, st.next_seg_idx),
+                        &st.owner,
+                    ) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.capturing.store(false, Ordering::Release);
+                            st.failed = true;
+                            return Err(err);
+                        }
+                    };
                     match cuda.begin_capture_segment(next_slot) {
                         Ok(guard) => {
                             st.varena_guard = guard;

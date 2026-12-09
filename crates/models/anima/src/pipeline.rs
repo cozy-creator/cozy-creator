@@ -418,12 +418,23 @@ impl AnimaPipeline {
         let mut fb_cond = use_fb.then(|| FirstBlockCacheState::new(params.first_block_cache));
         let mut fb_uncond = use_fb.then(|| FirstBlockCacheState::new(params.first_block_cache));
 
-        // Fresh per-request CUDA graphs for `cond` and `uncond` separately so `pos_embeds` and
-        // `neg_embeds` never alias VAs, and graphs are dropped before `ctx` (no cross-request
-        // dangling persistent VAs on `WarmAnimaRunner`).
+        // Share ONE persistent staging tensor + ONE `StepGraph` across `cond` and `uncond`
+        // whenever `pos_embeds` and `neg_embeds` share shape & dtype (100% of canonical 512-token
+        // runs), eliminating dual-`StepGraph` slot collisions while halving `CUgraphExec` memory.
+        // For rare custom mismatched-shape negative embeddings, isolate `cond` and `uncond` into
+        // distinct engine slot namespaces (`0` vs `1`). Graphs always drop before `ctx` (no
+        // cross-request dangling persistent VAs on `WarmAnimaRunner`).
+        let share_embeds_staging = neg_embeds
+            .as_ref()
+            .is_some_and(|neg| neg.shape() == pos_embeds.shape() && neg.dtype() == pos_embeds.dtype());
+        let mut active_embeds = if share_embeds_staging {
+            Some(ctx.alloc_persistent(pos_embeds.dim_vec(), pos_embeds.dtype())?)
+        } else {
+            None
+        };
         let graphs_active = self.graphs_enabled && engine.is_cuda() && !use_fb;
-        let mut graph_cond = graphs_active.then(|| StepGraph::new(true));
-        let mut graph_uncond = graphs_active.then(|| StepGraph::new(true));
+        let (mut graph_cond, mut graph_uncond) =
+            anima_step_graphs(graphs_active, share_embeds_staging);
 
         // 4. Denoising loop (strict-FP32 Euler integration + CFG interval + rectified-flow inpaint).
         for i in 0..total_steps {
@@ -450,11 +461,15 @@ impl AnimaPipeline {
             let allow_fb_skip = i > 0 && i + 1 < total_steps;
 
             let lat_bf16 = ctx.from_host_f32_as_bf16(&latents_f32, [1, lat_c, lat_h, lat_w])?;
+            if let Some(ref mut staged) = active_embeds {
+                nn::copy_into(&ctx, &pos_embeds, staged)?;
+            }
+            let cond_embeds = active_embeds.as_ref().unwrap_or(&pos_embeds);
             let cond_out = self.transformer.forward(
                 &mut ctx,
                 &lat_bf16,
                 t_norm,
-                &pos_embeds,
+                cond_embeds,
                 &rope,
                 graph_cond.as_mut(),
                 fb_cond.as_mut(),
@@ -470,13 +485,21 @@ impl AnimaPipeline {
                 ctx.begin_step();
                 let lat_bf16_u =
                     ctx.from_host_f32_as_bf16(&latents_f32, [1, lat_c, lat_h, lat_w])?;
+                if let Some(ref mut staged) = active_embeds {
+                    nn::copy_into(&ctx, neg, staged)?;
+                }
+                let (uncond_embeds, uncond_graph) = if let Some(ref staged) = active_embeds {
+                    (staged, graph_cond.as_mut())
+                } else {
+                    (neg, graph_uncond.as_mut())
+                };
                 let uncond_out = self.transformer.forward(
                     &mut ctx,
                     &lat_bf16_u,
                     t_norm,
-                    neg,
+                    uncond_embeds,
                     &rope,
-                    graph_uncond.as_mut(),
+                    uncond_graph,
                     fb_uncond.as_mut(),
                     allow_fb_skip,
                 )?;
@@ -630,6 +653,28 @@ impl AnimaPipeline {
             )));
         }
         Ok(z_f32)
+    }
+}
+
+/// Build per-request `StepGraph` instances for Anima CFG without engine slot collisions:
+/// - Same-shape `pos_embeds` & `neg_embeds`: one shared `StepGraph` (`slot_namespace = 0`) paired
+///   with a single persistent `active_embeds` staging buffer.
+/// - Mismatched-shape `pos_embeds` & `neg_embeds`: two isolated `StepGraph` instances in distinct
+///   engine slot namespaces (`0` for `cond`, `1` for `uncond`).
+fn anima_step_graphs(
+    graphs_active: bool,
+    share_embeds_staging: bool,
+) -> (Option<StepGraph>, Option<StepGraph>) {
+    if !graphs_active {
+        return (None, None);
+    }
+    if share_embeds_staging {
+        (Some(StepGraph::new(true)), None)
+    } else {
+        (
+            Some(StepGraph::with_slot_namespace(true, 0)),
+            Some(StepGraph::with_slot_namespace(true, 1)),
+        )
     }
 }
 
@@ -1423,5 +1468,218 @@ mod tests {
         )
         .expect_err("mismatched latents_mean length must fail");
         assert!(matches!(bad_err, Error::Config(_)), "got {bad_err:?}");
+    }
+
+    #[test]
+    fn anima_cfg_shared_staging_and_dual_namespace_keep_cond_uncond_distinct_past_step_6() {
+        // 1. Graph allocation invariants: shared staging uses 1 StepGraph (ns=0); mismatched
+        //    shape uses 2 isolated StepGraphs in distinct namespaces (0 vs 1).
+        let (g_shared_c, g_shared_u) = anima_step_graphs(true, true);
+        assert_eq!(g_shared_c.as_ref().map(StepGraph::slot_namespace), Some(0));
+        assert!(g_shared_u.is_none());
+
+        let (g_split_c, g_split_u) = anima_step_graphs(true, false);
+        assert_eq!(g_split_c.as_ref().map(StepGraph::slot_namespace), Some(0));
+        assert_eq!(g_split_u.as_ref().map(StepGraph::slot_namespace), Some(1));
+        let (g_off_c, g_off_u) = anima_step_graphs(false, true);
+        assert!(g_off_c.is_none() && g_off_u.is_none());
+
+        // 2. End-to-end 8-step CFG (steps i = 1..7 guided, covering i >= 6) with distinct
+        //    pos_embeds vs neg_embeds: `graphs_enabled = true` MUST match `graphs_enabled = false`
+        //    AND produce distinct outputs from unguided/identical-negative runs!
+        let engine = Engine::cpu(SmArch::Sm120);
+        let dit_cfg = AnimaConfig::tiny_test();
+        let cond_cfg = AnimaTextConditionerConfig::tiny_test();
+
+        let make_pipe = |graphs_enabled: bool| -> AnimaPipeline {
+            let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 401);
+            let transformer = CosmosTransformer3DModel::load(&dit_cfg, &dit_loader).unwrap();
+            let cond_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 402);
+            let conditioner = AnimaTextConditioner::load(cond_cfg.clone(), &cond_loader).unwrap();
+            AnimaPipeline::new(transformer, conditioner, None).with_graphs_enabled(graphs_enabled)
+        };
+
+        let mut pipe_graphs = make_pipe(true);
+        let mut pipe_eager = make_pipe(false);
+        let side = pipe_graphs.pixel_stride() * 2;
+
+        let pos_qwen_f32: Vec<f32> = (0..4 * cond_cfg.source_dim)
+            .map(|i| 0.25 * ((i as f32) * 0.17).sin() + 0.3)
+            .collect();
+        let neg_qwen_f32: Vec<f32> = (0..4 * cond_cfg.source_dim)
+            .map(|i| -0.35 * ((i as f32) * 0.23).cos() - 0.4)
+            .collect();
+        let encode_bf16 = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+            }
+            out
+        };
+        let pos_qwen = encode_bf16(&pos_qwen_f32);
+        let neg_qwen = encode_bf16(&neg_qwen_f32);
+        let pos_t5 = [3u32, 9, 17, 1];
+        let neg_t5 = [22u32, 11, 5, 2];
+
+        let params = AnimaGenerateParams {
+            width: side,
+            height: side,
+            steps: 8,
+            guidance_scale: 4.0,
+            cfg_interval: (0.1, 0.9),
+            seed: 515,
+            ..AnimaGenerateParams::default()
+        };
+
+        // 2a. Same-shape `pos_embeds` & `neg_embeds` (shared persistent staging buffer path).
+        let out_graphs = pipe_graphs
+            .generate(
+                Arc::clone(&engine),
+                &params,
+                &pos_qwen,
+                4,
+                &pos_t5,
+                Some((&neg_qwen, 4, &neg_t5)),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        let out_eager = pipe_eager
+            .generate(
+                Arc::clone(&engine),
+                &params,
+                &pos_qwen,
+                4,
+                &pos_t5,
+                Some((&neg_qwen, 4, &neg_t5)),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(out_graphs.steps_run, 8);
+        assert_eq!(
+            out_graphs.latents_f32, out_eager.latents_f32,
+            "graphs_enabled=true must match graphs_enabled=false bit-for-bit"
+        );
+
+        // Compare against `neg == pos` (what a cond/uncond slot collision collapses to):
+        // outputs MUST diverge cleanly!
+        let out_same_neg = pipe_eager
+            .generate(
+                Arc::clone(&engine),
+                &params,
+                &pos_qwen,
+                4,
+                &pos_t5,
+                Some((&pos_qwen, 4, &pos_t5)),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        let cfg_diff = out_graphs
+            .latents_f32
+            .iter()
+            .zip(out_same_neg.latents_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            cfg_diff > 1e-4,
+            "distinct pos_embeds vs neg_embeds must produce distinct CFG trajectory (max_diff={cfg_diff})"
+        );
+
+        // 2b. Direct step i >= 6 check through the shared persistent staging buffer confirms
+        //     distinct `cond` vs `uncond` transformer predictions.
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+        ctx.begin_step();
+        let pos_e = pipe_graphs
+            .condition_prompt(&ctx, &pos_qwen, 4, &pos_t5)
+            .unwrap();
+        let neg_e = pipe_graphs
+            .condition_prompt(&ctx, &neg_qwen, 4, &neg_t5)
+            .unwrap();
+        assert_eq!(pos_e.shape(), neg_e.shape());
+        let mut staged = ctx
+            .alloc_persistent(pos_e.dim_vec(), pos_e.dtype())
+            .unwrap();
+        let lat_h = (side / 8) as usize;
+        let lat_w = (side / 8) as usize;
+        let rope_s = build_cosmos_3d_rope(&ctx, &dit_cfg, 1, lat_h, lat_w).unwrap();
+        let mut cos_p = ctx
+            .alloc_persistent(rope_s.cos().dim_vec(), DType::F32)
+            .unwrap();
+        let mut sin_p = ctx
+            .alloc_persistent(rope_s.sin().dim_vec(), DType::F32)
+            .unwrap();
+        nn::copy_into(&ctx, rope_s.cos(), &mut cos_p).unwrap();
+        nn::copy_into(&ctx, rope_s.sin(), &mut sin_p).unwrap();
+        let rope = strassen::nn::RopeTable::from_cos_sin(
+            cos_p,
+            sin_p,
+            dit_cfg.attention_head_dim,
+            strassen::nn::RopeLayout::SplitHalf,
+        )
+        .unwrap();
+        let schedule = AnimaSchedule::new(8, params.shift);
+        let t_step6 = schedule.sigmas()[6] as f32;
+        let lat_in = DeterministicNormalRng::new(777)
+            .next_gaussian_vec(dit_cfg.in_channels * lat_h * lat_w);
+        ctx.begin_step();
+        let lat_t = ctx
+            .from_host_f32_as_bf16(&lat_in, [1, dit_cfg.in_channels, lat_h, lat_w])
+            .unwrap();
+        nn::copy_into(&ctx, &pos_e, &mut staged).unwrap();
+        let cond_v = pipe_graphs
+            .transformer
+            .forward(&mut ctx, &lat_t, t_step6, &staged, &rope, None, None, false)
+            .unwrap();
+        let cond_v_f32 = ctx.to_host_f32(&cond_v).unwrap();
+        ctx.begin_step();
+        let lat_tu = ctx
+            .from_host_f32_as_bf16(&lat_in, [1, dit_cfg.in_channels, lat_h, lat_w])
+            .unwrap();
+        nn::copy_into(&ctx, &neg_e, &mut staged).unwrap();
+        let uncond_v = pipe_graphs
+            .transformer
+            .forward(&mut ctx, &lat_tu, t_step6, &staged, &rope, None, None, false)
+            .unwrap();
+        let uncond_v_f32 = ctx.to_host_f32(&uncond_v).unwrap();
+        let step6_diff = cond_v_f32
+            .iter()
+            .zip(uncond_v_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            step6_diff > 1e-4,
+            "step i=6 cond vs uncond via shared staging buffer must stay distinct (max_diff={step6_diff})"
+        );
+
+        // 2c. Mismatched-shape `neg_embeds` (`len = 12 > min_sequence_length = 8`) exercises the
+        //     dual-namespace fallback cleanly and matches `graphs_enabled = false`.
+        let neg_t5_long = [22u32, 11, 5, 2, 7, 13, 19, 23, 29, 3, 6, 9];
+        let out_mismatch_g = pipe_graphs
+            .generate(
+                Arc::clone(&engine),
+                &params,
+                &pos_qwen,
+                4,
+                &pos_t5,
+                Some((&neg_qwen, 4, &neg_t5_long)),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        let out_mismatch_e = pipe_eager
+            .generate(
+                Arc::clone(&engine),
+                &params,
+                &pos_qwen,
+                4,
+                &pos_t5,
+                Some((&neg_qwen, 4, &neg_t5_long)),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(out_mismatch_g.latents_f32, out_mismatch_e.latents_f32);
     }
 }

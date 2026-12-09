@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +111,10 @@ impl fmt::Debug for GraphSegment {
 
 /// Active capture session shared between [`StepGraph::run`] and [`StepCtx::no_graph`].
 pub(crate) struct ActiveCaptureState {
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) slot_namespace: u16,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) owner: Weak<()>,
     pub(crate) block_id: usize,
     pub(crate) phase_id: u16,
     pub(crate) next_seg_idx: u16,
@@ -126,6 +130,7 @@ pub(crate) struct ActiveCaptureState {
 impl fmt::Debug for ActiveCaptureState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ActiveCaptureState")
+            .field("slot_namespace", &self.slot_namespace)
             .field("block_id", &self.block_id)
             .field("phase_id", &self.phase_id)
             .field("next_seg_idx", &self.next_seg_idx)
@@ -189,7 +194,13 @@ struct CaptureGuard {
 }
 
 impl CaptureGuard {
-    fn enter(ctx: &StepCtx, block_id: usize, phase_id: u16) -> Result<Self> {
+    fn enter(
+        ctx: &StepCtx,
+        slot_namespace: u16,
+        owner: Weak<()>,
+        block_id: usize,
+        phase_id: u16,
+    ) -> Result<Self> {
         let scratch = ctx.scratch().clone();
         let capturing = ctx.capturing_flag();
         let active_capture = ctx.active_capture_slot();
@@ -207,7 +218,7 @@ impl CaptureGuard {
         #[cfg(feature = "cuda")]
         let (current_slot, varena_guard) = if engine.is_cuda() {
             let begin_res = engine.cuda_inner().and_then(|cuda| {
-                let slot = cuda.graph_slot_for((block_id, phase_id, 0))?;
+                let slot = cuda.graph_slot_for((slot_namespace, block_id, phase_id, 0), &owner)?;
                 let guard = cuda.begin_capture_segment(slot)?;
                 Ok((slot, guard))
             });
@@ -228,6 +239,8 @@ impl CaptureGuard {
         {
             let mut slot = active_capture.lock().unwrap_or_else(|e| e.into_inner());
             *slot = Some(ActiveCaptureState {
+                slot_namespace,
+                owner,
                 block_id,
                 phase_id,
                 next_seg_idx: 0,
@@ -369,6 +382,8 @@ impl Drop for CaptureGuard {
 #[derive(Debug, Clone)]
 pub struct StepGraph {
     enabled: bool,
+    slot_namespace: u16,
+    owner: Arc<()>,
     entries: HashMap<(usize, u16), GraphEntry>,
     stats: GraphStats,
 }
@@ -382,11 +397,38 @@ impl Default for StepGraph {
 impl StepGraph {
     /// Construct a new `StepGraph` (`enabled = false` bypasses capture/replay cleanly).
     pub fn new(enabled: bool) -> Self {
+        Self::with_slot_namespace(enabled, 0)
+    }
+
+    /// Construct a new `StepGraph` in an explicit engine-level slot namespace so multiple
+    /// live `StepGraph` instances can coexist on the same `Engine` without colliding on
+    /// `(block_id, phase_id, seg_idx)`.
+    pub fn with_slot_namespace(enabled: bool, slot_namespace: u16) -> Self {
         Self {
             enabled,
+            slot_namespace,
+            owner: Arc::new(()),
             entries: HashMap::new(),
             stats: GraphStats::default(),
         }
+    }
+
+    /// Engine-level slot namespace assigned to this `StepGraph`.
+    #[inline]
+    pub fn slot_namespace(&self) -> u16 {
+        self.slot_namespace
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_slot_for_test(
+        &self,
+        table: &mut crate::v1::engine::GraphSlotTable,
+        block_id: usize,
+        phase_id: u16,
+        seg_idx: u16,
+    ) -> Result<usize> {
+        let owner = Arc::downgrade(&self.owner);
+        table.resolve((self.slot_namespace, block_id, phase_id, seg_idx), &owner)
     }
 
     #[inline]
@@ -502,7 +544,13 @@ impl StepGraph {
                 // + `varena::enter_capture` when backed by a live CUDA `Engine`).
                 // Supports breakable CUDA graphs via `ctx.no_graph(...)`!
                 let cursor_start = ctx.scratch().cursor();
-                let guard = CaptureGuard::enter(ctx, key.block_id, key.phase_id)?;
+                let guard = CaptureGuard::enter(
+                    ctx,
+                    self.slot_namespace,
+                    Arc::downgrade(&self.owner),
+                    key.block_id,
+                    key.phase_id,
+                )?;
                 record(ctx)?;
                 let cursor_end = ctx.scratch().cursor();
                 let (segments, segment_cursors) = guard.finish(cursor_start, cursor_end)?;
@@ -1129,5 +1177,85 @@ mod tests {
         assert_eq!(ctx.scratch().capacity_bytes(), cap_before);
         assert!(!ctx.scratch().is_frozen());
         assert_eq!(ctx.scratch().cursor(), 0);
+    }
+
+    #[test]
+    fn step_graph_slot_table_refuses_live_collision_and_reuses_dropped_owner() {
+        use crate::v1::engine::GraphSlotTable;
+
+        let mut table = GraphSlotTable::new(4);
+
+        // 1. Two live default-namespace StepGraphs sharing `(block_id, phase_id, seg_idx)` MUST fail loudly.
+        let graph_a = StepGraph::new(true);
+        let graph_b = StepGraph::new(true);
+        assert_eq!(graph_a.slot_namespace(), 0);
+        assert_eq!(graph_b.slot_namespace(), 0);
+
+        let slot_a = graph_a.resolve_slot_for_test(&mut table, 0, 0, 0).unwrap();
+        assert_eq!(slot_a, 0);
+
+        // Same live owner recapturing (e.g. after geometry invalidation) reuses its own slot cleanly.
+        assert_eq!(
+            graph_a.resolve_slot_for_test(&mut table, 0, 0, 0).unwrap(),
+            slot_a
+        );
+
+        let err = graph_b
+            .resolve_slot_for_test(&mut table, 0, 0, 0)
+            .expect_err("two live StepGraph instances on the same slot must fail loudly");
+        assert!(
+            matches!(err, Error::Schedule(ref msg) if msg.contains("StepGraph slot collision")),
+            "expected StepGraph slot collision error, got {err:?}"
+        );
+
+        // 2. Distinct namespaces (`0` vs `1`) coexist live without colliding.
+        let graph_ns1 = StepGraph::with_slot_namespace(true, 1);
+        assert_eq!(graph_ns1.slot_namespace(), 1);
+        let slot_ns1 = graph_ns1
+            .resolve_slot_for_test(&mut table, 0, 0, 0)
+            .unwrap();
+        assert_eq!(slot_ns1, 1);
+        assert_ne!(slot_ns1, slot_a);
+
+        // 3. Dropping `graph_a` allows a fresh StepGraph (e.g. next WarmRunner request) to
+        //    cleanly reuse `slot_a` with ZERO slot leak even across many requests!
+        drop(graph_a);
+        drop(graph_b);
+        for _ in 0..16 {
+            let next_req = StepGraph::new(true);
+            let reused = next_req.resolve_slot_for_test(&mut table, 0, 0, 0).unwrap();
+            assert_eq!(reused, slot_a);
+        }
+
+        // 4. ActiveCaptureState propagates `slot_namespace` and `owner` across `no_graph` breaks.
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut ns_graph = StepGraph::with_slot_namespace(true, 7);
+        let expected_owner = Arc::downgrade(&ns_graph.owner);
+        let key = GraphKey::new(2, 3, geometry_hash(&[1, 32]));
+        ctx.begin_step();
+        assert_eq!(
+            ns_graph.run(&mut ctx, key, |_| Ok(())).unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        ctx.begin_step();
+        let observed = Arc::new(Mutex::new(None));
+        let observed_cap = Arc::clone(&observed);
+        assert_eq!(
+            ns_graph
+                .run(&mut ctx, key, |c| {
+                    let obs_inner = Arc::clone(&observed_cap);
+                    let active_slot = c.active_capture_slot();
+                    {
+                        let guard = active_slot.lock().unwrap();
+                        let st = guard.as_ref().expect("active capture state during capture");
+                        *obs_inner.lock().unwrap() =
+                            Some((st.slot_namespace, Weak::ptr_eq(&st.owner, &expected_owner)));
+                    }
+                    c.no_graph(|_| Ok(()))
+                })
+                .unwrap(),
+            GraphRunOutcome::Captured
+        );
+        assert_eq!(*observed.lock().unwrap(), Some((7, true)));
     }
 }

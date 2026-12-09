@@ -1211,8 +1211,11 @@ impl MinimaxH3Scheduler {
                 model_output.len()
             )));
         }
-        let sigma_from_t = 1.0_f32 - self.timesteps[step_index];
         let sigma = self.sigmas[step_index];
+        if sigma <= 0.0 {
+            return Ok(());
+        }
+        let sigma_from_t = 1.0_f32 - self.timesteps[step_index];
         let sigma_next = self.sigmas[step_index + 1];
         let ratio = sigma_next / sigma;
         let one_minus_ratio = 1.0_f32 - ratio;
@@ -2294,6 +2297,17 @@ mod tests {
         one_step.step_slice(0, &mut x, &v).unwrap();
         assert!((x[0] - 5.0).abs() < 1e-6);
         assert!((x[1] - 1.0).abs() < 1e-6);
+
+        // Zero-sigma clean modality (e.g. Regenerate-2K clean silent audio `sigmas = [0.0, ...]`)
+        // must be an exact no-op and never divide `0.0 / 0.0` into NaN.
+        let clean_sched =
+            MinimaxH3Scheduler::from_explicit(3.0, vec![0.0, 0.0, 0.0], vec![1.0, 1.0]).unwrap();
+        let mut clean_sample = [0.75_f32, -1.25];
+        let clean_orig = clean_sample;
+        clean_sched
+            .step_slice(0, &mut clean_sample, &[10.0, -20.0])
+            .unwrap();
+        assert_eq!(clean_sample, clean_orig);
 
         // Verify PDD head plan rows each sum to 1.0.
         let plan = pdd_head_plan(12.0, H3_PDD_NUM_STEPS, H3_PDD_BLOCK_SIZE).unwrap();
