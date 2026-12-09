@@ -12,13 +12,15 @@
 use serde::{Deserialize, Serialize};
 
 use crate::v1::ctx::StepCtx;
-use crate::v1::nn::ops::{cat, contiguous};
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ops::{copy_into, to_dtype};
+use crate::v1::nn::ops::{add_in_place, copy_into, to_dtype};
+use crate::v1::nn::ops::{cat, contiguous};
 use crate::v1::tensor::{DType, Layout, Tensor};
 use crate::v1::weights::{CausalPad3d, Conv2dConfig, Conv3dConfig, WeightTensor};
 use crate::{Error, Result};
 
+#[cfg(feature = "cuda")]
+use crate::cuda_ffi::CuDevicePtr;
 #[cfg(feature = "cuda")]
 use crate::kernels::QuantLane;
 #[cfg(feature = "cuda")]
@@ -749,7 +751,11 @@ impl Conv3d {
         let cfg = self.config;
         #[allow(unused_variables)]
         let (pt_l, pt_r, ph, pw) = match padding {
-            CausalPad3d::Symmetric { pad_t, pad_h, pad_w } => (pad_t, pad_t, pad_h, pad_w),
+            CausalPad3d::Symmetric {
+                pad_t,
+                pad_h,
+                pad_w,
+            } => (pad_t, pad_t, pad_h, pad_w),
             CausalPad3d::Causal {
                 pad_t_left,
                 pad_h,
@@ -927,7 +933,11 @@ impl Conv3d {
         }
         #[allow(unused_variables)]
         let (pt_l, pt_r, ph, pw) = match padding {
-            CausalPad3d::Symmetric { pad_t, pad_h, pad_w } => (pad_t, pad_t, pad_h, pad_w),
+            CausalPad3d::Symmetric {
+                pad_t,
+                pad_h,
+                pad_w,
+            } => (pad_t, pad_t, pad_h, pad_w),
             CausalPad3d::Causal {
                 pad_t_left,
                 pad_h,
@@ -1022,9 +1032,7 @@ impl Conv3d {
             }
             let x_c = contiguous(ctx, x)?;
             let out = ctx.alloc([n, c_out, t_out, h_out, w_out], x_c.dtype())?;
-            let x_va = cuda.resolve_va(&x_c)?;
             let w_va = cuda.resolve_va(self.weight.as_tensor())?;
-            let out_va = cuda.resolve_va(&out)?;
             let bias_va = match &self.bias {
                 Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
                 None => None,
@@ -1070,10 +1078,10 @@ impl Conv3d {
                         )));
                     }
                     cuda.ops().conv3d_f32(
-                        x_va,
+                        cuda.resolve_va(&x_c)?,
                         w_va,
                         bias_va,
-                        out_va,
+                        cuda.resolve_va(&out)?,
                         n_i,
                         c_in_i,
                         t_in_i,
@@ -1109,11 +1117,50 @@ impl Conv3d {
                             self.weight.key, b.dtype
                         )));
                     }
+                    if out.numel() == 0 {
+                        return Ok(out);
+                    }
+                    // Universal Tensor Core BF16 Conv3d via temporal unrolling onto cuDNN 9 /
+                    // cuBLASLt BF16 Conv2d (with exact FP32 accumulation across `kt` taps).
+                    let can_unroll = self.weight.as_tensor().ndim() == 5
+                        && self.weight.as_tensor().is_contiguous()
+                        && (bias_va.is_none() || cuda.conv_vae_ops().is_some())
+                        && (cuda.ops().cudnn_conv2d_available()
+                            || (cfg.stride.1 == cfg.stride.2
+                                && ph == pw
+                                && cuda.conv_vae_ops().is_some()));
+                    if can_unroll {
+                        match self.forward_bf16_temporal_unroll_cuda(
+                            ctx,
+                            &x_c,
+                            &out,
+                            bias_va,
+                            n,
+                            c_in,
+                            t_in,
+                            h_in,
+                            w_in,
+                            c_out,
+                            t_out,
+                            h_out,
+                            w_out,
+                            pt_l,
+                            pt_r,
+                            ph,
+                            pw,
+                        ) {
+                            Ok(()) => return Ok(out),
+                            Err(Error::Unsupported(_)) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    // Re-resolve scratch VAs strictly AFTER `forward_bf16_temporal_unroll_cuda`
+                    // in case an inner scratch allocation grew and relocated the CUDA scratch slab.
                     cuda.ops().conv3d_bf16(
-                        x_va,
+                        cuda.resolve_va(&x_c)?,
                         w_va,
                         bias_va,
-                        out_va,
+                        cuda.resolve_va(&out)?,
                         n_i,
                         c_in_i,
                         t_in_i,
@@ -1223,6 +1270,516 @@ impl Conv3d {
         ctx.engine().write_tensor_f32_cpu(&out, &y)?;
         Ok(out)
     }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_bf16_temporal_unroll_cuda(
+        &self,
+        ctx: &StepCtx,
+        x_c: &Tensor,
+        out: &Tensor,
+        bias_va: Option<CuDevicePtr>,
+        n: usize,
+        c_in: usize,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        t_out: usize,
+        h_out: usize,
+        w_out: usize,
+        pt_l: usize,
+        pt_r: usize,
+        ph: usize,
+        pw: usize,
+    ) -> Result<()> {
+        let cfg = self.config;
+        let (kt, kh, kw) = cfg.kernel;
+        let (st, sh, sw) = cfg.stride;
+        let cuda = ctx.engine().cuda_inner()?;
+        let in_frame_bytes = c_in * h_in * w_in * DType::Bf16.byte_size();
+        let out_frame_bytes = c_out * h_out * w_out * DType::Bf16.byte_size();
+        let w_tap_bytes = c_out * c_in * kh * kw * DType::Bf16.byte_size();
+        let max_chunk_frames =
+            max_temporal_unroll_chunk_frames(in_frame_bytes, out_frame_bytes, w_tap_bytes);
+
+        let copy_ntchw_to_ncthw = |src_ntchw: &Tensor, dst_ncthw: &Tensor| -> Result<()> {
+            if t_out == 1 {
+                let src_va = cuda.resolve_va(src_ntchw)?;
+                let dst_va = cuda.resolve_va(dst_ncthw)?;
+                return cuda.dtod_async(dst_va, src_va, dst_ncthw.byte_len());
+            }
+            let perm = src_ntchw.permute(&[0, 2, 1, 3, 4])?;
+            let mut shape_i64 = [0i64; 5];
+            let mut strides_i64 = [0i64; 5];
+            for (i, (&d, &stride)) in perm.shape().iter().zip(perm.strides().iter()).enumerate() {
+                shape_i64[i] = d as i64;
+                strides_i64[i] = stride as i64;
+            }
+            cuda.ops().copy_strided(
+                cuda.resolve_va(&perm)?,
+                cuda.resolve_va(dst_ncthw)?,
+                &shape_i64,
+                &strides_i64,
+                DType::Bf16.byte_size() as i32,
+                cuda.compute_stream(),
+            )
+        };
+
+        // Fast path: `kt == 1`, `stride_t == 1`, zero temporal padding -> single batched 2D conv
+        // with zero FP32 accumulator overhead (handles `1×1×1` shortcuts/pwconvs & `1×3×3` convs).
+        if kt == 1 && st == 1 && pt_l == 0 && pt_r == 0 {
+            debug_assert_eq!(t_out, t_in);
+            return ctx.scope(|s| {
+                let x_ntchw = if t_in == 1 {
+                    x_c.view([n, 1, c_in, h_in, w_in])?
+                } else {
+                    contiguous(s, &x_c.permute(&[0, 2, 1, 3, 4])?)?
+                };
+                let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                let x_4d = x_ntchw.view([n * t_in, c_in, h_in, w_in])?;
+                let total_frames = n * t_out;
+
+                if t_out == 1 {
+                    let out_4d = out.view([n, c_out, h_out, w_out])?;
+                    let mut f0 = 0usize;
+                    while f0 < total_frames {
+                        let f_len = (total_frames - f0).min(max_chunk_frames);
+                        let x_sub = x_4d.narrow(0, f0, f_len)?;
+                        let y_sub = out_4d.narrow(0, f0, f_len)?;
+                        run_conv2d_bf16_cuda(
+                            s,
+                            cuda.resolve_va(&x_sub)?,
+                            w_va,
+                            cuda.resolve_va(&y_sub)?,
+                            bias_va,
+                            f_len,
+                            c_in,
+                            h_in,
+                            w_in,
+                            c_out,
+                            kh,
+                            kw,
+                            sh,
+                            sw,
+                            ph,
+                            pw,
+                            h_out,
+                            w_out,
+                        )?;
+                        f0 += f_len;
+                    }
+                    return Ok(());
+                }
+
+                let out_ntchw = s.alloc([n, t_out, c_out, h_out, w_out], DType::Bf16)?;
+                let out_4d = out_ntchw.view([n * t_out, c_out, h_out, w_out])?;
+                let mut f0 = 0usize;
+                while f0 < total_frames {
+                    let f_len = (total_frames - f0).min(max_chunk_frames);
+                    let x_sub = x_4d.narrow(0, f0, f_len)?;
+                    let y_sub = out_4d.narrow(0, f0, f_len)?;
+                    run_conv2d_bf16_cuda(
+                        s,
+                        cuda.resolve_va(&x_sub)?,
+                        w_va,
+                        cuda.resolve_va(&y_sub)?,
+                        bias_va,
+                        f_len,
+                        c_in,
+                        h_in,
+                        w_in,
+                        c_out,
+                        kh,
+                        kw,
+                        sh,
+                        sw,
+                        ph,
+                        pw,
+                        h_out,
+                        w_out,
+                    )?;
+                    f0 += f_len;
+                }
+                copy_ntchw_to_ncthw(&out_ntchw, out)
+            });
+        }
+
+        // General `kt >= 1` path: unroll temporal kernel taps `dt in 0..kt` onto Tensor Core 2D
+        // convs with exact FP32 accumulation across taps and single BF16 cast + bias add at exit.
+        let taps = plan_temporal_unroll_taps(t_in, t_out, kt, st, pt_l);
+        ctx.scope(|s| {
+            // Allocate FP32 accumulator FIRST so `x_ntchw` and `w_kt` inside the inner scope are
+            // reclaimed before the final FP32 -> BF16 cast (`out_ntchw`).
+            let acc_f32 = s.alloc([n, t_out, c_out, h_out, w_out], DType::F32)?;
+            cuda.memset_d8_async(cuda.resolve_va(&acc_f32)?, 0, acc_f32.byte_len())?;
+
+            if !taps.is_empty() {
+                s.scope(|conv_s| {
+                    let x_ntchw = if t_in == 1 {
+                        x_c.view([n, 1, c_in, h_in, w_in])?
+                    } else {
+                        contiguous(conv_s, &x_c.permute(&[0, 2, 1, 3, 4])?)?
+                    };
+                    let w_kt = if kt == 1 {
+                        self.weight.as_tensor().view([1, c_out, c_in, kh, kw])?
+                    } else {
+                        contiguous(conv_s, &self.weight.as_tensor().permute(&[2, 0, 1, 3, 4])?)?
+                    };
+
+                    for tap in &taps {
+                        let w_tap = w_kt.narrow(0, tap.dt, 1)?;
+
+                        // Batched multi-item fast path when `N > 1` and all `N * tap.count` frames
+                        // fit in one cuDNN NHWC chunk (e.g. `H3VaeEncoder` multi-tile image batch).
+                        if n > 1 && n * tap.count <= max_chunk_frames {
+                            conv_s.scope(|dt_s| {
+                                let total_f = n * tap.count;
+                                let x_gather =
+                                    dt_s.alloc([total_f, c_in, h_in, w_in], DType::Bf16)?;
+                                // Resolve scratch VAs strictly AFTER `x_gather` alloc (slab may grow).
+                                let x_ntchw_va = cuda.resolve_va(&x_ntchw)?;
+                                let x_gather_va = cuda.resolve_va(&x_gather)?;
+                                if st == 1 {
+                                    cuda.memcpy_2d_dtod_async(
+                                        x_gather_va,
+                                        tap.count * in_frame_bytes,
+                                        0,
+                                        x_ntchw_va,
+                                        t_in * in_frame_bytes,
+                                        tap.it_start * in_frame_bytes,
+                                        tap.count * in_frame_bytes,
+                                        n,
+                                    )?;
+                                } else {
+                                    for bi in 0..n {
+                                        let src_base = x_ntchw_va
+                                            + ((bi * t_in + tap.it_start) * in_frame_bytes) as u64;
+                                        let dst_base = x_gather_va
+                                            + (bi * tap.count * in_frame_bytes) as u64;
+                                        cuda.memcpy_2d_dtod_async(
+                                            dst_base,
+                                            in_frame_bytes,
+                                            0,
+                                            src_base,
+                                            st * in_frame_bytes,
+                                            0,
+                                            in_frame_bytes,
+                                            tap.count,
+                                        )?;
+                                    }
+                                }
+                                let y_bf16 =
+                                    dt_s.alloc([total_f, c_out, h_out, w_out], DType::Bf16)?;
+                                // Re-resolve all scratch VAs strictly AFTER `y_bf16` alloc!
+                                run_conv2d_bf16_cuda(
+                                    dt_s,
+                                    cuda.resolve_va(&x_gather)?,
+                                    cuda.resolve_va(&w_tap)?,
+                                    cuda.resolve_va(&y_bf16)?,
+                                    None,
+                                    total_f,
+                                    c_in,
+                                    h_in,
+                                    w_in,
+                                    c_out,
+                                    kh,
+                                    kw,
+                                    sh,
+                                    sw,
+                                    ph,
+                                    pw,
+                                    h_out,
+                                    w_out,
+                                )?;
+                                let y_5d = y_bf16.view([n, tap.count, c_out, h_out, w_out])?;
+                                for bi in 0..n {
+                                    dt_s.scope(|as_s| {
+                                        let y_b = y_5d.narrow(0, bi, 1)?;
+                                        let y_b_f32 = to_dtype(as_s, &y_b, DType::F32)?;
+                                        let mut acc_b = acc_f32
+                                            .narrow(0, bi, 1)?
+                                            .narrow(1, tap.ot_start, tap.count)?;
+                                        add_in_place(as_s, &mut acc_b, &y_b_f32)
+                                    })?;
+                                }
+                                Ok(())
+                            })?;
+                            continue;
+                        }
+
+                        // Per-batch bounded frame-chunk loop (zero-copy input slice when `st == 1`).
+                        for bi in 0..n {
+                            let mut f0 = 0usize;
+                            while f0 < tap.count {
+                                let f_len = (tap.count - f0).min(max_chunk_frames);
+                                let it_chunk_start = tap.it_start + f0 * st;
+                                let ot_chunk_start = tap.ot_start + f0;
+                                conv_s.scope(|dt_s| {
+                                    let x_chunk = if st == 1 {
+                                        x_ntchw
+                                            .narrow(0, bi, 1)?
+                                            .narrow(1, it_chunk_start, f_len)?
+                                            .view([f_len, c_in, h_in, w_in])?
+                                    } else {
+                                        let gathered =
+                                            dt_s.alloc([f_len, c_in, h_in, w_in], DType::Bf16)?;
+                                        // Resolve scratch VAs strictly AFTER `gathered` alloc!
+                                        let src_base = cuda.resolve_va(&x_ntchw)?
+                                            + ((bi * t_in + it_chunk_start) * in_frame_bytes)
+                                                as u64;
+                                        cuda.memcpy_2d_dtod_async(
+                                            cuda.resolve_va(&gathered)?,
+                                            in_frame_bytes,
+                                            0,
+                                            src_base,
+                                            st * in_frame_bytes,
+                                            0,
+                                            in_frame_bytes,
+                                            f_len,
+                                        )?;
+                                        gathered
+                                    };
+                                    let y_bf16 =
+                                        dt_s.alloc([f_len, c_out, h_out, w_out], DType::Bf16)?;
+                                    // Re-resolve all scratch VAs strictly AFTER `y_bf16` alloc!
+                                    run_conv2d_bf16_cuda(
+                                        dt_s,
+                                        cuda.resolve_va(&x_chunk)?,
+                                        cuda.resolve_va(&w_tap)?,
+                                        cuda.resolve_va(&y_bf16)?,
+                                        None,
+                                        f_len,
+                                        c_in,
+                                        h_in,
+                                        w_in,
+                                        c_out,
+                                        kh,
+                                        kw,
+                                        sh,
+                                        sw,
+                                        ph,
+                                        pw,
+                                        h_out,
+                                        w_out,
+                                    )?;
+                                    let y_f32 = to_dtype(
+                                        dt_s,
+                                        &y_bf16.view([1, f_len, c_out, h_out, w_out])?,
+                                        DType::F32,
+                                    )?;
+                                    let mut acc_chunk = acc_f32
+                                        .narrow(0, bi, 1)?
+                                        .narrow(1, ot_chunk_start, f_len)?;
+                                    add_in_place(dt_s, &mut acc_chunk, &y_f32)
+                                })?;
+                                f0 += f_len;
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+
+            let out_ntchw = to_dtype(s, &acc_f32, DType::Bf16)?;
+            if let Some(b_va) = bias_va {
+                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                    Error::Kernel(
+                        "CUDA temporal-unrolled Conv3d bias requires strassen_conv_vae add_nchw_bias_bf16"
+                            .into(),
+                    )
+                })?;
+                conv_ops.add_nchw_bias_bf16(
+                    cuda.resolve_va(&out_ntchw)?,
+                    b_va,
+                    n * t_out,
+                    c_out,
+                    h_out * w_out,
+                    cuda.compute_stream(),
+                )?;
+            }
+            copy_ntchw_to_ncthw(&out_ntchw, out)
+        })
+    }
+}
+
+/// Target cuDNN NHWC Graph auto-scratch budget (192 MiB, comfortably below
+/// `strassen_cudnn::kMaxAutoConvScratchBytes = 256 MiB`) so every unrolled 2D conv stays on the
+/// cached zero-alloc NHWC Tensor Core path and keeps intermediate scratch bounded.
+#[cfg(any(feature = "cuda", test))]
+const CONV3D_UNROLL_CUDNN_BUDGET_BYTES: usize = 192 * 1024 * 1024;
+
+/// Temporal tap mapping for unrolling a 3D convolution along `dt in 0..kt` into batched 2D convs.
+///
+/// For tap `dt`, output frames `ot_start .. ot_start + count` read input frames
+/// `it_start + k * stride_t` (`k in 0..count`), all guaranteed to satisfy `0 <= it < t_in`.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TemporalTapSlice {
+    dt: usize,
+    ot_start: usize,
+    it_start: usize,
+    count: usize,
+}
+
+/// Compute all non-empty temporal tap slices for unrolling a 3D conv with input length `t_in`,
+/// output length `t_out`, temporal kernel `kt`, temporal stride `stride_t`, and left pad `pt_l`.
+#[cfg(any(feature = "cuda", test))]
+fn plan_temporal_unroll_taps(
+    t_in: usize,
+    t_out: usize,
+    kt: usize,
+    stride_t: usize,
+    pt_l: usize,
+) -> Vec<TemporalTapSlice> {
+    if t_in == 0 || t_out == 0 || kt == 0 || stride_t == 0 {
+        return Vec::new();
+    }
+    let mut taps = Vec::with_capacity(kt);
+    for dt in 0..kt {
+        let ot_start = if pt_l > dt {
+            (pt_l - dt).div_ceil(stride_t)
+        } else {
+            0
+        };
+        let rhs_s = (t_in + pt_l) as isize - dt as isize;
+        if rhs_s <= 0 {
+            continue;
+        }
+        let ot_end = (rhs_s as usize).div_ceil(stride_t).min(t_out);
+        if ot_start >= ot_end {
+            continue;
+        }
+        let it_start = (ot_start * stride_t + dt) - pt_l;
+        let count = ot_end - ot_start;
+        debug_assert!(it_start + (count - 1) * stride_t < t_in);
+        taps.push(TemporalTapSlice {
+            dt,
+            ot_start,
+            it_start,
+            count,
+        });
+    }
+    taps
+}
+
+/// Choose the maximum frame batch per 2D conv call so `x_bytes + w_bytes + y_bytes` stays within
+/// `CONV3D_UNROLL_CUDNN_BUDGET_BYTES` (always returning at least `1`).
+#[cfg(any(feature = "cuda", test))]
+#[inline]
+fn max_temporal_unroll_chunk_frames(
+    in_frame_bytes: usize,
+    out_frame_bytes: usize,
+    w_tap_bytes: usize,
+) -> usize {
+    let pair = in_frame_bytes.saturating_add(out_frame_bytes);
+    if pair == 0 || CONV3D_UNROLL_CUDNN_BUDGET_BYTES <= w_tap_bytes {
+        return 1;
+    }
+    ((CONV3D_UNROLL_CUDNN_BUDGET_BYTES - w_tap_bytes) / pair).max(1)
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_conv2d_bf16_cuda(
+    ctx: &StepCtx,
+    x_va: CuDevicePtr,
+    w_va: CuDevicePtr,
+    y_va: CuDevicePtr,
+    bias_va: Option<CuDevicePtr>,
+    batch: usize,
+    c_in: usize,
+    h_in: usize,
+    w_in: usize,
+    c_out: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    ph: usize,
+    pw: usize,
+    h_out: usize,
+    w_out: usize,
+) -> Result<()> {
+    let cuda = ctx.engine().cuda_inner()?;
+    // 1. Prefer cuDNN 9 Tensor Core BF16 Conv2d directly (zero extra im2col scratch).
+    if cuda.ops().cudnn_conv2d_available() {
+        let x_view = TensorView::new(x_va, DType::Bf16, vec![batch, c_in, h_in, w_in])?;
+        let w_view = TensorView::new(w_va, DType::Bf16, vec![c_out, c_in, kh, kw])?;
+        let y_view = TensorView::new(y_va, DType::Bf16, vec![batch, c_out, h_out, w_out])?;
+        if gpu_ops::conv2d_cudnn_bf16(
+            cuda.ops(),
+            &x_view,
+            &w_view,
+            &y_view,
+            (sh as i32, sw as i32),
+            (ph as i32, pw as i32),
+            (1, 1),
+            cuda.cublas_workspace(),
+            cuda.compute_stream(),
+        )
+        .is_ok()
+        {
+            if let Some(b_va) = bias_va {
+                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                    Error::Kernel(
+                        "CUDA temporal-unrolled Conv3d bias requires strassen_conv_vae add_nchw_bias_bf16"
+                            .into(),
+                    )
+                })?;
+                conv_ops.add_nchw_bias_bf16(
+                    y_va,
+                    b_va,
+                    batch,
+                    c_out,
+                    h_out * w_out,
+                    cuda.compute_stream(),
+                )?;
+            }
+            return Ok(());
+        }
+    }
+
+    // 2. Tensor Core `im2col + cuBLASLt` BF16 GEMM fallback for symmetric spatial stride/pad.
+    if sh == sw
+        && ph == pw
+        && let Some(conv_ops) = cuda.conv_vae_ops()
+    {
+        let (min_col, min_out) =
+            crate::cuda_ffi::conv2d_im2col_min_scratch_bytes(batch, c_in, c_out, kh, kw, w_out)?;
+        return cuda.with_conv2d_scratch(
+            min_col,
+            min_out,
+            ctx.is_capturing(),
+            |im2col, conv_out| {
+                conv_ops.conv2d_bf16(
+                    cuda.cublas(),
+                    x_va,
+                    w_va,
+                    bias_va,
+                    y_va,
+                    batch,
+                    c_in,
+                    h_in,
+                    w_in,
+                    c_out,
+                    kh,
+                    kw,
+                    ph,
+                    sh,
+                    im2col,
+                    conv_out,
+                    cuda.cublas_workspace(),
+                    cuda.compute_stream(),
+                )
+            },
+        );
+    }
+
+    Err(Error::Unsupported(
+        "CUDA BF16 temporal-unrolled Conv3d requires cuDNN Conv2d or symmetric Conv2d fallback"
+            .into(),
+    ))
 }
 
 /// Boundary padding mode for 1D audio / vocoder convolutions.
@@ -1862,5 +2419,419 @@ impl ConvTranspose1d {
         let y_f32: Vec<f32> = y.into_iter().map(|v| v as f32).collect();
         ctx.engine().write_tensor_f32_cpu(&out, &y_f32)?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::QuantLane;
+    use crate::v1::weights::WeightLoader;
+
+    /// Reference CPU temporal-unrolled 3D convolution executing the exact same tap schedule
+    /// (`plan_temporal_unroll_taps`), `[N, T, C, H, W]` permutation, 2D per-tap convolution,
+    /// FP32 accumulation, and single bias addition as the CUDA Tensor Core path.
+    #[allow(clippy::too_many_arguments)]
+    fn conv3d_temporal_unroll_cpu_ref(
+        x_ncthw: &[f32],
+        w_oc_ic_kt_kh_kw: &[f32],
+        bias: Option<&[f32]>,
+        n: usize,
+        c_in: usize,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        kernel: (usize, usize, usize),
+        stride: (usize, usize, usize),
+        padding: CausalPad3d,
+    ) -> Vec<f32> {
+        let (kt, kh, kw) = kernel;
+        let (st, sh, sw) = stride;
+        let (pt_l, pt_r, ph, pw) = match padding {
+            CausalPad3d::Symmetric {
+                pad_t,
+                pad_h,
+                pad_w,
+            } => (pad_t, pad_t, pad_h, pad_w),
+            CausalPad3d::Causal {
+                pad_t_left,
+                pad_h,
+                pad_w,
+            } => (pad_t_left, 0, pad_h, pad_w),
+        };
+        let t_out = (t_in + pt_l + pt_r - kt) / st + 1;
+        let h_out = (h_in + 2 * ph - kh) / sh + 1;
+        let w_out = (w_in + 2 * pw - kw) / sw + 1;
+
+        // Permute x: [N, C_in, T_in, H_in, W_in] -> [N, T_in, C_in, H_in, W_in].
+        let mut x_ntchw = vec![0.0f32; n * t_in * c_in * h_in * w_in];
+        for bi in 0..n {
+            for ci in 0..c_in {
+                for ti in 0..t_in {
+                    for hi in 0..h_in {
+                        for wi in 0..w_in {
+                            let src = ((((bi * c_in + ci) * t_in + ti) * h_in + hi) * w_in) + wi;
+                            let dst = ((((bi * t_in + ti) * c_in + ci) * h_in + hi) * w_in) + wi;
+                            x_ntchw[dst] = x_ncthw[src];
+                        }
+                    }
+                }
+            }
+        }
+
+        // Permute w: [C_out, C_in, kt, kh, kw] -> [kt, C_out, C_in, kh, kw].
+        let mut w_kt = vec![0.0f32; kt * c_out * c_in * kh * kw];
+        for oc in 0..c_out {
+            for ic in 0..c_in {
+                for dt in 0..kt {
+                    for dy in 0..kh {
+                        for dx in 0..kw {
+                            let src = (((oc * c_in + ic) * kt + dt) * kh + dy) * kw + dx;
+                            let dst = (((dt * c_out + oc) * c_in + ic) * kh + dy) * kw + dx;
+                            w_kt[dst] = w_oc_ic_kt_kh_kw[src];
+                        }
+                    }
+                }
+            }
+        }
+
+        let taps = plan_temporal_unroll_taps(t_in, t_out, kt, st, pt_l);
+        let mut acc_ntchw = vec![0.0f64; n * t_out * c_out * h_out * w_out];
+
+        for tap in taps {
+            let w_tap_base = tap.dt * c_out * c_in * kh * kw;
+            for bi in 0..n {
+                for k in 0..tap.count {
+                    let it = tap.it_start + k * st;
+                    let ot = tap.ot_start + k;
+                    for oc in 0..c_out {
+                        for oh in 0..h_out {
+                            for ow in 0..w_out {
+                                let mut sum = 0.0f64;
+                                for ic in 0..c_in {
+                                    for dy in 0..kh {
+                                        let iy_s = (oh * sh + dy) as isize - ph as isize;
+                                        if iy_s < 0 || iy_s >= h_in as isize {
+                                            continue;
+                                        }
+                                        let iy = iy_s as usize;
+                                        for dx in 0..kw {
+                                            let ix_s = (ow * sw + dx) as isize - pw as isize;
+                                            if ix_s < 0 || ix_s >= w_in as isize {
+                                                continue;
+                                            }
+                                            let ix = ix_s as usize;
+                                            let xi = ((((bi * t_in + it) * c_in + ic) * h_in + iy)
+                                                * w_in)
+                                                + ix;
+                                            let wi =
+                                                w_tap_base + ((oc * c_in + ic) * kh + dy) * kw + dx;
+                                            sum += f64::from(x_ntchw[xi]) * f64::from(w_kt[wi]);
+                                        }
+                                    }
+                                }
+                                let dst =
+                                    ((((bi * t_out + ot) * c_out + oc) * h_out + oh) * w_out) + ow;
+                                acc_ntchw[dst] += sum;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Add bias once across all N * T_out frames and permute back to [N, C_out, T_out, H_out, W_out].
+        let mut out_ncthw = vec![0.0f32; n * c_out * t_out * h_out * w_out];
+        for bi in 0..n {
+            for ot in 0..t_out {
+                for oc in 0..c_out {
+                    let b_val = bias.map_or(0.0f64, |b| f64::from(b[oc]));
+                    for oh in 0..h_out {
+                        for ow in 0..w_out {
+                            let src =
+                                ((((bi * t_out + ot) * c_out + oc) * h_out + oh) * w_out) + ow;
+                            let dst =
+                                ((((bi * c_out + oc) * t_out + ot) * h_out + oh) * w_out) + ow;
+                            out_ncthw[dst] = (acc_ntchw[src] + b_val) as f32;
+                        }
+                    }
+                }
+            }
+        }
+        out_ncthw
+    }
+
+    #[test]
+    fn conv3d_temporal_unroll_matches_direct_3d_across_all_modes() {
+        struct Case {
+            name: &'static str,
+            n: usize,
+            c_in: usize,
+            c_out: usize,
+            t_in: usize,
+            h_in: usize,
+            w_in: usize,
+            kernel: (usize, usize, usize),
+            stride: (usize, usize, usize),
+            padding: CausalPad3d,
+            with_bias: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "symmetric_3x3x3_n1",
+                n: 1,
+                c_in: 3,
+                c_out: 4,
+                t_in: 5,
+                h_in: 4,
+                w_in: 5,
+                kernel: (3, 3, 3),
+                stride: (1, 1, 1),
+                padding: CausalPad3d::Symmetric {
+                    pad_t: 1,
+                    pad_h: 1,
+                    pad_w: 1,
+                },
+                with_bias: true,
+            },
+            Case {
+                name: "causal_3x3x3_n1",
+                n: 1,
+                c_in: 3,
+                c_out: 4,
+                t_in: 5,
+                h_in: 4,
+                w_in: 4,
+                kernel: (3, 3, 3),
+                stride: (1, 1, 1),
+                padding: CausalPad3d::Causal {
+                    pad_t_left: 2,
+                    pad_h: 1,
+                    pad_w: 1,
+                },
+                with_bias: true,
+            },
+            Case {
+                name: "causal_strided_t2_pad2_n2",
+                n: 2,
+                c_in: 2,
+                c_out: 3,
+                t_in: 6,
+                h_in: 6,
+                w_in: 6,
+                kernel: (3, 3, 3),
+                stride: (2, 2, 2),
+                padding: CausalPad3d::Causal {
+                    pad_t_left: 2,
+                    pad_h: 1,
+                    pad_w: 1,
+                },
+                with_bias: true,
+            },
+            Case {
+                name: "prepadded_strided_t2_pad0_h3_downsample_n2",
+                n: 2,
+                c_in: 3,
+                c_out: 3,
+                t_in: 9,
+                h_in: 7,
+                w_in: 7,
+                kernel: (3, 3, 3),
+                stride: (2, 2, 2),
+                padding: CausalPad3d::Symmetric {
+                    pad_t: 0,
+                    pad_h: 0,
+                    pad_w: 0,
+                },
+                with_bias: true,
+            },
+            Case {
+                name: "kt1_1x3x3_n2_no_bias",
+                n: 2,
+                c_in: 3,
+                c_out: 5,
+                t_in: 4,
+                h_in: 5,
+                w_in: 4,
+                kernel: (1, 3, 3),
+                stride: (1, 1, 1),
+                padding: CausalPad3d::Symmetric {
+                    pad_t: 0,
+                    pad_h: 1,
+                    pad_w: 1,
+                },
+                with_bias: false,
+            },
+            Case {
+                name: "kt1_1x1x1_n1_t1",
+                n: 1,
+                c_in: 4,
+                c_out: 3,
+                t_in: 1,
+                h_in: 4,
+                w_in: 4,
+                kernel: (1, 1, 1),
+                stride: (1, 1, 1),
+                padding: CausalPad3d::Symmetric {
+                    pad_t: 0,
+                    pad_h: 0,
+                    pad_w: 0,
+                },
+                with_bias: true,
+            },
+            Case {
+                name: "edge_t_in_1_causal_3x3x3",
+                n: 1,
+                c_in: 3,
+                c_out: 4,
+                t_in: 1,
+                h_in: 4,
+                w_in: 4,
+                kernel: (3, 3, 3),
+                stride: (1, 1, 1),
+                padding: CausalPad3d::Causal {
+                    pad_t_left: 2,
+                    pad_h: 1,
+                    pad_w: 1,
+                },
+                with_bias: true,
+            },
+            Case {
+                name: "edge_t_in_1_symmetric_3x3x3_n2",
+                n: 2,
+                c_in: 2,
+                c_out: 3,
+                t_in: 1,
+                h_in: 5,
+                w_in: 5,
+                kernel: (3, 3, 3),
+                stride: (1, 2, 1),
+                padding: CausalPad3d::Symmetric {
+                    pad_t: 1,
+                    pad_h: 1,
+                    pad_w: 0,
+                },
+                with_bias: true,
+            },
+        ];
+
+        for (idx, c) in cases.iter().enumerate() {
+            let mut cfg = match c.padding {
+                CausalPad3d::Symmetric {
+                    pad_t,
+                    pad_h,
+                    pad_w,
+                } => Conv3dConfig::symmetric(c.c_in, c.c_out, c.kernel, (pad_t, pad_h, pad_w)),
+                CausalPad3d::Causal {
+                    pad_t_left,
+                    pad_h,
+                    pad_w,
+                } => Conv3dConfig::causal(c.c_in, c.c_out, c.kernel, pad_t_left, pad_h, pad_w),
+            }
+            .with_stride(c.stride);
+            cfg.bias = c.with_bias;
+
+            let loader = WeightLoader::synthetic(QuantLane::Bf16, 700 + idx as u64);
+            let conv = loader.conv3d_dtype("test_conv3d", cfg, DType::F32).unwrap();
+            let ctx = StepCtx::new(16 * 1024 * 1024);
+
+            let x_numel = c.n * c.c_in * c.t_in * c.h_in * c.w_in;
+            let x_vals: Vec<f32> = (0..x_numel)
+                .map(|i| 0.13 * (((i * 17 + idx * 5) % 23) as f32 - 11.0))
+                .collect();
+            let x = ctx
+                .from_host_f32(&x_vals, [c.n, c.c_in, c.t_in, c.h_in, c.w_in])
+                .unwrap();
+
+            let direct = conv.forward(&ctx, &x).unwrap();
+            let direct_vals = ctx.to_host_f32(&direct).unwrap();
+
+            let w_vals = ctx.engine().read_weight_f32_cpu(&conv.weight).unwrap();
+            let b_vals = conv
+                .bias
+                .as_ref()
+                .map(|b| ctx.engine().read_weight_f32_cpu(b).unwrap());
+            let unrolled_vals = conv3d_temporal_unroll_cpu_ref(
+                &x_vals,
+                &w_vals,
+                b_vals.as_deref(),
+                c.n,
+                c.c_in,
+                c.t_in,
+                c.h_in,
+                c.w_in,
+                c.c_out,
+                c.kernel,
+                c.stride,
+                c.padding,
+            );
+
+            assert_eq!(
+                direct_vals.len(),
+                unrolled_vals.len(),
+                "case {}: output length mismatch",
+                c.name
+            );
+            let max_err = direct_vals
+                .iter()
+                .zip(unrolled_vals.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-5,
+                "case {}: temporal-unrolled Conv3d diverged from direct 3D (max_err={max_err})",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn conv3d_temporal_unroll_tap_planner_and_chunk_sizing_invariants() {
+        // Causal T_in=1, kt=3, pt_l=2 -> only dt=2 is active, mapping ot=0 <- it=0.
+        assert_eq!(
+            plan_temporal_unroll_taps(1, 1, 3, 1, 2),
+            vec![TemporalTapSlice {
+                dt: 2,
+                ot_start: 0,
+                it_start: 0,
+                count: 1,
+            }]
+        );
+        // Symmetric T_in=5, kt=3, pt_l=1, st=1 -> 3 taps covering (1..5), (0..5), (0..4).
+        assert_eq!(
+            plan_temporal_unroll_taps(5, 5, 3, 1, 1),
+            vec![
+                TemporalTapSlice {
+                    dt: 0,
+                    ot_start: 1,
+                    it_start: 0,
+                    count: 4,
+                },
+                TemporalTapSlice {
+                    dt: 1,
+                    ot_start: 0,
+                    it_start: 0,
+                    count: 5,
+                },
+                TemporalTapSlice {
+                    dt: 2,
+                    ot_start: 0,
+                    it_start: 1,
+                    count: 4,
+                },
+            ]
+        );
+        // Chunk sizing always >= 1 and respects 192 MiB cuDNN NHWC auto-scratch budget.
+        assert_eq!(max_temporal_unroll_chunk_frames(0, 0, 0), 1);
+        assert_eq!(
+            max_temporal_unroll_chunk_frames(15 * 1024 * 1024, 15 * 1024 * 1024, 12 * 1024 * 1024),
+            6
+        );
+        assert_eq!(
+            max_temporal_unroll_chunk_frames(300 * 1024 * 1024, 300 * 1024 * 1024, 0),
+            1
+        );
     }
 }

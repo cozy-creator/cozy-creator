@@ -1186,6 +1186,7 @@ pub struct MinimaxH3ImagePinned {
     proj_in_w: WeightTensor,
     proj_in_b: WeightTensor,
     context_embedder: Linear,
+    norm_out_norm: RMSNorm,
     modulation: H3ImagePinnedModulation,
     refiner_blocks: Vec<H3ImageRefinerBlock>,
     refiner_final_norm: RMSNorm,
@@ -1196,6 +1197,8 @@ pub struct MinimaxH3ImagePinned {
 #[derive(Debug)]
 pub struct MinimaxH3ImageBlock {
     adaln: H3ImageBlockAdaln,
+    norm1: RMSNorm,
+    norm2: RMSNorm,
     norm_q: RMSNorm,
     norm_k: RMSNorm,
     to_q: Linear,
@@ -1249,6 +1252,9 @@ impl MinimaxH3ImageWeights {
             let proj_in_w = g.tensor_dtype("proj_in.weight", [hidden, patch_dim], DType::F32)?;
             let proj_in_b = g.tensor_dtype("proj_in.bias", [hidden], DType::F32)?;
             let context_embedder = g.linear_bias("context_embedder", text_dim, hidden)?;
+            let norm_out_norm = g
+                .pp("norm_out")
+                .rms_norm("norm", hidden, dit.final_norm_eps)?;
             let mut refiner_blocks = Vec::with_capacity(dit.num_refiner_layers);
             for i in 0..dit.num_refiner_layers {
                 let rb = g.pp(format!("token_refiner.refiner_blocks.{i}"));
@@ -1316,6 +1322,7 @@ impl MinimaxH3ImageWeights {
                 proj_in_w,
                 proj_in_b,
                 context_embedder,
+                norm_out_norm,
                 modulation,
                 refiner_blocks,
                 refiner_final_norm,
@@ -1341,6 +1348,8 @@ impl MinimaxH3ImageWeights {
                 };
                 Ok(MinimaxH3ImageBlock {
                     adaln,
+                    norm1: b.rms_norm("norm1", hidden, dit.norm_eps)?,
+                    norm2: b.rms_norm("norm2", hidden, dit.norm_eps)?,
                     norm_q: ba.rms_norm("norm_q", hd, dit.qk_norm_eps)?,
                     norm_k: ba.rms_norm("norm_k", hd, dit.qk_norm_eps)?,
                     to_q: ba.linear("to_q", hidden, inner)?,
@@ -1389,8 +1398,8 @@ fn fp32_linear_host(
     Ok(out)
 }
 
-/// Apply per-segment unit-RMSNorm + AdaLN modulation over `range` of `packed_hidden`, matching
-/// `minimax-h3`'s GPU-native `RMSNorm::no_affine(...).forward_adaln` path.
+/// Apply per-segment learned affine RMSNorm + AdaLN modulation over `range` of `packed_hidden`,
+/// matching `minimax-h3`'s GPU-native `RMSNorm::forward_adaln` path.
 fn h3_image_norm_adaln_range(
     ctx: &StepCtx,
     packed_hidden: &Tensor,
@@ -1606,8 +1615,6 @@ impl MinimaxH3ImagePipeline {
         let mut target_x = target_rows_f32.to_vec();
         let mut step_ms = Vec::with_capacity(H3_IMAGE_STEPS);
         let step_timesteps = h3_image_timesteps();
-        let block_norm = RMSNorm::no_affine(hidden, dit.norm_eps);
-        let final_norm = RMSNorm::no_affine(hidden, dit.final_norm_eps);
         let ffn_row_bytes = (dit.ffn_dim as usize)
             .saturating_mul(8)
             .max(hidden.saturating_mul(8));
@@ -1824,7 +1831,7 @@ impl MinimaxH3ImagePipeline {
                             let h_attn_in = h3_image_norm_adaln_range(
                                 as_ctx,
                                 &packed_hidden,
-                                &block_norm,
+                                &blk.norm1,
                                 &segs,
                                 0..seq,
                                 0,
@@ -1864,7 +1871,7 @@ impl MinimaxH3ImagePipeline {
                             let h_ffn_in = h3_image_norm_adaln_range(
                                 cs,
                                 &packed_hidden,
-                                &block_norm,
+                                &blk.norm2,
                                 &segs,
                                 range.clone(),
                                 3,
@@ -1927,7 +1934,9 @@ impl MinimaxH3ImagePipeline {
                                 ));
                             }
                         };
-                    final_norm.forward_adaln(step_ctx, &tgt_hidden, &out_shift, &out_scale)
+                    pinned
+                        .norm_out_norm
+                        .forward_adaln(step_ctx, &tgt_hidden, &out_shift, &out_scale)
                 })?;
                 let tgt_normed_f32 = to_dtype(step_ctx, &tgt_normed, DType::F32)?;
                 let pred_t = pdd_bank
@@ -2102,6 +2111,26 @@ mod tests {
         let manifest = h3_image_dit_weight_manifest(&MinimaxH3ImageConfig::canonical()).unwrap();
         assert!(!manifest.weights.iter().any(|w| w.key.contains("audio_proj")));
         assert!(!manifest.weights.iter().any(|w| w.key == "proj_out.weight"));
+        let norm_out_w = manifest
+            .weights
+            .iter()
+            .find(|w| w.key == "norm_out.norm.weight")
+            .expect("missing norm_out.norm.weight");
+        assert_eq!(norm_out_w.shape.as_slice(), &[5376]);
+        for blk_idx in 0..50 {
+            let n1 = manifest
+                .weights
+                .iter()
+                .find(|w| w.key == format!("transformer_blocks.{blk_idx}.norm1.weight"))
+                .expect("missing block norm1.weight");
+            let n2 = manifest
+                .weights
+                .iter()
+                .find(|w| w.key == format!("transformer_blocks.{blk_idx}.norm2.weight"))
+                .expect("missing block norm2.weight");
+            assert_eq!(n1.shape.as_slice(), &[5376]);
+            assert_eq!(n2.shape.as_slice(), &[5376]);
+        }
         for i in 0..6 {
             let wk = format!("pdd_proj_out.{i}.weight");
             let bk = format!("pdd_proj_out.{i}.bias");
@@ -2233,6 +2262,28 @@ mod tests {
             .find(|w| w.key == "norm_out.table")
             .expect("missing norm_out.table");
         assert_eq!(norm_out_tbl.shape.as_slice(), &[7, 2, 5376]);
+        let norm_out_w = manifest
+            .weights
+            .iter()
+            .find(|w| w.key == "norm_out.norm.weight")
+            .expect("AdalnPruned manifest missing norm_out.norm.weight");
+        assert_eq!(norm_out_w.shape.as_slice(), &[5376]);
+        for blk_idx in 0..50 {
+            assert!(
+                manifest
+                    .weights
+                    .iter()
+                    .any(|w| w.key == format!("transformer_blocks.{blk_idx}.norm1.weight")),
+                "AdalnPruned manifest missing transformer_blocks.{blk_idx}.norm1.weight"
+            );
+            assert!(
+                manifest
+                    .weights
+                    .iter()
+                    .any(|w| w.key == format!("transformer_blocks.{blk_idx}.norm2.weight")),
+                "AdalnPruned manifest missing transformer_blocks.{blk_idx}.norm2.weight"
+            );
+        }
         let blk0_tbl = manifest
             .weights
             .iter()
@@ -2410,5 +2461,130 @@ mod tests {
             pipe_1l.last_step_scratch_high_waters()[0],
             "4-block scratch high-water must equal 1-block scratch high-water (zero per-block leak)"
         );
+    }
+
+    #[test]
+    fn h3_image_learned_rmsnorm_weights_affect_denoise_output() {
+        use strassen::kernels::SmArch;
+        use strassen::model::NoopCallbacks;
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut cfg = MinimaxH3ImageConfig::canonical();
+        cfg.dit.variant = crate::MinimaxH3Variant::Custom;
+        cfg.dit.modulation = MinimaxH3Modulation::AdalnPruned;
+        cfg.dit.hidden_size = 32;
+        cfg.dit.num_attention_heads = 2;
+        cfg.dit.attention_head_dim = 16;
+        cfg.dit.ffn_dim = 64;
+        cfg.dit.num_layers = 1;
+        cfg.dit.num_refiner_layers = 1;
+        cfg.dit.in_channels = 24;
+        cfg.dit.audio_in_channels = 0;
+        cfg.dit.text_dim = 32;
+        cfg.dit.rope_freq_dim = 2;
+        cfg.adaln_table_layout = Some(h3_image_adaln_table_layout().unwrap());
+
+        let manifest = h3_image_dit_weight_manifest(&cfg).unwrap();
+
+        let encode_bf16 = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                let bits = (v.to_bits() >> 16) as u16;
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            out
+        };
+        let encode_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+
+        // Build deterministic host-bytes map with unit RMSNorm weights and non-zero linear weights.
+        let mut base_map = BTreeMap::new();
+        for (w_idx, w) in manifest.weights.iter().enumerate() {
+            let numel = w.shape.numel().unwrap();
+            let is_norm = w.key.ends_with(".norm1.weight")
+                || w.key.ends_with(".norm2.weight")
+                || w.key == "norm_out.norm.weight"
+                || w.key.ends_with(".norm_q.weight")
+                || w.key.ends_with(".norm_k.weight")
+                || w.key == "token_refiner.final_norm.weight";
+            let vals: Vec<f32> = if is_norm {
+                vec![1.0f32; numel]
+            } else if w.key.ends_with(".table") {
+                // Non-zero AdaLN gates/shifts/scales so attention & FFN sublayers contribute visibly.
+                (0..numel)
+                    .map(|k| 0.25 + 0.05 * (((k + w_idx) % 7) as f32 - 3.0))
+                    .collect()
+            } else {
+                (0..numel)
+                    .map(|k| 0.08 * (((k * 13 + w_idx * 7) % 11) as f32 - 5.0))
+                    .collect()
+            };
+            let bytes = match w.dtype {
+                DType::F32 => encode_f32(&vals),
+                DType::Bf16 => encode_bf16(&vals),
+                other => panic!("unexpected dtype {other} for {}", w.key),
+            };
+            base_map.insert(w.key.clone(), (bytes, w.shape, w.dtype));
+        }
+
+        let packed = build_h3_image_packed_layout(&[1, 1, 1], &[], 2, 2).unwrap();
+        let text_bf16 = encode_bf16(
+            &(0..3 * 32)
+                .map(|i| 0.2 * ((i % 9) as f32 - 4.0))
+                .collect::<Vec<_>>(),
+        );
+        let target_rows: Vec<f32> = (0..96).map(|i| 0.15 * ((i % 7) as f32 - 3.0)).collect();
+
+        let run_with_map =
+            |map: BTreeMap<String, (Vec<u8>, strassen::v1::tensor::DimVec, DType)>| -> Vec<f32> {
+                let loader =
+                    WeightLoader::from_host_bytes_on_engine(Arc::clone(&engine), map).unwrap();
+                let weights = MinimaxH3ImageWeights::load(&cfg, &loader).unwrap();
+                let mut pipe = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights)
+                    .with_scratch_bytes(4 * 1024 * 1024);
+                let mut cb = NoopCallbacks::new();
+                pipe.denoise_6step(
+                    &packed,
+                    &text_bf16,
+                    &[],
+                    &target_rows,
+                    QuantPolicy::auto(),
+                    AttentionPolicy::auto(),
+                    &mut cb,
+                )
+                .unwrap()
+                .0
+            };
+
+        let base_out = run_with_map(base_map.clone());
+
+        // Perturbing EACH of `norm1`, `norm2`, and `norm_out.norm` MUST materially change output!
+        for norm_key in [
+            "transformer_blocks.0.norm1.weight",
+            "transformer_blocks.0.norm2.weight",
+            "norm_out.norm.weight",
+        ] {
+            let mut mod_map = base_map.clone();
+            let entry = mod_map.get_mut(norm_key).expect("norm key present");
+            let perturbed: Vec<f32> = (0..32)
+                .map(|c| if c % 2 == 0 { 3.5 } else { 0.25 })
+                .collect();
+            entry.0 = encode_bf16(&perturbed);
+            let mod_out = run_with_map(mod_map);
+            let max_diff = base_out
+                .iter()
+                .zip(mod_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff > 1e-2,
+                "learned RMSNorm weight {norm_key:?} must materially affect denoise_6step output (max_diff={max_diff})"
+            );
+        }
     }
 }

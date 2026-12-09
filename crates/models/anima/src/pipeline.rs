@@ -523,7 +523,15 @@ impl AnimaPipeline {
         let image = if let Some(ref vae) = self.vae {
             ctx.begin_step();
             let vae_dtype = vae.weight_dtype();
-            let z_f32 = ctx.from_host_f32(&latents_f32, [1, lat_c, lat_h, lat_w])?;
+            let denorm_f32 = denormalize_latents_nchw_f32(
+                &latents_f32,
+                lat_c,
+                lat_h,
+                lat_w,
+                &vae.config.latents_mean,
+                &vae.config.latents_std,
+            )?;
+            let z_f32 = ctx.from_host_f32(&denorm_f32, [1, lat_c, lat_h, lat_w])?;
             let z_vae = nn::to_dtype(&ctx, &z_f32, vae_dtype)?.with_layout(Layout::Nchw);
             let decoded_nchw = vae
                 .decode_nchw_row_strips(&ctx, &z_vae, &RowStripConfig::default())
@@ -628,6 +636,58 @@ impl AnimaPipeline {
 /// Default img2img strength (`0.9`).
 pub const fn default_strength() -> f64 {
     ANIMA_DEFAULT_STRENGTH
+}
+
+/// Denormalize standardized NCHW latents `[1, C, H, W]` in strict FP32 prior to calling
+/// [`QwenImage21Vae::decode_nchw_row_strips`] (`z_denorm[c] = z[c] * latents_std[c] + latents_mean[c]`),
+/// matching Diffusers `AnimaPipeline` and `AutoencoderKLQwenImage::decode`.
+pub fn denormalize_latents_nchw_f32(
+    latents_f32: &[f32],
+    channels: usize,
+    lat_h: usize,
+    lat_w: usize,
+    latents_mean: &[f32],
+    latents_std: &[f32],
+) -> Result<Vec<f32>> {
+    if latents_mean.len() != channels || latents_std.len() != channels {
+        return Err(Error::Config(format!(
+            "Anima VAE latents_mean ({}) / latents_std ({}) lengths must match latent channels ({channels})",
+            latents_mean.len(),
+            latents_std.len()
+        )));
+    }
+    let hw = lat_h.checked_mul(lat_w).ok_or_else(|| {
+        Error::Config(format!(
+            "Anima latent spatial dims ({lat_h}x{lat_w}) overflow usize"
+        ))
+    })?;
+    let expected = channels.checked_mul(hw).ok_or_else(|| {
+        Error::Config(format!(
+            "Anima latent tensor dims ({channels}x{lat_h}x{lat_w}) overflow usize"
+        ))
+    })?;
+    if latents_f32.len() != expected {
+        return Err(Error::Config(format!(
+            "Anima latent buffer len {} != expected {} ({channels}x{lat_h}x{lat_w})",
+            latents_f32.len(),
+            expected
+        )));
+    }
+    let mut denorm = vec![0.0f32; expected];
+    for c in 0..channels {
+        let mean = latents_mean[c];
+        let std = latents_std[c];
+        if !mean.is_finite() || !std.is_finite() || std <= 0.0 {
+            return Err(Error::Config(format!(
+                "Anima VAE invalid latents_mean/std at channel {c}: mean={mean}, std={std}"
+            )));
+        }
+        let base = c * hw;
+        for p in 0..hw {
+            denorm[base + p] = latents_f32[base + p] * std + mean;
+        }
+    }
+    Ok(denorm)
 }
 
 #[cfg(test)]
@@ -1220,5 +1280,148 @@ mod tests {
             .forward(&mut ctx, &lat, 0.5, &cond_out, &rope, None, None, false)
             .unwrap();
         assert_eq!(vel.shape(), &[1, 16, 4, 4]);
+    }
+
+    #[test]
+    fn anima_generate_denormalizes_latents_before_vae_decode() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let dit_cfg = AnimaConfig::tiny_test();
+        let cond_cfg = AnimaTextConditionerConfig::tiny_test();
+
+        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 301);
+        let transformer = CosmosTransformer3DModel::load(&dit_cfg, &dit_loader).unwrap();
+        let cond_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 302);
+        let conditioner = AnimaTextConditioner::load(cond_cfg.clone(), &cond_loader).unwrap();
+
+        let lat_c = dit_cfg.in_channels;
+        let mean_pattern = [-0.75f32, 0.5, -1.25, 0.9, 0.35, -0.6, 1.1, -0.4];
+        let std_pattern = [2.8f32, 1.4, 3.1, 0.6, 2.2, 1.9, 0.85, 2.5];
+        let latents_mean: Vec<f32> = (0..lat_c)
+            .map(|c| mean_pattern[c % mean_pattern.len()])
+            .collect();
+        let latents_std: Vec<f32> = (0..lat_c)
+            .map(|c| std_pattern[c % std_pattern.len()])
+            .collect();
+
+        let vae_cfg = QwenImage21VaeConfig {
+            variant: QwenImageVaeVariant::Custom,
+            in_channels: 3,
+            out_channels: 3,
+            z_dim: lat_c,
+            base_dim: 4,
+            decoder_base_dim: 4,
+            dim_mult: vec![1, 2, 2],
+            num_res_blocks: 1,
+            temperal_downsample: vec![false, false],
+            is_residual: false,
+            conv_weights_2d: false,
+            patch_size: None,
+            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+            latents_mean: latents_mean.clone(),
+            latents_std: latents_std.clone(),
+        };
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 303);
+        let vae = AnimaVae::load(vae_cfg, &vae_loader).unwrap();
+
+        let mut pipe =
+            AnimaPipeline::new(transformer, conditioner, Some(vae)).with_graphs_enabled(false);
+        let stride = pipe.pixel_stride();
+        let side = stride * 2;
+        let vae_scale = pipe.vae.as_ref().unwrap().config.spatial_scale_factor();
+        let lat_h = (side / vae_scale) as usize;
+        let lat_w = (side / vae_scale) as usize;
+
+        let pos_qwen = vec![0u8; 4 * cond_cfg.source_dim * 2];
+        let pos_t5 = [3u32, 9, 17, 1];
+
+        let out = pipe
+            .generate(
+                Arc::clone(&engine),
+                &AnimaGenerateParams {
+                    width: side,
+                    height: side,
+                    steps: 1,
+                    guidance_scale: 1.0,
+                    seed: 77,
+                    ..AnimaGenerateParams::default()
+                },
+                &pos_qwen,
+                4,
+                &pos_t5,
+                None,
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        let got_img = out.image.expect("VAE loaded");
+
+        let decode_to_rgb8 = |lat_slice: &[f32]| -> Vec<u8> {
+            let vae_ref = pipe.vae.as_ref().unwrap();
+            let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+            let z_f32 = ctx
+                .from_host_f32(lat_slice, [1, lat_c, lat_h, lat_w])
+                .unwrap();
+            let z_vae = nn::to_dtype(&ctx, &z_f32, vae_ref.weight_dtype())
+                .unwrap()
+                .with_layout(Layout::Nchw);
+            let decoded_nchw = vae_ref
+                .decode_nchw_row_strips(&ctx, &z_vae, &RowStripConfig::default())
+                .unwrap();
+            let decoded_f32 = ctx.to_host_f32(&decoded_nchw).unwrap();
+            let hw = (side as usize) * (side as usize);
+            let mut rgb = vec![0u8; hw * 3];
+            for idx in 0..hw {
+                rgb[idx * 3] =
+                    ((decoded_f32[idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                rgb[idx * 3 + 1] =
+                    ((decoded_f32[hw + idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                rgb[idx * 3 + 2] =
+                    ((decoded_f32[2 * hw + idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            rgb
+        };
+
+        // 1. `generate` output MUST match explicit denormalized decode byte-for-byte
+        //    (while `out.latents_f32` remains standardized).
+        let denorm = denormalize_latents_nchw_f32(
+            &out.latents_f32,
+            lat_c,
+            lat_h,
+            lat_w,
+            &latents_mean,
+            &latents_std,
+        )
+        .unwrap();
+        let expected_denorm_rgb = decode_to_rgb8(&denorm);
+        assert_eq!(
+            got_img.data, expected_denorm_rgb,
+            "AnimaPipeline::generate must denormalize latents before VAE decode"
+        );
+
+        // 2. Undenormalized decode MUST diverge cleanly from denormalized decode.
+        let raw_undenorm_rgb = decode_to_rgb8(&out.latents_f32);
+        let max_px_diff = got_img
+            .data
+            .iter()
+            .zip(raw_undenorm_rgb.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_px_diff > 5,
+            "denormalized decode must diverge cleanly from undenormalized decode (max_px_diff={max_px_diff})"
+        );
+
+        // 3. Length mismatch on latents_mean / latents_std returns an explicit Config error.
+        let bad_err = denormalize_latents_nchw_f32(
+            &out.latents_f32,
+            lat_c,
+            lat_h,
+            lat_w,
+            &latents_mean[..lat_c - 1],
+            &latents_std,
+        )
+        .expect_err("mismatched latents_mean length must fail");
+        assert!(matches!(bad_err, Error::Config(_)), "got {bad_err:?}");
     }
 }

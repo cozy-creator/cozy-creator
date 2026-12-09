@@ -4165,6 +4165,22 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     // 2. Obtain draft normalized latents `[1, C, T, H_lat, W_lat]` (preferring supplied latents,
     //    falling back cleanly to encoding the video's frames via `H3VaeEncoder`).
     let mut effective_prompt = req.prompt.clone();
+    let run_encode_draft =
+        |writer: &mut W, draft_hw: (u32, u32)| -> Result<([usize; 5], Vec<f32>)> {
+            send_progress_frame(writer, request_id, "encoding_draft", 0, 1, 0.0, 0)?;
+            let enc_t0 = Instant::now();
+            let encoded = encode_upscale_draft_video(
+                video_encoder,
+                &engine,
+                &src,
+                draft_hw,
+                v_channels,
+                allow_synthetic_fallbacks,
+            )?;
+            let enc_ms = enc_t0.elapsed().as_secs_f64() * 1000.0;
+            send_progress_frame(writer, request_id, "encoding_draft", 1, 1, enc_ms, 1)?;
+            Ok(encoded)
+        };
     let (mut lat_shape, mut lat_vals): ([usize; 5], Vec<f32>) = if let Some(ref lat_src) = req.latents {
         match read_media_raw_bytes(lat_src)
             .and_then(|b| load_upscale_input_latents(&b, v_channels))
@@ -4187,25 +4203,11 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
                 warnings.push(format!(
                     "these latents can't be used, so it works from the video: {err}"
                 ));
-                encode_upscale_draft_video(
-                    video_encoder,
-                    &engine,
-                    &src,
-                    draft_hw,
-                    v_channels,
-                    allow_synthetic_fallbacks,
-                )?
+                run_encode_draft(writer, draft_hw)?
             }
         }
     } else {
-        encode_upscale_draft_video(
-            video_encoder,
-            &engine,
-            &src,
-            draft_hw,
-            v_channels,
-            allow_synthetic_fallbacks,
-        )?
+        run_encode_draft(writer, draft_hw)?
     };
 
     // 3. Build `Regenerate2kPlan` (resolution target, 1-or-2-pass latent upscale ceiling, shifted
@@ -4220,10 +4222,23 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     .map_err(|e| Error::Config(format!("Regenerate2kPlan::build failed: {e}")))?;
 
     // 4. Spatial latent upscaling via `LatentResizer3D` across `plan.upscale_passes_latent_hw`.
-    for &(dst_h_lat, dst_w_lat) in &plan.upscale_passes_latent_hw {
+    let total_upscale_passes = plan.upscale_passes_latent_hw.len() as u64;
+    if total_upscale_passes > 0 {
+        send_progress_frame(
+            writer,
+            request_id,
+            "upscaling_latents",
+            0,
+            total_upscale_passes,
+            0.0,
+            0,
+        )?;
+    }
+    for (pass_idx, &(dst_h_lat, dst_w_lat)) in plan.upscale_passes_latent_hw.iter().enumerate() {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(cancelled_h3_upscale_output(req));
         }
+        let pass_t0 = Instant::now();
         let target_thw = (lat_shape[2], dst_h_lat, dst_w_lat);
         if let Some(rz) = resizer {
             let up_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?;
@@ -4253,6 +4268,16 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
                 "minimax-h3/upscale missing `LatentResizer3D` for spatial latent upscaling".into(),
             ));
         }
+        let pass_ms = pass_t0.elapsed().as_secs_f64() * 1000.0;
+        send_progress_frame(
+            writer,
+            request_id,
+            "upscaling_latents",
+            (pass_idx + 1) as u64,
+            total_upscale_passes,
+            pass_ms,
+            (pass_idx + 1) as u64,
+        )?;
     }
 
     let [_, _, latent_frames, target_lat_h, target_lat_w] = lat_shape;
@@ -6366,6 +6391,20 @@ mod tests {
         assert_eq!(out.upscale_resolution, Some(RegenerateResolution::R768p));
         assert_eq!(out.upscale_strength, Some(0.7));
         assert!(!out.mp4_bytes.is_empty());
+        let mut cursor = std::io::Cursor::new(&progress_buf);
+        let mut stages = Vec::new();
+        while let Some(raw) = executor_api::read_frame(&mut cursor).unwrap() {
+            let frame: executor_api::Frame = serde_json::from_slice(&raw).unwrap();
+            stages.push(frame.stage);
+        }
+        assert!(
+            stages.iter().any(|s| s == "encoding_draft"),
+            "upscale must emit encoding_draft progress telemetry; got stages={stages:?}"
+        );
+        assert!(
+            stages.iter().any(|s| s == "decoding"),
+            "upscale must emit decoding progress telemetry; got stages={stages:?}"
+        );
 
         let out_mp4 = dir.path().join("verified_upscale.mp4");
         fs::write(&out_mp4, &out.mp4_bytes).unwrap();
