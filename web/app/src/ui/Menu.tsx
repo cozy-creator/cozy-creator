@@ -34,8 +34,8 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
       window.removeEventListener("keydown", key)
     }
   }, [close])
-  const left = Math.min(x, window.innerWidth - 300)
-  const top = Math.min(y, window.innerHeight - 340)
+  const left = Math.max(8, Math.min(x, window.innerWidth - 300))
+  const top = Math.max(8, Math.min(y, window.innerHeight - 340))
   return createPortal(
     <div ref={shell} className="asset-menu" role="menu" aria-label={label} style={{ left, top }}>
       {children}

@@ -126,12 +126,16 @@ const aborted = (error: unknown) => error instanceof DOMException && error.name 
 
 export function pause(ms: number, signal?: AbortSignal | null): Promise<void> {
   return new Promise((done, fail) => {
-    signal?.throwIfAborted()
-    const timer = setTimeout(done, ms)
-    signal?.addEventListener("abort", () => {
+    if (signal?.aborted) { fail(signal.reason); return }
+    const onAbort = () => {
       clearTimeout(timer)
-      fail(signal.reason)
-    })
+      fail(signal?.reason)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      done()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
   })
 }
 

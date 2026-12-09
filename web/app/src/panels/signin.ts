@@ -45,11 +45,14 @@ function refusal(error: unknown, proving: boolean): Response {
  * auth-ui's client over Calcifer's `/v1/account/codes`, which `cozy login` uses too. The key stays with Calcifer and the empty token below
  * is all this client ever holds, so nothing of the Hub's reaches the browser. Not started: it has no session to restore.
  */
-export function signInClient(client: Client) {
+export function signInClient(client: Client, onOtpActive?: (active: boolean) => void) {
   const sent = new Map<string, string>()
   // The code waiting on a step AuthKit named: auth-ui's next call is that step, which Calcifer takes for it.
   let stepping: string | undefined
-  const signedIn = () => reply(200, { status: "complete", token_set: { access_token: "", token_type: "bearer" } })
+  const signedIn = () => {
+    onOtpActive?.(false)
+    return reply(200, { status: "complete", token_set: { access_token: "", token_type: "bearer" } })
+  }
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), location.origin).pathname.slice(MOUNT.length)
     const ask = init?.body ? JSON.parse(String(init.body)) : {}
@@ -61,6 +64,7 @@ export function signInClient(client: Client) {
         const out = await client.sendCode("sign_in", ask.identifier)
         if (out.id == null) sent.delete(ask.identifier)
         else sent.set(ask.identifier, out.id)
+        onOtpActive?.(sent.size > 0)
         // Too soon is an answer here, never a 429 on the wire: auth-ui counts the wait down on Resend.
         if (out.retry_after_s == null) return reply(204)
         const metadata = { retry_after_seconds: out.retry_after_s }

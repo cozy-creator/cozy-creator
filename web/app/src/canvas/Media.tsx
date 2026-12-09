@@ -46,6 +46,7 @@ export function revokeProjectMedia(project: string) {
   retireMedia(project)
   const prefix = `${project}\0`
   for (const key of arrived) if (key.startsWith(prefix)) arrived.delete(key)
+  for (const key of glimpsedAt.keys()) if (key.startsWith(prefix)) glimpsedAt.delete(key)
 }
 
 /**
@@ -335,8 +336,22 @@ export function Player({ field, path, machine, sound, seek, auto, from, onTime, 
   // Opened only to show its frame, until a play or a seek is asked.
   const onlyShown = useRef(shows && !auto)
   const [drawn, setDrawn] = useState(false)
+  const sourceKey = JSON.stringify([path ?? null, machine?.project ?? null, machine?.run ?? null, machine?.output ?? null, soundProject ?? null, soundSha ?? null])
+  const [prevSource, setPrevSource] = useState(sourceKey)
 
-  useEffect(() => () => stopRef.current(), [])
+  // Reset player state synchronously during render when source props change so effects never fire a spurious open() on the new source.
+  if (prevSource !== sourceKey) {
+    setPrevSource(sourceKey)
+    setConverted(false)
+    setDrawn(false)
+    setWhy("This browser can't play it")
+    setState(auto || shows ? "waiting" : "idle")
+  }
+  useLayoutEffect(() => {
+    onlyShown.current = shows && !auto
+    wanted.current = from ?? null
+  }, [sourceKey])
+
   // Closed, it drives nothing.
   useEffect(() => {
     if (state === "idle" || state === "unplayable") controller?.attach(null)
@@ -389,17 +404,22 @@ export function Player({ field, path, machine, sound, seek, auto, from, onTime, 
     setState((now) => (now === "idle" ? "waiting" : now))
   }, [seek])
 
+  const active = state === "waiting" || state === "playing"
   useEffect(() => {
-    if (state !== "waiting") return
+    if (!active) return
     const waiting = new AbortController()
     let playback: Playback | null = null
     const failed = (reason: string) => {
       setWhy(reason)
       setState("unplayable")
     }
-    const stop = () => {
+    const close = () => {
       waiting.abort()
       playback?.stop()
+      playback = null
+    }
+    const stop = () => {
+      close()
       setState((now) => (now === "unplayable" ? now : "idle"))
     }
     stopRef.current = stop
@@ -441,7 +461,8 @@ export function Player({ field, path, machine, sound, seek, auto, from, onTime, 
       .catch((error: unknown) => {
         if (!waiting.signal.aborted) failed(error instanceof Error ? error.message : String(error))
       })
-  }, [state, client, path, machine?.project, machine?.run, machine?.output, converted, soundProject, soundSha])
+    return close
+  }, [active, client, path, machine?.project, machine?.run, machine?.output, converted, soundProject, soundSha])
 
   if (state === "unplayable") return <span className="media-note over">{why}</span>
   if (state === "idle") {
@@ -646,16 +667,23 @@ export function Ghosts({ name, view, mentions, cardWidth = 960 }: { name: string
   const element = useRef<HTMLDivElement>(null)
   const [frame, setFrame] = useState<{ width: number; height: number }>()
   useLayoutEffect(() => {
-    if (view.asset?.kind !== "image" || frame || !element.current) return
-    const held = element.current
+    const parent = element.current?.parentElement
+    if (view.asset?.kind !== "image" || !parent) {
+      setFrame(undefined)
+      return
+    }
     const measure = () => {
-      if (held.clientWidth > 0 && held.clientHeight > 0) setFrame({ width: held.clientWidth, height: held.clientHeight / 2 })
+      if (parent.clientWidth > 0 && parent.clientHeight > 0) {
+        const width = parent.clientWidth
+        const height = parent.clientHeight / 2
+        setFrame((was) => (was && was.width === width && was.height === height ? was : { width, height }))
+      }
     }
     measure()
     const observer = new ResizeObserver(measure)
-    observer.observe(held)
+    observer.observe(parent)
     return () => observer.disconnect()
-  }, [view.asset?.kind, Boolean(pictures.length), frame])
+  }, [view.asset?.kind, Boolean(pictures.length)])
   if (!pictures.length) return null
   const side = Math.ceil(Math.sqrt(pictures.length))
   return (
@@ -798,7 +826,7 @@ function Making({ view, name, run, cardWidth }: { view: ElementView; name: strin
   )
 }
 
-export function Media({ view, name, cardWidth, restWidth = cardWidth, children, previewHover }: { view: ElementView; name: string; cardWidth: number; restWidth?: number; children?: ReactNode; previewHover?: PreviewHover }) {
+export function Media({ view, name, cardWidth, restWidth = cardWidth, children }: { view: ElementView; name: string; cardWidth: number; restWidth?: number; children?: ReactNode }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const layer = useFocusLayer()
@@ -832,8 +860,6 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children, 
   // A video whose file says `orbit` turns, not plays: open, a drag turns it from the file here.
   const orbit = field === "video" ? orbitOf(shown) : null
   const turning = open && orbit && here && source && "path" in source && store.projectId ? { path: client.file(store.projectId, source.path), orbit } : null
-  // On the canvas: an opened box plays the file itself.
-  const { hover } = usePreview(field === "video" && Boolean(here) && !view.here, previewHover)
   const tools = useSignal(store.tools)
   const words = lineOf(valuesOf(view), asset ? fieldsOf(asset, tools) : [])
   const setAspect = (aspect: number) => store.setAspect(name, aspect)
@@ -867,7 +893,7 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children, 
   // then along its bottom.
   const full = (busy || arriving !== undefined) && view.viewed === undefined && !glimpse && !(view.here && view.hereWords) && writing === undefined
   return (
-    <div className={`media ${glimpsed ? "glimpsed" : ""} ${asset?.kind === "image" ? "image-asset" : ""} ${pendingImage ? "pending-image" : ""} ${asset?.kind === "image" && view.hereWords ? "image-editing" : ""} ${view.here && view.hereWords ? "writing" : ""} ${shown?.alpha ? "alpha" : ""} ${slid ? "slid" : ""} ${blank ? "blank" : ""}`} style={{ aspectRatio: aspectOf(view) }} onAnimationEnd={() => slid && store.patch(name, { slid: undefined })} {...hover}>
+    <div className={`media ${glimpsed ? "glimpsed" : ""} ${asset?.kind === "image" ? "image-asset" : ""} ${pendingImage ? "pending-image" : ""} ${asset?.kind === "image" && view.hereWords ? "image-editing" : ""} ${view.here && view.hereWords ? "writing" : ""} ${shown?.alpha ? "alpha" : ""} ${slid ? "slid" : ""} ${blank ? "blank" : ""}`} style={{ aspectRatio: aspectOf(view) }} onAnimationEnd={() => slid && store.patch(name, { slid: undefined })}>
       <div className="media-pixels" data-image-reference={asset?.kind === "image" && shown && !view.hereWords ? "" : undefined}>
         {preview && (
           <img
@@ -907,7 +933,7 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children, 
       {/* What it can do is in Focus: at rest a box is its name, its picture, its tool and shape, and how its render goes (cl-932). */}
       {/* Over the frame in Focus, never zoomed with the picture (cl-1190). */}
       {view.here && asset?.kind === "image" && asset.tool && !view.hereWords && !pendingImage && shown && onTop(<button type="button" className="image-edit-action canvas-control" aria-label="Edit image" onClick={(event) => { event.stopPropagation(); store.beginImageEdit(name) }}>Edit</button>)}
-      {turning && here && <OrbitView key={here.sha256} path={turning.path} shown={here} orbit={turning.orbit} />}
+      {turning && here && <OrbitView key={here.sha256} path={turning.path} shown={here} orbit={turning.orbit} name={name} />}
       {orbit && here && !open && !busy && (
         <span className="orbit-badge" title="An orbit. Open it, then drag to turn it.">
           <Icon name="orbit" />

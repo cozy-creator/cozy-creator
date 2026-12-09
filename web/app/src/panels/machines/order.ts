@@ -30,11 +30,15 @@ export async function quote(client: Client, asked: Rent) {
   try {
     const quote = await client.rentalQuote(asked)
     // Asked again meanwhile, for something else: that one's answer counts.
-    if (order.get().state === "quoting" && (order.get() as { order: Rent }).order === asked) {
+    const current = order.get()
+    if (current.state === "quoting" && current.order === asked) {
       order.set({ state: "quoted", order: asked, quote, key: `rent-${crypto.randomUUID()}` })
     }
   } catch (error) {
-    order.set({ state: "refused", order: asked, error, rose: false })
+    const current = order.get()
+    if (current.state === "quoting" && current.order === asked) {
+      order.set({ state: "refused", order: asked, error, rose: false })
+    }
   }
 }
 

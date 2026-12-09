@@ -44,7 +44,7 @@ export function Disk({ machine, status }: { machine: Machine; status: MachineSta
       </p>
       {measured ? (
         <ul className="disk-legend">
-          {KINDS.map(([kind, label]) => (
+          {KINDS.filter(([kind]) => !(status.executor_backend === "strassen" && kind === "runtime" && parts.runtime === 0)).map(([kind, label]) => (
             <li key={kind} data-kind={kind}>
               <i className={`dpart ${kind}`} />
               {label} <b>{bytes(parts[kind])}</b>

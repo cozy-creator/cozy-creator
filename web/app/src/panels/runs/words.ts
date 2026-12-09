@@ -96,7 +96,7 @@ export function stageOf(part: string): { says: string; phase?: string; counts?: 
 export function stageName(stage: string): string {
   const parts = stage.trim().split(/\s+\/\s+/).filter(Boolean)
   if (!parts.length) return "Working"
-  return parts.map((part) => stageOf(part)?.says ?? sentence(part.trim())).join(" · ")
+  return parts.map((part) => stageOf(part)?.says ?? sentence(part.trim().replace(/_/g, " "))).join(" · ")
 }
 
 /** The phase of the job a stage is (`installing`, `downloading`, `loading`, `working`, …), by its path's last part; none: unknown. */

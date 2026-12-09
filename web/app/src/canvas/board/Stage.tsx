@@ -354,8 +354,22 @@ export function Stage(props: StageProps) {
     void ready().catch((error) => { refused = error instanceof Error ? error.message : String(error); if (!stopped) setFailed(refused) })
 
     // What the page shows outside the GPU: the name field over its box, and the accessible list of every card.
-    let listKey = ""
-    const publishDom = () => {
+    type CardSummary = { id: string; name: string; label: string; selected: boolean; cancel: boolean }
+    let prevCards: CardSummary[] = []
+    const prevCardsById = new Map<string, CardSummary>()
+    let cardsFrame = 0
+    const sameOverlays = (a: typeof overlays, b: typeof overlays) =>
+      a.length === b.length && a.every((one, i) => {
+        const other = b[i]
+        return one.id === other.id && one.name === other.name && one.draft === other.draft
+          && one.box.x === other.box.x && one.box.y === other.box.y && one.box.w === other.box.w && one.box.under === other.box.under
+      })
+    const sameCards = (a: CardSummary[], b: CardSummary[]) =>
+      a.length === b.length && a.every((one, i) => {
+        const other = b[i]
+        return one.id === other.id && one.name === other.name && one.label === other.label && one.selected === other.selected && one.cancel === other.cancel
+      })
+    const publishOverlays = () => {
       const next: typeof overlays = []
       // The box open in Focus has its fields there; the canvas draws none over it.
       const focus = store.focusedName.get(), focused = focus ? store.resolveName(focus) : null
@@ -365,15 +379,47 @@ export function Stage(props: StageProps) {
         const body = pictureBox({ id: node.id, name: node.data.name, box: node.bounds, view, selected: Boolean(node.selected) })
         next.push({ id: node.id, name: node.data.name, draft: view.draft, box: { x: node.bounds.x, y: node.bounds.y, w: node.bounds.w, under: body.y + body.h - node.bounds.y } })
       }
-      setOverlays((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next)
-      const list = board.getNodes().map((node) => {
+      setOverlays((previous) => (sameOverlays(previous, next) ? previous : next))
+    }
+    const publishCards = (changed?: ReadonlySet<string>) => {
+      const nodes = board.getNodes()
+      // Fast path during drags: if count is unchanged and no changed node altered its name or selection, skip O(N) rebuild.
+      // Pure reorders emit changed.size === 0 and must still rebuild order.
+      if (changed && changed.size > 0 && nodes.length === prevCards.length) {
+        let relevant = false
+        for (const id of changed) {
+          const node = board.getNode(id)
+          const was = prevCardsById.get(id)
+          if (!node || !was || was.name !== node.data.name || was.selected !== Boolean(node.selected)) {
+            relevant = true
+            break
+          }
+        }
+        if (!relevant) return
+      }
+      const list: CardSummary[] = nodes.map((node) => {
         const view = store.get(node.data.name)
         const state = view ? viewState(view) : null
         const going = Boolean(view?.asset && !view.placing && (view.asset.standing === "making" || view.queued || view.asked !== undefined))
-        return { name: node.data.name, label: `${view?.name ?? node.data.name}${state ? `, ${state}` : ""}`, selected: Boolean(node.selected), cancel: going }
+        return { id: node.id, name: node.data.name, label: `${view?.name ?? node.data.name}${state ? `, ${state}` : ""}`, selected: Boolean(node.selected), cancel: going }
       })
-      const key = JSON.stringify(list)
-      if (key !== listKey) { listKey = key; setCards(list) }
+      if (!sameCards(prevCards, list)) {
+        prevCards = list
+        prevCardsById.clear()
+        for (const item of list) prevCardsById.set(item.id, item)
+        setCards(list)
+      }
+    }
+    const scheduleCards = () => {
+      if (cardsFrame) return
+      cardsFrame = requestAnimationFrame(() => {
+        cardsFrame = 0
+        if (!stopped) publishCards()
+      })
+    }
+    const publishDom = () => {
+      publishOverlays()
+      publishCards()
     }
     let announced = ""
     const announce = () => {
@@ -388,7 +434,8 @@ export function Stage(props: StageProps) {
       }
     }
     stops.push(
-      board.subscribeNodes(() => { announce(); publishDom(); invalidate() }),
+      () => { if (cardsFrame) { cancelAnimationFrame(cardsFrame); cardsFrame = 0 } },
+      board.subscribeNodes((changed) => { announce(); publishOverlays(); publishCards(changed); invalidate() }),
       // A move of the camera ends a hover: what was under the pointer has moved; a new one comes with the pointer's next move.
       board.camera.subscribeCamera(() => { placeWorld(); if (scene?.hovered) scene.setHover(null); latest.current.onMoveStart?.() }),
       // ...and the pointer's next move over a still canvas brings back what it rests on.
@@ -398,8 +445,8 @@ export function Stage(props: StageProps) {
         return () => element.removeEventListener("pointermove", rehover)
       })(),
       board.camera.subscribeCameraEnd((view) => { latest.current.onMoveEnd(null, view); invalidate() }),
-      store.sceneRevision.subscribe(() => { publishDom(); invalidate() }),
-      store.tools.subscribe(invalidate), store.names.subscribe(invalidate), store.focusedName.subscribe(() => publishDom()), theme.subscribe(invalidate), carried.subscribe(invalidate),
+      store.sceneRevision.subscribe(() => { publishOverlays(); scheduleCards(); invalidate() }),
+      store.tools.subscribe(invalidate), store.names.subscribe(invalidate), store.focusedName.subscribe(() => publishOverlays()), theme.subscribe(invalidate), carried.subscribe(invalidate),
       tabShown.subscribe(() => { enable(); invalidate() }),
       onFontsLoaded(() => { scene?.redrawAll(); invalidate() }),
       queries.getQueryCache().subscribe((event) => {

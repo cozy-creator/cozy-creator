@@ -39,6 +39,7 @@ import { Field, fit, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, homesFor, readsOf, warningsOf } from "./graph"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import { angleOf, baseOf, FPS, framesIn, pickupAt } from "./ranges"
+import { orbitOf } from "./Orbit"
 import { asName, freeName, nameKey } from "./names"
 import { bodyBox, bodyWidth, canvasBox, faceOf, heightFor, hexOf, madeHere, makes, NARROWEST, paints, ratioOf, reshapes, selectedOf, sentShape, type Shown, shownOf, toolName, newTakeId, type Taking, takingOf, underOf, valueIn, valuesOf, watched, widthFor } from "./shown"
 import { mentionsIn, rowsIn, textsIn } from "./text"
@@ -543,6 +544,12 @@ export class CanvasStore {
     }
     for (const timer of this.gliding.values()) clearTimeout(timer)
     this.gliding.clear()
+    clearTimeout(this.landedTimer)
+    this.landedTimer = 0
+    this.landedNow = []
+    for (const playback of this.playbacks.values()) playback.attach(null)
+    this.playbacks.clear()
+    this.ahead.set(new Map())
     this.viewport?.replaceNodes([])
     this.detach()
     this.projectId = null
@@ -1497,19 +1504,21 @@ export class CanvasStore {
     if (!view?.asset || shown?.field !== "video" || shown.number === undefined || !tool?.pickup || !this.projectId) return
     const number = shown.number
     try {
-      const source = (await this.client.asset(this.projectId, key)).versions.find((version) => version.number === number)
-      const now = this.get(key)
+      const source = (await this.client.asset(this.projectId, this.servedName(key))).versions.find((version) => version.number === number)
+      if (!this.active) return
+      const currentKey = this.resolveName(key)
+      const now = this.get(currentKey)
       if (!now || shownOf(now)?.number !== number) return
       const fields = source && "fields" in source ? source.fields : undefined
       if (fields && typeof fields === "object" && !Array.isArray(fields)) {
         const saved = fields as Record<string, unknown>
-        for (const field of new Set([...tool.fields.map((field) => field.field), "models", "lora"])) this.setDraft(key, field, saved[field] ?? null)
+        for (const field of new Set([...tool.fields.map((field) => field.field), "models", "lora"])) this.setDraft(currentKey, field, saved[field] ?? null)
       }
       const fps = shown.fps ?? FPS
       const cut = pickupAt(frame, framesIn(shown.duration_ms, fps), tool.pickup)
       this.focusFit?.()
-      this.patch(key, { hereWords: true, watch: undefined, continuing: cut ? { take: `<${key}.${number}>`, out_frame: cut, beats_from: cut / fps } : undefined, continuingFps: fps })
-      this.focusing = key
+      this.patch(currentKey, { hereWords: true, watch: undefined, continuing: cut ? { take: `<${currentKey}.${number}>`, out_frame: cut, beats_from: cut / fps } : undefined, continuingFps: fps })
+      this.focusing = currentKey
     } catch (error) { say("Couldn't load this video's prompts", error) }
   }
 
@@ -2180,6 +2189,10 @@ export class CanvasStore {
     }
     this.masks.delete(name)
     this.shapes.delete(name)
+    clearTimeout(this.pauses.get(name))
+    this.pauses.delete(name)
+    this.playbacks.get(name)?.attach(null)
+    this.playbacks.delete(name)
     this.notify(name)
     if (id) this.viewport?.removeNodes([id])
   }
@@ -2207,6 +2220,17 @@ export class CanvasStore {
     const shape = this.shapes.get(from)
     this.shapes.delete(from)
     if (shape) this.shapes.set(to, shape)
+    const pause = this.pauses.get(from)
+    if (pause !== undefined) {
+      clearTimeout(pause)
+      this.pauses.delete(from)
+      this.pauses.set(to, setTimeout(() => void this.save(to), TYPING_PAUSE_MS))
+    }
+    const playback = this.playbacks.get(from)
+    if (playback) {
+      this.playbacks.delete(from)
+      this.playbacks.set(to, playback)
+    }
     const row = this.rows?.get(from)
     if (row) {
       this.rows!.delete(from)
@@ -2327,8 +2351,8 @@ export class CanvasStore {
     this.begin(key, field)
     this.patch(name, { drafts: { ...view.drafts, [field]: value } })
     this.keepWords(this.ids.get(key))
-    clearTimeout(this.pauses.get(name))
-    this.pauses.set(name, setTimeout(() => void this.save(name), TYPING_PAUSE_MS))
+    clearTimeout(this.pauses.get(key))
+    this.pauses.set(key, setTimeout(() => void this.save(key), TYPING_PAUSE_MS))
   }
 
   /** Everything typed is written now, not at its pause; `going`, the page may be going, and each write goes on past it (`keepalive`). */
@@ -2388,10 +2412,14 @@ export class CanvasStore {
 
   /** Writes what's typed. Whether it stands: a refusal leaves it typed. Once the page has gone, its last flush said it all. */
   save(name: string, going = false): Promise<boolean> {
-    clearTimeout(this.pauses.get(name))
-    this.pauses.delete(name)
-    if (this.gone) return Promise.resolve(true)
     const key = this.resolveName(name)
+    clearTimeout(this.pauses.get(key))
+    this.pauses.delete(key)
+    if (key !== name) {
+      clearTimeout(this.pauses.get(name))
+      this.pauses.delete(name)
+    }
+    if (this.gone) return Promise.resolve(true)
     const view = this.views.get(key)
     if (!view?.drafts) return Promise.resolve(true)
     return this.write(key, view.drafts, `save ${view.name}`, { typed: true, going })
@@ -2509,6 +2537,22 @@ export class CanvasStore {
   }
 
   private mentionable(typed: string, besides: string): string[] {
+    const angle = /^(.+):([^:]*)$/.exec(typed)
+    if (angle) {
+      const base = angle[1]
+      const file = this.fileOf(base, besides)
+      const orbit = file?.field === "video" ? orbitOf(file) : null
+      if (orbit) {
+        const prefix = angle[2].replace(/°/g, "deg").toLowerCase()
+        const angles: number[] = []
+        for (let deg = 0; deg < orbit.degrees; deg += 45) angles.push(deg)
+        if (!orbit.loops) angles.push(orbit.degrees)
+        return angles
+          .map((deg) => `${deg}deg`)
+          .filter((suffix) => suffix.startsWith(prefix))
+          .map((suffix) => `${base}:${suffix}`)
+      }
+    }
     const version = /^(.+)\.(\d*)$/.exec(typed)
     if (version) {
       const of = isSelf(version[1]) ? besides : this.nameOf(version[1])

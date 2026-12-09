@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useState } from "react"
 import { Navigate } from "react-router-dom"
 import { useConnection } from "../app/Connection"
+import { useReloadHold } from "../app/reload"
 import { useTo } from "../app/Shell"
 import type { Account as Who, Code, OrgClaim, Settings as SettingsDocument } from "../api/calcifer"
 import { Copyable } from "../ui/Copyable"
@@ -24,6 +25,7 @@ function CodeEntry({ sent, onDone, onAgain }: { sent: Code; onDone: (code: strin
   const [until] = useState(() => Date.now() + (sent.retry_after_s ?? 0) * 1000)
   const left = sent.id == null ? Math.max(0, Math.ceil((until - Date.now()) / 1000)) : 0
   useNow(left > 0)
+  useReloadHold(true)
   return (
     <form
       className="stack"
@@ -55,8 +57,10 @@ function CodeEntry({ sent, onDone, onAgain }: { sent: Code; onDone: (code: strin
 /** AuthKit's own form, for signing in and signing up alike: a new email makes the account, which then needs a name. */
 function SignIn({ onSignedIn, keyRefused }: { onSignedIn: () => void; keyRefused: boolean }) {
   const { client } = useConnection()
-  const [auth] = useState(() => signInClient(client))
+  const [otpActive, setOtpActive] = useState(false)
+  const [auth] = useState(() => signInClient(client, setOtpActive))
   const now = useSignal(theme)
+  useReloadHold(otpActive)
   return (
     <>
       {keyRefused && <p className="warn">This computer was signed out from another computer, so the Hub no longer accepts its key. Sign in again.</p>}
@@ -73,6 +77,7 @@ function NameAccount({ onNamed }: { onNamed: () => void }) {
   const { client, queries } = useConnection()
   const naming = useAsk()
   const [name, setName] = useState("")
+  useReloadHold(name !== "" || naming.busy)
   return (
     <form
       className="stack"

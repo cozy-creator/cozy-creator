@@ -812,8 +812,8 @@ function Canvas({
           if (node.selected && placing && placing.stage !== "adding") store.cancel(store.resolveName(node.data.name))
         }
         flow.replaceNodes(flow.getNodes().map((node) => (node.selected ? { ...node, selected: false } : node)))
-      } else if (event.key === "Delete" || (event.key === "Backspace" && !command)) {
-        // What's selected goes, with Undo; open, the box itself. A take goes by its own ✕ or menu.
+      } else if (event.key === "Delete" || (event.key === "Backspace" && (here ? command : !command))) {
+        // What's selected goes, with Undo; inside Focus require Delete or Cmd/Ctrl+Backspace so an accidental Backspace never deletes the box. A take goes by its own ✕ or menu.
         const names = here ? [here] : flow.getNodes().filter((node) => node.selected && node.type === "element").map((node) => node.data.name)
         if (!names.length) return
         event.preventDefault()

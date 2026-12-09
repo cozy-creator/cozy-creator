@@ -26,7 +26,8 @@ function Followed({ machine, log }: { machine: Machine; log: MachineLogName }) {
       stop.signal,
       () => client.machineLogEvents(name, log, LINES, after, stop.signal),
       (data) => {
-        const event = JSON.parse(data) as { type: string; after?: string; text?: string }
+        let event: { type: string; after?: string; text?: string }
+        try { event = JSON.parse(data) as { type: string; after?: string; text?: string } } catch { return }
         if (event.type !== "lines") return
         after = event.after ?? after
         held = (held + plain(event.text ?? "")).slice(-KEPT)
@@ -56,20 +57,22 @@ function Followed({ machine, log }: { machine: Machine; log: MachineLogName }) {
 
 /** Followed only once opened: there's one log stream to go round. */
 export function MachineLogs({ machine }: { machine: Machine }) {
+  const isStrassen = machine.status?.executor_backend === "strassen"
   const [log, setLog] = useState<MachineLogName>("engine")
   const [open, setOpen] = useState(false)
+  const activeLog: MachineLogName = isStrassen && log === "tensorfs" ? "engine" : log
   return (
     <details className="sect" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>Logs</summary>
       {open && (
         <>
-          <select className="field small logs" aria-label="Log" value={log} onChange={(event) => setLog(event.target.value as MachineLogName)}>
+          <select className="field small logs" aria-label="Log" value={activeLog} onChange={(event) => setLog(event.target.value as MachineLogName)}>
             <option value="engine">Engine</option>
-            <option value="tensorfs">TensorFS</option>
+            {!isStrassen && <option value="tensorfs">TensorFS</option>}
             <option value="memory">Memory</option>
             {machine.kind === "local" && <option value="calcifer">Calcifer</option>}
           </select>
-          <Followed machine={machine} log={log} />
+          <Followed machine={machine} log={activeLog} />
         </>
       )}
     </details>

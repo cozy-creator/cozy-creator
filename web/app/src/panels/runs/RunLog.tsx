@@ -65,7 +65,8 @@ export function RunLog({ run, project }: { run: Run; project: string | null }) {
       stop.signal,
       () => client.runEvents({ project: project ?? "", run: run.id }, after, stop.signal),
       (data) => {
-        const event = JSON.parse(data) as RunEvent
+        let event: RunEvent
+        try { event = JSON.parse(data) as RunEvent } catch { return }
         if ("sequence_number" in event) {
           if (event.sequence_number <= after) return
           after = event.sequence_number

@@ -76,7 +76,9 @@ const heldBy = (hot: GpuHeat) => (hot.power_limit_w ? `GPU ${hot.gpu} held` : `G
 
 /** Its Runtime serves its GPUs none of its fast kernels: runs there are slower. */
 export const kernelsWords = (status: MachineStatus) =>
-  status.runtime_kernels ? `Runtime ${status.runtime} is missing its fast GPU kernels, so runs here are slower: ${status.runtime_kernels}` : ""
+  status.executor_backend !== "strassen" && status.runtime_kernels
+    ? `Runtime ${status.runtime} is missing its fast GPU kernels, so runs here are slower: ${status.runtime_kernels}`
+    : ""
 
 /** What makes its runs slow now (cl-913): a GPU throttled for heat or held to its host's power limit, a Runtime without its kernels.
  * Red wherever it shows. */

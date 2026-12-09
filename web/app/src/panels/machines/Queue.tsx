@@ -4,7 +4,7 @@ import { Link, useLocation } from "react-router-dom"
 import type { ClientRun, LiveRun, Machine, MachineStatus, Operation, Run } from "../../api/calcifer"
 import { projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
-import { useProjectId, useTo } from "../../app/project"
+import { useProjectId, useProjectReadable, useTo } from "../../app/project"
 import { Icon } from "../../ui/Icon"
 import { Bar, Section } from "../common"
 import { ordinal } from "../format"
@@ -75,10 +75,14 @@ function RunRow({ held, activity, project, boxes }: { held: LiveRun; activity: O
   return (
     <li className="qrow" data-queue="run" data-run={run.number} data-state={state}>
       <span className={`dot ${going && !on ? "work" : "idle"}`} />
-      <Link to={run.project_id ? to(`runs/${run.number}`) : `/runs/${run.number}`} title={`Run ${runLabel(run)}: ${run.target}`}>
-        <b>{runName(run, boxes)}</b>
-      </Link>
-      <span className="kind">Run {runLabel(run)}</span>
+      {run.project_id ? (
+        <Link to={to(`runs/${run.number}`)} title={`Run ${runLabel(run)}: ${run.target}`}>
+          <b>{runName(run, boxes)}</b>
+        </Link>
+      ) : (
+        <b title={run.target}>{runName(run, boxes)}</b>
+      )}
+      <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
       {going && !on && fraction != null && <Bar fraction={fraction} />}
       {waited.length ? (
         <a className="said waits" href={`#${anchorOf(waited[0].id)}`} title={waited.map(fetchesWords).join("; ")} onClick={(event) => { event.preventDefault(); showRow(event.currentTarget, waited[0].id) }}>
@@ -111,9 +115,12 @@ export function Queue({ machine, status }: { machine: Machine; status: MachineSt
   const { client, stream } = useConnection()
   const to = useTo()
   const project = useProjectId()
-  const { data: open } = useQuery({ ...projectQuery(client, stream, project ?? ""), enabled: Boolean(project) })
+  const readable = useProjectReadable()
+  const { data: openData } = useQuery({ ...projectQuery(client, stream, project ?? ""), enabled: Boolean(project) && readable })
+  const open = readable ? openData : undefined
+  const activeProject = readable ? project : null
   const boxes = new Map((open?.assets ?? []).flatMap((asset) => (asset.making ?? []).map((number) => [number, asset.name] as const)))
-  const activity = ownActivity(machine, project)
+  const activity = ownActivity(machine, activeProject)
   const operations = [...activity].sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
   const runs = [...(status.runs ?? [])].sort(order)
   const others = [...(status.others ?? [])].sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)))
@@ -125,7 +132,7 @@ export function Queue({ machine, status }: { machine: Machine; status: MachineSt
             <OperationRow key={operation.id} operation={operation} />
           ))}
           {runs.map((held, at) => (
-            <RunRow key={held.id || `locked ${at}`} held={held} activity={activity} project={project} boxes={boxes} />
+            <RunRow key={held.id || `locked ${at}`} held={held} activity={activity} project={activeProject} boxes={boxes} />
           ))}
           {others.map((other, at) => (
             <ClientRow key={`client ${at}`} other={other} />

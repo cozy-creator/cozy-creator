@@ -8,7 +8,7 @@ import { LET_GO, type LetGo } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
 import { Thumb } from "./Media"
-import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, retext, timecode } from "./ranges"
+import { angleOf, baseOf, degrees, FPS, framesIn, normalizeAngleMention, rangeOf, ranged, retext, timecode } from "./ranges"
 import { chipWords, mentionsIn, withMentions } from "./text"
 import { paintTriggers, takesWords, typedIn, unpaint, useTriggers } from "./triggers"
 import { UNSUPPORTED, UnsupportedNote, usable } from "./Unsupported"
@@ -52,7 +52,11 @@ function chipFor(store: CanvasStore, name: string, asset: string, missing: strin
 
 /** Text as the box shows it: each `<name>` its chip, the rest words. */
 function nodesOf(store: CanvasStore, text: string, asset: string, missing: string[], unused: Unused[]): (HTMLElement | Text)[] {
-  return withMentions(text).map((part) => (part.mention && chipFor(store, part.text.slice(1, -1), asset, missing, unused)) || document.createTextNode(part.text))
+  return withMentions(text).map((part) => {
+    if (!part.mention) return document.createTextNode(part.text)
+    const normalized = normalizeAngleMention(part.text.slice(1, -1))
+    return chipFor(store, normalized, asset, missing, unused) || document.createTextNode(part.text)
+  })
 }
 
 /** Where the caret is in what `box` says, counted as the file holds it, or null when it isn't in it. */
@@ -107,6 +111,15 @@ function caretFromPoint(x: number, y: number): Place | null {
   if (position) return { node: position.offsetNode, offset: position.offset }
   const range = found.caretRangeFromPoint?.(x, y)
   return range ? { node: range.startContainer, offset: range.startOffset } : null
+}
+
+function rangeFromPoint(x: number, y: number): Range | null {
+  const at = caretFromPoint(x, y)
+  if (!at) return null
+  const range = document.createRange()
+  range.setStart(at.node, at.offset)
+  range.collapse(true)
+  return range
 }
 
 /** Where in `box`'s words the point is: there, else, off them, their nearer end; on a name, just after it. */
@@ -200,6 +213,8 @@ export function MentionText({
   const store = useCanvasStore()
   const box = useRef<HTMLDivElement>(null)
   const caret = useRef<Range | null>(null)
+  const menuEl = useRef<HTMLUListElement>(null)
+  const endDrag = useRef<(() => void) | null>(null)
   const [menu, setMenu] = useState<Menu | null>(null)
   const names = useSignal(store.names)
   // What its tool can't use here, as Calcifer said it: struck through, never sent.
@@ -326,7 +341,7 @@ export function MentionText({
       const { load, x, y } = (event as LetGo).detail
       if (!load.take?.from || !load.take.number) return
       event.stopPropagation()
-      put(mentionFrom(asset, load.take.from, load.take.number), document.caretRangeFromPoint?.(x, y) ?? caret.current)
+      put(mentionFrom(asset, load.take.from, load.take.number), rangeFromPoint(x, y) ?? caret.current)
       onSave()
     }
     el.addEventListener(LET_GO, heard)
@@ -344,6 +359,17 @@ export function MentionText({
     document.addEventListener("selectionchange", remember)
     return () => document.removeEventListener("selectionchange", remember)
   }, [remember])
+
+  useEffect(() => () => endDrag.current?.(), [])
+
+  useLayoutEffect(() => {
+    const el = menuEl.current
+    if (!menu || !el) return
+    const rect = el.getBoundingClientRect()
+    const x = Math.max(8, Math.min(menu.x, window.innerWidth - rect.width - 8))
+    const y = Math.max(8, Math.min(menu.y, window.innerHeight - rect.height - 8))
+    if (x !== menu.x || y !== menu.y) setMenu((now) => (now && now.x === menu.x && now.y === menu.y ? { ...now, x, y } : now))
+  }, [menu])
 
   /** A click on a name puts the caret just after it, at once: what a browser does with a click there differs, and a late `selectionchange` would let a key go nowhere. */
   const clickName = (event: MouseEvent) => {
@@ -380,10 +406,13 @@ export function MentionText({
       const to = placeIn(el, moved.clientX, moved.clientY)
       document.getSelection()?.setBaseAndExtent(from.node, from.offset, to.node, to.offset)
     }
+    endDrag.current?.()
     const end = () => {
+      if (endDrag.current === end) endDrag.current = null
       window.removeEventListener("mousemove", move, true)
       window.removeEventListener("mouseup", end, true)
     }
+    endDrag.current = end
     window.addEventListener("mousemove", move, true)
     window.addEventListener("mouseup", end, true)
   }
@@ -395,13 +424,14 @@ export function MentionText({
     if (!selection?.isCollapsed || !(at instanceof Text) || !box.current?.contains(at)) return setMenu(null)
     const before = at.data.slice(0, selection.anchorOffset)
     const closed = before.match(/<([^<>\s]+)>$/)
-    if (closed && isSelf(closed[1]) && !store.nameOf(closed[1])) say(NO_BARE_SELF)
-    if (closed && chipFor(store, closed[1], asset, missing, unused)) {
+    const closedName = closed ? normalizeAngleMention(closed[1]) : null
+    if (closedName && isSelf(closedName) && !store.nameOf(closedName)) say(NO_BARE_SELF)
+    if (closed && closedName && chipFor(store, closedName, asset, missing, unused)) {
       const range = document.createRange()
       range.setStart(at, selection.anchorOffset - closed[0].length)
       range.setEnd(at, selection.anchorOffset)
       setMenu(null)
-      return put(closed[1], range)
+      return put(closedName, range)
     }
     const open = before.match(/<([^<>\s]*)$/)
     const options = open ? store.namesLike(open[1], asset).filter((name) => usable(field, store.kindOf(name, asset))).slice(0, 8) : []
@@ -410,7 +440,12 @@ export function MentionText({
     range.setStart(at, selection.anchorOffset - open[0].length)
     range.setEnd(at, selection.anchorOffset)
     const shown = range.getBoundingClientRect()
-    setMenu({ options, chosen: 0, x: shown.left, y: shown.bottom, range })
+    const estWidth = 220
+    const estHeight = Math.min(260, options.length * 30 + 12)
+    const x = Math.max(8, Math.min(shown.left, window.innerWidth - estWidth - 8))
+    const below = shown.bottom + 4
+    const y = below + estHeight <= window.innerHeight - 8 ? below : Math.max(8, shown.top - estHeight - 4)
+    setMenu({ options, chosen: 0, x, y, range })
   }
 
   const choose = (name: string) => {
@@ -545,7 +580,7 @@ export function MentionText({
       />
       {menu &&
         createPortal(
-          <ul className="name-menu" style={{ left: menu.x, top: menu.y }} role="listbox">
+          <ul ref={menuEl} className="name-menu" style={{ left: menu.x, top: menu.y }} role="listbox">
             {menu.options.map((name, i) => (
               <li key={name} role="option" aria-selected={i === menu.chosen} className={i === menu.chosen ? "on" : ""} onMouseDown={(event) => { event.preventDefault(); choose(name) }}>
                 {name}

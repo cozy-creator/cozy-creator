@@ -33,10 +33,17 @@ export interface Angled {
   to?: number
 }
 
-/** `cat.2:120deg` or `cat:90deg-180deg` as what it names and its angles. */
+/** `cat.2:120deg`, `cat:90°`, `cat:90deg-180deg`, or `cat:90°-180°` as what it names and its angles. */
 export function angleOf(mention: string): Angled | null {
-  const found = /^(.+):(\d+(?:\.\d+)?)deg(?:-(\d+(?:\.\d+)?)deg)?$/.exec(mention)
+  const found = /^(.+):(\d+(?:\.\d+)?)(?:deg|°)(?:-(\d+(?:\.\d+)?)(?:deg|°))?$/.exec(mention)
   return found ? { base: found[1], from: Number(found[2]), to: found[3] === undefined ? undefined : Number(found[3]) } : null
+}
+
+/** Normalizes `°` angle mentions (`cat:90°`, `cat:90°-180°`) into the wire `deg` form (`cat:90deg`, `cat:90deg-180deg`). */
+export function normalizeAngleMention(mention: string): string {
+  const angled = angleOf(mention)
+  if (!angled) return mention
+  return angled.to === undefined ? `${angled.base}:${angled.from}deg` : `${angled.base}:${angled.from}deg-${angled.to}deg`
 }
 
 /** An orbit's angles as a chip says them: `120°`, `90°–180°`. */

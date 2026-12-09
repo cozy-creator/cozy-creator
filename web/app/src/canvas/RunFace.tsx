@@ -92,6 +92,8 @@ export interface Seen {
   boxOf: (run: number) => string | undefined
   /** Which face this is, when it isn't its box's own (a take's run, in Focus): each is steadied by itself. */
   slot?: string
+  /** Project scope for steady-state caching so different projects never share or leak across vault locks. */
+  project?: string | null
 }
 
 /** How long a box's face waits before it says a new phase: one that comes and goes faster, weights already here, an environment already
@@ -100,8 +102,15 @@ export interface Seen {
  *  moment, no indicator owed. A real download or install still shows, with its progress, within half a second. */
 export const STEADY_MS = 400
 const ENDS = ["canceling", "failed", "result"]
-/** What each face shows now, by its box's name (`Seen.slot`): the run it's of, and what would replace it once it has lasted. */
+/** What each face shows now, scoped by project and slot (`project\0slot`): the run it's of, and what would replace it once it has lasted. */
 const steady = new Map<string, { face: Face; key: string; run?: number; next?: { key: string; since: number } }>()
+const steadyKey = (slot: string, project?: string | null) => `${project ?? ""}\0${slot}`
+
+/** Clears all cached steady-face entries for a project (called on vault lock / project retirement). */
+export function clearSteady(project: string) {
+  const prefix = `${project}\0`
+  for (const key of steady.keys()) if (key.startsWith(prefix)) steady.delete(key)
+}
 
 /** Its two lines' words, by what is known of it: the most specific first. Past its first attempt, line 1 says which and why (cl-1173). A
  *  new phase shows once it has lasted STEADY_MS; its own count, and an end, show at once, and so does what this page asked itself
@@ -113,7 +122,7 @@ export function faceOf(seen: Seen, now = Date.now()): Face {
   const said = faceNow(seen)
   const retry = seen.run?.retry
   const face = retry && !ENDS.includes(said.phase) ? { ...said, machine: `${said.machine} · ${attemptWords(retry)}` } : said
-  const slot = seen.slot ?? seen.view.name
+  const slot = steadyKey(seen.slot ?? seen.view.name, seen.project)
   const run = seen.run?.number
   // Its words and where, not its count: a count moving is the same phase going on.
   const key = `${face.phase}\0${face.state}\0${face.machine}`
@@ -140,8 +149,8 @@ export function faceOf(seen: Seen, now = Date.now()): Face {
 }
 
 /** When a face will say the phase it's holding back, if one: the moment to draw it again. */
-export function faceSettles(slot: string): number | null {
-  const next = steady.get(slot)?.next
+export function faceSettles(slot: string, project?: string | null): number | null {
+  const next = steady.get(steadyKey(slot, project))?.next
   return next ? next.since + STEADY_MS : null
 }
 
@@ -254,9 +263,9 @@ export function RunFace({ view, name, number, above = false }: { view: ElementVi
   // Its clock ticks only while it has a time to show.
   const now = useNow(run !== undefined && leftOf(run) !== undefined)
   const slot = later ? `${name}\0${number}` : name
-  const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: Boolean(view.canceling), boxOf: (n) => store.boxOfRun(n), slot })
+  const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: Boolean(view.canceling), boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
   // A phase held back is drawn once it has lasted, though nothing else changes by then.
-  const settles = faceSettles(slot)
+  const settles = faceSettles(slot, store.projectId)
   const [, wake] = useState(0)
   useEffect(() => {
     if (settles === null) return

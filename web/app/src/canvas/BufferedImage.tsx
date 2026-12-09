@@ -162,6 +162,14 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
       if (picture.path) {
         // Its own file is never a 202: drawn from its URL, as it is, with no copy of its bytes in this page.
         src = await client.transport.src(path)
+        if (!current()) {
+          if (src.startsWith("blob:")) URL.revokeObjectURL(src)
+          return
+        }
+        if (src.startsWith("blob:")) {
+          if (picture.url) URL.revokeObjectURL(picture.url)
+          picture.url = src
+        }
       } else {
         const request = (picture.request = new AbortController())
         const response = await client.transport.fetch(path, { signal: request.signal })
@@ -171,10 +179,10 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
           return wait(response.status === 202 ? asked.pending : asked.failed)
         }
         const blob = await response.blob()
+        if (!current()) return
         if (picture.url) URL.revokeObjectURL(picture.url)
         src = picture.url = URL.createObjectURL(blob)
       }
-      if (!current()) return
       picture.image.src = src
       await picture.image.decode()
       if (!current()) return
