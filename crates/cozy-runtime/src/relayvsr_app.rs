@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
-use minimax_h3::mux::{Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig};
+use strassen_media::mux::{Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig};
 use relayvsr::{
     AspectRatio, DEFAULT_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, RelayVsrPipeline,
     Resolution, RgbFrame, UpscaleOptions, output_sizes,
@@ -650,7 +650,7 @@ pub fn write_relayvsr_spool_outputs(
 
 #[cfg(test)]
 mod tests {
-    use minimax_h3::mux::ffmpeg_available;
+    use strassen_media::mux::ffmpeg_available;
     use relayvsr::{RelayVsrConfig, RelayVsrPipeline};
     use strassen::engine::Engine;
     use strassen::kernels::{QuantLane, SmArch};

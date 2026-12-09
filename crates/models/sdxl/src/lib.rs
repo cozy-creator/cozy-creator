@@ -146,6 +146,19 @@ pub enum SdxlError {
     Json(#[from] serde_json::Error),
 }
 
+impl From<strassen_media::MediaError> for SdxlError {
+    fn from(err: strassen_media::MediaError) -> Self {
+        match err {
+            strassen_media::MediaError::Config(msg)
+            | strassen_media::MediaError::Geometry(msg)
+            | strassen_media::MediaError::Codec(msg) => Self::Config(msg),
+            strassen_media::MediaError::Runtime(msg) => Self::Cuda(msg),
+            strassen_media::MediaError::Io(e) => Self::Io(e),
+            strassen_media::MediaError::Json(e) => Self::Json(e),
+        }
+    }
+}
+
 /// Crate-wide result alias for `sdxl`.
 pub type Result<T> = std::result::Result<T, SdxlError>;
 

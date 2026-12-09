@@ -110,90 +110,10 @@ pub const H3_VIDEO_LATENTS_STD: [f32; 24] = [
 // Spatial Tiling (`_split_tiles` & `_stitch_tiles`)
 // ============================================================================
 
-/// 1-D spatial tile decomposition returned by [`split_tiles`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TilePlan {
-    /// Start coordinate (in pixels) of each tile along the axis.
-    pub starts: Vec<usize>,
-    /// Length (in pixels) of each tile along the axis.
-    pub lengths: Vec<usize>,
-    /// Overlap (in pixels) between tile `i` and tile `i + 1` (`len == starts.len() - 1`).
-    pub overlaps: Vec<usize>,
-}
-
-impl TilePlan {
-    #[inline]
-    pub fn num_tiles(&self) -> usize {
-        self.starts.len()
-    }
-
-    /// True if every tile along this axis has identical length.
-    #[inline]
-    pub fn uniform_lengths(&self) -> bool {
-        self.lengths
-            .first()
-            .is_none_or(|&first| self.lengths.iter().all(|&l| l == first))
-    }
-
-    /// Divide all pixel-space overlaps by `spatial_ratio` to obtain latent-space overlaps.
-    pub fn latent_overlaps(&self, spatial_ratio: usize) -> Result<Vec<usize>> {
-        if spatial_ratio == 0 {
-            return Err(MinimaxH3Error::Geometry(
-                "spatial_ratio must be positive".into(),
-            ));
-        }
-        for &ov in &self.overlaps {
-            if !ov.is_multiple_of(spatial_ratio) {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "tile overlap {ov} is not divisible by spatial_ratio {spatial_ratio}"
-                )));
-            }
-        }
-        Ok(self.overlaps.iter().map(|&ov| ov / spatial_ratio).collect())
-    }
-}
-
-/// 2-D spatial tile grid plan across height and width.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TileGridPlan {
-    pub y: TilePlan,
-    pub x: TilePlan,
-}
-
-impl TileGridPlan {
-    pub fn build(
-        height: usize,
-        width: usize,
-        tile_size: usize,
-        min_overlap: usize,
-        align: usize,
-    ) -> Result<Self> {
-        Ok(Self {
-            y: split_tiles_with(height, tile_size, min_overlap, align)?,
-            x: split_tiles_with(width, tile_size, min_overlap, align)?,
-        })
-    }
-
-    #[inline]
-    pub fn num_rows(&self) -> usize {
-        self.y.num_tiles()
-    }
-
-    #[inline]
-    pub fn num_cols(&self) -> usize {
-        self.x.num_tiles()
-    }
-
-    #[inline]
-    pub fn num_tiles(&self) -> usize {
-        self.num_rows() * self.num_cols()
-    }
-
-    #[inline]
-    pub fn all_tiles_same_size(&self) -> bool {
-        self.y.uniform_lengths() && self.x.uniform_lengths()
-    }
-}
+pub use strassen_media::tiling::{
+    CausalTemporalEncodePlan as TemporalEncodePlan, CausalTemporalWindow as TemporalWindow,
+    TileGridPlan, TilePlan, linear_blend_weights,
+};
 
 /// Lay `TILE_SIZE` (`256`) tiles over `length` pixels with overlaps `>= MIN_OVERLAP` (`64`),
 /// distributing excess slack round-robin in steps of `align` (default `16`).
@@ -211,79 +131,12 @@ pub fn split_tiles_with(
     min_overlap: usize,
     align: usize,
 ) -> Result<TilePlan> {
-    if length == 0 {
-        return Err(MinimaxH3Error::Geometry(
-            "split_tiles length must be positive".into(),
-        ));
-    }
-    if tile_size == 0 || align == 0 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "split_tiles tile_size ({tile_size}) and align ({align}) must be positive"
-        )));
-    }
-    if min_overlap >= tile_size {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "split_tiles min_overlap ({min_overlap}) must be strictly less than tile_size ({tile_size})"
-        )));
-    }
-    if !length.is_multiple_of(align) {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "split_tiles length ({length}) must be a multiple of align ({align})"
-        )));
-    }
-    if tile_size >= length {
-        return Ok(TilePlan {
-            starts: vec![0],
-            lengths: vec![length],
-            overlaps: Vec::new(),
-        });
-    }
-    if !tile_size.is_multiple_of(align) || !min_overlap.is_multiple_of(align) {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "split_tiles tile_size ({tile_size}) and min_overlap ({min_overlap}) must be multiples of align ({align}) when length ({length}) > tile_size"
-        )));
-    }
-
-    let mut num_tiles = length.div_ceil(tile_size);
-    while tile_size * num_tiles < min_overlap * (num_tiles - 1) + length {
-        num_tiles += 1;
-    }
-
-    let num_gaps = num_tiles - 1;
-    let mut overlaps = vec![min_overlap; num_gaps];
-    let total_overlap: usize = overlaps.iter().sum();
-    let remaining = tile_size * num_tiles - total_overlap - length;
-    let steps = remaining / align;
-    for i in 0..steps {
-        overlaps[i % num_gaps] += align;
-    }
-
-    let mut starts = Vec::with_capacity(num_tiles);
-    starts.push(0);
-    for &ov in &overlaps {
-        let prev = *starts.last().unwrap_or(&0);
-        starts.push(prev + tile_size - ov);
-    }
-
-    Ok(TilePlan {
-        starts,
-        lengths: vec![tile_size; num_tiles],
-        overlaps,
-    })
-}
-
-/// Linear cross-fade weights `(weight_a, weight_b)` of length `extent`:
-/// `weight_a[i] = 1 - i / extent`, `weight_b[i] = i / extent` (`weight_a[i] + weight_b[i] == 1.0`).
-pub fn linear_blend_weights(extent: usize) -> (Vec<f32>, Vec<f32>) {
-    let mut wa = Vec::with_capacity(extent);
-    let mut wb = Vec::with_capacity(extent);
-    let denom = extent as f32;
-    for i in 0..extent {
-        let b = (i as f32) / denom;
-        wa.push(1.0 - b);
-        wb.push(b);
-    }
-    (wa, wb)
+    Ok(strassen_media::tiling::split_tiles_aligned(
+        length,
+        tile_size,
+        min_overlap,
+        align,
+    )?)
 }
 
 /// Linearly blend the trailing `blend_extent` slices of `a` into the leading `blend_extent`
@@ -450,38 +303,18 @@ pub fn stitch_tiles(
 // Streaming Temporal Window Plan (1/4/4/4/4 Phase, 7->5 Latents, 17<->5 Blend)
 // ============================================================================
 
-/// One temporal latent slice decoded into a `clip` window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TemporalWindow {
-    pub chunk_index: usize,
-    pub latent_start: usize,
-    pub latent_end: usize,
-}
-
-impl TemporalWindow {
-    #[inline]
-    pub fn latent_len(&self) -> usize {
-        self.latent_end - self.latent_start
-    }
-}
-
 /// Complete deterministic streaming temporal decode plan matching Diffusers
 /// `AutoencoderKLMiniMaxH3._decode` and `packages/minimax-h3/vae_tiles.py`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TemporalDecodePlan {
-    pub clip_length: usize,
-    pub temporal_ratio: usize,
-    pub token_drop: usize,
-    pub tokens_chunk_size: usize,
-    pub token_overlap: usize,
-    pub frame_pre_padding: usize,
-    pub frame_overlap: usize,
-    pub chunk_num_frames: usize,
-    pub input_latents: usize,
-    pub pad_tokens: usize,
-    pub pad_frames: usize,
-    pub windows: Vec<TemporalWindow>,
-    pub output_frames: usize,
+#[serde(transparent)]
+pub struct TemporalDecodePlan(pub strassen_media::tiling::CausalTemporalDecodePlan);
+
+impl std::ops::Deref for TemporalDecodePlan {
+    type Target = strassen_media::tiling::CausalTemporalDecodePlan;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl TemporalDecodePlan {
@@ -499,137 +332,14 @@ impl TemporalDecodePlan {
         temporal_ratio: usize,
         token_drop: usize,
     ) -> Result<Self> {
-        if num_latents == 0 {
-            return Err(MinimaxH3Error::Geometry(
-                "TemporalDecodePlan requires num_latents >= 1".into(),
-            ));
-        }
-        if clip_length == 0 || temporal_ratio == 0 {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "clip_length ({clip_length}) and temporal_ratio ({temporal_ratio}) must be positive"
-            )));
-        }
-
-        let frame_pre_padding = (temporal_ratio - (clip_length % temporal_ratio)) % temporal_ratio;
-        let tokens_chunk_size = clip_length.div_ceil(temporal_ratio);
-        if token_drop >= tokens_chunk_size {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "TemporalDecodePlan token_drop ({token_drop}) must be strictly less than tokens_chunk_size ({tokens_chunk_size})"
-            )));
-        }
-        let token_overlap =
-            (tokens_chunk_size - (token_drop % tokens_chunk_size)) % tokens_chunk_size;
-        let frame_overlap = (token_overlap * temporal_ratio).saturating_sub(frame_pre_padding);
-        let chunk_num_frames = tokens_chunk_size * temporal_ratio;
-
-        let num_tokens = num_latents + token_drop;
-        let mut pad_tokens =
-            (tokens_chunk_size - (num_tokens % tokens_chunk_size)) % tokens_chunk_size;
-        let min_total_tokens = tokens_chunk_size * (1 + usize::from(token_drop > 0));
-        if num_tokens + pad_tokens < min_total_tokens {
-            pad_tokens = min_total_tokens - num_tokens;
-        }
-        let total_padded_tokens = num_tokens + pad_tokens;
-        let num_chunks = total_padded_tokens / tokens_chunk_size - usize::from(token_drop > 0);
-
-        let window_len = tokens_chunk_size + token_overlap;
-        let mut windows = Vec::with_capacity(num_chunks);
-        for i in 0..num_chunks {
-            let start = i * tokens_chunk_size;
-            windows.push(TemporalWindow {
-                chunk_index: i,
-                latent_start: start,
-                latent_end: start + window_len,
-            });
-        }
-
-        let intra_tail = clip_length % temporal_ratio;
-        let mut pad_frames = 0usize;
-        for k in 0..pad_tokens {
-            if intra_tail != 0 && (num_latents + k).is_multiple_of(tokens_chunk_size) {
-                pad_frames += intra_tail;
-            } else {
-                pad_frames += temporal_ratio;
-            }
-        }
-
-        // Each chunk emits `clip_length` frames (`chunk_num_frames - frame_pre_padding`), and when
-        // `token_drop > 0`, the final trailing overlap adds `frame_overlap` frames.
-        let uncropped_frames =
-            num_chunks * clip_length + usize::from(token_drop > 0) * frame_overlap;
-        let output_frames = uncropped_frames.saturating_sub(pad_frames);
-
-        Ok(Self {
-            clip_length,
-            temporal_ratio,
-            token_drop,
-            tokens_chunk_size,
-            token_overlap,
-            frame_pre_padding,
-            frame_overlap,
-            chunk_num_frames,
-            input_latents: num_latents,
-            pad_tokens,
-            pad_frames,
-            windows,
-            output_frames,
-        })
-    }
-
-    /// Number of pixel frames produced by each latent slot `k` in a `1/4/4/4/4` VAE phase.
-    pub fn latent_frame_span(&self, latent_index: usize) -> usize {
-        let intra_tail = self.clip_length % self.temporal_ratio;
-        if intra_tail != 0 && latent_index.is_multiple_of(self.tokens_chunk_size) {
-            intra_tail
-        } else {
-            self.temporal_ratio
-        }
-    }
-}
-
-/// Temporal clip plan for causal 3D video encoding (`T == 1` image fast-path vs `17`-frame clips).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TemporalEncodePlan {
-    pub input_frames: usize,
-    pub clip_length: usize,
-    pub pad_frames: usize,
-    pub num_clips: usize,
-    pub token_drop: usize,
-    pub single_frame: bool,
-}
-
-impl TemporalEncodePlan {
-    pub fn build(input_frames: usize, clip_length: usize, token_drop: usize) -> Result<Self> {
-        if input_frames == 0 {
-            return Err(MinimaxH3Error::Geometry(
-                "TemporalEncodePlan requires input_frames >= 1".into(),
-            ));
-        }
-        if clip_length == 0 {
-            return Err(MinimaxH3Error::Geometry(
-                "TemporalEncodePlan requires clip_length >= 1".into(),
-            ));
-        }
-        if input_frames == 1 {
-            return Ok(Self {
-                input_frames: 1,
+        Ok(Self(
+            strassen_media::tiling::CausalTemporalDecodePlan::with_params(
+                num_latents,
                 clip_length,
-                pad_frames: 0,
-                num_clips: 1,
-                token_drop: 0,
-                single_frame: true,
-            });
-        }
-        let pad_frames = (clip_length - (input_frames % clip_length)) % clip_length;
-        let num_clips = (input_frames + pad_frames) / clip_length;
-        Ok(Self {
-            input_frames,
-            clip_length,
-            pad_frames,
-            num_clips,
-            token_drop,
-            single_frame: false,
-        })
+                temporal_ratio,
+                token_drop,
+            )?,
+        ))
     }
 }
 

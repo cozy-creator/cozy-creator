@@ -5,11 +5,10 @@
 //! Matches `packages/minimax-h3/minimax_h3/{continuation,retake}.py` verbatim.
 
 use std::collections::BTreeMap;
-use std::fmt;
-use std::ops::{Add, Mul, Sub};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+pub use strassen_media::rational::Rational;
 
 use crate::ref2va::Ref2VaPackedPlan;
 use crate::{
@@ -52,196 +51,11 @@ pub const RETAKE_FLASH_FRAMES: usize = 4;
 const RETAKE_MOST_NEW: u32 = H3_MAX_FRAMES - RETAKE_PREFIX_FRAMES; // 340
 const RETAKE_LEAST_NEW: u32 = H3_MIN_FRAMES - RETAKE_PREFIX_FRAMES; // 102
 
-// Shot-change detector thresholds (`retake.py`).
-const SHOT_PICTURE_MAD: f64 = 0.08;
-const SHOT_COLOUR_TV: f64 = 0.10;
-const SHOT_OUTLIER_MULT: f64 = 4.0;
-const SHOT_THUMB_SIDE: usize = 64;
+/// Exact MiniMax-H3 audio ticks per video frame (`40 Hz / 24 fps = 5 / 3`).
+const H3_TICKS_PER_FRAME: Rational = Rational::from_ratio_const(5, 3);
 
 fn refuse_continuation(msg: impl Into<String>) -> MinimaxH3Error {
     MinimaxH3Error::InvalidRequest(msg.into())
-}
-
-// ============================================================================
-// Exact Reduced Rational (`Fraction` equivalent for zero-drift A/V clocks)
-// ============================================================================
-
-/// Exact reduced rational number `num / den` (`den > 0`, `gcd(|num|, den) == 1`), matching
-/// Python's `fractions.Fraction` for zero-drift 24 fps / 40 Hz (`5/3` ticks/frame) clock math.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Rational {
-    pub num: i64,
-    pub den: i64,
-}
-
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a
-}
-
-impl Rational {
-    pub const ZERO: Self = Self { num: 0, den: 1 };
-    /// Exact audio ticks per video frame (`40 Hz / 24 fps = 5 / 3`).
-    pub const TICKS_PER_FRAME: Self = Self { num: 5, den: 3 };
-
-    /// Construct a reduced rational `num / den` (returns `InvalidRequest` if `den == 0`).
-    pub fn new(num: i64, den: i64) -> Result<Self> {
-        if den == 0 {
-            return Err(refuse_continuation("rational denominator cannot be zero"));
-        }
-        let (n, d) = if den < 0 {
-            (
-                num.checked_neg()
-                    .ok_or_else(|| refuse_continuation("rational numerator overflow"))?,
-                den.checked_neg()
-                    .ok_or_else(|| refuse_continuation("rational denominator overflow"))?,
-            )
-        } else {
-            (num, den)
-        };
-        if n == 0 {
-            return Ok(Self::ZERO);
-        }
-        let g = gcd_u128(u128::from(n.unsigned_abs()), u128::from(d.unsigned_abs())) as i64;
-        Ok(Self {
-            num: n / g,
-            den: d / g,
-        })
-    }
-
-    #[inline]
-    pub const fn from_int(n: i64) -> Self {
-        Self { num: n, den: 1 }
-    }
-
-    #[inline]
-    pub const fn is_zero(self) -> bool {
-        self.num == 0
-    }
-
-    #[inline]
-    pub fn to_f64(self) -> f64 {
-        (self.num as f64) / (self.den as f64)
-    }
-
-    /// Exact integer ceiling `ceil(num / den)`.
-    pub fn ceil_i64(self) -> i64 {
-        let q = self.num.div_euclid(self.den);
-        let r = self.num.rem_euclid(self.den);
-        if r == 0 { q } else { q + 1 }
-    }
-
-    /// Exact integer round-half-to-even (`round(Fraction)` in Python) with zero FP rounding error.
-    pub fn round_ties_even_i64(self) -> i64 {
-        let q = self.num.div_euclid(self.den);
-        let r = self.num.rem_euclid(self.den);
-        let twice_r = i128::from(r) * 2;
-        let den = i128::from(self.den);
-        if twice_r < den {
-            q
-        } else if twice_r > den {
-            q + 1
-        } else if q % 2 == 0 {
-            q
-        } else {
-            q + 1
-        }
-    }
-}
-
-impl Ord for Rational {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let lhs = i128::from(self.num) * i128::from(other.den);
-        let rhs = i128::from(other.num) * i128::from(self.den);
-        lhs.cmp(&rhs)
-    }
-}
-
-impl PartialOrd for Rational {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Add for Rational {
-    type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        let num = i128::from(self.num) * i128::from(rhs.den)
-            + i128::from(rhs.num) * i128::from(self.den);
-        if num == 0 {
-            return Self::ZERO;
-        }
-        let den = i128::from(self.den) * i128::from(rhs.den);
-        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
-        Self {
-            num: (num / g) as i64,
-            den: (den / g) as i64,
-        }
-    }
-}
-
-impl Sub for Rational {
-    type Output = Self;
-    fn sub(self, rhs: Self) -> Self {
-        self + Self {
-            num: -rhs.num,
-            den: rhs.den,
-        }
-    }
-}
-
-impl Mul for Rational {
-    type Output = Self;
-    fn mul(self, rhs: Self) -> Self {
-        let num = i128::from(self.num) * i128::from(rhs.num);
-        if num == 0 {
-            return Self::ZERO;
-        }
-        let den = i128::from(self.den) * i128::from(rhs.den);
-        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
-        Self {
-            num: (num / g) as i64,
-            den: (den / g) as i64,
-        }
-    }
-}
-
-impl fmt::Display for Rational {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.den == 1 {
-            write!(f, "{}", self.num)
-        } else {
-            write!(f, "{}/{}", self.num, self.den)
-        }
-    }
-}
-
-impl FromStr for Rational {
-    type Err = MinimaxH3Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        let trimmed = s.trim();
-        if let Some((n_str, d_str)) = trimmed.split_once('/') {
-            let n = n_str
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| refuse_continuation(format!("invalid rational numerator {s:?}")))?;
-            let d = d_str
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| refuse_continuation(format!("invalid rational denominator {s:?}")))?;
-            Self::new(n, d)
-        } else {
-            let n = trimmed
-                .parse::<i64>()
-                .map_err(|_| refuse_continuation(format!("invalid rational integer {s:?}")))?;
-            Ok(Self::from_int(n))
-        }
-    }
 }
 
 // ============================================================================
@@ -422,19 +236,19 @@ impl ContinuationPlan {
 
     /// Where delivered sound ends, in exact ticks.
     pub fn sound_end(&self) -> Rational {
-        let picture = Rational::TICKS_PER_FRAME * Rational::from_int(i64::from(self.delivery_end()));
+        let picture = H3_TICKS_PER_FRAME * Rational::from_int(i64::from(self.delivery_end()));
         if !self.successor.audio {
             return picture;
         }
         let cap = i64::from(audio_ticks(self.sample_frames()));
-        Rational::from_int(cap.min(picture.ceil_i64()))
+        Rational::from_int(cap.min(picture.ceil()))
     }
 
     /// Exact offset where the carried second of sound ends past the picture join:
     /// `sound_end - (5/3) * delivery_end ∈ [-1/3, +1/3]` ticks.
     pub fn exit_offset(&self) -> Rational {
         self.sound_end()
-            - Rational::TICKS_PER_FRAME * Rational::from_int(i64::from(self.delivery_end()))
+            - H3_TICKS_PER_FRAME * Rational::from_int(i64::from(self.delivery_end()))
     }
 
     /// Delivered audio sample slice `[start_sample, end_sample)` at `sample_rate` (default 32 kHz -> 800 samples/tick).
@@ -444,7 +258,7 @@ impl ContinuationPlan {
         } else {
             Rational::ZERO
         };
-        let start = Rational::TICKS_PER_FRAME * Rational::from_int(i64::from(self.prefix_frames()))
+        let start = H3_TICKS_PER_FRAME * Rational::from_int(i64::from(self.prefix_frames()))
             + entry_adj;
         let end = self.sound_end();
         if start < Rational::ZERO {
@@ -453,8 +267,8 @@ impl ContinuationPlan {
             ));
         }
         let per_tick = Rational::new(i64::from(sample_rate), i64::from(AUDIO_TICKS_PER_S))?;
-        let s_idx = (start * per_tick).round_ties_even_i64();
-        let e_idx = (end * per_tick).round_ties_even_i64();
+        let s_idx = (start * per_tick).round_ties_to_even();
+        let e_idx = (end * per_tick).round_ties_to_even();
         Ok((s_idx as usize, e_idx as usize))
     }
 }
@@ -630,8 +444,8 @@ impl AVContext {
         }
         let third = Rational::new(1, 3)?;
         let neg_third = Rational::new(-1, 3)?;
-        if self.audio_offset.den <= 0
-            || 3 % self.audio_offset.den != 0
+        if self.audio_offset.den() <= 0
+            || 3 % self.audio_offset.den() != 0
             || self.audio_offset < neg_third
             || self.audio_offset > third
             || (self.audio.is_none() && !self.audio_offset.is_zero())
@@ -934,12 +748,12 @@ pub fn export_context(
             ));
         }
         let sound_end = plan.sound_end();
-        if sound_end.den != 1 {
+        if sound_end.den() != 1 {
             return Err(refuse_continuation(
                 "carried audio sound_end must land on an integer tick",
             ));
         }
-        let end = sound_end.num as usize;
+        let end = sound_end.num() as usize;
         if end < AUDIO_TICKS || end > want_ticks {
             return Err(refuse_continuation(
                 "carried audio window out of sampled range",
@@ -1065,7 +879,7 @@ pub fn align_context_rows(
         }
         let rows_start = sounds - later - count;
         let rows_end = sounds - later;
-        let ticks = Rational::TICKS_PER_FRAME
+        let ticks = H3_TICKS_PER_FRAME
             * Rational::from_int(i64::from(context.carry().head_frames()))
             + context.audio_offset
             - Rational::from_int(AUDIO_TICKS as i64);
@@ -1085,7 +899,7 @@ pub fn align_context_rows(
             ));
         }
         let rows_start = sounds - later;
-        let ticks = Rational::TICKS_PER_FRAME
+        let ticks = H3_TICKS_PER_FRAME
             * Rational::from_int(i64::from(sample_frames) - i64::from(suf.carry().frames))
             + suf.audio_offset;
         let first_t = plan.position_ids[plan.audio_indices[rows_start]][0];
@@ -1361,129 +1175,12 @@ impl RetakePlan {
     }
 }
 
-/// Measure one RGB8 `(height, width, 3)` frame: 64px block-mean thumbnail in `[0, 1]` and
-/// 3×16-bin normalized RGB color histogram (`retake.py::_measures`).
-fn measure_frame(rgb: &[u8], height: usize, width: usize) -> (Vec<f64>, [f64; 48]) {
-    let factor = (height.max(width) / SHOT_THUMB_SIDE).max(1);
-    let bh = height / factor;
-    let bw = width / factor;
-    let mut small = vec![0.0_f64; bh * bw * 3];
-    let inv_area = 1.0 / ((factor * factor) as f64 * 255.0);
-    for by in 0..bh {
-        for bx in 0..bw {
-            let mut acc = [0u64; 3];
-            for dy in 0..factor {
-                let y = by * factor + dy;
-                let row_off = (y * width + bx * factor) * 3;
-                for dx in 0..factor {
-                    let p = row_off + dx * 3;
-                    acc[0] += u64::from(rgb[p]);
-                    acc[1] += u64::from(rgb[p + 1]);
-                    acc[2] += u64::from(rgb[p + 2]);
-                }
-            }
-            let dst = (by * bw + bx) * 3;
-            small[dst] = (acc[0] as f64) * inv_area;
-            small[dst + 1] = (acc[1] as f64) * inv_area;
-            small[dst + 2] = (acc[2] as f64) * inv_area;
-        }
-    }
-
-    let mut counts = [0u64; 48];
-    let n_pix = height * width;
-    for i in 0..n_pix {
-        let p = i * 3;
-        counts[(rgb[p] >> 4) as usize] += 1;
-        counts[16 + (rgb[p + 1] >> 4) as usize] += 1;
-        counts[32 + (rgb[p + 2] >> 4) as usize] += 1;
-    }
-    let total = (n_pix * 3) as f64;
-    let mut hist = [0.0_f64; 48];
-    if total > 0.0 {
-        for (h_out, &c) in hist.iter_mut().zip(counts.iter()) {
-            *h_out = (c as f64) / total;
-        }
-    }
-    (small, hist)
-}
-
-fn median_f64(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    if n == 0 {
-        0.0
-    } else if n % 2 == 1 {
-        sorted[n / 2]
-    } else {
-        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
-    }
-}
-
 /// Detect shot-change frame indices (`retake.py::shot_changes`):
 /// 64px MAD `>= max(0.08, 4 * median)` AND 16-bin RGB histogram TV `>= max(0.10, 4 * median)`,
 /// isolated from neighboring motion and holding across `FLASH = 4` frames on both sides.
 pub fn detect_shot_changes(frames: &[&[u8]], height: usize, width: usize) -> Result<Vec<usize>> {
-    if frames.len() < 3 {
-        return Ok(Vec::new());
-    }
-    let expected = height * width * 3;
-    for (idx, f) in frames.iter().enumerate() {
-        if f.len() != expected {
-            return Err(refuse_continuation(format!(
-                "frame {idx} byte length ({}) != {}x{}x3 ({expected})",
-                f.len(),
-                height,
-                width
-            )));
-        }
-    }
-
-    let measured: Vec<(Vec<f64>, [f64; 48])> = frames
-        .iter()
-        .map(|f| measure_frame(f, height, width))
-        .collect();
-
-    let picture = |a: usize, b: usize| -> f64 {
-        let sa = &measured[a].0;
-        let sb = &measured[b].0;
-        let sum: f64 = sa.iter().zip(sb.iter()).map(|(x, y)| (y - x).abs()).sum();
-        sum / (sa.len().max(1) as f64)
-    };
-    let colour = |a: usize, b: usize| -> f64 {
-        let ha = &measured[a].1;
-        let hb = &measured[b].1;
-        0.5 * ha
-            .iter()
-            .zip(hb.iter())
-            .map(|(x, y)| (y - x).abs())
-            .sum::<f64>()
-    };
-
-    let last = measured.len() - 1;
-    let moved: Vec<f64> = (0..last).map(|i| picture(i, i + 1)).collect();
-    let colour_moved: Vec<f64> = (0..last).map(|i| colour(i, i + 1)).collect();
-    let least_pic = SHOT_PICTURE_MAD.max(SHOT_OUTLIER_MULT * median_f64(&moved));
-    let least_col = SHOT_COLOUR_TV.max(SHOT_OUTLIER_MULT * median_f64(&colour_moved));
-    let changed = |a: usize, b: usize| picture(a, b) >= least_pic && colour(a, b) >= least_col;
-
-    let mut cuts = Vec::new();
-    for i in 0..last {
-        if !changed(i, i + 1) {
-            continue;
-        }
-        let left_ok = i == 0 || moved[i - 1] < least_pic;
-        let right_ok = i + 1 >= last || moved[i + 1] < least_pic;
-        if !left_ok || !right_ok {
-            continue;
-        }
-        let pre = i.saturating_sub(RETAKE_FLASH_FRAMES);
-        let post = (i + 1 + RETAKE_FLASH_FRAMES).min(last);
-        if changed(pre, i + 1) && changed(i, post) {
-            cuts.push(i + 1);
-        }
-    }
-    Ok(cuts)
+    strassen_media::mux::detect_shot_cuts(frames, width as u32, height as u32)
+        .map_err(|e| refuse_continuation(e.to_string()))
 }
 
 /// Default audio sample rate re-export helper for continuation audio slicing (`32_000` Hz).

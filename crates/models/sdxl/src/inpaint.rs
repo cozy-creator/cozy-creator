@@ -11,25 +11,23 @@
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::v1::tensor::{DType, Layout, Tensor};
+pub use strassen_media::mask::{
+    DEFAULT_INPAINT_BOX_BLUR_PASSES as SDXL_INPAINT_BOX_BLUR_PASSES,
+    DEFAULT_INPAINT_FADE_PX as SDXL_INPAINT_DEFAULT_FADE_PX,
+    DEFAULT_INPAINT_GROW_PX as SDXL_INPAINT_DEFAULT_GROW_PX,
+    MAX_BLUR_SIGMA as SDXL_INPAINT_MAX_BLUR_SIGMA, MaskBlurKernel,
+};
+pub use strassen_media::resize::CropRegion as InpaintCropRegion;
 
 use crate::scheduler::DpmSolverMultistepScheduler;
 use crate::{Result, SDXL_LATENT_SCALE, SdxlConfig, SdxlError};
 
-/// Default mask grow radius in pixels matching `packages/sdxl` (`_GROW = 16`).
-pub const SDXL_INPAINT_DEFAULT_GROW_PX: usize = 16;
-/// Default box-blur fade radius in pixels matching `packages/sdxl` (`_FADE = 8`).
-pub const SDXL_INPAINT_DEFAULT_FADE_PX: usize = 8;
-/// Number of separable box-blur passes matching `packages/sdxl` (`for _ in range(3)`).
-pub const SDXL_INPAINT_BOX_BLUR_PASSES: usize = 3;
 /// Standard SDXL 4-channel UNet input channels (masked latent blend + pixel composite).
 pub const SDXL_INPAINT_UNET_4CH: u64 = 4;
 /// Dedicated SDXL 9-channel inpainting UNet input channels (`4 latent + 1 mask + 4 masked_image`).
 pub const SDXL_INPAINT_UNET_9CH: u64 = 9;
 /// Expected SDXL UNet output latent channels.
 pub const SDXL_INPAINT_UNET_OUT_CH: u64 = 4;
-/// Upper bound on inpaint blur strength / Gaussian `sigma` in pixels (prevents kernel overflow/OOM
-/// on adversarial deserialized configs while comfortably covering up to 16K images).
-pub const SDXL_INPAINT_MAX_BLUR_SIGMA: f32 = 4096.0;
 
 /// Supported SDXL inpainting UNet channel modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -43,17 +41,6 @@ pub enum SdxlInpaintUnetMode {
     /// `concat([scaled_latents(4), latent_mask(1), masked_image_latents(4)])` along channel
     /// dim `1`, plus final pixel-space feathered composite.
     Dedicated9Ch,
-}
-
-/// Mask feathering blur kernel selection.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum MaskBlurKernel {
-    /// `passes` iterations of separable 1D box blur with half-width `radius` and
-    /// `count_include_pad = false` (matching `packages/sdxl`'s `_feathered`: 3 passes of radius 8).
-    BoxPasses { radius: usize, passes: usize },
-    /// Separable 1D Gaussian blur with standard deviation `sigma` (truncated at `ceil(3 * sigma)`).
-    Gaussian { sigma: f32 },
 }
 
 /// Complete configuration for SDXL inpaint mask feathering and optional crop/restore.
@@ -153,15 +140,6 @@ impl SdxlInpaintConfig {
     }
 }
 
-/// Axis-aligned pixel bounding box returned by [`compute_padding_mask_crop`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InpaintCropRegion {
-    pub x: usize,
-    pub y: usize,
-    pub width: usize,
-    pub height: usize,
-}
-
 /// Prepared pixel-space and latent-space feathered inpaint masks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedInpaintMasks {
@@ -202,80 +180,17 @@ pub fn validate_inpaint_unet_config(cfg: &SdxlConfig) -> Result<SdxlInpaintUnetM
     validate_inpaint_unet_channels(cfg.in_channels, cfg.out_channels)
 }
 
-fn validate_mask_slice(mask: &[f32], width: usize, height: usize, label: &str) -> Result<usize> {
-    if width == 0 || height == 0 {
-        return Err(SdxlError::Config(format!(
-            "{label} dimensions must be non-zero, got {width}x{height}"
-        )));
-    }
-    let plane = width
-        .checked_mul(height)
-        .ok_or_else(|| SdxlError::Config(format!("{label} dimensions overflow")))?;
-    if mask.len() != plane {
-        return Err(SdxlError::Config(format!(
-            "{label} length {} != expected {} ({width}x{height})",
-            mask.len(),
-            plane
-        )));
-    }
-    for (idx, &v) in mask.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(SdxlError::Config(format!(
-                "{label}[{idx}] is non-finite ({v})"
-            )));
-        }
-    }
-    Ok(plane)
-}
-
 /// Dilate a `[height * width]` mask by `grow_px` pixels using separable 1D horizontal then
-/// vertical max-pooling (matching `F.max_pool2d` with kernel `(1, 2*g+1)` and `(2*g+1, 1)`).
+/// vertical max-pooling.
 pub fn dilate_mask_separable_f32(
     mask: &[f32],
     width: usize,
     height: usize,
     grow_px: usize,
 ) -> Result<Vec<f32>> {
-    let plane = validate_mask_slice(mask, width, height, "inpaint mask")?;
-    let clamped: Vec<f32> = mask.iter().map(|&v| v.clamp(0.0, 1.0)).collect();
-    if grow_px == 0 {
-        return Ok(clamped);
-    }
-
-    let mut horiz = vec![0.0_f32; plane];
-    for y in 0..height {
-        let row_off = y * width;
-        for x in 0..width {
-            let lo = x.saturating_sub(grow_px);
-            let hi = x.saturating_add(grow_px).min(width - 1);
-            let mut m = 0.0_f32;
-            for xi in lo..=hi {
-                let v = clamped[row_off + xi];
-                if v > m {
-                    m = v;
-                }
-            }
-            horiz[row_off + x] = m;
-        }
-    }
-
-    let mut out = vec![0.0_f32; plane];
-    for y in 0..height {
-        let lo = y.saturating_sub(grow_px);
-        let hi = y.saturating_add(grow_px).min(height - 1);
-        let dst_off = y * width;
-        for x in 0..width {
-            let mut m = 0.0_f32;
-            for yi in lo..=hi {
-                let v = horiz[yi * width + x];
-                if v > m {
-                    m = v;
-                }
-            }
-            out[dst_off + x] = m;
-        }
-    }
-    Ok(out)
+    Ok(strassen_media::mask::dilate_mask_separable_f32(
+        mask, width, height, grow_px,
+    )?)
 }
 
 /// Smooth a `[height * width]` mask with `passes` iterations of separable 1D box blur of
@@ -287,45 +202,9 @@ pub fn box_blur_mask_separable_f32(
     radius: usize,
     passes: usize,
 ) -> Result<Vec<f32>> {
-    let plane = validate_mask_slice(mask, width, height, "inpaint mask")?;
-    let mut cur: Vec<f32> = mask.iter().map(|&v| v.clamp(0.0, 1.0)).collect();
-    if radius == 0 || passes == 0 {
-        return Ok(cur);
-    }
-
-    let mut tmp = vec![0.0_f32; plane];
-    let mut prefix = vec![0.0_f64; width.max(height) + 1];
-
-    for _ in 0..passes {
-        // Horizontal pass (`count_include_pad = false`)
-        for y in 0..height {
-            let row = y * width;
-            prefix[0] = 0.0;
-            for x in 0..width {
-                prefix[x + 1] = prefix[x] + f64::from(cur[row + x]);
-            }
-            for x in 0..width {
-                let lo = x.saturating_sub(radius);
-                let hi = x.saturating_add(radius).min(width - 1);
-                let count = (hi - lo + 1) as f64;
-                tmp[row + x] = ((prefix[hi + 1] - prefix[lo]) / count).clamp(0.0, 1.0) as f32;
-            }
-        }
-        // Vertical pass (`count_include_pad = false`)
-        for x in 0..width {
-            prefix[0] = 0.0;
-            for y in 0..height {
-                prefix[y + 1] = prefix[y] + f64::from(tmp[y * width + x]);
-            }
-            for y in 0..height {
-                let lo = y.saturating_sub(radius);
-                let hi = y.saturating_add(radius).min(height - 1);
-                let count = (hi - lo + 1) as f64;
-                cur[y * width + x] = ((prefix[hi + 1] - prefix[lo]) / count).clamp(0.0, 1.0) as f32;
-            }
-        }
-    }
-    Ok(cur)
+    Ok(strassen_media::mask::box_blur_mask_separable_f32(
+        mask, width, height, radius, passes,
+    )?)
 }
 
 /// Smooth a `[height * width]` mask with a separable 1D Gaussian kernel (`sigma > 0`, truncated
@@ -336,72 +215,13 @@ pub fn gaussian_blur_mask_separable_f32(
     height: usize,
     sigma: f32,
 ) -> Result<Vec<f32>> {
-    let plane = validate_mask_slice(mask, width, height, "inpaint mask")?;
-    if !sigma.is_finite() || sigma < 0.0 || sigma > SDXL_INPAINT_MAX_BLUR_SIGMA {
-        return Err(SdxlError::Config(format!(
-            "Gaussian mask blur sigma must be finite and in 0.0..={SDXL_INPAINT_MAX_BLUR_SIGMA}, got {sigma}"
-        )));
-    }
-    let clamped: Vec<f32> = mask.iter().map(|&v| v.clamp(0.0, 1.0)).collect();
-    if sigma == 0.0 {
-        return Ok(clamped);
-    }
-
-    let sigma_f64 = f64::from(sigma);
-    let radius = (3.0 * sigma_f64).ceil().max(1.0) as usize;
-    let kernel_len = radius
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(1))
-        .ok_or_else(|| SdxlError::Config("Gaussian mask blur kernel size overflow".into()))?;
-    let inv_two_sigma2 = 1.0 / (2.0 * sigma_f64 * sigma_f64);
-    let mut kernel = Vec::with_capacity(kernel_len);
-    let mut sum = 0.0_f64;
-    for d in -(radius as isize)..=(radius as isize) {
-        let w = (-(d as f64 * d as f64) * inv_two_sigma2).exp();
-        kernel.push(w);
-        sum += w;
-    }
-    for w in &mut kernel {
-        *w /= sum;
-    }
-
-    let mut horiz = vec![0.0_f32; plane];
-    let w_max = (width - 1) as isize;
-    for y in 0..height {
-        let row = y * width;
-        for x in 0..width {
-            let mut acc = 0.0_f64;
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let dx = ki as isize - radius as isize;
-                let xi = (x as isize + dx).clamp(0, w_max) as usize;
-                acc += f64::from(clamped[row + xi]) * kw;
-            }
-            horiz[row + x] = acc.clamp(0.0, 1.0) as f32;
-        }
-    }
-
-    let mut out = vec![0.0_f32; plane];
-    let h_max = (height - 1) as isize;
-    for y in 0..height {
-        let dst_row = y * width;
-        for x in 0..width {
-            let mut acc = 0.0_f64;
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let dy = ki as isize - radius as isize;
-                let yi = (y as isize + dy).clamp(0, h_max) as usize;
-                acc += f64::from(horiz[yi * width + x]) * kw;
-            }
-            out[dst_row + x] = acc.clamp(0.0, 1.0) as f32;
-        }
-    }
-    Ok(out)
+    Ok(strassen_media::mask::gaussian_blur_mask_separable_f32(
+        mask, width, height, sigma,
+    )?)
 }
 
 /// Feather a pixel-space inpaint mask `[height * width]` in `[0.0, 1.0]` (`1.0` = redraw,
 /// `0.0` = keep) according to [`SdxlInpaintConfig`].
-///
-/// With [`SdxlInpaintConfig::sdxl_default()`], this matches `packages/sdxl::_feathered`
-/// (`grow = 16`, 3-pass separable box blur of radius `8`, `max(mask, soft)`).
 pub fn feather_inpaint_mask_f32(
     mask: &[f32],
     width: usize,
@@ -409,37 +229,18 @@ pub fn feather_inpaint_mask_f32(
     cfg: &SdxlInpaintConfig,
 ) -> Result<Vec<f32>> {
     cfg.validate()?;
-    let _ = validate_mask_slice(mask, width, height, "inpaint mask")?;
-
-    let grown = dilate_mask_separable_f32(mask, width, height, cfg.grow_px)?;
-    let soft = if cfg.mask_blur == 0.0 {
-        grown
-    } else {
-        match cfg.kernel {
-            MaskBlurKernel::BoxPasses { radius, passes } => {
-                let effective_radius = if radius == 0 {
-                    cfg.mask_blur.round() as usize
-                } else {
-                    radius
-                };
-                box_blur_mask_separable_f32(&grown, width, height, effective_radius, passes)?
-            }
-            MaskBlurKernel::Gaussian { sigma } => {
-                let effective_sigma = if sigma == 0.0 { cfg.mask_blur } else { sigma };
-                gaussian_blur_mask_separable_f32(&grown, width, height, effective_sigma)?
-            }
-        }
+    let feather_cfg = strassen_media::mask::InpaintFeatherConfig {
+        grow_px: cfg.grow_px,
+        mask_blur: cfg.mask_blur,
+        kernel: cfg.kernel,
+        preserve_original_mask: cfg.preserve_original_mask,
     };
-
-    if cfg.preserve_original_mask {
-        Ok(mask
-            .iter()
-            .zip(soft.iter())
-            .map(|(&raw, &s)| raw.clamp(0.0, 1.0).max(s).clamp(0.0, 1.0))
-            .collect())
-    } else {
-        Ok(soft)
-    }
+    Ok(strassen_media::mask::feather_inpaint_mask_f32(
+        mask,
+        width,
+        height,
+        &feather_cfg,
+    )?)
 }
 
 /// Area-downsample a `[src_h * src_w]` mask to `[dst_h * dst_w]` (matching PyTorch
@@ -451,75 +252,14 @@ pub fn downsample_mask_area_f32(
     dst_w: usize,
     dst_h: usize,
 ) -> Result<Vec<f32>> {
-    let _ = validate_mask_slice(mask, src_w, src_h, "source mask")?;
-    if dst_w == 0 || dst_h == 0 {
-        return Err(SdxlError::Config(format!(
-            "target latent mask dimensions must be non-zero, got {dst_w}x{dst_h}"
-        )));
-    }
-    let dst_plane = dst_w
-        .checked_mul(dst_h)
-        .ok_or_else(|| SdxlError::Config("target latent mask dimensions overflow".into()))?;
-
-    let mut out = vec![0.0_f32; dst_plane];
-    if src_w.is_multiple_of(dst_w) && src_h.is_multiple_of(dst_h) {
-        let sx = src_w / dst_w;
-        let sy = src_h / dst_h;
-        let inv = 1.0 / ((sx * sy) as f64);
-        for oy in 0..dst_h {
-            for ox in 0..dst_w {
-                let mut sum = 0.0_f64;
-                for dy in 0..sy {
-                    let row = (oy * sy + dy) * src_w + ox * sx;
-                    for dx in 0..sx {
-                        sum += f64::from(mask[row + dx].clamp(0.0, 1.0));
-                    }
-                }
-                out[oy * dst_w + ox] = (sum * inv).clamp(0.0, 1.0) as f32;
-            }
-        }
-        return Ok(out);
-    }
-
-    let scale_y = (src_h as f64) / (dst_h as f64);
-    let scale_x = (src_w as f64) / (dst_w as f64);
-    for oy in 0..dst_h {
-        let y0 = (oy as f64) * scale_y;
-        let y1 = ((oy + 1) as f64) * scale_y;
-        let iy0 = (y0.floor() as usize).min(src_h - 1);
-        let iy1 = (y1.ceil() as usize).min(src_h);
-        for ox in 0..dst_w {
-            let x0 = (ox as f64) * scale_x;
-            let x1 = ((ox + 1) as f64) * scale_x;
-            let ix0 = (x0.floor() as usize).min(src_w - 1);
-            let ix1 = (x1.ceil() as usize).min(src_w);
-            let mut sum = 0.0_f64;
-            let mut weight = 0.0_f64;
-            for iy in iy0..iy1 {
-                let wy = (y1.min((iy + 1) as f64) - y0.max(iy as f64)).max(0.0);
-                let row = iy * src_w;
-                for ix in ix0..ix1 {
-                    let wx = (x1.min((ix + 1) as f64) - x0.max(ix as f64)).max(0.0);
-                    let w = wy * wx;
-                    sum += f64::from(mask[row + ix].clamp(0.0, 1.0)) * w;
-                    weight += w;
-                }
-            }
-            out[oy * dst_w + ox] = if weight > 0.0 {
-                (sum / weight).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-        }
-    }
-    Ok(out)
+    Ok(strassen_media::mask::downsample_mask_area_f32(
+        mask, src_w, src_h, dst_w, dst_h,
+    )?)
 }
 
 /// Compute a Diffusers-style `padding_mask_crop` bounding box around active (`> 0.0`) mask
 /// pixels, expanded by `padding` pixels on all sides, clamped to `(width, height)`, and
 /// optionally snapped outward to a multiple of `align_multiple` (`>= 1`).
-///
-/// Returns `Ok(None)` if the mask is completely empty (all zeros).
 pub fn compute_padding_mask_crop(
     mask: &[f32],
     width: usize,
@@ -527,56 +267,13 @@ pub fn compute_padding_mask_crop(
     padding: usize,
     align_multiple: usize,
 ) -> Result<Option<InpaintCropRegion>> {
-    let _ = validate_mask_slice(mask, width, height, "crop mask")?;
-    let align = align_multiple.max(1);
-
-    let mut min_x = width;
-    let mut min_y = height;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-    let mut any = false;
-    for y in 0..height {
-        let row = y * width;
-        for x in 0..width {
-            if mask[row + x] > 0.0 {
-                any = true;
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x + 1);
-                max_y = max_y.max(y + 1);
-            }
-        }
-    }
-    if !any {
-        return Ok(None);
-    }
-
-    let mut x1 = min_x.saturating_sub(padding);
-    let mut y1 = min_y.saturating_sub(padding);
-    let mut x2 = max_x.saturating_add(padding).min(width);
-    let mut y2 = max_y.saturating_add(padding).min(height);
-
-    if align > 1 {
-        let mut cw = (x2 - x1).div_ceil(align).saturating_mul(align);
-        let mut ch = (y2 - y1).div_ceil(align).saturating_mul(align);
-        cw = cw.min(width);
-        ch = ch.min(height);
-        if x1 + cw > width {
-            x1 = width - cw;
-        }
-        if y1 + ch > height {
-            y1 = height - ch;
-        }
-        x2 = x1 + cw;
-        y2 = y1 + ch;
-    }
-
-    Ok(Some(InpaintCropRegion {
-        x: x1,
-        y: y1,
-        width: x2 - x1,
-        height: y2 - y1,
-    }))
+    Ok(strassen_media::mask::compute_padding_mask_crop(
+        mask,
+        width,
+        height,
+        padding,
+        align_multiple,
+    )?)
 }
 
 /// Crop an interleaved 8-bit RGB image `[height * width * 3]` to `region`.
@@ -586,33 +283,9 @@ pub fn crop_rgb_u8(
     height: usize,
     region: InpaintCropRegion,
 ) -> Result<Vec<u8>> {
-    let expected = width
-        .checked_mul(height)
-        .and_then(|p| p.checked_mul(3))
-        .ok_or_else(|| SdxlError::Config("RGB crop dimensions overflow".into()))?;
-    if rgb.len() != expected {
-        return Err(SdxlError::Config(format!(
-            "RGB buffer length {} != expected {} ({width}x{height}x3)",
-            rgb.len(),
-            expected
-        )));
-    }
-    if region.width == 0
-        || region.height == 0
-        || region.x.saturating_add(region.width) > width
-        || region.y.saturating_add(region.height) > height
-    {
-        return Err(SdxlError::Config(format!(
-            "crop region {region:?} out of bounds for {width}x{height}"
-        )));
-    }
-    let mut out = Vec::with_capacity(region.width * region.height * 3);
-    for dy in 0..region.height {
-        let src_start = ((region.y + dy) * width + region.x) * 3;
-        let src_end = src_start + region.width * 3;
-        out.extend_from_slice(&rgb[src_start..src_end]);
-    }
-    Ok(out)
+    Ok(strassen_media::resize::crop_rgb_u8(
+        rgb, width, height, region,
+    )?)
 }
 
 /// Paste a cropped RGB patch `[region.height * region.width * 3]` back into a copy of `base_rgb`
@@ -624,47 +297,9 @@ pub fn restore_rgb_u8(
     patch_rgb: &[u8],
     region: InpaintCropRegion,
 ) -> Result<Vec<u8>> {
-    let expected_base = width
-        .checked_mul(height)
-        .and_then(|p| p.checked_mul(3))
-        .ok_or_else(|| SdxlError::Config("RGB restore base dimensions overflow".into()))?;
-    let expected_patch = region
-        .width
-        .checked_mul(region.height)
-        .and_then(|p| p.checked_mul(3))
-        .ok_or_else(|| SdxlError::Config("RGB restore patch dimensions overflow".into()))?;
-    if base_rgb.len() != expected_base {
-        return Err(SdxlError::Config(format!(
-            "base RGB length {} != expected {}",
-            base_rgb.len(),
-            expected_base
-        )));
-    }
-    if patch_rgb.len() != expected_patch {
-        return Err(SdxlError::Config(format!(
-            "patch RGB length {} != expected {}",
-            patch_rgb.len(),
-            expected_patch
-        )));
-    }
-    if region.width == 0
-        || region.height == 0
-        || region.x.saturating_add(region.width) > width
-        || region.y.saturating_add(region.height) > height
-    {
-        return Err(SdxlError::Config(format!(
-            "restore region {region:?} out of bounds for {width}x{height}"
-        )));
-    }
-
-    let mut out = base_rgb.to_vec();
-    for dy in 0..region.height {
-        let dst_start = ((region.y + dy) * width + region.x) * 3;
-        let src_start = dy * region.width * 3;
-        out[dst_start..dst_start + region.width * 3]
-            .copy_from_slice(&patch_rgb[src_start..src_start + region.width * 3]);
-    }
-    Ok(out)
+    Ok(strassen_media::resize::restore_rgb_u8(
+        base_rgb, width, height, patch_rgb, region,
+    )?)
 }
 
 /// Feather `raw_mask` (`[height * width]`, `1.0` = redraw, `0.0` = keep) and area-downsample it
@@ -702,10 +337,6 @@ pub fn prepare_inpaint_masks(
 
 /// Apply per-step SDXL masked latent blending in place:
 /// `latents[c, y, x] = mask[y, x] * latents[c, y, x] + (1 - mask[y, x]) * reference_latents[c, y, x]`.
-///
-/// Here `mask = 1.0` keeps the denoised/generated latent (redraw area) and `mask = 0.0` restores
-/// `reference_latents` (typically the clean initial latents noised to the next step's sigma, or
-/// unnoised clean latents on the final step).
 pub fn blend_inpaint_latents_f32(
     latents: &mut [f32],
     reference_latents: &[f32],
@@ -714,26 +345,14 @@ pub fn blend_inpaint_latents_f32(
     lat_h: usize,
     lat_w: usize,
 ) -> Result<()> {
-    let hw = validate_mask_slice(latent_mask, lat_w, lat_h, "latent mask")?;
-    let total = channels
-        .checked_mul(hw)
-        .ok_or_else(|| SdxlError::Config("latent blend dimensions overflow".into()))?;
-    if channels == 0 || latents.len() != total || reference_latents.len() != total {
-        return Err(SdxlError::Config(format!(
-            "latent blend shape mismatch: expected {total} elements ({channels}x{lat_h}x{lat_w}), \
-             got latents={} reference={}",
-            latents.len(),
-            reference_latents.len()
-        )));
-    }
-    for c in 0..channels {
-        let base = c * hw;
-        for p in 0..hw {
-            let m = latent_mask[p].clamp(0.0, 1.0);
-            latents[base + p] = m * latents[base + p] + (1.0 - m) * reference_latents[base + p];
-        }
-    }
-    Ok(())
+    Ok(strassen_media::mask::blend_inpaint_latents_f32(
+        latents,
+        reference_latents,
+        latent_mask,
+        channels,
+        lat_h,
+        lat_w,
+    )?)
 }
 
 /// Apply exact `packages/sdxl` DPM++ 2M Karras inpaint masked latent blending after step `step_idx`:
@@ -848,8 +467,7 @@ pub fn blend_inpaint_latents_tensor(
 }
 
 /// Final pixel-space feathered composite in planar CHW `f32` (`[3, H, W]`):
-/// `out = mask * gen_chw + (1 - mask) * orig_chw` (matching `packages/sdxl` lines 834-836 so
-/// unmasked pixels suffer zero VAE round-trip degradation).
+/// `out = mask * gen_chw + (1 - mask) * orig_chw`.
 pub fn composite_inpaint_chw_f32(
     gen_chw: &[f32],
     orig_chw: &[f32],
@@ -857,26 +475,9 @@ pub fn composite_inpaint_chw_f32(
     width: usize,
     height: usize,
 ) -> Result<Vec<f32>> {
-    let plane = validate_mask_slice(mask, width, height, "composite mask")?;
-    let expected = plane
-        .checked_mul(3)
-        .ok_or_else(|| SdxlError::Config("composite CHW dimensions overflow".into()))?;
-    if gen_chw.len() != expected || orig_chw.len() != expected {
-        return Err(SdxlError::Config(format!(
-            "composite CHW length mismatch: expected {expected} (3x{height}x{width}), got gen={} orig={}",
-            gen_chw.len(),
-            orig_chw.len()
-        )));
-    }
-    let mut out = vec![0.0_f32; expected];
-    for c in 0..3 {
-        let base = c * plane;
-        for p in 0..plane {
-            let m = mask[p].clamp(0.0, 1.0);
-            out[base + p] = m * gen_chw[base + p] + (1.0 - m) * orig_chw[base + p];
-        }
-    }
-    Ok(out)
+    Ok(strassen_media::mask::composite_inpaint_chw_f32(
+        gen_chw, orig_chw, mask, width, height,
+    )?)
 }
 
 /// Final pixel-space feathered composite on interleaved 8-bit RGB images (`[H, W, 3]`):
@@ -888,28 +489,9 @@ pub fn composite_inpaint_rgb_u8(
     width: usize,
     height: usize,
 ) -> Result<Vec<u8>> {
-    let plane = validate_mask_slice(mask, width, height, "composite mask")?;
-    let expected = plane
-        .checked_mul(3)
-        .ok_or_else(|| SdxlError::Config("composite RGB dimensions overflow".into()))?;
-    if gen_rgb.len() != expected || orig_rgb.len() != expected {
-        return Err(SdxlError::Config(format!(
-            "composite RGB length mismatch: expected {expected} ({width}x{height}x3), got gen={} orig={}",
-            gen_rgb.len(),
-            orig_rgb.len()
-        )));
-    }
-    let mut out = vec![0u8; expected];
-    for (p, &mask_val) in mask.iter().enumerate().take(plane) {
-        let m = mask_val.clamp(0.0, 1.0);
-        let keep = 1.0 - m;
-        let base = p * 3;
-        for c in 0..3 {
-            let v = m * f32::from(gen_rgb[base + c]) + keep * f32::from(orig_rgb[base + c]);
-            out[base + c] = v.round().clamp(0.0, 255.0) as u8;
-        }
-    }
-    Ok(out)
+    Ok(strassen_media::mask::composite_inpaint_rgb_u8(
+        gen_rgb, orig_rgb, mask, width, height,
+    )?)
 }
 
 /// Pack a dedicated 9-channel SDXL inpainting UNet input (`[batch, 9, lat_h, lat_w]` NCHW):
@@ -929,7 +511,25 @@ pub fn build_inpaint_9ch_unet_input_f32(
     if batch == 0 {
         return Err(SdxlError::Config("9-ch inpaint batch must be >= 1".into()));
     }
-    let hw = validate_mask_slice(latent_mask, lat_w, lat_h, "9-ch latent mask")?;
+    if lat_w == 0 || lat_h == 0 {
+        return Err(SdxlError::Config(format!(
+            "9-ch latent mask dimensions must be non-zero, got {lat_w}x{lat_h}"
+        )));
+    }
+    let hw = lat_w
+        .checked_mul(lat_h)
+        .ok_or_else(|| SdxlError::Config("9-ch latent mask dimensions overflow".into()))?;
+    if latent_mask.len() != hw {
+        return Err(SdxlError::Config(format!(
+            "9-ch latent mask length {} != expected {hw} ({lat_w}x{lat_h})",
+            latent_mask.len()
+        )));
+    }
+    if let Some((idx, &v)) = latent_mask.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(SdxlError::Config(format!(
+            "9-ch latent mask[{idx}] is non-finite ({v})"
+        )));
+    }
     let single_4ch = 4usize
         .checked_mul(hw)
         .ok_or_else(|| SdxlError::Config("9-ch latent plane overflow".into()))?;

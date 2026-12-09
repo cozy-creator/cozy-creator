@@ -414,23 +414,7 @@ impl VaeTileConfig {
 /// refuses any `NaN` or `±Inf` value loudly with an explicit error BEFORE uint8 quantization
 /// (which would silently mask non-finite pixels as `0`).
 pub fn check_finite_rgb(pixels: &[f32]) -> Result<()> {
-    let mut non_finite_count = 0usize;
-    let mut first_bad: Option<(usize, f32)> = None;
-    for (idx, &v) in pixels.iter().enumerate() {
-        if !v.is_finite() {
-            if first_bad.is_none() {
-                first_bad = Some((idx, v));
-            }
-            non_finite_count += 1;
-        }
-    }
-    if let Some((first_idx, first_val)) = first_bad {
-        return Err(SdxlError::Cuda(format!(
-            "VAE output integrity failure: decoded RGB contains {non_finite_count}/{} non-finite values (first at index {first_idx}: {first_val})",
-            pixels.len()
-        )));
-    }
-    Ok(())
+    Ok(strassen_media::image::check_finite_rgb(pixels)?)
 }
 
 // ============================================================================
@@ -1083,41 +1067,15 @@ impl VaeDecoderInner {
 }
 
 /// Compute 1D tile ranges `(start, end)` covering `0..total` with tiles of width `<= tile`
-/// and step `tile - overlap`. The final tile is clamped flush to `total` so every tile keeps
-/// full width `tile` whenever `total >= tile`.
+/// and step `tile - overlap`.
 pub(crate) fn compute_tile_ranges(total: usize, tile: usize, overlap: usize) -> Vec<(usize, usize)> {
-    if total <= tile {
-        return vec![(0, total)];
-    }
-    let step = tile - overlap;
-    let mut ranges = Vec::new();
-    let mut start = 0usize;
-    loop {
-        let end = (start + tile).min(total);
-        let tile_start = end.saturating_sub(tile);
-        ranges.push((tile_start, end));
-        if end >= total {
-            break;
-        }
-        start += step;
-    }
-    ranges
+    strassen_media::tiling::compute_tile_ranges(total, tile, overlap)
 }
 
-/// Smooth 1D linear ramp weight in `(0, 1]` for local pixel `pos` inside a tile of pixel width
-/// `len` that overlaps its previous tile by `left_ov` pixels and its next tile by `right_ov`
-/// pixels. Adjacent tiles' complementary ramps sum identically to `1.0` across their overlap.
+/// Smooth 1D centered linear ramp weight in `(0, 1]` across tile overlap regions.
 #[inline]
 pub(crate) fn linear_ramp_weight(pos: usize, len: usize, left_ov: usize, right_ov: usize) -> f64 {
-    let mut w = 1.0_f64;
-    if left_ov > 0 && pos < left_ov {
-        w = w.min((pos as f64 + 0.5) / (left_ov as f64));
-    }
-    if right_ov > 0 && pos >= len.saturating_sub(right_ov) {
-        let dist_from_end = len - 1 - pos;
-        w = w.min((dist_from_end as f64 + 0.5) / (right_ov as f64));
-    }
-    w
+    strassen_media::tiling::centered_linear_ramp_weight(pos, len, left_ov, right_ov)
 }
 
 /// Executable Conv2d `AutoencoderKL` / `AutoencoderKLFlux2` decoder on `strassen::v1`

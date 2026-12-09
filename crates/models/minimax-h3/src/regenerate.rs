@@ -999,78 +999,14 @@ pub fn temporal_blend_weights(
     windows: &[TemporalWindow],
     latent_frames: usize,
 ) -> Result<Vec<Vec<f32>>> {
-    if windows.is_empty() || latent_frames == 0 {
-        return Err(MinimaxH3Error::Geometry(
-            "temporal_blend_weights requires nonempty windows and positive latent_frames".into(),
-        ));
-    }
-    let mut raw: Vec<Vec<f32>> = Vec::with_capacity(windows.len());
-    for (idx, win) in windows.iter().enumerate() {
-        if win.end_frame() > latent_frames {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "window {idx} [{}..{}) exceeds latent_frames={latent_frames}",
-                win.start_frame,
-                win.end_frame()
-            )));
-        }
-        let mut w = vec![1.0_f32; win.num_frames];
-        if idx > 0 {
-            let prev = windows[idx - 1];
-            if prev.end_frame() < win.start_frame {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "gap between window {} (end={}) and window {idx} (start={})",
-                    idx - 1,
-                    prev.end_frame(),
-                    win.start_frame
-                )));
-            }
-            let shared = prev.end_frame() - win.start_frame;
-            for (k, slot) in w.iter_mut().take(shared.min(win.num_frames)).enumerate() {
-                *slot = ((k + 1) as f32) / ((shared + 1) as f32);
-            }
-        }
-        if idx + 1 < windows.len() {
-            let next = windows[idx + 1];
-            if win.end_frame() < next.start_frame {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "gap between window {idx} (end={}) and window {} (start={})",
-                    win.end_frame(),
-                    idx + 1,
-                    next.start_frame
-                )));
-            }
-            let shared = win.end_frame() - next.start_frame;
-            let ramp_start = win.num_frames.saturating_sub(shared);
-            for k in 0..shared.min(win.num_frames) {
-                let ramp = ((shared - k) as f32) / ((shared + 1) as f32);
-                w[ramp_start + k] = w[ramp_start + k].min(ramp);
-            }
-        }
-        raw.push(w);
-    }
-
-    let mut total = vec![0.0_f32; latent_frames];
-    for (win, w) in windows.iter().zip(raw.iter()) {
-        for (k, &val) in w.iter().enumerate() {
-            total[win.start_frame + k] += val;
-        }
-    }
-    if let Some((f, _)) = total.iter().enumerate().find(|&(_, &t)| t <= 0.0) {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "temporal windows leave frame {f} uncovered (total weight = 0)"
-        )));
-    }
-
-    let mut normalized = Vec::with_capacity(windows.len());
-    for (win, w) in windows.iter().zip(raw) {
-        let norm_w: Vec<f32> = w
-            .into_iter()
-            .enumerate()
-            .map(|(k, val)| val / total[win.start_frame + k])
-            .collect();
-        normalized.push(norm_w);
-    }
-    Ok(normalized)
+    let spans: Vec<(usize, usize)> = windows
+        .iter()
+        .map(|w| (w.start_frame, w.num_frames))
+        .collect();
+    Ok(strassen_media::tiling::temporal_blend_weights(
+        &spans,
+        latent_frames,
+    )?)
 }
 
 /// Blend per-window refined frame buffers into one contiguous `[latent_frames * frame_stride]`
@@ -1081,40 +1017,16 @@ pub fn blend_temporal_windows(
     latent_frames: usize,
     frame_stride: usize,
 ) -> Result<Vec<f32>> {
-    if windows.len() != window_outputs.len() {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "blend_temporal_windows: {} windows != {} outputs",
-            windows.len(),
-            window_outputs.len()
-        )));
-    }
-    let weights = temporal_blend_weights(windows, latent_frames)?;
-    let mut out = vec![0.0_f32; latent_frames * frame_stride];
-    for ((win, buf), w) in windows
+    let spans: Vec<(usize, usize)> = windows
         .iter()
-        .zip(window_outputs.iter())
-        .zip(weights.iter())
-    {
-        let expected = win.num_frames * frame_stride;
-        if buf.len() != expected {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "window {} output len {} != num_frames({}) * frame_stride({}) ({expected})",
-                win.index,
-                buf.len(),
-                win.num_frames,
-                frame_stride
-            )));
-        }
-        for (k, &weight) in w.iter().enumerate() {
-            let src_frame = &buf[k * frame_stride..(k + 1) * frame_stride];
-            let dst_frame =
-                &mut out[(win.start_frame + k) * frame_stride..(win.start_frame + k + 1) * frame_stride];
-            for (d, &s) in dst_frame.iter_mut().zip(src_frame.iter()) {
-                *d += weight * s;
-            }
-        }
-    }
-    Ok(out)
+        .map(|w| (w.start_frame, w.num_frames))
+        .collect();
+    Ok(strassen_media::tiling::blend_temporal_windows(
+        &spans,
+        window_outputs,
+        latent_frames,
+        frame_stride,
+    )?)
 }
 
 /// Complete execution plan for Open-H3-Regenerate-2K (`LatentResizer3D` + overlapping FL2VA refine).

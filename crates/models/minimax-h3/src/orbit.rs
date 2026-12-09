@@ -111,47 +111,10 @@ fn downsample_rgb8_max_pixels(
     width: usize,
     height: usize,
     max_pixels: usize,
-) -> (Vec<u8>, usize, usize) {
-    if width.saturating_mul(height) <= max_pixels {
-        return (rgb8.to_vec(), width, height);
-    }
-    let scale = ((max_pixels as f64) / ((width as f64) * (height as f64))).sqrt();
-    let mut dst_w = ((width as f64) * scale).floor().max(1.0) as usize;
-    let mut dst_h = ((height as f64) * scale).floor().max(1.0) as usize;
-    while dst_w.saturating_mul(dst_h) > max_pixels {
-        if dst_w >= dst_h && dst_w > 1 {
-            dst_w -= 1;
-        } else if dst_h > 1 {
-            dst_h -= 1;
-        } else {
-            break;
-        }
-    }
-    let mut out = vec![0u8; dst_w * dst_h * 3];
-    for dy in 0..dst_h {
-        let y0 = dy * height / dst_h;
-        let y1 = ((dy + 1) * height / dst_h).max(y0 + 1).min(height);
-        for dx in 0..dst_w {
-            let x0 = dx * width / dst_w;
-            let x1 = ((dx + 1) * width / dst_w).max(x0 + 1).min(width);
-            let mut sum = [0u64; 3];
-            let mut count = 0u64;
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let off = (sy * width + sx) * 3;
-                    sum[0] += u64::from(rgb8[off]);
-                    sum[1] += u64::from(rgb8[off + 1]);
-                    sum[2] += u64::from(rgb8[off + 2]);
-                    count += 1;
-                }
-            }
-            let dst_off = (dy * dst_w + dx) * 3;
-            for c in 0..3 {
-                out[dst_off + c] = ((sum[c] + count / 2) / count) as u8;
-            }
-        }
-    }
-    (out, dst_w, dst_h)
+) -> Result<(Vec<u8>, usize, usize)> {
+    Ok(strassen_media::resize::downsample_rgb8_max_pixels(
+        rgb8, width, height, max_pixels,
+    )?)
 }
 
 fn median_i16(mut values: Vec<i16>) -> f64 {
@@ -178,7 +141,8 @@ fn median_i16(mut values: Vec<i16>) -> f64 {
 ///    [`OrbitBackdrop::White`] (`"white"`); else [`OrbitBackdrop::Plain`] (`"plain"`).
 pub fn classify_backdrop(rgb8: &[u8], width: usize, height: usize) -> Result<OrbitBackdrop> {
     validate_rgb8_buffer(rgb8, width, height, "classify_backdrop")?;
-    let (pixels, w, h) = downsample_rgb8_max_pixels(rgb8, width, height, ORBIT_BACKDROP_MAX_PIXELS);
+    let (pixels, w, h) =
+        downsample_rgb8_max_pixels(rgb8, width, height, ORBIT_BACKDROP_MAX_PIXELS)?;
     let min_side = w.min(h);
     let edge = ((min_side as f64) * ORBIT_BACKDROP_RIM_FRACTION)
         .round_ties_even()

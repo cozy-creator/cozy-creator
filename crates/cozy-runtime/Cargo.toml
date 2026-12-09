@@ -40,9 +40,9 @@ cuda = [
 [dependencies]
 birefnet = { path = "../models/birefnet" }
 clap.workspace = true
-flate2.workspace = true
 platform = { workspace = true, features = ["seams-core"] }
 strassen = { path = "../strassen" }
+strassen-media.workspace = true
 executor-api.workspace = true
 flux-2 = { path = "../models/flux-2" }
 flux-3-klein = { path = "../models/flux-3-klein" }

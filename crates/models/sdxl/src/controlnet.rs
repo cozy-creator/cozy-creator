@@ -179,20 +179,6 @@ pub fn encode_control_type_embedding_bf16(
 // Pure-Rust Control Image Preprocessing (Bicubic Resize + Inpaint Alpha Mask)
 // ============================================================================
 
-/// Catmull-Rom / Keys bicubic kernel (`a = -0.5`, matching Pillow `Resampling.BICUBIC`).
-#[inline]
-fn cubic_weight(x: f64) -> f64 {
-    const A: f64 = -0.5;
-    let ax = x.abs();
-    if ax <= 1.0 {
-        ((A + 2.0) * ax - (A + 3.0)) * ax * ax + 1.0
-    } else if ax < 2.0 {
-        (((A * ax - 5.0 * A) * ax + 8.0 * A) * ax) - 4.0 * A
-    } else {
-        0.0
-    }
-}
-
 /// Separable 2-pass bicubic resize of interleaved `[H, W, C]` f32 pixels in `[0.0, 1.0]`.
 pub(crate) fn resize_bicubic_interleaved_f32(
     src: &[f32],
@@ -202,77 +188,10 @@ pub(crate) fn resize_bicubic_interleaved_f32(
     dst_h: usize,
     channels: usize,
 ) -> Vec<f32> {
-    if src_w == dst_w && src_h == dst_h {
-        return src.iter().map(|&v| v.clamp(0.0, 1.0)).collect();
-    }
-
-    let build_taps = |in_len: usize, out_len: usize| -> Vec<Vec<(usize, f64)>> {
-        let scale = (in_len as f64) / (out_len as f64);
-        let filter_scale = scale.max(1.0);
-        let support = 2.0 * filter_scale;
-        let mut table = Vec::with_capacity(out_len);
-        for out_i in 0..out_len {
-            let center = (out_i as f64 + 0.5) * scale - 0.5;
-            let left = (center - support).floor() as isize;
-            let right = (center + support).ceil() as isize;
-            let mut taps = Vec::with_capacity((right - left + 1).max(1) as usize);
-            let mut w_sum = 0.0f64;
-            for idx in left..=right {
-                let w = cubic_weight((idx as f64 - center) / filter_scale);
-                if w != 0.0 {
-                    let clamped = idx.clamp(0, (in_len - 1) as isize) as usize;
-                    taps.push((clamped, w));
-                    w_sum += w;
-                }
-            }
-            if w_sum.abs() > 1e-12 {
-                for (_, w) in &mut taps {
-                    *w /= w_sum;
-                }
-            } else {
-                let nearest = center.round().clamp(0.0, (in_len - 1) as f64) as usize;
-                taps.clear();
-                taps.push((nearest, 1.0));
-            }
-            table.push(taps);
-        }
-        table
-    };
-
-    let h_taps = build_taps(src_w, dst_w);
-    let v_taps = build_taps(src_h, dst_h);
-
-    // Horizontal pass: [src_h, dst_w, channels]
-    let mut tmp = vec![0.0f32; src_h * dst_w * channels];
-    for y in 0..src_h {
-        for (x, taps) in h_taps.iter().enumerate() {
-            let dst_base = (y * dst_w + x) * channels;
-            for c in 0..channels {
-                let mut acc = 0.0f64;
-                for &(sx, w) in taps {
-                    acc += f64::from(src[(y * src_w + sx) * channels + c]) * w;
-                }
-                tmp[dst_base + c] = acc as f32;
-            }
-        }
-    }
-
-    // Vertical pass: [dst_h, dst_w, channels], clamped to [0.0, 1.0].
-    let mut dst = vec![0.0f32; dst_h * dst_w * channels];
-    for (y, taps) in v_taps.iter().enumerate() {
-        for x in 0..dst_w {
-            let dst_base = (y * dst_w + x) * channels;
-            for c in 0..channels {
-                let mut acc = 0.0f64;
-                for &(sy, w) in taps {
-                    acc += f64::from(tmp[(sy * dst_w + x) * channels + c]) * w;
-                }
-                dst[dst_base + c] = (acc as f32).clamp(0.0, 1.0);
-            }
-        }
-    }
-
-    dst
+    strassen_media::resize::resize_bicubic_interleaved_f32(
+        src, src_w, src_h, dst_w, dst_h, channels,
+    )
+    .expect("validated bicubic resize dimensions")
 }
 
 /// Preprocess an interleaved 8-bit RGB control image (`[src_h, src_w, 3]`) into a `[1, 3, dst_h, dst_w]`

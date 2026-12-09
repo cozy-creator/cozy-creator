@@ -8,7 +8,7 @@
 //!   [`ltx_2_5::LTX2LatentUpsamplerModel`] -> [`ltx_2_5::runner::Ltx25Pipeline`] (Stage 2 refine) ->
 //!   [`ltx_2_5::AutoencoderKLLTX2Video`] + [`ltx_2_5::AutoencoderKLLTX2Audio`] +
 //!   [`ltx_2_5::LTX2VocoderWithBWE`] (48 kHz stereo) via [`ltx_2_5::run_two_stage_av`].
-//! - Streaming BT.709 H.264 + 48 kHz stereo AAC MP4 muxing via [`minimax_h3::mux::Mp4StreamWriter`]
+//! - Streaming BT.709 H.264 + 48 kHz stereo AAC MP4 muxing via [`strassen_media::mux::Mp4StreamWriter`]
 //!   and canonical `result.canonical` + `ResultRef` spooling.
 
 use std::collections::BTreeMap;
@@ -29,7 +29,7 @@ use ltx_2_5::{
     LTX2VocoderWithBWE, Ltx25LatentGrid, Ltx25Resolution, Ltx25TextConnectors, Ltx25TwoStagePlan,
     Ltx25TwoStageRequest, resolve_canvas_dimensions, run_two_stage_av, snap_duration_frames,
 };
-use minimax_h3::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig};
+use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig};
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
@@ -129,7 +129,8 @@ impl Ltx25Request {
         };
 
         let (default_w, default_h) = if let Some(ref ar) = aspect_ratio {
-            let (aw, ah) = parse_aspect_pair(ar)?;
+            let (aw, ah) =
+                strassen_media::aspect::parse_aspect_pair(ar).map_err(|e| e.to_string())?;
             resolve_canvas_dimensions(resolution, Some((aw, ah)), None)
         } else {
             resolve_canvas_dimensions(resolution, None, None)
@@ -294,26 +295,6 @@ impl Ltx25Request {
         }
         f
     }
-}
-
-fn parse_aspect_pair(raw: &str) -> std::result::Result<(f64, f64), String> {
-    let Some((ws, hs)) = raw.split_once(':') else {
-        return Err(format!("invalid `aspect_ratio` {raw:?}; expected `W:H`"));
-    };
-    let w: f64 = ws
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid `aspect_ratio` width in {raw:?}"))?;
-    let h: f64 = hs
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid `aspect_ratio` height in {raw:?}"))?;
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return Err(format!(
-            "`aspect_ratio` {raw:?} components must be finite and positive"
-        ));
-    }
-    Ok((w, h))
 }
 
 /// Output produced by an LTX-2.5 generation pass.

@@ -3300,7 +3300,7 @@ fn run_cpu_smoke_pipeline<W: Write>(
 
         let decode_t0 = Instant::now();
         let rgb = render_deterministic_rgb(params.width, params.height, acc);
-        let png_bytes = sdxl::png::encode_png_rgb(&rgb, params.width, params.height)
+        let png_bytes = strassen_media::image::encode_png_rgb(&rgb, params.width, params.height)
             .map_err(|e| InvokeError::ExecutionFailed(format!("PNG encode failed: {e}")))?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         if cancel_flag.load(Ordering::Acquire) {
@@ -4141,37 +4141,7 @@ fn parse_generation_params(
 }
 
 fn resolve_aspect_ratio(raw: &str) -> std::result::Result<(u32, u32), String> {
-    match raw {
-        "1:1" => Ok((1024, 1024)),
-        "16:9" => Ok((1344, 768)),
-        "9:16" => Ok((768, 1344)),
-        "4:3" => Ok((1152, 896)),
-        "3:4" => Ok((896, 1152)),
-        "3:2" => Ok((1216, 832)),
-        "2:3" => Ok((832, 1216)),
-        "21:9" => Ok((1536, 640)),
-        "9:21" => Ok((640, 1536)),
-        other => {
-            let Some((w_s, h_s)) = other.split_once(':') else {
-                return Err(format!("invalid `aspect_ratio` {other:?}; expected `W:H`"));
-            };
-            let w: f64 = w_s
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid `aspect_ratio` width in {other:?}"))?;
-            let h: f64 = h_s
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid `aspect_ratio` height in {other:?}"))?;
-            if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-                return Err(format!("`aspect_ratio` {other:?} components must be positive"));
-            }
-            let target_area = 1024.0 * 1024.0;
-            let scale = (target_area / (w * h)).sqrt();
-            let round32 = |v: f64| (((v / 32.0).round() as u32).max(2) * 32).clamp(64, 4096);
-            Ok((round32(w * scale), round32(h * scale)))
-        }
-    }
+    strassen_media::aspect::resolve_standard_aspect_ratio(raw).map_err(|e| e.to_string())
 }
 
 fn render_deterministic_rgb(width: u32, height: u32, seed: u64) -> Vec<u8> {
@@ -5615,7 +5585,7 @@ mod tests {
 
     #[test]
     fn e2e_minimax_h3_ipc_invoke_with_mock_cozy_llama_emits_progress_mp4_and_av_context_spool() {
-        if !minimax_h3::mux::ffmpeg_available() {
+        if !strassen_media::mux::ffmpeg_available() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -5778,7 +5748,7 @@ mod tests {
         assert_eq!(reply.outputs[1].media_type, "application/x-safetensors");
 
         // Probe spooled MP4 + decode spooled AVContext v3!
-        let probe = minimax_h3::mux::Mp4Reader::probe(&spool.join("video-0")).unwrap();
+        let probe = strassen_media::mux::Mp4Reader::probe(&spool.join("video-0")).unwrap();
         assert_eq!((probe.width, probe.height), (64, 64));
         assert!(probe.has_audio);
 
@@ -6049,7 +6019,7 @@ mod tests {
 
         // E2E check: invoking MiniMax-H3 forwards `components: ["text_encoder"]` + `devices: "cuda:0"`
         // + unique `h3-text-*` construction to `cozy-llama`!
-        if !minimax_h3::mux::ffmpeg_available() {
+        if !strassen_media::mux::ffmpeg_available() {
             return;
         }
         let llm_socket = dir.path().join("cozy-llama-wiring.ipc");
@@ -7236,7 +7206,7 @@ mod tests {
                 input_metadata: BTreeMap::new(),
             }),
         ];
-        let run_rvsr_invoke = minimax_h3::mux::ffmpeg_available();
+        let run_rvsr_invoke = strassen_media::mux::ffmpeg_available();
         if run_rvsr_invoke {
             let rvsr_inv = match sample_invoke_command("req-rvsr-smoke", &rvsr_spool) {
                 Command::Invoke(mut inv) => {

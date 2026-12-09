@@ -30,6 +30,7 @@ members = [
     "crates/project-vault",
     "crates/project-mount",
     "crates/strassen",
+    "crates/strassen-media",
     "crates/tensorfs",
     "crates/tensorfs-cuda",
     "crates/tensorfs-py",
@@ -62,6 +63,7 @@ platform = { path = "crates/platform", default-features = false }
 project-vault = { path = "crates/project-vault" }
 project-mount = { path = "crates/project-mount" }
 engine = { path = "crates/engine" }
+strassen-media = { path = "crates/strassen-media" }
 # Without `net` unless a member asks for it: api needs only the format.
 tensorfs = { path = "crates/tensorfs", default-features = false }
 tensorfs-cuda = { path = "crates/tensorfs-cuda" }
