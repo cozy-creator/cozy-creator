@@ -47,7 +47,9 @@ use crate::server::{
 };
 
 #[cfg(feature = "cuda")]
-use crate::minimax_h3_app::{MinimaxH3Checkpoints, run_minimax_h3_gpu_pipeline};
+use crate::minimax_h3_app::{MinimaxH3Checkpoints, run_minimax_h3_gpu_pipeline_cached};
+#[cfg(feature = "cuda")]
+use crate::warm_cache::ConstructionWarmCache;
 
 /// Detect whether an incoming request targets the `orbit` (`orb360`) turntable orchestrator.
 pub fn is_orbit_request(application: &str, entrypoint: &str, payload: &Value) -> bool {
@@ -362,6 +364,7 @@ pub(crate) fn run_orbit_real_gpu_pipeline<W: Write + Send>(
     request_id: &str,
     req: &OrbitRequest,
     checkpoints: &MinimaxH3Checkpoints,
+    warm_cache: Option<&ConstructionWarmCache>,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -373,10 +376,11 @@ pub(crate) fn run_orbit_real_gpu_pipeline<W: Write + Send>(
 ) -> Result<OrbitOutput> {
     let ((sw, sh, srgb), plan) = prepare_orbit_plan(req)?;
     let h3_req = build_orbit_h3_request(req, &plan, &srgb, sw, sh)?;
-    let h3_out = run_minimax_h3_gpu_pipeline(
+    let h3_out = run_minimax_h3_gpu_pipeline_cached(
         request_id,
         &h3_req,
         checkpoints,
+        warm_cache,
         device,
         vram_budget_bytes,
         sidecar_path,

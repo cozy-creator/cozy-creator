@@ -28,6 +28,7 @@ use minimax_h3::ref2va::DeterministicNormalRng;
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
+use strassen::models::ModelFamily;
 use strassen::{Error, Result};
 
 use crate::llm_client::{
@@ -39,6 +40,9 @@ use crate::media_io::{
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::warm_cache::WarmRunnerKey;
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use minimax_h3::image_h3::MinimaxH3ImageWeights;
@@ -546,6 +550,40 @@ fn resolve_h3_image_vae_components(
     })
 }
 
+/// Build the exact [`WarmRunnerKey`] for `minimax-h3-image` (`MinimaxH3ImagePipeline` +
+/// `H3ImageVaeBridge`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_minimax_h3_image_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    encoder_sha256: &str,
+    encoder_comp_name: &str,
+    decoder_sha256: &str,
+    decoder_comp_name: &str,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    WarmRunnerKey::new(
+        ModelFamily::MinimaxH3Image,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        decoder_sha256,
+        quant_policy,
+    )
+    .with_companion("vae_encoder", encoder_sha256)
+    .with_companion("vae_encoder_comp", encoder_comp_name)
+    .with_companion("vae_decoder_comp", decoder_comp_name)
+}
+
+/// Resident GPU runner for `ModelFamily::MinimaxH3Image` cached across warm invokes.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmMinimaxH3ImageRunner {
+    pipeline: MinimaxH3ImagePipeline,
+    vae_bridge: H3ImageVaeBridge,
+}
+
 /// Live CUDA GPU execution for `ModelFamily::MinimaxH3Image`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -554,6 +592,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     req: &MinimaxH3ImageRequest,
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
+    warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -569,63 +608,96 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
         decoder_component: dec_comp_name,
     } = resolve_h3_image_vae_components(&primary_checkpoint, vae_checkpoint.as_ref())?;
 
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(true)
-            .with_vram_budget_bytes(vram_budget_bytes),
-    )?;
-
-    let dit_comp = primary_checkpoint
-        .component("transformer")
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let cfg = MinimaxH3ImageConfig::from_component(dit_comp)
-        .map_err(|e| Error::Config(e.to_string()))?;
-    let dit_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(&primary_checkpoint),
-        "transformer",
-        QuantPolicy::auto(),
-    )?
-    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-    let weights = MinimaxH3ImageWeights::load(&cfg, &dit_loader)?;
-    let mut pipeline = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights);
-
-    let dec_comp = dec_ck
-        .component(&dec_comp_name)
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let dec_cfg = H3ViTDecoderConfig::from_component(dec_comp, H3DecoderMode::Image2d)
-        .map_err(|e| Error::Config(format!("minimax-h3-image VAE 2D decoder config: {e}")))?;
-    let enc_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        enc_ck,
+    let quant_policy = QuantPolicy::auto();
+    let warm_key = build_minimax_h3_image_warm_key(
+        device,
+        vram_budget_bytes,
+        &primary_checkpoint.id().sha256,
+        &enc_ck.id().sha256,
         &enc_comp_name,
-        QuantPolicy::force_bf16(),
-    )?;
-    let dec_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        dec_ck,
+        &dec_ck.id().sha256,
         &dec_comp_name,
-        QuantPolicy::auto(),
-    )?;
-    let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader)
-        .map_err(|e| Error::Config(format!("minimax-h3-image VAE encoder init: {e}")))?;
-    let decoder = H3ViTDecoder::load(dec_cfg, &dec_loader)
-        .map_err(|e| Error::Config(format!("minimax-h3-image VAE 2D decoder init: {e}")))?;
-    let mut vae_bridge =
-        H3ImageVaeBridge::new(encoder, decoder).map_err(|e| Error::Config(e.to_string()))?;
+        quant_policy.clone(),
+    );
 
-    execute_minimax_h3_image_with_components(
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
+    }
+    let mut warm = match cached {
+        Some(WarmRunner::MinimaxH3Image(runner)) => *runner,
+        _ => {
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(true)
+                    .with_vram_budget_bytes(vram_budget_bytes),
+            )?;
+
+            let dit_comp = primary_checkpoint
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let cfg = MinimaxH3ImageConfig::from_component(dit_comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&primary_checkpoint),
+                "transformer",
+                quant_policy.clone(),
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let weights = MinimaxH3ImageWeights::load(&cfg, &dit_loader)?;
+            let pipeline = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights);
+
+            let dec_comp = dec_ck
+                .component(&dec_comp_name)
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dec_cfg = H3ViTDecoderConfig::from_component(dec_comp, H3DecoderMode::Image2d)
+                .map_err(|e| {
+                    Error::Config(format!("minimax-h3-image VAE 2D decoder config: {e}"))
+                })?;
+            let enc_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                enc_ck,
+                &enc_comp_name,
+                QuantPolicy::force_bf16(),
+            )?;
+            let dec_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                dec_ck,
+                &dec_comp_name,
+                quant_policy,
+            )?;
+            let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader)
+                .map_err(|e| Error::Config(format!("minimax-h3-image VAE encoder init: {e}")))?;
+            let decoder = H3ViTDecoder::load(dec_cfg, &dec_loader).map_err(|e| {
+                Error::Config(format!("minimax-h3-image VAE 2D decoder init: {e}"))
+            })?;
+            let vae_bridge =
+                H3ImageVaeBridge::new(encoder, decoder).map_err(|e| Error::Config(e.to_string()))?;
+
+            WarmMinimaxH3ImageRunner {
+                pipeline,
+                vae_bridge,
+            }
+        }
+    };
+
+    let res = execute_minimax_h3_image_with_components(
         request_id,
         req,
-        &mut pipeline,
-        &mut vae_bridge,
+        &mut warm.pipeline,
+        &mut warm.vae_bridge,
         llm_cfg,
         llm_cache,
         cancel_flag,
         writer,
-    )
+    );
+    if res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::MinimaxH3Image(Box::new(warm)));
+    }
+    res
 }
 
 #[cfg(test)]

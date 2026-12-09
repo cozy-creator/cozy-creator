@@ -70,9 +70,11 @@ use strassen::engine::Engine;
 use strassen::engine::ProcessGroup;
 use strassen::kernels::{QuantLane, SmArch};
 use strassen::model::RunCallbacks;
+use strassen::models::ModelFamily;
 #[cfg(feature = "cuda")]
 use strassen::v1::weights::WeightLoader;
 use strassen::{Error, Result};
+use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
@@ -80,6 +82,9 @@ use crate::llm_client::{
     LlmVideoClip, Qwen3VlMode, decode_base64, resolve_minimax_h3_hidden_states_cached,
 };
 use crate::server::send_progress_frame;
+use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, local_file_fingerprint};
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 /// Default video duration in seconds when omitted from the request payload.
 pub const H3_DEFAULT_DURATION_S: u32 = 5;
@@ -701,13 +706,14 @@ impl<W: Write + Send> RunCallbacks for IpcStepCallbacks<'_, W> {
 
 /// Validated, ready-to-apply MiniMax-H3 adapter bundle (`LoraSet` + optional PDD-8 Turbo
 /// collapsed FP32 output heads + optional `AdalnTableLayout` + optional `AdalnPrunedHostTables` +
-/// list of actually applied adapter names).
+/// optional `sha256:<hex>` manifest of the loaded PDD-8 overlay bytes + list of applied names).
 pub struct BuiltH3Adapters {
     pub stack: H3AdapterStack,
     pub lora_set: Option<Arc<LoraSet>>,
     pub pdd8_heads: Option<Arc<PddOutputHeads>>,
     pub adaln_layout: Option<AdalnTableLayout>,
     pub adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
+    pub pdd8_manifest_sha256: Option<String>,
     pub applied_names: Vec<String>,
 }
 
@@ -1114,6 +1120,7 @@ fn build_h3_adapter_stack_for_trunk(
     let mut pdd8_heads: Option<Arc<PddOutputHeads>> = None;
     let mut resolved_adaln_layout: Option<AdalnTableLayout> = None;
     let mut resolved_adaln_tables: Option<Arc<AdalnPrunedHostTables>> = None;
+    let mut pdd8_manifest_sha256: Option<String> = None;
 
     if req.turbo {
         let owned_pdd8_bytes: Vec<u8>;
@@ -1163,6 +1170,7 @@ fn build_h3_adapter_stack_for_trunk(
             applied_names.push(overlay.lora.name.clone());
             pdd8_heads = Some(Arc::new(overlay.heads.clone()));
             resolved_adaln_layout = Some(overlay.adaln_layout.clone());
+            pdd8_manifest_sha256 = Some(format!("sha256:{}", hex_digest(bytes)));
             stack = overlay.compose_with_stack(&stack);
         }
     }
@@ -1208,6 +1216,7 @@ fn build_h3_adapter_stack_for_trunk(
         pdd8_heads,
         adaln_layout: resolved_adaln_layout,
         adaln_tables: resolved_adaln_tables,
+        pdd8_manifest_sha256,
         applied_names,
     })
 }
@@ -1755,6 +1764,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         None => build_h3_adapter_stack(req, pdd8_overlay_bytes, None)?,
     };
     let adapter_names = built_adapters.applied_names;
+    let pdd8_manifest_sha256 = built_adapters.pdd8_manifest_sha256;
     pipeline.set_loras(built_adapters.lora_set);
     pipeline.set_pdd8_heads(built_adapters.pdd8_heads);
     pipeline.set_adaln_tables(built_adapters.adaln_tables);
@@ -1958,12 +1968,15 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
                 )
             );
             let turbo_manifest = if req.turbo {
-                match pdd8_overlay_bytes {
-                    Some(b) => format!("sha256:{}", tensorfs::sha256::hex_digest(b)),
-                    None => format!(
+                if let Some(ref manifest) = pdd8_manifest_sha256 {
+                    manifest.clone()
+                } else if let Some(b) = pdd8_overlay_bytes {
+                    format!("sha256:{}", hex_digest(b))
+                } else {
+                    format!(
                         "sha256:{}",
-                        tensorfs::sha256::hex_digest(minimax_h3::pdd::H3_PDD8_DEFAULT_REF.as_bytes())
-                    ),
+                        hex_digest(minimax_h3::pdd::H3_PDD8_DEFAULT_REF.as_bytes())
+                    )
                 }
             } else {
                 String::new()
@@ -2091,13 +2104,172 @@ pub fn run_minimax_h3_synthetic_pipeline<W: Write + Send>(
     )
 }
 
-/// Live CUDA GPU execution entrypoint for `ModelFamily::MinimaxH3`.
+/// Build the exact [`WarmRunnerKey`] for MiniMax-H3 & Orbit (`MinimaxH3Pipeline` + Video VAE +
+/// Audio VAE + baked/runtime adapters & PDD-8 Turbo overlay).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_minimax_h3_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    trunk_name: &str,
+    effective_trunk: MinimaxH3Variant,
+    video_vae_sha256: &str,
+    video_vae_comp_name: &str,
+    audio_vae_sha256: &str,
+    pdd8_checkpoint_sha256: Option<&str>,
+    pdd8_overlay_bytes: Option<&[u8]>,
+    req: &MinimaxH3Request,
+    dist_tag: Option<(usize, usize)>,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    let mut key = WarmRunnerKey::new(
+        ModelFamily::MinimaxH3,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        video_vae_sha256,
+        quant_policy,
+    )
+    .with_companion("video_vae_comp", video_vae_comp_name)
+    .with_companion("audio_vae", audio_vae_sha256)
+    .with_flag("trunk_name", trunk_name)
+    .with_flag("effective_trunk", format!("{effective_trunk:?}"))
+    .with_flag("turbo", req.turbo.to_string());
+
+    if let Some((rank, world_size)) = dist_tag {
+        key = key.with_flag("dist", format!("{rank}/{world_size}"));
+    }
+
+    if req.turbo {
+        let pdd8_identity = if let Some(ref path) = req.pdd8_overlay_path {
+            Some(local_file_fingerprint(path))
+        } else if let Some(bytes) = pdd8_overlay_bytes {
+            Some(format!("bytes:{}", hex_digest(bytes)))
+        } else {
+            pdd8_checkpoint_sha256.map(|sha| format!("checkpoint:{sha}"))
+        };
+        if let Some(identity) = pdd8_identity {
+            key = key.with_adapter(WarmAdapterKey::new(
+                format!("pdd8:{effective_trunk:?}"),
+                identity,
+                "pdd8_overlay",
+                1.0,
+            ));
+        }
+    }
+
+    for lora in &req.loras {
+        let identity = if let Some(ref path) = lora.path {
+            local_file_fingerprint(path)
+        } else if let Some(ref mref) = lora.model_ref {
+            format!("ref:{mref}")
+        } else {
+            "unresolved".to_owned()
+        };
+        key = key.with_adapter(WarmAdapterKey::new(
+            lora.name.clone(),
+            identity,
+            format!("{:?}", lora.kind),
+            lora.strength,
+        ));
+    }
+
+    key
+}
+
+#[cfg(feature = "cuda")]
+struct CachedH3Adapters {
+    lora_set: Option<Arc<LoraSet>>,
+    pdd8_heads: Option<Arc<PddOutputHeads>>,
+    adaln_layout: Option<AdalnTableLayout>,
+    adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
+    pdd8_manifest_sha256: Option<String>,
+    applied_names: Vec<String>,
+}
+
+#[cfg(feature = "cuda")]
+impl CachedH3Adapters {
+    fn from_built(built: BuiltH3Adapters) -> Self {
+        Self {
+            lora_set: built.lora_set,
+            pdd8_heads: built.pdd8_heads,
+            adaln_layout: built.adaln_layout,
+            adaln_tables: built.adaln_tables,
+            pdd8_manifest_sha256: built.pdd8_manifest_sha256,
+            applied_names: built.applied_names,
+        }
+    }
+
+    fn to_built(&self) -> BuiltH3Adapters {
+        BuiltH3Adapters {
+            stack: H3AdapterStack::new(),
+            lora_set: self.lora_set.clone(),
+            pdd8_heads: self.pdd8_heads.clone(),
+            adaln_layout: self.adaln_layout.clone(),
+            adaln_tables: self.adaln_tables.clone(),
+            pdd8_manifest_sha256: self.pdd8_manifest_sha256.clone(),
+            applied_names: self.applied_names.clone(),
+        }
+    }
+}
+
+/// Resident GPU runner for `ModelFamily::MinimaxH3` (shared by `minimax-h3` and `orbit`) cached
+/// across warm invokes.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmMinimaxH3Runner {
+    engine: Arc<Engine>,
+    pipeline: MinimaxH3Pipeline,
+    video_encoder: H3VaeEncoder,
+    video_decoder: H3ViTDecoder,
+    audio_ctx: StepCtx,
+    audio_vae: H3AudioVae,
+    adapters: CachedH3Adapters,
+}
+
+/// Live CUDA GPU execution entrypoint for `ModelFamily::MinimaxH3` (uncached convenience wrapper).
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     request_id: &str,
     req: &MinimaxH3Request,
     checkpoints: &MinimaxH3Checkpoints,
+    device: i32,
+    vram_budget_bytes: u64,
+    sidecar_path: &Path,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    dist: Option<Arc<ProcessGroup>>,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<MinimaxH3Output> {
+    run_minimax_h3_gpu_pipeline_cached(
+        request_id,
+        req,
+        checkpoints,
+        None,
+        device,
+        vram_budget_bytes,
+        sidecar_path,
+        llm_cfg,
+        llm_cache,
+        dist,
+        work_dir,
+        cancel_flag,
+        writer,
+    )
+}
+
+/// Live CUDA GPU execution entrypoint for `ModelFamily::MinimaxH3` (and `orbit`) with unified
+/// [`ConstructionWarmCache`] residency reuse.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
+    request_id: &str,
+    req: &MinimaxH3Request,
+    checkpoints: &MinimaxH3Checkpoints,
+    warm_cache: Option<&ConstructionWarmCache>,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -2115,67 +2287,7 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     })?;
     let (trunk_name, effective_trunk) = resolve_effective_trunk(primary_ck, req.target_trunk());
 
-    let comp = primary_ck
-        .component(trunk_name)
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let cfg = MinimaxH3Config::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
-
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(true)
-            .with_vram_budget_bytes(vram_budget_bytes),
-    )?;
-    let loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(primary_ck),
-        trunk_name,
-        QuantPolicy::auto(),
-    )?
-    .with_vram_budget(vram_budget_bytes, 512 * 1024 * 1024);
-
-    // Extract companion TensorFS PDD-8 Turbo checkpoint (`fl2va_turbo` / `ref2va_turbo`) once when
-    // `req.turbo == true` and no explicit file or byte override was provided, scoped to the
-    // resolved `effective_trunk` so single-trunk `transformer_ref` checkpoints load `ref2va_turbo`.
-    let (extracted_pdd8_bytes, extracted_adaln_layout) = if req.turbo
-        && req.pdd8_overlay_path.is_none()
-        && checkpoints.pdd8_overlay_bytes.is_none()
-        && let Some(ref pdd8_ck) = checkpoints.pdd8_checkpoint
-    {
-        let (bytes, layout) = extract_pdd8_component_safetensors(pdd8_ck, effective_trunk)?;
-        (Some(bytes), layout)
-    } else {
-        (None, None)
-    };
-    let effective_pdd8_bytes = checkpoints
-        .pdd8_overlay_bytes
-        .as_deref()
-        .or(extracted_pdd8_bytes.as_deref());
-
-    // Build and validate adapters once (preserving `AdalnTableLayout` from `timestep-plan.json`
-    // and passing post-bake `validated_loras` into `execute_minimax_h3_with_components_inner`).
-    let mut pre_adapters = build_h3_adapter_stack_for_trunk(
-        req,
-        effective_trunk,
-        Some(&cfg),
-        effective_pdd8_bytes,
-        None,
-        extracted_adaln_layout,
-    )?;
-    if !req.turbo && pre_adapters.adaln_tables.is_none() {
-        pre_adapters.adaln_tables =
-            load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &cfg)?;
-    }
-    let (weights, validated_loras) =
-        MinimaxH3Weights::load_with_loras(&cfg, &loader, pre_adapters.lora_set.take())?;
-    pre_adapters.lora_set = validated_loras;
-    let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
-    if let Some(ref pg) = dist {
-        pipeline = pipeline.with_dist(Arc::clone(pg));
-    }
-
-    // Load required Video VAE encoder + decoder from companion/primary checkpoint.
+    // Resolve Video VAE & Audio VAE checkpoints upfront so the cache key is exact before allocation.
     let vae_ck = checkpoints
         .video_vae
         .as_ref()
@@ -2194,27 +2306,7 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     } else {
         "vae"
     };
-    let v_enc_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(vae_ck),
-        vae_comp_name,
-        QuantPolicy::force_bf16(),
-    )?;
-    let video_encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &v_enc_loader)
-        .map_err(|e| Error::Config(format!("H3VaeEncoder::load failed: {e}")))?;
 
-    let v_dec_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(vae_ck),
-        vae_comp_name,
-        QuantPolicy::force_bf16(),
-    )?;
-    let mut video_decoder = H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
-        .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
-
-    // Load required Audio VAE on a strict-FP32 CUDA `StepCtx` backed by `engine` (falling back
-    // to CPU `StepCtx::new` only when `!engine.is_cuda()`). Strict `DType::F32` is enforced
-    // throughout (never BF16/FP16).
     let audio_vae_ck = checkpoints
         .audio_vae
         .as_ref()
@@ -2230,30 +2322,165 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
                 "MiniMax-H3 GPU invoke missing required `audio_vae` checkpoint component; refusing silent zero-audio fallback".into(),
             )
         })?;
-    let audio_ctx = build_audio_vae_step_ctx(&engine)?;
-    let audio_vae = load_audio_vae_from_checkpoint(audio_vae_ck, &audio_ctx)?;
 
-    let mut out = execute_minimax_h3_with_components_inner(
+    let quant_policy = QuantPolicy::auto();
+    let dist_tag = dist.as_ref().map(|pg| (pg.rank(), pg.world_size()));
+    let warm_key = build_minimax_h3_warm_key(
+        device,
+        vram_budget_bytes,
+        &primary_ck.id().sha256,
+        trunk_name,
+        effective_trunk,
+        &vae_ck.id().sha256,
+        vae_comp_name,
+        &audio_vae_ck.id().sha256,
+        checkpoints
+            .pdd8_checkpoint
+            .as_ref()
+            .map(|ck| ck.id().sha256.as_str()),
+        checkpoints.pdd8_overlay_bytes.as_deref(),
+        req,
+        dist_tag,
+        quant_policy.clone(),
+    );
+
+    let cached = if let Some(cache) = warm_cache {
+        let (hit, evicted_device) = cache.take_matching_or_evict(&warm_key);
+        if let Some(ev_dev) = evicted_device {
+            let _ = strassen::alloc::make_driver_room(ev_dev);
+        }
+        hit
+    } else {
+        None
+    };
+
+    let mut warm = match cached {
+        Some(WarmRunner::MinimaxH3(runner)) => *runner,
+        _ => {
+            let comp = primary_ck
+                .component(trunk_name)
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let cfg =
+                MinimaxH3Config::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(true)
+                    .with_vram_budget_bytes(vram_budget_bytes),
+            )?;
+            let loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(primary_ck),
+                trunk_name,
+                quant_policy,
+            )?
+            .with_vram_budget(vram_budget_bytes, 512 * 1024 * 1024);
+
+            // Extract companion TensorFS PDD-8 Turbo checkpoint (`fl2va_turbo` / `ref2va_turbo`) once when
+            // `req.turbo == true` and no explicit file or byte override was provided, scoped to the
+            // resolved `effective_trunk` so single-trunk `transformer_ref` checkpoints load `ref2va_turbo`.
+            let (extracted_pdd8_bytes, extracted_adaln_layout) = if req.turbo
+                && req.pdd8_overlay_path.is_none()
+                && checkpoints.pdd8_overlay_bytes.is_none()
+                && let Some(ref pdd8_ck) = checkpoints.pdd8_checkpoint
+            {
+                let (bytes, layout) = extract_pdd8_component_safetensors(pdd8_ck, effective_trunk)?;
+                (Some(bytes), layout)
+            } else {
+                (None, None)
+            };
+            let effective_pdd8_bytes = checkpoints
+                .pdd8_overlay_bytes
+                .as_deref()
+                .or(extracted_pdd8_bytes.as_deref());
+
+            // Build and validate adapters once (preserving `AdalnTableLayout` from `timestep-plan.json`
+            // and passing post-bake `validated_loras` into `execute_minimax_h3_with_components_inner`).
+            let mut pre_adapters = build_h3_adapter_stack_for_trunk(
+                req,
+                effective_trunk,
+                Some(&cfg),
+                effective_pdd8_bytes,
+                None,
+                extracted_adaln_layout,
+            )?;
+            if !req.turbo && pre_adapters.adaln_tables.is_none() {
+                pre_adapters.adaln_tables =
+                    load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &cfg)?;
+            }
+            let (weights, validated_loras) =
+                MinimaxH3Weights::load_with_loras(&cfg, &loader, pre_adapters.lora_set.take())?;
+            pre_adapters.lora_set = validated_loras;
+            let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
+            if let Some(ref pg) = dist {
+                pipeline = pipeline.with_dist(Arc::clone(pg));
+            }
+
+            let v_enc_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(vae_ck),
+                vae_comp_name,
+                QuantPolicy::force_bf16(),
+            )?;
+            let video_encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &v_enc_loader)
+                .map_err(|e| Error::Config(format!("H3VaeEncoder::load failed: {e}")))?;
+
+            let v_dec_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(vae_ck),
+                vae_comp_name,
+                QuantPolicy::force_bf16(),
+            )?;
+            let video_decoder = H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
+                .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
+
+            let audio_ctx = build_audio_vae_step_ctx(&engine)?;
+            let audio_vae = load_audio_vae_from_checkpoint(audio_vae_ck, &audio_ctx)?;
+
+            WarmMinimaxH3Runner {
+                engine,
+                pipeline,
+                video_encoder,
+                video_decoder,
+                audio_ctx,
+                audio_vae,
+                adapters: CachedH3Adapters::from_built(pre_adapters),
+            }
+        }
+    };
+
+    let res = execute_minimax_h3_with_components_inner(
         request_id,
         req,
-        &mut pipeline,
-        Some(&video_encoder),
-        Some(&mut video_decoder),
-        Some(&audio_vae),
-        &audio_ctx,
+        &mut warm.pipeline,
+        Some(&warm.video_encoder),
+        Some(&mut warm.video_decoder),
+        Some(&warm.audio_vae),
+        &warm.audio_ctx,
         llm_cfg,
         llm_cache,
-        effective_pdd8_bytes,
-        Some(pre_adapters),
+        checkpoints.pdd8_overlay_bytes.as_deref(),
+        Some(warm.adapters.to_built()),
         false,
         work_dir,
         cancel_flag,
         writer,
-    )?;
-    if let Some((used, _)) = engine.mem_info() {
-        out.peak_vram_bytes = out.peak_vram_bytes.max(used);
+    )
+    .map(|mut out| {
+        if let Some((used, _)) = warm.engine.mem_info() {
+            out.peak_vram_bytes = out.peak_vram_bytes.max(used);
+        }
+        out
+    });
+
+    if res.is_ok()
+        && let Some(cache) = warm_cache
+    {
+        cache.insert(warm_key, WarmRunner::MinimaxH3(Box::new(warm)));
     }
-    Ok(out)
+    res
 }
 
 // ============================================================================
@@ -4412,5 +4639,68 @@ mod tests {
         assert!((tables.block_tables[0][0] - 0.25).abs() < 1e-6);
         assert!((tables.block_tables[1][0] - 0.5).abs() < 1e-6);
         assert!((tables.norm_out_table[0] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pdd8_manifest_sha256_preserved_from_overlay_bytes_and_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 8usize;
+        let rank = 2usize;
+        let mut data = Vec::new();
+        let mut meta = serde_json::Map::new();
+        let mut push = |name: &str, shape: Vec<usize>, vals: &[f32]| {
+            let start = data.len();
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = data.len();
+            meta.insert(
+                name.to_owned(),
+                json!({ "dtype": "F32", "shape": shape, "data_offsets": [start, end] }),
+            );
+        };
+        push("transformer_blocks.0.attn.to_q.lora_down", vec![rank, dim], &vec![0.1; rank * dim]);
+        push("transformer_blocks.0.attn.to_q.lora_up", vec![dim, rank], &vec![0.2; dim * rank]);
+        push("proj_out.weight", vec![8, 4, dim], &vec![0.5; 8 * 4 * dim]);
+        push("proj_out.bias", vec![8, 4], &[0.5; 8 * 4]);
+        push("audio_proj_out.weight", vec![8, 2, dim], &vec![0.5; 8 * 2 * dim]);
+        push("audio_proj_out.bias", vec![8, 2], &[0.5; 8 * 2]);
+
+        let hdr_bytes = serde_json::to_vec(&Value::Object(meta)).unwrap();
+        let mut st_bytes = Vec::with_capacity(8 + hdr_bytes.len() + data.len());
+        st_bytes.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(&hdr_bytes);
+        st_bytes.extend_from_slice(&data);
+        let expected_manifest = format!("sha256:{}", hex_digest(&st_bytes));
+
+        // 1. Built from raw bytes -> exact `sha256:<hex>` manifest recorded.
+        let req_bytes = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "calm ocean", "turbo": true }),
+            "generate_turbo",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let built_bytes = build_h3_adapter_stack(&req_bytes, Some(&st_bytes), None).unwrap();
+        assert_eq!(
+            built_bytes.pdd8_manifest_sha256.as_deref(),
+            Some(expected_manifest.as_str())
+        );
+
+        // 2. Built from `pdd8_overlay_path` -> identical `sha256:<hex>` manifest recorded.
+        let overlay_path = dir.path().join("pdd8_turbo.safetensors");
+        fs::write(&overlay_path, &st_bytes).unwrap();
+        let mut req_file = req_bytes.clone();
+        req_file.pdd8_overlay_path = Some(overlay_path);
+        let built_file = build_h3_adapter_stack(&req_file, None, None).unwrap();
+        assert_eq!(
+            built_file.pdd8_manifest_sha256.as_deref(),
+            Some(expected_manifest.as_str())
+        );
+
+        // 3. Non-turbo request records `None`.
+        let mut req_base = req_bytes;
+        req_base.turbo = false;
+        let built_base = build_h3_adapter_stack(&req_base, Some(&st_bytes), None).unwrap();
+        assert!(built_base.pdd8_manifest_sha256.is_none());
     }
 }

@@ -38,11 +38,11 @@ use sdxl::vae::{VaeDecoder, VaeEncoder, VaeTileConfig, check_finite_rgb};
 use sdxl::SDXL_DEFAULT_TEXT_TOKENS;
 use sdxl::SDXL_LATENT_SCALE;
 use serde_json::Value;
-#[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
 #[cfg(feature = "cuda")]
 use strassen::engine::Engine;
+use strassen::models::ModelFamily;
 use strassen::tokenizer::Tokenizer;
 use strassen::v1::tensor::{Layout, Tensor};
 #[cfg(feature = "cuda")]
@@ -54,6 +54,9 @@ use tensorfs::store::Checkpoint;
 use crate::minimax_h3_app::MediaSource;
 #[cfg(feature = "cuda")]
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::warm_cache::WarmRunnerKey;
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 /// Exact power-of-2 timestep delta used when extracting raw CFG-blended UNet noise prediction
 /// `pred` from `SdxlUnet::denoise_step(..., sigma = 0.0, sigma_next = 256.0)` for
@@ -607,15 +610,45 @@ struct WarmSdxlStepCache {
     graph: strassen::v1::graph::StepGraph,
 }
 
+/// Build the exact [`WarmRunnerKey`] for SDXL (`SdxlPromptEncoder` + `SdxlUnet` + `VaeDecoder` +
+/// lazy `VaeEncoder` + `StepGraph`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_sdxl_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    vae_sha256: &str,
+    text_encoder_1_sha256: Option<&str>,
+    text_encoder_2_sha256: Option<&str>,
+    allow_synthetic_conditioning: bool,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    let mut key = WarmRunnerKey::new(
+        ModelFamily::Sdxl,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        vae_sha256,
+        quant_policy,
+    )
+    .with_flag(
+        "allow_synthetic_conditioning",
+        allow_synthetic_conditioning.to_string(),
+    );
+    if let Some(sha) = text_encoder_1_sha256 {
+        key = key.with_companion("text_encoder", sha);
+    }
+    if let Some(sha) = text_encoder_2_sha256 {
+        key = key.with_companion("text_encoder_2", sha);
+    }
+    key
+}
+
 /// Cached resident SDXL GPU runner held on `LoadedConstruction` across warm invokes
 /// (`Engine` + `SdxlPromptEncoder` + `SdxlUnet` + `VaeDecoder` + lazy `VaeEncoder` + step graph).
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmSdxlRunner {
-    primary_sha256: String,
-    vae_sha256: String,
-    device: i32,
-    vram_budget_bytes: u64,
-    allow_synthetic_conditioning: bool,
     engine: Arc<Engine>,
     model_cfg: sdxl::SdxlConfig,
     vae_cfg: VaeConfig,
@@ -855,7 +888,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
     all_checkpoints: &[Arc<Checkpoint>],
     fallback_tokenizer_1: Option<Arc<Tokenizer>>,
     fallback_tokenizer_2: Option<Arc<Tokenizer>>,
-    warm_sdxl: &mut Option<WarmSdxlRunner>,
+    warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -895,270 +928,292 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
     let num_images = params.num_images.max(1);
 
     if vram_budget_bytes >= SDXL_CORESIDENT_MIN_VRAM {
-        let primary_sha = &primary_checkpoint.id().sha256;
-        let vae_sha = &vae_source.id().sha256;
-        let reuse_warm = warm_sdxl.as_ref().is_some_and(|w| {
-            &w.primary_sha256 == primary_sha
-                && &w.vae_sha256 == vae_sha
-                && w.device == device
-                && w.vram_budget_bytes == vram_budget_bytes
-                && w.allow_synthetic_conditioning == allow_synthetic_conditioning
-        });
-        if !reuse_warm {
-            *warm_sdxl = None;
-            let engine = Engine::cuda(
-                EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_vmm_streaming(true)
-                    .with_vram_budget_bytes(vram_budget_bytes),
-            )?;
-            let model_cfg = SdxlConfig::from_component(
-                primary_checkpoint
-                    .component("unet")
-                    .map_err(|e| Error::Weights(e.to_string()))?,
-            )
-            .map_err(|e| Error::Config(e.to_string()))?;
-            let vae_cfg = VaeConfig::from_component(
-                vae_source
-                    .component("vae")
-                    .map_err(|e| Error::Weights(e.to_string()))?,
-            )
-            .unwrap_or_else(|_| VaeConfig::sdxl());
-            let prompt_encoder = try_load_sdxl_prompt_encoder(
-                Arc::clone(&engine),
-                all_checkpoints,
-                fallback_tokenizer_1,
-                fallback_tokenizer_2,
-            )?;
-            if prompt_encoder.is_none() && !allow_synthetic_conditioning {
-                return Err(Error::Config(
-                    "SDXL prompt conditioning requires `text_encoder` + `text_encoder_2` weights and tokenizers; refusing silent fallback to random embeddings".into(),
-                ));
-            }
-            let act_est = SdxlModel::new(model_cfg.clone()).estimate_activation_bytes_for(
-                params.width.max(1024),
-                params.height.max(1024),
-                2,
-            );
-            let unet_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(&primary_checkpoint),
-                "unet",
-                sdxl_unet_default_quant_policy(),
-            )?
-            .with_vram_budget(engine.vram_budget_bytes(), act_est);
-            let unet = SdxlUnet::load(model_cfg.clone(), &unet_loader)?;
-            let vae_dec_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(&vae_source),
-                "vae",
-                QuantPolicy::force_bf16(),
-            )?;
-            let vae_decoder = VaeDecoder::load(vae_cfg.clone(), &vae_dec_loader)?;
-            // Pre-warm cuDNN 9 NHWC Graph Conv2d scratch for the largest default VAE decoder tile
-            // (`1×256×512×512 -> 128, 3×3, pad=1, stride=1`) so first VAE decode never triggers a
-            // post-capture cuDNN scratch reallocation underneath resident UNet CUDA graphs.
-            let _ = engine.prepare_cudnn_conv2d(1, 256, 512, 512, 128, 3, 3, 1, 1, 1, 1);
-            *warm_sdxl = Some(WarmSdxlRunner {
-                primary_sha256: primary_sha.clone(),
-                vae_sha256: vae_sha.clone(),
-                device,
-                vram_budget_bytes,
-                allow_synthetic_conditioning,
-                engine,
-                model_cfg,
-                vae_cfg,
-                prompt_encoder,
-                unet,
-                vae_decoder,
-                vae_encoder: None,
-                vae_decoder_primed: false,
-                vae_encoder_primed_hw: None,
-                step_cache: None,
-            });
+        let te1_sha = all_checkpoints
+            .iter()
+            .find(|ck| ck.header().component("text_encoder").is_some())
+            .map(|ck| ck.id().sha256.as_str());
+        let te2_sha = all_checkpoints
+            .iter()
+            .find(|ck| ck.header().component("text_encoder_2").is_some())
+            .map(|ck| ck.id().sha256.as_str());
+        let quant_policy = sdxl_unet_default_quant_policy();
+        let warm_key = build_sdxl_warm_key(
+            device,
+            vram_budget_bytes,
+            &primary_checkpoint.id().sha256,
+            &vae_source.id().sha256,
+            te1_sha,
+            te2_sha,
+            allow_synthetic_conditioning,
+            quant_policy.clone(),
+        );
+        let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+        if let Some(ev_dev) = evicted_device {
+            let _ = strassen::alloc::make_driver_room(ev_dev);
         }
-
-        let warm = warm_sdxl.as_mut().expect("warm SDXL runner initialized above");
-
-        // Phase 1: Dual-CLIP prompt conditioning on resident `SdxlPromptEncoder`.
-        let conditioning = if let Some(ref prompt_encoder) = warm.prompt_encoder {
-            let clip_ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
-            let cond = encode_sdxl_conditioning(
-                prompt_encoder,
-                &clip_ctx,
-                &params.prompt,
-                &params.negative_prompt,
-                params.guidance_scale,
-                params.width,
-                params.height,
-                warm.model_cfg.addition_time_embed_dim,
-            )?;
-            if let Some((used, _)) = warm.engine.mem_info() {
-                peak_vram_bytes = peak_vram_bytes.max(used);
-            }
-            cond
-        } else {
-            build_synthetic_sdxl_conditioning(&warm.model_cfg, params)
-        };
-
-        // Phase 2 (optional img2img): Lazily load `VaeEncoder` and encode center-cropped `init_image`.
-        let img2img_clean_latent: Option<Vec<f32>> = if let Some(ref src) = extras.init_image {
-            let (iw, ih, irgb) = decode_sdxl_media_rgb(src)?;
-            if warm.vae_encoder.is_none() {
-                let vae_enc_loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&warm.engine),
+        let mut warm = match cached {
+            Some(WarmRunner::Sdxl(runner)) => *runner,
+            _ => {
+                let engine = Engine::cuda(
+                    EngineConfig::new()
+                        .with_device(device)
+                        .with_sidecar_path(sidecar_path)
+                        .with_vmm_streaming(true)
+                        .with_vram_budget_bytes(vram_budget_bytes),
+                )?;
+                let model_cfg = SdxlConfig::from_component(
+                    primary_checkpoint
+                        .component("unet")
+                        .map_err(|e| Error::Weights(e.to_string()))?,
+                )
+                .map_err(|e| Error::Config(e.to_string()))?;
+                let vae_cfg = VaeConfig::from_component(
+                    vae_source
+                        .component("vae")
+                        .map_err(|e| Error::Weights(e.to_string()))?,
+                )
+                .unwrap_or_else(|_| VaeConfig::sdxl());
+                let prompt_encoder = try_load_sdxl_prompt_encoder(
+                    Arc::clone(&engine),
+                    all_checkpoints,
+                    fallback_tokenizer_1,
+                    fallback_tokenizer_2,
+                )?;
+                if prompt_encoder.is_none() && !allow_synthetic_conditioning {
+                    return Err(Error::Config(
+                        "SDXL prompt conditioning requires `text_encoder` + `text_encoder_2` weights and tokenizers; refusing silent fallback to random embeddings".into(),
+                    ));
+                }
+                let act_est = SdxlModel::new(model_cfg.clone()).estimate_activation_bytes_for(
+                    params.width.max(1024),
+                    params.height.max(1024),
+                    2,
+                );
+                let unet_loader = WeightLoader::from_checkpoint_live(
+                    Arc::clone(&engine),
+                    Arc::clone(&primary_checkpoint),
+                    "unet",
+                    quant_policy,
+                )?
+                .with_vram_budget(engine.vram_budget_bytes(), act_est);
+                let unet = SdxlUnet::load(model_cfg.clone(), &unet_loader)?;
+                let vae_dec_loader = WeightLoader::from_checkpoint_live(
+                    Arc::clone(&engine),
                     Arc::clone(&vae_source),
                     "vae",
                     QuantPolicy::force_bf16(),
                 )?;
-                warm.vae_encoder = Some(VaeEncoder::load(warm.vae_cfg.clone(), &vae_enc_loader)?);
-            }
-            let vae_enc = warm
-                .vae_encoder
-                .as_ref()
-                .expect("SDXL VaeEncoder initialized above");
-            let enc_ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
-            let resized = center_crop_and_resize_rgb8(&irgb, iw, ih, params.width, params.height)?;
-            let nchw = rgb8_to_nchw_neg1_1(&resized, params.width, params.height)?;
-            let rgb_t = upload_nchw_for_vae(
-                &enc_ctx,
-                &nchw,
-                [1, 3, params.height as usize, params.width as usize],
-            )?;
-            let clean = vae_enc.encode_nchw(&enc_ctx, &rgb_t, true)?;
-            let enc_hw = (params.width, params.height);
-            if warm.vae_encoder_primed_hw != Some(enc_hw) {
-                warm.vae_encoder_primed_hw = Some(enc_hw);
-                // Defense-in-depth for older sidecars without `strassen_cudnn_scratch_generation`:
-                // invalidate resident UNet graphs after `VaeEncoder` runs at a new resolution.
-                if !warm.engine.has_cudnn_scratch_generation()
-                    && let Some(ref mut sc) = warm.step_cache
-                {
-                    sc.graph.invalidate_all();
+                let vae_decoder = VaeDecoder::load(vae_cfg.clone(), &vae_dec_loader)?;
+                // Pre-warm cuDNN 9 NHWC Graph Conv2d scratch for the largest default VAE decoder tile
+                // (`1×256×512×512 -> 128, 3×3, pad=1, stride=1`) so first VAE decode never triggers a
+                // post-capture cuDNN scratch reallocation underneath resident UNet CUDA graphs.
+                let _ = engine.prepare_cudnn_conv2d(1, 256, 512, 512, 128, 3, 3, 1, 1, 1, 1);
+                WarmSdxlRunner {
+                    engine,
+                    model_cfg,
+                    vae_cfg,
+                    prompt_encoder,
+                    unet,
+                    vae_decoder,
+                    vae_encoder: None,
+                    vae_decoder_primed: false,
+                    vae_encoder_primed_hw: None,
+                    step_cache: None,
                 }
             }
-            let clean_f32 = enc_ctx.to_host_f32(&clean)?;
-            validate_and_log_encoded_latent(&clean_f32, params.width, params.height)?;
-            Some(clean_f32)
-        } else {
-            None
         };
 
-        // Phase 3: Reuse resident UNet & step state/graph when `(batch, h0, w0, seq_len)` matches.
-        let reuse_step = warm.step_cache.as_ref().is_some_and(|sc| {
-            sc.batch == conditioning.batch
-                && sc.h0 == h0
-                && sc.w0 == w0
-                && sc.seq_len == conditioning.seq_len
-        });
-        if !reuse_step {
-            warm.step_cache = None;
-            let ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
-            let state = SdxlStepState::allocate(
-                &ctx,
-                &warm.model_cfg,
-                conditioning.batch,
-                h0,
-                w0,
-                conditioning.seq_len,
-            )?;
-            warm.step_cache = Some(WarmSdxlStepCache {
-                batch: conditioning.batch,
-                h0,
-                w0,
-                seq_len: conditioning.seq_len,
-                ctx,
-                state,
-                graph: StepGraph::new(true),
+        let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
+            // Phase 1: Dual-CLIP prompt conditioning on resident `SdxlPromptEncoder`.
+            let conditioning = if let Some(ref prompt_encoder) = warm.prompt_encoder {
+                let clip_ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
+                let cond = encode_sdxl_conditioning(
+                    prompt_encoder,
+                    &clip_ctx,
+                    &params.prompt,
+                    &params.negative_prompt,
+                    params.guidance_scale,
+                    params.width,
+                    params.height,
+                    warm.model_cfg.addition_time_embed_dim,
+                )?;
+                if let Some((used, _)) = warm.engine.mem_info() {
+                    peak_vram_bytes = peak_vram_bytes.max(used);
+                }
+                cond
+            } else {
+                build_synthetic_sdxl_conditioning(&warm.model_cfg, params)
+            };
+
+            // Phase 2 (optional img2img): Lazily load `VaeEncoder` and encode center-cropped `init_image`.
+            let img2img_clean_latent: Option<Vec<f32>> = if let Some(ref src) = extras.init_image {
+                let (iw, ih, irgb) = decode_sdxl_media_rgb(src)?;
+                if warm.vae_encoder.is_none() {
+                    let vae_enc_loader = WeightLoader::from_checkpoint_live(
+                        Arc::clone(&warm.engine),
+                        Arc::clone(&vae_source),
+                        "vae",
+                        QuantPolicy::force_bf16(),
+                    )?;
+                    warm.vae_encoder =
+                        Some(VaeEncoder::load(warm.vae_cfg.clone(), &vae_enc_loader)?);
+                }
+                let vae_enc = warm
+                    .vae_encoder
+                    .as_ref()
+                    .expect("SDXL VaeEncoder initialized above");
+                let enc_ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
+                let resized =
+                    center_crop_and_resize_rgb8(&irgb, iw, ih, params.width, params.height)?;
+                let nchw = rgb8_to_nchw_neg1_1(&resized, params.width, params.height)?;
+                let rgb_t = upload_nchw_for_vae(
+                    &enc_ctx,
+                    &nchw,
+                    [1, 3, params.height as usize, params.width as usize],
+                )?;
+                let clean = vae_enc.encode_nchw(&enc_ctx, &rgb_t, true)?;
+                let enc_hw = (params.width, params.height);
+                if warm.vae_encoder_primed_hw != Some(enc_hw) {
+                    warm.vae_encoder_primed_hw = Some(enc_hw);
+                    // Defense-in-depth for older sidecars without `strassen_cudnn_scratch_generation`:
+                    // invalidate resident UNet graphs after `VaeEncoder` runs at a new resolution.
+                    if !warm.engine.has_cudnn_scratch_generation()
+                        && let Some(ref mut sc) = warm.step_cache
+                    {
+                        sc.graph.invalidate_all();
+                    }
+                }
+                let clean_f32 = enc_ctx.to_host_f32(&clean)?;
+                validate_and_log_encoded_latent(&clean_f32, params.width, params.height)?;
+                Some(clean_f32)
+            } else {
+                None
+            };
+
+            // Phase 3: Reuse resident UNet & step state/graph when `(batch, h0, w0, seq_len)` matches.
+            let reuse_step = warm.step_cache.as_ref().is_some_and(|sc| {
+                sc.batch == conditioning.batch
+                    && sc.h0 == h0
+                    && sc.w0 == w0
+                    && sc.seq_len == conditioning.seq_len
             });
-        }
-        let step_cache = warm
-            .step_cache
-            .as_mut()
-            .expect("SDXL step_cache initialized above");
-        step_cache
-            .ctx
-            .upload_f32_as_bf16_into(&mut step_cache.state.prompt_embeds, &conditioning.prompt_embeds_f32)?;
-        step_cache
-            .ctx
-            .upload_bf16_into(&mut step_cache.state.add_emb_in, &conditioning.add_emb_in_bf16)?;
+            if !reuse_step {
+                warm.step_cache = None;
+                let ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
+                let state = SdxlStepState::allocate(
+                    &ctx,
+                    &warm.model_cfg,
+                    conditioning.batch,
+                    h0,
+                    w0,
+                    conditioning.seq_len,
+                )?;
+                warm.step_cache = Some(WarmSdxlStepCache {
+                    batch: conditioning.batch,
+                    h0,
+                    w0,
+                    seq_len: conditioning.seq_len,
+                    ctx,
+                    state,
+                    graph: StepGraph::new(true),
+                });
+            }
+            let step_cache = warm
+                .step_cache
+                .as_mut()
+                .expect("SDXL step_cache initialized above");
+            step_cache.ctx.upload_f32_as_bf16_into(
+                &mut step_cache.state.prompt_embeds,
+                &conditioning.prompt_embeds_f32,
+            )?;
+            step_cache.ctx.upload_bf16_into(
+                &mut step_cache.state.add_emb_in,
+                &conditioning.add_emb_in_bf16,
+            )?;
 
-        let SdxlDenoiseBatch {
-            latents: denoised_latents,
-            cancelled,
-            global_step,
-        } = run_sdxl_denoise_loop(
-            request_id,
-            &warm.engine,
-            &mut warm.unet,
-            &mut step_cache.ctx,
-            &mut step_cache.state,
-            &mut step_cache.graph,
-            params,
-            extras,
-            img2img_clean_latent.as_deref(),
-            h0,
-            w0,
-            cancel_flag,
-            writer,
-            &mut peak_vram_bytes,
-        )?;
-        if cancelled {
-            return Ok((Vec::new(), true, peak_vram_bytes));
-        }
-
-        // Phase 5: Tiled VAE decode on resident `VaeDecoder` + `check_finite_rgb`.
-        let dec_ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
-        let mut images = Vec::with_capacity(denoised_latents.len());
-        for (img_idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
-            if cancel_flag.load(Ordering::Acquire) {
+            let SdxlDenoiseBatch {
+                latents: denoised_latents,
+                cancelled,
+                global_step,
+            } = run_sdxl_denoise_loop(
+                request_id,
+                &warm.engine,
+                &mut warm.unet,
+                &mut step_cache.ctx,
+                &mut step_cache.state,
+                &mut step_cache.graph,
+                params,
+                extras,
+                img2img_clean_latent.as_deref(),
+                h0,
+                w0,
+                cancel_flag,
+                writer,
+                &mut peak_vram_bytes,
+            )?;
+            if cancelled {
                 return Ok((Vec::new(), true, peak_vram_bytes));
             }
-            let decode_t0 = Instant::now();
-            let png_bytes = decode_sdxl_latent_tiled_to_png(
-                &warm.vae_decoder,
-                &dec_ctx,
-                &latent_f32,
-                params.width,
-                params.height,
-                VaeTileConfig::default(),
-            )?;
-            if !warm.vae_decoder_primed {
-                warm.vae_decoder_primed = true;
-                // Defense-in-depth for older sidecars without `strassen_cudnn_scratch_generation`:
-                // invalidate resident UNet graphs after the first `VaeDecoder` run.
-                if !warm.engine.has_cudnn_scratch_generation()
-                    && let Some(ref mut sc) = warm.step_cache
-                {
-                    sc.graph.invalidate_all();
+
+            // Phase 5: Tiled VAE decode on resident `VaeDecoder` + `check_finite_rgb`.
+            let dec_ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
+            let mut images = Vec::with_capacity(denoised_latents.len());
+            for (img_idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Ok((Vec::new(), true, peak_vram_bytes));
                 }
+                let decode_t0 = Instant::now();
+                let png_bytes = decode_sdxl_latent_tiled_to_png(
+                    &warm.vae_decoder,
+                    &dec_ctx,
+                    &latent_f32,
+                    params.width,
+                    params.height,
+                    VaeTileConfig::default(),
+                )?;
+                if !warm.vae_decoder_primed {
+                    warm.vae_decoder_primed = true;
+                    // Defense-in-depth for older sidecars without `strassen_cudnn_scratch_generation`:
+                    // invalidate resident UNet graphs after the first `VaeDecoder` run.
+                    if !warm.engine.has_cudnn_scratch_generation()
+                        && let Some(ref mut sc) = warm.step_cache
+                    {
+                        sc.graph.invalidate_all();
+                    }
+                }
+                if let Some((used, _)) = warm.engine.mem_info() {
+                    peak_vram_bytes = peak_vram_bytes.max(used);
+                }
+                let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+                send_progress_frame(
+                    writer,
+                    request_id,
+                    "decoding",
+                    (img_idx as u64) + 1,
+                    u64::from(num_images),
+                    decode_ms,
+                    global_step + (img_idx as u64) + 1,
+                )?;
+                images.push(GeneratedImage {
+                    png_bytes,
+                    width: params.width,
+                    height: params.height,
+                    seed: img_seed,
+                });
             }
-            if let Some((used, _)) = warm.engine.mem_info() {
-                peak_vram_bytes = peak_vram_bytes.max(used);
-            }
-            let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
-            send_progress_frame(
-                writer,
-                request_id,
-                "decoding",
-                (img_idx as u64) + 1,
-                u64::from(num_images),
-                decode_ms,
-                global_step + (img_idx as u64) + 1,
-            )?;
-            images.push(GeneratedImage {
-                png_bytes,
-                width: params.width,
-                height: params.height,
-                seed: img_seed,
-            });
+            Ok((images, false, peak_vram_bytes))
+        })();
+
+        if run_res.is_ok() {
+            warm_cache.insert(warm_key, WarmRunner::Sdxl(Box::new(warm)));
         }
-        return Ok((images, false, peak_vram_bytes));
+        return run_res;
     }
 
     // Constrained-VRAM fallback (< 10 GiB): drop each phase before loading the next.
-    *warm_sdxl = None;
+    if let Some(ev_dev) = warm_cache.clear() {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
+    }
     let engine = Engine::cuda(
         EngineConfig::new()
             .with_device(device)

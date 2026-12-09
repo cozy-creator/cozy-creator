@@ -26,6 +26,7 @@ use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
+use strassen::models::ModelFamily;
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::v1::nn;
 use strassen::v1::tensor::{DType, Layout, Tensor};
@@ -40,6 +41,9 @@ use crate::media_io::{
 use crate::minimax_h3_app::resize_rgb8;
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::warm_cache::WarmRunnerKey;
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use krea_2::{Krea2Config, Krea2Transformer2DModel, Krea2Vae, krea2_vae_config};
@@ -684,6 +688,32 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
     Ok((images, false, peak_vram_bytes))
 }
 
+/// Build the exact [`WarmRunnerKey`] for Krea 2 (`Krea2Pipeline` + `Krea2Vae`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn build_krea2_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    vae_sha256: &str,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    WarmRunnerKey::new(
+        ModelFamily::Krea2,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        vae_sha256,
+        quant_policy,
+    )
+}
+
+/// Resident GPU runner for `ModelFamily::Krea2` cached across warm invokes.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmKrea2Runner {
+    engine: Arc<Engine>,
+    pipeline: Krea2Pipeline,
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Krea2`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -691,6 +721,7 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
     request_id: &str,
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
+    warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -716,54 +747,78 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
             )
         })?;
 
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(true)
-            .with_vram_budget_bytes(vram_budget_bytes),
-    )?;
+    let quant_policy = QuantPolicy::auto();
+    let warm_key = build_krea2_warm_key(
+        device,
+        vram_budget_bytes,
+        &primary_checkpoint.id().sha256,
+        &vae_source.id().sha256,
+        quant_policy.clone(),
+    );
 
-    let dit_comp = primary_checkpoint
-        .component("transformer")
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let dit_cfg =
-        Krea2Config::from_component(dit_comp).map_err(|e| Error::Config(e.to_string()))?;
-    let dit_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(&primary_checkpoint),
-        "transformer",
-        QuantPolicy::auto(),
-    )?
-    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-    let transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
+    }
+    let mut warm = match cached {
+        Some(WarmRunner::Krea2(runner)) => *runner,
+        _ => {
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(true)
+                    .with_vram_budget_bytes(vram_budget_bytes),
+            )?;
 
-    let vae_comp = vae_source
-        .component("vae")
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
-        .unwrap_or_else(|_| krea2_vae_config());
-    let vae_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        vae_source,
-        "vae",
-        QuantPolicy::force_bf16(),
-    )?;
-    let vae = Krea2Vae::load(vae_cfg, &vae_loader)
-        .map_err(|e| Error::Weights(format!("Krea 2 VAE load failed: {e}")))?;
+            let dit_comp = primary_checkpoint
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dit_cfg = Krea2Config::from_component(dit_comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&primary_checkpoint),
+                "transformer",
+                quant_policy,
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
 
-    let mut pipeline = Krea2Pipeline::new(transformer, Some(vae));
-    execute_krea2_with_pipeline(
+            let vae_comp = vae_source
+                .component("vae")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
+                .unwrap_or_else(|_| krea2_vae_config());
+            let vae_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                vae_source,
+                "vae",
+                QuantPolicy::force_bf16(),
+            )?;
+            let vae = Krea2Vae::load(vae_cfg, &vae_loader)
+                .map_err(|e| Error::Weights(format!("Krea 2 VAE load failed: {e}")))?;
+
+            let pipeline = Krea2Pipeline::new(transformer, Some(vae));
+            WarmKrea2Runner { engine, pipeline }
+        }
+    };
+
+    let res = execute_krea2_with_pipeline(
         request_id,
-        engine,
-        &mut pipeline,
+        Arc::clone(&warm.engine),
+        &mut warm.pipeline,
         params,
         extras,
         llm_cfg,
         llm_cache,
         cancel_flag,
         writer,
-    )
+    );
+    if res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::Krea2(Box::new(warm)));
+    }
+    res
 }
 
 #[cfg(test)]

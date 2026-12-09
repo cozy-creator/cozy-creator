@@ -32,3 +32,4 @@ pub mod relayvsr_app;
 pub mod sdxl_app;
 pub mod server;
 pub mod upscale_dat2_app;
+pub mod warm_cache;
