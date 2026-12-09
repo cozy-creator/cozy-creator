@@ -7,6 +7,7 @@ use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
 use strassen::v1::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
+use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
 
 use crate::attention::SpatialWindow;
@@ -271,12 +272,9 @@ impl WanVsrConfig {
 
     /// Infer [`WanVsrConfig`] from a `tensorfs` `wan` component's tensor shapes.
     pub fn from_component(component: &Component) -> Result<Self> {
+        let insp = ComponentInspector::new(component);
         let shape_of = |key: &str| -> Result<&[u64]> {
-            component
-                .tensors
-                .iter()
-                .find(|t| t.key == key)
-                .map(|t| t.shape.as_slice())
+            insp.tensor_shape(key)
                 .ok_or_else(|| Error::Weights(format!("WanVSR component missing tensor {key:?}")))
         };
 
@@ -347,16 +345,8 @@ impl WanVsrConfig {
         }
         let out_channels = (proj_out[0] as usize) / patch_prod;
 
-        let num_layers = component
-            .tensors
-            .iter()
-            .filter_map(|t| {
-                let rest = t.key.strip_prefix("blocks.")?;
-                let idx_str = rest.split('.').next()?;
-                idx_str.parse::<usize>().ok()
-            })
-            .max()
-            .map(|m| m + 1)
+        let num_layers = insp
+            .count_indexed_prefix("blocks.")
             .ok_or_else(|| Error::Weights("WanVSR component contains no blocks.<i/> tensors".into()))?;
 
         let mut cfg = Self::canonical();
@@ -613,12 +603,9 @@ impl FlashVsrConfig {
 
     /// Infer [`FlashVsrConfig`] from a `tensorfs` `flash` component's tensor shapes.
     pub fn from_component(component: &Component) -> Result<Self> {
+        let insp = ComponentInspector::new(component);
         let shape_of = |key: &str| -> Result<&[u64]> {
-            component
-                .tensors
-                .iter()
-                .find(|t| t.key == key)
-                .map(|t| t.shape.as_slice())
+            insp.tensor_shape(key)
                 .ok_or_else(|| Error::Weights(format!("FlashVSR component missing tensor {key:?}")))
         };
 
@@ -671,16 +658,8 @@ impl FlashVsrConfig {
         }
         let upscale_factor = shuffle / FLASH_ENCODER_SCALE;
 
-        let depth = component
-            .tensors
-            .iter()
-            .filter_map(|t| {
-                let rest = t.key.strip_prefix("backbone.blocks.")?;
-                let idx_str = rest.split('.').next()?;
-                idx_str.parse::<usize>().ok()
-            })
-            .max()
-            .map(|m| m + 1)
+        let depth = insp
+            .count_indexed_prefix("backbone.blocks.")
             .ok_or_else(|| Error::Weights("FlashVSR component contains no backbone.blocks.<i/> tensors".into()))?;
 
         let variant = [

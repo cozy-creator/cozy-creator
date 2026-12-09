@@ -1590,19 +1590,7 @@ pub fn summarize_qwen2_latent(raw: &[u8]) -> (Vec<f32>, LatentStats) {
     summarize_bf16_latent(raw)
 }
 
-pub fn deterministic_bf16_vec(seed: u64, count: usize, scale: f32) -> Vec<u8> {
-    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
-    let mut out = Vec::with_capacity(count * 2);
-    for _ in 0..count {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let x = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        let u = ((x >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
-        out.extend_from_slice(&f32_to_bf16_bits(u * scale).to_le_bytes());
-    }
-    out
-}
+pub use strassen_components::fixture::deterministic_bf16_vec;
 
 /// Run Qwen-Image 2.1 benchmark on a live CUDA `Engine` (zero raw pointers, 100% `strassen::v1`).
 #[cfg(feature = "cuda")]

@@ -15,6 +15,7 @@ use strassen::scheduler::{
     MOSS_DEFAULT_TRAINING_SHIFT, build_schedule,
 };
 use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
 
 use crate::model::MOSSImageTransformer;
@@ -191,98 +192,63 @@ impl MossImageConfig {
     /// Infer exact [`MossImageConfig`] from a `tensorfs::format::Component`.
     pub fn from_component(component: &Component) -> strassen::Result<Self> {
         let mut cfg = Self::production();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-        let get_usize = |k: &str| {
-            json.get(k)
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-        };
-        let get_f64 = |k: &str| json.get(k).and_then(serde_json::Value::as_f64);
+        let insp = ComponentInspector::new(component);
 
-        let mut max_layer: Option<usize> = None;
-        let mut max_text_block: Option<usize> = None;
         let mut inferred_dim: Option<usize> = None;
-        let mut inferred_head_dim: Option<usize> = None;
-        let mut inferred_ffn_dim: Option<usize> = None;
-        let mut inferred_text_dim: Option<usize> = None;
-        let mut inferred_freq_dim: Option<usize> = None;
-        let mut inferred_latent_channels: Option<usize> = None;
+        let inferred_latent_channels = insp.shape_2d("video_embedder.weight").map(|(d, c)| {
+            inferred_dim = Some(d);
+            c
+        });
+        let inferred_text_dim = insp.shape_2d("text_embedder.proj.weight").map(|(d, td)| {
+            inferred_dim.get_or_insert(d);
+            td
+        });
+        let inferred_freq_dim = insp.shape_2d("time_embedding.0.weight").map(|(d, fd)| {
+            inferred_dim.get_or_insert(d);
+            fd
+        });
+        let inferred_head_dim = insp.shape_1d("layers.0.q_norm.weight");
+        let inferred_ffn_dim = insp.shape_2d("layers.0.proj.ffn_down.weight").map(|(d, ff)| {
+            inferred_dim.get_or_insert(d);
+            ff
+        });
 
-        for t in &component.tensors {
-            if let Some(idx) = t
-                .key
-                .strip_prefix("layers.")
-                .and_then(|r| r.split_once('.'))
-                .and_then(|(s, _)| s.parse::<usize>().ok())
-            {
-                max_layer = Some(max_layer.map_or(idx, |m| m.max(idx)));
-            }
-            if let Some(idx) = t
-                .key
-                .strip_prefix("text_embedder.blocks.")
-                .and_then(|r| r.split_once('.'))
-                .and_then(|(s, _)| s.parse::<usize>().ok())
-            {
-                max_text_block = Some(max_text_block.map_or(idx, |m| m.max(idx)));
-            }
-            match (t.key.as_str(), t.shape.as_slice()) {
-                ("video_embedder.weight", &[d, c]) => {
-                    inferred_dim = Some(d as usize);
-                    inferred_latent_channels = Some(c as usize);
-                }
-                ("text_embedder.proj.weight", &[d, td]) => {
-                    inferred_dim.get_or_insert(d as usize);
-                    inferred_text_dim = Some(td as usize);
-                }
-                ("time_embedding.0.weight", &[d, fd]) => {
-                    inferred_dim.get_or_insert(d as usize);
-                    inferred_freq_dim = Some(fd as usize);
-                }
-                ("layers.0.q_norm.weight", &[hd]) => {
-                    inferred_head_dim = Some(hd as usize);
-                }
-                ("layers.0.proj.ffn_down.weight", &[d, ff]) => {
-                    inferred_dim.get_or_insert(d as usize);
-                    inferred_ffn_dim = Some(ff as usize);
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(d) = get_usize("dim").or(inferred_dim) {
+        if let Some(d) = insp.get_usize("dim").or(inferred_dim) {
             cfg.dim = d;
         }
-        if let Some(ff) = get_usize("ffn_dim").or(inferred_ffn_dim) {
+        if let Some(ff) = insp.get_usize("ffn_dim").or(inferred_ffn_dim) {
             cfg.ffn_dim = ff;
         }
-        if let Some(td) = get_usize("text_dim").or(inferred_text_dim) {
+        if let Some(td) = insp.get_usize("text_dim").or(inferred_text_dim) {
             cfg.text_dim = td;
         }
-        if let Some(fd) = get_usize("freq_dim").or(inferred_freq_dim) {
+        if let Some(fd) = insp.get_usize("freq_dim").or(inferred_freq_dim) {
             cfg.freq_dim = fd;
         }
-        if let Some(lc) = get_usize("latent_channels").or(inferred_latent_channels) {
+        if let Some(lc) = insp.get_usize("latent_channels").or(inferred_latent_channels) {
             cfg.latent_channels = lc;
         }
-        if let Some(nl) = get_usize("num_layers").or_else(|| max_layer.map(|m| m + 1)) {
+        if let Some(nl) = insp
+            .get_usize("num_layers")
+            .or_else(|| insp.count_indexed_prefix("layers."))
+        {
             cfg.num_layers = nl;
         }
-        if let Some(tl) =
-            get_usize("text_embedder_layers").or_else(|| max_text_block.map(|m| m + 1))
+        if let Some(tl) = insp
+            .get_usize("text_embedder_layers")
+            .or_else(|| insp.count_indexed_prefix("text_embedder.blocks."))
         {
             cfg.text_embedder_layers = tl;
         }
-        if let Some(rb) = get_f64("rope_base") {
+        if let Some(rb) = insp.get_f64("rope_base") {
             cfg.rope_base = rb;
         }
-        if let Some(eps) = get_f64("eps") {
+        if let Some(eps) = insp.get_f64("eps") {
             cfg.eps = eps as f32;
         }
 
-        let explicit_heads = get_usize("num_heads");
-        let explicit_head_dim = get_usize("head_dim").or(inferred_head_dim);
+        let explicit_heads = insp.get_usize("num_heads");
+        let explicit_head_dim = insp.get_usize("head_dim").or(inferred_head_dim);
         match (explicit_heads, explicit_head_dim) {
             (Some(nh), Some(hd)) => {
                 cfg.num_heads = nh;
@@ -303,7 +269,8 @@ impl MossImageConfig {
             (None, None) => {}
         }
 
-        if let Some(arr) = json
+        if let Some(arr) = insp
+            .config_json()
             .get("uncond_skip_layers")
             .and_then(serde_json::Value::as_array)
         {

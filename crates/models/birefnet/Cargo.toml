@@ -13,11 +13,12 @@ path = "src/lib.rs"
 
 [features]
 default = []
-cuda = ["strassen/cuda"]
+cuda = ["strassen/cuda", "strassen-components/cuda"]
 
 [dependencies]
 serde.workspace = true
 strassen = { path = "../../strassen" }
+strassen-components.workspace = true
 strassen-media.workspace = true
 thiserror.workspace = true
 

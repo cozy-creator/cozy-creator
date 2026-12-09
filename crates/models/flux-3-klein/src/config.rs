@@ -9,6 +9,7 @@ use strassen::kernels::{BlockKernelOp, QuantLane};
 use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
 use strassen::scheduler::{FLUX3_DEFAULT_ALPHA, FlowScheduleKind, build_schedule};
 use strassen::v1::weights::{WeightLoader, WeightManifest};
+use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
 
 use crate::model::Flux3Transformer2DModel;
@@ -225,95 +226,77 @@ impl Flux3KleinConfig {
     /// Infer exact [`Flux3KleinConfig`] from a `tensorfs::format::Component` regardless of tensor order.
     pub fn from_component(component: &Component) -> strassen::Result<Self> {
         let mut cfg = Self::base();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-        let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
-        let get_f64 = |k: &str| json.get(k).and_then(serde_json::Value::as_f64);
-        let get_bool = |k: &str| json.get(k).and_then(serde_json::Value::as_bool);
+        let insp = ComponentInspector::new(component);
 
-        let mut max_img_mode: Option<usize> = None;
-        let mut max_cond_mode: Option<usize> = None;
-        let mut max_txt_mode: Option<usize> = None;
-        let mut max_single: Option<usize> = None;
-        let mut has_target_timestep = false;
+        let img_mode_count = insp.count_indexed_prefix("mode_blocks.image.");
+        let cond_mode_count = insp.count_indexed_prefix("mode_blocks.image_cond.");
+        let txt_mode_count = insp.count_indexed_prefix("txt_mode_blocks.");
+        let single_count = insp.count_indexed_prefix("single_transformer_blocks.");
+        let has_target_timestep = insp.has_prefix("target_timestep_embedder.");
+
         let mut inferred_dim: Option<usize> = None;
-        let mut inferred_head_dim: Option<usize> = None;
-        let mut inferred_ff_inner: Option<usize> = None;
-
-        for t in &component.tensors {
-            if let Some(idx) = parse_block_index(&t.key, "mode_blocks.image.") {
-                max_img_mode = Some(max_img_mode.map_or(idx, |m| m.max(idx)));
-            } else if let Some(idx) = parse_block_index(&t.key, "mode_blocks.image_cond.") {
-                max_cond_mode = Some(max_cond_mode.map_or(idx, |m| m.max(idx)));
-            } else if let Some(idx) = parse_block_index(&t.key, "txt_mode_blocks.") {
-                max_txt_mode = Some(max_txt_mode.map_or(idx, |m| m.max(idx)));
-            } else if let Some(idx) = parse_block_index(&t.key, "single_transformer_blocks.") {
-                max_single = Some(max_single.map_or(idx, |m| m.max(idx)));
-            }
-
-            if t.key.starts_with("target_timestep_embedder.") {
-                has_target_timestep = true;
-            }
-
-            match (t.key.as_str(), t.shape.as_slice()) {
-                ("x_embedders.image.weight", &[d, ic]) => {
-                    inferred_dim = Some(d as usize);
-                    cfg.in_channels = ic as usize;
-                }
-                ("x_embedders.image_cond.weight", &[d, cc]) => {
-                    inferred_dim.get_or_insert(d as usize);
-                    cfg.cond_in_channels = cc as usize;
-                }
-                ("proj_out.weight", &[oc, d]) => {
-                    cfg.out_channels = oc as usize;
-                    inferred_dim.get_or_insert(d as usize);
-                }
-                ("context_embedder.weight", &[d, jad]) => {
-                    inferred_dim.get_or_insert(d as usize);
-                    cfg.joint_attention_dim = jad as usize;
-                }
-                ("timestep_embedder.linear_1.weight", &[d, td]) => {
-                    inferred_dim.get_or_insert(d as usize);
-                    cfg.timestep_channels = td as usize;
-                }
-                ("mode_blocks.image.0.attn.norm_q.weight", &[hd])
-                | ("single_transformer_blocks.0.attn.norm_q.weight", &[hd]) => {
-                    inferred_head_dim = Some(hd as usize);
-                }
-                ("mode_blocks.image.0.ff.linear_out.weight", &[d, ff])
-                | ("single_transformer_blocks.0.ff.linear_out.weight", &[d, ff]) => {
-                    inferred_dim.get_or_insert(d as usize);
-                    inferred_ff_inner = Some(ff as usize);
-                }
-                _ => {}
-            }
+        if let Some((d, ic)) = insp.shape_2d("x_embedders.image.weight") {
+            inferred_dim = Some(d);
+            cfg.in_channels = ic;
         }
+        if let Some((d, cc)) = insp.shape_2d("x_embedders.image_cond.weight") {
+            inferred_dim.get_or_insert(d);
+            cfg.cond_in_channels = cc;
+        }
+        if let Some((oc, d)) = insp.shape_2d("proj_out.weight") {
+            cfg.out_channels = oc;
+            inferred_dim.get_or_insert(d);
+        }
+        if let Some((d, jad)) = insp.shape_2d("context_embedder.weight") {
+            inferred_dim.get_or_insert(d);
+            cfg.joint_attention_dim = jad;
+        }
+        if let Some((d, td)) = insp.shape_2d("timestep_embedder.linear_1.weight") {
+            inferred_dim.get_or_insert(d);
+            cfg.timestep_channels = td;
+        }
+        let inferred_head_dim = insp
+            .shape_1d("mode_blocks.image.0.attn.norm_q.weight")
+            .or_else(|| insp.shape_1d("single_transformer_blocks.0.attn.norm_q.weight"));
+        let inferred_ff_inner = insp
+            .shape_2d("mode_blocks.image.0.ff.linear_out.weight")
+            .or_else(|| insp.shape_2d("single_transformer_blocks.0.ff.linear_out.weight"))
+            .map(|(d, ff)| {
+                inferred_dim.get_or_insert(d);
+                ff
+            });
 
-        if let Some(v) = get_usize("in_channels") {
+        if let Some(v) = insp.get_usize("in_channels") {
             cfg.in_channels = v;
         }
-        if let Some(v) = get_usize("cond_in_channels") {
+        if let Some(v) = insp.get_usize("cond_in_channels") {
             cfg.cond_in_channels = v;
         }
-        if let Some(v) = get_usize("out_channels") {
+        if let Some(v) = insp.get_usize("out_channels") {
             cfg.out_channels = v;
         }
-        if let Some(v) = get_usize("joint_attention_dim") {
+        if let Some(v) = insp.get_usize("joint_attention_dim") {
             cfg.joint_attention_dim = v;
         }
-        if let Some(v) = get_usize("timestep_channels").or_else(|| get_usize("timestep_embed_dim")) {
+        if let Some(v) = insp
+            .get_usize("timestep_channels")
+            .or_else(|| insp.get_usize("timestep_embed_dim"))
+        {
             cfg.timestep_channels = v;
         }
-        if let Some(v) = get_usize("attention_head_dim").or(inferred_head_dim) {
+        if let Some(v) = insp.get_usize("attention_head_dim").or(inferred_head_dim) {
             cfg.head_dim = v;
         }
-        if let Some(v) = get_usize("num_attention_heads").or_else(|| get_usize("num_heads")) {
+        if let Some(v) = insp
+            .get_usize("num_attention_heads")
+            .or_else(|| insp.get_usize("num_heads"))
+        {
             cfg.num_heads = v;
-            cfg.dim = get_usize("dim")
+            cfg.dim = insp
+                .get_usize("dim")
                 .or(inferred_dim)
                 .unwrap_or_else(|| cfg.num_heads.saturating_mul(cfg.head_dim));
-        } else if let Some(d) = get_usize("dim").or(inferred_dim) {
+        } else if let Some(d) = insp.get_usize("dim").or(inferred_dim) {
             if cfg.head_dim == 0 || !d.is_multiple_of(cfg.head_dim) {
                 return Err(strassen::Error::Config(format!(
                     "Flux3Transformer2DModel dim ({d}) is not divisible by head_dim ({})",
@@ -324,7 +307,7 @@ impl Flux3KleinConfig {
             cfg.num_heads = d / cfg.head_dim;
         }
 
-        if let Some(v) = get_f64("mlp_ratio") {
+        if let Some(v) = insp.get_f64("mlp_ratio") {
             cfg.mlp_ratio = v as f32;
         } else if let Some(ff) = inferred_ff_inner {
             if cfg.dim == 0 {
@@ -335,25 +318,35 @@ impl Flux3KleinConfig {
             cfg.mlp_ratio = (ff as f64 / cfg.dim as f64) as f32;
         }
 
-        if let Some(v) = get_usize("num_mode_blocks").or_else(|| get_usize("num_layers")) {
+        if let Some(v) = insp
+            .get_usize("num_mode_blocks")
+            .or_else(|| insp.get_usize("num_layers"))
+        {
             cfg.num_mode_blocks = v;
-        } else if let Some(m) = max_img_mode.or(max_cond_mode).or(max_txt_mode) {
-            cfg.num_mode_blocks = m + 1;
+        } else if let Some(n) = img_mode_count.or(cond_mode_count).or(txt_mode_count) {
+            cfg.num_mode_blocks = n;
         }
 
-        if let Some(v) = get_usize("num_single_blocks").or_else(|| get_usize("num_single_layers")) {
+        if let Some(v) = insp
+            .get_usize("num_single_blocks")
+            .or_else(|| insp.get_usize("num_single_layers"))
+        {
             cfg.num_single_blocks = v;
-        } else if let Some(m) = max_single {
-            cfg.num_single_blocks = m + 1;
+        } else if let Some(n) = single_count {
+            cfg.num_single_blocks = n;
         }
 
-        if let Some(v) = get_f64("eps") {
+        if let Some(v) = insp.get_f64("eps") {
             cfg.eps = v as f32;
         }
-        if let Some(v) = get_f64("rope_theta") {
+        if let Some(v) = insp.get_f64("rope_theta") {
             cfg.rope_theta = v;
         }
-        if let Some(arr) = json.get("axes_dims_rope").and_then(serde_json::Value::as_array) {
+        if let Some(arr) = insp
+            .config_json()
+            .get("axes_dims_rope")
+            .and_then(serde_json::Value::as_array)
+        {
             if arr.len() != 4 {
                 return Err(strassen::Error::Config(format!(
                     "Flux3KleinConfig axes_dims_rope must have 4 entries, got {}",
@@ -375,16 +368,16 @@ impl Flux3KleinConfig {
             cfg.axes_dims_rope = [per, per, per, rem];
         }
 
-        cfg.flow_map = get_bool("flow_map").unwrap_or(has_target_timestep);
+        cfg.flow_map = insp.get_bool("flow_map").unwrap_or(has_target_timestep);
 
-        if max_img_mode.is_some()
-            && max_cond_mode.is_some()
-            && max_txt_mode.is_some()
-            && (max_img_mode != max_cond_mode || max_img_mode != max_txt_mode)
+        if img_mode_count.is_some()
+            && cond_mode_count.is_some()
+            && txt_mode_count.is_some()
+            && (img_mode_count != cond_mode_count || img_mode_count != txt_mode_count)
         {
             return Err(strassen::Error::Config(format!(
                 "inconsistent FLUX.3 mode block counts: image={:?}, image_cond={:?}, txt={:?}",
-                max_img_mode, max_cond_mode, max_txt_mode
+                img_mode_count, cond_mode_count, txt_mode_count
             )));
         }
 
@@ -393,23 +386,15 @@ impl Flux3KleinConfig {
     }
 }
 
-fn parse_block_index(key: &str, prefix: &str) -> Option<usize> {
-    key.strip_prefix(prefix)?
-        .split_once('.')?
-        .0
-        .parse::<usize>()
-        .ok()
-}
-
 /// Quick structural heuristic identifying a FLUX.3 Klein transformer component.
 pub fn looks_like_flux3_klein_component(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
-    has("mode_blocks.image.0.attn.to_q.weight")
-        && has("mode_blocks.image_cond.0.attn.to_q.weight")
-        && has("txt_mode_blocks.0.attn.to_q.weight")
-        && has("early_stream_modulations.image.linear.weight")
-        && has("single_stream_modulations.image.linear.weight")
-        && has("single_transformer_blocks.0.attn.to_q.weight")
+    let insp = ComponentInspector::new(component);
+    insp.has_tensor("mode_blocks.image.0.attn.to_q.weight")
+        && insp.has_tensor("mode_blocks.image_cond.0.attn.to_q.weight")
+        && insp.has_tensor("txt_mode_blocks.0.attn.to_q.weight")
+        && insp.has_tensor("early_stream_modulations.image.linear.weight")
+        && insp.has_tensor("single_stream_modulations.image.linear.weight")
+        && insp.has_tensor("single_transformer_blocks.0.attn.to_q.weight")
 }
 
 /// Exact FLUX.3 Klein quantization policy matching `packages/flux-3-klein/flux_3_klein/quantize.py`:

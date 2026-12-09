@@ -13,6 +13,7 @@ use strassen::models::{
 use strassen::v1::scheduler::Krea2ShiftSchedule;
 use strassen::v1::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
+use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
 
 use crate::model::Krea2Transformer2DModel;
@@ -443,99 +444,43 @@ impl Krea2Config {
     /// Infer [`Krea2Config`] from a `tensorfs::format::Component` (`component = "transformer"`).
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::raw();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let insp = ComponentInspector::new(component);
 
-        let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
-        let get_f64 = |k: &str| json.get(k).and_then(serde_json::Value::as_f64);
+        let (img_dim, img_in_c) = match insp.shape_2d("img_in.weight") {
+            Some((d, c)) => (Some(d), Some(c)),
+            None => (None, None),
+        };
+        let out_c = insp.shape_2d("final_layer.linear.weight").map(|(oc, _)| oc);
+        let t_dim = insp.shape_2d("time_embed.linear_1.weight").map(|(_, td)| td);
+        let txt_dim = insp.shape_2d("txt_in.linear_1.weight").map(|(_, d)| d);
+        let txt_layers = insp.shape_2d("text_fusion.projector.weight").map(|(_, l)| l);
+        let txt_hd = insp.shape_1d("text_fusion.layerwise_blocks.0.attn.norm_q.weight");
+        let txt_kv_dim = insp
+            .shape_2d("text_fusion.layerwise_blocks.0.attn.to_k.weight")
+            .map(|(k, _)| k);
+        let txt_inter = insp
+            .shape_2d("text_fusion.layerwise_blocks.0.ff.up.weight")
+            .map(|(u, _)| u);
+        let head_dim = insp.shape_1d("transformer_blocks.0.attn.norm_q.weight");
+        let kv_dim = insp
+            .shape_2d("transformer_blocks.0.attn.to_k.weight")
+            .map(|(k, _)| k);
+        let intermediate = insp
+            .shape_2d("transformer_blocks.0.ff.up.weight")
+            .map(|(u, _)| u);
 
-        let mut max_blk: Option<usize> = None;
-        let mut max_lw: Option<usize> = None;
-        let mut max_rf: Option<usize> = None;
-        let mut img_dim: Option<usize> = None;
-        let mut img_in_c: Option<usize> = None;
-        let mut out_c: Option<usize> = None;
-        let mut kv_dim: Option<usize> = None;
-        let mut head_dim: Option<usize> = None;
-        let mut intermediate: Option<usize> = None;
-        let mut t_dim: Option<usize> = None;
-        let mut txt_dim: Option<usize> = None;
-        let mut txt_layers: Option<usize> = None;
-        let mut txt_hd: Option<usize> = None;
-        let mut txt_kv_dim: Option<usize> = None;
-        let mut txt_inter: Option<usize> = None;
-
-        for t in &component.tensors {
-            if let Some(rest) = t.key.strip_prefix("transformer_blocks.")
-                && let Some((idx_s, _)) = rest.split_once('.')
-                && let Ok(idx) = idx_s.parse::<usize>()
-            {
-                max_blk = Some(max_blk.map_or(idx, |m| m.max(idx)));
-            }
-            if let Some(rest) = t.key.strip_prefix("text_fusion.layerwise_blocks.")
-                && let Some((idx_s, _)) = rest.split_once('.')
-                && let Ok(idx) = idx_s.parse::<usize>()
-            {
-                max_lw = Some(max_lw.map_or(idx, |m| m.max(idx)));
-            }
-            if let Some(rest) = t.key.strip_prefix("text_fusion.refiner_blocks.")
-                && let Some((idx_s, _)) = rest.split_once('.')
-                && let Ok(idx) = idx_s.parse::<usize>()
-            {
-                max_rf = Some(max_rf.map_or(idx, |m| m.max(idx)));
-            }
-            match t.key.as_str() {
-                "img_in.weight" if t.shape.len() == 2 => {
-                    img_dim = Some(t.shape[0] as usize);
-                    img_in_c = Some(t.shape[1] as usize);
-                }
-                "final_layer.linear.weight" if t.shape.len() == 2 => {
-                    out_c = Some(t.shape[0] as usize);
-                }
-                "time_embed.linear_1.weight" if t.shape.len() == 2 => {
-                    t_dim = Some(t.shape[1] as usize);
-                }
-                "txt_in.linear_1.weight" if t.shape.len() == 2 => {
-                    txt_dim = Some(t.shape[1] as usize);
-                }
-                "text_fusion.projector.weight" if t.shape.len() == 2 => {
-                    txt_layers = Some(t.shape[1] as usize);
-                }
-                "text_fusion.layerwise_blocks.0.attn.norm_q.weight" if t.shape.len() == 1 => {
-                    txt_hd = Some(t.shape[0] as usize);
-                }
-                "text_fusion.layerwise_blocks.0.attn.to_k.weight" if t.shape.len() == 2 => {
-                    txt_kv_dim = Some(t.shape[0] as usize);
-                }
-                "text_fusion.layerwise_blocks.0.ff.up.weight" if t.shape.len() == 2 => {
-                    txt_inter = Some(t.shape[0] as usize);
-                }
-                "transformer_blocks.0.attn.norm_q.weight" if t.shape.len() == 1 => {
-                    head_dim = Some(t.shape[0] as usize);
-                }
-                "transformer_blocks.0.attn.to_k.weight" if t.shape.len() == 2 => {
-                    kv_dim = Some(t.shape[0] as usize);
-                }
-                "transformer_blocks.0.ff.up.weight" if t.shape.len() == 2 => {
-                    intermediate = Some(t.shape[0] as usize);
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(v) = get_usize("in_channels").or(img_in_c) {
+        if let Some(v) = insp.get_usize("in_channels").or(img_in_c) {
             cfg.in_channels = v;
         }
-        if let Some(v) = get_usize("out_channels").or(out_c) {
+        if let Some(v) = insp.get_usize("out_channels").or(out_c) {
             cfg.out_channels = v;
         } else {
             cfg.out_channels = cfg.in_channels;
         }
-        if let Some(v) = get_usize("attention_head_dim").or(head_dim) {
+        if let Some(v) = insp.get_usize("attention_head_dim").or(head_dim) {
             cfg.head_dim = v;
         }
-        if let Some(v) = get_usize("num_attention_heads") {
+        if let Some(v) = insp.get_usize("num_attention_heads") {
             cfg.num_heads = v;
             cfg.dim = v.saturating_mul(cfg.head_dim);
         } else if let Some(d) = img_dim {
@@ -544,7 +489,7 @@ impl Krea2Config {
                 cfg.num_heads = d / cfg.head_dim;
             }
         }
-        if let Some(v) = get_usize("num_key_value_heads") {
+        if let Some(v) = insp.get_usize("num_key_value_heads") {
             cfg.num_kv_heads = v;
         } else if let Some(kd) = kv_dim
             && cfg.head_dim > 0
@@ -552,27 +497,28 @@ impl Krea2Config {
         {
             cfg.num_kv_heads = kd / cfg.head_dim;
         }
-        if let Some(v) = get_usize("intermediate_size").or(intermediate) {
+        if let Some(v) = insp.get_usize("intermediate_size").or(intermediate) {
             cfg.intermediate = v;
         }
-        if let Some(v) = get_usize("num_layers") {
+        if let Some(v) = insp
+            .get_usize("num_layers")
+            .or_else(|| insp.count_indexed_prefix("transformer_blocks."))
+        {
             cfg.num_layers = v;
-        } else if let Some(m) = max_blk {
-            cfg.num_layers = m + 1;
         }
-        if let Some(v) = get_usize("timestep_embed_dim").or(t_dim) {
+        if let Some(v) = insp.get_usize("timestep_embed_dim").or(t_dim) {
             cfg.timestep_embed_dim = v;
         }
-        if let Some(v) = get_usize("text_hidden_dim").or(txt_dim) {
+        if let Some(v) = insp.get_usize("text_hidden_dim").or(txt_dim) {
             cfg.text_dim = v;
         }
-        if let Some(v) = get_usize("num_text_layers").or(txt_layers) {
+        if let Some(v) = insp.get_usize("num_text_layers").or(txt_layers) {
             cfg.text_num_layers = v;
             if v != cfg.text_select_layers.len() {
                 cfg.text_select_layers.clear();
             }
         }
-        if let Some(v) = get_usize("text_num_attention_heads") {
+        if let Some(v) = insp.get_usize("text_num_attention_heads") {
             cfg.text_num_heads = v;
         } else if let Some(thd) = txt_hd
             && thd > 0
@@ -580,7 +526,7 @@ impl Krea2Config {
         {
             cfg.text_num_heads = cfg.text_dim / thd;
         }
-        if let Some(v) = get_usize("text_num_key_value_heads") {
+        if let Some(v) = insp.get_usize("text_num_key_value_heads") {
             cfg.text_num_kv_heads = v;
         } else if let Some(tkd) = txt_kv_dim {
             let thd = txt_hd.unwrap_or_else(|| cfg.text_head_dim());
@@ -588,20 +534,23 @@ impl Krea2Config {
                 cfg.text_num_kv_heads = tkd / thd;
             }
         }
-        if let Some(v) = get_usize("text_intermediate_size").or(txt_inter) {
+        if let Some(v) = insp.get_usize("text_intermediate_size").or(txt_inter) {
             cfg.text_intermediate = v;
         }
-        if let Some(v) = get_usize("num_layerwise_text_blocks") {
+        if let Some(v) = insp
+            .get_usize("num_layerwise_text_blocks")
+            .or_else(|| insp.count_indexed_prefix("text_fusion.layerwise_blocks."))
+        {
             cfg.num_layerwise_text_blocks = v;
-        } else if let Some(m) = max_lw {
-            cfg.num_layerwise_text_blocks = m + 1;
         }
-        if let Some(v) = get_usize("num_refiner_text_blocks") {
+        if let Some(v) = insp
+            .get_usize("num_refiner_text_blocks")
+            .or_else(|| insp.count_indexed_prefix("text_fusion.refiner_blocks."))
+        {
             cfg.num_refiner_text_blocks = v;
-        } else if let Some(m) = max_rf {
-            cfg.num_refiner_text_blocks = m + 1;
         }
-        if let Some(axes) = json
+        if let Some(axes) = insp
+            .config_json()
             .get("axes_dims_rope")
             .and_then(serde_json::Value::as_array)
             && axes.len() == 3
@@ -618,17 +567,14 @@ impl Krea2Config {
             let h = (rem / 2) & !1;
             cfg.axes_dims_rope = [t, h, rem.saturating_sub(h)];
         }
-        if let Some(theta) = get_f64("rope_theta") {
+        if let Some(theta) = insp.get_f64("rope_theta") {
             cfg.rope_theta = theta;
         }
-        if let Some(eps) = get_f64("norm_eps") {
+        if let Some(eps) = insp.get_f64("norm_eps") {
             cfg.eps = eps as f32;
         }
 
-        let is_distilled = json
-            .get("is_distilled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+        let is_distilled = insp.get_bool("is_distilled").unwrap_or(false);
         cfg.variant = if cfg.matches_canonical_topology() {
             if is_distilled {
                 Krea2Variant::Turbo

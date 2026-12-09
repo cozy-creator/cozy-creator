@@ -22,6 +22,8 @@ use strassen::tensor::LatentStats;
 use strassen::v1::graph::{StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+pub use strassen_components::fixture::deterministic_bf16_vec;
+use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 
 use crate::canvas::{
     LTX25_AUDIO_NOISE_STREAM, LTX25_VIDEO_NOISE_STREAM, Ltx25NoiseDraw, TemporalRegionMask,
@@ -1572,22 +1574,12 @@ pub struct Ltx25BenchReport {
 
 /// Exact Diffusers `Timesteps(num_channels=dim, flip_sin_to_cos=True, downscale_freq_shift=0)`.
 pub fn ltx25_timesteps_sinusoidal_bf16(scaled_values: &[f32], dim: usize) -> Vec<u8> {
-    let half = dim / 2;
-    let neg_log_max_period = -(10_000.0_f64.ln());
-    let freqs: Vec<f64> = (0..half)
-        .map(|i| (neg_log_max_period * (i as f64) / (half as f64)).exp())
-        .collect();
-    let mut out = Vec::with_capacity(scaled_values.len() * dim * 2);
-    for &val in scaled_values {
-        let t = f64::from(val);
-        for &w in &freqs {
-            out.extend_from_slice(&f32_to_bf16_bits((t * w).cos() as f32).to_le_bytes());
-        }
-        for &w in &freqs {
-            out.extend_from_slice(&f32_to_bf16_bits((t * w).sin() as f32).to_le_bytes());
-        }
-    }
-    out
+    sinusoidal_timestep_embedding_bf16(
+        scaled_values,
+        dim,
+        SinusoidalTimestepConfig::unscaled_f64(),
+    )
+    .expect("ltx25_timesteps_sinusoidal_bf16 requires finite timesteps and positive even dim")
 }
 
 pub fn read_peak_host_rss_bytes() -> u64 {
@@ -1633,20 +1625,6 @@ pub fn load_input_tensor_bf16(path: &Path, expected_elems: usize) -> Result<Vec<
         expected_elems * 4,
         expected_elems
     )))
-}
-
-pub fn deterministic_bf16_vec(seed: u64, elems: usize, scale: f32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(elems * 2);
-    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    for _ in 0..elems {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let sample = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        let unit = ((sample >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
-        out.extend_from_slice(&f32_to_bf16_bits(unit * scale).to_le_bytes());
-    }
-    out
 }
 
 #[cfg(feature = "cuda")]

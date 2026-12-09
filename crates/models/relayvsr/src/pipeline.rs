@@ -350,49 +350,7 @@ pub fn finish_frame_to_rgb8(
 }
 
 /// Deterministic zero-dependency Gaussian PRNG (`SplitMix64` + Box-Muller) for keyframe noise.
-#[derive(Debug, Clone)]
-pub struct DeterministicNoiseRng {
-    state: u64,
-}
-
-impl DeterministicNoiseRng {
-    /// Create a seeded deterministic Gaussian RNG.
-    pub fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn next_uniform_open(&mut self) -> f64 {
-        // Uniform in (0, 1) avoiding 0 for log().
-        let bits = self.next_u64() >> 11;
-        ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
-    }
-
-    /// Generate `count` i.i.d. standard normal `N(0, 1)` samples as `f32`.
-    pub fn next_gaussian_vec(&mut self, count: usize) -> Vec<f32> {
-        let mut out = Vec::with_capacity(count);
-        while out.len() < count {
-            let u1 = self.next_uniform_open();
-            let u2 = self.next_uniform_open();
-            let r = (-2.0 * u1.ln()).sqrt();
-            let theta = 2.0 * std::f64::consts::PI * u2;
-            out.push((r * theta.cos()) as f32);
-            if out.len() < count {
-                out.push((r * theta.sin()) as f32);
-            }
-        }
-        out
-    }
-}
+pub use strassen_components::fixture::DeterministicNormalRng as DeterministicNoiseRng;
 
 /// End-to-end streaming RelayVSR video super-resolution pipeline (`WanVSR` -> `FlashVSR`).
 #[derive(Debug)]

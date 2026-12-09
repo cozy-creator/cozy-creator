@@ -21,10 +21,12 @@ use strassen::nn::{
     AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, add_in_place, cat,
     copy_into, euler_step_in_place, gate_residual_in_place, silu, swiglu,
 };
-use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::scheduler::f32_to_bf16_bits;
 use strassen::v1::graph::{StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PhasedWeight, PinnedModule, StreamedBlocks, WeightLoader};
+use strassen_components::fixture::{bf16_bytes_to_f32, convert_bytes_to_bf16};
+pub use strassen_components::fixture::deterministic_bf16_vec;
 
 use crate::pdd::{AdalnPrunedHostTables, H3_PDD8_HEAD_ROW_CHUNK, PddOutputHeads};
 use crate::ref2va::{ClipRows, Ref2VaPackedPlan, StepTimestepPlan, f32_slice_to_bf16_bytes};
@@ -42,16 +44,8 @@ use crate::{
 
 /// Parse `--lane auto|bf16|int8|fp8|nvfp4` into a standard `strassen::adapter::QuantPolicy`.
 pub fn parse_quant_policy(raw: &str) -> Result<QuantPolicy> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok(QuantPolicy::auto()),
-        "bf16" => Ok(QuantPolicy::force_bf16()),
-        "int8" | "int8.convrot" => Ok(QuantPolicy::force_int8()),
-        "fp8" | "fp8.rowwise" => Ok(QuantPolicy::force_fp8()),
-        "nvfp4" | "svdq" | "svdq-nvfp4" => Ok(QuantPolicy::force_svdq()),
-        other => Err(MinimaxH3Error::Config(format!(
-            "unknown execution --lane {other:?}; expected auto|bf16|int8|fp8|nvfp4"
-        ))),
-    }
+    strassen_components::manifest::parse_quant_policy(raw)
+        .map_err(|e| MinimaxH3Error::Config(e.to_string()))
 }
 
 /// Human-readable canonical lane label for telemetry JSON.
@@ -2333,26 +2327,13 @@ pub fn read_peak_host_rss_bytes() -> u64 {
 }
 
 pub fn summarize_bf16_bytes(raw: &[u8]) -> (Vec<f32>, TensorStats) {
-    let mut values = Vec::with_capacity(raw.len() / 2);
-    for &[lo, hi] in raw.as_chunks::<2>().0 {
-        values.push(bf16_bits_to_f32(u16::from_le_bytes([lo, hi])));
-    }
+    let values = bf16_bytes_to_f32(raw);
     let stats = summarize_f32(&values);
     (values, stats)
 }
 
 pub fn f32_bytes_to_bf16_bytes(raw_f32: &[u8]) -> Result<Vec<u8>> {
-    if !raw_f32.len().is_multiple_of(4) {
-        return Err(MinimaxH3Error::Config(format!(
-            "F32 buffer byte length ({}) is not a multiple of 4",
-            raw_f32.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(raw_f32.len() / 2);
-    for chunk in raw_f32.as_chunks::<4>().0 {
-        out.extend_from_slice(&f32_to_bf16_bits(f32::from_le_bytes(*chunk)).to_le_bytes());
-    }
-    Ok(out)
+    convert_bytes_to_bf16("F32", raw_f32).map_err(|e| MinimaxH3Error::Config(e.to_string()))
 }
 
 pub fn load_input_tensor_bf16(dir: &Path, stem: &str, expected_elems: usize) -> Result<Vec<u8>> {
@@ -2386,20 +2367,6 @@ pub fn load_input_tensor_bf16(dir: &Path, stem: &str, expected_elems: usize) -> 
         "missing parity input tensor {stem}.bf16 or {stem}.f32 in {}",
         dir.display()
     )))
-}
-
-pub fn deterministic_bf16_vec(seed: u64, elems: usize, scale: f32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(elems * 2);
-    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    for _ in 0..elems {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let sample = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        let unit = ((sample >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
-        out.extend_from_slice(&f32_to_bf16_bits(unit * scale).to_le_bytes());
-    }
-    out
 }
 
 /// Exact FP32 host `time_embedder` helper matching Diffusers `_keep_in_fp32_modules`.

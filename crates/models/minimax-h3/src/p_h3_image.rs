@@ -846,13 +846,10 @@ pub fn ph3_image_euler_step_f32(
         ));
     }
     let sigmas = ph3_image_sigmas_f32();
-    let dt = sigmas[step_idx] - sigmas[step_idx + 1];
-    for (x, &v) in target_video.iter_mut().zip(video_velocity.iter()) {
-        *x += dt * v;
-    }
-    for (a, &v) in dummy_audio.iter_mut().zip(audio_velocity.iter()) {
-        *a += dt * v;
-    }
+    let t_now = f64::from(sigmas[step_idx + 1]);
+    let t_next = f64::from(sigmas[step_idx]);
+    strassen_components::schedule::euler_step_f32(target_video, video_velocity, t_now, t_next);
+    strassen_components::schedule::euler_step_f32(dummy_audio, audio_velocity, t_now, t_next);
     Ok(())
 }
 

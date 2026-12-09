@@ -1254,30 +1254,16 @@ pub trait GaussianRng {
 /// Deterministic Box-Muller standard-normal generator (SplitMix64-seeded) with optional draw trace.
 #[derive(Debug, Clone)]
 pub struct DeterministicNormalRng {
-    state: u64,
+    inner: strassen_components::fixture::DeterministicNormalRng,
     pub trace: Vec<(String, Vec<usize>)>,
 }
 
 impl DeterministicNormalRng {
     pub fn new(seed: u64) -> Self {
         Self {
-            state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
+            inner: strassen_components::fixture::DeterministicNormalRng::with_offset_seed(seed),
             trace: Vec::new(),
         }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn next_uniform_open(&mut self) -> f64 {
-        // Map top 53 bits strictly into (0, 1).
-        let bits = self.next_u64() >> 11;
-        ((bits as f64) + 0.5) / ((1u64 << 53) as f64)
     }
 }
 
@@ -1285,20 +1271,7 @@ impl GaussianRng for DeterministicNormalRng {
     fn draw_normal(&mut self, label: &str, shape: &[usize]) -> Vec<f32> {
         self.trace.push((label.to_owned(), shape.to_vec()));
         let count: usize = shape.iter().copied().product();
-        let mut out = Vec::with_capacity(count);
-        let mut i = 0;
-        while i < count {
-            let u1 = self.next_uniform_open();
-            let u2 = self.next_uniform_open();
-            let r = (-2.0 * u1.ln()).sqrt();
-            let theta = std::f64::consts::TAU * u2;
-            out.push((r * theta.cos()) as f32);
-            if i + 1 < count {
-                out.push((r * theta.sin()) as f32);
-            }
-            i += 2;
-        }
-        out
+        self.inner.next_gaussian_vec(count)
     }
 }
 
@@ -1673,13 +1646,7 @@ pub fn build_ref2va_qwen_presentation(
 }
 
 /// Convert packed FP32 rows into little-endian BF16 bytes for `MinimaxH3Pipeline::denoise_ref2va`.
-pub fn f32_slice_to_bf16_bytes(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 2);
-    for &v in values {
-        out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(v).to_le_bytes());
-    }
-    out
-}
+pub use strassen_components::fixture::f32_to_bf16_bytes as f32_slice_to_bf16_bytes;
 
 #[cfg(test)]
 mod tests {

@@ -14,6 +14,7 @@ use strassen::v1::nn;
 use strassen::v1::scheduler::{Krea2ShiftSchedule, krea_cfg_combine};
 use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::{Error, Result};
+use strassen_components::rope::{persist_rope, persist_tensor};
 
 use crate::config::{
     KREA2_MAX_GUIDANCE, KREA2_PIXEL_STRIDE, KREA2_RAW_DEFAULT_GUIDANCE, KREA2_RAW_DEFAULT_STEPS,
@@ -731,20 +732,4 @@ impl Krea2Pipeline {
         };
         Ok(Krea2GenerateOutput { denoise, image })
     }
-}
-
-/// Copy a scratch-allocated tensor into a persistent buffer that survives `ctx.begin_step()`.
-fn persist_tensor(ctx: &StepCtx, src: &Tensor) -> Result<Tensor> {
-    src.validate_live()?;
-    let src_c = nn::contiguous(ctx, src)?;
-    let mut dst = ctx.alloc_persistent(src_c.dim_vec(), src_c.dtype())?;
-    nn::copy_into(ctx, &src_c, &mut dst)?;
-    Ok(dst.with_layout(src.layout()))
-}
-
-/// Copy a scratch-allocated [`nn::RopeTable`] into persistent buffers that survive `ctx.begin_step()`.
-fn persist_rope(ctx: &StepCtx, rope: &nn::RopeTable) -> Result<nn::RopeTable> {
-    let cos_p = persist_tensor(ctx, rope.cos())?;
-    let sin_p = persist_tensor(ctx, rope.sin())?;
-    nn::RopeTable::from_cos_sin(cos_p, sin_p, rope.rotary_dim(), rope.layout())
 }
