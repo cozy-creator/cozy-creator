@@ -1895,18 +1895,21 @@ impl MinimaxH3ImagePipeline {
             }
 
             // 4. Final `norm_out` + strict-FP32 `pdd_proj_out.{step_idx}` + exact Euler step.
-            let (out_shift, out_scale) = self.weights.pinned.with_pinned(&ctx, |pinned| {
-                match (&pinned.modulation, temb_silu.as_ref(), table_rows) {
+            // Keep `unit_rms_norm_adaln` inside `with_pinned` because `AdalnTable::lookup` returns
+            // zero-copy views directly into the pinned VMM weight region on CUDA.
+            let tgt_hidden = packed_hidden.narrow(0, target_start, target_rows)?;
+            let tgt_normed = self.weights.pinned.with_pinned(&ctx, |pinned| {
+                let (out_shift, out_scale) = match (&pinned.modulation, temb_silu.as_ref(), table_rows) {
                     (H3ImagePinnedModulation::Full(full), Some(temb), _) => {
                         let norm_out_mod = full
                             .norm_out_linear
                             .forward(&ctx, &temb.narrow(0, target_t_slot, 1)?)?
                             .squeeze(0)?;
                         // `MiniMaxH3AdaLayerNormOut` emits `[shift, scale]` (`0..hidden` = shift, `hidden..2*hidden` = scale).
-                        Ok((
+                        (
                             norm_out_mod.narrow(0, 0, hidden)?,
                             norm_out_mod.narrow(0, hidden, hidden)?,
-                        ))
+                        )
                     }
                     (
                         H3ImagePinnedModulation::AdalnPruned { norm_out_table, .. },
@@ -1922,16 +1925,16 @@ impl MinimaxH3ImagePipeline {
                         }
                         let scale = chunks.pop().expect("scale chunk");
                         let shift = chunks.pop().expect("shift chunk");
-                        Ok((shift, scale))
+                        (shift, scale)
                     }
-                    _ => Err(strassen::Error::Config(
-                        "MinimaxH3ImageWeights norm_out modulation mismatch".into(),
-                    )),
-                }
+                    _ => {
+                        return Err(strassen::Error::Config(
+                            "MinimaxH3ImageWeights norm_out modulation mismatch".into(),
+                        ));
+                    }
+                };
+                unit_rms_norm_adaln(&ctx, &tgt_hidden, &out_shift, &out_scale, dit.final_norm_eps)
             })?;
-            let tgt_hidden = packed_hidden.narrow(0, target_start, target_rows)?;
-            let tgt_normed =
-                unit_rms_norm_adaln(&ctx, &tgt_hidden, &out_shift, &out_scale, dit.final_norm_eps)?;
             let tgt_normed_f32 = to_dtype(&ctx, &tgt_normed, DType::F32)?;
             let pred_t = pdd_bank
                 .project_step_tensor(&ctx, step_idx, &tgt_normed_f32)
