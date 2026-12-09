@@ -1069,5 +1069,17 @@ mod tests {
             [symm[0], symm[3], symm[6], symm[9], symm[12]],
             [10, 10, 20, 30, 30]
         );
+        // 1x1 edge case must never panic or underflow in either mode, and zero dims must fail.
+        let px1 = [7u8, 8, 9];
+        assert_eq!(
+            pad_rgb8(&px1, (1, 1), (4, 4), (1, 1), PadMode::Reflect).unwrap(),
+            px1.repeat(16)
+        );
+        assert_eq!(
+            pad_rgb8(&px1, (1, 1), (4, 4), (1, 1), PadMode::Symmetric).unwrap(),
+            px1.repeat(16)
+        );
+        assert!(pad_rgb8(&[], (0, 1), (4, 4), (0, 0), PadMode::Reflect).is_err());
+        assert!(pad_rgb8(&px1, (1, 1), (0, 4), (0, 0), PadMode::Symmetric).is_err());
     }
 }
