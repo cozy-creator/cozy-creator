@@ -65,9 +65,24 @@ impl Card {
         serde_json::from_value(rows.clone()).unwrap_or_default()
     }
 
+    /// The Wasm artifact descriptor on this release card (`wasm`, `release.wasm`, or `artifacts.wasm`),
+    /// if this release ships a `.wasm` package module. Legacy Python-only releases have `None`.
+    pub fn wasm_artifact(&self) -> Option<&Value> {
+        self.document
+            .get("wasm")
+            .filter(|v| v.is_object())
+            .or_else(|| self.document.get("release").and_then(|r| r.get("wasm")).filter(|v| v.is_object()))
+            .or_else(|| self.document.get("artifacts").and_then(|a| a.get("wasm")).filter(|v| v.is_object()))
+    }
+
+    /// Whether this release ships a `.wasm` package artifact (as opposed to a legacy Python release).
+    pub fn has_wasm_artifact(&self) -> bool {
+        self.wasm_artifact().is_some()
+    }
 }
 
-/// Where `hub`'s cards live under `root`, the cozy home.
+/// Where `hub`'s cards live under `root`, the cozy home (`~/.cozy/cache/hub-cards/<host>/`,
+/// kept separate from `~/.cozy/packages/<sha256>/` where installed `.wasm` packages live).
 fn hub_dir(root: &Path, hub: &str) -> PathBuf {
     let host = hub.split_once("://").map_or(hub, |(_, rest)| rest);
     let host: String = host
@@ -75,7 +90,7 @@ fn hub_dir(root: &Path, hub: &str) -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
         .collect();
-    root.join("packages").join(host)
+    root.join("cache").join("hub-cards").join(host)
 }
 
 /// Where `(hub, package)`'s cards live under `root`.

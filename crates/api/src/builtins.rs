@@ -1,0 +1,456 @@
+//! Embedded canonical `cozy.package.interface/1` manifests for Cozy's built-in Strassen and LLM
+//! packages.
+//!
+//! Because the `cozy` binary does not link `cozy-runtime` or `strassen`, these manifests live in
+//! `api` and are shared by `calcifer`, `engine`, and `cozy-runtime` (which enforces 1:1 parity
+//! with `strassen::models::ModelFamily` in its unit tests and falls back to these manifests when
+//! running built-in packages offline).
+
+use serde_json::Value;
+
+use crate::{
+    calcifer::{
+        node,
+        tool::{self, Tool},
+    },
+    interface::Interface,
+    names::{ROOT, shown},
+    target::Published,
+};
+
+/// Which native runtime executes a built-in package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinRuntime {
+    /// Native Strassen diffusion / video DiT / vision worker (`cozy-runtime`).
+    Strassen,
+    /// Native libllama language / vision-language worker (`cozy-llama`).
+    Llm,
+}
+
+impl BuiltinRuntime {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strassen => "strassen",
+            Self::Llm => "llm",
+        }
+    }
+}
+
+/// One built-in package shipped natively with Cozy.
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltinPackage {
+    /// Canonical Hub package name (`_/flux-2`).
+    pub package: &'static str,
+    /// Additional accepted package names / legacy spellings (`_/flux-3-klein`, `_/upscale-dat2`).
+    pub aliases: &'static [&'static str],
+    /// Canonical release version of the embedded `cozy.package.interface/1` manifest.
+    pub release: &'static str,
+    /// Application entrypoint (`module:app`) passed in `executor_api::Start.application`.
+    pub application: &'static str,
+    /// Human-readable one-line summary (also drives `tool::title`).
+    pub summary: &'static str,
+    /// Native runtime that executes this package.
+    pub runtime: BuiltinRuntime,
+    /// Matching `strassen::models::ModelFamily` kebab-case name, when backed by a Strassen family.
+    pub model_family: Option<&'static str>,
+    /// Embedded canonical `cozy.package.interface/1` JSON document.
+    pub interface_json: &'static str,
+}
+
+impl BuiltinPackage {
+    /// Display name without the official `_/` prefix (`flux-2`).
+    pub fn shown(&self) -> String {
+        shown(self.package)
+    }
+
+    /// Human-readable package title (`FLUX.2`, `MiniMax H3`, `Qwen Image 2.1`).
+    pub fn title(&self) -> String {
+        tool::title(&self.shown(), self.summary)
+    }
+
+    /// Parse the embedded `cozy.package.interface/1` JSON into a `serde_json::Value`.
+    pub fn interface_value(&self) -> Value {
+        serde_json::from_str(self.interface_json)
+            .expect("embedded built-in package interface is valid JSON")
+    }
+
+    /// Parse the embedded `cozy.package.interface/1` JSON into a typed [`Interface`].
+    pub fn interface(&self) -> Interface {
+        let value = self.interface_value();
+        Interface::parse(&value)
+            .expect("embedded built-in package interface parses cleanly")
+    }
+
+    /// All canvas tools (`@app.tool` entrypoints producing media or text) declared by this package.
+    pub fn tools(&self) -> Vec<Tool> {
+        let interface = self.interface();
+        tool::tools_of(self.package, self.release, &interface, self.summary)
+    }
+}
+
+/// All built-in Strassen and native LLM packages bundled with Cozy.
+pub const BUILTINS: &[BuiltinPackage] = &[
+    BuiltinPackage {
+        package: "_/anima",
+        aliases: &[],
+        release: "0.13.1",
+        application: "anima:app",
+        summary: "Anima anime images for Cozy: text, pictures and control maps",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("anima"),
+        interface_json: include_str!("../builtins/anima.json"),
+    },
+    BuiltinPackage {
+        package: "_/birefnet",
+        aliases: &[],
+        release: "0.10.1",
+        application: "birefnet:app",
+        summary: "BiRefNet background removal for supplied character references",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("bi-ref-net"),
+        interface_json: include_str!("../builtins/birefnet.json"),
+    },
+    BuiltinPackage {
+        package: "_/fibo-2",
+        aliases: &[],
+        release: "0.12.2",
+        application: "fibo_2:app",
+        summary: "Cozy text-to-image and image editing with Bria Fibo 2.0, Dev and Edit Turbo",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("fibo-2"),
+        interface_json: include_str!("../builtins/fibo-2.json"),
+    },
+    BuiltinPackage {
+        package: "_/flux-2",
+        aliases: &["_/flux2"],
+        release: "0.13.2",
+        application: "flux_2:app",
+        summary: "Cozy text-to-image and reference editing with FLUX.2 [dev], its Turbo LoRA, and FLUX.2 [klein] 9B and 4B",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("flux2"),
+        interface_json: include_str!("../builtins/flux-2.json"),
+    },
+    BuiltinPackage {
+        package: "_/flux.3-klein",
+        aliases: &["_/flux-3-klein", "_/flux3-klein"],
+        release: "0.13.2",
+        application: "flux_3_klein:app",
+        summary: "Cozy text-to-image and reference editing with FLUX.3 Klein, distilled and base",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("flux3-klein"),
+        interface_json: include_str!("../builtins/flux.3-klein.json"),
+    },
+    BuiltinPackage {
+        package: "_/krea-2",
+        aliases: &["_/krea2"],
+        release: "0.12.2",
+        application: "krea_2:app",
+        summary: "Cozy Krea 2: Raw and Turbo, text to image, and through its community adapters edits, image-to-image and control maps",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("krea2"),
+        interface_json: include_str!("../builtins/krea-2.json"),
+    },
+    BuiltinPackage {
+        package: "_/ltx-2.5",
+        aliases: &["_/ltx-2-5", "_/ltx25"],
+        release: "0.4.0",
+        application: "ltx_2_5:app",
+        summary: "LTX-2.5 synchronized video and audio from text or a first frame, a take continued, and a range of a take redone",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("ltx25"),
+        interface_json: include_str!("../builtins/ltx-2.5.json"),
+    },
+    BuiltinPackage {
+        package: "_/minimax-h3",
+        aliases: &["_/minimax_h3", "_/minimaxh3"],
+        release: "0.17.0",
+        application: "h3:app",
+        summary: "MiniMax H3 video with sound: a shot of any length, an edit of a plate, and its upscale",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("minimax-h3"),
+        interface_json: include_str!("../builtins/minimax-h3.json"),
+    },
+    BuiltinPackage {
+        package: "_/minimax-h3-image",
+        aliases: &[],
+        release: "0.3.0",
+        application: "minimax_h3_image:app",
+        summary: "MiniMax-H3-Image, MiniMax's image model: text to image, or an edit of up to 16 pictures, at 16 MP in 6 steps",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("minimax-h3-image"),
+        interface_json: include_str!("../builtins/minimax-h3-image.json"),
+    },
+    BuiltinPackage {
+        package: "_/moss-image",
+        aliases: &[],
+        release: "0.14.0",
+        application: "moss_image:app",
+        summary: "Cozy text-to-image with MOSS-Image (OpenMOSS): layout boxes for objects and rendered text",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("moss-image"),
+        interface_json: include_str!("../builtins/moss-image.json"),
+    },
+    BuiltinPackage {
+        package: "_/orbit",
+        aliases: &[],
+        release: "0.6.0",
+        application: "orbit:app",
+        summary: "Orbit: a picture's subject seen from all the way round, one clockwise camera turn by MiniMax H3 and ORB360",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("minimax-h3"),
+        interface_json: include_str!("../builtins/orbit.json"),
+    },
+    BuiltinPackage {
+        package: "_/p-h3-image",
+        aliases: &["_/ph3-image"],
+        release: "0.6.1",
+        application: "p_h3_image:app",
+        summary: "P-H3-Image, Pruna AI's image model: text to image, or an edit of up to 8 pictures, at 8 MP in 8 steps",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("p-h3-image"),
+        interface_json: include_str!("../builtins/p-h3-image.json"),
+    },
+    BuiltinPackage {
+        package: "_/qwen-image-2",
+        aliases: &["_/qwen-image2"],
+        release: "0.17.0",
+        application: "qwen_image_2:app",
+        summary: "Cozy image generation and reference editing with Qwen Image 2.1",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("qwen-image-2"),
+        interface_json: include_str!("../builtins/qwen-image-2.json"),
+    },
+    BuiltinPackage {
+        package: "_/relayvsr",
+        aliases: &["_/relay-vsr"],
+        release: "0.4.1",
+        application: "relayvsr:app",
+        summary: "RelayVSR streaming 4x video upscaling",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("relay-vsr"),
+        interface_json: include_str!("../builtins/relayvsr.json"),
+    },
+    BuiltinPackage {
+        package: "_/sdxl",
+        aliases: &["_/stable-diffusion-xl"],
+        release: "0.16.0",
+        application: "sdxl:app",
+        summary: "Stable Diffusion XL text-to-image",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("sdxl"),
+        interface_json: include_str!("../builtins/sdxl.json"),
+    },
+    BuiltinPackage {
+        package: "_/upscale-models",
+        aliases: &["_/upscale-dat2"],
+        release: "0.1.0",
+        application: "upscale_models:app",
+        summary: "Dedicated upscale networks (spandrel's architectures) for pictures",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("upscale-dat2"),
+        interface_json: include_str!("../builtins/upscale-models.json"),
+    },
+    BuiltinPackage {
+        package: "_/qwen3",
+        aliases: &[],
+        release: "0.3.0",
+        application: "qwen3:app",
+        summary: "Qwen3: single-turn questions about text, images and videos, on any Qwen3.5, 3.6 or 3.8 checkpoint",
+        runtime: BuiltinRuntime::Llm,
+        model_family: None,
+        interface_json: include_str!("../builtins/qwen3.json"),
+    },
+    BuiltinPackage {
+        package: "_/qwen3.5",
+        aliases: &[],
+        release: "0.9.0",
+        application: "qwen3_5:app",
+        summary: "Qwen3.5: single-turn questions about text, images and videos",
+        runtime: BuiltinRuntime::Llm,
+        model_family: None,
+        interface_json: include_str!("../builtins/qwen3.5.json"),
+    },
+    BuiltinPackage {
+        package: "_/qwen3.6",
+        aliases: &[],
+        release: "0.8.0",
+        application: "qwen3_6:app",
+        summary: "Qwen3.6: single-turn questions about text, images and videos",
+        runtime: BuiltinRuntime::Llm,
+        model_family: None,
+        interface_json: include_str!("../builtins/qwen3.6.json"),
+    },
+];
+
+/// Every built-in Strassen and LLM package shipped with Cozy.
+pub fn all() -> &'static [BuiltinPackage] {
+    BUILTINS
+}
+
+/// Normalize a package identifier (`flux-2`, `_/flux-2`, `_/flux-2@0.13.2`) into canonical lowercase `org/name`.
+fn normalize_package(raw: &str) -> String {
+    let trimmed = raw.trim().split('@').next().unwrap_or_default().trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains('/') {
+        lower
+    } else if lower.is_empty() {
+        String::new()
+    } else {
+        format!("{ROOT}/{lower}")
+    }
+}
+
+/// Look up a built-in package by canonical name (`_/flux-2`), short name (`flux-2`), or alias (`flux-3-klein`).
+pub fn find(package: &str) -> Option<&'static BuiltinPackage> {
+    let needle = normalize_package(package);
+    if needle.is_empty() {
+        return None;
+    }
+    BUILTINS.iter().find(|builtin| {
+        builtin.package.eq_ignore_ascii_case(&needle)
+            || builtin
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&needle))
+    })
+}
+
+/// Look up a built-in package by its `executor_api::Start.application` entrypoint (`flux_2:app`,
+/// `h3:app`, `orbit:app`). Only matches `module:attribute` strings so synthetic test labels do not
+/// accidentally override explicit schema defaults.
+pub fn find_by_application(application: &str) -> Option<&'static BuiltinPackage> {
+    let trimmed = application.trim();
+    if !trimmed.contains(':') {
+        return None;
+    }
+    BUILTINS
+        .iter()
+        .find(|builtin| builtin.application.eq_ignore_ascii_case(trimmed))
+}
+
+/// Whether `package` names one of Cozy's built-in Strassen/LLM packages.
+pub fn is_builtin(package: &str) -> bool {
+    find(package).is_some()
+}
+
+/// All canvas tools across every built-in Strassen and LLM package.
+pub fn tools() -> Vec<Tool> {
+    BUILTINS.iter().flat_map(BuiltinPackage::tools).collect()
+}
+
+/// Look up a single built-in tool by its tool id (`flux-2/image`, `_/flux-2/image`, `orbit/orbit`,
+/// or a single-function package name like `orbit`).
+pub fn tool_of(tool_id: &str) -> Option<Tool> {
+    let plain = node::plain(tool_id.trim());
+    let parsed = Published::parse(plain).ok()?;
+    let builtin = find(&parsed.package)?;
+    let tools = builtin.tools();
+    match parsed.function.as_deref() {
+        Some(function) => tools.into_iter().find(|tool| tool.function == function),
+        None if tools.len() == 1 => tools.into_iter().next(),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_builtin_manifests_parse_and_produce_tools() {
+        assert_eq!(BUILTINS.len(), 19);
+        let mut packages = HashSet::new();
+        let mut apps = HashSet::new();
+        for builtin in BUILTINS {
+            assert!(
+                packages.insert(builtin.package),
+                "duplicate built-in package {}",
+                builtin.package
+            );
+            assert!(
+                apps.insert(builtin.application),
+                "duplicate built-in application {}",
+                builtin.application
+            );
+            let value = builtin.interface_value();
+            assert_eq!(
+                crate::interface::format(&value),
+                "cozy.package.interface/1",
+                "{} must declare cozy.package.interface/1",
+                builtin.package
+            );
+            assert_eq!(
+                crate::interface::application(&value),
+                Some(builtin.application),
+                "{} application mismatch",
+                builtin.package
+            );
+            let interface = builtin.interface();
+            assert!(
+                !interface.callables.is_empty(),
+                "{} must expose callables",
+                builtin.package
+            );
+            let tools = builtin.tools();
+            assert!(
+                !tools.is_empty(),
+                "{} must expose at least one canvas tool",
+                builtin.package
+            );
+            for tool in &tools {
+                assert!(!tool.id.is_empty());
+                assert!(!tool.makes.is_empty());
+                assert!(!tool.label.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_by_package_alias_and_application() {
+        assert_eq!(find("flux-2").map(|b| b.package), Some("_/flux-2"));
+        assert_eq!(find("_/flux-2@0.13.2").map(|b| b.package), Some("_/flux-2"));
+        assert_eq!(
+            find("flux-3-klein").map(|b| b.package),
+            Some("_/flux.3-klein")
+        );
+        assert_eq!(
+            find("upscale-dat2").map(|b| b.package),
+            Some("_/upscale-models")
+        );
+        assert_eq!(
+            find_by_application("h3:app").map(|b| b.package),
+            Some("_/minimax-h3")
+        );
+        assert_eq!(
+            find_by_application("flux_3_klein:app").map(|b| b.package),
+            Some("_/flux.3-klein")
+        );
+        assert_eq!(
+            find_by_application("qwen_image_2:app").map(|b| b.package),
+            Some("_/qwen-image-2")
+        );
+        assert!(tool_of("flux-2/image").is_some());
+        assert!(tool_of("_/minimax-h3/generate").is_some());
+        assert!(tool_of("orbit").is_some());
+    }
+
+    #[test]
+    fn legacy_python_packages_are_not_builtins() {
+        for legacy in [
+            "hidream-o1",
+            "_/hidream-o1",
+            "hunyuan-image-3",
+            "ideogram-4",
+            "qwen-image",
+            "seedvr2",
+            "pan2",
+            "minimax-h3-tools",
+        ] {
+            assert!(
+                !is_builtin(legacy),
+                "legacy Python package {legacy} must not be a built-in"
+            );
+        }
+    }
+}

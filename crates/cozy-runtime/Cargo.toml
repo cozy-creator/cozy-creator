@@ -41,6 +41,7 @@ cuda = [
 ]
 
 [dependencies]
+api = { workspace = true, default-features = false }
 anima = { path = "../models/anima" }
 birefnet = { path = "../models/birefnet" }
 clap.workspace = true

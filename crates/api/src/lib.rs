@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+pub mod builtins;
 pub mod calcifer;
 pub mod choices;
 pub mod code;

@@ -1,7 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { useDeferredValue, useRef, useState } from "react"
-import { Link, useNavigate, useParams } from "react-router-dom"
-import { machinesQuery } from "../../api/queries"
+import { useDeferredValue, useMemo, useRef, useState } from "react"
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
+import type { BrowsedPackage, InstalledPackage } from "../../api/calcifer"
+import { installedPackagesQuery, machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useTo } from "../../app/Shell"
 import { say } from "../../ui/notes"
@@ -10,37 +11,316 @@ import { shown, stamp } from "../format"
 import { OnMachine } from "../machines/OnMachine"
 import { LibraryFrame } from "./Library"
 
-export function Packages() {
+type PackagesTab = "installed" | "browse"
+
+function InstalledTab() {
   const { client } = useConnection()
-  const to = useTo()
+  const queries = useQueryClient()
+  const ask = useAsk()
+  const [typed, setTyped] = useState("")
+  const q = useDeferredValue(typed.trim().toLowerCase())
+  const { data, error } = useQuery(installedPackagesQuery(client))
+
+  const refresh = () => {
+    void queries.invalidateQueries({ queryKey: ["installed-packages"] })
+    void queries.invalidateQueries({ queryKey: ["tools"] })
+    void queries.invalidateQueries({ queryKey: ["tools-browse"] })
+  }
+
+  const filtered = useMemo(() => {
+    const all = data?.packages ?? []
+    if (!q) return all
+    return all.filter((pkg) =>
+      `${pkg.name} ${pkg.title} ${pkg.summary} ${pkg.tools.join(" ")}`.toLowerCase().includes(q),
+    )
+  }, [data, q])
+
+  const wasmPackages = filtered.filter((pkg) => pkg.source === "wasm")
+  const builtinPackages = filtered.filter((pkg) => pkg.source === "builtin")
+
+  const uninstall = (pkg: InstalledPackage) =>
+    void ask.run(async () => {
+      await client.uninstallPackage(pkg.package)
+      say(`Uninstalled ${pkg.name}.`)
+      refresh()
+    })
+
+  return (
+    <>
+      <input
+        className="field wide"
+        aria-label="Filter installed packages"
+        placeholder="Filter installed packages"
+        spellCheck={false}
+        value={typed}
+        onChange={(event) => setTyped(event.target.value)}
+      />
+      <Failure error={error} lead="Couldn't load installed packages" />
+      <Failure error={ask.error} lead="Couldn't uninstall package" />
+
+      <Section title={`Installed .wasm packages (${wasmPackages.length})`}>
+        {wasmPackages.length > 0 ? (
+          <ul className="rows choose">
+            {wasmPackages.map((pkg) => (
+              <li className="heldrow" key={pkg.package}>
+                <div>
+                  <span className="nm">{pkg.title}</span>{" "}
+                  <small className="muted">
+                    {pkg.name} · v{pkg.version}
+                    {pkg.sha256 ? ` · ${pkg.sha256.slice(0, 12)}` : ""}
+                  </small>
+                  {pkg.summary && <small>{pkg.summary}</small>}
+                  {pkg.tools.length > 0 && <small className="muted">Tools: {pkg.tools.join(", ")}</small>}
+                </div>
+                <Confirm
+                  label="Uninstall"
+                  disabled={ask.busy}
+                  says={`Uninstall ${pkg.name} from this computer? Its tools will be removed from the tool menu.`}
+                  yes="Uninstall"
+                  onYes={() => uninstall(pkg)}
+                />
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted">
+            {q
+              ? `No installed .wasm packages match “${typed.trim()}”.`
+              : "No custom .wasm packages installed yet. Use Browse & Install to add packages from TensorHub or a local .wasm file."}
+          </p>
+        )}
+      </Section>
+
+      <Section title={`Built-in packages (${builtinPackages.length})`}>
+        {builtinPackages.length > 0 ? (
+          <ul className="rows choose">
+            {builtinPackages.map((pkg) => (
+              <li className="heldrow" key={pkg.package}>
+                <div>
+                  <span className="nm">{pkg.title}</span>{" "}
+                  <small className="muted">
+                    {pkg.name} · v{pkg.version}
+                    {pkg.runtime ? ` · ${pkg.runtime}` : ""}
+                  </small>
+                  {pkg.summary && <small>{pkg.summary}</small>}
+                </div>
+                <span className="pill">Built-in</span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted">No built-in packages match “{typed.trim()}”.</p>
+        )}
+      </Section>
+    </>
+  )
+}
+
+function BrowseInstallTab() {
+  const { client } = useConnection()
+  const queries = useQueryClient()
+  const ask = useAsk()
   const [typed, setTyped] = useState("")
   const q = useDeferredValue(typed.trim())
   const [limit, setLimit] = useState(50)
+  const [localPackage, setLocalPackage] = useState("")
+  const [localWasmPath, setLocalWasmPath] = useState("")
+  const [localInterfacePath, setLocalInterfacePath] = useState("")
+  const [localVersion, setLocalVersion] = useState("")
   const { data, error } = useQuery({
-    queryKey: ["packages", q, limit],
-    queryFn: ({ signal }) => client.packages(q, limit, signal),
+    queryKey: ["tools-browse", q, limit],
+    queryFn: ({ signal }) => client.browseTools(q, limit, signal),
     staleTime: 60_000,
   })
+
+  const refresh = () => {
+    void queries.invalidateQueries({ queryKey: ["installed-packages"] })
+    void queries.invalidateQueries({ queryKey: ["tools"] })
+    void queries.invalidateQueries({ queryKey: ["tools-browse"] })
+  }
+
+  // Filter out legacy non-WASM Python packages: only `.wasm` packages are installable.
+  const wasmCatalog = useMemo(
+    () => (data?.packages ?? []).filter((pkg) => pkg.wasm),
+    [data],
+  )
+
+  const installHub = (pkg: BrowsedPackage) =>
+    void ask.run(async () => {
+      await client.installPackage({
+        package: pkg.package,
+        ...(pkg.release ? { version: pkg.release } : {}),
+      })
+      say(`Installed ${shown(pkg.package)}.`)
+      refresh()
+    })
+
+  const installLocal = (event: React.FormEvent) => {
+    event.preventDefault()
+    const pkgName = localPackage.trim()
+    const wasmPath = localWasmPath.trim()
+    if (!pkgName || !wasmPath) return
+    void ask.run(async () => {
+      const installed = await client.installPackage({
+        package: pkgName,
+        path: wasmPath,
+        ...(localInterfacePath.trim() ? { interface_path: localInterfacePath.trim() } : {}),
+        ...(localVersion.trim() ? { version: localVersion.trim() } : {}),
+      })
+      say(`Installed ${installed.name}.`)
+      setLocalPackage("")
+      setLocalWasmPath("")
+      setLocalInterfacePath("")
+      setLocalVersion("")
+      refresh()
+    })
+  }
+
+  return (
+    <>
+      <input
+        className="field wide"
+        aria-label="Search TensorHub .wasm packages"
+        placeholder="Search TensorHub .wasm packages"
+        spellCheck={false}
+        value={typed}
+        onChange={(event) => setTyped(event.target.value)}
+      />
+      <Failure error={error} lead="Couldn't browse TensorHub packages" />
+      <Failure error={ask.error} lead="Couldn't install package" />
+
+      <Section title="TensorHub .wasm packages">
+        {wasmCatalog.length > 0 ? (
+          <ul className="rows choose">
+            {wasmCatalog.map((found) => (
+              <li className="heldrow" key={found.package}>
+                <div>
+                  <span className="nm">{shown(found.package)}</span>{" "}
+                  {found.release && <small className="muted">v{found.release}</small>}
+                  {found.summary && <small>{found.summary}</small>}
+                  {found.tools.length > 0 && (
+                    <small className="muted">Tools: {found.tools.join(", ")}</small>
+                  )}
+                </div>
+                {found.builtin ? (
+                  <span className="pill">Built-in</span>
+                ) : found.installed ? (
+                  <span className="pill">Installed</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="tb"
+                    disabled={ask.busy}
+                    onClick={() => installHub(found)}
+                  >
+                    Install
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          data && (
+            <p className="muted">
+              {q
+                ? `No .wasm packages on TensorHub match “${q}”.`
+                : "No .wasm packages published on TensorHub yet. Legacy Python packages are hidden; you can install a local .wasm package below."}
+            </p>
+          )
+        )}
+        {Boolean(data?.older) && (
+          <button
+            type="button"
+            className="tb"
+            onClick={() => setLimit(Math.min(200, limit + 50))}
+          >
+            Show {data?.older} more
+          </button>
+        )}
+      </Section>
+
+      <Section title="Install local .wasm package">
+        <form className="stack" onSubmit={installLocal}>
+          <input
+            className="field wide"
+            aria-label="Package name"
+            placeholder="Package name (e.g. acme/my-tool)"
+            spellCheck={false}
+            value={localPackage}
+            onChange={(event) => setLocalPackage(event.target.value)}
+          />
+          <input
+            className="field wide"
+            aria-label="Path to .wasm module"
+            placeholder="Path to module.wasm"
+            spellCheck={false}
+            value={localWasmPath}
+            onChange={(event) => setLocalWasmPath(event.target.value)}
+          />
+          <input
+            className="field wide"
+            aria-label="Path to package interface JSON (optional)"
+            placeholder="Path to interface.json (optional if next to module.wasm)"
+            spellCheck={false}
+            value={localInterfacePath}
+            onChange={(event) => setLocalInterfacePath(event.target.value)}
+          />
+          <div className="row center">
+            <input
+              className="field"
+              aria-label="Version (optional)"
+              placeholder="Version (default 0.1.0)"
+              spellCheck={false}
+              value={localVersion}
+              onChange={(event) => setLocalVersion(event.target.value)}
+            />
+            <button
+              type="submit"
+              className="tb"
+              disabled={ask.busy || !localPackage.trim() || !localWasmPath.trim()}
+            >
+              Install .wasm
+            </button>
+          </div>
+        </form>
+      </Section>
+    </>
+  )
+}
+
+export function Packages() {
+  const [params, setParams] = useSearchParams()
+  const tab: PackagesTab = params.get("tab") === "browse" ? "browse" : "installed"
+  const selectTab = (next: PackagesTab) => {
+    const updated = new URLSearchParams(params)
+    if (next === "installed") updated.delete("tab")
+    else updated.set("tab", next)
+    setParams(updated, { replace: true })
+  }
+
   return (
     <LibraryFrame on="packages">
-      <input className="field wide" aria-label="Search packages" placeholder="Search packages" spellCheck={false} value={typed} onChange={(event) => setTyped(event.target.value)} />
-      <Failure error={error} lead="Couldn't search packages" />
-      <ul className="list">
-        {data?.packages.map((found) => (
-          <li key={found.package}>
-            <Link to={to(`packages/${encodeURIComponent(found.package)}`)}>
-              <b>{shown(found.package)}</b>
-              <small>{[found.latest_release, found.created_at && stamp(found.created_at)].filter(Boolean).join(" · ")}</small>
-            </Link>
-          </li>
-        ))}
-      </ul>
-      {data && !data.packages.length && <p className="muted">{q ? `No packages match “${q}”.` : "No packages on the Hub yet."}</p>}
-      {Boolean(data?.older) && (
-        <button type="button" className="tb" onClick={() => setLimit(Math.min(200, limit + 50))}>
-          Show {data?.older} more
+      <div className="row tabs" role="tablist" aria-label="Package views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "installed"}
+          className={`tab ${tab === "installed" ? "on" : ""}`}
+          onClick={() => selectTab("installed")}
+        >
+          Installed
         </button>
-      )}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "browse"}
+          className={`tab ${tab === "browse" ? "on" : ""}`}
+          onClick={() => selectTab("browse")}
+        >
+          Browse &amp; Install
+        </button>
+      </div>
+      {tab === "installed" ? <InstalledTab /> : <BrowseInstallTab />}
     </LibraryFrame>
   )
 }

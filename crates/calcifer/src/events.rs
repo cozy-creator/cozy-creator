@@ -303,11 +303,6 @@ async fn subscribe(api: Arc<Api>, scope: Scope, page: bool) -> Watch {
     } else { HashMap::new() };
     let showing = all.then(|| Showing::new(page));
     let gpus = all.then(crate::gpu_use::readings);
-    // A page connected: the Hub's catalog is read again for it (cl-1126).
-    if page && all {
-        api.listing.page_connected(&api);
-        PAGE_OPENED.notify_waiters();
-    }
     let id = showing.as_ref().map(|showing| showing.0.clone()).unwrap_or_else(stream_id);
     let hello = StreamEvent::Hello { version: ::api::VERSION.into(), stream: id };
     Watch {
@@ -415,26 +410,6 @@ pub(crate) async fn saved(
     SAVING.lock().expect("saving lock").remove(&(stream, project));
     SAVED.notify_waiters();
     Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
-/// Told as a page's stream begins.
-static PAGE_OPENED: LazyLock<Notify> = LazyLock::new(Notify::new);
-
-/// Whether a page's stream is open.
-pub(crate) fn pages() -> bool {
-    SHOWN.lock().expect("shown lock").values().any(|shows| shows.page)
-}
-
-/// Once a page's stream is open: at once when one is.
-pub(crate) async fn page_open() {
-    loop {
-        let mut opened = std::pin::pin!(PAGE_OPENED.notified());
-        opened.as_mut().enable();
-        if pages() {
-            return;
-        }
-        opened.await;
-    }
 }
 
 /// A stream's place in `SHOWN`, by its id: what it holds is let go when it ends.

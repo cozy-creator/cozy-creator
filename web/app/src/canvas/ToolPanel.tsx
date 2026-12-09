@@ -1,7 +1,9 @@
 import { useQuery } from "@tanstack/react-query"
 import { useEffect, useMemo, useState } from "react"
+import { Link } from "react-router-dom"
 import { toolsQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
+import { useTo } from "../app/Shell"
 import type { Tool } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import type { Load } from "./carry"
@@ -44,6 +46,7 @@ function ToolGroup({ entry, open, toggle }: { entry: PaletteEntry; open: boolean
 /** Clicks browse; only a drag creates a box or attaches a tool. */
 export function ToolPanel({ project, shut, setShut }: { project: string | null; shut: boolean; setShut: (shut: boolean) => void }) {
   const { client } = useConnection()
+  const to = useTo()
   const store = useCanvasStore()
   const [open, setOpen] = useState<Operation | null>(null)
   const { data, error, isPlaceholderData } = useQuery(toolsQuery(client, "", project))
@@ -82,6 +85,11 @@ export function ToolPanel({ project, shut, setShut }: { project: string | null; 
             {error ? <p className="warn">{error instanceof Error ? error.message : String(error)}</p> : null}
             <ul>{entries.map((entry) => <ToolGroup key={entry.key} entry={entry} open={open === entry.key} toggle={() => setOpen(open === entry.key ? null : entry.key)} />)}</ul>
           </section>
+        </div>
+        <div className="tool-panel-footer">
+          <Link className="tool-install-link" to={`${to("packages")}?tab=browse`}>
+            Install packages…
+          </Link>
         </div>
       </div>
     </aside>

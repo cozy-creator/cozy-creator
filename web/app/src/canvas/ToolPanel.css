@@ -19,3 +19,19 @@
 .tools .tool-implementations {
   padding-left: 12px;
 }
+.tool-panel-footer {
+  padding: 8px 6px 4px;
+  border-top: 1px solid var(--hair);
+}
+.tool-install-link {
+  display: block;
+  padding: 5px 8px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  text-decoration: none;
+}
+.tool-install-link:hover {
+  color: var(--ink);
+  background: var(--hover);
+}

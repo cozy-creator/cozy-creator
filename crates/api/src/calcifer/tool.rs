@@ -51,11 +51,23 @@ pub struct ToolListChange {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct BrowsedPackage {
     pub package: String,
+    /// Its newest release on the Hub.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release: String,
     /// What it does, in a line.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
     /// The `id`s of its tools.
     pub tools: Vec<String>,
+    /// Whether this package is already installed locally (built-in or `.wasm`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub installed: bool,
+    /// Whether this package ships built-in with Cozy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builtin: bool,
+    /// Whether this Hub release carries a `.wasm` package artifact (false for legacy Python packages).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wasm: bool,
 }
 
 /// `GET /v1/tools/browse`: a page of the Hub's packages that make media.
@@ -65,6 +77,110 @@ pub struct Browsed {
     pub packages: Vec<BrowsedPackage>,
     /// How many more a bigger `limit` reads.
     pub older: i64,
+}
+
+/// Where an installed package comes from (`GET /v1/packages/installed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PackageSource {
+    /// Embedded built-in Strassen or native LLM package shipped with Cozy.
+    Builtin,
+    /// Locally installed `.wasm` package stored under `~/.cozy/packages/<sha256>/`.
+    Wasm,
+}
+
+/// One installed package returned by `GET /v1/packages/installed` and `POST /v1/packages/install`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct InstalledPackage {
+    /// Canonical `org/name` identifier (`_/flux-2`, `acme/my-filter`).
+    pub package: String,
+    /// Display name without `_/` (`flux-2`, `acme/my-filter`).
+    pub name: String,
+    /// Human-readable package title (`FLUX.2`, `MiniMax H3`).
+    pub title: String,
+    /// One-line description.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Whether this package is built-in or a locally installed `.wasm` module.
+    pub source: PackageSource,
+    /// Native runtime executing this package (`strassen`, `llm`, or `wasm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Installed release version (`0.13.2`).
+    pub version: String,
+    /// Lowercase 64-hex SHA-256 of `module.wasm` (for `source: "wasm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Size of `module.wasm` in bytes (for `source: "wasm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// Declared WIT contract version (`strassen:v1@0.1.0`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wit_version: Option<String>,
+    /// Unix epoch milliseconds when installed (for `source: "wasm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_at_ms: Option<u64>,
+    /// Canvas tool IDs exposed by this package (`flux-2/image`, `acme/my-filter/apply`).
+    pub tools: Vec<String>,
+    /// Whether `DELETE /v1/packages/installed/{org}/{name}` may remove it (`false` for built-ins).
+    pub removable: bool,
+}
+
+/// `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm` package.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct InstalledPackages {
+    pub packages: Vec<InstalledPackage>,
+}
+
+/// `POST /v1/packages/install`: install a `.wasm` package from a local path, inline base64 module, or TensorHub release.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct InstallPackageRequest {
+    /// Package name (`org/name` or bare `name`).
+    pub package: String,
+    /// Release version (`0.1.0`); optional for Hub installs (defaults to newest release) or local dev (defaults to `0.1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional one-line summary (used for local dev installs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Path to a local `.wasm` file on this computer (read via `open_nofollow`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional path to a local `cozy.package.interface/1` JSON file (defaults to sibling `interface.json` / `package_interface.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_path: Option<String>,
+    /// Optional base64-encoded `.wasm` bytes (max 32 MiB decoded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_base64: Option<String>,
+    /// Inline `cozy.package.interface/1` JSON document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_interface: Option<Value>,
+    /// Optional expected lowercase 64-hex SHA-256 of the `.wasm` bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Optional WIT contract version (defaults to `strassen:v1@0.1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wit_version: Option<String>,
+    /// Optional signature document to store beside the package as `signature.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Value>,
+    /// TensorHub origin when installing from a Hub; defaults to the configured Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<String>,
+}
+
+/// `DELETE /v1/packages/installed/{org}/{name}`: confirmation of an uninstalled `.wasm` package.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UninstalledPackage {
+    pub package: String,
+    pub sha256: String,
+    /// True when no other installed package referenced `sha256` and its blob directory was garbage-collected.
+    pub removed_blob: bool,
 }
 
 /// One tool, as `GET /v1/tools` lists it: what it makes and what its box asks for.

@@ -103,6 +103,11 @@ impl Home {
     pub fn tools(&self) -> PathBuf {
         self.root.join("tools")
     }
+
+    /// Locally installed `.wasm` packages, content-addressed under `<sha256>/` with `installed.json`.
+    pub fn packages(&self) -> PathBuf {
+        self.root.join("packages")
+    }
 }
 
 /// A program's file name on this OS.

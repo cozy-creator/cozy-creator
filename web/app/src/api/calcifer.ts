@@ -445,13 +445,29 @@ older: number, };
  */
 export type BrowsedPackage = { package: string,
 /**
+ * Its newest release on the Hub.
+ */
+release?: string,
+/**
  * What it does, in a line.
  */
 summary?: string,
 /**
  * The `id`s of its tools.
  */
-tools: Array<string>, };
+tools: Array<string>,
+/**
+ * Whether this package is already installed locally (built-in or `.wasm`).
+ */
+installed?: boolean,
+/**
+ * Whether this package ships built-in with Cozy.
+ */
+builtin?: boolean,
+/**
+ * Whether this Hub release carries a `.wasm` package artifact (false for legacy Python packages).
+ */
+wasm?: boolean, };
 
 /**
  * Who made a change to a project: the page (`client` names its tab), the CLI, or another client of the API.
@@ -1083,6 +1099,117 @@ already?: boolean,
  * Each of its `moves` another wrote since, left as it is: its row now (null: none).
  */
 kept?: { [key in string]: Card | null }, };
+
+/**
+ * `POST /v1/packages/install`: install a `.wasm` package from a local path, inline base64 module, or TensorHub release.
+ */
+export type InstallPackageRequest = {
+/**
+ * Package name (`org/name` or bare `name`).
+ */
+package: string,
+/**
+ * Release version (`0.1.0`); optional for Hub installs (defaults to newest release) or local dev (defaults to `0.1.0`).
+ */
+version?: string | null,
+/**
+ * Optional one-line summary (used for local dev installs).
+ */
+summary?: string | null,
+/**
+ * Path to a local `.wasm` file on this computer (read via `open_nofollow`).
+ */
+path?: string | null,
+/**
+ * Optional path to a local `cozy.package.interface/1` JSON file (defaults to sibling `interface.json` / `package_interface.json`).
+ */
+interface_path?: string | null,
+/**
+ * Optional base64-encoded `.wasm` bytes (max 32 MiB decoded).
+ */
+wasm_base64?: string | null,
+/**
+ * Inline `cozy.package.interface/1` JSON document.
+ */
+package_interface?: JsonValue | null,
+/**
+ * Optional expected lowercase 64-hex SHA-256 of the `.wasm` bytes.
+ */
+sha256?: string | null,
+/**
+ * Optional WIT contract version (defaults to `strassen:v1@0.1.0`).
+ */
+wit_version?: string | null,
+/**
+ * Optional signature document to store beside the package as `signature.json`.
+ */
+signature?: JsonValue | null,
+/**
+ * TensorHub origin when installing from a Hub; defaults to the configured Hub.
+ */
+hub?: string | null, };
+
+/**
+ * One installed package returned by `GET /v1/packages/installed` and `POST /v1/packages/install`.
+ */
+export type InstalledPackage = {
+/**
+ * Canonical `org/name` identifier (`_/flux-2`, `acme/my-filter`).
+ */
+package: string,
+/**
+ * Display name without `_/` (`flux-2`, `acme/my-filter`).
+ */
+name: string,
+/**
+ * Human-readable package title (`FLUX.2`, `MiniMax H3`).
+ */
+title: string,
+/**
+ * One-line description.
+ */
+summary?: string,
+/**
+ * Whether this package is built-in or a locally installed `.wasm` module.
+ */
+source: PackageSource,
+/**
+ * Native runtime executing this package (`strassen`, `llm`, or `wasm`).
+ */
+runtime?: string | null,
+/**
+ * Installed release version (`0.13.2`).
+ */
+version: string,
+/**
+ * Lowercase 64-hex SHA-256 of `module.wasm` (for `source: "wasm"`).
+ */
+sha256?: string | null,
+/**
+ * Size of `module.wasm` in bytes (for `source: "wasm"`).
+ */
+size_bytes?: number | null,
+/**
+ * Declared WIT contract version (`strassen:v1@0.1.0`), when present.
+ */
+wit_version?: string | null,
+/**
+ * Unix epoch milliseconds when installed (for `source: "wasm"`).
+ */
+installed_at_ms?: number | null,
+/**
+ * Canvas tool IDs exposed by this package (`flux-2/image`, `acme/my-filter/apply`).
+ */
+tools: Array<string>,
+/**
+ * Whether `DELETE /v1/packages/installed/{org}/{name}` may remove it (`false` for built-ins).
+ */
+removable: boolean, };
+
+/**
+ * `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm` package.
+ */
+export type InstalledPackages = { packages: Array<InstalledPackage>, };
 
 /**
  * Where an output is: still arriving, complete, or final in a run that did not complete.
@@ -2116,6 +2243,11 @@ export type PackageSearch = { packages: Array<FoundPackage>, total: number,
  * How many matched beyond those shown.
  */
 older: number, };
+
+/**
+ * Where an installed package comes from (`GET /v1/packages/installed`).
+ */
+export type PackageSource = "builtin" | "wasm";
 
 /**
  * Pick up from here: a take, by mention, and the frame its new part starts at. Never written to its box; the take it makes records it.
@@ -3535,6 +3667,15 @@ to?: { [key in string]: string }, };
  * When a history entry was undone, and by whom.
  */
 export type Undone = { at_ms: number, by: By, };
+
+/**
+ * `DELETE /v1/packages/installed/{org}/{name}`: confirmation of an uninstalled `.wasm` package.
+ */
+export type UninstalledPackage = { package: string, sha256: string,
+/**
+ * True when no other installed package referenced `sha256` and its blob directory was garbage-collected.
+ */
+removed_blob: boolean, };
 
 /**
  * What an unpin left: the version it had pinned.

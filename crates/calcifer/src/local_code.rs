@@ -931,7 +931,7 @@ fn dir(home: &Home, filed: &Filed) -> Result<PathBuf, Error> {
         Some(root) => crate::private_io::of_output(&crate::project::landing(root))?,
         None => crate::private_io::current(),
     };
-    let mut dir = crate::private_io::cache(scope.as_ref(), home.root().join("packages"), "packages")?;
+    let mut dir = crate::private_io::cache(scope.as_ref(), home.root().join("cache").join("local-packages"), "local-packages")?;
     dir.extend(filed.package.split('/'));
     Ok(dir)
 }
@@ -973,7 +973,7 @@ pub(crate) fn kept(home: &Home, filed: &Filed, runtime: &str) -> Option<Value> {
 /// The interface kept for `package`'s source of manifest `manifest`, as any Runtime described it, the newest: what this computer's
 /// installs of it list (`toolbox`). Not a project's.
 pub(crate) fn kept_for(home: &Home, package: &str, manifest: &str) -> Option<Value> {
-    let mut dir = home.root().join("packages");
+    let mut dir = home.root().join("cache").join("local-packages");
     dir.extend(package.split('/'));
     let named = format!("-{}-", manifest.trim_start_matches("sha256:"));
     let mut kept: Vec<(SystemTime, PathBuf)> = (fs::read_dir(dir).into_iter().flatten().flatten())
