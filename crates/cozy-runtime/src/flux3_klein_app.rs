@@ -25,6 +25,7 @@ use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, TaskKind};
+use strassen::models::ModelFamily;
 use strassen::v1::tensor::DType;
 use strassen::{Error, Result};
 
@@ -36,6 +37,9 @@ use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
 };
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::warm_cache::WarmRunnerKey;
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use flux_3_klein::{Flux2Vae, Flux3KleinConfig, Flux3Transformer2DModel};
@@ -395,6 +399,32 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
     Ok((images, false, peak_vram_bytes))
 }
 
+/// Build the exact [`WarmRunnerKey`] for FLUX.3 Klein (`Flux3KleinPipeline` + `Flux2Vae`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn build_flux3_klein_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    vae_sha256: &str,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    WarmRunnerKey::new(
+        ModelFamily::Flux3Klein,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        vae_sha256,
+        quant_policy,
+    )
+}
+
+/// Resident GPU runner for `ModelFamily::Flux3Klein` cached across warm invokes.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmFlux3KleinRunner {
+    engine: Arc<Engine>,
+    pipeline: Flux3KleinPipeline,
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Flux3Klein`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -402,6 +432,7 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
     request_id: &str,
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
+    warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -427,45 +458,67 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
             )
         })?;
 
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(true)
-            .with_vram_budget_bytes(vram_budget_bytes),
-    )?;
+    let quant_policy = QuantPolicy::auto();
+    let warm_key = build_flux3_klein_warm_key(
+        device,
+        vram_budget_bytes,
+        &primary_checkpoint.id().sha256,
+        &vae_source.id().sha256,
+        quant_policy.clone(),
+    );
 
-    let dit_comp = primary_checkpoint
-        .component("transformer")
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let dit_cfg =
-        Flux3KleinConfig::from_component(dit_comp).map_err(|e| Error::Config(e.to_string()))?;
-    let dit_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(&primary_checkpoint),
-        "transformer",
-        QuantPolicy::auto(),
-    )?
-    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-    let transformer = Flux3Transformer2DModel::load(dit_cfg, &dit_loader)?;
-    let vae = Flux2Vae::from_checkpoint(Arc::clone(&engine), vae_source)?;
-
-    let mut pipeline = Flux3KleinPipeline::new(Arc::clone(&engine), transformer, true).with_vae(vae);
-    if extras.init_image.is_some() {
-        pipeline = pipeline.with_start_denoise(extras.denoise);
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
     }
+    let mut warm = match cached {
+        Some(WarmRunner::Flux3Klein(runner)) => *runner,
+        _ => {
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(true)
+                    .with_vram_budget_bytes(vram_budget_bytes),
+            )?;
 
-    execute_flux3_klein_with_pipeline(
+            let dit_comp = primary_checkpoint
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dit_cfg = Flux3KleinConfig::from_component(dit_comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&primary_checkpoint),
+                "transformer",
+                quant_policy,
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let transformer = Flux3Transformer2DModel::load(dit_cfg, &dit_loader)?;
+            let vae = Flux2Vae::from_checkpoint(Arc::clone(&engine), vae_source)?;
+
+            // Leave `start_denoise_override` unset so each request's `StartFrame` `ReferenceMedia.weight`
+            // supplies its exact `extras.denoise` without leaking across cached invocations.
+            let pipeline = Flux3KleinPipeline::new(Arc::clone(&engine), transformer, true).with_vae(vae);
+            WarmFlux3KleinRunner { engine, pipeline }
+        }
+    };
+
+    let res = execute_flux3_klein_with_pipeline(
         request_id,
-        engine,
-        &mut pipeline,
+        Arc::clone(&warm.engine),
+        &mut warm.pipeline,
         params,
         extras,
         llm_cfg,
         llm_cache,
         cancel_flag,
         writer,
-    )
+    );
+    if res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::Flux3Klein(Box::new(warm)));
+    }
+    res
 }
 
 #[cfg(test)]

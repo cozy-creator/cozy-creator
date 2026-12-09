@@ -58,11 +58,10 @@ use crate::relayvsr_app::{
     RelayVsrRequest, run_relayvsr_synthetic_pipeline, write_relayvsr_spool_outputs,
 };
 use crate::sdxl_app::SdxlRequestExtras;
-#[cfg(feature = "cuda")]
-use crate::sdxl_app::WarmSdxlRunner;
 use crate::upscale_dat2_app::{
     UpscaleDat2Request, run_upscale_dat2_synthetic_pipeline, write_upscale_dat2_spool_outputs,
 };
+use crate::warm_cache::ConstructionWarmCache;
 use strassen::graph::{
     BlockStreamSchedule, ScheduleVerification, VmmBudget, build_block_stream_schedule,
     verify_schedule,
@@ -164,15 +163,6 @@ struct LoadedSlot {
     store_path: Option<PathBuf>,
 }
 
-#[cfg(feature = "cuda")]
-pub(crate) struct WarmFlux2Runner {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) txt_tokens: usize,
-    pub(crate) lora_key: Vec<(String, String)>,
-    pub(crate) runner: flux_2::runner::gpu::Flux2GpuRunner,
-}
-
 struct DitLoadedPlan {
     weights: ResolvedModelWeights,
     default_schedule: BlockStreamSchedule,
@@ -207,13 +197,21 @@ struct LoadedConstruction {
     #[allow(dead_code)]
     slots: BTreeMap<String, LoadedSlot>,
     warm_level: Option<Level>,
-    #[cfg(feature = "cuda")]
-    warm_flux2: Option<WarmFlux2Runner>,
-    #[cfg(feature = "cuda")]
-    warm_sdxl: Option<WarmSdxlRunner>,
+    warm_runner: ConstructionWarmCache,
 }
 
 impl LoadedConstruction {
+    fn clear_warm_runner(&self) {
+        #[cfg(feature = "cuda")]
+        if let Some(device) = self.warm_runner.clear() {
+            let _ = strassen::alloc::make_driver_room(device);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = self.warm_runner.clear();
+        }
+    }
+
     fn family(&self) -> ModelFamily {
         self.model.family()
     }
@@ -785,10 +783,7 @@ impl ExecutorSession {
                 tokenizer_2,
                 slots,
                 warm_level: None,
-                #[cfg(feature = "cuda")]
-                warm_flux2: None,
-                #[cfg(feature = "cuda")]
-                warm_sdxl: None,
+                warm_runner: ConstructionWarmCache::new(),
             },
         );
 
@@ -1648,7 +1643,10 @@ impl ExecutorSession {
 
     fn on_release(&mut self, constructions: &[String]) {
         for name in constructions {
-            self.constructions.remove(name);
+            if let Some(loaded) = self.constructions.remove(name) {
+                loaded.clear_warm_runner();
+                drop(loaded);
+            }
             self.prepared.retain(|_, p| p.construction != *name);
         }
     }
@@ -1661,6 +1659,9 @@ impl ExecutorSession {
                 &format!("construction {:?} is not loaded", map.construction),
             );
         };
+        if map.level == Level::Ram {
+            loaded.clear_warm_runner();
+        }
         loaded.warm_level = Some(map.level);
         Frame {
             reply: "map".into(),
@@ -2878,10 +2879,11 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         pdd8_overlay_bytes: None,
         pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
     };
-    crate::minimax_h3_app::run_minimax_h3_gpu_pipeline(
+    crate::minimax_h3_app::run_minimax_h3_gpu_pipeline_cached(
         &invoke.request_id,
         req,
         &checkpoints,
+        Some(&loaded.warm_runner),
         device_ordinal,
         vram_budget_bytes,
         &sidecar_path,
@@ -2953,6 +2955,7 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
         &invoke.request_id,
         req,
         &checkpoints,
+        Some(&loaded.warm_runner),
         device_ordinal,
         vram_budget_bytes,
         &sidecar_path,
@@ -3025,6 +3028,7 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
         &invoke.request_id,
         req,
         &checkpoints,
+        &loaded.warm_runner,
         device_ordinal,
         vram_budget_bytes,
         &sidecar_path,
@@ -3153,6 +3157,7 @@ fn run_relayvsr_gpu_dispatch<W: Write>(
         req,
         Arc::clone(&loaded.primary_checkpoint),
         loaded.flash_vsr_checkpoint.clone(),
+        &loaded.warm_runner,
         device_ordinal,
         vram_budget_bytes,
         &sidecar_path,
@@ -3462,7 +3467,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 Arc::clone(&loaded.primary_checkpoint),
                 loaded.vae_checkpoint.clone(),
                 &lora_slots,
-                &mut loaded.warm_flux2,
+                &loaded.warm_runner,
                 device_ordinal,
                 vram_budget_bytes,
                 &sidecar_path,
@@ -3493,7 +3498,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 &all_checkpoints,
                 loaded.tokenizer.clone(),
                 loaded.tokenizer_2.clone(),
-                &mut loaded.warm_sdxl,
+                &loaded.warm_runner,
                 device_ordinal,
                 vram_budget_bytes,
                 &sidecar_path,
@@ -3524,6 +3529,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     Arc::clone(&loaded.primary_checkpoint),
                     loaded.vae_checkpoint.clone(),
                     &adapter_slots,
+                    &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
                     &sidecar_path,
@@ -3561,6 +3567,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     req_ref,
                     Arc::clone(&loaded.primary_checkpoint),
                     loaded.vae_checkpoint.clone(),
+                    &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
                     &sidecar_path,
@@ -3597,6 +3604,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     Arc::clone(&loaded.primary_checkpoint),
                     loaded.text_connector_checkpoint.clone(),
                     loaded.vae_checkpoint.clone(),
+                    &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
                     &sidecar_path,
@@ -3618,6 +3626,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &invoke.request_id,
                     Arc::clone(&loaded.primary_checkpoint),
                     loaded.vae_checkpoint.clone(),
+                    &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
                     &sidecar_path,
@@ -3641,6 +3650,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &invoke.request_id,
                     Arc::clone(&loaded.primary_checkpoint),
                     loaded.vae_checkpoint.clone(),
+                    &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
                     &sidecar_path,
@@ -3664,6 +3674,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &invoke.request_id,
                     Arc::clone(&loaded.primary_checkpoint),
                     loaded.vae_checkpoint.clone(),
+                    &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
                     &sidecar_path,
@@ -7341,5 +7352,114 @@ mod tests {
         .unwrap();
         assert!(!p_base.turbo);
         assert!((p_base.guidance_scale - 4.0).abs() < 1e-6);
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn warm_runner_cache_clears_on_map_to_ram_and_release_unload() {
+        use crate::warm_cache::WarmRunnerKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        assert!(
+            session
+                .handle_command(sample_load_command(&header_path))
+                .unwrap()
+                .ok
+        );
+        assert_eq!(session.loaded_construction_count(), 1);
+
+        let key = WarmRunnerKey::new(
+            ModelFamily::Flux2,
+            0,
+            6 * 1024 * 1024 * 1024,
+            "prim-sha",
+            "vae-sha",
+            strassen::adapter::QuantPolicy::auto(),
+        );
+        session
+            .constructions
+            .get("c1")
+            .unwrap()
+            .warm_runner
+            .insert(key.clone(), ());
+        assert!(
+            session
+                .constructions
+                .get("c1")
+                .unwrap()
+                .warm_runner
+                .is_occupied()
+        );
+
+        // Mapping to GPU preserves the warm runner cache.
+        let map_gpu = session
+            .handle_command(Command::Map(Map {
+                construction: "c1".into(),
+                level: Level::Gpu,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(map_gpu.ok);
+        assert!(
+            session
+                .constructions
+                .get("c1")
+                .unwrap()
+                .warm_runner
+                .is_occupied(),
+            "Map(Level::Gpu) must preserve warm runner residency"
+        );
+
+        // Demoting to host RAM clears the warm runner cache immediately.
+        let map_ram = session
+            .handle_command(Command::Map(Map {
+                construction: "c1".into(),
+                level: Level::Ram,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(map_ram.ok);
+        assert!(
+            !session
+                .constructions
+                .get("c1")
+                .unwrap()
+                .warm_runner
+                .is_occupied(),
+            "Map(Level::Ram) must evict warm GPU runner immediately"
+        );
+
+        // Re-populate and issue Command::Release (unload): construction is removed & cleared.
+        session
+            .constructions
+            .get("c1")
+            .unwrap()
+            .warm_runner
+            .insert(key, ());
+        assert!(
+            session
+                .constructions
+                .get("c1")
+                .unwrap()
+                .warm_runner
+                .is_occupied()
+        );
+        assert!(
+            session
+                .handle_command(Command::Release(Release {
+                    constructions: vec!["c1".into()],
+                }))
+                .is_none()
+        );
+        assert_eq!(session.loaded_construction_count(), 0);
+        assert!(!session.constructions.contains_key("c1"));
     }
 }

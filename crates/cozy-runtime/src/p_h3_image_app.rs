@@ -35,6 +35,7 @@ use minimax_h3::{H3DualSchedule, MinimaxH3Scheduler, unpatchify_h3_image_rows};
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
+use strassen::models::ModelFamily;
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{Error, Result};
 
@@ -47,6 +48,9 @@ use crate::media_io::{
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::warm_cache::WarmRunnerKey;
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use minimax_h3::looks_like_ph3_text_connector_component;
@@ -726,6 +730,41 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
     Ok((images, false, peak_vram_bytes))
 }
 
+/// Build the exact [`WarmRunnerKey`] for `p-h3-image` (`TextConnector` + `MinimaxH3Pipeline` +
+/// `PH3ImageVaeBridge`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_p_h3_image_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    vae_sha256: &str,
+    vae_comp_name: &str,
+    connector_sha256: &str,
+    connector_comp_name: &str,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    WarmRunnerKey::new(
+        ModelFamily::PH3Image,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        vae_sha256,
+        quant_policy,
+    )
+    .with_companion("vae_comp", vae_comp_name)
+    .with_companion("text_connector", connector_sha256)
+    .with_companion("text_connector_comp", connector_comp_name)
+}
+
+/// Resident GPU runner for `ModelFamily::PH3Image` cached across warm invokes.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmPH3ImageRunner {
+    connector: TextConnector,
+    pipeline: MinimaxH3Pipeline,
+    vae_bridge: PH3ImageVaeBridge,
+}
+
 /// Live CUDA GPU execution for `ModelFamily::PH3Image`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -735,6 +774,7 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
     primary_checkpoint: Arc<Checkpoint>,
     text_connector_checkpoint: Option<Arc<Checkpoint>>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
+    warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -789,75 +829,110 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
         ));
     };
 
-    let connector = TextConnector::from_checkpoint(&conn_ck, &conn_name)
-        .map_err(|e| Error::Weights(format!("p-h3-image TextConnector load failed: {e}")))?;
-
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(true)
-            .with_vram_budget_bytes(vram_budget_bytes),
-    )?;
-
-    let dit_comp = primary_checkpoint
-        .component("transformer")
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let dit_cfg =
-        MinimaxH3Config::from_component(dit_comp).map_err(|e| Error::Config(e.to_string()))?;
-    let dit_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(&primary_checkpoint),
-        "transformer",
-        QuantPolicy::auto(),
-    )?
-    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-    let weights = MinimaxH3Weights::load(&dit_cfg, &dit_loader)?;
-    let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
-    let adaln_tables = crate::minimax_h3_app::load_base_adaln_tables_from_checkpoint(
-        &primary_checkpoint,
-        "transformer",
-        &dit_cfg,
-    )?;
-    if dit_cfg.modulation == MinimaxH3Modulation::AdalnPruned && adaln_tables.is_none() {
-        return Err(Error::Config(
-            "p-h3-image AdaLN-pruned transformer checkpoint is missing required baked AdaLN tables (`norm_out.table` / `*.adaln_proj.table`)"
-                .into(),
-        ));
-    }
-    if let Some(tables) = adaln_tables {
-        pipeline.set_adaln_tables(Some(tables));
-    }
-
-    let vae_comp = vae_ck
-        .component(vae_comp_name)
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let dec_cfg = H3ViTDecoderConfig::from_component(vae_comp, H3DecoderMode::PH3Image3d)
-        .map_err(|e| Error::Config(format!("p-h3-image VAE PH3Image3d decoder config: {e}")))?;
-    let vae_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        vae_ck,
+    let quant_policy = QuantPolicy::auto();
+    let warm_key = build_p_h3_image_warm_key(
+        device,
+        vram_budget_bytes,
+        &primary_checkpoint.id().sha256,
+        &vae_ck.id().sha256,
         vae_comp_name,
-        QuantPolicy::force_bf16(),
-    )?;
-    let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &vae_loader)
-        .map_err(|e| Error::Config(format!("p-h3-image VAE encoder init: {e}")))?;
-    let decoder = H3ViTDecoder::load(dec_cfg, &vae_loader)
-        .map_err(|e| Error::Config(format!("p-h3-image VAE PH3Image3d decoder init: {e}")))?;
-    let mut vae_bridge =
-        PH3ImageVaeBridge::new(encoder, decoder).map_err(|e| Error::Config(e.to_string()))?;
+        &conn_ck.id().sha256,
+        &conn_name,
+        quant_policy.clone(),
+    );
 
-    execute_p_h3_image_with_components(
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
+    }
+    let mut warm = match cached {
+        Some(WarmRunner::PH3Image(runner)) => *runner,
+        _ => {
+            let connector = TextConnector::from_checkpoint(&conn_ck, &conn_name).map_err(|e| {
+                Error::Weights(format!("p-h3-image TextConnector load failed: {e}"))
+            })?;
+
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(true)
+                    .with_vram_budget_bytes(vram_budget_bytes),
+            )?;
+
+            let dit_comp = primary_checkpoint
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dit_cfg = MinimaxH3Config::from_component(dit_comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&primary_checkpoint),
+                "transformer",
+                quant_policy,
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let weights = MinimaxH3Weights::load(&dit_cfg, &dit_loader)?;
+            let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
+            let adaln_tables = crate::minimax_h3_app::load_base_adaln_tables_from_checkpoint(
+                &primary_checkpoint,
+                "transformer",
+                &dit_cfg,
+            )?;
+            if dit_cfg.modulation == MinimaxH3Modulation::AdalnPruned && adaln_tables.is_none() {
+                return Err(Error::Config(
+                    "p-h3-image AdaLN-pruned transformer checkpoint is missing required baked AdaLN tables (`norm_out.table` / `*.adaln_proj.table`)"
+                        .into(),
+                ));
+            }
+            if let Some(tables) = adaln_tables {
+                pipeline.set_adaln_tables(Some(tables));
+            }
+
+            let vae_comp = vae_ck
+                .component(vae_comp_name)
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dec_cfg = H3ViTDecoderConfig::from_component(vae_comp, H3DecoderMode::PH3Image3d)
+                .map_err(|e| {
+                    Error::Config(format!("p-h3-image VAE PH3Image3d decoder config: {e}"))
+                })?;
+            let vae_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                vae_ck,
+                vae_comp_name,
+                QuantPolicy::force_bf16(),
+            )?;
+            let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &vae_loader)
+                .map_err(|e| Error::Config(format!("p-h3-image VAE encoder init: {e}")))?;
+            let decoder = H3ViTDecoder::load(dec_cfg, &vae_loader).map_err(|e| {
+                Error::Config(format!("p-h3-image VAE PH3Image3d decoder init: {e}"))
+            })?;
+            let vae_bridge = PH3ImageVaeBridge::new(encoder, decoder)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            WarmPH3ImageRunner {
+                connector,
+                pipeline,
+                vae_bridge,
+            }
+        }
+    };
+
+    let res = execute_p_h3_image_with_components(
         request_id,
         req,
-        &mut pipeline,
-        &connector,
-        &mut vae_bridge,
+        &mut warm.pipeline,
+        &warm.connector,
+        &mut warm.vae_bridge,
         llm_cfg,
         llm_cache,
         cancel_flag,
         writer,
-    )
+    );
+    if res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::PH3Image(Box::new(warm)));
+    }
+    res
 }
 
 #[cfg(test)]

@@ -17,8 +17,9 @@ use sdxl::png::{encode_png_rgb, f32_chw_to_rgb_u8};
 #[cfg(feature = "cuda")]
 use sdxl::vae::VaeConfig;
 use sdxl::vae::{VaeDecoder, VaeTileConfig, check_finite_rgb, flux2_unpatchify_bn_f32};
-use strassen::adapter::{LoraSet, parse_lora_key};
+use strassen::adapter::{LoraSet, QuantPolicy, parse_lora_key};
 use strassen::ctx::StepCtx;
+use strassen::models::ModelFamily;
 use strassen::{Error, Result};
 use serde_json::Value;
 use tensorfs::store::Checkpoint;
@@ -29,6 +30,7 @@ use crate::llm_client::{
 };
 use crate::media_io::ImageInputSource;
 use crate::sdxl_app::upload_nchw_for_vae;
+use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 
 #[cfg(feature = "cuda")]
 use std::io::Write;
@@ -38,7 +40,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 #[cfg(feature = "cuda")]
-use crate::server::{GeneratedImage, GenerationParams, WarmFlux2Runner, send_progress_frame};
+use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 /// Fetch and validate real FLUX.2 prompt embeddings (`[512, 15360|12288|7680]` BF16) via
 /// `cozy-llama` IPC (reusing `llm_cache` when provided) or precomputed `.safetensors` override.
@@ -214,11 +218,59 @@ pub(crate) fn extract_flux2_lora_slots<'a>(
 
 /// Build a deterministic cache key `(slot_name, sha256)` for [`WarmFlux2Runner`] so switching
 /// between LoRA and non-LoRA (or different adapter digests) never reuses the wrong runner.
+#[cfg(test)]
 pub(crate) fn flux2_lora_cache_key(loras: &[Flux2LoraSlot]) -> Vec<(String, String)> {
     loras
         .iter()
         .map(|s| (s.slot_name.clone(), s.sha256.clone()))
         .collect()
+}
+
+/// Build the exact [`WarmRunnerKey`] for FLUX.2 (`Flux2GpuRunner` + co-resident `Flux2Vae` /
+/// `AutoencoderKlGpuDecoder` + active PEFT `LoraSet`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_flux2_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    variant_name: &str,
+    primary_sha256: &str,
+    vae_sha256: &str,
+    width: u32,
+    height: u32,
+    txt_tokens: usize,
+    turbo: bool,
+    loras: &[Flux2LoraSlot],
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    let adapters = loras
+        .iter()
+        .map(|s| WarmAdapterKey::new(s.slot_name.clone(), s.sha256.clone(), "lora", 1.0));
+    WarmRunnerKey::new(
+        ModelFamily::Flux2,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        vae_sha256,
+        quant_policy,
+    )
+    .with_adapters(adapters)
+    .with_flag("variant", variant_name)
+    .with_flag("width", width.to_string())
+    .with_flag("height", height.to_string())
+    .with_flag("txt_tokens", txt_tokens.to_string())
+    .with_flag("turbo", turbo.to_string())
+}
+
+/// Resident GPU runner for `ModelFamily::Flux2` cached across warm invokes, holding the
+/// `Flux2GpuRunner` (DiT + captured `StepGraph` + attached `LoraSet`) and, when VRAM >= 24 GiB,
+/// co-resident VAE decoder & lazy reference VAE encoder so warm invokes skip VAE reloads too.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmFlux2Runner {
+    pub(crate) runner: flux_2::runner::gpu::Flux2GpuRunner,
+    pub(crate) vae_engine: Option<Arc<strassen::engine::Engine>>,
+    pub(crate) vae_decoder: Option<sdxl::vae::gpu::AutoencoderKlGpuDecoder>,
+    pub(crate) vae_encoder: Option<flux_2::Flux2Vae>,
 }
 
 /// Load all active TensorFS PEFT FLUX.2 LoRA slots into a runtime [`LoraSet`].
@@ -305,7 +357,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
     lora_slots: &[Flux2LoraSlot],
-    warm_flux2: &mut Option<WarmFlux2Runner>,
+    warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -346,31 +398,60 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     )?;
 
     let mut peak_vram_bytes = 0u64;
+    let num_images = params.num_images.max(1);
+    let txt_tokens = flux_2::FLUX2_MAX_TEXT_TOKENS;
+    let bench_variant = match variant_name {
+        "flux-2-klein-4b" => Flux2BenchVariant::Klein4B,
+        "flux-2-klein-9b" => Flux2BenchVariant::Klein9B,
+        _ => Flux2BenchVariant::Dev,
+    };
+    let coresident_vae = vram_budget_bytes >= FLUX2_CORESIDENT_VAE_MIN_VRAM;
 
-    // Phase 0b (flux2_edit): Decode & encode reference image(s) through `AutoencoderKLFlux2`
-    // (`prepare_reference_rgb` -> `VaeEncoder::encode_nchw(..., false)` -> `flux2_patchify_bn_f32`).
-    let encoded_refs: Option<flux_2::EncodedReferences> = if !extras.references.is_empty() {
-        let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> =
-            Vec::with_capacity(extras.references.len());
-        for src in &extras.references {
-            decoded_refs.push(src.decode_rgb()?);
+    let make_bench_cfg = |img_seed: u64| Flux2BenchConfig {
+        variant: bench_variant,
+        store_path: None,
+        store_cache_path: None,
+        synthetic: false,
+        sidecar_path: sidecar_path.to_path_buf(),
+        device,
+        width: params.width,
+        height: params.height,
+        text_tokens: txt_tokens,
+        steps: params.steps,
+        turbo: params.turbo,
+        guidance: Some(params.guidance_scale),
+        seed: img_seed,
+        vram_limit_bytes: Some(vram_budget_bytes),
+        use_vmm: true,
+        use_graphs: true,
+        attn_backend: AttnBackend::Auto,
+        weight_lane: BenchWeightLane::Auto,
+        load_inputs: None,
+        dump_latent: None,
+    };
+
+    let build_flux2_runner = || -> Result<Flux2GpuRunner> {
+        let cfg = make_bench_cfg(params.seed);
+        let mut runner =
+            Flux2GpuRunner::build_with_checkpoint(Some(Arc::clone(&primary_checkpoint)), &cfg)
+                .map_err(|e| Error::Config(e.to_string()))?;
+        if let Some(lora_set) = load_flux2_lora_set(lora_slots)? {
+            tracing::info!(
+                lora_slots = lora_slots.len(),
+                adapters = lora_set.len(),
+                "FLUX.2 attaching runtime LoraSet to Flux2GpuRunner"
+            );
+            runner = runner.with_loras(lora_set);
         }
-        if vram_budget_bytes < FLUX2_CORESIDENT_VAE_MIN_VRAM {
-            *warm_flux2 = None;
-            let _ = strassen::alloc::make_driver_room(device);
-        }
-        let vae_enc_engine = Engine::cuda(
-            EngineConfig::new()
-                .with_device(device)
-                .with_sidecar_path(sidecar_path)
-                .with_vmm_streaming(false),
-        )?;
-        let flux2_vae = flux_2::Flux2Vae::encoder_from_checkpoint(
-            Arc::clone(&vae_enc_engine),
-            Arc::clone(&vae_source_ck),
-        )
-        .map_err(|e| Error::Config(format!("FLUX.2 reference VAE encoder init: {e}")))?;
-        let enc_ctx = StepCtx::with_engine(Arc::clone(&vae_enc_engine), 64 * 1024 * 1024)?;
+        Ok(runner)
+    };
+
+    let encode_refs_with = |vae_engine: &Arc<Engine>,
+                            flux2_vae: &flux_2::Flux2Vae,
+                            decoded_refs: &[(u32, u32, Vec<u8>)],
+                            peak: &mut u64|
+     -> Result<flux_2::EncodedReferences> {
+        let enc_ctx = StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?;
         let ref_slices: Vec<(&[u8], u32, u32)> = decoded_refs
             .iter()
             .map(|(w, h, rgb)| (rgb.as_slice(), *w, *h))
@@ -386,17 +467,308 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             )));
         }
         tracing::info!(
-            num_refs = extras.references.len(),
+            num_refs = decoded_refs.len(),
             ref_tokens = encoded.total_tokens,
             grids = ?encoded.per_ref_grids,
             mean = ref_stats.mean,
             l2_norm = ref_stats.l2_norm,
             "FLUX.2 encoded reference images"
         );
-        if let Some((used, _)) = vae_enc_engine.mem_info() {
-            peak_vram_bytes = peak_vram_bytes.max(used);
+        if let Some((used, _)) = vae_engine.mem_info() {
+            *peak = (*peak).max(used);
         }
-        drop(enc_ctx);
+        Ok(encoded)
+    };
+
+    type DenoisedLatentBatch = (Vec<(u64, Vec<f32>)>, u64, bool);
+
+    let run_denoise_batch = |runner: &mut Flux2GpuRunner,
+                             encoded_refs: Option<&flux_2::EncodedReferences>,
+                             peak: &mut u64,
+                             writer: &mut W|
+     -> Result<DenoisedLatentBatch> {
+        let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
+        let mut actual_per_img_steps = params.steps.max(1) as u64;
+        for img_idx in 0..num_images {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok((Vec::new(), actual_per_img_steps, true));
+            }
+            let img_seed = params.seed.wrapping_add(u64::from(img_idx));
+            let cfg = make_bench_cfg(img_seed);
+            let (_, _, img_tokens, t_tokens, in_c, txt_c) = runner.dims();
+            let expected_txt_bytes = t_tokens * (txt_c as usize) * 2;
+            if text_hs.hidden_states_bf16.len() != expected_txt_bytes {
+                return Err(Error::Config(format!(
+                    "FLUX.2 text embedding bytes ({}) != runner expectation ({expected_txt_bytes})",
+                    text_hs.hidden_states_bf16.len()
+                )));
+            }
+
+            // Exact Box-Muller unit Gaussian `N(0, 1)` initial latent noise.
+            let latent_bf16 = deterministic_gaussian_bf16(
+                img_seed ^ 0x464c_5558_3200_0001,
+                img_tokens * (in_c as usize),
+                1.0,
+            );
+            if let Some(enc) = encoded_refs {
+                runner
+                    .set_inputs_with_references_bf16(
+                        &latent_bf16,
+                        &text_hs.hidden_states_bf16,
+                        &enc.tokens_bf16,
+                        &enc.per_ref_grids,
+                    )
+                    .map_err(|e| Error::Config(e.to_string()))?;
+            } else {
+                runner
+                    .set_inputs_bf16(&latent_bf16, &text_hs.hidden_states_bf16)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+            }
+
+            let mut io_err: Option<std::io::Error> = None;
+            let denoise = runner
+                .run_with_progress(&cfg, Some(cancel_flag), |step, per_img_total, step_ms| {
+                    actual_per_img_steps = per_img_total.max(1) as u64;
+                    let total_steps_all = actual_per_img_steps * u64::from(num_images);
+                    let global_step = u64::from(img_idx) * actual_per_img_steps + (step as u64);
+                    if let Err(e) = send_progress_frame(
+                        writer,
+                        request_id,
+                        "denoising",
+                        global_step,
+                        total_steps_all,
+                        step_ms,
+                        global_step,
+                    ) {
+                        io_err = Some(e);
+                        return Ok(false);
+                    }
+                    Ok(!cancel_flag.load(Ordering::Acquire))
+                })
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            if let Some(e) = io_err {
+                return Err(Error::Io(e));
+            }
+            if denoise.cancelled {
+                *peak = (*peak).max(denoise.report.peak_vram_bytes);
+                return Ok((Vec::new(), actual_per_img_steps, true));
+            }
+            *peak = (*peak).max(denoise.report.peak_vram_bytes);
+            denoised_latents.push((img_seed, denoise.latent_f32));
+        }
+        Ok((denoised_latents, actual_per_img_steps, false))
+    };
+
+    let decode_batch = |vae_decoder: &AutoencoderKlGpuDecoder,
+                        denoised_latents: Vec<(u64, Vec<f32>)>,
+                        actual_per_img_steps: u64,
+                        peak: &mut u64,
+                        writer: &mut W|
+     -> Result<(Vec<GeneratedImage>, bool)> {
+        let mut images = Vec::with_capacity(denoised_latents.len());
+        let total_steps_all = actual_per_img_steps * u64::from(num_images);
+        for (img_idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok((Vec::new(), true));
+            }
+            let decode_t0 = Instant::now();
+            check_finite_rgb(&latent_f32)
+                .map_err(|e| Error::Kernel(format!("FLUX.2 latent: {e}")))?;
+            let (rgb, vrep) = vae_decoder
+                .decode_host_f32_tiled(
+                    &latent_f32,
+                    params.width,
+                    params.height,
+                    VaeTileConfig::default(),
+                )
+                .map_err(|e| Error::Config(format!("FLUX.2 VAE decode: {e}")))?;
+            *peak = (*peak).max(vrep.peak_vram_bytes);
+
+            let png_bytes = encode_png_rgb(&rgb, params.width, params.height)
+                .map_err(|e| Error::Kernel(e.to_string()))?;
+            let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok((Vec::new(), true));
+            }
+            send_progress_frame(
+                writer,
+                request_id,
+                "decoding",
+                (img_idx as u64) + 1,
+                u64::from(num_images),
+                decode_ms,
+                total_steps_all + (img_idx as u64) + 1,
+            )?;
+            images.push(GeneratedImage {
+                png_bytes,
+                width: params.width,
+                height: params.height,
+                seed: img_seed,
+            });
+        }
+        Ok((images, false))
+    };
+
+    if coresident_vae {
+        let warm_key = build_flux2_warm_key(
+            device,
+            vram_budget_bytes,
+            variant_name,
+            &primary_checkpoint.id().sha256,
+            &vae_source_ck.id().sha256,
+            params.width,
+            params.height,
+            txt_tokens as usize,
+            params.turbo,
+            lora_slots,
+            QuantPolicy::auto(),
+        );
+        let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+        if let Some(ev_dev) = evicted_device {
+            let _ = strassen::alloc::make_driver_room(ev_dev);
+        }
+        let mut warm = match cached {
+            Some(WarmRunner::Flux2(runner)) => *runner,
+            _ => WarmFlux2Runner {
+                runner: build_flux2_runner()?,
+                vae_engine: None,
+                vae_decoder: None,
+                vae_encoder: None,
+            },
+        };
+
+        let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
+            // Phase 0b (flux2_edit): Lazily initialize & reuse co-resident `Flux2Vae` encoder.
+            let encoded_refs = if !extras.references.is_empty() {
+                let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> =
+                    Vec::with_capacity(extras.references.len());
+                for src in &extras.references {
+                    decoded_refs.push(src.decode_rgb()?);
+                }
+                if warm.vae_engine.is_none() {
+                    warm.vae_engine = Some(Engine::cuda(
+                        EngineConfig::new()
+                            .with_device(device)
+                            .with_sidecar_path(sidecar_path)
+                            .with_vmm_streaming(false),
+                    )?);
+                }
+                let vae_engine = warm
+                    .vae_engine
+                    .as_ref()
+                    .expect("FLUX.2 vae_engine initialized above");
+                if warm.vae_encoder.is_none() {
+                    warm.vae_encoder = Some(
+                        flux_2::Flux2Vae::encoder_from_checkpoint(
+                            Arc::clone(vae_engine),
+                            Arc::clone(&vae_source_ck),
+                        )
+                        .map_err(|e| {
+                            Error::Config(format!("FLUX.2 reference VAE encoder init: {e}"))
+                        })?,
+                    );
+                }
+                let flux2_vae = warm
+                    .vae_encoder
+                    .as_ref()
+                    .expect("FLUX.2 vae_encoder initialized above");
+                Some(encode_refs_with(
+                    vae_engine,
+                    flux2_vae,
+                    &decoded_refs,
+                    &mut peak_vram_bytes,
+                )?)
+            } else {
+                None
+            };
+
+            // Phase 1: Denoise all batch images on the warm `Flux2GpuRunner`.
+            let (denoised_latents, actual_per_img_steps, cancelled) = run_denoise_batch(
+                &mut warm.runner,
+                encoded_refs.as_ref(),
+                &mut peak_vram_bytes,
+                writer,
+            )?;
+            if cancelled || cancel_flag.load(Ordering::Acquire) {
+                return Ok((Vec::new(), true, peak_vram_bytes));
+            }
+
+            // Phase 3: Lazily initialize & reuse co-resident `AutoencoderKlGpuDecoder`.
+            if warm.vae_engine.is_none() {
+                warm.vae_engine = Some(Engine::cuda(
+                    EngineConfig::new()
+                        .with_device(device)
+                        .with_sidecar_path(sidecar_path)
+                        .with_vmm_streaming(false),
+                )?);
+            }
+            if warm.vae_decoder.is_none() {
+                let vae_engine = warm
+                    .vae_engine
+                    .as_ref()
+                    .expect("FLUX.2 vae_engine initialized above");
+                warm.vae_decoder = Some(
+                    AutoencoderKlGpuDecoder::from_checkpoint(
+                        Arc::clone(vae_engine),
+                        Arc::clone(&vae_source_ck),
+                    )
+                    .map_err(|e| Error::Config(format!("FLUX.2 VAE init: {e}")))?,
+                );
+            }
+            let vae_decoder = warm
+                .vae_decoder
+                .as_ref()
+                .expect("FLUX.2 vae_decoder initialized above");
+            let (images, dec_cancelled) = decode_batch(
+                vae_decoder,
+                denoised_latents,
+                actual_per_img_steps,
+                &mut peak_vram_bytes,
+                writer,
+            )?;
+            if dec_cancelled {
+                return Ok((Vec::new(), true, peak_vram_bytes));
+            }
+            Ok((images, false, peak_vram_bytes))
+        })();
+
+        if run_res.is_ok() {
+            warm_cache.insert(warm_key, WarmRunner::Flux2(Box::new(warm)));
+        }
+        let _ = VaeConfig::flux2();
+        return run_res;
+    }
+
+    // Constrained-VRAM fallback (< 24 GiB): drop any cached runner and serialize VAE encode ->
+    // DiT denoise -> drop DiT -> VAE decode so DiT and VAE never overlap in VRAM.
+    if let Some(ev_dev) = warm_cache.clear() {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
+    }
+
+    let encoded_refs: Option<flux_2::EncodedReferences> = if !extras.references.is_empty() {
+        let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> =
+            Vec::with_capacity(extras.references.len());
+        for src in &extras.references {
+            decoded_refs.push(src.decode_rgb()?);
+        }
+        let vae_enc_engine = Engine::cuda(
+            EngineConfig::new()
+                .with_device(device)
+                .with_sidecar_path(sidecar_path)
+                .with_vmm_streaming(false),
+        )?;
+        let flux2_vae = flux_2::Flux2Vae::encoder_from_checkpoint(
+            Arc::clone(&vae_enc_engine),
+            Arc::clone(&vae_source_ck),
+        )
+        .map_err(|e| Error::Config(format!("FLUX.2 reference VAE encoder init: {e}")))?;
+        let encoded = encode_refs_with(
+            &vae_enc_engine,
+            &flux2_vae,
+            &decoded_refs,
+            &mut peak_vram_bytes,
+        )?;
         drop(flux2_vae);
         drop(vae_enc_engine);
         let _ = strassen::alloc::make_driver_room(device);
@@ -405,156 +777,19 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         None
     };
 
-    let num_images = params.num_images.max(1);
-    let txt_tokens = flux_2::FLUX2_MAX_TEXT_TOKENS;
-    let bench_variant = match variant_name {
-        "flux-2-klein-4b" => Flux2BenchVariant::Klein4B,
-        "flux-2-klein-9b" => Flux2BenchVariant::Klein9B,
-        _ => Flux2BenchVariant::Dev,
-    };
-    let lora_key = flux2_lora_cache_key(lora_slots);
-
-    let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
-    let mut actual_per_img_steps = params.steps.max(1) as u64;
-
-    // Phase 1: Denoise all batch images on the warm `Flux2GpuRunner`.
-    for img_idx in 0..num_images {
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
-        }
-        let img_seed = params.seed.wrapping_add(u64::from(img_idx));
-        let cfg = Flux2BenchConfig {
-            variant: bench_variant,
-            store_path: None,
-            store_cache_path: None,
-            synthetic: false,
-            sidecar_path: sidecar_path.to_path_buf(),
-            device,
-            width: params.width,
-            height: params.height,
-            text_tokens: txt_tokens,
-            steps: params.steps,
-            turbo: params.turbo,
-            guidance: Some(params.guidance_scale),
-            seed: img_seed,
-            vram_limit_bytes: Some(vram_budget_bytes),
-            use_vmm: true,
-            use_graphs: true,
-            attn_backend: AttnBackend::Auto,
-            weight_lane: BenchWeightLane::Auto,
-            load_inputs: None,
-            dump_latent: None,
-        };
-
-        let reuse_warm = warm_flux2.as_ref().is_some_and(|w| {
-            w.width == params.width
-                && w.height == params.height
-                && w.txt_tokens == (txt_tokens as usize)
-                && w.lora_key == lora_key
-        });
-        if !reuse_warm {
-            *warm_flux2 = None;
-            let mut runner =
-                Flux2GpuRunner::build_with_checkpoint(Some(Arc::clone(&primary_checkpoint)), &cfg)
-                    .map_err(|e| Error::Config(e.to_string()))?;
-            if let Some(lora_set) = load_flux2_lora_set(lora_slots)? {
-                tracing::info!(
-                    lora_slots = lora_slots.len(),
-                    adapters = lora_set.len(),
-                    "FLUX.2 attaching runtime LoraSet to Flux2GpuRunner"
-                );
-                runner = runner.with_loras(lora_set);
-            }
-            *warm_flux2 = Some(WarmFlux2Runner {
-                width: params.width,
-                height: params.height,
-                txt_tokens: txt_tokens as usize,
-                lora_key: lora_key.clone(),
-                runner,
-            });
-        }
-
-        let warm = warm_flux2
-            .as_mut()
-            .expect("warm FLUX.2 runner initialized above");
-        let (_, _, img_tokens, t_tokens, in_c, txt_c) = warm.runner.dims();
-        let expected_txt_bytes = t_tokens * (txt_c as usize) * 2;
-        if text_hs.hidden_states_bf16.len() != expected_txt_bytes {
-            return Err(Error::Config(format!(
-                "FLUX.2 text embedding bytes ({}) != runner expectation ({expected_txt_bytes})",
-                text_hs.hidden_states_bf16.len()
-            )));
-        }
-
-        // Exact Box-Muller unit Gaussian `N(0, 1)` initial latent noise.
-        let latent_bf16 = deterministic_gaussian_bf16(
-            img_seed ^ 0x464c_5558_3200_0001,
-            img_tokens * (in_c as usize),
-            1.0,
-        );
-        if let Some(ref enc) = encoded_refs {
-            warm.runner
-                .set_inputs_with_references_bf16(
-                    &latent_bf16,
-                    &text_hs.hidden_states_bf16,
-                    &enc.tokens_bf16,
-                    &enc.per_ref_grids,
-                )
-                .map_err(|e| Error::Config(e.to_string()))?;
-        } else {
-            warm.runner
-                .set_inputs_bf16(&latent_bf16, &text_hs.hidden_states_bf16)
-                .map_err(|e| Error::Config(e.to_string()))?;
-        }
-
-        let mut io_err: Option<std::io::Error> = None;
-        let denoise = warm
-            .runner
-            .run_with_progress(&cfg, Some(cancel_flag), |step, per_img_total, step_ms| {
-                actual_per_img_steps = per_img_total.max(1) as u64;
-                let total_steps_all = actual_per_img_steps * u64::from(num_images);
-                let global_step = u64::from(img_idx) * actual_per_img_steps + (step as u64);
-                if let Err(e) = send_progress_frame(
-                    writer,
-                    request_id,
-                    "denoising",
-                    global_step,
-                    total_steps_all,
-                    step_ms,
-                    global_step,
-                ) {
-                    io_err = Some(e);
-                    return Ok(false);
-                }
-                Ok(!cancel_flag.load(Ordering::Acquire))
-            })
-            .map_err(|e| Error::Config(e.to_string()))?;
-
-        if let Some(e) = io_err {
-            return Err(Error::Io(e));
-        }
-        if denoise.cancelled {
-            return Ok((
-                Vec::new(),
-                true,
-                peak_vram_bytes.max(denoise.report.peak_vram_bytes),
-            ));
-        }
-        peak_vram_bytes = peak_vram_bytes.max(denoise.report.peak_vram_bytes);
-        denoised_latents.push((img_seed, denoise.latent_f32));
-    }
-
-    if cancel_flag.load(Ordering::Acquire) {
+    let mut runner = build_flux2_runner()?;
+    let (denoised_latents, actual_per_img_steps, cancelled) = run_denoise_batch(
+        &mut runner,
+        encoded_refs.as_ref(),
+        &mut peak_vram_bytes,
+        writer,
+    )?;
+    drop(runner);
+    let _ = strassen::alloc::make_driver_room(device);
+    if cancelled || cancel_flag.load(Ordering::Acquire) {
         return Ok((Vec::new(), true, peak_vram_bytes));
     }
 
-    // Phase 2: Under constrained VRAM budgets (< 24 GiB), release transformer + reclaim driver pages.
-    if vram_budget_bytes < FLUX2_CORESIDENT_VAE_MIN_VRAM {
-        *warm_flux2 = None;
-        let _ = strassen::alloc::make_driver_room(device);
-    }
-
-    // Phase 3: Decode via `AutoencoderKLFlux2` (`sdxl::vae`) + `check_finite_rgb` integrity gate.
     let vae_engine = Engine::cuda(
         EngineConfig::new()
             .with_device(device)
@@ -563,46 +798,17 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     )?;
     let vae_decoder = AutoencoderKlGpuDecoder::from_checkpoint(vae_engine, vae_source_ck)
         .map_err(|e| Error::Config(format!("FLUX.2 VAE init: {e}")))?;
-
-    let mut images = Vec::with_capacity(denoised_latents.len());
-    let total_steps_all = actual_per_img_steps * u64::from(num_images);
-    for (img_idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
-        }
-        let decode_t0 = Instant::now();
-        // Verify denoised latents are finite before tiled decode (which also runs `check_finite_rgb`
-        // over the actual decoded RGB float pixels).
-        check_finite_rgb(&latent_f32).map_err(|e| Error::Kernel(format!("FLUX.2 latent: {e}")))?;
-        let (rgb, vrep) = vae_decoder
-            .decode_host_f32_tiled(&latent_f32, params.width, params.height, VaeTileConfig::default())
-            .map_err(|e| Error::Config(format!("FLUX.2 VAE decode: {e}")))?;
-        peak_vram_bytes = peak_vram_bytes.max(vrep.peak_vram_bytes);
-
-        let png_bytes =
-            encode_png_rgb(&rgb, params.width, params.height).map_err(|e| Error::Kernel(e.to_string()))?;
-        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
-        }
-        send_progress_frame(
-            writer,
-            request_id,
-            "decoding",
-            (img_idx as u64) + 1,
-            u64::from(num_images),
-            decode_ms,
-            total_steps_all + (img_idx as u64) + 1,
-        )?;
-        images.push(GeneratedImage {
-            png_bytes,
-            width: params.width,
-            height: params.height,
-            seed: img_seed,
-        });
-    }
-
+    let (images, dec_cancelled) = decode_batch(
+        &vae_decoder,
+        denoised_latents,
+        actual_per_img_steps,
+        &mut peak_vram_bytes,
+        writer,
+    )?;
     let _ = VaeConfig::flux2();
+    if dec_cancelled {
+        return Ok((Vec::new(), true, peak_vram_bytes));
+    }
     Ok((images, false, peak_vram_bytes))
 }
 

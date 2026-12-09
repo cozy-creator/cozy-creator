@@ -24,6 +24,7 @@ use qwen_image_2::{
 };
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy, parse_lora_key};
+use strassen::models::ModelFamily;
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
@@ -38,6 +39,9 @@ use crate::media_io::{
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use qwen_image_2::runner::QwenImage2Weights;
@@ -558,6 +562,51 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     Ok((images, false, peak_vram_bytes))
 }
 
+/// Build the exact [`WarmRunnerKey`] for Qwen-Image 2.1 (`QwenImage2Pipeline` + `QwenImage21Vae`
+/// + active `Qwen2AdapterStack`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn build_qwen_image_2_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    vae_sha256: &str,
+    adapter_slots: &[QwenImage2AdapterSlot],
+    turbo: bool,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    let active_adapters = adapter_slots.iter().filter_map(|slot| match slot.kind {
+        QwenImage2AdapterKind::FunAccPdd if !turbo => None,
+        QwenImage2AdapterKind::FunAccPdd => Some(WarmAdapterKey::new(
+            slot.slot_name.clone(),
+            slot.sha256.clone(),
+            "fun_acc_pdd",
+            1.0,
+        )),
+        QwenImage2AdapterKind::StandardLora => Some(WarmAdapterKey::new(
+            slot.slot_name.clone(),
+            slot.sha256.clone(),
+            "standard_lora",
+            1.0,
+        )),
+    });
+    WarmRunnerKey::new(
+        ModelFamily::QwenImage2,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        vae_sha256,
+        quant_policy,
+    )
+    .with_adapters(active_adapters)
+    .with_flag("turbo", turbo.to_string())
+}
+
+/// Resident GPU runner for `ModelFamily::QwenImage2` cached across warm invokes.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmQwenImage2Runner {
+    pipeline: QwenImage2Pipeline,
+}
+
 /// Live CUDA GPU execution for `ModelFamily::QwenImage2` wired to real `cozy-llama` Qwen3-VL
 /// hidden states, `QwenImage2Pipeline`, and `QwenImage21Vae`.
 #[cfg(feature = "cuda")]
@@ -567,6 +616,7 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
     adapter_slots: &[QwenImage2AdapterSlot],
+    warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -592,59 +642,85 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
             )
         })?;
 
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(true)
-            .with_vram_budget_bytes(vram_budget_bytes),
-    )?;
-
-    let dit_comp = primary_checkpoint
-        .component("transformer")
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let dit_cfg = QwenImage2Config::from_component(dit_comp)
-        .map_err(|e| Error::Config(e.to_string()))?;
-
-    let dit_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(&primary_checkpoint),
-        "transformer",
-        QuantPolicy::auto(),
-    )?
-    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-    let weights = QwenImage2Weights::load(&dit_cfg, &dit_loader)?;
-
-    let vae_comp = vae_source
-        .component("vae")
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
-        .unwrap_or_else(|_| QwenImage21VaeConfig::qwen_image_21());
-    let vae_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        vae_source,
-        "vae",
-        QuantPolicy::force_bf16(),
-    )?;
-    let vae = Arc::new(
-        QwenImage21Vae::load(vae_cfg, &vae_loader)
-            .map_err(|e| Error::Weights(format!("Qwen-Image 2.1 VAE load failed: {e}")))?,
+    let quant_policy = QuantPolicy::auto();
+    let warm_key = build_qwen_image_2_warm_key(
+        device,
+        vram_budget_bytes,
+        &primary_checkpoint.id().sha256,
+        &vae_source.id().sha256,
+        adapter_slots,
+        params.turbo,
+        quant_policy.clone(),
     );
 
-    let adapters = load_qwen_image_2_adapter_stack(adapter_slots, params.turbo)?;
-    let mut pipeline = QwenImage2Pipeline::new(engine, weights, true)
-        .with_vae(vae)
-        .with_adapters(adapters);
-    execute_qwen_image_2_with_pipeline(
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
+    }
+    let mut warm = match cached {
+        Some(WarmRunner::QwenImage2(runner)) => *runner,
+        _ => {
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(true)
+                    .with_vram_budget_bytes(vram_budget_bytes),
+            )?;
+
+            let dit_comp = primary_checkpoint
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dit_cfg = QwenImage2Config::from_component(dit_comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&primary_checkpoint),
+                "transformer",
+                quant_policy,
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let weights = QwenImage2Weights::load(&dit_cfg, &dit_loader)?;
+
+            let vae_comp = vae_source
+                .component("vae")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
+                .unwrap_or_else(|_| QwenImage21VaeConfig::qwen_image_21());
+            let vae_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                vae_source,
+                "vae",
+                QuantPolicy::force_bf16(),
+            )?;
+            let vae = Arc::new(
+                QwenImage21Vae::load(vae_cfg, &vae_loader)
+                    .map_err(|e| Error::Weights(format!("Qwen-Image 2.1 VAE load failed: {e}")))?,
+            );
+
+            let adapters = load_qwen_image_2_adapter_stack(adapter_slots, params.turbo)?;
+            let pipeline = QwenImage2Pipeline::new(engine, weights, true)
+                .with_vae(vae)
+                .with_adapters(adapters);
+            WarmQwenImage2Runner { pipeline }
+        }
+    };
+
+    let res = execute_qwen_image_2_with_pipeline(
         request_id,
-        &mut pipeline,
+        &mut warm.pipeline,
         params,
         extras,
         llm_cfg,
         llm_cache,
         cancel_flag,
         writer,
-    )
+    );
+    if res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::QwenImage2(Box::new(warm)));
+    }
+    res
 }
 
 const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;

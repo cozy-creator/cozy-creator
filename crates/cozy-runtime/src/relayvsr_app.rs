@@ -23,7 +23,9 @@ use relayvsr::{
     Resolution, RgbFrame, UpscaleOptions, output_sizes,
 };
 use serde_json::{Value, json};
+use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
+use strassen::models::ModelFamily;
 use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 
@@ -32,14 +34,15 @@ use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
+use crate::warm_cache::WarmRunnerKey;
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use relayvsr::{
     FLASH_COMPONENT_NAME, FlashVsrConfig, RelayVsrConfig, WAN_COMPONENT_NAME, WanVsrConfig,
     looks_like_flash_vsr_component,
 };
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
@@ -427,6 +430,34 @@ pub fn execute_relayvsr_with_pipeline<W: Write>(
     })
 }
 
+/// Build the exact [`WarmRunnerKey`] for RelayVSR (`WanVSR` + `FlashVSR`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn build_relayvsr_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    flash_sha256: &str,
+    flash_comp_name: &str,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    WarmRunnerKey::new(
+        ModelFamily::RelayVsr,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        flash_sha256,
+        quant_policy,
+    )
+    .with_companion("flash_comp", flash_comp_name)
+}
+
+/// Resident GPU runner for `ModelFamily::RelayVsr` cached across warm invokes.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmRelayVsrRunner {
+    engine: Arc<Engine>,
+    pipeline: RelayVsrPipeline,
+}
+
 /// Live CUDA GPU execution for `ModelFamily::RelayVsr`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -435,6 +466,7 @@ pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
     req: &RelayVsrRequest,
     primary_checkpoint: Arc<Checkpoint>,
     flash_vsr_checkpoint: Option<Arc<Checkpoint>>,
+    warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -472,56 +504,81 @@ pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
         ));
     };
 
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(true)
-            .with_vram_budget_bytes(vram_budget_bytes),
-    )?;
-
-    let wan_comp = primary_checkpoint
-        .component(WAN_COMPONENT_NAME)
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let wan_cfg = WanVsrConfig::from_component(wan_comp)?;
-
-    let flash_comp = flash_ck
-        .component(&flash_comp_name)
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let flash_cfg = FlashVsrConfig::from_component(flash_comp)?;
-
-    let cfg = RelayVsrConfig {
-        wan: wan_cfg,
-        flash: flash_cfg,
-    };
-    cfg.validate()?;
-
-    let wan_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(&primary_checkpoint),
-        WAN_COMPONENT_NAME,
-        QuantPolicy::auto(),
-    )?
-    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-    let flash_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        flash_ck,
+    let quant_policy = QuantPolicy::auto();
+    let warm_key = build_relayvsr_warm_key(
+        device,
+        vram_budget_bytes,
+        &primary_checkpoint.id().sha256,
+        &flash_ck.id().sha256,
         &flash_comp_name,
-        QuantPolicy::force_bf16(),
-    )?;
+        quant_policy.clone(),
+    );
 
-    let mut pipeline = RelayVsrPipeline::load(&wan_loader, &flash_loader, &cfg, DType::Bf16)?;
-    let mut ctx = StepCtx::with_engine(engine, 64 * 1024 * 1024)?
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
+    }
+    let mut warm = match cached {
+        Some(WarmRunner::RelayVsr(runner)) => *runner,
+        _ => {
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(true)
+                    .with_vram_budget_bytes(vram_budget_bytes),
+            )?;
+
+            let wan_comp = primary_checkpoint
+                .component(WAN_COMPONENT_NAME)
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let wan_cfg = WanVsrConfig::from_component(wan_comp)?;
+
+            let flash_comp = flash_ck
+                .component(&flash_comp_name)
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let flash_cfg = FlashVsrConfig::from_component(flash_comp)?;
+
+            let cfg = RelayVsrConfig {
+                wan: wan_cfg,
+                flash: flash_cfg,
+            };
+            cfg.validate()?;
+
+            let wan_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&primary_checkpoint),
+                WAN_COMPONENT_NAME,
+                quant_policy,
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let flash_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                flash_ck,
+                &flash_comp_name,
+                QuantPolicy::force_bf16(),
+            )?;
+
+            let pipeline = RelayVsrPipeline::load(&wan_loader, &flash_loader, &cfg, DType::Bf16)?;
+            WarmRelayVsrRunner { engine, pipeline }
+        }
+    };
+
+    let mut ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?
         .with_cancel(Arc::clone(&cancel_flag));
-    execute_relayvsr_with_pipeline(
+    let res = execute_relayvsr_with_pipeline(
         request_id,
         req,
-        &mut pipeline,
+        &mut warm.pipeline,
         &mut ctx,
         work_dir,
         &cancel_flag,
         writer,
-    )
+    );
+    if res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::RelayVsr(Box::new(warm)));
+    }
+    res
 }
 
 /// Explicit opt-in CPU smoke/contract execution for `ServerConfig.cpu_smoke_mode` (never used in

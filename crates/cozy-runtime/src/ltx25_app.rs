@@ -33,6 +33,7 @@ use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
+use strassen::models::ModelFamily;
 use strassen::v1::tensor::Tensor;
 use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
@@ -46,6 +47,9 @@ use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
+use crate::warm_cache::WarmRunnerKey;
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use ltx_2_5::runner::Ltx25Weights;
@@ -627,6 +631,52 @@ pub fn execute_ltx25_with_components<W: Write + Send>(
     })
 }
 
+/// Build the exact [`WarmRunnerKey`] for LTX-2.5 (`Ltx25Pipeline` + connectors + latent upsampler
+/// + video VAE + audio VAE + vocoder).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_ltx25_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    connectors_sha256: &str,
+    connectors_comp: &str,
+    upsampler_sha256: &str,
+    upsampler_comp: &str,
+    video_vae_sha256: &str,
+    video_vae_comp: &str,
+    audio_vae_sha256: &str,
+    audio_vae_comp: &str,
+    vocoder_sha256: &str,
+    vocoder_comp: &str,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    WarmRunnerKey::new(
+        ModelFamily::Ltx25,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        video_vae_sha256,
+        quant_policy,
+    )
+    .with_companion("connectors", format!("{connectors_sha256}:{connectors_comp}"))
+    .with_companion("latent_upsampler", format!("{upsampler_sha256}:{upsampler_comp}"))
+    .with_companion("video_vae_comp", video_vae_comp)
+    .with_companion("audio_vae", format!("{audio_vae_sha256}:{audio_vae_comp}"))
+    .with_companion("vocoder", format!("{vocoder_sha256}:{vocoder_comp}"))
+}
+
+/// Resident GPU runner for `ModelFamily::Ltx25` cached across warm invokes.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmLtx25Runner {
+    connectors: Ltx25TextConnectors,
+    pipeline: Ltx25Pipeline,
+    upsampler: LTX2LatentUpsamplerModel,
+    video_vae: AutoencoderKLLTX2Video,
+    audio_vae: AutoencoderKLLTX2Audio,
+    vocoder: LTX2VocoderWithBWE,
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Ltx25`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -634,6 +684,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     request_id: &str,
     req: &Ltx25Request,
     checkpoints: &Ltx25Checkpoints,
+    warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
@@ -683,120 +734,160 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     )?;
     let (voc_ck, voc_name) = find_comp(checkpoints.vocoder.as_ref(), &["vocoder"], "vocoder")?;
 
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(true)
-            .with_vram_budget_bytes(vram_budget_bytes),
-    )?;
-
-    let dit_comp = checkpoints
-        .primary
-        .component("transformer")
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let dit_cfg =
-        Ltx25Config::from_component(dit_comp).map_err(|e| Error::Config(e.to_string()))?;
-    let dit_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(&checkpoints.primary),
-        "transformer",
-        QuantPolicy::auto(),
-    )?
-    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-    let dit_weights = Ltx25Weights::load(&dit_cfg, &dit_loader)?;
-    let mut pipeline = Ltx25Pipeline::new(Arc::clone(&engine), dit_weights, true);
-
-    let conn_cfg = Ltx25ConnectorsConfig::from_component(
-        conn_ck
-            .component(&conn_name)
-            .map_err(|e| Error::Weights(e.to_string()))?,
-    )
-    .map_err(|e| Error::Config(e.to_string()))?;
-    let conn_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        conn_ck,
+    let quant_policy = QuantPolicy::auto();
+    let warm_key = build_ltx25_warm_key(
+        device,
+        vram_budget_bytes,
+        &checkpoints.primary.id().sha256,
+        &conn_ck.id().sha256,
         &conn_name,
-        QuantPolicy::auto(),
-    )?;
-    let mut connectors = Ltx25TextConnectors::load(conn_cfg, &conn_loader)
-        .map_err(|e| Error::Config(e.to_string()))?;
-
-    let up_cfg = Ltx25LatentUpsamplerConfig::from_component(
-        up_ck
-            .component(&up_name)
-            .map_err(|e| Error::Weights(e.to_string()))?,
-    )
-    .map_err(|e| Error::Config(e.to_string()))?;
-    let up_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        up_ck,
+        &up_ck.id().sha256,
         &up_name,
-        QuantPolicy::force_bf16(),
-    )?;
-    let upsampler = LTX2LatentUpsamplerModel::load(up_cfg, &up_loader)
-        .map_err(|e| Error::Config(e.to_string()))?;
-
-    let vvae_cfg = Ltx25VideoVaeConfig::from_component(
-        vvae_ck
-            .component(&vvae_name)
-            .map_err(|e| Error::Weights(e.to_string()))?,
-    )
-    .map_err(|e| Error::Config(e.to_string()))?;
-    let vvae_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        vvae_ck,
+        &vvae_ck.id().sha256,
         &vvae_name,
-        QuantPolicy::force_bf16(),
-    )?;
-    let video_vae = AutoencoderKLLTX2Video::load(vvae_cfg, &vvae_loader)
-        .map_err(|e| Error::Config(e.to_string()))?;
-
-    let avae_cfg = Ltx25AudioVaeConfig::from_component(
-        avae_ck
-            .component(&avae_name)
-            .map_err(|e| Error::Weights(e.to_string()))?,
-    )
-    .map_err(|e| Error::Config(e.to_string()))?;
-    let avae_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        avae_ck,
+        &avae_ck.id().sha256,
         &avae_name,
-        QuantPolicy::force_bf16(),
-    )?;
-    let audio_vae = AutoencoderKLLTX2Audio::load(avae_cfg, &avae_loader)
-        .map_err(|e| Error::Config(e.to_string()))?;
-
-    let voc_cfg = Ltx25VocoderWithBweConfig::from_component(
-        voc_ck
-            .component(&voc_name)
-            .map_err(|e| Error::Weights(e.to_string()))?,
-    )
-    .map_err(|e| Error::Config(e.to_string()))?;
-    let voc_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        voc_ck,
+        &voc_ck.id().sha256,
         &voc_name,
-        QuantPolicy::force_bf16(),
-    )?;
-    let vocoder = LTX2VocoderWithBWE::load(voc_cfg, &voc_loader)
-        .map_err(|e| Error::Config(e.to_string()))?;
+        quant_policy.clone(),
+    );
 
-    execute_ltx25_with_components(
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
+    }
+    let mut warm = match cached {
+        Some(WarmRunner::Ltx25(runner)) => *runner,
+        _ => {
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(true)
+                    .with_vram_budget_bytes(vram_budget_bytes),
+            )?;
+
+            let dit_comp = checkpoints
+                .primary
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dit_cfg =
+                Ltx25Config::from_component(dit_comp).map_err(|e| Error::Config(e.to_string()))?;
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&checkpoints.primary),
+                "transformer",
+                quant_policy.clone(),
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let dit_weights = Ltx25Weights::load(&dit_cfg, &dit_loader)?;
+            let pipeline = Ltx25Pipeline::new(Arc::clone(&engine), dit_weights, true);
+
+            let conn_cfg = Ltx25ConnectorsConfig::from_component(
+                conn_ck
+                    .component(&conn_name)
+                    .map_err(|e| Error::Weights(e.to_string()))?,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?;
+            let conn_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                conn_ck,
+                &conn_name,
+                quant_policy,
+            )?;
+            let connectors = Ltx25TextConnectors::load(conn_cfg, &conn_loader)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            let up_cfg = Ltx25LatentUpsamplerConfig::from_component(
+                up_ck
+                    .component(&up_name)
+                    .map_err(|e| Error::Weights(e.to_string()))?,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?;
+            let up_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                up_ck,
+                &up_name,
+                QuantPolicy::force_bf16(),
+            )?;
+            let upsampler = LTX2LatentUpsamplerModel::load(up_cfg, &up_loader)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            let vvae_cfg = Ltx25VideoVaeConfig::from_component(
+                vvae_ck
+                    .component(&vvae_name)
+                    .map_err(|e| Error::Weights(e.to_string()))?,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?;
+            let vvae_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                vvae_ck,
+                &vvae_name,
+                QuantPolicy::force_bf16(),
+            )?;
+            let video_vae = AutoencoderKLLTX2Video::load(vvae_cfg, &vvae_loader)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            let avae_cfg = Ltx25AudioVaeConfig::from_component(
+                avae_ck
+                    .component(&avae_name)
+                    .map_err(|e| Error::Weights(e.to_string()))?,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?;
+            let avae_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                avae_ck,
+                &avae_name,
+                QuantPolicy::force_bf16(),
+            )?;
+            let audio_vae = AutoencoderKLLTX2Audio::load(avae_cfg, &avae_loader)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            let voc_cfg = Ltx25VocoderWithBweConfig::from_component(
+                voc_ck
+                    .component(&voc_name)
+                    .map_err(|e| Error::Weights(e.to_string()))?,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?;
+            let voc_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                voc_ck,
+                &voc_name,
+                QuantPolicy::force_bf16(),
+            )?;
+            let vocoder = LTX2VocoderWithBWE::load(voc_cfg, &voc_loader)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            WarmLtx25Runner {
+                connectors,
+                pipeline,
+                upsampler,
+                video_vae,
+                audio_vae,
+                vocoder,
+            }
+        }
+    };
+
+    let res = execute_ltx25_with_components(
         request_id,
         req,
-        &mut connectors,
-        &mut pipeline,
-        &upsampler,
-        &video_vae,
-        &audio_vae,
-        &vocoder,
+        &mut warm.connectors,
+        &mut warm.pipeline,
+        &warm.upsampler,
+        &warm.video_vae,
+        &warm.audio_vae,
+        &warm.vocoder,
         llm_cfg,
         llm_cache,
         work_dir,
         cancel_flag,
         writer,
-    )
+    );
+    if res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::Ltx25(Box::new(warm)));
+    }
+    res
 }
 
 /// Explicit opt-in CPU smoke/contract execution for `ServerConfig.cpu_smoke_mode` (never used in
