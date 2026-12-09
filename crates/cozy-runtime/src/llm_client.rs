@@ -748,6 +748,36 @@ impl LlmHiddenStateQuery {
         }
     }
 
+    /// Build an `anima` Qwen3-0.6B `FinalNorm` (`layers = []`) raw-prompt hidden-state request
+    /// (`add_special_tokens = false`, `parse_special = false`, `max_length = Some(512)`,
+    /// NO chat template).
+    pub fn anima_qwen3(
+        prompt: impl Into<String>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        Self {
+            prompt: prompt.into(),
+            layers: Vec::new(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: true,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: false,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(anima::ANIMA_MAX_TEXT_TOKENS),
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
+            expected_hidden_dim,
+        }
+    }
+
     /// Serialize into the exact `PrepareRequest.payload` JSON object accepted by
     /// `crates/llm/src/server.rs::HiddenStateRequest::from_payload`.
     pub fn to_prepare_payload(&self) -> Value {
@@ -2675,6 +2705,72 @@ pub fn resolve_fibo2_upsampler_caption(
         }
     };
     fibo_2::clean_upsampler_caption_with_fallback(&raw_text, is_edit, Some(prompt))
+}
+
+/// Resolve `anima` Qwen3-0.6B `FinalNorm` hidden states via `cozy-llama` or precomputed
+/// `.safetensors` override (refusing silent fallback!).
+///
+/// Empty prompts (`prompt.is_empty()`) return a `[1, expected_hidden_dim]` zero BF16 tensor
+/// with `attention_mask = [0]`, matching Diffusers `AnimaTextEncoderStep._get_qwen_prompt_embeds`.
+pub fn resolve_anima_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if prompt.is_empty() {
+        return Ok(ExtractedHiddenStates {
+            hidden_states_bf16: vec![0u8; expected_hidden_dim * 2],
+            seq_len: 1,
+            hidden_dim: expected_hidden_dim,
+            token_tags: vec![1u8],
+            attention_mask: Some(vec![0u8]),
+            image_pad_mask: None,
+            captured_layers: vec!["result_norm".to_owned()],
+        });
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::anima_qwen3(prompt, Some(expected_hidden_dim));
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            8,
+            expected_hidden_dim,
+            &["result_norm"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "Anima Qwen3-0.6B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_anima_hidden_states_cached`] without a persistent cache.
+pub fn resolve_anima_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_anima_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        expected_hidden_dim,
+    )
 }
 
 /// Load a precomputed hidden-states `.safetensors` file from disk.

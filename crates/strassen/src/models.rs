@@ -30,6 +30,8 @@ pub enum ModelFamily {
     RelayVsr,
     BiRefNet,
     UpscaleDat2,
+    #[serde(rename = "anima")]
+    Anima,
 }
 
 /// Geometry of a denoising request used to size activations, schedules, and block graphs.

@@ -310,6 +310,8 @@ pub fn canonicalize_module_key(raw: &str) -> String {
             r
         } else if let Some(r) = s.strip_prefix("transformer.") {
             r
+        } else if let Some(r) = s.strip_prefix("text_conditioner.") {
+            r
         } else if let Some(r) = s.strip_prefix("unet.") {
             r
         } else if let Some(r) = s.strip_prefix("model.") {

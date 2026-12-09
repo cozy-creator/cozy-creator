@@ -84,6 +84,11 @@ fn try_resolve_dit_component(
             krea_2::Krea2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
         return Ok(Some(Box::new(model)));
     }
+    if anima::looks_like_anima_component(comp) {
+        let model =
+            anima::AnimaModel::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
     if moss_image::looks_like_moss_image_component(comp) {
         let model = moss_image::MossImageModel::from_component(comp)
             .map_err(|e| Error::Config(e.to_string()))?;
@@ -461,6 +466,7 @@ pub const SUPPORTED_MODEL_FAMILIES: &[ModelFamily] = &[
     ModelFamily::Fibo2,
     ModelFamily::RelayVsr,
     ModelFamily::Sdxl,
+    ModelFamily::Anima,
     ModelFamily::UpscaleDat2,
     ModelFamily::BiRefNet,
 ];
@@ -613,6 +619,7 @@ mod tests {
                 Box::new(relayvsr::RelayVsrModel::canonical()),
             ),
             (ModelFamily::Sdxl, Box::new(sdxl::SdxlModel::base_1_0())),
+            (ModelFamily::Anima, Box::new(anima::AnimaModel::canonical())),
         ];
 
         for (expected_family, model) in cases {
@@ -712,6 +719,6 @@ mod tests {
             resolve_model_family(&biref_header).unwrap(),
             ModelFamily::BiRefNet
         );
-        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 14);
+        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 15);
     }
 }
