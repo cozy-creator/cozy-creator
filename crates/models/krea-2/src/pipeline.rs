@@ -2,11 +2,6 @@
 //! guidance 3.5, `generate_turbo` 8 steps / guidance 0.0), Krea CFG (`krea_cfg_combine`),
 //! 2×2 latent patch packing/unpacking, and shared 194-tensor `AutoencoderKLQwenImage` VAE hookup.
 
-use qwen_image_2::QwenImage2Error;
-use qwen_image_2::vae::{
-    DecodedImage, QwenImage21Vae, QwenImage21VaeConfig, RowStripConfig, denormalize_latents_nchw,
-    postprocess_decoded_tensor,
-};
 use serde::{Deserialize, Serialize};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::graph::{GraphStats, StepGraph};
@@ -15,6 +10,10 @@ use strassen::v1::scheduler::{Krea2ShiftSchedule, krea_cfg_combine};
 use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::{Error, Result};
 use strassen_components::rope::{persist_rope, persist_tensor};
+use strassen_components::vae::qwen_image::{
+    DecodedImage, QwenImage21Vae, QwenImage21VaeConfig, RowStripConfig, denormalize_latents_nchw,
+    postprocess_decoded_tensor,
+};
 
 use crate::config::{
     KREA2_MAX_GUIDANCE, KREA2_PIXEL_STRIDE, KREA2_RAW_DEFAULT_GUIDANCE, KREA2_RAW_DEFAULT_STEPS,
@@ -28,18 +27,6 @@ pub type Krea2Vae = QwenImage21Vae;
 /// Canonical 194-tensor lone-frame RGB `AutoencoderKLQwenImage` VAE configuration for Krea 2.
 pub fn krea2_vae_config() -> QwenImage21VaeConfig {
     QwenImage21VaeConfig::qwen_image_rgb()
-}
-
-fn map_vae_err(err: QwenImage2Error) -> Error {
-    match err {
-        QwenImage2Error::Config(msg) | QwenImage2Error::Layout(msg) | QwenImage2Error::Pdd(msg) => {
-            Error::Config(msg)
-        }
-        QwenImage2Error::OutputIntegrity(msg) => Error::Kernel(msg),
-        QwenImage2Error::Executor(e) => e,
-        QwenImage2Error::Io(e) => Error::Io(e),
-        QwenImage2Error::Json(e) => Error::Json(e),
-    }
 }
 
 /// Pack `[B, C, H_lat, W_lat]` NCHW VAE latents into Krea 2 DiT patch tokens
@@ -615,7 +602,7 @@ impl Krea2Pipeline {
             Error::Config("Krea2Pipeline::encode_image_to_latents requires an attached VAE".into())
         })?;
         let patch_size = self.transformer.config.patch_size;
-        let z_norm = vae.encode_nchw(ctx, pixels_nchw).map_err(map_vae_err)?;
+        let z_norm = vae.encode_nchw(ctx, pixels_nchw)?;
         pack_krea2_latents(ctx, &z_norm, patch_size)
     }
 
@@ -662,15 +649,15 @@ impl Krea2Pipeline {
                 &vae.config.latents_mean,
                 &vae.config.latents_std,
             )
-            .map_err(map_vae_err)?;
+            ?;
             let denorm_cast = if denorm.dtype() == target_dtype {
                 denorm
             } else {
                 nn::to_dtype(s, &denorm, target_dtype)?
             };
             let decoded = match strip_cfg {
-                Some(cfg) => vae.decode_nchw_row_strips(s, &denorm_cast, cfg).map_err(map_vae_err)?,
-                None => vae.decode_nchw(s, &denorm_cast).map_err(map_vae_err)?,
+                Some(cfg) => vae.decode_nchw_row_strips(s, &denorm_cast, cfg)?,
+                None => vae.decode_nchw(s, &denorm_cast)?,
             };
             nn::copy_into(s, &decoded, out)
         })
@@ -689,7 +676,7 @@ impl Krea2Pipeline {
     ) -> Result<DecodedImage> {
         ctx.scope(|s| {
             let decoded = self.decode_latents_nchw(s, packed_latents, width, height, strip_cfg)?;
-            postprocess_decoded_tensor(s, &decoded).map_err(map_vae_err)
+            postprocess_decoded_tensor(s, &decoded)
         })
     }
 

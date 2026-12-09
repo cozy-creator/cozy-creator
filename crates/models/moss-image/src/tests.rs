@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder, VaeVariant};
+use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeDecoder, VaeEncoder, VaeVariant};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::kernels::{QuantLane, SmArch};

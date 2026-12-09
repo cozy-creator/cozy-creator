@@ -89,17 +89,7 @@ pub fn rewrite_prompt_mentions<S: AsRef<str>>(
     }
 }
 
-/// Intermediate and final geometry computed by [`plan_reference_prep`] / [`prepare_reference_size`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReferencePrepPlan {
-    /// Center-crop dimensions after enforcing max `8:1` aspect ratio.
-    pub aspect_crop: (u32, u32),
-    /// Dimensions after upscaling small sides so `min(w, h) >= 64` and enforcing the area cap
-    /// (`2024²` for 1 reference, `1024²` for multiple references).
-    pub resized: (u32, u32),
-    /// Final dimensions after center-cropping onto the `16`-pixel grid (`FLUX2_PATCH_PX`).
-    pub final_size: (u32, u32),
-}
+pub use strassen_components::vae::autoencoder_kl::ReferencePrepPlan;
 
 /// Compute the exact BFL `default_prep` geometry for a reference image of `(width, height)`
 /// given `num_references` total reference images in the request:
@@ -112,52 +102,8 @@ pub fn plan_reference_prep(
     height: u32,
     num_references: usize,
 ) -> Result<ReferencePrepPlan> {
-    if width == 0 || height == 0 {
-        return Err(Flux2Error::Config(format!(
-            "reference image dimensions must be non-zero, got {width}x{height}"
-        )));
-    }
-
-    // 1. Center-crop max 8:1 aspect ratio.
-    let crop_w = width.min(height.saturating_mul(MAX_REFERENCE_ASPECT));
-    let crop_h = height.min(width.saturating_mul(MAX_REFERENCE_ASPECT));
-
-    // 2. Scale up if min(w, h) < 64.
-    let (mut cur_w, mut cur_h) = (crop_w, crop_h);
-    let min_dim = cur_w.min(cur_h);
-    if min_dim < MIN_SIDE {
-        let scale = f64::from(MIN_SIDE) / f64::from(min_dim);
-        cur_w = ((f64::from(cur_w) * scale).round() as u32).max(MIN_SIDE);
-        cur_h = ((f64::from(cur_h) * scale).round() as u32).max(MIN_SIDE);
-    }
-
-    // 3. Area cap: 2024² for 1 reference, 1024² per image for multiple references.
-    let limit = if num_references <= 1 {
-        SINGLE_REFERENCE_PIXELS
-    } else {
-        MULTI_REFERENCE_PIXELS
-    };
-    let area = u64::from(cur_w) * u64::from(cur_h);
-    if area > limit {
-        let scale = (limit as f64 / area as f64).sqrt();
-        cur_w = ((f64::from(cur_w) * scale).floor() as u32).max(FLUX2_PATCH_PX);
-        cur_h = ((f64::from(cur_h) * scale).floor() as u32).max(FLUX2_PATCH_PX);
-    }
-
-    // 4. Center-crop to multiple of 16.
-    let final_w = (cur_w / FLUX2_PATCH_PX) * FLUX2_PATCH_PX;
-    let final_h = (cur_h / FLUX2_PATCH_PX) * FLUX2_PATCH_PX;
-    if final_w == 0 || final_h == 0 {
-        return Err(Flux2Error::Config(format!(
-            "reference image {width}x{height} collapsed below {FLUX2_PATCH_PX}px grid"
-        )));
-    }
-
-    Ok(ReferencePrepPlan {
-        aspect_crop: (crop_w, crop_h),
-        resized: (cur_w, cur_h),
-        final_size: (final_w, final_h),
-    })
+    strassen_components::vae::autoencoder_kl::plan_reference_prep(width, height, num_references)
+        .map_err(|e| Flux2Error::Config(e.to_string()))
 }
 
 /// Compute the final `(width, height)` of a FLUX.2 reference image after BFL's `default_prep`.
@@ -302,23 +248,13 @@ pub fn prepare_reference_rgb(
     height: u32,
     num_references: usize,
 ) -> Result<(Vec<u8>, u32, u32)> {
-    let plan = plan_reference_prep(width, height, num_references)?;
-    let cropped = center_crop_rgb(rgb, width, height, plan.aspect_crop.0, plan.aspect_crop.1)?;
-    let resized = resize_rgb_lanczos(
-        &cropped,
-        plan.aspect_crop.0,
-        plan.aspect_crop.1,
-        plan.resized.0,
-        plan.resized.1,
-    )?;
-    let aligned = center_crop_rgb(
-        &resized,
-        plan.resized.0,
-        plan.resized.1,
-        plan.final_size.0,
-        plan.final_size.1,
-    )?;
-    Ok((aligned, plan.final_size.0, plan.final_size.1))
+    strassen_components::vae::autoencoder_kl::prepare_reference_rgb(
+        rgb,
+        width,
+        height,
+        num_references,
+    )
+    .map_err(|e| Flux2Error::Config(e.to_string()))
 }
 
 #[cfg(test)]

@@ -15,25 +15,23 @@ pub mod runner;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use sdxl::vae::{
-    VaeConfig, VaeDecoder, VaeEncoder, VaeTileConfig, flux2_patchify_bn_f32,
-    flux2_unpatchify_bn_f32,
-};
 use serde::{Deserialize, Serialize};
-use strassen_components::fixture::{convert_bytes_to_bf16, convert_bytes_to_f32};
+use strassen_components::fixture::convert_bytes_to_f32;
 pub(crate) use strassen_components::fixture::deterministic_bf16_vec;
 pub use strassen_components::fixture::{noise_start_latent_bf16, noise_start_latent_f32_to_bf16};
 pub use strassen_components::rope::{
     flux2_grid_positions as grid_position_ids, flux2_text_positions as text_position_ids,
 };
-use strassen_media::image::{
-    PixelIntegrityStats, check_finite_rgb, encode_png_rgb, f32_chw_to_rgb_u8,
+use strassen_components::vae::autoencoder_kl::VaeTileConfig;
+pub use strassen_components::vae::autoencoder_kl::{
+    DecodedFlux2Image, EncodedReferences, Flux2Vae,
 };
+use strassen_media::image::encode_png_rgb;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
 #[cfg(feature = "cuda")]
-use strassen::adapter::{AttentionBackend, QuantPolicy};
+use strassen::adapter::AttentionBackend;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph::BlockGraphSpec;
@@ -48,14 +46,12 @@ use strassen::models::{
 use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
 };
-use strassen::scheduler::{
-    FlowScheduleKind, bf16_bits_to_f32, build_schedule, f32_to_bf16_bits,
-};
+use strassen::scheduler::{FlowScheduleKind, build_schedule};
 use strassen::v1::adapter::{
     LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, parse_lora_key,
 };
 use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Layout, Tensor};
+use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 
 pub use crate::reference::{
@@ -843,27 +839,8 @@ pub fn resolve_sampling_plan(
 /// returns `[denoise, *(t for t in timesteps if t < denoise)]` when `0 < denoise < 1`,
 /// or the unmodified schedule when `denoise == 1.0`.
 pub fn truncate_schedule_for_denoise(timesteps: &[f64], denoise: f64) -> Result<Vec<f64>> {
-    if !denoise.is_finite() || denoise <= 0.0 || denoise > 1.0 {
-        return Err(Flux2Error::Config(format!(
-            "denoise must be finite and in (0, 1], got {denoise}"
-        )));
-    }
-    if timesteps.len() < 2 {
-        return Err(Flux2Error::Config(format!(
-            "timestep schedule must contain at least 2 entries, got {}",
-            timesteps.len()
-        )));
-    }
-    if denoise >= 1.0 {
-        return Ok(timesteps.to_vec());
-    }
-    let mut truncated = Vec::with_capacity(timesteps.len());
-    truncated.push(denoise);
-    truncated.extend(timesteps.iter().copied().filter(|&t| t < denoise));
-    if truncated.len() < 2 {
-        truncated.push(0.0);
-    }
-    Ok(truncated)
+    strassen_components::schedule::truncate_schedule_for_denoise(timesteps, denoise)
+        .map_err(|e| Flux2Error::Config(e.to_string()))
 }
 
 /// Guard matching `packages/flux-2/flux_2/turbo.py::Flux2TurboLoRA.applied`:
@@ -1031,380 +1008,6 @@ pub fn bake_flux2_turbo_lora_into_bf16_weights(
 ) -> strassen::Result<BTreeMap<String, Vec<u8>>> {
     validate_turbo_lora_target(cfg)?;
     bake_flux2_lora_into_bf16_weights(cfg, loras, weights)
-}
-
-// ============================================================================
-// Wired AutoencoderKLFlux2 (sdxl::vae::{VaeEncoder, VaeDecoder, patchify/unpatchify, tiled})
-// ============================================================================
-
-/// Packed BF16 reference tokens and 4D RoPE `(t, h, w, l)` coordinates (`t = 10 * (1 + i)`).
-#[derive(Debug, Clone)]
-pub struct EncodedReferences {
-    pub tokens_bf16: Vec<u8>,
-    pub total_tokens: usize,
-    pub position_ids: Vec<[u32; 4]>,
-    pub per_ref_grids: Vec<(u32, u32)>,
-}
-
-/// Decoded FLUX.2 RGB8 image after [`check_finite_rgb`] integrity verification.
-#[derive(Debug, Clone)]
-pub struct DecodedFlux2Image {
-    pub rgb8: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-    pub stats: PixelIntegrityStats,
-}
-
-impl DecodedFlux2Image {
-    /// Encode interleaved 8-bit RGB pixels into a standard PNG byte stream.
-    pub fn to_png_bytes(&self) -> strassen::Result<Vec<u8>> {
-        encode_png_rgb(&self.rgb8, self.width, self.height)
-            .map_err(|e| strassen::Error::Kernel(e.to_string()))
-    }
-}
-
-/// Wired `AutoencoderKLFlux2` encoder + tiled decoder + BN stats backed by `sdxl::vae`.
-#[derive(Debug)]
-pub struct Flux2Vae {
-    pub config: VaeConfig,
-    encoder: Option<VaeEncoder>,
-    decoder: Option<VaeDecoder>,
-    bn_mean: Option<Vec<f32>>,
-    bn_var: Option<Vec<f32>>,
-}
-
-impl Flux2Vae {
-    /// Construct a [`Flux2Vae`] from pre-loaded [`VaeEncoder`] / [`VaeDecoder`] and optional
-    /// FLUX.2 BatchNorm `running_mean` / `running_var` statistics (`[packed_latent_channels]`).
-    pub fn new(
-        config: VaeConfig,
-        encoder: Option<VaeEncoder>,
-        decoder: Option<VaeDecoder>,
-        bn_mean: Option<Vec<f32>>,
-        bn_var: Option<Vec<f32>>,
-    ) -> strassen::Result<Self> {
-        let packed = config.packed_latent_channels() as usize;
-        if let Some(ref m) = bn_mean
-            && m.len() != packed
-        {
-            return Err(strassen::Error::Config(format!(
-                "Flux2Vae bn_mean length {} != packed_latent_channels {packed}",
-                m.len()
-            )));
-        }
-        if let Some(ref v) = bn_var
-            && v.len() != packed
-        {
-            return Err(strassen::Error::Config(format!(
-                "Flux2Vae bn_var length {} != packed_latent_channels {packed}",
-                v.len()
-            )));
-        }
-        Ok(Self {
-            config,
-            encoder,
-            decoder,
-            bn_mean,
-            bn_var,
-        })
-    }
-
-    /// Load `AutoencoderKLFlux2` encoder, decoder, and `bn.running_{mean,var}` from a TensorFS
-    /// [`Checkpoint`]'s `"vae"` component (runs on both CPU and CUDA).
-    pub fn from_checkpoint(engine: Arc<Engine>, checkpoint: Arc<Checkpoint>) -> strassen::Result<Self> {
-        Self::from_checkpoint_parts(engine, checkpoint, true, true)
-    }
-
-    /// Load only the `AutoencoderKLFlux2` encoder + `bn.running_{mean,var}` from a TensorFS
-    /// [`Checkpoint`]'s `"vae"` component (skipping decoder weights when only encoding references).
-    pub fn encoder_from_checkpoint(
-        engine: Arc<Engine>,
-        checkpoint: Arc<Checkpoint>,
-    ) -> strassen::Result<Self> {
-        Self::from_checkpoint_parts(engine, checkpoint, true, false)
-    }
-
-    fn from_checkpoint_parts(
-        engine: Arc<Engine>,
-        checkpoint: Arc<Checkpoint>,
-        load_encoder: bool,
-        load_decoder: bool,
-    ) -> strassen::Result<Self> {
-        let comp = checkpoint
-            .component("vae")
-            .map_err(|e| strassen::Error::Weights(format!("checkpoint missing 'vae' component: {e}")))?;
-        let config = VaeConfig::from_component(comp)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-
-        let mut bn_mean = None;
-        let mut bn_var = None;
-        if config.has_batch_norm {
-            for (key, slot) in [
-                ("bn.running_mean", &mut bn_mean),
-                ("bn.running_var", &mut bn_var),
-            ] {
-                if let Some(t) = comp.tensors.iter().find(|t| t.key == key) {
-                    let raw = checkpoint
-                        .read("vae", key)
-                        .map_err(|e| strassen::Error::Weights(format!("read vae.{key}: {e}")))?;
-                    let vals = convert_bytes_to_f32(t.dtype.name(), &raw)
-                        .map_err(|e| strassen::Error::Weights(format!("decode vae.{key}: {e}")))?;
-                    *slot = Some(vals);
-                }
-            }
-        }
-
-        let has_encoder = load_encoder && comp.tensors.iter().any(|t| t.key.starts_with("encoder."));
-        let has_decoder = load_decoder && comp.tensors.iter().any(|t| t.key.starts_with("decoder."));
-
-        #[cfg(feature = "cuda")]
-        if engine.is_cuda() {
-            let encoder = if has_encoder {
-                let l = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(&checkpoint),
-                    "vae",
-                    QuantPolicy::force_bf16(),
-                )?;
-                Some(VaeEncoder::load(config.clone(), &l)?)
-            } else {
-                None
-            };
-            let decoder = if has_decoder {
-                let l = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(&checkpoint),
-                    "vae",
-                    QuantPolicy::force_bf16(),
-                )?;
-                Some(VaeDecoder::load(config.clone(), &l)?)
-            } else {
-                None
-            };
-            return Self::new(config, encoder, decoder, bn_mean, bn_var);
-        }
-
-        let mut host_map = BTreeMap::new();
-        for t in &comp.tensors {
-            let raw = checkpoint
-                .read("vae", &t.key)
-                .map_err(|e| strassen::Error::Weights(format!("read vae.{}: {e}", t.key)))?;
-            let bytes = if t.key == "bn.num_batches_tracked" {
-                raw
-            } else if t.key == "bn.running_mean" || t.key == "bn.running_var" {
-                let vals = convert_bytes_to_f32(t.dtype.name(), &raw)
-                    .map_err(|e| strassen::Error::Weights(format!("convert vae.{}: {e}", t.key)))?;
-                vals.into_iter().flat_map(f32::to_le_bytes).collect()
-            } else {
-                convert_bytes_to_bf16(t.dtype.name(), &raw)
-                    .map_err(|e| strassen::Error::Weights(format!("convert vae.{}: {e}", t.key)))?
-            };
-            host_map.insert(t.key.clone(), bytes);
-        }
-        let encoder = if has_encoder {
-            let l = WeightLoader::from_host_bytes_map_on_engine(
-                Arc::clone(&engine),
-                host_map.clone(),
-                0,
-            );
-            Some(VaeEncoder::load(config.clone(), &l)?)
-        } else {
-            None
-        };
-        let decoder = if has_decoder {
-            let l = WeightLoader::from_host_bytes_map_on_engine(engine, host_map, 0);
-            Some(VaeDecoder::load(config.clone(), &l)?)
-        } else {
-            None
-        };
-        Self::new(config, encoder, decoder, bn_mean, bn_var)
-    }
-
-    /// Pixels per packed latent token (`spatial_scale_factor * patch_size`; `16` for production FLUX.2).
-    #[inline]
-    pub fn patch_px(&self) -> u32 {
-        self.config.spatial_scale_factor() * (self.config.patch_size as u32)
-    }
-
-    #[inline]
-    pub fn has_encoder(&self) -> bool {
-        self.encoder.is_some()
-    }
-
-    #[inline]
-    pub fn has_decoder(&self) -> bool {
-        self.decoder.is_some()
-    }
-
-    /// Encode one interleaved RGB8 image (`[height, width, 3]`) through `AutoencoderKLFlux2`
-    /// posterior mode + 2×2 patchify + BatchNorm normalization into packed BF16 tokens
-    /// (`[rows * cols, z_channels * 4]`). Returns `(tokens_bf16, rows, cols)`.
-    pub fn encode_rgb8_to_tokens(
-        &self,
-        ctx: &StepCtx,
-        rgb8: &[u8],
-        width: u32,
-        height: u32,
-    ) -> strassen::Result<(Vec<u8>, u32, u32)> {
-        let encoder = self.encoder.as_ref().ok_or_else(|| {
-            strassen::Error::Unsupported("Flux2Vae was loaded without an encoder".into())
-        })?;
-        let patch_px = self.patch_px();
-        if width == 0
-            || height == 0
-            || !width.is_multiple_of(patch_px)
-            || !height.is_multiple_of(patch_px)
-        {
-            return Err(strassen::Error::Config(format!(
-                "Flux2Vae::encode_rgb8_to_tokens expects non-zero multiples of {patch_px}, got {width}x{height}"
-            )));
-        }
-        let hw = (width as usize) * (height as usize);
-        if rgb8.len() != hw * 3 {
-            return Err(strassen::Error::Config(format!(
-                "RGB8 buffer length {} != expected {} for {width}x{height}x3",
-                rgb8.len(),
-                hw * 3
-            )));
-        }
-
-        // Interleaved RGB8 [H, W, 3] -> planar NCHW f32 in [-1.0, 1.0].
-        let mut chw = vec![0.0_f32; 3 * hw];
-        for p in 0..hw {
-            chw[p] = f32::from(rgb8[p * 3]) / 127.5 - 1.0;
-            chw[hw + p] = f32::from(rgb8[p * 3 + 1]) / 127.5 - 1.0;
-            chw[2 * hw + p] = f32::from(rgb8[p * 3 + 2]) / 127.5 - 1.0;
-        }
-
-        let mean_f32 = ctx.scope(|s| {
-            let rgb_t = s
-                .from_host_f32_as_bf16(&chw, [1, 3, height as usize, width as usize])?
-                .with_layout(Layout::Nchw);
-            let lat_t = encoder.encode_nchw(s, &rgb_t, false)?;
-            s.to_host_f32(&lat_t)
-        })?;
-
-        let rows = height / patch_px;
-        let cols = width / patch_px;
-        let packed_f32 = flux2_patchify_bn_f32(
-            &mean_f32,
-            self.bn_mean.as_deref(),
-            self.bn_var.as_deref(),
-            rows as usize,
-            cols as usize,
-            self.config.latent_channels as usize,
-            self.config.batch_norm_eps,
-        );
-        let mut tokens_bf16 = Vec::with_capacity(packed_f32.len() * 2);
-        for v in packed_f32 {
-            tokens_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-        }
-        Ok((tokens_bf16, rows, cols))
-    }
-
-    /// Encode up to [`MAX_REFERENCES`] RGB8 reference images into one concatenated BF16 token
-    /// sequence with 4D RoPE coordinates placed at `t = 10 * (1 + i)` (`reference_time_index`).
-    pub fn encode_references(
-        &self,
-        ctx: &StepCtx,
-        references: &[(&[u8], u32, u32)],
-        preprocess: bool,
-    ) -> strassen::Result<EncodedReferences> {
-        let count = references.len().min(MAX_REFERENCES);
-        let mut tokens_bf16 = Vec::new();
-        let mut position_ids = Vec::new();
-        let mut per_ref_grids = Vec::with_capacity(count);
-        let mut total_tokens = 0usize;
-
-        for (idx, &(rgb, w, h)) in references.iter().take(count).enumerate() {
-            let (prep_rgb, pw, ph) = if preprocess {
-                prepare_reference_rgb(rgb, w, h, count)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?
-            } else {
-                (rgb.to_vec(), w, h)
-            };
-            let (tok_bytes, rows, cols) = self.encode_rgb8_to_tokens(ctx, &prep_rgb, pw, ph)?;
-            tokens_bf16.extend_from_slice(&tok_bytes);
-            position_ids.extend(grid_position_ids(
-                rows,
-                cols,
-                reference_time_index(idx as u32),
-            ));
-            per_ref_grids.push((rows, cols));
-            total_tokens += (rows as usize) * (cols as usize);
-        }
-
-        Ok(EncodedReferences {
-            tokens_bf16,
-            total_tokens,
-            position_ids,
-            per_ref_grids,
-        })
-    }
-
-    /// Decode packed BF16 tokens `[rows * cols, z_channels * 4]` via [`flux2_unpatchify_bn_f32`],
-    /// [`VaeDecoder::decode_tiled`], and [`check_finite_rgb`] into verified interleaved RGB8 pixels.
-    pub fn decode_tokens_to_rgb8(
-        &self,
-        ctx: &StepCtx,
-        tokens_bf16: &[u8],
-        rows: u32,
-        cols: u32,
-        tile: VaeTileConfig,
-    ) -> strassen::Result<DecodedFlux2Image> {
-        let decoder = self.decoder.as_ref().ok_or_else(|| {
-            strassen::Error::Unsupported("Flux2Vae was loaded without a decoder".into())
-        })?;
-        let z_c = self.config.latent_channels as usize;
-        let packed_c = self.config.packed_latent_channels() as usize;
-        let expected_bytes = (rows as usize) * (cols as usize) * packed_c * 2;
-        if rows == 0 || cols == 0 || tokens_bf16.len() != expected_bytes {
-            return Err(strassen::Error::Config(format!(
-                "Flux2Vae::decode_tokens_to_rgb8: got {} B, expected {expected_bytes} B for ({rows}x{cols}x{packed_c})",
-                tokens_bf16.len()
-            )));
-        }
-
-        let tokens_f32: Vec<f32> = tokens_bf16
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
-            .collect();
-        let unpatched = flux2_unpatchify_bn_f32(
-            &tokens_f32,
-            self.bn_mean.as_deref(),
-            self.bn_var.as_deref(),
-            rows as usize,
-            cols as usize,
-            z_c,
-            self.config.batch_norm_eps,
-        );
-
-        let h_lat = (rows as usize) * self.config.patch_size;
-        let w_lat = (cols as usize) * self.config.patch_size;
-        let rgb_f32 = ctx.scope(|s| {
-            let z_t = s
-                .from_host_f32_as_bf16(&unpatched, [1, z_c, h_lat, w_lat])?
-                .with_layout(Layout::Nchw);
-            let dec_t = decoder.decode_tiled(s, &z_t, false, tile)?;
-            s.to_host_f32(&dec_t)
-        })?;
-
-        check_finite_rgb(&rgb_f32).map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-
-        let scale = self.config.decoder_spatial_scale_factor();
-        let height = (h_lat as u32) * scale;
-        let width = (w_lat as u32) * scale;
-        let (rgb8, stats) = f32_chw_to_rgb_u8(&rgb_f32, width, height)
-            .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-        Ok(DecodedFlux2Image {
-            rgb8,
-            width,
-            height,
-            stats,
-        })
-    }
 }
 
 /// Persistent fixed-VA step buffers so [`StepGraph`] captures once and replays cleanly.
@@ -2612,6 +2215,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use strassen::kernels::SmArch;
+    use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 
     use super::*;
 
@@ -3534,6 +3138,7 @@ mod tests {
 
     #[test]
     fn synthetic_e2e_flux2_pipeline_vae_encoder_multiref_dit_tiled_decoder_rgb8_png() {
+        use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeDecoder, VaeEncoder};
         let engine = Engine::cpu(SmArch::Sm89);
         let dit_cfg = mini_flux2_config(true); // in_channels = out_channels = 8
         let vae_cfg = VaeConfig {
@@ -3680,6 +3285,7 @@ mod tests {
 
     #[test]
     fn production_16px_grid_preprocesses_small_non_grid_rgb8_reference() {
+        use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeEncoder};
         let engine = Engine::cpu(SmArch::Sm89);
         let dit_cfg = mini_flux2_config(true); // in_channels = 8
         // 4-stage VAE -> spatial_scale_factor = 8, patch_size = 2 -> patch_px = 16 (FLUX2_PATCH_PX).

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use qwen_image_2::vae::QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS;
+use strassen_components::vae::qwen_image::QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS;
 use serde::{Deserialize, Serialize};
 use strassen::graph::BlockGraphSpec;
 use strassen::kernels::{BlockKernelOp, QuantLane};

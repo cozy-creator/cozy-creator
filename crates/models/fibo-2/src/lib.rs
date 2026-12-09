@@ -46,7 +46,7 @@ pub use config::{
     fibo2_sigmas_with_terminal, fibo2_tensor_lane, looks_like_fibo2_component,
     verify_manifest_bijection,
 };
-pub use flux_2::{DecodedFlux2Image, Flux2Vae};
+pub use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae};
 pub use model::{
     BriaFibo2Transformer2DModel, Fibo2Attention, Fibo2CrossInjection, Fibo2FeedForward,
     Fibo2FinalLayer, Fibo2PerceiverLayer, Fibo2PerceiverResampler, Fibo2Pinned,

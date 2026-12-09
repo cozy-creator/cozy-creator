@@ -14,10 +14,9 @@ path = "src/lib.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
-cuda = ["strassen/cuda", "strassen-components/cuda", "qwen-image-2/cuda"]
+cuda = ["strassen/cuda", "strassen-components/cuda"]
 
 [dependencies]
-qwen-image-2 = { path = "../qwen-image-2" }
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }

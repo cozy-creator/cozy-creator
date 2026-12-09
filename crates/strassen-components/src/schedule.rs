@@ -348,6 +348,33 @@ pub fn ancestral_euler_step(
     Ok(())
 }
 
+/// Truncate a decreasing rectified-flow timestep/sigma schedule for img2img / `upscale` start
+/// noising: returns `[denoise, *(t for t in timesteps if t < denoise)]` when `0 < denoise < 1`,
+/// or the unmodified schedule when `denoise == 1.0`.
+pub fn truncate_schedule_for_denoise(timesteps: &[f64], denoise: f64) -> Result<Vec<f64>> {
+    if !denoise.is_finite() || denoise <= 0.0 || denoise > 1.0 {
+        return Err(Error::Config(format!(
+            "denoise must be finite and in (0, 1], got {denoise}"
+        )));
+    }
+    if timesteps.len() < 2 {
+        return Err(Error::Config(format!(
+            "timestep schedule must contain at least 2 entries, got {}",
+            timesteps.len()
+        )));
+    }
+    if denoise >= 1.0 {
+        return Ok(timesteps.to_vec());
+    }
+    let mut truncated = Vec::with_capacity(timesteps.len());
+    truncated.push(denoise);
+    truncated.extend(timesteps.iter().copied().filter(|&t| t < denoise));
+    if truncated.len() < 2 {
+        truncated.push(0.0);
+    }
+    Ok(truncated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +456,19 @@ mod tests {
         assert_eq!(sample[0], clean[0]);
         assert_eq!(sample[3], clean[3]);
         assert!(sample[1].is_finite() && sample[2].is_finite());
+    }
+
+    #[test]
+    fn truncate_schedule_for_denoise_preserves_monotonic_tail_and_validates_bounds() {
+        let sched = [1.0, 0.8, 0.5, 0.25, 0.0];
+        assert_eq!(truncate_schedule_for_denoise(&sched, 1.0).unwrap(), sched);
+        assert_eq!(
+            truncate_schedule_for_denoise(&sched, 0.6).unwrap(),
+            vec![0.6, 0.5, 0.25, 0.0]
+        );
+        assert!(truncate_schedule_for_denoise(&sched, 0.0).is_err());
+        assert!(truncate_schedule_for_denoise(&sched, -0.2).is_err());
+        assert!(truncate_schedule_for_denoise(&sched, 1.1).is_err());
+        assert!(truncate_schedule_for_denoise(&[1.0], 0.5).is_err());
     }
 }

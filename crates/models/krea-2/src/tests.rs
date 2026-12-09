@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use qwen_image_2::vae::{QwenImage21Vae, QwenImage21VaeConfig, QwenImageVaeVariant};
+use strassen_components::vae::qwen_image::{QwenImage21Vae, QwenImage21VaeConfig, QwenImageVaeVariant};
 use strassen::kernels::{QuantLane, SmArch};
 use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture, ModelFamily};
 use strassen::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
@@ -1536,7 +1536,7 @@ fn regression_denoise_persists_scratch_depth_edit_and_row_bias_conditioning() {
 
 #[test]
 fn krea2_generate_post_denoise_vae_row_strip_matches_untiled_qwen_rgb() {
-    use qwen_image_2::vae::{QWEN2_VAE_RMS_NORM_EPS, RowStripConfig};
+    use strassen_components::vae::qwen_image::{QWEN2_VAE_RMS_NORM_EPS, RowStripConfig};
 
     let cfg = Krea2Config::tiny_test();
     let engine = Engine::cpu(SmArch::Sm120);

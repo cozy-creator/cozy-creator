@@ -25,7 +25,7 @@ pub use config::{
     looks_like_flux3_klein_component, parse_family_manifest_json, resolve_sampling_plan,
     truncate_schedule_for_denoise, verify_manifest_bijection,
 };
-pub use flux_2::{DecodedFlux2Image, Flux2Vae};
+pub use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae};
 pub use layout::{
     LAYOUT_CANVAS_SCALE, PreparedSingleReference, canvas_box, detect_layout_table,
     is_finished_layout_caption, prepare_multi_reference_rgb, prepare_single_reference_rgb,

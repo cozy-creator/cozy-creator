@@ -18,11 +18,10 @@ path = "src/bin/bench_flux2.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + VMM GPU execution.
-cuda = ["strassen/cuda", "strassen-components/cuda", "sdxl/cuda"]
+cuda = ["strassen/cuda", "strassen-components/cuda"]
 
 [dependencies]
 clap.workspace = true
-sdxl = { path = "../sdxl" }
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true
