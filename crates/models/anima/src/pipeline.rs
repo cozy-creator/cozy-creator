@@ -1,0 +1,1102 @@
+//! End-to-end `AnimaPipeline`: fixed `shift = 3.0` flow-match Euler scheduler, strict-FP32
+//! latents, CFG interval `[0.15, 0.70)`, optional FBCache, img2img (`strength = 0.9`),
+//! rectified-flow feathered inpainting (`_GROW=16, _FADE=8, _FREED=0.5`), caller LoRAs,
+//! `QwenImageRgb` VAE encode/row-strip decode, and lossless WebP / PNG encoding.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use qwen_image_2::vae::{QwenImage21Vae, RowStripConfig};
+use strassen::adapter::{AttentionPolicy, LoraSet};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::nn;
+use strassen::v1::graph::StepGraph;
+use strassen::v1::tensor::{DType, Layout, Tensor};
+use strassen::{Error, Result};
+use strassen_components::fixture::DeterministicNormalRng;
+use strassen_media::image::{RgbImage, check_finite_rgb};
+use strassen_media::mask::{
+    DEFAULT_INPAINT_BOX_BLUR_PASSES, InpaintFeatherConfig, MaskBlurKernel,
+    blend_inpaint_latents_f32, composite_inpaint_rgb_u8, downsample_mask_area_f32,
+    feather_inpaint_mask_f32,
+};
+
+use crate::conditioner::AnimaTextConditioner;
+use crate::config::{
+    ANIMA_DEFAULT_CFG_INTERVAL_START, ANIMA_DEFAULT_CFG_INTERVAL_STOP, ANIMA_DEFAULT_GUIDANCE,
+    ANIMA_DEFAULT_STEPS, ANIMA_DEFAULT_STRENGTH, ANIMA_PATCH_PX, ANIMA_SCHEDULER_SHIFT,
+};
+use crate::model::{CosmosTransformer3DModel, FirstBlockCacheState, build_cosmos_3d_rope};
+
+/// Re-exported lone-frame RGB `AutoencoderKLQwenImage` (`QwenImageVaeVariant::QwenImageRgb`).
+pub type AnimaVae = QwenImage21Vae;
+
+/// Fixed-shift `FlowMatchEulerDiscreteScheduler` schedule matching Anima's `scheduler.json`
+/// (`shift = 3.0`, `use_dynamic_shifting = false`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimaSchedule {
+    /// Length `steps + 1`, decreasing from `sigma_0` down to terminal `0.0`.
+    sigmas: Vec<f64>,
+    pub shift: f64,
+}
+
+impl AnimaSchedule {
+    /// Build full T2I schedule from `linspace(1.0, 1.0 / steps, steps)` shifted by
+    /// `sigma = shift * s / (1 + (shift - 1) * s)` (matching Diffusers `AnimaSetTimestepsStep`).
+    pub fn new(steps: usize, shift: f64) -> Self {
+        let n = steps.max(1);
+        let mut sigmas = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let s = if n == 1 {
+                1.0f64
+            } else {
+                let start = 1.0f64;
+                let end = 1.0f64 / (n as f64);
+                start + (end - start) * (i as f64) / ((n - 1) as f64)
+            };
+            let s_f32 = s as f32;
+            let sh = shift as f32;
+            let shifted = (sh * s_f32) / (1.0 + (sh - 1.0) * s_f32);
+            sigmas.push(f64::from(shifted));
+        }
+        sigmas.push(0.0);
+        Self { sigmas, shift }
+    }
+
+    /// Slice the schedule for img2img / inpainting according to Diffusers' `get_timesteps(steps, strength)`:
+    /// `init_timestep = min(steps * strength, steps)`, `t_start = int(max(steps - init_timestep, 0))`.
+    pub fn slice_for_strength(&self, strength: f64) -> Self {
+        let total_steps = self.num_steps();
+        let clamped = strength.clamp(0.0, 1.0);
+        let init_timestep = ((total_steps as f64) * clamped).min(total_steps as f64);
+        let t_start = ((total_steps as f64 - init_timestep).max(0.0)) as usize;
+        let t_start = t_start.min(total_steps.saturating_sub(1));
+        Self {
+            sigmas: self.sigmas[t_start..].to_vec(),
+            shift: self.shift,
+        }
+    }
+
+    #[inline]
+    pub fn sigmas(&self) -> &[f64] {
+        &self.sigmas
+    }
+
+    #[inline]
+    pub fn num_steps(&self) -> usize {
+        self.sigmas.len().saturating_sub(1)
+    }
+}
+
+/// Exact CFG interval predicate matching Diffusers `ClassifierFreeGuidance._is_cfg_enabled`:
+/// active iff `guidance > 1.0` (not close to `1.0`) and
+/// `int(start * total_steps) <= step < int(stop * total_steps)`.
+#[inline]
+pub fn cfg_active_at_step(
+    step: usize,
+    total_steps: usize,
+    guidance: f32,
+    interval: (f64, f64),
+) -> bool {
+    if (guidance - 1.0).abs() <= 1e-6 || interval.0 >= interval.1 || total_steps == 0 {
+        return false;
+    }
+    let start_step = (interval.0 * (total_steps as f64)) as usize;
+    let stop_step = (interval.1 * (total_steps as f64)) as usize;
+    step >= start_step && step < stop_step
+}
+
+/// Optional start picture for img2img (`rgb8` resized to `(width, height)`).
+#[derive(Debug, Clone)]
+pub struct AnimaStartImage {
+    pub rgb: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub strength: f64,
+}
+
+/// Optional pixel-space binary/soft inpaint mask (`1.0` = redraw, `0.0` = keep) at `(width, height)`.
+#[derive(Debug, Clone)]
+pub struct AnimaInpaintInput {
+    pub start: AnimaStartImage,
+    /// Raw pixel mask `[height * width]` in `[0.0, 1.0]` (`1.0` redraws).
+    pub mask_01: Vec<f32>,
+    /// Growth radius in pixels (`ANIMA_INPAINT_GROW_PX = 16`).
+    pub grow_px: usize,
+    /// Box-blur feather radius in pixels (`ANIMA_INPAINT_FADE_PX = 8`).
+    pub fade_px: usize,
+    /// Sigma threshold below which the feathered rim joins full redraw (`ANIMA_INPAINT_FREED_SIGMA = 0.5`).
+    pub freed_sigma: f32,
+}
+
+/// Generation parameters for [`AnimaPipeline::generate`].
+#[derive(Debug, Clone)]
+pub struct AnimaGenerateParams {
+    pub width: u32,
+    pub height: u32,
+    pub steps: usize,
+    pub guidance_scale: f32,
+    pub cfg_interval: (f64, f64),
+    pub first_block_cache: f32,
+    pub seed: u64,
+    pub shift: f64,
+    pub start_image: Option<AnimaStartImage>,
+    pub inpaint: Option<AnimaInpaintInput>,
+}
+
+impl Default for AnimaGenerateParams {
+    fn default() -> Self {
+        Self {
+            width: 1024,
+            height: 1024,
+            steps: ANIMA_DEFAULT_STEPS,
+            guidance_scale: ANIMA_DEFAULT_GUIDANCE,
+            cfg_interval: (ANIMA_DEFAULT_CFG_INTERVAL_START, ANIMA_DEFAULT_CFG_INTERVAL_STOP),
+            first_block_cache: 0.0,
+            seed: 42,
+            shift: ANIMA_SCHEDULER_SHIFT,
+            start_image: None,
+            inpaint: None,
+        }
+    }
+}
+
+/// Output of [`AnimaPipeline::generate`].
+#[derive(Debug, Clone)]
+pub struct AnimaOutput {
+    /// Decoded `RGB8` image when VAE is loaded, else `None`.
+    pub image: Option<RgbImage>,
+    /// Final denoised strict-FP32 latents `[1 * C * H_lat * W_lat]`.
+    pub latents_f32: Vec<f32>,
+    pub width: u32,
+    pub height: u32,
+    pub steps_run: usize,
+    pub fb_cache_hits: usize,
+    pub cancelled: bool,
+}
+
+/// End-to-end executable Anima Base 1.0 pipeline on `strassen::v1`.
+#[derive(Debug)]
+pub struct AnimaPipeline {
+    pub transformer: CosmosTransformer3DModel,
+    pub conditioner: AnimaTextConditioner,
+    pub vae: Option<AnimaVae>,
+    pub loras: Arc<LoraSet>,
+    pub graphs_enabled: bool,
+}
+
+impl AnimaPipeline {
+    pub fn new(
+        transformer: CosmosTransformer3DModel,
+        conditioner: AnimaTextConditioner,
+        vae: Option<AnimaVae>,
+    ) -> Self {
+        Self {
+            transformer,
+            conditioner,
+            vae,
+            loras: LoraSet::empty_arc(),
+            graphs_enabled: true,
+        }
+    }
+
+    pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
+        self.loras = loras;
+        self
+    }
+
+    pub fn with_graphs_enabled(mut self, enabled: bool) -> Self {
+        self.graphs_enabled = enabled;
+        self
+    }
+
+    /// Spatial pixel stride required by VAE + Cosmos patchify (`vae_scale_factor * patch_size`).
+    pub fn pixel_stride(&self) -> u32 {
+        let vae_scale = self
+            .vae
+            .as_ref()
+            .map_or(8u32, |v| v.config.spatial_scale_factor());
+        let p = self.transformer.config.patch_size[1].max(self.transformer.config.patch_size[2]) as u32;
+        (vae_scale * p).max(ANIMA_PATCH_PX / 8 * p)
+    }
+
+    /// Run `AnimaTextConditioner` on raw Qwen3-0.6B `FinalNorm` BF16 bytes `[s_src, source_dim]`
+    /// and T5 Unigram token IDs, returning a persistent `[1, max(S_t5, min_seq), target_dim]` BF16 tensor.
+    pub fn condition_prompt(
+        &self,
+        ctx: &StepCtx,
+        qwen_hidden_bf16: &[u8],
+        qwen_seq_len: usize,
+        t5_input_ids: &[u32],
+    ) -> Result<Tensor> {
+        let src_dim = self.conditioner.config.source_dim;
+        let expected_bytes = qwen_seq_len * src_dim * 2;
+        if qwen_hidden_bf16.len() != expected_bytes {
+            return Err(Error::Config(format!(
+                "Anima Qwen3 hidden bytes {} != expected {} ({}x{} BF16)",
+                qwen_hidden_bf16.len(),
+                expected_bytes,
+                qwen_seq_len,
+                src_dim
+            )));
+        }
+        let src = ctx.from_host_bf16(qwen_hidden_bf16, [1, qwen_seq_len, src_dim])?;
+        let cond = self.conditioner.forward(ctx, &src, t5_input_ids)?;
+        let c = nn::contiguous(ctx, &cond)?;
+        let mut persistent = ctx.alloc_persistent(c.dim_vec(), c.dtype())?;
+        nn::copy_into(ctx, &c, &mut persistent)?;
+        Ok(persistent)
+    }
+
+    /// Execute T2I, img2img, or rectified-flow feathered inpainting end-to-end.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate<F>(
+        &mut self,
+        engine: Arc<Engine>,
+        params: &AnimaGenerateParams,
+        pos_qwen_bf16: &[u8],
+        pos_qwen_seq: usize,
+        pos_t5_ids: &[u32],
+        neg_inputs: Option<(&[u8], usize, &[u32])>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        mut on_step: F,
+    ) -> Result<AnimaOutput>
+    where
+        F: FnMut(usize, usize),
+    {
+        let vae_scale = self
+            .vae
+            .as_ref()
+            .map_or(8u32, |v| v.config.spatial_scale_factor());
+        let ph = self.transformer.config.patch_size[1] as u32;
+        let pw = self.transformer.config.patch_size[2] as u32;
+        let stride_h = vae_scale * ph;
+        let stride_w = vae_scale * pw;
+        if params.width == 0
+            || params.height == 0
+            || !params.width.is_multiple_of(stride_w)
+            || !params.height.is_multiple_of(stride_h)
+        {
+            return Err(Error::Config(format!(
+                "Anima output {}x{} must be positive multiples of ({stride_w}, {stride_h})",
+                params.width, params.height
+            )));
+        }
+        if params.steps == 0 {
+            return Err(Error::Config("Anima steps must be >= 1".into()));
+        }
+
+        let lat_h = (params.height / vae_scale) as usize;
+        let lat_w = (params.width / vae_scale) as usize;
+        let lat_c = self.transformer.config.in_channels;
+        let lat_numel = lat_c * lat_h * lat_w;
+
+        let mut interval = params.cfg_interval;
+        if interval.0 > interval.1 {
+            interval = (interval.1, interval.0);
+        }
+
+        let scratch_bytes = if engine.is_cuda() {
+            512 * 1024 * 1024
+        } else {
+            64 * 1024 * 1024
+        };
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?
+            .with_attn_policy(AttentionPolicy::auto())
+            .with_loras(Arc::clone(&self.loras));
+        if let Some(ref flag) = cancel_flag {
+            ctx = ctx.with_cancel(Arc::clone(flag));
+        }
+
+        // 1. Condition positive (and optional negative) prompt via AnimaTextConditioner.
+        ctx.begin_step();
+        let pos_embeds =
+            self.condition_prompt(&ctx, pos_qwen_bf16, pos_qwen_seq, pos_t5_ids)?;
+        let neg_embeds = match neg_inputs {
+            Some((neg_q, neg_seq, neg_t5)) if params.guidance_scale > 1.0 && interval.0 < interval.1 => {
+                Some(self.condition_prompt(&ctx, neg_q, neg_seq, neg_t5)?)
+            }
+            _ => None,
+        };
+
+        // 2. Build 3D Split-Half NTK RoPE table (persisted across steps).
+        let rope_scratch = build_cosmos_3d_rope(&ctx, &self.transformer.config, 1, lat_h, lat_w)?;
+        let mut cos_p = ctx.alloc_persistent(rope_scratch.cos().dim_vec(), DType::F32)?;
+        let mut sin_p = ctx.alloc_persistent(rope_scratch.sin().dim_vec(), DType::F32)?;
+        nn::copy_into(&ctx, rope_scratch.cos(), &mut cos_p)?;
+        nn::copy_into(&ctx, rope_scratch.sin(), &mut sin_p)?;
+        let rope = strassen::nn::RopeTable::from_cos_sin(
+            cos_p,
+            sin_p,
+            self.transformer.config.attention_head_dim,
+            strassen::nn::RopeLayout::SplitHalf,
+        )?;
+
+        // 3. Build schedule & initialize strict-FP32 latents (T2I, img2img, or feathered inpaint).
+        let full_schedule = AnimaSchedule::new(params.steps, params.shift);
+        let noise_f32 = DeterministicNormalRng::new(params.seed).next_gaussian_vec(lat_numel);
+
+        struct InpaintLatentHeld {
+            image_latents: Vec<f32>,
+            lat_mask: Vec<f32>,
+            freed_mask: Vec<f32>,
+            freed_sigma: f32,
+        }
+
+        let mut inpaint_pixel_mask: Option<(Vec<u8>, Vec<f32>)> = None;
+        let mut inpaint_latent_held: Option<InpaintLatentHeld> = None;
+
+        let (schedule, mut latents_f32) = if let Some(ref inp) = params.inpaint {
+            let start = &inp.start;
+            let image_latents = self.encode_start_image_f32(&ctx, start, lat_c, lat_h, lat_w)?;
+            let strength = start.strength.clamp(1e-4, 1.0);
+            let sched = full_schedule.slice_for_strength(strength);
+            let sigma0 = sched.sigmas()[0] as f32;
+            let init: Vec<f32> = image_latents
+                .iter()
+                .zip(noise_f32.iter())
+                .map(|(&img, &n)| (1.0 - sigma0) * img + sigma0 * n)
+                .collect();
+
+            let feather_cfg = InpaintFeatherConfig {
+                grow_px: inp.grow_px,
+                mask_blur: inp.fade_px as f32,
+                kernel: MaskBlurKernel::BoxPasses {
+                    radius: inp.fade_px,
+                    passes: DEFAULT_INPAINT_BOX_BLUR_PASSES,
+                },
+                preserve_original_mask: true,
+            };
+            let feathered = feather_inpaint_mask_f32(
+                &inp.mask_01,
+                params.width as usize,
+                params.height as usize,
+                &feather_cfg,
+            )
+            .map_err(|e| Error::Config(format!("inpaint mask feathering failed: {e}")))?;
+            let lat_mask = downsample_mask_area_f32(
+                &feathered,
+                params.width as usize,
+                params.height as usize,
+                lat_w,
+                lat_h,
+            )
+            .map_err(|e| Error::Config(format!("inpaint mask area downsample failed: {e}")))?;
+            let freed_mask: Vec<f32> = lat_mask
+                .iter()
+                .map(|&m| if m > 0.0 { 1.0 } else { 0.0 })
+                .collect();
+
+            inpaint_pixel_mask = Some((start.rgb.clone(), feathered));
+            inpaint_latent_held = Some(InpaintLatentHeld {
+                image_latents,
+                lat_mask,
+                freed_mask,
+                freed_sigma: inp.freed_sigma,
+            });
+            (sched, init)
+        } else if let Some(ref start) = params.start_image {
+            let image_latents = self.encode_start_image_f32(&ctx, start, lat_c, lat_h, lat_w)?;
+            let strength = start.strength.clamp(1e-4, 1.0);
+            let sched = full_schedule.slice_for_strength(strength);
+            let sigma0 = sched.sigmas()[0] as f32;
+            let init: Vec<f32> = image_latents
+                .iter()
+                .zip(noise_f32.iter())
+                .map(|(&img, &n)| (1.0 - sigma0) * img + sigma0 * n)
+                .collect();
+            (sched, init)
+        } else {
+            (full_schedule, noise_f32.clone())
+        };
+
+        let total_steps = schedule.num_steps();
+        let sigmas = schedule.sigmas();
+
+        let use_fb = params.first_block_cache > 0.0;
+        let mut fb_cond = use_fb.then(|| FirstBlockCacheState::new(params.first_block_cache));
+        let mut fb_uncond = use_fb.then(|| FirstBlockCacheState::new(params.first_block_cache));
+
+        // Fresh per-request CUDA graphs for `cond` and `uncond` separately so `pos_embeds` and
+        // `neg_embeds` never alias VAs, and graphs are dropped before `ctx` (no cross-request
+        // dangling persistent VAs on `WarmAnimaRunner`).
+        let graphs_active = self.graphs_enabled && engine.is_cuda() && !use_fb;
+        let mut graph_cond = graphs_active.then(|| StepGraph::new(true));
+        let mut graph_uncond = graphs_active.then(|| StepGraph::new(true));
+
+        // 4. Denoising loop (strict-FP32 Euler integration + CFG interval + rectified-flow inpaint).
+        for i in 0..total_steps {
+            if let Some(ref flag) = cancel_flag
+                && flag.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(AnimaOutput {
+                    image: None,
+                    latents_f32,
+                    width: params.width,
+                    height: params.height,
+                    steps_run: i,
+                    fb_cache_hits: fb_cond.as_ref().map_or(0, |c| c.hits)
+                        + fb_uncond.as_ref().map_or(0, |c| c.hits),
+                    cancelled: true,
+                });
+            }
+
+            ctx.begin_step();
+            let sigma = sigmas[i];
+            let sigma_next = sigmas[i + 1];
+            let dt = (sigma_next - sigma) as f32;
+            let t_norm = sigma as f32;
+            let allow_fb_skip = i > 0 && i + 1 < total_steps;
+
+            let lat_bf16 = ctx.from_host_f32_as_bf16(&latents_f32, [1, lat_c, lat_h, lat_w])?;
+            let cond_out = self.transformer.forward(
+                &mut ctx,
+                &lat_bf16,
+                t_norm,
+                &pos_embeds,
+                &rope,
+                graph_cond.as_mut(),
+                fb_cond.as_mut(),
+                allow_fb_skip,
+            )?;
+            let cond_f32 = ctx.to_host_f32(&cond_out)?;
+
+            let guided = neg_embeds.is_some()
+                && cfg_active_at_step(i, total_steps, params.guidance_scale, interval);
+
+            if guided {
+                let neg = neg_embeds.as_ref().expect("checked is_some");
+                ctx.begin_step();
+                let lat_bf16_u =
+                    ctx.from_host_f32_as_bf16(&latents_f32, [1, lat_c, lat_h, lat_w])?;
+                let uncond_out = self.transformer.forward(
+                    &mut ctx,
+                    &lat_bf16_u,
+                    t_norm,
+                    neg,
+                    &rope,
+                    graph_uncond.as_mut(),
+                    fb_uncond.as_mut(),
+                    allow_fb_skip,
+                )?;
+                let uncond_f32 = ctx.to_host_f32(&uncond_out)?;
+                let g = params.guidance_scale;
+                for k in 0..lat_numel {
+                    let pred = uncond_f32[k] + g * (cond_f32[k] - uncond_f32[k]);
+                    latents_f32[k] += dt * pred;
+                }
+            } else {
+                for k in 0..lat_numel {
+                    latents_f32[k] += dt * cond_f32[k];
+                }
+            }
+
+            if let Some(ref held) = inpaint_latent_held {
+                let sigma_f32 = sigma_next as f32;
+                let active_mask = if sigma_f32 > held.freed_sigma {
+                    held.lat_mask.as_slice()
+                } else {
+                    held.freed_mask.as_slice()
+                };
+                let kept: Vec<f32> = held
+                    .image_latents
+                    .iter()
+                    .zip(noise_f32.iter())
+                    .map(|(&img, &n)| (1.0 - sigma_f32) * img + sigma_f32 * n)
+                    .collect();
+                blend_inpaint_latents_f32(
+                    &mut latents_f32,
+                    &kept,
+                    active_mask,
+                    lat_c,
+                    lat_h,
+                    lat_w,
+                )
+                .map_err(|e| Error::Config(format!("inpaint latent blend failed: {e}")))?;
+            }
+
+            on_step(i + 1, total_steps);
+        }
+
+        // 5. Decode denoised latents via QwenImageRgb VAE (row-strip tiled).
+        let image = if let Some(ref vae) = self.vae {
+            ctx.begin_step();
+            let vae_dtype = vae.weight_dtype();
+            let z_f32 = ctx.from_host_f32(&latents_f32, [1, lat_c, lat_h, lat_w])?;
+            let z_vae = nn::to_dtype(&ctx, &z_f32, vae_dtype)?.with_layout(Layout::Nchw);
+            let decoded_nchw = vae
+                .decode_nchw_row_strips(&ctx, &z_vae, &RowStripConfig::default())
+                .map_err(|e| Error::Kernel(format!("Anima VAE decode failed: {e}")))?;
+            let decoded_f32 = ctx.to_host_f32(&decoded_nchw)?;
+            check_finite_rgb(&decoded_f32)
+                .map_err(|e| Error::Kernel(format!("Anima VAE decode non-finite pixels: {e}")))?;
+            let hw = (params.width as usize) * (params.height as usize);
+            let mut rgb = vec![0u8; hw * 3];
+            for idx in 0..hw {
+                let r = ((decoded_f32[idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g =
+                    ((decoded_f32[hw + idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b = ((decoded_f32[2 * hw + idx] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round()
+                    as u8;
+                let out_i = idx * 3;
+                rgb[out_i] = r;
+                rgb[out_i + 1] = g;
+                rgb[out_i + 2] = b;
+            }
+            if let Some((ref kept_rgb, ref feathered_mask)) = inpaint_pixel_mask {
+                rgb = composite_inpaint_rgb_u8(
+                    &rgb,
+                    kept_rgb,
+                    feathered_mask,
+                    params.width as usize,
+                    params.height as usize,
+                )
+                .map_err(|e| Error::Config(format!("inpaint pixel composite failed: {e}")))?;
+            }
+            Some(RgbImage {
+                width: params.width as usize,
+                height: params.height as usize,
+                data: rgb,
+            })
+        } else {
+            None
+        };
+
+        let fb_cache_hits = fb_cond.as_ref().map_or(0, |c| c.hits)
+            + fb_uncond.as_ref().map_or(0, |c| c.hits);
+
+        Ok(AnimaOutput {
+            image,
+            latents_f32,
+            width: params.width,
+            height: params.height,
+            steps_run: total_steps,
+            fb_cache_hits,
+            cancelled: false,
+        })
+    }
+
+    fn encode_start_image_f32(
+        &self,
+        ctx: &StepCtx,
+        start: &AnimaStartImage,
+        lat_c: usize,
+        lat_h: usize,
+        lat_w: usize,
+    ) -> Result<Vec<f32>> {
+        let vae = self.vae.as_ref().ok_or_else(|| {
+            Error::Config("Anima img2img / inpaint requires a loaded QwenImageRgb VAE".into())
+        })?;
+        let w = start.width as usize;
+        let h = start.height as usize;
+        let hw = w * h;
+        if start.rgb.len() != hw * 3 {
+            return Err(Error::Config(format!(
+                "Anima start image RGB length {} != {} ({}x{}x3)",
+                start.rgb.len(),
+                hw * 3,
+                w,
+                h
+            )));
+        }
+        let mut nchw = vec![0.0f32; 3 * hw];
+        for idx in 0..hw {
+            let base = idx * 3;
+            nchw[idx] = (f32::from(start.rgb[base]) / 127.5) - 1.0;
+            nchw[hw + idx] = (f32::from(start.rgb[base + 1]) / 127.5) - 1.0;
+            nchw[2 * hw + idx] = (f32::from(start.rgb[base + 2]) / 127.5) - 1.0;
+        }
+        let pixels_f32 = ctx.from_host_f32(&nchw, [1, 3, h, w])?;
+        let pixels_vae =
+            nn::to_dtype(ctx, &pixels_f32, vae.weight_dtype())?.with_layout(Layout::Nchw);
+        let z = vae
+            .encode_nchw(ctx, &pixels_vae)
+            .map_err(|e| Error::Kernel(format!("Anima VAE encode failed: {e}")))?;
+        let z_f32 = ctx.to_host_f32(&z)?;
+        if z_f32.len() != lat_c * lat_h * lat_w {
+            return Err(Error::Config(format!(
+                "Anima VAE encoded latent size {} != expected {} ({lat_c}x{lat_h}x{lat_w})",
+                z_f32.len(),
+                lat_c * lat_h * lat_w
+            )));
+        }
+        Ok(z_f32)
+    }
+}
+
+/// Default img2img strength (`0.9`).
+pub const fn default_strength() -> f64 {
+    ANIMA_DEFAULT_STRENGTH
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use qwen_image_2::{QWEN2_VAE_RMS_NORM_EPS, QwenImage21VaeConfig, QwenImageVaeVariant};
+    use serde_json::Value;
+    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture, ModelFamily};
+    use strassen::v1::weights::WeightLoader;
+    use strassen_media::image::encode_webp_rgb;
+
+    use super::*;
+    use crate::config::{
+        ANIMA_CONDITIONER_EXPECTED_TENSORS, ANIMA_DIT_EXPECTED_TENSORS, ANIMA_VAE_EXPECTED_TENSORS,
+        AnimaConfig, AnimaModel, AnimaTextConditionerConfig, anima_quantizable_for_lane,
+        anima_vae_config,
+    };
+    use crate::model::compute_cosmos_3d_rope_cos_sin;
+
+    #[test]
+    fn canonical_manifests_are_bijective_with_tensorfs_anima_json() {
+        let dit_cfg = AnimaConfig::canonical();
+        let cond_cfg = AnimaTextConditionerConfig::canonical();
+        let vae_cfg = anima_vae_config();
+        dit_cfg.validate().unwrap();
+        cond_cfg.validate().unwrap();
+        vae_cfg.validate().unwrap();
+
+        let dit_expected = dit_cfg.expected_tensors();
+        let cond_expected = cond_cfg.expected_tensors();
+        let vae_expected = AnimaVae::expected_tensors(vae_cfg).unwrap();
+        assert_eq!(dit_expected.len(), ANIMA_DIT_EXPECTED_TENSORS);
+        assert_eq!(cond_expected.len(), ANIMA_CONDITIONER_EXPECTED_TENSORS);
+        assert_eq!(vae_expected.len(), ANIMA_VAE_EXPECTED_TENSORS);
+
+        // Verify block_groups partitions every tensor exactly once: 7 pinned + 28 * 20 streamed.
+        let groups = dit_cfg.block_groups();
+        assert_eq!(groups.len(), 29);
+        assert_eq!(groups[0].kind, BlockGroupKind::PinnedShared);
+        assert_eq!(groups[0].tensor_keys.len(), 7);
+        for g in &groups[1..] {
+            assert_eq!(g.kind, BlockGroupKind::StreamedBlock);
+            assert_eq!(g.tensor_keys.len(), 20);
+        }
+        let group_keys: BTreeSet<&str> = groups
+            .iter()
+            .flat_map(|g| g.tensor_keys.iter().map(String::as_str))
+            .collect();
+        assert_eq!(group_keys.len(), ANIMA_DIT_EXPECTED_TENSORS);
+
+        // Verify Loader dry-run manifests match expected_tensors 100% bijectively.
+        let dit_loader = WeightLoader::manifest();
+        let dit_model = CosmosTransformer3DModel::load(&dit_cfg, &dit_loader).unwrap();
+        assert_eq!(dit_model.manifest.weights.len(), ANIMA_DIT_EXPECTED_TENSORS);
+
+        let cond_loader = WeightLoader::manifest();
+        let cond_model = AnimaTextConditioner::load(cond_cfg.clone(), &cond_loader).unwrap();
+        assert_eq!(
+            cond_model.manifest.weights.len(),
+            ANIMA_CONDITIONER_EXPECTED_TENSORS
+        );
+
+        // Verify bijective match against `crates/tensorfs/families/anima.json`.
+        let family_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tensorfs/families/anima.json");
+        if family_path.is_file() {
+            let root: Value =
+                serde_json::from_str(&std::fs::read_to_string(&family_path).unwrap()).unwrap();
+            let comps = root.get("components").unwrap().as_object().unwrap();
+
+            let check_bijection = |comp_name: &str, got: &[strassen::models::ExpectedTensor]| {
+                let want: BTreeMap<String, Vec<u64>> = comps
+                    .get(comp_name)
+                    .unwrap()
+                    .get("keys")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|pair| {
+                        let arr = pair.as_array().unwrap();
+                        let k = arr[0].as_str().unwrap().to_owned();
+                        let s = arr[1]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_u64().unwrap())
+                            .collect();
+                        (k, s)
+                    })
+                    .collect();
+                let actual: BTreeMap<String, Vec<u64>> = got
+                    .iter()
+                    .map(|e| (e.key.clone(), e.shape.clone()))
+                    .collect();
+                assert_eq!(
+                    actual, want,
+                    "bijective tensor manifest mismatch for component {comp_name:?}"
+                );
+            };
+
+            check_bijection("transformer", &dit_expected);
+            check_bijection("text_conditioner", &cond_expected);
+            check_bijection("vae", &vae_expected);
+        }
+
+        // Verify DitArchitecture trait and quant-lane rules.
+        let arch = AnimaModel::canonical();
+        assert_eq!(arch.family(), ModelFamily::Anima);
+        assert_eq!(arch.component_name(), "transformer");
+        assert_eq!(arch.class_names(), &["CosmosTransformer3DModel"]);
+        assert_eq!(
+            arch.default_schedule(&DenoiseGeometry::image_1024(), 30, false)
+                .len(),
+            31
+        );
+
+        assert!(anima_quantizable_for_lane(
+            "transformer_blocks.0.attn1.to_q.weight",
+            QuantLane::Int8ConvRot
+        ));
+        assert!(anima_quantizable_for_lane(
+            "transformer_blocks.27.ff.net.2.weight",
+            QuantLane::Int8ConvRot
+        ));
+        assert!(!anima_quantizable_for_lane(
+            "transformer_blocks.0.norm1.linear_1.weight",
+            QuantLane::Int8ConvRot
+        ));
+        assert!(anima_quantizable_for_lane(
+            "transformer_blocks.0.norm1.linear_1.weight",
+            QuantLane::Fp8Rowwise
+        ));
+        assert!(!anima_quantizable_for_lane(
+            "patch_embed.proj.weight",
+            QuantLane::Fp8Rowwise
+        ));
+    }
+
+    #[test]
+    fn cosmos_3d_ntk_rope_values_and_asymmetric_unpatchify_parity() {
+        // 1. Verify exact 3D NTK RoPE values against CosmosRotaryPosEmbed formula.
+        let (cos, sin) = compute_cosmos_3d_rope_cos_sin(1, 2, 3, 44, 42, 42, [1.0, 4.0, 4.0]);
+        assert_eq!(cos.len(), 6 * 64);
+        assert_eq!(sin.len(), 6 * 64);
+
+        // Token (t=0, h=0, w=0): all angles 0 -> cos=1, sin=0.
+        for i in 0..64 {
+            assert!((cos[i] - 1.0).abs() < 1e-6);
+            assert!(sin[i].abs() < 1e-6);
+        }
+
+        // Token (t=0, h=1, w=2) is index 1*3 + 2 = 5.
+        let base = 5 * 64;
+        // t-axis (22 dims): t=0 -> cos=1, sin=0.
+        for i in 0..22 {
+            assert!((cos[base + i] - 1.0).abs() < 1e-6);
+            assert!(sin[base + i].abs() < 1e-6);
+        }
+        // h-axis (21 dims): h=1, theta_h = 10000 * 4^(42/40).
+        let theta_hw = 10_000.0f64 * 4.0f64.powf(42.0 / 40.0);
+        let h_freq_1 = (1.0 / theta_hw.powf(2.0 / 42.0)) as f32;
+        assert!((cos[base + 22] - 1.0f32.cos()).abs() < 1e-6);
+        assert!((cos[base + 23] - h_freq_1.cos()).abs() < 1e-6);
+        assert!((sin[base + 23] - h_freq_1.sin()).abs() < 1e-6);
+        // w-axis (21 dims): w=2.
+        let w_freq_1 = (1.0 / theta_hw.powf(2.0 / 42.0)) as f32;
+        assert!((cos[base + 43] - 2.0f32.cos()).abs() < 1e-6);
+        assert!((sin[base + 44] - (2.0 * w_freq_1).sin()).abs() < 1e-6);
+
+        // 2. Verify asymmetric unpatchify `(p_h=2, p_w=2, p_t=1, C=3)` exact index mapping.
+        let engine = Engine::cpu(SmArch::Sm120);
+        let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
+        let (hp, wp, ph, pw, c) = (2usize, 3usize, 2usize, 2usize, 3usize);
+        let s = hp * wp;
+        let d = ph * pw * c;
+        let mut raw = vec![0.0f32; s * d];
+        for ti in 0..s {
+            for kh in 0..ph {
+                for kw in 0..pw {
+                    for ch in 0..c {
+                        let feat = ((kh * pw) + kw) * c + ch;
+                        raw[ti * d + feat] = (ti * 100 + kh * 20 + kw * 10 + ch) as f32;
+                    }
+                }
+            }
+        }
+        let tok = ctx.from_host_f32(&raw, [1, s, d]).unwrap();
+        let out = crate::model::unpatchify_cosmos_latents(&ctx, &tok, hp, wp, [1, ph, pw], c)
+            .unwrap();
+        assert_eq!(out.shape(), &[1, c, hp * ph, wp * pw]);
+        let got = ctx.to_host_f32(&out).unwrap();
+        let h_lat = hp * ph;
+        let w_lat = wp * pw;
+        for py in 0..hp {
+            for px in 0..wp {
+                let ti = py * wp + px;
+                for kh in 0..ph {
+                    for kw in 0..pw {
+                        for ch in 0..c {
+                            let y = py * ph + kh;
+                            let x = px * pw + kw;
+                            let expected = (ti * 100 + kh * 20 + kw * 10 + ch) as f32;
+                            let actual = got[(ch * h_lat + y) * w_lat + x];
+                            assert_eq!(actual, expected, "mismatch at ch={ch} y={y} x={x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_shift_3_and_cfg_interval_match_diffusers() {
+        let sched = AnimaSchedule::new(30, 3.0);
+        assert_eq!(sched.num_steps(), 30);
+        assert_eq!(sched.sigmas().len(), 31);
+        assert!((sched.sigmas()[0] - 1.0).abs() < 1e-6);
+        assert_eq!(*sched.sigmas().last().unwrap(), 0.0);
+        // Check exact shift=3 formula at midpoint s = 0.5 -> 3*0.5 / (1 + 2*0.5) = 0.75.
+        let s2 = AnimaSchedule::new(2, 3.0);
+        assert!((s2.sigmas()[0] - 1.0).abs() < 1e-6);
+        assert!((s2.sigmas()[1] - 0.75).abs() < 1e-6);
+        assert_eq!(s2.sigmas()[2], 0.0);
+
+        // Img2img slicing at strength=0.9 on 30 steps -> 27 steps (t_start = 3).
+        let sliced = sched.slice_for_strength(0.9);
+        assert_eq!(sliced.num_steps(), 27);
+        assert_eq!(sliced.sigmas()[0], sched.sigmas()[3]);
+
+        // CFG interval [0.15, 0.70) over 30 steps -> steps 4..21 (17 guided steps).
+        let guided_steps: Vec<usize> = (0..30)
+            .filter(|&i| cfg_active_at_step(i, 30, 4.5, (0.15, 0.70)))
+            .collect();
+        assert_eq!(guided_steps, (4..21).collect::<Vec<_>>());
+        // Guidance == 1.0 disables CFG everywhere.
+        assert!(!(0..30).any(|i| cfg_active_at_step(i, 30, 1.0, (0.15, 0.70))));
+    }
+
+    #[test]
+    fn tiny_cpu_pipeline_runs_t2i_img2img_inpaint_fbcache_and_webp() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let dit_cfg = AnimaConfig::tiny_test();
+        let cond_cfg = AnimaTextConditionerConfig::tiny_test();
+
+        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 101);
+        let transformer = CosmosTransformer3DModel::load(&dit_cfg, &dit_loader).unwrap();
+        let cond_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 102);
+        let conditioner = AnimaTextConditioner::load(cond_cfg.clone(), &cond_loader).unwrap();
+
+        let vae_cfg = QwenImage21VaeConfig {
+            variant: QwenImageVaeVariant::Custom,
+            in_channels: 3,
+            out_channels: 3,
+            z_dim: dit_cfg.in_channels,
+            base_dim: 4,
+            decoder_base_dim: 4,
+            dim_mult: vec![1, 2, 2],
+            num_res_blocks: 1,
+            temperal_downsample: vec![false, false],
+            is_residual: false,
+            conv_weights_2d: false,
+            patch_size: None,
+            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+            latents_mean: vec![0.0; dit_cfg.in_channels],
+            latents_std: vec![1.0; dit_cfg.in_channels],
+        };
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 103);
+        let vae = AnimaVae::load(vae_cfg, &vae_loader).unwrap();
+
+        let mut pipe =
+            AnimaPipeline::new(transformer, conditioner, Some(vae)).with_graphs_enabled(false);
+        let stride = pipe.pixel_stride();
+        let side = stride * 2; // 16x16 with vae_scale=4, patch=2
+
+        // Prepare dummy Qwen3 BF16 hidden states ([4, 32]) & T5 token IDs.
+        let pos_qwen = vec![0u8; 4 * cond_cfg.source_dim * 2];
+        let neg_qwen = vec![0u8; 2 * cond_cfg.source_dim * 2];
+        let pos_t5 = [3u32, 9, 17, 1];
+        let neg_t5 = [3u32, 1];
+
+        // 1. T2I with CFG interval + WebP encode.
+        let mut steps_seen = 0usize;
+        let t2i = pipe
+            .generate(
+                Arc::clone(&engine),
+                &AnimaGenerateParams {
+                    width: side,
+                    height: side,
+                    steps: 3,
+                    guidance_scale: 4.5,
+                    cfg_interval: (0.0, 1.0),
+                    first_block_cache: 0.0,
+                    seed: 7,
+                    ..AnimaGenerateParams::default()
+                },
+                &pos_qwen,
+                4,
+                &pos_t5,
+                Some((&neg_qwen, 2, &neg_t5)),
+                None,
+                |_, _| steps_seen += 1,
+            )
+            .unwrap();
+        assert_eq!(steps_seen, 3);
+        assert!(!t2i.cancelled);
+        let img = t2i.image.as_ref().unwrap();
+        assert_eq!((img.width, img.height), (side as usize, side as usize));
+        assert!(t2i.latents_f32.iter().all(|v| v.is_finite()));
+        let webp = encode_webp_rgb(&img.data, side, side).unwrap();
+        assert_eq!(&webp[..4], b"RIFF");
+        assert_eq!(&webp[8..12], b"WEBP");
+
+        // 2. Img2Img (strength = 0.7) + FBCache enabled.
+        let start = AnimaStartImage {
+            rgb: vec![128u8; (side * side * 3) as usize],
+            width: side,
+            height: side,
+            strength: 0.7,
+        };
+        let i2i = pipe
+            .generate(
+                Arc::clone(&engine),
+                &AnimaGenerateParams {
+                    width: side,
+                    height: side,
+                    steps: 4,
+                    guidance_scale: 1.0,
+                    first_block_cache: 0.5,
+                    seed: 11,
+                    start_image: Some(start.clone()),
+                    ..AnimaGenerateParams::default()
+                },
+                &pos_qwen,
+                4,
+                &pos_t5,
+                None,
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(i2i.steps_run, 3); // int(4 - 2.8) = 1 -> 3 steps
+        assert!(i2i.image.is_some());
+
+        // 3. Feathered inpaint: outside mask pixels stay pinned to start image.
+        let mut mask = vec![0.0f32; (side * side) as usize];
+        // Small 2x2 redraw square in top-left, 0 grow/fade so bottom-right is strictly kept.
+        mask[0] = 1.0;
+        mask[1] = 1.0;
+        let inp = pipe
+            .generate(
+                Arc::clone(&engine),
+                &AnimaGenerateParams {
+                    width: side,
+                    height: side,
+                    steps: 2,
+                    guidance_scale: 1.0,
+                    seed: 19,
+                    inpaint: Some(AnimaInpaintInput {
+                        start: AnimaStartImage {
+                            rgb: vec![42u8; (side * side * 3) as usize],
+                            width: side,
+                            height: side,
+                            strength: 1.0,
+                        },
+                        mask_01: mask,
+                        grow_px: 0,
+                        fade_px: 0,
+                        freed_sigma: 0.5,
+                    }),
+                    ..AnimaGenerateParams::default()
+                },
+                &pos_qwen,
+                4,
+                &pos_t5,
+                None,
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        let inp_img = inp.image.unwrap();
+        let last_px = ((side * side - 1) * 3) as usize;
+        assert_eq!(&inp_img.data[last_px..last_px + 3], &[42, 42, 42]);
+
+        // 4. Caller LoRAs shift both transformer AND text_conditioner outputs cleanly.
+        use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+        let d_dit = dit_cfg.hidden_size();
+        let d_cond = cond_cfg.model_dim;
+        let lora_dit = LoraLayerDelta::new(
+            "transformer_blocks.0.attn1.to_q",
+            d_dit,
+            d_dit,
+            2,
+            2.0,
+            vec![0.25f32; 2 * d_dit],
+            vec![0.25f32; d_dit * 2],
+            None,
+            LoraFormat::DiffusersLora,
+        )
+        .unwrap();
+        let lora_cond = LoraLayerDelta::new(
+            "blocks.0.self_attn.q_proj",
+            d_cond,
+            d_cond,
+            2,
+            2.0,
+            vec![0.25f32; 2 * d_cond],
+            vec![0.25f32; d_cond * 2],
+            None,
+            LoraFormat::DiffusersLora,
+        )
+        .unwrap();
+        let lora_set = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "anima-caller-lora",
+            LoraFormat::DiffusersLora,
+            1.0,
+            vec![lora_dit, lora_cond],
+        )));
+        let base_out = pipe
+            .generate(
+                Arc::clone(&engine),
+                &AnimaGenerateParams {
+                    width: side,
+                    height: side,
+                    steps: 1,
+                    guidance_scale: 1.0,
+                    seed: 23,
+                    ..AnimaGenerateParams::default()
+                },
+                &pos_qwen,
+                4,
+                &pos_t5,
+                None,
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        pipe = pipe.with_loras(lora_set);
+        let lora_out = pipe
+            .generate(
+                Arc::clone(&engine),
+                &AnimaGenerateParams {
+                    width: side,
+                    height: side,
+                    steps: 1,
+                    guidance_scale: 1.0,
+                    seed: 23,
+                    ..AnimaGenerateParams::default()
+                },
+                &pos_qwen,
+                4,
+                &pos_t5,
+                None,
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        let max_diff = base_out
+            .latents_f32
+            .iter()
+            .zip(lora_out.latents_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-4,
+            "caller LoRA on transformer + conditioner must shift latents (max_diff={max_diff})"
+        );
+    }
+}

@@ -32,14 +32,21 @@ const DEFAULT_MAX_INPUT_CHARS_PER_WORD: usize = 200;
 pub enum TokenizerKind {
     ByteLevelBpe,
     WordPiece,
+    Unigram,
     Whitespace,
 }
 
 /// Pre-tokenization behavior inferred from `tokenizer.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PreTokenizerMode {
-    ByteLevel { add_prefix_space: bool },
-    Metaspace { replacement: char, add_prefix_space: bool },
+    ByteLevel {
+        add_prefix_space: bool,
+    },
+    Metaspace {
+        replacement: char,
+        add_prefix_space: bool,
+        whitespace_split: bool,
+    },
     Whitespace,
 }
 
@@ -101,6 +108,18 @@ impl EncodeOptions {
             truncate: true,
         }
     }
+
+    /// Standard T5 / Anima Unigram conditioning encoding: tokens + `</s>` (id=1), truncated to 512,
+    /// no BOS, no padding (`padding="longest"` on single-prompt batches).
+    pub const fn t5_512() -> Self {
+        Self {
+            max_length: Some(512),
+            add_bos: false,
+            add_eos: true,
+            pad_to_max_length: false,
+            truncate: true,
+        }
+    }
 }
 
 /// Output of encoding a prompt with [`Tokenizer::encode_with_options`].
@@ -111,12 +130,33 @@ pub struct EncodedSequence {
     pub truncated: bool,
 }
 
+/// SentencePiece `Precompiled` normalizer (Darts Double-Array Trie + null-terminated UTF-8 pool).
+#[derive(Debug, Clone)]
+struct PrecompiledNormalizer {
+    trie: Vec<u32>,
+    normalized: Vec<u8>,
+}
+
+/// SentencePiece / HuggingFace `Unigram` Viterbi model state.
+#[derive(Debug, Clone)]
+struct UnigramModel {
+    /// Vocabulary pieces mapped to `(token_id, log_prob_score)`.
+    pieces: HashMap<String, (u32, f64)>,
+    /// Maximum UTF-8 byte length across all vocabulary pieces (bounds DP inner loop).
+    max_piece_bytes: usize,
+    /// Unigram unknown-token ID (e.g. `2` for T5 `<unk>`).
+    unk_id: u32,
+    /// Penalty assigned to a single unknown character (`min_score - 10.0`, SentencePiece `kUnkPenalty`).
+    unk_score: f64,
+}
+
 /// Pure-safe HuggingFace `tokenizer.json` tokenizer.
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
     kind: TokenizerKind,
     pre_tokenizer: PreTokenizerMode,
     lowercase: bool,
+    precompiled: Option<PrecompiledNormalizer>,
     vocab: HashMap<String, u32>,
     id_to_token: HashMap<u32, String>,
     /// Interned BPE symbol table so `apply_bpe` runs in `O(N log N)` with zero String cloning.
@@ -124,6 +164,7 @@ pub struct Tokenizer {
     bpe_id_to_sym: Vec<String>,
     /// Interned merge rules: `(left_sym_id, right_sym_id) -> (rank, merged_sym_id)`.
     bpe_merges: HashMap<(u32, u32), (usize, u32)>,
+    unigram: Option<UnigramModel>,
     added_tokens: Vec<(String, u32, bool)>,
     special_token_ids: HashSet<u32>,
     special: SpecialTokens,
@@ -171,6 +212,10 @@ impl Tokenizer {
 
         let mut vocab = HashMap::new();
         let mut id_to_token = HashMap::new();
+        let mut unigram_pieces: HashMap<String, (u32, f64)> = HashMap::new();
+        let mut unigram_max_bytes = 0usize;
+        let mut unigram_min_score = 0.0f64;
+        let mut has_unigram_scores = false;
 
         match model.get("vocab") {
             Some(Value::Object(map)) => {
@@ -186,16 +231,30 @@ impl Tokenizer {
                 }
             }
             Some(Value::Array(items)) => {
-                // Unigram-style `[[token, score], ...]` fallback.
+                // Unigram-style `[[token, score], ...]`.
                 for (idx, item) in items.iter().enumerate() {
-                    if let Some(tok) = item
-                        .as_array()
-                        .and_then(|pair| pair.first())
-                        .and_then(Value::as_str)
+                    if let Some(pair) = item.as_array()
+                        && let Some(tok) = pair.first().and_then(Value::as_str)
                     {
                         let id = idx as u32;
                         vocab.insert(tok.to_owned(), id);
                         id_to_token.insert(id, tok.to_owned());
+                        if let Some(score) = pair.get(1).and_then(Value::as_f64) {
+                            if !has_unigram_scores || score < unigram_min_score {
+                                unigram_min_score = score;
+                                has_unigram_scores = true;
+                            }
+                            unigram_max_bytes = unigram_max_bytes.max(tok.len());
+                            // Keep first/best score if duplicate pieces appear.
+                            unigram_pieces
+                                .entry(tok.to_owned())
+                                .and_modify(|existing| {
+                                    if score > existing.1 {
+                                        *existing = (id, score);
+                                    }
+                                })
+                                .or_insert((id, score));
+                        }
                     }
                 }
             }
@@ -246,8 +305,10 @@ impl Tokenizer {
         let kind = match model_type.as_str() {
             "bpe" => TokenizerKind::ByteLevelBpe,
             "wordpiece" => TokenizerKind::WordPiece,
+            "unigram" => TokenizerKind::Unigram,
             "whitespace" => TokenizerKind::Whitespace,
             _ if !bpe_merges.is_empty() => TokenizerKind::ByteLevelBpe,
+            _ if has_unigram_scores => TokenizerKind::Unigram,
             _ => TokenizerKind::Whitespace,
         };
 
@@ -283,6 +344,7 @@ impl Tokenizer {
         added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
 
         let lowercase = has_lowercase_normalizer(root.get("normalizer"));
+        let precompiled = parse_precompiled_normalizer(root.get("normalizer"))?;
         let pre_tokenizer = parse_pre_tokenizer(root.get("pre_tokenizer"), kind);
 
         let continuing_subword_prefix = model
@@ -335,17 +397,44 @@ impl Tokenizer {
             special_token_ids.insert(tok.1);
         }
 
+        let unigram = if kind == TokenizerKind::Unigram {
+            let unk_id = model
+                .get("unk_id")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| special.unk.as_ref().map(|(_, id)| *id))
+                .unwrap_or(2);
+            // Exclude special tokens from Unigram DP pieces so literal `<pad>`/`</s>`/`<unk>`
+            // (which carry score 0.0 in T5's vocab array) never hijack normal text; explicit
+            // added tokens are already matched by `split_added_tokens` prior to DP.
+            for &sid in &special_token_ids {
+                if let Some(tok) = id_to_token.get(&sid) {
+                    unigram_pieces.remove(tok);
+                }
+            }
+            Some(UnigramModel {
+                pieces: unigram_pieces,
+                max_piece_bytes: unigram_max_bytes.max(1),
+                unk_id,
+                unk_score: unigram_min_score - 10.0,
+            })
+        } else {
+            None
+        };
+
         let (byte_encoder, byte_decoder) = build_gpt2_byte_tables();
 
         Ok(Self {
             kind,
             pre_tokenizer,
             lowercase,
+            precompiled,
             vocab,
             id_to_token,
             bpe_sym_to_id,
             bpe_id_to_sym,
             bpe_merges,
+            unigram,
             added_tokens,
             special_token_ids,
             special,
@@ -386,11 +475,13 @@ impl Tokenizer {
             kind: TokenizerKind::Whitespace,
             pre_tokenizer: PreTokenizerMode::Whitespace,
             lowercase: false,
+            precompiled: None,
             vocab,
             id_to_token,
             bpe_sym_to_id: HashMap::new(),
             bpe_id_to_sym: Vec::new(),
             bpe_merges: HashMap::new(),
+            unigram: None,
             added_tokens: Vec::new(),
             special_token_ids,
             special,
@@ -440,10 +531,14 @@ impl Tokenizer {
             match segment {
                 Segment::Added(id) => body.push(id),
                 Segment::Text(raw) => {
+                    let pre = match &self.precompiled {
+                        Some(norm) => norm.normalize(raw),
+                        None => raw.to_owned(),
+                    };
                     let normalized = if self.lowercase {
-                        raw.to_lowercase()
+                        pre.to_lowercase()
                     } else {
-                        raw.to_owned()
+                        pre
                     };
                     self.encode_text_segment(&normalized, &mut body);
                 }
@@ -618,6 +713,24 @@ impl Tokenizer {
                 }
                 out
             }
+            TokenizerKind::Unigram => {
+                let replacement = match &self.pre_tokenizer {
+                    PreTokenizerMode::Metaspace { replacement, .. } => *replacement,
+                    _ => '▁',
+                };
+                let mut bytes = Vec::new();
+                for piece in raw_pieces {
+                    if let Some(b) = parse_hex_byte_token(piece) {
+                        bytes.push(b);
+                    } else {
+                        let replaced = piece.replace(replacement, " ");
+                        bytes.extend_from_slice(replaced.as_bytes());
+                    }
+                }
+                String::from_utf8_lossy(&bytes)
+                    .trim_start_matches(' ')
+                    .to_owned()
+            }
             TokenizerKind::Whitespace => raw_pieces.join(" "),
         }
     }
@@ -629,6 +742,7 @@ impl Tokenizer {
         match self.kind {
             TokenizerKind::ByteLevelBpe => self.encode_bpe_segment(text, out),
             TokenizerKind::WordPiece => self.encode_wordpiece_segment(text, out),
+            TokenizerKind::Unigram => self.encode_unigram_segment(text, out),
             TokenizerKind::Whitespace => self.encode_whitespace_segment(text, out),
         }
     }
@@ -675,23 +789,36 @@ impl Tokenizer {
             PreTokenizerMode::Metaspace {
                 replacement,
                 add_prefix_space,
+                whitespace_split,
             } => {
-                let mut normalized = String::with_capacity(text.len() + 4);
-                if *add_prefix_space && !text.starts_with(' ') {
-                    normalized.push(*replacement);
-                }
-                for ch in text.chars() {
-                    if ch == ' ' {
-                        normalized.push(*replacement);
-                    } else {
-                        normalized.push(ch);
+                if *whitespace_split {
+                    for word in text.split_whitespace() {
+                        let mut piece = String::with_capacity(word.len() + 4);
+                        if *add_prefix_space {
+                            piece.push(*replacement);
+                        }
+                        piece.push_str(word);
+                        let symbols: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
+                        self.apply_bpe_and_push(&symbols, out);
                     }
-                }
-                // Split on Metaspace replacement boundaries (matching HF `Metaspace(split=True)`)
-                // so BPE runs per word rather than across the entire prompt as a single sequence.
-                for piece in split_metaspace_pieces(&normalized, *replacement) {
-                    let symbols: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
-                    self.apply_bpe_and_push(&symbols, out);
+                } else {
+                    let mut normalized = String::with_capacity(text.len() + 4);
+                    if *add_prefix_space && !text.starts_with(' ') {
+                        normalized.push(*replacement);
+                    }
+                    for ch in text.chars() {
+                        if ch == ' ' {
+                            normalized.push(*replacement);
+                        } else {
+                            normalized.push(ch);
+                        }
+                    }
+                    // Split on Metaspace replacement boundaries (matching HF `Metaspace(split=True)`)
+                    // so BPE runs per word rather than across the entire prompt as a single sequence.
+                    for piece in split_metaspace_pieces(&normalized, *replacement) {
+                        let symbols: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
+                        self.apply_bpe_and_push(&symbols, out);
+                    }
                 }
             }
             PreTokenizerMode::Whitespace => {
@@ -860,6 +987,158 @@ impl Tokenizer {
                 }
             } else {
                 out.extend(sub_ids);
+            }
+        }
+    }
+
+    fn encode_unigram_segment(&self, text: &str, out: &mut Vec<u32>) {
+        let Some(ref model) = self.unigram else {
+            self.encode_whitespace_segment(text, out);
+            return;
+        };
+        match &self.pre_tokenizer {
+            PreTokenizerMode::Metaspace {
+                replacement,
+                add_prefix_space,
+                whitespace_split,
+            } => {
+                if *whitespace_split {
+                    for word in text.split_whitespace() {
+                        let mut piece = String::with_capacity(word.len() + 4);
+                        if *add_prefix_space {
+                            piece.push(*replacement);
+                        }
+                        piece.push_str(word);
+                        self.apply_unigram_viterbi(model, &piece, out);
+                    }
+                } else {
+                    let mut normalized = String::with_capacity(text.len() + 4);
+                    if *add_prefix_space && !text.starts_with(' ') {
+                        normalized.push(*replacement);
+                    }
+                    for ch in text.chars() {
+                        if ch == ' ' {
+                            normalized.push(*replacement);
+                        } else {
+                            normalized.push(ch);
+                        }
+                    }
+                    for piece in split_metaspace_pieces(&normalized, *replacement) {
+                        self.apply_unigram_viterbi(model, piece, out);
+                    }
+                }
+            }
+            PreTokenizerMode::Whitespace => {
+                for word in text.split_whitespace() {
+                    self.apply_unigram_viterbi(model, word, out);
+                }
+            }
+            PreTokenizerMode::ByteLevel { add_prefix_space } => {
+                let owned;
+                let slice = if *add_prefix_space && !text.starts_with(' ') {
+                    owned = format!(" {text}");
+                    owned.as_str()
+                } else {
+                    text
+                };
+                for chunk in pretokenize_gpt2(slice) {
+                    self.apply_unigram_viterbi(model, chunk, out);
+                }
+            }
+        }
+    }
+
+    /// SentencePiece / HuggingFace Unigram Viterbi DP segmentation with consecutive `<unk>` fusion.
+    fn apply_unigram_viterbi(&self, model: &UnigramModel, piece: &str, out: &mut Vec<u32>) {
+        if piece.is_empty() {
+            return;
+        }
+        let n = piece.len();
+        let mut best_score = vec![f64::NEG_INFINITY; n + 1];
+        // `(prev_byte_pos, token_id, is_unk)`
+        let mut best_prev: Vec<(usize, u32, bool)> = vec![(0, model.unk_id, true); n + 1];
+        best_score[0] = 0.0;
+
+        for (i, ch) in piece.char_indices() {
+            let cur_score = best_score[i];
+            if !cur_score.is_finite() {
+                continue;
+            }
+            let mut max_end = (i + model.max_piece_bytes).min(n);
+            while max_end > i && !piece.is_char_boundary(max_end) {
+                max_end -= 1;
+            }
+            let mut has_single_char_match = false;
+            let ch_end = i + ch.len_utf8();
+
+            let rest = &piece[i..max_end];
+            for (rel_idx, next_ch) in rest.char_indices() {
+                let end = i + rel_idx + next_ch.len_utf8();
+                let sub = &piece[i..end];
+                if let Some(&(id, score)) = model.pieces.get(sub) {
+                    if end == ch_end {
+                        has_single_char_match = true;
+                    }
+                    let cand = cur_score + score;
+                    if cand > best_score[end] {
+                        best_score[end] = cand;
+                        best_prev[end] = (i, id, false);
+                    }
+                }
+            }
+
+            if !has_single_char_match {
+                let cand = cur_score + model.unk_score;
+                if cand > best_score[ch_end] {
+                    best_score[ch_end] = cand;
+                    best_prev[ch_end] = (i, model.unk_id, true);
+                }
+            }
+        }
+
+        // Backtrack optimal token sequence.
+        let mut rev_tokens: Vec<(u32, bool, usize, usize)> = Vec::new();
+        let mut pos = n;
+        while pos > 0 {
+            let (prev, id, is_unk) = best_prev[pos];
+            rev_tokens.push((id, is_unk, prev, pos));
+            if prev >= pos {
+                break;
+            }
+            pos = prev;
+        }
+        rev_tokens.reverse();
+
+        // Emit with SentencePiece `fuse_unk` (or `<0xNN>` byte fallback when enabled).
+        let mut prev_was_unk = false;
+        for (id, is_unk, start, end) in rev_tokens {
+            if is_unk {
+                if self.byte_fallback {
+                    let sub = &piece[start..end];
+                    let mut all_found = true;
+                    let mut byte_ids = Vec::with_capacity(sub.len());
+                    for &b in sub.as_bytes() {
+                        let hex_tok = format!("<0x{b:02X}>");
+                        if let Some(&bid) = self.vocab.get(&hex_tok) {
+                            byte_ids.push(bid);
+                        } else {
+                            all_found = false;
+                            break;
+                        }
+                    }
+                    if all_found && !byte_ids.is_empty() {
+                        out.extend(byte_ids);
+                        prev_was_unk = false;
+                        continue;
+                    }
+                }
+                if !prev_was_unk {
+                    out.push(id);
+                    prev_was_unk = true;
+                }
+            } else {
+                out.push(id);
+                prev_was_unk = false;
             }
         }
     }
@@ -1193,6 +1472,11 @@ fn parse_pre_tokenizer(val: Option<&Value>, kind: TokenizerKind) -> PreTokenizer
         TokenizerKind::ByteLevelBpe => PreTokenizerMode::ByteLevel {
             add_prefix_space: false,
         },
+        TokenizerKind::Unigram => PreTokenizerMode::Metaspace {
+            replacement: '▁',
+            add_prefix_space: true,
+            whitespace_split: false,
+        },
         TokenizerKind::WordPiece | TokenizerKind::Whitespace => PreTokenizerMode::Whitespace,
     }
 }
@@ -1224,29 +1508,214 @@ fn inspect_pre_tokenizer(val: Option<&Value>) -> Option<PreTokenizerMode> {
             Some(PreTokenizerMode::Metaspace {
                 replacement,
                 add_prefix_space,
+                whitespace_split: false,
             })
         }
         "Whitespace" | "WhitespaceSplit" | "BertPreTokenizer" => Some(PreTokenizerMode::Whitespace),
         "Sequence" => {
             let arr = obj.get("pretokenizers").and_then(Value::as_array)?;
-            // Prefer ByteLevel / Metaspace if present anywhere in the pre-tokenizer sequence.
+            let mut saw_whitespace_split = false;
+            // Prefer ByteLevel / Metaspace if present anywhere in the pre-tokenizer sequence,
+            // preserving preceding `WhitespaceSplit` (standard HF T5 Unigram layout).
             for child in arr {
-                if let Some(
-                    mode @ (PreTokenizerMode::ByteLevel { .. } | PreTokenizerMode::Metaspace { .. }),
-                ) = inspect_pre_tokenizer(Some(child))
-                {
-                    return Some(mode);
+                match inspect_pre_tokenizer(Some(child)) {
+                    Some(PreTokenizerMode::Whitespace) => {
+                        saw_whitespace_split = true;
+                    }
+                    Some(PreTokenizerMode::Metaspace {
+                        replacement,
+                        add_prefix_space,
+                        whitespace_split,
+                    }) => {
+                        return Some(PreTokenizerMode::Metaspace {
+                            replacement,
+                            add_prefix_space,
+                            whitespace_split: whitespace_split || saw_whitespace_split,
+                        });
+                    }
+                    Some(mode @ PreTokenizerMode::ByteLevel { .. }) => {
+                        return Some(mode);
+                    }
+                    None => {}
                 }
             }
-            for child in arr {
-                if let Some(mode) = inspect_pre_tokenizer(Some(child)) {
-                    return Some(mode);
-                }
+            if saw_whitespace_split {
+                return Some(PreTokenizerMode::Whitespace);
             }
             None
         }
         _ => None,
     }
+}
+
+impl PrecompiledNormalizer {
+    fn from_base64(b64: &str) -> Result<Self> {
+        let raw = decode_base64_minimal(b64)?;
+        if raw.len() < 4 {
+            return Err(Error::Config(
+                "Precompiled normalizer `precompiled_charsmap` shorter than 4 bytes".into(),
+            ));
+        }
+        let trie_size = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        if !trie_size.is_multiple_of(4) || 4 + trie_size > raw.len() {
+            return Err(Error::Config(format!(
+                "Precompiled normalizer invalid trie_size={trie_size} for payload len={}",
+                raw.len()
+            )));
+        }
+        let mut trie = Vec::with_capacity(trie_size / 4);
+        for chunk in raw[4..4 + trie_size].chunks_exact(4) {
+            trie.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        let normalized = raw[4 + trie_size..].to_vec();
+        Ok(Self { trie, normalized })
+    }
+
+    /// SentencePiece Darts Double-Array Trie longest-prefix match at `&bytes[..]`.
+    fn longest_prefix_match(&self, bytes: &[u8]) -> Option<(usize, usize)> {
+        if self.trie.is_empty() || bytes.is_empty() {
+            return None;
+        }
+        let mut unit = self.trie[0];
+        let mut node_pos = Self::offset(unit);
+        let mut best: Option<(usize, usize)> = None;
+
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == 0 {
+                break;
+            }
+            node_pos ^= usize::from(b);
+            let Some(&next_unit) = self.trie.get(node_pos) else {
+                break;
+            };
+            unit = next_unit;
+            if Self::label(unit) != u32::from(b) {
+                break;
+            }
+            node_pos ^= Self::offset(unit);
+            if Self::has_leaf(unit)
+                && let Some(&leaf) = self.trie.get(node_pos)
+            {
+                let val = Self::value(leaf);
+                best = Some((i + 1, val));
+            }
+        }
+        best
+    }
+
+    #[inline]
+    fn offset(unit: u32) -> usize {
+        ((unit >> 10) << ((unit & (1 << 9)) >> 6)) as usize
+    }
+
+    #[inline]
+    fn has_leaf(unit: u32) -> bool {
+        ((unit >> 8) & 1) != 0
+    }
+
+    #[inline]
+    fn label(unit: u32) -> u32 {
+        unit & ((1 << 31) | 0xFF)
+    }
+
+    #[inline]
+    fn value(unit: u32) -> usize {
+        (unit & ((1 << 31) - 1)) as usize
+    }
+
+    fn normalize(&self, input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if let Some((match_len, pool_offset)) = self.longest_prefix_match(&bytes[pos..])
+                && match_len > 0
+                && input.is_char_boundary(pos + match_len)
+                && pool_offset < self.normalized.len()
+            {
+                let tail = &self.normalized[pool_offset..];
+                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                if let Ok(repl) = std::str::from_utf8(&tail[..end]) {
+                    out.push_str(repl);
+                    pos += match_len;
+                    continue;
+                }
+            }
+            let ch = input[pos..].chars().next().unwrap_or('\u{FFFD}');
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+        out
+    }
+}
+
+fn parse_precompiled_normalizer(val: Option<&Value>) -> Result<Option<PrecompiledNormalizer>> {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("Precompiled") => {
+            if let Some(b64) = obj.get("precompiled_charsmap").and_then(Value::as_str)
+                && !b64.is_empty()
+            {
+                return Ok(Some(PrecompiledNormalizer::from_base64(b64)?));
+            }
+            Ok(None)
+        }
+        Some("Sequence") => {
+            if let Some(arr) = obj.get("normalizers").and_then(Value::as_array) {
+                for child in arr {
+                    if let Some(norm) = parse_precompiled_normalizer(Some(child))? {
+                        return Ok(Some(norm));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn decode_base64_minimal(input: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut buf = [0u8; 4];
+    let mut count = 0usize;
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                pad += 1;
+                0
+            }
+            _ => {
+                return Err(Error::Config(format!(
+                    "invalid base64 byte 0x{b:02X} in precompiled_charsmap"
+                )));
+            }
+        };
+        buf[count] = val;
+        count += 1;
+        if count == 4 {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            if pad < 2 {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+            }
+            if pad < 1 {
+                out.push((buf[2] << 6) | buf[3]);
+            }
+            count = 0;
+            pad = 0;
+        }
+    }
+    Ok(out)
 }
 
 fn discover_special_tokens(
@@ -1280,11 +1749,21 @@ fn discover_special_tokens(
         }
     }
 
-    // 3. Model `unk_token`.
+    // 3. Model `unk_token` or Unigram integer `unk_id`.
     if let Some(unk_tok) = model.get("unk_token").and_then(Value::as_str)
         && let Some(&id) = vocab.get(unk_tok)
     {
         special.unk = Some((unk_tok.to_owned(), id));
+    } else if let Some(unk_id) = model
+        .get("unk_id")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        let tok = id_to_token
+            .get(&unk_id)
+            .cloned()
+            .unwrap_or_else(|| "<unk>".to_owned());
+        special.unk = Some((tok, unk_id));
     }
 
     // 4. Fallback well-known special token names across CLIP, GPT-2, Qwen, Mistral, BERT.
@@ -1716,5 +2195,142 @@ mod tests {
         );
         assert_eq!(ws_enc.input_ids, vec![1, 4, 5, 3, 2, 0]);
         assert_eq!(ws_enc.attention_mask, vec![1, 1, 1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn unigram_viterbi_metaspace_unk_fusion_and_t5_anima_parity() {
+        // 1. Self-contained synthetic T5-style Unigram tokenizer.
+        let unigram_json = json!({
+            "version": "1.0",
+            "added_tokens": [
+                { "id": 0, "content": "<pad>", "special": true },
+                { "id": 1, "content": "</s>", "special": true },
+                { "id": 2, "content": "<unk>", "special": true }
+            ],
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    { "type": "WhitespaceSplit" },
+                    { "type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true }
+                ]
+            },
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "SpecialToken": { "id": "</s>", "type_id": 0 } }
+                ],
+                "special_tokens": {
+                    "</s>": { "id": "</s>", "ids": [1], "tokens": ["</s>"] }
+                }
+            },
+            "model": {
+                "type": "Unigram",
+                "unk_id": 2,
+                "byte_fallback": false,
+                "vocab": [
+                    ["<pad>", 0.0],
+                    ["</s>", 0.0],
+                    ["<unk>", 0.0],
+                    ["▁", -2.0],
+                    ["a", -4.0],
+                    ["▁cat", -5.0],
+                    ["▁c", -6.0],
+                    ["at", -6.0],
+                    [",", -3.5]
+                ]
+            }
+        });
+
+        let tok = Tokenizer::from_json_str(&unigram_json.to_string()).unwrap();
+        assert_eq!(tok.kind(), TokenizerKind::Unigram);
+        assert_eq!(tok.special_tokens().eos, Some(("</s>".into(), 1)));
+        assert_eq!(tok.special_tokens().unk, Some(("<unk>".into(), 2)));
+        assert_eq!(tok.special_tokens().pad, Some(("<pad>".into(), 0)));
+
+        // Empty / whitespace-only -> just `</s>` (id=1).
+        let empty = tok.encode_with_options("", EncodeOptions::t5_512());
+        assert_eq!(empty.input_ids, vec![1]);
+        assert_eq!(empty.attention_mask, vec![1]);
+        let spaces = tok.encode_with_options("   \t\n ", EncodeOptions::t5_512());
+        assert_eq!(spaces.input_ids, vec![1]);
+
+        // Viterbi picks `"▁cat"` (-5.0) over `"▁c"+"at"` (-12.0), and `"▁"+"a"` (-6.0).
+        let enc = tok.encode_with_options("a cat,", EncodeOptions::t5_512());
+        assert_eq!(enc.input_ids, vec![3, 4, 5, 8, 1]);
+        assert_eq!(tok.decode(&enc.input_ids, true), "a cat,");
+
+        // Consecutive unknown characters fuse into a single `<unk>` (id=2).
+        let unk = tok.encode_with_options("日本語", EncodeOptions::t5_512());
+        assert_eq!(unk.input_ids, vec![3, 2, 1]);
+
+        // Regression: >20-byte continuous non-ASCII CJK/emoji string without spaces must NEVER
+        // panic when `i + max_piece_bytes` lands mid-codepoint (UTF-8 char-boundary safety).
+        let long_cjk = "美しいアニメの少女🌸✨美しいアニメの少女🌸✨";
+        assert!(long_cjk.len() > 20);
+        let long_unk = tok.encode_with_options(long_cjk, EncodeOptions::t5_512());
+        assert_eq!(long_unk.input_ids, vec![3, 2, 1]);
+
+        // 2. Exact golden parity against the real Anima `t5_tokenizer/tokenizer.json` fixture.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../e2e/cpu/tiny/assets/anima/t5_tokenizer/tokenizer.json");
+        if fixture.is_file() {
+            let t5 = Tokenizer::from_file(&fixture).unwrap();
+            assert_eq!(t5.kind(), TokenizerKind::Unigram);
+            assert_eq!(t5.special_tokens().eos, Some(("</s>".into(), 1)));
+            assert_eq!(t5.special_tokens().unk, Some(("<unk>".into(), 2)));
+
+            let golden: &[(&str, &[u32])] = &[
+                ("", &[1]),
+                ("   ", &[1]),
+                ("a cat", &[3, 9, 1712, 1]),
+                (
+                    "1girl, solo, masterpiece, best quality, looking at viewer",
+                    &[209, 18722, 6, 6729, 6, 20975, 6, 200, 463, 6, 479, 44, 17831, 1],
+                ),
+                (
+                    "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, chromatic aberration",
+                    &[
+                        6025, 463, 6, 731, 463, 6, 2604, 834, 4347, 2604, 834, 4482, 2604, 834,
+                        6355, 2377, 564, 6, 16810, 651, 6, 3, 354, 855, 122, 768, 23, 8717, 7, 6,
+                        3, 25620, 447, 862, 2661, 1,
+                    ],
+                ),
+                (
+                    "Hello,   world!\nNew\tline.",
+                    &[8774, 6, 296, 55, 368, 689, 5, 1],
+                ),
+                (
+                    " café naïve 日本語 🌸 ",
+                    &[11949, 3, 29, 9, 2, 162, 3, 2, 3, 2, 1],
+                ),
+                (
+                    "score_7_up, rating:safe, (blue eyes:1.2)",
+                    &[2604, 834, 940, 834, 413, 6, 5773, 10, 15233, 6, 41, 7060, 15, 2053, 10, 10917, 61, 1],
+                ),
+                // SentencePiece Precompiled NFKC normalizer cases:
+                ("\u{FF21}\u{FF22}\u{FF23}\u{FF11}\u{FF12}\u{FF13}", &[14213, 14574, 1]),
+                ("e\u{0301}", &[3, 154, 1]),
+                ("\u{FB01}le", &[1042, 1]),
+                ("a\u{00A0}b", &[3, 9, 3, 115, 1]),
+                ("  hello   world  ", &[21820, 296, 1]),
+                ("foo\t\nbar", &[5575, 32, 1207, 1]),
+                // >20-byte non-ASCII CJK/emoji strings without spaces (UTF-8 boundary regression).
+                ("美しいアニメの少女🌸✨美しいアニメの少女", &[3, 2, 1]),
+            ];
+            for &(prompt, expected) in golden {
+                let got = t5.encode_with_options(prompt, EncodeOptions::t5_512());
+                assert_eq!(
+                    got.input_ids.as_slice(),
+                    expected,
+                    "T5 Unigram mismatch for prompt {prompt:?}"
+                );
+            }
+            // Also exercise mixed multi-byte accented + CJK + emoji > 20 bytes without spaces.
+            let mixed_long = "café美しいアニメの少女naïve🌸✨美しいアニメの少女";
+            assert!(mixed_long.len() > 40);
+            let mixed_enc = t5.encode_with_options(mixed_long, EncodeOptions::t5_512());
+            assert_eq!(mixed_enc.input_ids.last().copied(), Some(1));
+        }
     }
 }

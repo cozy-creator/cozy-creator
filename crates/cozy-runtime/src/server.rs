@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, Store};
 
+use crate::anima_app::AnimaRequestExtras;
 use crate::birefnet_app::{
     BiRefNetRequest, run_birefnet_synthetic_pipeline, write_birefnet_spool_outputs,
 };
@@ -284,6 +285,7 @@ struct PreparedCall {
     krea2_extras: Krea2RequestExtras,
     moss_image_extras: MossImageRequestExtras,
     fibo2_extras: Fibo2RequestExtras,
+    anima_extras: AnimaRequestExtras,
     relayvsr: Option<RelayVsrRequest>,
     upscale_dat2: Option<UpscaleDat2Request>,
     birefnet: Option<BiRefNetRequest>,
@@ -977,6 +979,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -1048,6 +1051,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -1117,6 +1121,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -1186,6 +1191,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -1257,6 +1263,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -1314,6 +1321,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
                     relayvsr: Some(rvsr_req),
                     upscale_dat2: None,
                     birefnet: None,
@@ -1367,6 +1375,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: Some(dat2_req),
                     birefnet: None,
@@ -1420,6 +1429,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: Some(biref_req),
@@ -1504,6 +1514,18 @@ impl ExecutorSession {
         } else {
             Fibo2RequestExtras::default()
         };
+        let anima_extras = if family == ModelFamily::Anima {
+            match AnimaRequestExtras::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(ex) => ex,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            }
+        } else {
+            AnimaRequestExtras::default()
+        };
         let precomputed_hidden_states = match family {
             ModelFamily::Flux2 => flux2_extras.hidden_states_path.clone(),
             ModelFamily::QwenImage2 => qwen_image_2_extras.hidden_states_path.clone(),
@@ -1511,6 +1533,7 @@ impl ExecutorSession {
             ModelFamily::Krea2 => krea2_extras.hidden_states_path.clone(),
             ModelFamily::MossImage => moss_image_extras.hidden_states_path.clone(),
             ModelFamily::Fibo2 => fibo2_extras.hidden_states_path.clone(),
+            ModelFamily::Anima => anima_extras.hidden_states_path.clone(),
             _ => None,
         };
 
@@ -1682,6 +1705,36 @@ impl ExecutorSession {
                 Value::from(fibo2_extras.prompt_upsampling),
             );
         }
+        if family == ModelFamily::Anima {
+            features.insert(
+                "output_format".into(),
+                Value::from(anima_extras.output_format.as_str()),
+            );
+            features.insert(
+                "cfg_interval_start".into(),
+                Value::from(anima_extras.cfg_interval_start),
+            );
+            features.insert(
+                "cfg_interval_stop".into(),
+                Value::from(anima_extras.cfg_interval_stop),
+            );
+            if anima_extras.first_block_cache > 0.0 {
+                features.insert(
+                    "first_block_cache".into(),
+                    Value::from(anima_extras.first_block_cache),
+                );
+            }
+            if anima_extras.image.is_some() {
+                features.insert("img2img".into(), Value::from(true));
+                features.insert("strength".into(), Value::from(anima_extras.strength));
+            }
+            if anima_extras.mask_image.is_some() || anima_extras.inpaint_control.is_some() {
+                features.insert("inpaint".into(), Value::from(true));
+            }
+            if !anima_extras.loras.is_empty() {
+                features.insert("lora_count".into(), Value::from(anima_extras.loras.len()));
+            }
+        }
         self.prepared.insert(
             prep.request_id.clone(),
             PreparedCall {
@@ -1701,6 +1754,7 @@ impl ExecutorSession {
                 krea2_extras,
                 moss_image_extras,
                 fibo2_extras,
+                anima_extras,
                 relayvsr: None,
                 upscale_dat2: None,
                 birefnet: None,
@@ -2304,6 +2358,7 @@ impl ExecutorSession {
             mut krea2_extras,
             mut moss_image_extras,
             mut fibo2_extras,
+            mut anima_extras,
             mut h3_image_req,
             mut ph3_image_req,
             precomputed_hidden_states,
@@ -2321,6 +2376,7 @@ impl ExecutorSession {
                 p.krea2_extras,
                 p.moss_image_extras,
                 p.fibo2_extras,
+                p.anima_extras,
                 p.minimax_h3_image,
                 p.p_h3_image,
                 p.precomputed_hidden_states,
@@ -2360,6 +2416,7 @@ impl ExecutorSession {
                         Krea2RequestExtras::default(),
                         MossImageRequestExtras::default(),
                         Fibo2RequestExtras::default(),
+                        AnimaRequestExtras::default(),
                         Some(img_req),
                         None,
                         None,
@@ -2403,6 +2460,7 @@ impl ExecutorSession {
                         Krea2RequestExtras::default(),
                         MossImageRequestExtras::default(),
                         Fibo2RequestExtras::default(),
+                        AnimaRequestExtras::default(),
                         None,
                         Some(ph3_req),
                         None,
@@ -2441,6 +2499,7 @@ impl ExecutorSession {
                         Krea2RequestExtras::default(),
                         MossImageRequestExtras::default(),
                         Fibo2RequestExtras::default(),
+                        AnimaRequestExtras::default(),
                         None,
                         None,
                         None,
@@ -2456,6 +2515,7 @@ impl ExecutorSession {
         krea2_extras.resolve_inputs(&input_paths);
         moss_image_extras.resolve_inputs(&input_paths);
         fibo2_extras.resolve_inputs(&input_paths);
+        anima_extras.resolve_inputs(&input_paths);
         if let Some(ref mut r) = h3_image_req {
             r.resolve_inputs(&input_paths);
         }
@@ -2516,6 +2576,7 @@ impl ExecutorSession {
                 &krea2_extras,
                 &moss_image_extras,
                 &fibo2_extras,
+                &anima_extras,
                 h3_image_req.as_ref(),
                 ph3_image_req.as_ref(),
                 &llm_client_cfg,
@@ -2552,6 +2613,7 @@ impl ExecutorSession {
             ModelFamily::Krea2 => krea2_extras.output_format,
             ModelFamily::MossImage => moss_image_extras.output_format,
             ModelFamily::Fibo2 => fibo2_extras.output_format,
+            ModelFamily::Anima => anima_extras.output_format,
             ModelFamily::MinimaxH3Image => h3_image_req
                 .as_ref()
                 .map_or(ImageFormat::Png, |r| r.output_format),
@@ -2658,6 +2720,7 @@ fn llm_construction_name(family: ModelFamily, snapshot: &Path) -> String {
         ModelFamily::Krea2 => "krea2-text",
         ModelFamily::MossImage => "moss-text",
         ModelFamily::Fibo2 => "fibo2-text",
+        ModelFamily::Anima => "anima-text",
         ModelFamily::Ltx25 => "ltx25-text",
         _ => "text",
     };
@@ -2692,6 +2755,7 @@ fn resolve_llm_client_config(
             | ModelFamily::Krea2
             | ModelFamily::MossImage
             | ModelFamily::Fibo2
+            | ModelFamily::Anima
             | ModelFamily::Ltx25
     ) && let Some((snapshot, store, component)) = text_encoder_binding
     {
@@ -3507,6 +3571,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     _krea2_extras: &Krea2RequestExtras,
     _moss_image_extras: &MossImageRequestExtras,
     _fibo2_extras: &Fibo2RequestExtras,
+    _anima_extras: &AnimaRequestExtras,
     _h3_image_req: Option<&MinimaxH3ImageRequest>,
     _ph3_image_req: Option<&PH3ImageRequest>,
     _llm_cfg: &LlmClientConfig,
@@ -3540,6 +3605,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     krea2_extras: &Krea2RequestExtras,
     moss_image_extras: &MossImageRequestExtras,
     fibo2_extras: &Fibo2RequestExtras,
+    anima_extras: &AnimaRequestExtras,
     h3_image_req: Option<&MinimaxH3ImageRequest>,
     ph3_image_req: Option<&PH3ImageRequest>,
     llm_cfg: &LlmClientConfig,
@@ -3839,6 +3905,52 @@ fn run_gpu_pipeline<W: Write + Send>(
                     llm_cfg,
                     loaded.upsampler_binding.as_ref(),
                     loaded.edit_upsampler_binding.as_ref(),
+                    llm_cache,
+                    cancel_flag,
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
+        ModelFamily::Anima => {
+            let conditioner_checkpoint = loaded
+                .slots
+                .values()
+                .find(|s| {
+                    s.checkpoint
+                        .header()
+                        .component(anima::ANIMA_CONDITIONER_COMPONENT)
+                        .is_some()
+                })
+                .map(|s| Arc::clone(&s.checkpoint));
+            let lora_sources = crate::anima_app::extract_anima_lora_sources(
+                &loaded.primary_checkpoint,
+                loaded
+                    .slots
+                    .iter()
+                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+                &anima_extras.loras,
+            )
+            .map_err(map_strassen_invoke_err)?;
+            let (images, cancelled, peak_vram_bytes) =
+                crate::anima_app::run_anima_real_gpu_pipeline(
+                    &invoke.request_id,
+                    Arc::clone(&loaded.primary_checkpoint),
+                    loaded.vae_checkpoint.clone(),
+                    conditioner_checkpoint,
+                    loaded.tokenizer_2.as_ref(),
+                    &lora_sources,
+                    &loaded.warm_runner,
+                    device_ordinal,
+                    vram_budget_bytes,
+                    &sidecar_path,
+                    params,
+                    anima_extras,
+                    llm_cfg,
                     llm_cache,
                     cancel_flag,
                     writer,
@@ -4219,20 +4331,24 @@ fn parse_generation_params(
     };
 
     let prompt = match obj.get("prompt").or_else(|| {
-        (family == ModelFamily::Fibo2)
+        matches!(family, ModelFamily::Fibo2 | ModelFamily::Anima)
             .then(|| obj.get("instructions"))
             .flatten()
     }) {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Object(map)) if family == ModelFamily::Fibo2 => map
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        Some(Value::Object(map)) if matches!(family, ModelFamily::Fibo2 | ModelFamily::Anima) => {
+            map.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        }
         Some(_) => return Err("`prompt` must be a string".into()),
     };
     let negative_prompt = match obj.get("negative_prompt") {
+        None | Some(Value::Null) if family == ModelFamily::Anima => {
+            anima::ANIMA_CARD_NEGATIVE.to_owned()
+        }
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
         Some(_) => return Err("`negative_prompt` must be a string".into()),
@@ -4262,6 +4378,12 @@ fn parse_generation_params(
         };
         let area = (mp * 1_048_576.0).round() as u32;
         fibo_2::BriaFibo2ImageProcessor::default().get_image_size(aspect, area)
+    } else if family == ModelFamily::Anima {
+        let mp = obj.get("megapixels").and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        });
+        crate::anima_app::resolve_anima_size(aspect_ratio.as_deref(), mp)?
     } else {
         match aspect_ratio.as_deref() {
             Some(ar) => resolve_aspect_ratio(ar)?,
@@ -4291,6 +4413,7 @@ fn parse_generation_params(
         ModelFamily::Krea2 => krea_2::KREA2_PIXEL_STRIDE,
         ModelFamily::MossImage => moss_image::MOSS_PATCH_PX,
         ModelFamily::Fibo2 => fibo_2::FIBO2_PIXEL_STRIDE,
+        ModelFamily::Anima => anima::ANIMA_PATCH_PX,
         _ => flux_2::FLUX2_PATCH_PX,
     };
     let max_side = match family {
@@ -4321,6 +4444,7 @@ fn parse_generation_params(
             ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, true),
             ModelFamily::MossImage => MossImageRequestExtras::default_steps(),
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, true),
+            ModelFamily::Anima => AnimaRequestExtras::default_steps(),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ if variant.contains("klein") => 4,
             _ => 8,
@@ -4333,6 +4457,7 @@ fn parse_generation_params(
             ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, false),
             ModelFamily::MossImage => MossImageRequestExtras::default_steps(),
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, false),
+            ModelFamily::Anima => AnimaRequestExtras::default_steps(),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ => 28,
         }
@@ -4360,6 +4485,7 @@ fn parse_generation_params(
         ModelFamily::Krea2 => Krea2RequestExtras::default_guidance(variant, turbo),
         ModelFamily::MossImage => MossImageRequestExtras::default_guidance(),
         ModelFamily::Fibo2 => Fibo2RequestExtras::default_guidance(variant, turbo),
+        ModelFamily::Anima => AnimaRequestExtras::default_guidance(),
         ModelFamily::PH3Image => 1.0,
         _ => 4.0,
     };
@@ -4732,13 +4858,15 @@ fn load_second_tokenizer_from_checkpoint(
     checkpoint: &Checkpoint,
     binding: &executor_api::Binding,
 ) -> Option<Tokenizer> {
-    if let Some(comp) = checkpoint.header().component("tokenizer_2") {
-        for asset_name in comp.assets.keys() {
-            if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
-                && let Ok(bytes) = checkpoint.asset(&comp.name, asset_name)
-                && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
-            {
-                return Some(tok);
+    for comp_name in ["tokenizer_2", "t5_tokenizer"] {
+        if let Some(comp) = checkpoint.header().component(comp_name) {
+            for asset_name in comp.assets.keys() {
+                if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
+                    && let Ok(bytes) = checkpoint.asset(&comp.name, asset_name)
+                    && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
+                {
+                    return Some(tok);
+                }
             }
         }
     }
@@ -4749,11 +4877,13 @@ fn load_second_tokenizer_from_checkpoint(
         snap_path.parent()
     };
     if let Some(dir) = base_dir {
-        let candidate = dir.join("tokenizer_2/tokenizer.json");
-        if candidate.is_file()
-            && let Ok(tok) = Tokenizer::from_file(&candidate)
-        {
-            return Some(tok);
+        for rel in ["tokenizer_2/tokenizer.json", "t5_tokenizer/tokenizer.json"] {
+            let candidate = dir.join(rel);
+            if candidate.is_file()
+                && let Ok(tok) = Tokenizer::from_file(&candidate)
+            {
+                return Some(tok);
+            }
         }
     }
     None
@@ -7245,6 +7375,7 @@ mod tests {
             (ModelFamily::Krea2, "krea2-text-abcdef012345"),
             (ModelFamily::MossImage, "moss-text-abcdef012345"),
             (ModelFamily::Fibo2, "fibo2-text-abcdef012345"),
+            (ModelFamily::Anima, "anima-text-abcdef012345"),
         ] {
             let cfg = resolve_llm_client_config(
                 &LlmClientConfig::default(),

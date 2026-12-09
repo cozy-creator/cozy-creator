@@ -25,6 +25,7 @@ default = []
 cuda = [
     "strassen/cuda",
     "strassen-components/cuda",
+    "anima/cuda",
     "birefnet/cuda",
     "fibo-2/cuda",
     "flux-2/cuda",
@@ -40,6 +41,7 @@ cuda = [
 ]
 
 [dependencies]
+anima = { path = "../models/anima" }
 birefnet = { path = "../models/birefnet" }
 clap.workspace = true
 platform = { workspace = true, features = ["seams-core"] }

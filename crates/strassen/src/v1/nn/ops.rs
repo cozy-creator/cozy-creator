@@ -60,6 +60,13 @@ pub fn silu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     Ok(out)
 }
 
+/// Elementwise exact `GELU(approximate="none")` (`0.5 * x * (1 + erf(x / sqrt(2)))`).
+///
+/// Works identically on CPU and CUDA for both `DType::Bf16` and `DType::F32` via [`UnaryOp::GeluErf`].
+pub fn gelu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+    unary(ctx, x, UnaryOp::GeluErf)
+}
+
 /// Elementwise approximate GeLU (tanh approximation):
 /// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
 pub fn gelu_tanh(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {

@@ -261,6 +261,7 @@ pub(crate) enum WarmRunner {
     RelayVsr(Box<crate::relayvsr_app::WarmRelayVsrRunner>),
     BiRefNet(Box<crate::birefnet_app::WarmBiRefNetRunner>),
     UpscaleDat2(Box<crate::upscale_dat2_app::WarmUpscaleDat2Runner>),
+    Anima(Box<crate::anima_app::WarmAnimaRunner>),
 }
 
 /// Type alias for the warm runner cache slot carried on `LoadedConstruction`.

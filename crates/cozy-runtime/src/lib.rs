@@ -14,6 +14,7 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod anima_app;
 pub mod birefnet_app;
 pub mod dispatch;
 pub mod fibo2_app;

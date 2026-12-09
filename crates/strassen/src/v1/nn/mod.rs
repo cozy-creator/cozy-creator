@@ -35,7 +35,7 @@ pub use ops::{
     GateMode, UnaryOp, adaptive_avg_pool2d_1x1, add_in_place, affine_modulate, aim_gate_fuse_f32,
     batch_norm_eval_nchw, bmm_nt_f32, broadcast_channel_add_in_place, cat, causal_pad3d, cfg_blend,
     clamp_in_place, contiguous, copy_into, deform_conv2d_cuda_if_supported, euler_step_in_place,
-    gate_residual_in_place, gate_residual_in_place_with_mode, geglu, gelu_tanh,
+    gate_residual_in_place, gate_residual_in_place_with_mode, geglu, gelu, gelu_tanh,
     interpolate_2d_bicubic, interpolate_2d_bilinear, kaiser_sinc_resample1d, l2_normalize_rows_f32,
     mul, mul_spatial_gate_nchw, pad_1d_replicate, pixel_shuffle_2d, pixel_unshuffle_2d,
     row_softmax_in_place, scale_in_place, scale_softmax_rows_in_place_f32, sigmoid_mul, silu, situ,
