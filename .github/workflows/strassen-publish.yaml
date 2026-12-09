@@ -7,6 +7,7 @@ name: strassen-publish
 #   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0                                   # dry-run (artifacts only)
 #   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0 -f tag=strassen-rc-0.29.0         # rolling Strassen RC prerelease
 #   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref strassen-v0.29.0 -f tag=strassen-v0.29.0    # versioned candidate prerelease
+#   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0 -f tag=strassen-v0.29.5 -f reuse_sidecars_from=strassen-v0.29.4  # Rust-only fast release reusing verified sidecars
 #   git tag strassen-v0.29.0 && git push origin strassen-v0.29.0                                                         # candidate prerelease
 #
 # Releases created here use the isolated `strassen-v*` / `strassen-rc-*` tag namespace (matching
@@ -40,6 +41,16 @@ on:
         required: false
         default: '80,86,89,90,100,120'
         type: string
+      reuse_sidecars_from:
+        description: "Optional existing strassen-* release tag to reuse verified CUDA sidecars from (e.g. strassen-v0.29.4)"
+        required: false
+        default: ''
+        type: string
+      allow_csrc_drift:
+        description: "Escape hatch: allow reusing CUDA sidecars even if crates/strassen/csrc/ or sidecar build scripts changed since reuse_sidecars_from"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: strassen-publish-${{ github.ref }}
@@ -58,6 +69,7 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       sm_arches: ${{ steps.resolve.outputs.sm_arches }}
       sm_arches_slug: ${{ steps.resolve.outputs.sm_arches_slug }}
+      reuse_sidecars_from: ${{ steps.resolve.outputs.reuse_sidecars_from }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -85,14 +97,19 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_SM_ARCHES: ${{ inputs.sm_arches }}
+          INPUT_REUSE_SIDECARS_FROM: ${{ inputs.reuse_sidecars_from }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "push" ]; then
             tag="$REF_NAME"
-          elif [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "dry-run" ]; then
-            tag="$INPUT_TAG"
+            reuse_sidecars_from=""
           else
-            tag=""
+            if [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "dry-run" ]; then
+              tag="$INPUT_TAG"
+            else
+              tag=""
+            fi
+            reuse_sidecars_from="$INPUT_REUSE_SIDECARS_FROM"
           fi
           publishing="false"
           if [ -n "$tag" ]; then
@@ -104,6 +121,12 @@ jobs:
                 ;;
             esac
             publishing="true"
+          fi
+          if [ -n "$reuse_sidecars_from" ]; then
+            if [[ ! "$reuse_sidecars_from" =~ ^strassen-(v|rc-)[0-9A-Za-z._-]+$ ]] || [[ "$reuse_sidecars_from" == *..* ]]; then
+              echo "::error::reuse_sidecars_from '$reuse_sidecars_from' must match ^strassen-(v|rc-)[0-9A-Za-z._-]+$"
+              exit 1
+            fi
           fi
           ws_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           sha8="${GITHUB_SHA:0:8}"
@@ -122,9 +145,62 @@ jobs:
             echo "version=$version"
             echo "sm_arches=$arches"
             echo "sm_arches_slug=$sm_arches_slug"
+            echo "reuse_sidecars_from=$reuse_sidecars_from"
           } >> "$GITHUB_OUTPUT"
-          echo "Strassen build plan: version=$version publishing=$publishing tag=${tag:-<dry-run>} linux_sms=$arches" \
+          echo "Strassen build plan: version=$version publishing=$publishing tag=${tag:-<dry-run>} linux_sms=$arches reuse_sidecars_from=${reuse_sidecars_from:-<none>}" \
             | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate reuse_sidecars_from release and C-ABI drift
+        if: ${{ steps.resolve.outputs.reuse_sidecars_from != '' }}
+        env:
+          REUSE_TAG: ${{ steps.resolve.outputs.reuse_sidecars_from }}
+          ALLOW_CSRC_DRIFT: ${{ inputs.allow_csrc_drift }}
+          SM_ARCHES: ${{ steps.resolve.outputs.sm_arches }}
+        run: |
+          set -euo pipefail
+          assets_json="$(gh release view "$REUSE_TAG" -R "$GITHUB_REPOSITORY" --json assets)" || {
+            echo "::error::reuse_sidecars_from release '$REUSE_TAG' not found in $GITHUB_REPOSITORY"
+            exit 1
+          }
+          expected_assets=(
+            STRASSEN-SHA256SUMS
+            STRASSEN-SHA256SUMS.sigstore.jsonl
+            strassen-sidecars-x86_64-unknown-linux-gnu.tar.gz
+            strassen-sidecars-aarch64-unknown-linux-gnu.tar.gz
+            strassen-sidecars-x86_64-pc-windows-msvc.zip
+            strassen_kernels_sm86-windows-x86_64.dll
+            strassen_kernels_sm89-windows-x86_64.dll
+            strassen_kernels_sm120-windows-x86_64.dll
+          )
+          for sm in ${SM_ARCHES//,/ }; do
+            expected_assets+=(
+              "libstrassen_kernels_sm${sm}-linux-x86_64.so"
+              "libstrassen_kernels_sm${sm}-linux-aarch64.so"
+            )
+          done
+          for req in "${expected_assets[@]}"; do
+            if ! printf '%s\n' "$assets_json" | jq -e --arg name "$req" '.assets | any(.name == $name)' >/dev/null; then
+              echo "::error::release '$REUSE_TAG' is missing required asset '$req' (sm_arches=$SM_ARCHES)"
+              exit 1
+            fi
+          done
+
+          git fetch --no-tags --depth=1 origin "+refs/tags/$REUSE_TAG:refs/tags/$REUSE_TAG"
+          drift="$(git diff --name-only "$REUSE_TAG"..HEAD -- \
+            crates/strassen/csrc/ \
+            crates/strassen/scripts/build_sidecar.sh \
+            crates/strassen/scripts/build_sidecar.ps1)"
+          if [ -n "$drift" ]; then
+            echo "Sidecar C/CUDA sources or build scripts changed since $REUSE_TAG:"
+            printf '%s\n' "$drift" | sed 's/^/  /'
+            if [ "${ALLOW_CSRC_DRIFT:-false}" != "true" ]; then
+              echo "::error::Sidecar sources or build scripts changed since '$REUSE_TAG'. Run a full sidecar build (omit reuse_sidecars_from), or set allow_csrc_drift=true only if C-ABI compatibility is verified."
+              exit 1
+            fi
+            echo "::warning::Reusing sidecars from '$REUSE_TAG' despite sidecar source drift because allow_csrc_drift=true."
+          else
+            echo "Verified zero sidecar C/CUDA or build script changes since $REUSE_TAG."
+          fi
 
   build-llama-linux:
     name: llama (linux-x86_64)
@@ -685,6 +761,7 @@ jobs:
   build-sidecars-linux:
     name: sidecars (${{ matrix.name }})
     needs: [plan]
+    if: ${{ needs.plan.outputs.reuse_sidecars_from == '' }}
     runs-on: ${{ matrix.runner }}
     container:
       image: nvidia/cuda:13.2.0-devel-ubuntu24.04
@@ -819,6 +896,7 @@ jobs:
   build-sidecars-windows:
     name: sidecars (windows-x86_64)
     needs: [plan]
+    if: ${{ needs.plan.outputs.reuse_sidecars_from == '' }}
     runs-on: windows-2025
     timeout-minutes: 90
     permissions:
@@ -989,9 +1067,97 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  reuse-sidecars:
+    name: sidecars (reuse)
+    needs: [plan]
+    if: ${{ needs.plan.outputs.reuse_sidecars_from != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REUSE_TAG: ${{ needs.plan.outputs.reuse_sidecars_from }}
+      SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
+    steps:
+      - name: Download and verify reused CUDA sidecars
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_sidecars=(
+            strassen-sidecars-x86_64-unknown-linux-gnu.tar.gz
+            strassen-sidecars-aarch64-unknown-linux-gnu.tar.gz
+            strassen-sidecars-x86_64-pc-windows-msvc.zip
+            strassen_kernels_sm86-windows-x86_64.dll
+            strassen_kernels_sm89-windows-x86_64.dll
+            strassen_kernels_sm120-windows-x86_64.dll
+          )
+          for sm in ${SM_ARCHES//,/ }; do
+            expected_sidecars+=(
+              "libstrassen_kernels_sm${sm}-linux-x86_64.so"
+              "libstrassen_kernels_sm${sm}-linux-aarch64.so"
+            )
+          done
+
+          rm -rf reused dist
+          mkdir -p reused dist
+
+          dl_args=(
+            -p STRASSEN-SHA256SUMS
+            -p STRASSEN-SHA256SUMS.sigstore.jsonl
+          )
+          for f in "${expected_sidecars[@]}"; do
+            dl_args+=(-p "$f")
+          done
+          gh release download "$REUSE_TAG" -R "$GITHUB_REPOSITORY" -D reused "${dl_args[@]}"
+
+          # Verify cryptographic Sigstore attestation of STRASSEN-SHA256SUMS from this repo's strassen-publish workflow.
+          gh attestation verify reused/STRASSEN-SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --bundle reused/STRASSEN-SHA256SUMS.sigstore.jsonl \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/strassen-publish.yaml"
+
+          # Strictly verify every expected sidecar file is present, listed in STRASSEN-SHA256SUMS, and matches its digest.
+          : > reused/SIDECAR-SHA256SUMS
+          for f in "${expected_sidecars[@]}"; do
+            [ -f "reused/$f" ] || { echo "::error::missing downloaded sidecar '$f' from $REUSE_TAG"; exit 1; }
+            line="$(awk -v name="$f" '$2 == name { print }' reused/STRASSEN-SHA256SUMS)"
+            if [ -z "$line" ] || [ "$(printf '%s\n' "$line" | wc -l)" -ne 1 ]; then
+              echo "::error::expected exactly one checksum entry for '$f' in $REUSE_TAG STRASSEN-SHA256SUMS"
+              exit 1
+            fi
+            printf '%s\n' "$line" >> reused/SIDECAR-SHA256SUMS
+          done
+          (cd reused && sha256sum --check --strict SIDECAR-SHA256SUMS)
+
+          # Stage verified sidecars and emit per-asset .sha256 files matching publish's artifact contract.
+          for f in "${expected_sidecars[@]}"; do
+            cp "reused/$f" "dist/$f"
+            (cd dist && sha256sum "$f" > "$f.sha256")
+          done
+          echo "Reused and verified ${#expected_sidecars[@]} CUDA sidecar assets from $REUSE_TAG (Sigstore attestation + SHA-256 verified)." \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reused sidecar artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-sidecars-reused
+          path: |
+            dist/strassen-sidecars-*.tar.gz
+            dist/strassen-sidecars-*.tar.gz.sha256
+            dist/strassen-sidecars-*.zip
+            dist/strassen-sidecars-*.zip.sha256
+            dist/libstrassen_kernels_sm*.so
+            dist/libstrassen_kernels_sm*.so.sha256
+            dist/strassen_kernels_sm*.dll
+            dist/strassen_kernels_sm*.dll.sha256
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: checksums & release
-    needs: [plan, build-native, build-sidecars-linux, build-sidecars-windows]
+    needs: [plan, build-native, build-sidecars-linux, build-sidecars-windows, reuse-sidecars]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-native.result == 'success' && ((needs.build-sidecars-linux.result == 'success' && needs.build-sidecars-windows.result == 'success' && needs.reuse-sidecars.result == 'skipped') || (needs.reuse-sidecars.result == 'success' && needs.build-sidecars-linux.result == 'skipped' && needs.build-sidecars-windows.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -1003,6 +1169,7 @@ jobs:
       TAG: ${{ needs.plan.outputs.tag }}
       PUBLISHING: ${{ needs.plan.outputs.publishing }}
       VERSION: ${{ needs.plan.outputs.version }}
+      REUSE_TAG: ${{ needs.plan.outputs.reuse_sidecars_from }}
     steps:
       - name: Download all Strassen build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -1064,12 +1231,16 @@ jobs:
           set -euo pipefail
           cd release-assets
           if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            notes="Native zero-Python Rust Strassen runtime (cozy-runtime, cozy-llm, libvarena) and per-SM CUDA sidecars built from $GITHUB_SHA (xs-235)."
+            if [ -n "${REUSE_TAG:-}" ]; then
+              notes="$notes CUDA sidecars reused (Sigstore + SHA-256 verified) from $REUSE_TAG."
+            fi
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --prerelease \
               --latest=false \
               --title "Strassen Native Runtime $TAG (candidate)" \
-              --notes "Native zero-Python Rust Strassen runtime (cozy-runtime, cozy-llm, libvarena) and per-SM CUDA sidecars built from $GITHUB_SHA (xs-235)."
+              --notes "$notes"
           fi
 
           # Upload binaries, sidecars, and per-asset checksums first; publish STRASSEN-SHA256SUMS last.
