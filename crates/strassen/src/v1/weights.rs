@@ -236,6 +236,11 @@ pub struct CheckpointSpec {
     pub component: String,
     pub available_keys: BTreeSet<String>,
     pub tensor_lanes: BTreeMap<String, QuantLane>,
+    /// Checkpoint tensors whose dtype/encoding cannot be resolved into a Strassen execution lane.
+    /// Recorded lazily so unrequested auxiliary metadata tensors never block model loading, while
+    /// requesting one fails loudly with the underlying error.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unsupported_keys: BTreeMap<String, String>,
 }
 
 impl CheckpointSpec {
@@ -247,15 +252,23 @@ impl CheckpointSpec {
         })?;
         let mut available_keys = BTreeSet::new();
         let mut tensor_lanes = BTreeMap::new();
+        let mut unsupported_keys = BTreeMap::new();
         for t in &comp.tensors {
-            let lane = quant_lane_from_tensor(t)?;
-            available_keys.insert(t.key.clone());
-            tensor_lanes.insert(t.key.clone(), lane);
+            match quant_lane_from_tensor(t) {
+                Ok(lane) => {
+                    available_keys.insert(t.key.clone());
+                    tensor_lanes.insert(t.key.clone(), lane);
+                }
+                Err(err) => {
+                    unsupported_keys.insert(t.key.clone(), err.to_string());
+                }
+            }
         }
         Ok(Self {
             component,
             available_keys,
             tensor_lanes,
+            unsupported_keys,
         })
     }
 
@@ -271,6 +284,7 @@ impl CheckpointSpec {
             component: component.into(),
             available_keys,
             tensor_lanes,
+            unsupported_keys: BTreeMap::new(),
         }
     }
 
@@ -1091,6 +1105,9 @@ impl WeightLoader {
                 (QuantLane::Bf16, found, *seed)
             }
             LoaderMode::Checkpoint { spec, policy, .. } => {
+                if let Some(reason) = spec.unsupported_keys.get(&key) {
+                    return Err(Error::Weights(reason.clone()));
+                }
                 if !optional && !spec.contains_key(&key) {
                     return Err(Error::Weights(format!(
                         "checkpoint component {:?} is missing required weight {key:?}",
@@ -2048,6 +2065,16 @@ fn build_cuda_region_layout(
                     } else if e.dtype == DType::F32 && !src_dtype.eq_ignore_ascii_case("F32") {
                         ("convert_f32".to_owned(), "f32".to_owned(), e.logical_bytes)
                     } else {
+                        if loc.length != e.logical_bytes {
+                            return Err(Error::Weights(format!(
+                                "tensor {:?}: checkpoint plain dtype {src_dtype} byte length {} != expected {} B for {:?} ({})",
+                                e.key,
+                                loc.length,
+                                e.logical_bytes,
+                                e.shape.as_slice(),
+                                e.dtype
+                            )));
+                        }
                         (String::new(), src_dtype.to_owned(), loc.length)
                     };
                     parts.push(BoundPart {
@@ -2846,6 +2873,103 @@ mod tests {
         assert_eq!(
             select_streaming_policy(u64::MAX, 0, 0, &[huge, huge]).unwrap(),
             StreamingPolicy::SingleSlot
+        );
+    }
+
+    #[test]
+    fn checkpoint_spec_supports_plain_i64_and_ignores_unrequested_unsupported_metadata() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor as TfsTensor};
+
+        let tensors = vec![
+            TfsTensor {
+                key: "proj.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![8, 8],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 128,
+                }),
+            },
+            TfsTensor {
+                key: "bn.num_batches_tracked".into(),
+                dtype: Dtype::I64,
+                shape: vec![],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 4096,
+                    length: 8,
+                }),
+            },
+            TfsTensor {
+                key: "layers.0.blocks.0.attn.attns.0.relative_position_index".into(),
+                dtype: Dtype::I64,
+                shape: vec![4, 4],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 8192,
+                    length: 16 * 8,
+                }),
+            },
+            TfsTensor {
+                key: "extra.unused_f64_meta".into(),
+                dtype: Dtype::F64,
+                shape: vec![2],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 12288,
+                    length: 16,
+                }),
+            },
+        ];
+        let header = Header::new(
+            vec![ObjectRef {
+                sha256: "b".repeat(64),
+                length: 16384,
+            }],
+            None,
+            vec![Component {
+                name: "vae".into(),
+                class: ClassRef::new("diffusers", "0.36.0", "AutoencoderKLFlux2"),
+                config: Config::new(),
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+
+        let spec = CheckpointSpec::from_header(&header, "vae").expect("from_header with I64 and extra F64");
+        assert!(spec.contains_key("proj.weight"));
+        assert!(spec.contains_key("bn.num_batches_tracked"));
+        assert!(spec.contains_key("layers.0.blocks.0.attn.attns.0.relative_position_index"));
+        assert!(!spec.contains_key("extra.unused_f64_meta"));
+        assert!(spec.unsupported_keys.contains_key("extra.unused_f64_meta"));
+
+        // Loading requested BF16 + scalar I64 + 2D I64 tensors succeeds cleanly without touching unused F64 extra.
+        let wl = WeightLoader::from_checkpoint(spec, QuantPolicy::auto());
+        wl.pinned_group("shared", |g| {
+            let _ = g.linear_no_quant("proj", 8, 8)?;
+            let bn = g.tensor_dtype("bn.num_batches_tracked", [], DType::I64)?;
+            assert_eq!(bn.dtype, DType::I64);
+            assert!(bn.shape.is_empty());
+            let rpi = g.tensor_dtype(
+                "layers.0.blocks.0.attn.attns.0.relative_position_index",
+                [4, 4],
+                DType::I64,
+            )?;
+            assert_eq!(rpi.dtype, DType::I64);
+            assert_eq!(rpi.shape.as_slice(), &[4, 4]);
+            Ok(())
+        })
+        .expect("requested I64 tensors must load cleanly");
+
+        // Explicitly requesting the unsupported F64 key must still fail loudly.
+        let err = wl.tensor_dtype("extra.unused_f64_meta", [2], DType::F32).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported plain dtype F64"),
+            "unexpected error: {err}"
         );
     }
 }

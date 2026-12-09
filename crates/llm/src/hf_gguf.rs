@@ -115,6 +115,9 @@ pub struct SynthesizedHfMetadata {
     pub block_count: usize,
     pub embedding_length: u64,
     pub kv: Vec<(String, GgufValue)>,
+    /// Optional synthesized `rope_freqs.weight` (`F32`, `[head_dim_full / 2]`) required by
+    /// `llama.cpp` `b12466` for Gemma 4 full-attention proportional RoPE layers.
+    pub rope_freqs_f32: Option<Vec<f32>>,
 }
 
 fn match_arch_tag(tag: &str) -> Option<HfArch> {
@@ -591,20 +594,24 @@ fn push_rope_scaling_kvs(
 struct AssetLookup<'a> {
     ck: &'a Checkpoint,
     component: &'a Component,
-    fallback_component: Option<&'a Component>,
+    fallback_components: Vec<&'a Component>,
 }
 
 impl<'a> AssetLookup<'a> {
     fn new(ck: &'a Checkpoint, component: &'a Component) -> Self {
-        let fallback_component = if component.name != "tokenizer" {
-            ck.component("tokenizer").ok()
-        } else {
-            None
-        };
+        const FALLBACK_COMPONENTS: &[&str] = &["tokenizer", "processor", "tokenizer_config"];
+        let mut fallback_components = Vec::new();
+        for &name in FALLBACK_COMPONENTS {
+            if component.name != name
+                && let Ok(sibling) = ck.component(name)
+            {
+                fallback_components.push(sibling);
+            }
+        }
         Self {
             ck,
             component,
-            fallback_component,
+            fallback_components,
         }
     }
 
@@ -614,7 +621,7 @@ impl<'a> AssetLookup<'a> {
                 return Ok(Some(self.ck.asset(&self.component.name, name)?));
             }
         }
-        if let Some(fb) = self.fallback_component {
+        for fb in &self.fallback_components {
             for name in candidates {
                 if fb.assets.contains_key(*name) {
                     return Ok(Some(self.ck.asset(&fb.name, name)?));
@@ -622,6 +629,22 @@ impl<'a> AssetLookup<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// Fallback to a sibling tokenizer/processor component's parsed `config` object when
+    /// `tfs import` promoted `tokenizer_config.json` into `component.config` instead of storing it
+    /// as a raw asset.
+    fn fallback_tokenizer_config(&self) -> Option<&'a serde_json::Map<String, Json>> {
+        for fb in &self.fallback_components {
+            if fb.config_file.as_deref() == Some("tokenizer_config.json")
+                || fb.config.contains_key("added_tokens_decoder")
+                || fb.config.contains_key("tokenizer_class")
+                || fb.config.contains_key("chat_template")
+            {
+                return Some(&fb.config);
+            }
+        }
+        None
     }
 }
 
@@ -929,7 +952,10 @@ fn synthesize_tokenizer_kvs(
         .map(serde_json::from_slice)
         .transpose()
         .map_err(|e| LoadError::Metadata(format!("failed to parse tokenizer_config.json: {e}")))?;
-    let tok_cfg = tok_cfg_json.as_ref().and_then(Json::as_object);
+    let tok_cfg = tok_cfg_json
+        .as_ref()
+        .and_then(Json::as_object)
+        .or_else(|| assets.fallback_tokenizer_config());
 
     let special_map_raw = assets.read_first(&[
         "processor/special_tokens_map.json",
@@ -1339,6 +1365,7 @@ pub fn synthesize_hf_gguf_metadata(
     let file_type = infer_file_type(component);
 
     let mut kv = Vec::with_capacity(48);
+    let mut rope_freqs_f32: Option<Vec<f32>> = None;
     push_kv(&mut kv, "general.architecture", GgufValue::String(arch.to_owned()));
     push_kv(&mut kv, "general.name", GgufValue::String(component.name.clone()));
     push_kv(&mut kv, "general.file_type", GgufValue::Uint32(file_type));
@@ -1675,8 +1702,46 @@ pub fn synthesize_hf_gguf_metadata(
 
             let head_dim_full = text_cfg
                 .get_u32_any(&["global_head_dim"])?
+                .or_else(|| {
+                    let per_layer = text_cfg.get("per_layer_config").and_then(Json::as_object)?;
+                    for (i, is_swa) in swa_layers.iter().enumerate() {
+                        if !*is_swa
+                            && let Some(hd) = per_layer
+                                .get(&i.to_string())
+                                .and_then(|v| v.get("head_dim"))
+                                .and_then(Json::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                        {
+                            return Some(hd);
+                        }
+                    }
+                    None
+                })
                 .unwrap_or(head_dim);
             let head_dim_swa = head_dim;
+
+            // `llama.cpp` `b12466` `llama_model_gemma4::load_arch_tensors` requires
+            // `rope_freqs.weight` (`F32`, `[head_dim_full / 2]`) whenever any layer uses
+            // full_attention (synthesized by `conversion/gemma.py::generate_extra_tensors` as
+            // `[1.0; n_rot_full] + [1e30; head_dim_full / 2 - n_rot_full]`).
+            if swa_layers.iter().any(|&is_swa| !is_swa) && head_dim_full >= 2 {
+                let half_dim = (head_dim_full / 2) as usize;
+                let rp_full = text_cfg.full_attn_rope_params();
+                let rope_type = rp_full
+                    .and_then(|rp| rp.get("rope_type").or_else(|| rp.get("type")))
+                    .and_then(Json::as_str);
+                let partial_rotary_full = rp_full
+                    .and_then(|rp| rp.get("partial_rotary_factor"))
+                    .and_then(Json::as_f64)
+                    .unwrap_or_else(|| if rope_type == Some("proportional") { 0.25 } else { 1.0 });
+                let n_rot_full = (((head_dim_full as f64) * partial_rotary_full / 2.0)
+                    .floor()
+                    .max(0.0) as usize)
+                    .min(half_dim);
+                let mut freqs = vec![1.0f32; n_rot_full];
+                freqs.resize(half_dim, 1e30f32);
+                rope_freqs_f32 = Some(freqs);
+            }
 
             let use_double_wide_mlp = text_cfg.get_bool("use_double_wide_mlp").unwrap_or(false);
             if use_double_wide_mlp && shared_kv_layers > 0 {
@@ -1837,6 +1902,7 @@ pub fn synthesize_hf_gguf_metadata(
         block_count,
         embedding_length: u64::from(embedding_length),
         kv,
+        rope_freqs_f32,
     })
 }
 
@@ -2992,6 +3058,174 @@ mod tests {
         } else {
             panic!("missing tokenizer.ggml.tokens array");
         }
+    }
+
+    #[test]
+    fn discovers_tokenizer_assets_from_sibling_processor_and_tokenizer_config_components() {
+        for sibling_name in ["processor", "tokenizer_config"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let mut chunk = Vec::new();
+            let mut tensors = Vec::new();
+            push_plain_bf16(&mut chunk, &mut tensors, "model.embed_tokens.weight", vec![8, 16], 0.5);
+            push_plain_bf16(&mut chunk, &mut tensors, "model.layers.0.input_layernorm.weight", vec![16], 1.0);
+            push_plain_bf16(&mut chunk, &mut tensors, "model.norm.weight", vec![16], 1.0);
+            let chunk_ref = store.put_bytes(&chunk).unwrap();
+
+            let mut text_cfg = Config::new();
+            text_cfg.insert("architectures".into(), json!(["Qwen3ForCausalLM"]));
+            text_cfg.insert("model_type".into(), json!("qwen3"));
+            text_cfg.insert("hidden_size".into(), json!(16));
+            text_cfg.insert("intermediate_size".into(), json!(32));
+            text_cfg.insert("max_position_embeddings".into(), json!(2048));
+            text_cfg.insert("num_attention_heads".into(), json!(2));
+            text_cfg.insert("num_key_value_heads".into(), json!(2));
+            text_cfg.insert("num_hidden_layers".into(), json!(1));
+            text_cfg.insert("vocab_size".into(), json!(8));
+
+            let vocab_bytes = serde_json::to_vec(&json!({
+                "hello": 0, "world": 1, "<|im_start|>": 2, "<|im_end|>": 3
+            }))
+            .unwrap();
+            let merges_bytes = b"#version: 0.2\nh e\n".to_vec();
+            let chat_tpl = b"{% for m in messages %}{{ m.content }}{% endfor %}".to_vec();
+            let mut sib_assets = BTreeMap::new();
+            sib_assets.insert("vocab.json".into(), store.put_bytes(&vocab_bytes).unwrap());
+            sib_assets.insert("merges.txt".into(), store.put_bytes(&merges_bytes).unwrap());
+            sib_assets.insert("chat_template.jinja".into(), store.put_bytes(&chat_tpl).unwrap());
+
+            let mut sib_cfg = Config::new();
+            sib_cfg.insert("eos_token".into(), json!("<|im_end|>"));
+            sib_cfg.insert("add_bos_token".into(), json!(false));
+
+            let header = Header::new(
+                vec![chunk_ref],
+                None,
+                vec![
+                    Component {
+                        name: "text_encoder".into(),
+                        class: ClassRef::new("transformers", "4", "Qwen3ForCausalLM"),
+                        config: text_cfg,
+                        tensors,
+                        assets: BTreeMap::new(),
+                        config_file: None,
+                    },
+                    Component {
+                        name: sibling_name.into(),
+                        class: ClassRef::new("transformers", "4", "Qwen2VLProcessor"),
+                        config: sib_cfg,
+                        tensors: Vec::new(),
+                        assets: sib_assets,
+                        config_file: Some("tokenizer_config.json".into()),
+                    },
+                ],
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let ck = store.checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap()).unwrap();
+            let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("text_encoder"))
+                .expect("text_encoder must discover tokenizer assets from sibling component");
+            assert_eq!(kv_get(&plan, "tokenizer.ggml.eos_token_id"), &GgufValue::Uint32(3));
+            assert_eq!(
+                kv_get(&plan, "tokenizer.chat_template"),
+                &GgufValue::String("{% for m in messages %}{{ m.content }}{% endfor %}".into())
+            );
+        }
+    }
+
+    #[test]
+    fn gemma4_synthesizes_proportional_rope_freqs_matching_llama_cpp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.embed_tokens.weight", vec![8, 32], 0.5);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.input_layernorm.weight", vec![32], 1.0);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.layers.1.input_layernorm.weight", vec![32], 1.0);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.norm.weight", vec![32], 1.0);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.embed_audio.embedding_projection.weight", vec![32, 16], 0.5);
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+
+        let tok_json = serde_json::to_vec(&json!({
+            "model": { "vocab": {"<bos>": 0, "<eos>": 1, "hi": 2}, "merges": [] }
+        }))
+        .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert("tokenizer.json".into(), store.put_bytes(&tok_json).unwrap());
+
+        let mut config = Config::new();
+        config.insert("architectures".into(), json!(["Gemma4UnifiedForConditionalGeneration"]));
+        config.insert("model_type".into(), json!("gemma4"));
+        config.insert(
+            "text_config".into(),
+            json!({
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "max_position_embeddings": 131072,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_global_key_value_heads": 1,
+                "head_dim": 8,
+                "global_head_dim": 16,
+                "num_hidden_layers": 2,
+                "sliding_window": 1024,
+                "num_kv_shared_layers": 0,
+                "hidden_size_per_layer_input": 0,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 8,
+                "layer_types": ["sliding_attention", "full_attention"],
+                "rope_parameters": {
+                    "full_attention": {
+                        "rope_type": "proportional",
+                        "partial_rotary_factor": 0.25,
+                        "rope_theta": 1000000.0
+                    },
+                    "sliding_attention": {
+                        "rope_theta": 10000.0,
+                        "partial_rotary_factor": 1.0
+                    }
+                }
+            }),
+        );
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("transformers", "4", "Gemma4UnifiedForConditionalGeneration"),
+                config,
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck = store.checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap()).unwrap();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("text_encoder"))
+            .expect("gemma4 plan with synthesized rope_freqs");
+
+        // Audio embedder tensor must be excluded just like vision tensors.
+        assert!(plan.tensor("model.embed_audio.embedding_projection.weight").is_none());
+
+        // `rope_freqs.weight` must be synthesized as F32 [global_head_dim / 2] = [8]:
+        // n_rot = 16 * 0.25 / 2 = 2 values of 1.0, followed by 6 values of 1e30.
+        let rf = plan
+            .tensor("rope_freqs.weight")
+            .expect("gemma4 must synthesize rope_freqs.weight");
+        assert_eq!(rf.ggml_type_name, "f32");
+        assert_eq!(rf.ne, vec![8]);
+        assert_eq!(rf.nbytes, 32);
+        let mut raw = vec![0u8; 32];
+        plan.read_tensor_bytes(&ck, "rope_freqs.weight", &mut raw)
+            .expect("read synthesized rope_freqs.weight");
+        let vals: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(vals, vec![1.0, 1.0, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30]);
     }
 }
 
