@@ -175,12 +175,13 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
       waits: waits && !node.runContext?.on ? waits : undefined,
       ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: Boolean(view.canceling),
       boxOf: (number) => store.boxOfRun(number),
+      project: store.projectId,
     })
     const left = run?.status === "completed" ? run.arriving?.eta_s : run?.progress?.eta_s
     const since = run ? Math.max(0, (now - run.created_at_ms) / 1000) : undefined
     const time = since !== undefined && left != null ? `${short(since)} of ${short(since + left)}` : ""
     progress = {
-      ...face, time, cancel: !["canceling", "failed", "result"].includes(face.phase), settles: faceSettles(name) ?? undefined,
+      ...face, time, cancel: !["canceling", "failed", "result"].includes(face.phase), settles: faceSettles(name, store.projectId) ?? undefined,
       fraction: since !== undefined && left != null && left > 0 ? Math.min(0.99, since / (since + left)) : undefined,
     }
   } else if (asset?.rendering != null) {

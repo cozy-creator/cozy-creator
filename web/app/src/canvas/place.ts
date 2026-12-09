@@ -36,6 +36,7 @@ async function readied(file: File): Promise<Readied> {
     pictureSize(file).catch(() => null),
     Promise.race([decoded, new Promise<undefined>((done) => setTimeout(done, DECODE_MS))]),
   ])
+  image.removeAttribute("src")
   return { url, aspect: drawn ?? (header ? header.width / header.height : undefined) }
 }
 
@@ -71,6 +72,10 @@ export class Placer {
   }
 
   private lay(files: File[], pictures: (Readied | undefined)[], point: { x: number; y: number }, then: ((name: string) => void) | undefined, edit: string | undefined) {
+    if (!this.store.active) {
+      for (const picture of pictures) if (picture) URL.revokeObjectURL(picture.url)
+      return
+    }
     const columns = Math.ceil(Math.sqrt(files.length))
     const left = point.x - CARD_WIDTH / 2
     let top = point.y - 16

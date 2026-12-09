@@ -3,6 +3,7 @@ import { type ReactNode, useRef, useState } from "react"
 import { Link } from "react-router-dom"
 import { machinesQuery, rentalSkusQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
+import { useReloadHold } from "../../app/reload"
 import { useTo } from "../../app/Shell"
 import type { Agreed, RunQuote } from "../../api/calcifer"
 import { Failure, useAsk, useSignedIn } from "../common"
@@ -84,6 +85,8 @@ export function OnMachine<Body extends object, Answer>({
   const stated = current?.answer
   const priced = stated && offered(stated)
   const busy = pricing.busy || sending.busy
+  // Hold auto-reload while quoting, quoted, sending, or keeping an uncertain retry idempotency key.
+  useReloadHold(Boolean(current) || busy || Boolean(sent.current))
   const blocked = disabled || busy || (isNew(on) && Boolean(stated) && !stated?.quote.agreed)
 
   return (

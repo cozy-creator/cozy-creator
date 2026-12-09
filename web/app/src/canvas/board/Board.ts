@@ -46,10 +46,10 @@ export class Board {
 
   getNodes = (): readonly CanvasNode[] => this.nodes
   getNode = (id: string): CanvasNode | undefined => this.byId.get(id)
-  /** The first card by this name, as the page has always looked one up (a transient duplicate never hides the first). */
+  /** The first card by this name, as the page has always looked one up (a transient duplicate never hides the first). Strictly O(1). */
   byName = (name: string): CanvasNode | undefined => {
-    const id = this.names.get(name), node = id ? this.byId.get(id) : undefined
-    return node && node.data.name === name && this.nodes.find((held) => held.data.name === name) === node ? node : this.nodes.find((held) => held.data.name === name)
+    const id = this.names.get(name)
+    return id ? this.byId.get(id) : undefined
   }
   selected = (): CanvasNode[] => this.nodes.filter((node) => node.selected)
 
@@ -92,9 +92,20 @@ export class Board {
       if (!previous) this.nodes = [...this.nodes, node]
       else this.nodes = this.nodes.map((held) => (held.id === node.id ? node : held))
       // A rename frees its old name only if that name still points here: another card may already hold it.
-      if (previous && previous.data.name !== node.data.name && this.names.get(previous.data.name) === node.id) this.names.delete(previous.data.name)
+      if (previous && previous.data.name !== node.data.name && this.names.get(previous.data.name) === node.id) {
+        const replacement = this.nodes.find((held) => held.id !== node.id && held.data.name === previous.data.name)
+        if (replacement) this.names.set(previous.data.name, replacement.id)
+        else this.names.delete(previous.data.name)
+      }
       this.byId.set(node.id, node)
-      if (!this.names.has(node.data.name)) this.names.set(node.data.name, node.id)
+      const currentOwner = this.names.get(node.data.name)
+      if (!currentOwner) {
+        this.names.set(node.data.name, node.id)
+      } else if (previous && currentOwner !== node.id) {
+        // An existing node renamed to a duplicate name may appear earlier in board order than the previous owner.
+        const first = this.nodes.find((held) => held.data.name === node.data.name)
+        if (first) this.names.set(node.data.name, first.id)
+      }
       this.index(node.id)
       changed.add(node.id)
     }

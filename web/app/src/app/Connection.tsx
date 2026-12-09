@@ -10,6 +10,7 @@ import { sameOrigin } from "../api/transport"
 import type { Machine, MachineList, Run, RunList, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
 import type { Project } from "../types"
 import { revokeProjectMedia } from "../canvas/Media"
+import { clearSteady } from "../canvas/RunFace"
 import type { CanvasStore } from "../canvas/CanvasStore"
 import { signal } from "../ui/signal"
 import { forgetProjectView, protectProjectView } from "./view"
@@ -381,6 +382,7 @@ export async function connect(): Promise<Boot> {
     canvases.delete(id)
     forgetProjectView(id)
     revokeProjectMedia(id)
+    clearSteady(id)
     // Its protection status and its address stay: they are what the locked page shows. Dropped, they are asked again, and the lock
     // they answer retires the project again, and again (a locked project opened from the list reloaded for ever, Paul 11-16).
     // Its tools too (`["tools", q, project]`), as they can list its own code; another project's, or none's, are no business of its lock

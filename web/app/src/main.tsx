@@ -12,8 +12,17 @@ import { type Boot, type Connection, ConnectionProvider, connect } from "./app/C
 import { theRouter } from "./app/routes"
 import { tabShown, useSignal } from "./ui/signal"
 
+/** Only one `connect()` runs at a time so rapid visibility toggles never spawn duplicate connections. */
+let connecting: Promise<Boot> | null = null
+function connectOnce(): Promise<Boot> {
+  if (!connecting) {
+    connecting = connect().finally(() => { connecting = null })
+  }
+  return connecting
+}
+
 /** Asks Calcifer who it is. Runs once, outside React. */
-const booted: Promise<Boot> = connect()
+const booted: Promise<Boot> = connectOnce()
 
 /** Calcifer won't answer this page: it isn't Calcifer's own, or not its user's. One state, drawn where the page was, and nothing of a
  *  project in it (cl-980). */
@@ -59,8 +68,12 @@ function App() {
   const inView = useSignal(tabShown)
   useEffect(() => {
     if (!state || !("failed" in state) || state.failed !== "unreachable" || !inView) return
-    const again = setTimeout(() => void connect().then(setState), ASK_AGAIN_MS)
-    return () => clearTimeout(again)
+    let live = true
+    const again = setTimeout(() => void connectOnce().then((next) => { if (live) setState(next) }), ASK_AGAIN_MS)
+    return () => {
+      live = false
+      clearTimeout(again)
+    }
   }, [state, inView])
   if (!state) return <main className="gate">Connecting…</main>
   if ("connection" in state) return <Connected connection={state.connection} />

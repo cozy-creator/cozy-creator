@@ -1,6 +1,6 @@
 import { signal } from "../ui/signal"
 import type { AssetPatch } from "./calcifer"
-import { ApiError, notAnswered } from "./client"
+import { ApiError } from "./client"
 
 /** One thing a person did. The page already shows it; this is its way to Calcifer. */
 export interface Action<T = unknown> {
@@ -41,7 +41,7 @@ const HELD = "file_held"
 
 /** A try that didn't reach Calcifer, or whose answer never came back: the same ask goes again. */
 export function lost(error: unknown): boolean {
-  return (error instanceof ApiError && (LOST.has(error.status) || notAnswered(error))) || (error instanceof DOMException && error.name === "AbortError")
+  return (error instanceof ApiError && LOST.has(error.status)) || (error instanceof DOMException && error.name === "AbortError")
 }
 
 /**
@@ -110,8 +110,11 @@ export class Outbox {
     })
   }
 
-  /** Edits not yet sent: queued, and files on their way. */
-  unsent() { return this.queue.filter((action) => !action.view).length + this.outside }
+  /** Edits not yet sent: queued, in-flight long actions, and files on their way. */
+  unsent() {
+    const active = [...this.active.keys()].filter((action) => !action.view && !this.queue.includes(action)).length
+    return this.queue.filter((action) => !action.view).length + active + this.outside
+  }
   /** Once nothing is owed: every edit answered, saved or refused. */
   async saved(): Promise<void> {
     while (this.owed.get().count) {
@@ -139,7 +142,7 @@ export class Outbox {
       if (ended) return
       ended = true
       this.outside -= 1
-      this.tell(this.queue.length + this.outside ? {} : { slow: false, held: undefined })
+      this.tell(this.queue.length || this.active.size || this.outside ? {} : { slow: false, held: undefined })
     }
   }
 
@@ -165,7 +168,7 @@ export class Outbox {
   }
 
   private tell(change: Partial<Owed> = {}) {
-    const now = { ...this.owed.get(), ...change, count: this.unsent() + [...this.active.keys()].filter((action) => !action.view && !this.queue.includes(action)).length }
+    const now = { ...this.owed.get(), ...change, count: this.unsent() }
     const was = this.owed.get()
     if (now.count !== was.count || now.slow !== was.slow || now.held !== was.held) this.owed.set(now)
     const quiet = !this.queue.length && !this.active.size && !this.outside
@@ -181,8 +184,8 @@ export class Outbox {
       this.slowly = setTimeout(() => this.tell({ slow: true }), SLOW_MS)
       if (action.long) {
         this.queue.shift()
-        this.tell()
         void this.attempt(action)
+        this.tell()
       } else {
         await this.attempt(action)
         if (this.queue[0] === action) this.queue.shift()
@@ -191,7 +194,7 @@ export class Outbox {
     }
     this.going = false
     clearTimeout(this.slowly)
-    if (!this.outside) this.tell({ slow: false, held: undefined })
+    if (!this.outside && !this.active.size) this.tell({ slow: false, held: undefined })
   }
 
   private async attempt<T>(action: Action<T>) {
@@ -213,13 +216,13 @@ export class Outbox {
         }
         const was = tries > 1 && error instanceof ApiError ? action.landed?.(error) : undefined
         this.active.delete(action)
-        this.tell()
+        this.tell(this.queue.length || this.active.size || this.outside ? {} : { slow: false, held: undefined })
         if (was === undefined) action.refused?.(error)
         else action.done?.(was)
         return
       }
       this.active.delete(action)
-      this.tell()
+      this.tell(this.queue.length || this.active.size || this.outside ? {} : { slow: false, held: undefined })
       if (!this.cancelled.has(action)) action.done?.(answer)
       return
     }

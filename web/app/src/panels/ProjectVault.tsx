@@ -56,7 +56,7 @@ export function Recovery({ secret, onDone, disabled = false }: { secret: string;
     link.href = url
     link.download = "cozy-project-recovery.txt"
     link.click()
-    setTimeout(() => URL.revokeObjectURL(url), 0)
+    setTimeout(() => URL.revokeObjectURL(url), 60_000)
   }
   const print = () => {
     const paper = window.open("", "_blank", "popup,width=520,height=360")

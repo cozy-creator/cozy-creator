@@ -13,12 +13,23 @@ export class CozyError extends Error {
   constructor(code, message, fatal = FATAL.has(code)) { super(message); this.code = code; this.fatal = fatal; }
 }
 
+const ADDRESS_RE = /^(?:\[([0-9a-fA-F:]+)\]|([a-zA-Z0-9.-]+)):(\d+)$/;
+
+function parseAddress(address) {
+  const match = ADDRESS_RE.exec(address ?? "");
+  if (!match) return null;
+  const host = match[1] ?? match[2];
+  const port = Number(match[3]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+
 /** Reads a link's fragment: #v=1&a=<ip:port>&f=<64 hex>&c=<capability>&r=<run>&o=<output>[/<index>]. */
 export function parseLink(fragment) {
   const q = new URLSearchParams(fragment.replace(/^#/, ""));
   if (q.get("v") !== "1") throw new CozyError("link", q.get("v") ? "This link is newer than this player." : "This link is incomplete.");
   const [address, f, cap, run] = ["a", "f", "c", "r"].map(k => q.get(k));
-  if (!/^\[?[^\]]+\]?:\d+$/.test(address ?? "") || !/^[0-9a-f]{64}$/i.test(f ?? "") || !cap || !run) throw new CozyError("link", "This link is incomplete.");
+  if (!parseAddress(address) || !/^[0-9a-f]{64}$/i.test(f ?? "") || !cap || !run) throw new CozyError("link", "This link is incomplete.");
   const [, output, index] = /^(.+?)(?:\/(\d+))?$/.exec(q.get("o") || "video");
   return {address, fingerprint: f.toUpperCase().match(/../g).join(":"), cap, run, output, index: index === undefined ? undefined : +index};
 }
@@ -26,7 +37,11 @@ export function parseLink(fragment) {
 /** The machine's SDP answer to an offer: ice-lite, setup:passive, the pinned fingerprint and one passive TCP candidate. */
 export function answer(offer, {address, fingerprint}, credential) {
   const mid = /^a=mid:(\S+)/m.exec(offer)?.[1] ?? "0";
-  const [, host, port] = /^\[?([^\]]+)\]?:(\d+)$/.exec(address);
+  const parsed = parseAddress(address);
+  if (!parsed || /[\r\n\s]/.test(mid) || !/^[0-9A-F]{2}(?::[0-9A-F]{2}){31}$/i.test(fingerprint ?? "")) {
+    throw new CozyError("link", "This link is invalid.");
+  }
+  const { host, port } = parsed;
   return ["v=0", "o=- 1 1 IN IP4 0.0.0.0", "s=-", "t=0 0", `a=group:BUNDLE ${mid}`, "a=ice-lite",
     "m=application 9 UDP/DTLS/SCTP webrtc-datachannel", "c=IN IP4 0.0.0.0", `a=mid:${mid}`,
     `a=ice-ufrag:${credential}`, `a=ice-pwd:${credential}`, `a=fingerprint:sha-256 ${fingerprint}`,
@@ -90,7 +105,13 @@ export class Session {
 
   constructor(pc, dc, window) {
     this.#pc = pc; this.#dc = dc; this.#window = window;
-    dc.onmessage = e => typeof e.data === "string" ? this.#control(JSON.parse(e.data)) : this.#data(e.data);
+    dc.onmessage = e => {
+      if (typeof e.data !== "string") return this.#data(e.data);
+      let msg;
+      try { msg = JSON.parse(e.data); }
+      catch { return this.#close(new CozyError("protocol", "The machine sent malformed control JSON.")); }
+      this.#control(msg);
+    };
     dc.onclose = () => this.#close(new CozyError("lost", "The connection to the machine closed."));
     pc.addEventListener("connectionstatechange", () => {
       if (["failed", "closed", "disconnected"].includes(pc.connectionState)) this.#close(new CozyError("lost", "The connection to the machine was lost."));
@@ -630,7 +651,17 @@ class Media {
       buffer.appendBuffer(count === 1 ? this.#queue[0].bytes : concat(this.#queue.slice(0, count).map(q => q.bytes)));
     } catch (e) {
       if (e.name !== "QuotaExceededError") return player.fail(new CozyError("media", `The browser refused the video: ${e.message}`));
-      if (buffer.buffered.length && video.currentTime - 1 > buffer.buffered.start(0)) buffer.remove(0, video.currentTime - 1);
+      if (buffer.buffered.length) {
+        const start = buffer.buffered.start(0);
+        const lastEnd = buffer.buffered.end(buffer.buffered.length - 1);
+        if (video.currentTime - 1 > start) {
+          buffer.remove(0, video.currentTime - 1);
+        } else if (lastEnd > video.currentTime + 2) {
+          // Paused near the start with a full buffer: evict the tail ahead of the playhead so updates don't stall silently.
+          const cut = Math.max(video.currentTime + 1, (video.currentTime + lastEnd) / 2);
+          buffer.remove(cut, lastEnd);
+        }
+      }
       return;
     }
     this.#appending = this.#queue.splice(0, count);

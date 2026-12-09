@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { parseLink, play } from "../../../../player/cozy-webrtc.js"
 import { useConnection } from "../../app/Connection"
+import { useAskedImage } from "../../app/media"
 import { Player } from "../../canvas/Media"
 import type { OutputItem, Run } from "../../api/calcifer"
 import type { Client } from "../../api/client"
@@ -41,20 +42,27 @@ function useSrc(path: string | null): string | undefined {
 function Picture({ run, item, project }: OutputProps) {
   const { client } = useConnection()
   const full = outputPath(client, { run, item, project })
-  const [useThumb, setUseThumb] = useState(Boolean(project && item.sha256))
-  const src = useSrc(useThumb ? client.thumb(project!, item.sha256!) : full)
-  if (!src) return null
-  return <img src={src} alt={item.name} onError={() => setUseThumb(false)} />
+  const hasThumb = Boolean(project && item.sha256)
+  const thumb = useAskedImage(project, item.sha256 ?? "", hasThumb ? client.thumb(project!, item.sha256!) : undefined)
+  const [fallback, setFallback] = useState(!hasThumb)
+  const fullSrc = useSrc(fallback || thumb.failed ? full : null)
+  if (!fallback && !thumb.failed) {
+    if (!thumb.src) return null
+    return <img key={thumb.request} src={thumb.src} alt={item.name} onLoad={thumb.onLoad} onError={thumb.onError} />
+  }
+  if (!fullSrc) return null
+  return <img src={fullSrc} alt={item.name} onError={() => setFallback(true)} />
 }
 
 /** A file served here. Its poster is a thumbnail, when its project can make one. */
 function Landed({ run, item, project, kind }: OutputProps & { kind: "video" | "audio" }) {
   const { client } = useConnection()
-  const poster = useSrc(kind === "video" && project && item.sha256 ? client.thumb(project, item.sha256) : null)
+  const hasPoster = Boolean(kind === "video" && project && item.sha256)
+  const poster = useAskedImage(project, item.sha256 ?? "", hasPoster ? client.thumb(project!, item.sha256!) : undefined)
   const aspect = item.width && item.height ? item.width / item.height : kind === "audio" ? 6 : 16 / 9
   return (
     <div className="media" style={{ aspectRatio: aspect }}>
-      {poster && <img src={poster} alt="" />}
+      {poster.src && <img key={poster.request} src={poster.src} alt="" onLoad={poster.onLoad} onError={poster.onError} />}
       <Player field={kind} path={outputPath(client, { run, item, project })} />
     </div>
   )

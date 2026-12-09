@@ -328,7 +328,10 @@ export class EventStream {
   }
 
   private heardHealth(health: Health, stream: string | null) {
-    if (health.state !== "live" || this.epoch !== stream) this.acknowledged = null
+    if (health.state !== "live" || this.epoch !== stream) {
+      this.acknowledged = null
+      this.saving.clear()
+    }
     this.epoch = health.state === "live" ? stream : null
     this.health.set(health)
     if (health.state === "signed_out") {
@@ -401,6 +404,7 @@ export class EventStream {
       this.following = null
       this.epoch = null
       this.acknowledged = null
+      this.saving.clear()
       clearTimeout(silent)
     }
   }

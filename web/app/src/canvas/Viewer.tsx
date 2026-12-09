@@ -25,7 +25,6 @@ function Viewing({ name, close }: { name: string; close: () => void }) {
   const [natural, setNatural] = useState<number>()
   const held = view && { ...view, viewed: number }
   const shown = held ? shownOf(held) : null
-  const row = [...(view?.asset?.prefixes ?? [])].reverse()
   const source = held && sourceOf(held, shown)
   const picture = shown?.field === "image" && !shown.absent ? shown.path : undefined
   const there = Boolean(view)
@@ -35,6 +34,7 @@ function Viewing({ name, close }: { name: string; close: () => void }) {
   useEffect(() => {
     let live = true
     setSrc(undefined)
+    setNatural(undefined)
     let held: string | undefined
     if (picture && store.projectId) void client.transport.src(client.file(store.projectId, picture)).then((url) => {
       if (live) { held = url; setSrc(url) }
@@ -45,11 +45,13 @@ function Viewing({ name, close }: { name: string; close: () => void }) {
       if (held?.startsWith("blob:")) URL.revokeObjectURL(held)
     }
   }, [client, store, picture])
+  const prefixes = view?.asset?.prefixes
   useEffect(() => {
+    const versions = [...(prefixes ?? [])].reverse()
     const key = (event: KeyboardEvent) => {
       if (event.key === "Escape") close()
       else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-        const next = row[row.findIndex((version) => version.number === number) + (event.key === "ArrowLeft" ? -1 : 1)]
+        const next = versions[versions.findIndex((version) => version.number === number) + (event.key === "ArrowLeft" ? -1 : 1)]
         if (next?.main) setNumber(next.number)
       } else return
       event.preventDefault()
@@ -57,7 +59,7 @@ function Viewing({ name, close }: { name: string; close: () => void }) {
     }
     window.addEventListener("keydown", key, true)
     return () => window.removeEventListener("keydown", key, true)
-  })
+  }, [close, prefixes, number])
   if (!view || !shown) return null
   const aspect = natural ?? (shown.width && shown.height ? shown.width / shown.height : ASPECT)
   return createPortal(

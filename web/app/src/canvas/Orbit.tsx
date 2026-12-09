@@ -48,7 +48,8 @@ const onDial = (angle: number, radius = R) => {
 
 function Dial({ angle }: { angle: number }) {
   const dot = onDial(angle)
-  const arc = angle < 0.5 ? "" : `M 50 12 A ${R} ${R} 0 ${angle % 360 > 180 ? 1 : 0} 1 ${dot.x} ${dot.y}`
+  const full = angle >= 359.5
+  const arc = !full && angle >= 0.5 ? `M 50 12 A ${R} ${R} 0 ${angle % 360 > 180 ? 1 : 0} 1 ${dot.x} ${dot.y}` : ""
   const ticks = Array.from({ length: 24 }, (_, i) => i * 15)
   return (
     <svg className="orbit-dial" viewBox="0 0 100 100" aria-hidden="true">
@@ -58,39 +59,41 @@ function Dial({ angle }: { angle: number }) {
         const to = onDial(tick)
         return <line key={tick} x1={from.x} y1={from.y} x2={to.x} y2={to.y} className={tick % 90 ? "tick" : "tick major"} />
       })}
-      {arc && <path d={arc} className="arc" />}
+      {full ? <circle cx={50} cy={50} r={R} className="arc" /> : arc && <path d={arc} className="arc" />}
       <circle cx={dot.x} cy={dot.y} r={4.5} className="dot" />
     </svg>
   )
 }
 
-/**
- * A video that turns, not plays (Paul, 11-11): a drag across it turns it, wrapping at 0/360 when it loops; arrows step it; Spin plays it
- * round at its own speed. Every frame of an orbit is a keyframe, so a seek shows at once; one seek is in flight at a time, so a drag never
- * queues a backlog. The demo viewer in outputs/orb360-demo-20261111 is its reference. In Focus its bar has full screen, where a drag turns it
- * as in the box (cl-1080). Zoomed in Focus (cl-1190), a drag still turns it, as fast as at the fit; a Shift-drag or a middle-button drag
- * pans, as 3D viewers pan; its bar and hint stay at the frame's size.
- */
-export function OrbitView({ path, shown, orbit }: { path: string; shown: Shown; orbit: Orbit }) {
+/** Fallback timeout in case a browser drops a `seeked` event on an orbit scrub. */
+const SEEK_FALLBACK_MS = 500
+
+export function OrbitView({ path, shown, orbit, name }: { path: string; shown: Shown; orbit: Orbit; name?: string }) {
   const { client } = useConnection()
   const video = useRef<HTMLVideoElement>(null)
   const [angle, setAngle] = useState(0)
   const [ready, setReady] = useState(false)
   const [spinning, setSpinning] = useState(false)
   const [used, setUsed] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [copied, setCopied] = useState(false)
   // Its own length, read from the element: a take just landed isn't measured yet, and one frame would turn nothing (cl-1131).
   const [length, setLength] = useState(0)
   const screen = useFullScreen(true)
   const layer = useFocusLayer()
   const at = useRef(0)
-  const seek = useRef<{ pending: number | null; busy: boolean }>({ pending: null, busy: false })
+  const seek = useRef<{ pending: number | null; busy: boolean; timer?: ReturnType<typeof setTimeout> }>({ pending: null, busy: false })
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const drag = useRef<{ x: number; from: number; last: number; t: number; v: number } | null>(null)
   const frameId = useRef(0)
   const fps = shown.fps ?? 24
   const frames = Math.max(1, shown.frames ?? (Math.round(((shown.duration_ms ?? 0) / 1000 || length) * fps) || 1))
   const sign = orbit.direction === "ccw" ? -1 : 1
   const shownAngle = within(angle, orbit)
+  const shownDeg = orbit.loops ? Math.round(shownAngle) % 360 : Math.round(shownAngle)
   const frame = frameAt(shownAngle, orbit, frames)
+
+  useEffect(() => () => clearTimeout(copyTimer.current), [])
 
   // Its file while it's open, asked of Calcifer in pieces: every frame a seek away, holding no connection (cl-1220).
   useEffect(() => {
@@ -98,12 +101,22 @@ export function OrbitView({ path, shown, orbit }: { path: string; shown: Shown; 
     if (!el) return
     let live = true
     let playback: Playback | null = null
+    clearTimeout(seek.current.timer)
+    seek.current = { pending: null, busy: false }
+    setReady(false)
+    setSpinning(false)
+    setLength(0)
+    setFailed(false)
     client.transport.play(path, el).then((opened) => {
       if (!live) return opened.stop()
       playback = opened
-    }, () => {})
+    }, () => {
+      if (live) setFailed(true)
+    })
     return () => {
       live = false
+      clearTimeout(seek.current.timer)
+      seek.current = { pending: null, busy: false }
       cancelAnimationFrame(frameId.current)
       playback?.stop()
     }
@@ -113,9 +126,17 @@ export function OrbitView({ path, shown, orbit }: { path: string; shown: Shown; 
     const el = video.current
     const held = seek.current
     if (!el || held.pending === null || !el.duration) return
-    held.busy = true
-    el.currentTime = Math.min(held.pending, el.duration - 0.001)
+    const target = Math.min(held.pending, Math.max(0, el.duration - 0.001))
     held.pending = null
+    if (Math.abs(el.currentTime - target) < 1e-4) return
+    held.busy = true
+    clearTimeout(held.timer)
+    held.timer = setTimeout(() => {
+      if (!seek.current.busy) return
+      seek.current.busy = false
+      flush()
+    }, SEEK_FALLBACK_MS)
+    el.currentTime = target
   }
   const turn = (to: number) => {
     const next = orbit.loops ? to : Math.max(0, Math.min(orbit.degrees, to))
@@ -227,15 +248,38 @@ export function OrbitView({ path, shown, orbit }: { path: string; shown: Shown; 
           turn(at.current)
         }}
         onSeeked={() => {
+          clearTimeout(seek.current.timer)
           seek.current.busy = false
           flush()
         }}
         onEnded={() => setSpinning(false)}
+        onError={() => {
+          clearTimeout(seek.current.timer)
+          seek.current.busy = false
+          setSpinning(false)
+          setFailed(true)
+        }}
       />
-      {!used && onTop(<span className="orbit-hint">Drag to turn</span>)}
+      {failed && <span className="media-note over">This orbit can't be played</span>}
+      {!used && !failed && onTop(<span className="orbit-hint">Drag to turn</span>)}
       {onTop(<div className="orbit-bar canvas-control">
         <Dial angle={shownAngle} />
-        <span className="orbit-deg">{Math.round(shownAngle) % 360}°</span>
+        <span className="orbit-deg">{shownDeg}°</span>
+        <button
+          type="button"
+          className="orbit-act canvas-control"
+          title={name ? `Copy <${name}:${shownDeg}deg>` : `Copy ${shownDeg}deg`}
+          onClick={() => {
+            const mention = name ? `<${name}:${shownDeg}deg>` : `${shownDeg}deg`
+            void navigator.clipboard?.writeText(mention).then(() => {
+              setCopied(true)
+              clearTimeout(copyTimer.current)
+              copyTimer.current = setTimeout(() => setCopied(false), 1500)
+            }, () => {})
+          }}
+        >
+          {copied ? "Copied" : "Copy angle"}
+        </button>
         <button type="button" className="orbit-act canvas-control" aria-pressed={spinning} onClick={spin}>
           {spinning ? "Stop" : "Spin"}
         </button>

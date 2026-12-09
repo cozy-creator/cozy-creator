@@ -17,7 +17,7 @@ import { Models, Packages } from "./Installed"
 import { MachineLogs } from "./MachineLogs"
 import { Queue } from "./Queue"
 import { RenderCheck, Spec, useRenderMachines } from "./RenderHere"
-import { statusWord, target } from "../runs/words"
+import { stageName, statusWord, target } from "../runs/words"
 import { brokenWords, called, endsWords, holdWords, kindWords, kernelsWords, named, spentWords } from "./words"
 import "./MachineDrawer.css"
 
@@ -46,11 +46,14 @@ function Update({ machine }: { machine: Machine }) {
   const [said, setSaid] = useState("")
   const asked = useRef<{ body: string; key: string } | null>(null)
 
+  const status = machine.status
+  const isStrassen = status?.executor_backend === "strassen"
+
   const update = (event: FormEvent) => {
     event.preventDefault()
     const body: MachineUpdate = {}
-    if (runtime.trim()) body.runtime = { version: runtime.trim() }
-    if (tensorfs.trim()) body.tensorfs = { version: tensorfs.trim() }
+    if (!isStrassen && runtime.trim()) body.runtime = { version: runtime.trim() }
+    if (!isStrassen && tensorfs.trim()) body.tensorfs = { version: tensorfs.trim() }
     if (engine.trim()) body.engine = { version: engine.trim() }
     const text = JSON.stringify(body)
     if (asked.current?.body !== text) asked.current = { body: text, key: `update-${crypto.randomUUID()}` }
@@ -64,26 +67,29 @@ function Update({ machine }: { machine: Machine }) {
     })
   }
 
-  const status = machine.status
   return (
     <details className="sect">
       <summary>Update</summary>
       <form className="stack" onSubmit={update}>
-        <label>
-          Runtime
-          <input className="field" spellCheck={false} placeholder={status?.runtime || "The Hub's recommended version"} value={runtime} onChange={(event) => setRuntime(event.target.value)} />
-        </label>
-        <label>
-          TensorFS
-          <input className="field" spellCheck={false} placeholder={status?.tensorfs || "The Hub's recommended version"} value={tensorfs} onChange={(event) => setTensorfs(event.target.value)} />
-        </label>
+        {!isStrassen && (
+          <>
+            <label>
+              Runtime
+              <input className="field" spellCheck={false} placeholder={status?.runtime || "The Hub's recommended version"} value={runtime} onChange={(event) => setRuntime(event.target.value)} />
+            </label>
+            <label>
+              TensorFS
+              <input className="field" spellCheck={false} placeholder={status?.tensorfs || "The Hub's recommended version"} value={tensorfs} onChange={(event) => setTensorfs(event.target.value)} />
+            </label>
+          </>
+        )}
         <label>
           Cozy
           <input className="field" spellCheck={false} placeholder={status?.version || "The Hub's recommended version"} value={engine} onChange={(event) => setEngine(event.target.value)} />
         </label>
         <div className="row end">
           <button type="submit" className="tb" disabled={ask.busy}>
-            {runtime || tensorfs || engine ? "Update" : "Update to the recommended versions"}
+            {isStrassen ? (engine ? "Update" : "Update to the recommended version") : runtime || tensorfs || engine ? "Update" : "Update to the recommended versions"}
           </button>
         </div>
       </form>
@@ -100,6 +106,7 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
   const ended = machine.state === "ended"
   const status = machine.status
   const rental = machine.rental
+  const isStrassen = status?.executor_backend === "strassen"
   return (
     <div className="sect machine-details">
       <KV
@@ -107,10 +114,11 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
         ["Type", kindWords(machine)],
         ["Running for", rental ? span((now - rental.rented_at_ms) / 1000) : status && span((now - status.started_at_ms) / 1000)],
         ["Cozy", status && `${status.version}${status.dev ? " (dev)" : ""}`],
-        ["Runtime", status?.runtime],
-        ["TensorFS", status?.tensorfs],
+        ["Executor", status?.executor_backend],
+        ["Runtime", !isStrassen ? status?.runtime : undefined],
+        ["TensorFS", !isStrassen ? status?.tensorfs : undefined],
         ["RC", machine.rc && `${machine.rc.rc} ${machine.rc.state}: ${machine.rc.detail}`],
-        ["PyTorch", status?.torch],
+        ["PyTorch", !isStrassen ? status?.torch : undefined],
         ["Update", status?.update],
         ["Disk", !status?.disk_total_bytes && rental?.disk_gb ? `${rental.disk_gb}GB` : ""],
         ["Address", machine.address],
@@ -134,7 +142,7 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
             {machine.jobs?.map((job) => (
               <li className="heldrow" key={job.id} data-job={job.target}>
                 <span className="nm">{target(job)}</span>
-                <small>{[statusWord(job), job.progress?.stage, job.waiting, job.reason?.message].filter(Boolean).join(" · ")}</small>
+                <small>{[statusWord(job), job.progress?.stage ? stageName(job.progress.stage) : undefined, job.waiting, job.reason?.message].filter(Boolean).join(" · ")}</small>
               </li>
             ))}
           </ul>

@@ -3,6 +3,7 @@ import { Fragment, useEffect, useRef, useState } from "react"
 import { Link, useNavigate, useSearchParams } from "react-router-dom"
 import { rentalSkusQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
+import { useReloadHold } from "../../app/reload"
 import { useTo } from "../../app/Shell"
 import type { RentalSku } from "../../api/calcifer"
 import { say } from "../../ui/notes"
@@ -74,6 +75,7 @@ function Order() {
   const now = useSignal(order)
   const here = useRef<HTMLDivElement>(null)
   const shown = now.state !== "idle"
+  useReloadHold(shown)
   useEffect(() => {
     if (shown) here.current?.scrollIntoView({ block: "nearest" })
   }, [shown])
@@ -147,6 +149,7 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
   const { client } = useConnection()
   const to = useTo()
   const now = useSignal(order)
+  useReloadHold(now.state !== "idle")
   const [sshKey, setSshKey] = useState(readKey)
   const { data: skus, error } = useQuery({ ...rentalSkusQuery(client), staleTime: 0, refetchOnMount: "always" })
   const asking = now.state === "placing" || now.state === "uncertain" || now.state === "quoting"

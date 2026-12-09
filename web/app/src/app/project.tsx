@@ -8,6 +8,13 @@ import { useConnection } from "./Connection"
 import { privateProject } from "./view"
 
 const CurrentProject = createContext<ProjectAddress | null>(null)
+const ProjectReadable = createContext<boolean>(true)
+export const ProjectReadableProvider = ProjectReadable.Provider
+
+/** Whether the open project's content is currently unlocked/readable (always true when no project is open). */
+export function useProjectReadable(): boolean {
+  return useContext(ProjectReadable)
+}
 const referenceKey = (reference: string) => ["project-reference", reference]
 const referenceQuery = (client: Client, reference: string) => ({
   queryKey: referenceKey(reference),

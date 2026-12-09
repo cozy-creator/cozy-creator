@@ -23,8 +23,9 @@ import { pressBeganOutside } from "../ui/press"
 import { useSignal } from "../ui/signal"
 import { shown as lookShown, showAppearance } from "../ui/theme"
 import { useConnection } from "./Connection"
-import { reloadWhenSafe } from "./reload"
-import { projectPath, rememberProject, useProjectId, useTo } from "./project"
+import { reloadWhenSafe, useReloadHold } from "./reload"
+import { order as rentalOrder } from "../panels/machines/order"
+import { projectPath, ProjectReadableProvider, rememberProject, useProjectId, useTo } from "./project"
 import { opened, useByUse } from "../panels/Projects"
 export { useProjectId, useTo } from "./project"
 
@@ -41,6 +42,9 @@ function Connectivity() {
   const trying = useSignal(attempt)
   const owed = useSignal(outbox.owed)
   const version = useSignal(bridge.newVersion)
+  const paidOrder = useSignal(rentalOrder)
+  // Keep auto-reload held across the whole tab while any rental order is active/uncertain, even if the drawer is closed.
+  useReloadHold(paidOrder.state !== "idle")
   useEffect(() => {
     if (version) reloadWhenSafe(outbox)
   }, [version, outbox])
@@ -529,6 +533,7 @@ export function Shell() {
     }
   }, [open, navigate, to])
   return (
+    <ProjectReadableProvider value={readable}>
     <div className="shell" data-drawer={handle?.drawer ?? "none"}>
       <header className="top">
         <Link className="brand" to="/" title="Cozy Creator" aria-label="Cozy Creator home"><img src={logo} alt="" /></Link>
@@ -554,5 +559,6 @@ export function Shell() {
       {!handle?.drawer && readable && <Outlet />}
       {readable && <Notes />}
     </div>
+    </ProjectReadableProvider>
   )
 }

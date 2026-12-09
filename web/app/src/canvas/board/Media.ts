@@ -165,8 +165,19 @@ export class Media {
     let bytes: HeldMedia | undefined
     // Each decoded frame where the browser says so (requestVideoFrameCallback), else each animation frame while it's held.
     const framed = "requestVideoFrameCallback" in element
-    const next = () => { frame = framed ? element.requestVideoFrameCallback(shown) : requestAnimationFrame(shown) }
+    const cancelFrame = () => {
+      if (!frame) return
+      if (framed) element.cancelVideoFrameCallback(frame)
+      else cancelAnimationFrame(frame)
+      frame = 0
+    }
+    const next = () => {
+      cancelFrame()
+      if (stopped) return
+      frame = framed ? element.requestVideoFrameCallback(shown) : requestAnimationFrame(shown)
+    }
     const shown = () => {
+      frame = 0
       if (stopped) return
       if (!element.videoWidth) return next()
       if (!texture) {
@@ -178,6 +189,7 @@ export class Media {
       next()
     }
     const asking = heldPreview(this.o.client.transport, this.o.project, sha256, this.o.client.preview(this.o.project, sha256), (held) => {
+      if (stopped) return held.release()
       // The new shown first, so the one let go is no longer this element's (cl-1314).
       held.show(element)
       bytes?.release()
@@ -195,8 +207,7 @@ export class Media {
       stop: () => {
         stopped = true
         asking.stop()
-        if (framed) element.cancelVideoFrameCallback(frame)
-        else cancelAnimationFrame(frame)
+        cancelFrame()
         element.pause()
         element.removeAttribute("src")
         element.load()
@@ -349,10 +360,13 @@ export class Media {
         } else {
           // An original, or a format whose header isn't read here: decoded whole for its size, then made the size drawn.
           const whole = await createImageBitmap(blob)
-          entry.aspect = whole.width / whole.height
-          const fit = this.fit(whole.width, whole.height, width)
-          bitmap = fit.resizeWidth ? await createImageBitmap(whole, fit) : whole
-          if (bitmap !== whole) whole.close()
+          try {
+            entry.aspect = whole.width / whole.height
+            const fit = this.fit(whole.width, whole.height, width)
+            bitmap = fit.resizeWidth ? await createImageBitmap(whole, fit) : whole
+          } finally {
+            if (bitmap !== whole) whole.close()
+          }
         }
       }
       if (!live()) return

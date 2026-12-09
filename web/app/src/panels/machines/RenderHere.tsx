@@ -1,9 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { type ReactNode, useState } from "react"
+import { type ReactNode, useRef, useState } from "react"
 import type { Machine } from "../../api/calcifer"
 import { projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
-import { useProjectId } from "../../app/project"
+import { useProjectId, useProjectReadable } from "../../app/project"
 import type { Project } from "../../types"
 import { say } from "../../ui/notes"
 import { usd } from "../format"
@@ -20,27 +20,28 @@ export function useRenderMachines() {
   const { client, stream } = useConnection()
   const queries = useQueryClient()
   const id = useProjectId()
-  const { data } = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id) })
+  const readable = useProjectReadable()
+  const { data: read } = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id) && readable })
+  const data = readable ? read : undefined
   const chosen = data?.machines ?? []
   const keep = (machines: string[]) => id && queries.setQueryData<Project>(["project", id], (state) => state && { ...state, machines })
-  const toggle = (name: string) => {
-    const held = id ? queries.getQueryData<Project>(["project", id]) : undefined
+  const toggle = (name: string): Promise<void> | null => {
+    const held = id && readable ? queries.getQueryData<Project>(["project", id]) : undefined
     // Not read yet, what it holds isn't known: a click would replace it.
-    if (!id || !held) return false
+    if (!id || !held) return null
     const now = held.machines ?? []
     const next = now.includes(name) ? now.filter((other) => other !== name) : [...now, name]
     const mine = ++asked
     keep(next)
-    void client.setMachines(id, next).then(
-      ({ machines }) => mine === asked && keep(machines),
+    return client.setMachines(id, next).then(
+      ({ machines }) => { if (mine === asked) keep(machines) },
       (error) => {
         if (mine === asked) void queries.invalidateQueries({ queryKey: ["project", id] })
         say("Couldn't save where this project renders", error)
       },
     )
-    return true
   }
-  return { project: id, known: data !== undefined, chosen, toggle }
+  return { project: id, known: readable && data !== undefined, chosen, toggle }
 }
 
 /** A machine's checkbox, beside it wherever it's listed (Paul 11-12: "Just make it a checkbox"): checked, the open project's renders
@@ -49,7 +50,8 @@ export function RenderCheck({ name, called = name }: { name: string; called?: st
   const { project, known, chosen, toggle } = useRenderMachines()
   const on = chosen.includes(name)
   // The press, shown in its own render: the cache tells its readers a task later, and a controlled box springs back meanwhile.
-  const [press, setPress] = useState<{ from: boolean; to: boolean } | null>(null)
+  const [press, setPress] = useState<{ id: number; from: boolean; to: boolean } | null>(null)
+  const pressId = useRef(0)
   if (press && press.from !== on) setPress(null)
   if (!project) return null
   return (
@@ -61,7 +63,11 @@ export function RenderCheck({ name, called = name }: { name: string; called?: st
         aria-label={`Render on ${called}`}
         checked={press ? press.to : on}
         onChange={(event) => {
-          if (toggle(name)) setPress({ from: on, to: event.target.checked })
+          const pending = toggle(name)
+          if (!pending) return
+          const id = ++pressId.current
+          setPress({ id, from: on, to: event.target.checked })
+          void pending.finally(() => setPress((now) => (now?.id === id ? null : now)))
         }}
       />
       Prefer
