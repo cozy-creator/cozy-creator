@@ -3,7 +3,7 @@
 //! (credentials and locations only: two model-source tokens, the Hub and where releases come
 //! from, and a pod's machine contract). The home is always `<user home>/.cozy`. A key this
 //! build does not read is named once and ignored, so a file another version wrote never disables
-//! a command.
+//! a command; retired keys and environment variable prefixes fail loudly (`config_retired`).
 use std::{collections::BTreeMap, fmt, path::PathBuf, sync::OnceLock};
 
 use platform::paths::Home;
@@ -45,6 +45,18 @@ pub const ENV: [(&str, &str); 17] = [
 /// The variables whose empty value is a value: `CUDA_VISIBLE_DEVICES=` is CUDA's "no GPUs". Every
 /// other one empty is unset.
 const EMPTY_IS_A_VALUE: [&str; 1] = ["CUDA_VISIBLE_DEVICES"];
+
+/// Retired top-level TOML keys that fail loudly instead of being silently ignored.
+const RETIRED_KEYS: [(&str, &str); 1] = [(
+    "tensord",
+    "tensord was folded into `cozy`; move settings under `[machine]`",
+)];
+
+/// Retired environment variable prefixes that fail loudly instead of being silently ignored.
+const RETIRED_ENV_PREFIXES: [(&str, &str); 1] = [(
+    "TENSORD_",
+    "tensord was folded into `cozy`; use the corresponding `COZY_*` variables or `[machine]` in `~/.cozy/config.toml`",
+)];
 
 /// The loaded config: the Hub, `[calcifer]`, `[machine]`, model-source tokens and where releases come from.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -470,6 +482,22 @@ pub fn load() -> Result<Loaded, Error> {
 
 /// The load over a given environment and user home (what tests drive).
 pub(crate) fn load_from(environment: &BTreeMap<String, String>, user_home: PathBuf) -> Result<Loaded, Error> {
+    for (prefix, detail) in RETIRED_ENV_PREFIXES {
+        let retired: Vec<&str> = environment
+            .keys()
+            .filter(|name| name.starts_with(prefix))
+            .map(String::as_str)
+            .collect();
+        if !retired.is_empty() {
+            let names = retired.join(", ");
+            return Err(Error::new(
+                Kind::Usage,
+                "config_retired",
+                format!("{names}: {detail}"),
+            )
+            .remedy(format!("unset {names}")));
+        }
+    }
     let home = Home::under(&user_home);
     let path = home.config();
     let file = path.display().to_string();
@@ -564,6 +592,18 @@ fn parse_table(text: &str, file: &str) -> Result<toml::Table, Error> {
 /// The table as a Config, naming each key this build does not read. A value `env` set is refused
 /// by its variable's name.
 fn extract(table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(Config, Vec<String>), Error> {
+    for (key, detail) in RETIRED_KEYS {
+        if table.contains_key(key) {
+            return Err(Error::new(
+                Kind::Usage,
+                "config_retired",
+                format!("{file} `{key}`: {detail}"),
+            )
+            .remedy(format!(
+                "remove `[{key}]` from {file} and configure `[machine]` instead"
+            )));
+        }
+    }
     let mut warnings = vec![];
     let mut ignored = |path: serde_ignored::Path<'_>| {
         warnings.push(format!("{file}: `{path}` is not a setting this cozy reads; ignored"))
@@ -641,5 +681,59 @@ mod tests {
         assert!(parse_size("999999999999.5TiB").is_err());
         assert!(parse_size("8XB").is_err());
         assert!(parse_size("GB").is_err());
+    }
+
+    #[test]
+    fn retired_tensord_toml_key_fails_loudly() {
+        for input in [
+            "[tensord]\nport = 8080\n",
+            "tensord = { listen_host = \"127.0.0.1\" }\n",
+            "tensord = true\n",
+        ] {
+            let err = Config::parse(input, "config.toml").unwrap_err();
+            assert_eq!(err.kind, Kind::Usage);
+            assert_eq!(err.code, "config_retired");
+            assert!(err.message.contains("tensord"), "unexpected message: {}", err.message);
+            assert!(err.message.contains("[machine]"), "unexpected message: {}", err.message);
+            assert!(err.remedy.as_deref().is_some_and(|r| r.contains("[tensord]")));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        std::fs::write(home.config(), "[tensord]\nport = 8080\n").unwrap();
+        let err = load_from(&BTreeMap::new(), dir.path().to_path_buf()).unwrap_err();
+        assert_eq!(err.kind, Kind::Usage);
+        assert_eq!(err.code, "config_retired");
+
+        // Unrelated unknown keys remain ignored with a warning rather than failing.
+        let (_, warnings) = Config::parse("unknown_future_key = true\n", "config.toml").unwrap();
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn retired_tensord_env_vars_fail_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BTreeMap::from([("TENSORD_PORT".into(), "8080".into())]);
+        let err = load_from(&env, dir.path().to_path_buf()).unwrap_err();
+        assert_eq!(err.kind, Kind::Usage);
+        assert_eq!(err.code, "config_retired");
+        assert!(err.message.contains("TENSORD_PORT"), "unexpected message: {}", err.message);
+        assert!(err.message.contains("COZY_*"), "unexpected message: {}", err.message);
+        assert!(err.message.contains("[machine]"), "unexpected message: {}", err.message);
+        assert_eq!(err.remedy.as_deref(), Some("unset TENSORD_PORT"));
+
+        // Empty or multiple TENSORD_* variables also fail loudly.
+        let multi = BTreeMap::from([
+            ("TENSORD_HOME".into(), String::new()),
+            ("TENSORD_SOCKET".into(), "/tmp/tensord.sock".into()),
+        ]);
+        let err = load_from(&multi, dir.path().to_path_buf()).unwrap_err();
+        assert_eq!(err.code, "config_retired");
+        assert!(err.message.contains("TENSORD_HOME, TENSORD_SOCKET"));
+
+        // Innocent unrelated variables do not trigger the retired prefix check.
+        let benign = BTreeMap::from([("MY_TENSORD_NOTE".into(), "keep".into())]);
+        assert!(load_from(&benign, dir.path().to_path_buf()).is_ok());
     }
 }

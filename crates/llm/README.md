@@ -26,7 +26,7 @@ backward compatibility until release pipelines switch over) wrapping `libllama` 
    tensor-capture hook (`l_out-{layer}` pre-final-norm, multi-layer `[9, 18, 27]` concatenation,
    and `result_norm` final embeddings), writing BF16/F32 `.safetensors`/`.bin` into validated
    request spool directories.
-6. **`executor-api` IPC seam** (`src/server.rs`) — speaks TensorD's 4-byte big-endian
+6. **`executor-api` IPC seam** (`src/server.rs`) — speaks Engine's 4-byte big-endian
    length-prefixed JSON wire protocol directly as a native binary (`cozy-llama/<version>`) for
    `"generate"`, `"chat"`, and `"encode_hidden_states"` with live `send_text_delta` streaming and
    canonical result documents.

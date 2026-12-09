@@ -1,9 +1,8 @@
 name: dev-build
 # Builds dev artifacts for any ref, off the dev box:
-#   gh workflow run dev-build.yaml -R cozy-creator/cozy-creator -f ref=<sha> -f build=cozy,machine-daemon,tensorfs
+#   gh workflow run dev-build.yaml -R cozy-creator/cozy-creator -f ref=<sha> -f build=cozy,tensorfs
 # Artifacts: cozy-<sha> (the runner arch's dev `cozy`, the RC's <x.y.z>-dev+g<sha8> or a release's <version>+dev.g<sha8>, which `cozy machine update --engine <path>`
-# runs on any machine: `ghbuild.sh cozy <ref> cozy`, `-r ubuntu-24.04-arm` for arm64), machine-daemon-<sha> (the runner arch's
-# `machine-daemon`, the standalone machine binary engine and Calcifer tests run, from the same build and stamp), tensorfs-kernels-<sha>
+# runs on any machine: `ghbuild.sh cozy <ref> cozy`, `-r ubuntu-24.04-arm` for arm64), tensorfs-kernels-<sha>
 # and tensorfs-wheel-<sha> (the manylinux x86_64 wheel: the RC's 0.27.0.dev<n>+g<sha8>, a release's <version>+dev.g<sha8>). The jobs run side by side. The cozy binary's release archives
 # are dist's (cozy-publish.yaml).
 on:
@@ -14,15 +13,15 @@ on:
         type: string
         default: master
       build:
-        description: "cozy: dev binary; machine-daemon: manylinux binary; tensorfs: wheel; kernels: CUDA AOT; check: native Rust compilation; vault-provider: filesystem proof; project-vault-cli: full default-home encryption CLI proof (comma-separate several)"
+        description: "cozy: dev binary; tensorfs: wheel; kernels: CUDA AOT; check: native Rust compilation; vault-provider: filesystem proof; project-vault-cli: full default-home encryption CLI proof (comma-separate several)"
         type: string
         default: cozy
       features:
-        description: "Cargo features of the cozy and machine-daemon builds"
+        description: "Cargo features of the cozy build"
         type: string
         default: ''
       profile:
-        description: "cozy and machine-daemon's Cargo profile: release, or dev (opt-level 0, as scripts/dev-local.sh builds a dev home's; cl-974)"
+        description: "cozy's Cargo profile: release, or dev (opt-level 0, as scripts/dev-local.sh builds a dev home's; cl-974)"
         type: choice
         options: [release, dev]
         default: release
@@ -84,9 +83,9 @@ permissions:
   actions: read
 
 jobs:
-  # cozy and machine-daemon: one manylinux_2_28 build, dist's, so both run on every pod.
+  # cozy: one manylinux_2_28 build, dist's, so it runs on every pod.
   rust:
-    if: contains(inputs.build, 'cozy') || contains(inputs.build, 'machine-daemon')
+    if: contains(inputs.build, 'cozy')
     runs-on: ${{ inputs.billed_runner || inputs.runner }}
     defaults:
       run:
@@ -124,19 +123,15 @@ jobs:
       - name: Build the page
         if: contains(inputs.build, 'cozy') && hashFiles('web/app/package.json') != ''
         run: web/build.sh
-      # Both stamped with their commit: a release's <version>+dev.g<sha8> here, the RC's dev version (0.26.0-dev) +g<sha8> by
-      # crates/api/build.rs from COZY_COMMIT (cl-976). Both packages are selected whichever binaries are asked for, so every
-      # build resolves cozy's features and the cache holds one set of dependencies.
-      - name: Build cozy and machine-daemon
+      # Stamped with its commit: a release's <version>+dev.g<sha8> here, the RC's dev version (0.26.0-dev) +g<sha8> by
+      # crates/api/build.rs from COZY_COMMIT (cl-976).
+      - name: Build cozy
         env:
-          BUILD: ${{ inputs.build }}
           FEATURES: ${{ inputs.features }}
           PROFILE: ${{ inputs.profile }}
         run: |
-          sha=$(git rev-parse HEAD) arch=$(uname -m) target=$PWD/target/manylinux bins=() out=release
+          sha=$(git rev-parse HEAD) arch=$(uname -m) target=$PWD/target/manylinux out=release
           [ "$PROFILE" != dev ] || out=debug
-          [[ $BUILD != *cozy* ]] || bins+=(--bin cozy)
-          [[ $BUILD != *machine-daemon* ]] || bins+=(--bin machine-daemon)
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           cargo fetch --locked
           case $version in
@@ -144,7 +139,7 @@ jobs:
             *) sed -i "0,/^version = \"$version\"$/s//version = \"$version+dev.g${sha:0:8}\"/" Cargo.toml
                cargo update -w --offline ;;
           esac
-          rm -rf "$target/rustup" && mkdir -p "$target" dist/cozy dist/machine-daemon
+          rm -rf "$target/rustup" && mkdir -p "$target" dist/cozy
           # The pinned filesystem provider, embedded as a release embeds it (cl-1091): without it this cozy refuses encrypted projects
           # (vault_dependency_missing). Under the target directory, which the build container mounts. A ref from before it has none.
           securefs=() archive=''
@@ -155,33 +150,19 @@ jobs:
           docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/target/rustup -e COZY_COMMIT="$sha" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${securefs[@]}" \
             -v "$HOME/.cargo/registry:/cargo/registry" -v "$HOME/.cargo/git:/cargo/git" -v "$PWD:/src:ro" -v "$target:/target" -w /src \
             "quay.io/pypa/manylinux_2_28_$arch:2026.10.03-1" \
-            sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.99.1 >&2 && PATH=/tmp/.cargo/bin:$PATH CARGO_HOME=/cargo cargo build --profile "$PROFILE" --locked --offline --target-dir /target -p cozy -p machine-daemon --features "$FEATURES" "$@"' sh "${bins[@]}"
+            sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.99.1 >&2 && PATH=/tmp/.cargo/bin:$PATH CARGO_HOME=/cargo cargo build --profile "$PROFILE" --locked --offline --target-dir /target -p cozy --bin cozy --features "$FEATURES"'
           rm -rf "$target/rustup" && git checkout -- Cargo.toml Cargo.lock
-          if [[ $BUILD == *cozy* ]]; then
-            install -m 0755 "$target/$out/cozy" "dist/cozy/cozy-linux-$arch"
-            (cd dist/cozy && sha256sum "cozy-linux-$arch" > "cozy-linux-$arch.sha256")
-            said=$("dist/cozy/cozy-linux-$arch" --version)
-            case $said in *"+dev.g${sha:0:8}" | *"-dev+g${sha:0:8}") echo "$said" ;; *) echo "::error::the dev cozy says $said"; exit 1 ;; esac
-            # It carries the pinned provider: the archive's bytes are in it.
-            [ -z "$archive" ] || python3 -c 'import sys; sys.exit(open(sys.argv[2], "rb").read() not in open(sys.argv[1], "rb").read())' "dist/cozy/cozy-linux-$arch" "$archive" \
-              || { echo "::error::the dev cozy embeds no securefs, so it refuses encrypted projects (vault_dependency_missing, cl-1091)"; exit 1; }
-          fi
-          if [[ $BUILD == *machine-daemon* ]]; then
-            install -m 0755 "$target/$out/machine-daemon" "dist/machine-daemon/machine-daemon-linux-$arch"
-            "dist/machine-daemon/machine-daemon-linux-$arch" version --json
-          fi
-      - if: contains(inputs.build, 'cozy')
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          install -m 0755 "$target/$out/cozy" "dist/cozy/cozy-linux-$arch"
+          (cd dist/cozy && sha256sum "cozy-linux-$arch" > "cozy-linux-$arch.sha256")
+          said=$("dist/cozy/cozy-linux-$arch" --version)
+          case $said in *"+dev.g${sha:0:8}" | *"-dev+g${sha:0:8}") echo "$said" ;; *) echo "::error::the dev cozy says $said"; exit 1 ;; esac
+          # It carries the pinned provider: the archive's bytes are in it.
+          [ -z "$archive" ] || python3 -c 'import sys; sys.exit(open(sys.argv[2], "rb").read() not in open(sys.argv[1], "rb").read())' "dist/cozy/cozy-linux-$arch" "$archive" \
+            || { echo "::error::the dev cozy embeds no securefs, so it refuses encrypted projects (vault_dependency_missing, cl-1091)"; exit 1; }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cozy-${{ steps.sha.outputs.sha }}
           path: dist/cozy/
-          if-no-files-found: error
-          retention-days: 7
-      - if: contains(inputs.build, 'machine-daemon')
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: machine-daemon-${{ steps.sha.outputs.sha }}
-          path: dist/machine-daemon/machine-daemon-linux-*
           if-no-files-found: error
           retention-days: 7
 

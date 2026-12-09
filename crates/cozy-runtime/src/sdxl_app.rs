@@ -162,7 +162,7 @@ impl SdxlRequestExtras {
         })
     }
 
-    /// Resolve any `init_image` asset references against TensorD's `Invoke.inputs` path map.
+    /// Resolve any `init_image` asset references against Engine's `Invoke.inputs` path map.
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
         if let Some(ref mut src) = self.init_image {
             src.resolve_inputs(inputs_map);

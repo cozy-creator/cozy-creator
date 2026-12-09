@@ -8,7 +8,7 @@
 //!   `krea-2`, `moss-image`, `relayvsr`, `sdxl`, `upscale-dat2`, `birefnet`) depend only on
 //!   `strassen`.
 //! - `crates/cozy-runtime` is the thin persistent `executor-api` worker process that wires
-//!   `executor-api`, `strassen`, and all Tier-1 + Tier-2 model crates together for TensorD serving.
+//!   `executor-api`, `strassen`, and all Tier-1 + Tier-2 model crates together for Engine serving.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]

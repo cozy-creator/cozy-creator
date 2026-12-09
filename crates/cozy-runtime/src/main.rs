@@ -28,7 +28,7 @@ use strassen::models::DenoiseGeometry;
     about = "Persistent zero-Python Rust executor-api GPU worker (TensorFS + strassen::alloc VMM + per-block cuGraphLaunch)"
 )]
 struct Cli {
-    /// Connect to a Calcifer/TensorD `executor-api` listener endpoint (Unix domain socket on
+    /// Connect to a Calcifer/Engine `executor-api` listener endpoint (Unix domain socket on
     /// Linux/macOS, Windows Named Pipe on Windows) and run the persistent worker loop.
     #[arg(long = "connect", value_name = "ENDPOINT", conflicts_with = "socket")]
     connect: Option<PathBuf>,
@@ -43,7 +43,7 @@ struct Cli {
     )]
     socket: Option<PathBuf>,
 
-    /// Optional executor working root directory (for TensorD spawn parity).
+    /// Optional executor working root directory (for Engine spawn parity).
     #[arg(long = "root", value_name = "DIR")]
     root: Option<PathBuf>,
 

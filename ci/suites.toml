@@ -66,7 +66,7 @@ select = ["os:macos", "os:windows"]
 # the packages' questions, and of the crates that install, load and run them; a crate Engine only depends on
 # (api, platform) is not.
 [[cozy-creator.also]]
-paths = ["crates/engine/**", "crates/machine-daemon/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/tensorfs-py/**", "crates/varena/**"]
+paths = ["crates/engine/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/tensorfs-py/**", "crates/varena/**"]
 select = ["imports", "model", "cpu"]
 
 # Model-execution checks follow the controller paths that describe, bind and dispatch models.
@@ -85,7 +85,6 @@ api = ["cli", "cpu", "gpu", "pkg:sdxl", "build:cozy"]
 platform = ["cli", "os:macos", "os:windows", "build:cozy"]
 executor-api = ["cli", "build:cozy"]
 engine = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
-machine-daemon = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
 tensorfs = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
 tensorfs-cuda = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:tensorfs"]
 varena = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]

@@ -112,7 +112,7 @@ impl AllocatorBridge {
     }
 
     /// Update the soft/hard budget limit (for example, when `Start.gpu_memory_limit` or
-    /// `Start.display_limit` arrives from TensorD).
+    /// `Start.display_limit` arrives from Engine).
     pub fn set_budget(&self, budget_bytes: Option<u64>) {
         let mut st = self.state.lock().expect("allocator lock poisoned");
         st.budget_bytes = budget_bytes;

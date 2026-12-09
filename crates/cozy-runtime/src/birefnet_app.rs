@@ -6,7 +6,7 @@
 //! - Canonical 1024×1024 ImageNet preprocessing -> Swin-L + ASPPDeformable + BiRefNetDecoder ->
 //!   bilinear alpha matte back to original resolution -> RGBA transparent cutout, white composite,
 //!   custom RGB composite, or grayscale alpha matte.
-//! - Pure-Rust RGBA/RGB PNG or lossless WebP encoding and TensorD spool custody.
+//! - Pure-Rust RGBA/RGB PNG or lossless WebP encoding and Engine spool custody.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};

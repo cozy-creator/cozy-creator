@@ -2,7 +2,7 @@
 //! LoRA / DoRA / LoKr / AdaLN-Curve remapping & stacking (`xs-238` Track B).
 //!
 //! Matches the authoritative Python `minimax-h3` (`h3.py`, `orbit/__init__.py`) and
-//! `crates/tensorfs/converters/h3.lora.json` / `crates/tensord/src/adapter.rs`:
+//! `crates/tensorfs/converters/h3.lora.json` / `crates/engine/src/adapter.rs`:
 //! - All 5 Alissonerdx plate edit LoRAs (`character_swap`, `head_swap`, `style_transfer`,
 //!   `vfx_edit`, `motion_transfer`) targeting `transformer_ref` with ZERO extra input channels
 //!   (plate conditioning travels through `guide_rows` + `unprotect_guide()`, never Qwen3-VL)
@@ -1186,7 +1186,7 @@ pub struct H3LokrLayer {
     pub target_module: String,
     pub w1: LokrFactor,
     pub w2: LokrFactor,
-    /// Optional explicit alpha (defaults to `rank`, matching `crates/tensord/src/adapter.rs`).
+    /// Optional explicit alpha (defaults to `rank`, matching `crates/engine/src/adapter.rs`).
     pub alpha: Option<f32>,
     /// Optional output row index selection (used for QKV 3-way splits, SwiGLU half-swaps, or `lokr_rows`).
     pub row_indices: Option<Vec<usize>>,

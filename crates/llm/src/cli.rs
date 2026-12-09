@@ -2,7 +2,7 @@
 //! compatibility alias).
 //!
 //! Modes:
-//! 1. **TensorD IPC seam**: `cozy-llama --connect <ENDPOINT> --root <dir>` (or `--socket <path> --root <dir>`, or `--listen <path> --root <dir>`)
+//! 1. **Engine executor-api IPC seam**: `cozy-llama --connect <ENDPOINT> --root <dir>` (or `--socket <path> --root <dir>`, or `--listen <path> --root <dir>`)
 //! 2. **Standalone generation & benchmark**: `cozy-llama --generate (--store <dir> [--header <sha256>] | --gguf <path>) [--mmproj <path>] --prompt "..." --max-tokens 64 --temperature 0.0`
 //! 3. **CPU metadata inspection**: `cozy-llama --inspect-store <dir> --header <sha256>`
 
@@ -27,7 +27,7 @@ use tensorfs::store::{Checkpoint, Store};
     about = "Zero-Python Rust varena-backed llama.cpp executor (text, libmtmd vision, hidden-state extraction)"
 )]
 struct Cli {
-    /// Connect to a TensorD/Calcifer `executor-api` listener endpoint (Unix domain socket on
+    /// Connect to an Engine/Calcifer `executor-api` listener endpoint (Unix domain socket on
     /// Linux/macOS, Windows Named Pipe on Windows). `--socket` is accepted as an alias.
     #[arg(long = "connect", alias = "socket", value_name = "ENDPOINT", conflicts_with = "listen")]
     connect: Option<PathBuf>,
@@ -190,7 +190,7 @@ pub fn run() -> ExitCode {
 
     if cli.connect.is_none() && cli.listen.is_none() {
         eprintln!(
-            "error: provide --connect/--socket <endpoint> (TensorD seam), --listen <path>, --generate (--store <dir> | --gguf <path>) --prompt \"...\", or --inspect-store <dir> --header <sha256>"
+            "error: provide --connect/--socket <endpoint> (Engine executor-api seam), --listen <path>, --generate (--store <dir> | --gguf <path>) --prompt \"...\", or --inspect-store <dir> --header <sha256>"
         );
         return ExitCode::from(2);
     }

@@ -1,7 +1,7 @@
 """xs-189: what an idle cozy costs. After a settle, each cozy process's CPU time and wakeups (its threads' context
 switches, voluntary and not) over a window, and its threads by name: a line a process, the whole as JSON to <out>.
 Local's engine runs in-process inside Calcifer (so its threads and wakeups are measured on the `calcifer` process; any
-standalone `cozy machine serve` / `machine-daemon` is measured separately as `engine`). No Calcifer to measure says so
+standalone `cozy machine serve` is measured separately as `engine`). No Calcifer to measure says so
 on stderr and exits 1, as does a <role>=<n> bound one of that role's processes meets: n wakeups a second or more.
 
     idle.py <settle s> <window s> <out> [<role>=<wakeups a second> ...]
@@ -72,8 +72,6 @@ def role(pid: int) -> str | None:
         return "executor"
     if argv and Path(argv[0]).name == "securefs":
         return "securefs"
-    if argv and Path(argv[0]).name == "machine-daemon":
-        return "engine"
     if not argv or not Path(argv[0]).name.startswith("cozy"):
         return None
     if argv[1:2] == ["__cozy_vault_provider"]:

@@ -5,7 +5,7 @@
 //!   keyframe denoiser with baked `prompt_embeds` — NO `cozy-llama` needed — paired with
 //!   `FlashVSR` 200-tensor 32M GQA streaming decoder).
 //! - Streaming `1080p` / `1440p` / `2160p` RGB8 video super-resolution with optional `16:9`
-//!   letterbox canvas, input MP4 frame decoding + MP4 H.264 muxing (`video-0`), and TensorD
+//!   letterbox canvas, input MP4 frame decoding + MP4 H.264 muxing (`video-0`), and Engine
 //!   spool custody (`result.canonical`).
 
 use std::collections::BTreeMap;
@@ -52,7 +52,7 @@ use strassen::v1::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
-/// Video input source supporting TensorD `Invoke.inputs` paths or inline RGB8 frames (for tests).
+/// Video input source supporting Engine `Invoke.inputs` paths or inline RGB8 frames (for tests).
 #[derive(Debug, Clone, PartialEq)]
 pub enum VideoInputSource {
     Path(PathBuf),
@@ -639,7 +639,7 @@ pub fn run_relayvsr_synthetic_pipeline<W: Write>(
 }
 
 /// Write `relayvsr` MP4 artifact into `<spool>/video-0` and canonical `result.canonical`,
-/// matching TensorD's wire contract.
+/// matching Engine's wire contract.
 pub fn write_relayvsr_spool_outputs(
     invoke: &executor_api::Invoke,
     variant_name: &str,

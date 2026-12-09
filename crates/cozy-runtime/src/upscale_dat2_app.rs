@@ -5,7 +5,7 @@
 //!   [`upscale_dat2::Dat2Model::verify_rpe_biases`] window-orientation enforcement.
 //! - Overlap-tiled linear-ramp blending, min-16 replicate padding, multi-pass escalation, and
 //!   Lanczos-3 final resize with automatic alpha pass-through (`upscale_rgba`).
-//! - Pure-Rust RGB/RGBA PNG or lossless WebP output encoding and TensorD spool custody.
+//! - Pure-Rust RGB/RGBA PNG or lossless WebP output encoding and Engine spool custody.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};

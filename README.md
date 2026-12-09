@@ -187,7 +187,7 @@ cargo build --release -p cozy
 ```
 
 The workspace's crates live in `crates/`: `cozy` (the binary), `cli`, `calcifer`, `engine`,
-`machine-daemon`, `tensorfs`, `varena`, `tensorfs-py`, `api` and `platform`.
+`tensorfs`, `varena`, `tensorfs-py`, `api` and `platform`.
 `crates/tensorfs` is the Rust library and `tfs` CLI; `crates/tensorfs-py` contains its PyO3 bindings,
 Python package and wheel configuration together. The browser player is `web/player`.
 
