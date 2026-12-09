@@ -627,6 +627,50 @@ pub fn validate_quant_linear_shapes(
     Ok((m_i32, n_i32, k_i32))
 }
 
+/// Validate shapes and alignment for pre-quantized INT8 ConvRot linear execution
+/// (`linear_int8_prepared` / `linear_w4a8_prepared`) where `q_act` (`[m, k]`) and `act_scales`
+/// (`[m]`) were already produced by ConvRot-256 FWHT + INT8 quantization and are shared across
+/// sibling projections (e.g. Q/K/V or gate+up). Returns validated `(m, n, k)` as `(i32, i32, i32)`.
+pub fn validate_prepared_int8_linear_shapes(
+    op_name: &str,
+    q_act_dims: &[usize],
+    act_scales_numel: usize,
+    w_dims: &[usize],
+    w_scale_numel: usize,
+    out_dims: &[usize],
+) -> Result<(i32, i32, i32)> {
+    if q_act_dims.len() != 2 || w_dims.len() != 2 || out_dims.len() != 2 {
+        return Err(Error::Config(format!(
+            "{op_name} expects 2D q_act/w/out views (got q_act={q_act_dims:?}, w={w_dims:?}, out={out_dims:?})"
+        )));
+    }
+    let (m, k) = (q_act_dims[0], q_act_dims[1]);
+    let (n, wk) = (w_dims[0], w_dims[1]);
+    if m == 0 || n == 0 || k == 0 {
+        return Err(Error::Config(format!(
+            "{op_name} requires positive dimensions (got m={m}, n={n}, k={k})"
+        )));
+    }
+    if wk != k
+        || out_dims != [m, n]
+        || act_scales_numel < m
+        || w_scale_numel < n
+        || !k.is_multiple_of(256)
+        || k > 32_768
+    {
+        return Err(Error::Config(format!(
+            "{op_name} shape mismatch: q_act=[{m},{k}], w=[{n},{wk}], out={out_dims:?}, act_scales={act_scales_numel} (need >= {m}), w_scale={w_scale_numel} (need >= {n}), requires k % 256 == 0 and k <= 32768"
+        )));
+    }
+    let m_i32 = i32::try_from(m)
+        .map_err(|_| Error::Config(format!("{op_name} m={m} exceeds i32::MAX")))?;
+    let n_i32 = i32::try_from(n)
+        .map_err(|_| Error::Config(format!("{op_name} n={n} exceeds i32::MAX")))?;
+    let k_i32 = i32::try_from(k)
+        .map_err(|_| Error::Config(format!("{op_name} k={k} exceeds i32::MAX")))?;
+    Ok((m_i32, n_i32, k_i32))
+}
+
 /// Validate shapes, alignment, prologue invariants, and buffer sizes for `linear_w4a8` (`w4a8.convrot`,
 /// group-16 E4M3 group scales, ConvRot-256 rotated INT8 activations).
 /// Returns validated `(m, n, k)` as `(i32, i32, i32)`.
@@ -992,8 +1036,8 @@ pub mod gpu {
     use crate::ops::{
         Fp8GemmFamily, Int8GemmBackend, QuantKernelCapabilities, SdpaBackend, select_conv8_config,
         select_fp8_gemm_family, select_int8_gemm_backend, select_sdpa_backend,
-        validate_conv8_3d_shapes, validate_nvfp4_shapes, validate_quant_linear_shapes,
-        validate_svdq_shapes, validate_w4a8_shapes,
+        validate_conv8_3d_shapes, validate_nvfp4_shapes, validate_prepared_int8_linear_shapes,
+        validate_quant_linear_shapes, validate_svdq_shapes, validate_w4a8_shapes,
     };
     use crate::tensor::{DType, TensorView};
     use crate::{Error, Result};
@@ -1034,7 +1078,6 @@ pub mod gpu {
                 out.dims()
             )));
         }
-        cublas.linear_bf16(x.ptr(), w.ptr(), out.ptr(), m, n, k, workspace, stream)?;
         if let Some(b) = bias {
             if b.dtype() != DType::Bf16 || b.numel() != n {
                 return Err(Error::Config(format!(
@@ -1043,7 +1086,22 @@ pub mod gpu {
                     b.dtype()
                 )));
             }
-            ops.add_bias_bf16(out.ptr(), b.ptr(), m as i64, n as i32, stream)?;
+            if !cublas.try_linear_bf16_with_bias(
+                x.ptr(),
+                w.ptr(),
+                b.ptr(),
+                out.ptr(),
+                m,
+                n,
+                k,
+                workspace,
+                stream,
+            )? {
+                cublas.linear_bf16(x.ptr(), w.ptr(), out.ptr(), m, n, k, workspace, stream)?;
+                ops.add_bias_bf16(out.ptr(), b.ptr(), m as i64, n as i32, stream)?;
+            }
+        } else {
+            cublas.linear_bf16(x.ptr(), w.ptr(), out.ptr(), m, n, k, workspace, stream)?;
         }
         Ok(())
     }
@@ -1801,6 +1859,209 @@ pub mod gpu {
                 )?;
             }
             Int8GemmBackend::Gemv => unreachable!("handled above"),
+        }
+        Ok(backend)
+    }
+
+    /// Quantize a BF16/FP16 activation `[m, k]` ONCE via ConvRot-256 Hadamard + per-row INT8
+    /// scaling into `(q_act [m, k] I8, act_scales [m] F32)` so multiple sibling `Int8ConvRot`
+    /// linears sharing `x` (e.g. `to_q`/`to_k`/`to_v` or `gate_proj`/`up_proj`) can skip
+    /// redundant FWHT passes via [`linear_int8_prepared`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn quantize_int8_convrot(
+        ops: &StrassenKernelOps,
+        arch: SmArch,
+        x: &TensorView,
+        q_act: &TensorView,
+        act_scales: &TensorView,
+        prologue: Option<&CozyInt8Prologue>,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if matches!(arch, SmArch::Sm103) {
+            return Err(Error::Unsupported(
+                "quantize_int8_convrot unavailable on Sm103 (no hardware INT8 Tensor Cores)".into(),
+            ));
+        }
+        let x_half = is_half_dtype(x.dtype())?;
+        if q_act.dtype() != DType::I8 || act_scales.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "quantize_int8_convrot requires I8 q_act and F32 act_scales (got q_act={}, act_scales={})",
+                q_act.dtype(),
+                act_scales.dtype()
+            )));
+        }
+        if x.dims().len() != 2 || q_act.dims().len() != 2 {
+            return Err(Error::Config(format!(
+                "quantize_int8_convrot expects 2D x and q_act views (got x={:?}, q_act={:?})",
+                x.dims(),
+                q_act.dims()
+            )));
+        }
+        let reads_packed_2k = match prologue {
+            Some(p) => crate::ops::validate_prologue(p)?,
+            None => false,
+        };
+        let (m, k) = (q_act.dims()[0], q_act.dims()[1]);
+        let expected_x_k = if reads_packed_2k {
+            k.checked_mul(2).ok_or_else(|| {
+                Error::Config(format!("quantize_int8_convrot gated width overflow for k={k}"))
+            })?
+        } else {
+            k
+        };
+        if m == 0
+            || k == 0
+            || x.dims()[0] != m
+            || x.dims()[1] != expected_x_k
+            || act_scales.numel() < m
+            || !k.is_multiple_of(256)
+            || k > 32_768
+        {
+            return Err(Error::Config(format!(
+                "quantize_int8_convrot shape mismatch: x={:?} (expected [{m},{expected_x_k}]), q_act=[{m},{k}], act_scales={}",
+                x.dims(),
+                act_scales.numel()
+            )));
+        }
+        let m_i32 = i32::try_from(m)
+            .map_err(|_| Error::Config(format!("quantize_int8_convrot m={m} exceeds i32::MAX")))?;
+        let k_i32 = i32::try_from(k)
+            .map_err(|_| Error::Config(format!("quantize_int8_convrot k={k} exceeds i32::MAX")))?;
+        if let Some(p) = prologue {
+            ops.rotate_quantize_prologue(
+                x.ptr(),
+                x_half,
+                q_act.ptr(),
+                act_scales.ptr(),
+                m_i32,
+                k_i32,
+                p,
+                stream,
+            )
+        } else if x_half {
+            let empty = CozyInt8Prologue::default();
+            ops.rotate_quantize_prologue(
+                x.ptr(),
+                true,
+                q_act.ptr(),
+                act_scales.ptr(),
+                m_i32,
+                k_i32,
+                &empty,
+                stream,
+            )
+        } else {
+            ops.int8_rotate_quantize(
+                x.ptr(),
+                q_act.ptr(),
+                act_scales.ptr(),
+                m_i32,
+                k_i32,
+                None,
+                stream,
+            )
+        }
+    }
+
+    /// Execute an `Int8ConvRot` GEMM directly over already-rotated & quantized `(q_act, act_scales)`
+    /// produced by [`quantize_int8_convrot`], skipping per-projection FWHT + quantization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_int8_prepared(
+        ops: &StrassenKernelOps,
+        arch: SmArch,
+        q_act: &TensorView,
+        act_scales: &TensorView,
+        w: &TensorView,
+        w_scale: &TensorView,
+        bias: Option<&TensorView>,
+        out: &TensorView,
+        sms: i32,
+        config: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<Int8GemmBackend> {
+        let out_half = is_half_dtype(out.dtype())?;
+        if q_act.dtype() != DType::I8 || w.dtype() != DType::I8 {
+            return Err(Error::Config(format!(
+                "linear_int8_prepared requires I8 q_act and w (got q_act={}, w={})",
+                q_act.dtype(),
+                w.dtype()
+            )));
+        }
+        if act_scales.dtype() != DType::F32 || w_scale.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "linear_int8_prepared requires F32 scales (got act_scales={}, w_scale={})",
+                act_scales.dtype(),
+                w_scale.dtype()
+            )));
+        }
+        let (m_i32, n_i32, k_i32) = validate_prepared_int8_linear_shapes(
+            "linear_int8_prepared",
+            q_act.dims(),
+            act_scales.numel(),
+            w.dims(),
+            w_scale.numel(),
+            out.dims(),
+        )?;
+        let (m, n, k) = (m_i32 as usize, n_i32 as usize, k_i32 as usize);
+        if let Some(b) = bias
+            && (b.dtype() != out.dtype() || b.numel() != n)
+        {
+            return Err(Error::Config(format!(
+                "linear_int8_prepared bias mismatch: expected {n} {} elements, got {:?} ({})",
+                out.dtype(),
+                b.dims(),
+                b.dtype()
+            )));
+        }
+        let mut caps = QuantKernelCapabilities::from_ops(ops);
+        // Prepared inputs are already rotated & quantized; always dispatch a GEMM backend (never GEMV).
+        caps.has_int8_gemv = false;
+        let backend = select_int8_gemm_backend(arch, m, k, false, true, caps).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "linear_int8_prepared unavailable on {arch:?} for shape [{m},{k}] -> [{m},{n}] (caps={caps:?})"
+            ))
+        })?;
+        match backend {
+            Int8GemmBackend::TmaWgmma | Int8GemmBackend::TmaTcgen05 => {
+                ops.int8_tma_gemm(
+                    q_act.ptr(),
+                    w.ptr(),
+                    act_scales.ptr(),
+                    w_scale.ptr(),
+                    bias.map(TensorView::ptr),
+                    out.ptr(),
+                    i64::from(n_i32),
+                    out_half,
+                    m_i32,
+                    n_i32,
+                    k_i32,
+                    sms,
+                    config,
+                    workspace,
+                    stream,
+                )?;
+            }
+            Int8GemmBackend::MmaSyncSm80 => {
+                ops.int8_mma_sync_gemm_with_bias(
+                    q_act.ptr(),
+                    w.ptr(),
+                    act_scales.ptr(),
+                    w_scale.ptr(),
+                    bias.map(TensorView::ptr),
+                    out.ptr(),
+                    i64::from(n_i32),
+                    out_half,
+                    m_i32,
+                    n_i32,
+                    k_i32,
+                    sms,
+                    config,
+                    workspace,
+                    stream,
+                )?;
+            }
+            Int8GemmBackend::Gemv => unreachable!("has_int8_gemv disabled for prepared inputs"),
         }
         Ok(backend)
     }
@@ -3656,5 +3917,80 @@ mod tests {
         );
         assert!(validate_nvfp4_shapes(&[16, 24], &[16, 64], 64 * 12, 64 * 2, 1).is_err());
         assert!(validate_nvfp4_shapes(&[16, 128], &[16, 64], 64 * 64, 64 * 8, 0).is_err());
+    }
+
+    #[test]
+    fn prepared_int8_linear_shape_validation_and_backend_selection() {
+        assert_eq!(
+            validate_prepared_int8_linear_shapes(
+                "linear_int8_prepared",
+                &[4096, 3072],
+                4096,
+                &[1536, 3072],
+                1536,
+                &[4096, 1536],
+            )
+            .unwrap(),
+            (4096, 1536, 3072)
+        );
+        // k not divisible by 256 rejected
+        assert!(
+            validate_prepared_int8_linear_shapes(
+                "linear_int8_prepared",
+                &[16, 128],
+                16,
+                &[64, 128],
+                64,
+                &[16, 64],
+            )
+            .is_err()
+        );
+        // mismatched k rejected
+        assert!(
+            validate_prepared_int8_linear_shapes(
+                "linear_int8_prepared",
+                &[16, 256],
+                16,
+                &[64, 512],
+                64,
+                &[16, 64],
+            )
+            .is_err()
+        );
+        // undersized act_scales or w_scale rejected
+        assert!(
+            validate_prepared_int8_linear_shapes(
+                "linear_int8_prepared",
+                &[16, 256],
+                15,
+                &[64, 256],
+                64,
+                &[16, 64],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_prepared_int8_linear_shapes(
+                "linear_int8_prepared",
+                &[16, 256],
+                16,
+                &[64, 256],
+                63,
+                &[16, 64],
+            )
+            .is_err()
+        );
+        // wrong out shape rejected
+        assert!(
+            validate_prepared_int8_linear_shapes(
+                "linear_int8_prepared",
+                &[16, 256],
+                16,
+                &[64, 256],
+                64,
+                &[16, 32],
+            )
+            .is_err()
+        );
     }
 }

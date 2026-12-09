@@ -19,7 +19,7 @@ use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, T
 use strassen::models::ModelFamily;
 use strassen::nn::{
     AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, add_in_place, cat,
-    copy_into, euler_step_in_place, gate_residual_in_place, silu, swiglu,
+    copy_into, euler_step_in_place, gate_residual_in_place, silu,
 };
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::v1::graph::{StepGraph, geometry_hash};
@@ -242,13 +242,26 @@ impl MinimaxH3RefinerBlock {
         let (heads, hd) = (self.attn.heads, self.attn.head_dim);
         ctx.scope(|s| {
             let n1 = self.norm1.forward(s, x)?;
-            let q = self
-                .norm_q
-                .forward(s, &self.to_q.forward(s, &n1)?.view([1, s_len, heads, hd])?)?;
-            let k = self
-                .norm_k
-                .forward(s, &self.to_k.forward(s, &n1)?.view([1, s_len, heads, hd])?)?;
-            let v = self.to_v.forward(s, &n1)?.view([1, s_len, heads, hd])?;
+            let prep_qkv =
+                Linear::prepare_int8_input(s, &n1, &[&self.to_q, &self.to_k, &self.to_v])?;
+            let q = self.norm_q.forward(
+                s,
+                &self
+                    .to_q
+                    .forward_prepared(s, &prep_qkv)?
+                    .view([1, s_len, heads, hd])?,
+            )?;
+            let k = self.norm_k.forward(
+                s,
+                &self
+                    .to_k
+                    .forward_prepared(s, &prep_qkv)?
+                    .view([1, s_len, heads, hd])?,
+            )?;
+            let v = self
+                .to_v
+                .forward_prepared(s, &prep_qkv)?
+                .view([1, s_len, heads, hd])?;
             let ao = self
                 .attn
                 .forward(
@@ -264,8 +277,7 @@ impl MinimaxH3RefinerBlock {
 
             let n2 = self.norm2.forward(s, x)?;
             let ff0 = self.ff_in.forward(s, &n2)?;
-            let act = swiglu(s, &ff0, false)?;
-            let ff_out = self.ff_out.forward(s, &act)?;
+            let ff_out = self.ff_out.forward_with_swiglu_prologue(s, &ff0, false)?;
             add_in_place(s, x, &ff_out)
         })
     }
@@ -533,9 +545,14 @@ impl MinimaxH3Block {
                     let mut q_c = q_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
                     let mut k_c = k_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
                     let mut v_c = v_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
-                    self.attn.to_q.forward_into(cs, &n1, &mut q_c)?;
-                    self.attn.to_k.forward_into(cs, &n1, &mut k_c)?;
-                    self.attn.to_v.forward_into(cs, &n1, &mut v_c)?;
+                    let prep_qkv = Linear::prepare_int8_input(
+                        cs,
+                        &n1,
+                        &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                    )?;
+                    self.attn.to_q.forward_prepared_into(cs, &prep_qkv, &mut q_c)?;
+                    self.attn.to_k.forward_prepared_into(cs, &prep_qkv, &mut k_c)?;
+                    self.attn.to_v.forward_prepared_into(cs, &prep_qkv, &mut v_c)?;
 
                     let mut q4 = q_c.view([1, len, heads, hd])?;
                     let mut k4 = k_c.view([1, len, heads, hd])?;
@@ -622,8 +639,10 @@ impl MinimaxH3Block {
                     4,
                 )?;
                 let ff0 = self.ffn.ff_in.forward(cs, &n2)?;
-                let act = swiglu(cs, &ff0, false)?;
-                let ff_out = self.ffn.ff_out.forward(cs, &act)?;
+                let ff_out = self
+                    .ffn
+                    .ff_out
+                    .forward_with_swiglu_prologue(cs, &ff0, false)?;
                 gate_residual_chunk(
                     cs,
                     packed_hidden,

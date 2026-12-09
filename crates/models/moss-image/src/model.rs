@@ -384,9 +384,23 @@ impl MossDiTBlock {
         ctx.scope(|s| {
             let attn_out = s.scoped_out([seq, d], hidden.dtype(), |in_s, out| {
                 let norm_a = self.norm1.forward_adaln(in_s, hidden, &m[0], &m[1])?;
-                let mut q = self.proj_q.forward(in_s, &norm_a)?.view([1, seq, h, hd])?;
-                let mut k = self.proj_k.forward(in_s, &norm_a)?.view([1, seq, h, hd])?;
-                let v = self.proj_v.forward(in_s, &norm_a)?.view([1, seq, h, hd])?;
+                let prep_qkv = Linear::prepare_int8_input(
+                    in_s,
+                    &norm_a,
+                    &[&self.proj_q, &self.proj_k, &self.proj_v],
+                )?;
+                let mut q = self
+                    .proj_q
+                    .forward_prepared(in_s, &prep_qkv)?
+                    .view([1, seq, h, hd])?;
+                let mut k = self
+                    .proj_k
+                    .forward_prepared(in_s, &prep_qkv)?
+                    .view([1, seq, h, hd])?;
+                let v = self
+                    .proj_v
+                    .forward_prepared(in_s, &prep_qkv)?
+                    .view([1, seq, h, hd])?;
                 rope.apply_qk_in_place(
                     in_s,
                     &mut q,

@@ -17,7 +17,6 @@ use crate::{Error, Result};
 
 #[cfg(feature = "cuda")]
 use crate::ops::{SdpaBackend, select_sdpa_backend};
-#[cfg(feature = "cuda")]
 use crate::v1::adapter::AttentionBackend;
 
 /// Ulysses Sequence Parallelism mode for [`Attention`].
@@ -552,12 +551,12 @@ impl Attention {
             return Ok(());
         }
 
-        if h_kv != h_q {
-            return Err(Error::Unsupported(format!(
-                "CUDA GQA (heads={h_q} != kv_heads={h_kv}) requires KV head expansion or GQA sidecar kernel"
+        if h_kv == 0 || !h_q.is_multiple_of(h_kv) {
+            return Err(Error::Config(format!(
+                "CUDA GQA requires heads ({h_q}) to be a positive multiple of kv_heads ({h_kv})"
             )));
         }
-        if spec.causal && (d > 256 || !cuda.ops().cudnn_sdpa_causal_available()) {
+        if spec.causal && d > 256 {
             return Err(Error::Unsupported(
                 "CUDA causal SDPA requires cuDNN 9 bottom-right causal SDPA support (head_dim <= 256)".into(),
             ));
@@ -571,75 +570,78 @@ impl Attention {
         } else {
             (ctx.alloc([b, s_q, h_q, d], out.dtype())?, true)
         };
-        let o_stride = out_target.strides()[1] as i64;
 
-        if spec.causal {
-            let out_va = cuda.resolve_va(&out_target)?;
+        let policy = ctx.attn_policy();
+        let mut ran_native_gqa = false;
+        if should_try_native_cudnn_gqa(
+            h_q,
+            h_kv,
+            d,
+            s_q,
+            s_k,
+            spec.causal,
+            policy.backend,
+            cuda.ops().cudnn_sdpa_available(),
+        ) {
             let q_va = cuda.resolve_va(q)?;
             let k_va = cuda.resolve_va(k)?;
             let v_va = cuda.resolve_va(v)?;
-            let q_stride = q.strides()[1] as i64;
-            let k_stride = k.strides()[1] as i64;
-            let v_stride = v.strides()[1] as i64;
-            cuda.ops().cudnn_sdpa_causal_bf16(
+            let out_va = cuda.resolve_va(&out_target)?;
+            ran_native_gqa = crate::cuda_ffi::try_cudnn_gqa_sdpa_bf16(
+                cuda.device(),
                 q_va,
                 k_va,
                 v_va,
                 out_va,
                 b as i32,
                 h_q as i32,
+                h_kv as i32,
                 s_q as i32,
                 s_k as i32,
                 d as i32,
-                q_stride,
-                k_stride,
-                v_stride,
-                o_stride,
+                q.strides()[0] as i64,
+                q.strides()[1] as i64,
+                k.strides()[0] as i64,
+                k.strides()[1] as i64,
+                v.strides()[0] as i64,
+                v.strides()[1] as i64,
+                out_target.strides()[0] as i64,
+                out_target.strides()[1] as i64,
                 scale,
+                spec.causal,
+                ctx.is_capturing(),
+                cuda.cublas_workspace(),
                 cuda.compute_stream(),
             )?;
-        } else if d > 256 {
-            let q_c = contiguous(ctx, q)?;
-            let k_c = contiguous(ctx, k)?;
-            let v_c = contiguous(ctx, v)?;
-            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-                Error::Kernel(format!(
-                    "CUDA Attention head_dim={d} (>256) requires strassen_conv_vae bundle"
-                ))
-            })?;
-            conv_ops.flash_sdpa_bf16(
-                cuda.resolve_va(&q_c)?,
-                cuda.resolve_va(&k_c)?,
-                cuda.resolve_va(&v_c)?,
-                cuda.resolve_va(&out_target)?,
-                b,
-                h_q,
-                s_q,
-                s_k,
-                d,
-                scale,
-                cuda.compute_stream(),
-            )?;
-        } else {
-            let out_va = cuda.resolve_va(&out_target)?;
-            let q_va = cuda.resolve_va(q)?;
-            let k_va = cuda.resolve_va(k)?;
-            let v_va = cuda.resolve_va(v)?;
-            let q_stride = q.strides()[1] as i64;
-            let k_stride = k.strides()[1] as i64;
-            let v_stride = v.strides()[1] as i64;
-            let policy = ctx.attn_policy();
-            let _dense = policy.should_use_dense(spec.layer_idx, spec.step_idx, spec.total_steps);
-            let use_cudnn = match policy.backend {
-                AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
-                AttentionBackend::Fa2 => false,
-                _ => {
-                    select_sdpa_backend(ctx.engine().arch(), d, cuda.ops().cudnn_sdpa_available())
-                        == SdpaBackend::Cudnn9Flash
-                }
+        }
+
+        if !ran_native_gqa {
+            if spec.causal && !cuda.ops().cudnn_sdpa_causal_available() {
+                return Err(Error::Unsupported(
+                    "CUDA causal SDPA requires cuDNN 9 bottom-right causal SDPA support (head_dim <= 256)".into(),
+                ));
+            }
+            // Transparent fallback when GQA could not use native cuDNN 9 GQA (e.g. Fa2 forced,
+            // d > 256, unaligned strides, or cuDNN 9 absent): expand K/V to `h_q` heads.
+            let (k_mha, v_mha): (Tensor, Tensor) = if h_kv != h_q {
+                (
+                    expand_gqa_kv_tensor(ctx, k, h_q)?,
+                    expand_gqa_kv_tensor(ctx, v, h_q)?,
+                )
+            } else {
+                (k.clone(), v.clone())
             };
-            if use_cudnn {
-                cuda.ops().cudnn_sdpa_bf16(
+            let o_stride = out_target.strides()[1] as i64;
+
+            if spec.causal {
+                let out_va = cuda.resolve_va(&out_target)?;
+                let q_va = cuda.resolve_va(q)?;
+                let k_va = cuda.resolve_va(&k_mha)?;
+                let v_va = cuda.resolve_va(&v_mha)?;
+                let q_stride = q.strides()[1] as i64;
+                let k_stride = k_mha.strides()[1] as i64;
+                let v_stride = v_mha.strides()[1] as i64;
+                cuda.ops().cudnn_sdpa_causal_bf16(
                     q_va,
                     k_va,
                     v_va,
@@ -656,44 +658,102 @@ impl Attention {
                     scale,
                     cuda.compute_stream(),
                 )?;
-            } else if select_sdpa_backend(ctx.engine().arch(), d, false)
-                == SdpaBackend::StrassenFlashScalar
-            {
-                cuda.ops().flash_sdpa_bf16_scalar(
-                    q_va,
-                    k_va,
-                    v_va,
-                    out_va,
-                    b as i32,
-                    h_q as i32,
-                    s_q as i32,
-                    s_k as i32,
-                    d as i32,
-                    q_stride,
-                    k_stride,
-                    v_stride,
-                    o_stride,
+            } else if d > 256 {
+                let q_c = contiguous(ctx, q)?;
+                let k_c = contiguous(ctx, &k_mha)?;
+                let v_c = contiguous(ctx, &v_mha)?;
+                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                    Error::Kernel(format!(
+                        "CUDA Attention head_dim={d} (>256) requires strassen_conv_vae bundle"
+                    ))
+                })?;
+                conv_ops.flash_sdpa_bf16(
+                    cuda.resolve_va(&q_c)?,
+                    cuda.resolve_va(&k_c)?,
+                    cuda.resolve_va(&v_c)?,
+                    cuda.resolve_va(&out_target)?,
+                    b,
+                    h_q,
+                    s_q,
+                    s_k,
+                    d,
                     scale,
                     cuda.compute_stream(),
                 )?;
             } else {
-                cuda.ops().flash_sdpa_bf16(
-                    q_va,
-                    k_va,
-                    v_va,
-                    out_va,
-                    b as i32,
-                    h_q as i32,
-                    s_q as i32,
-                    s_k as i32,
-                    d as i32,
-                    q_stride,
-                    k_stride,
-                    v_stride,
-                    o_stride,
-                    scale,
-                    cuda.compute_stream(),
-                )?;
+                let out_va = cuda.resolve_va(&out_target)?;
+                let q_va = cuda.resolve_va(q)?;
+                let k_va = cuda.resolve_va(&k_mha)?;
+                let v_va = cuda.resolve_va(&v_mha)?;
+                let q_stride = q.strides()[1] as i64;
+                let k_stride = k_mha.strides()[1] as i64;
+                let v_stride = v_mha.strides()[1] as i64;
+                let _dense = policy.should_use_dense(spec.layer_idx, spec.step_idx, spec.total_steps);
+                let use_cudnn = match policy.backend {
+                    AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
+                    AttentionBackend::Fa2 => false,
+                    _ => {
+                        select_sdpa_backend(ctx.engine().arch(), d, cuda.ops().cudnn_sdpa_available())
+                            == SdpaBackend::Cudnn9Flash
+                    }
+                };
+                if use_cudnn {
+                    cuda.ops().cudnn_sdpa_bf16(
+                        q_va,
+                        k_va,
+                        v_va,
+                        out_va,
+                        b as i32,
+                        h_q as i32,
+                        s_q as i32,
+                        s_k as i32,
+                        d as i32,
+                        q_stride,
+                        k_stride,
+                        v_stride,
+                        o_stride,
+                        scale,
+                        cuda.compute_stream(),
+                    )?;
+                } else if select_sdpa_backend(ctx.engine().arch(), d, false)
+                    == SdpaBackend::StrassenFlashScalar
+                {
+                    cuda.ops().flash_sdpa_bf16_scalar(
+                        q_va,
+                        k_va,
+                        v_va,
+                        out_va,
+                        b as i32,
+                        h_q as i32,
+                        s_q as i32,
+                        s_k as i32,
+                        d as i32,
+                        q_stride,
+                        k_stride,
+                        v_stride,
+                        o_stride,
+                        scale,
+                        cuda.compute_stream(),
+                    )?;
+                } else {
+                    cuda.ops().flash_sdpa_bf16(
+                        q_va,
+                        k_va,
+                        v_va,
+                        out_va,
+                        b as i32,
+                        h_q as i32,
+                        s_q as i32,
+                        s_k as i32,
+                        d as i32,
+                        q_stride,
+                        k_stride,
+                        v_stride,
+                        o_stride,
+                        scale,
+                        cuda.compute_stream(),
+                    )?;
+                }
             }
         }
 
@@ -817,4 +877,194 @@ fn resolve_row_bias_dims(
         )));
     }
     Ok((bb, hb, qb, kb))
+}
+
+/// Whether CUDA GQA (`h_kv != h_q`) should attempt native cuDNN 9 Composite Flash SDPA directly
+/// without allocating and repeating K/V buffers to `h_q` heads.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn should_try_native_cudnn_gqa(
+    h_q: usize,
+    h_kv: usize,
+    head_dim: usize,
+    seq_q: usize,
+    seq_k: usize,
+    causal: bool,
+    backend: AttentionBackend,
+    cudnn_available: bool,
+) -> bool {
+    cudnn_available
+        && h_kv != h_q
+        && h_kv > 0
+        && h_q.is_multiple_of(h_kv)
+        && head_dim <= 256
+        && (!causal || seq_q <= seq_k)
+        && backend != AttentionBackend::Fa2
+}
+
+/// Expand `[B, S, H_kv, D]` to `[B, S, H_q, D]` by repeating each KV head `H_q / H_kv` times.
+/// Used as a transparent fallback when native cuDNN 9 GQA is unavailable or declined.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn expand_gqa_kv_tensor(
+    ctx: &StepCtx,
+    x: &Tensor,
+    num_heads: usize,
+) -> Result<Tensor> {
+    let (b, seq, num_kv_heads, head_dim) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    if num_kv_heads == num_heads {
+        return Ok(x.clone());
+    }
+    if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
+        return Err(Error::Config(format!(
+            "expand_gqa_kv_tensor requires num_heads ({num_heads}) divisible by num_kv_heads ({num_kv_heads})"
+        )));
+    }
+    let groups = num_heads / num_kv_heads;
+    let x_u = x.unsqueeze(3)?;
+    let refs: Vec<&Tensor> = vec![&x_u; groups];
+    let repeated = cat(ctx, &refs, 3)?;
+    repeated.view([b, seq, num_heads, head_dim])
+}
+
+#[cfg(test)]
+mod gqa_tests {
+    use super::*;
+
+    #[test]
+    fn native_cudnn_gqa_dispatch_policy_checks_all_invariants() {
+        // Krea-2 GQA (48Q:12KV, D=128) non-causal & causal
+        assert!(should_try_native_cudnn_gqa(
+            48,
+            12,
+            128,
+            4096,
+            4096,
+            false,
+            AttentionBackend::Auto,
+            true
+        ));
+        assert!(should_try_native_cudnn_gqa(
+            48,
+            12,
+            128,
+            128,
+            512,
+            true,
+            AttentionBackend::Cudnn9,
+            true
+        ));
+        // MHA (h_q == h_kv) uses standard sidecar MHA path, not GQA helper
+        assert!(!should_try_native_cudnn_gqa(
+            32,
+            32,
+            128,
+            1024,
+            1024,
+            false,
+            AttentionBackend::Auto,
+            true
+        ));
+        // Forced Fa2 declines native cuDNN GQA
+        assert!(!should_try_native_cudnn_gqa(
+            48,
+            12,
+            128,
+            4096,
+            4096,
+            false,
+            AttentionBackend::Fa2,
+            true
+        ));
+        // Unavailable cuDNN declines native cuDNN GQA
+        assert!(!should_try_native_cudnn_gqa(
+            48,
+            12,
+            128,
+            4096,
+            4096,
+            false,
+            AttentionBackend::Auto,
+            false
+        ));
+        // head_dim > 256 or causal seq_q > seq_k or non-divisible heads decline native cuDNN GQA
+        assert!(!should_try_native_cudnn_gqa(
+            48,
+            12,
+            512,
+            1024,
+            1024,
+            false,
+            AttentionBackend::Auto,
+            true
+        ));
+        assert!(!should_try_native_cudnn_gqa(
+            48,
+            12,
+            128,
+            64,
+            32,
+            true,
+            AttentionBackend::Auto,
+            true
+        ));
+        assert!(!should_try_native_cudnn_gqa(
+            48,
+            10,
+            128,
+            128,
+            128,
+            false,
+            AttentionBackend::Auto,
+            true
+        ));
+    }
+
+    #[test]
+    fn gqa_cpu_matches_expanded_mha_non_causal_and_causal() {
+        let ctx = StepCtx::new(4 * 1024 * 1024);
+        ctx.begin_step();
+
+        let (b, s_q, s_k, h_q, h_kv, d) = (2, 5, 7, 8, 2, 16);
+        let q_f32: Vec<f32> = (0..(b * s_q * h_q * d))
+            .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let k_f32: Vec<f32> = (0..(b * s_k * h_kv * d))
+            .map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.05)
+            .collect();
+        let v_f32: Vec<f32> = (0..(b * s_k * h_kv * d))
+            .map(|i| (((i * 19 + 11) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+
+        let q = ctx.from_host_f32(&q_f32, [b, s_q, h_q, d]).unwrap();
+        let k = ctx.from_host_f32(&k_f32, [b, s_k, h_kv, d]).unwrap();
+        let v = ctx.from_host_f32(&v_f32, [b, s_k, h_kv, d]).unwrap();
+
+        let k_exp = expand_gqa_kv_tensor(&ctx, &k, h_q).unwrap();
+        let v_exp = expand_gqa_kv_tensor(&ctx, &v, h_q).unwrap();
+        assert_eq!(k_exp.shape(), &[b, s_k, h_q, d]);
+        assert_eq!(v_exp.shape(), &[b, s_k, h_q, d]);
+
+        let gqa = Attention::gqa(h_q, h_kv, d).unwrap();
+        let mha = Attention::new(h_q, d);
+
+        for causal in [false, true] {
+            let out_gqa = gqa
+                .forward(&ctx, &q, &k, &v, AttnSpec::new().with_causal(causal))
+                .unwrap();
+            let out_mha = mha
+                .forward(&ctx, &q, &k_exp, &v_exp, AttnSpec::new().with_causal(causal))
+                .unwrap();
+            let a = ctx.to_host_f32(&out_gqa).unwrap();
+            let b_ref = ctx.to_host_f32(&out_mha).unwrap();
+            let max_diff = a
+                .iter()
+                .zip(b_ref.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "GQA vs expanded MHA (causal={causal}) max_diff={max_diff}"
+            );
+        }
+    }
 }

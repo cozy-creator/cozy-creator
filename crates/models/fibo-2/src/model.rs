@@ -239,10 +239,10 @@ impl Fibo2FeedForward {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let x1 = self.w1.forward(ctx, x)?;
-        let x3 = self.w3.forward(ctx, x)?;
-        let gated = nn::swiglu_split(ctx, &x1, &x3)?;
-        self.w2.forward(ctx, &gated)
+        let prep = Linear::prepare_int8_input(ctx, x, &[&self.w1, &self.w3])?;
+        let x1 = self.w1.forward_prepared(ctx, &prep)?;
+        let x3 = self.w3.forward_prepared(ctx, &prep)?;
+        self.w2.forward_swiglu_split(ctx, &x1, &x3)
     }
 }
 
@@ -296,18 +296,34 @@ impl Fibo2Attention {
         let kv_src = encoder_hidden.unwrap_or(hidden);
         let sk = kv_src.dim(1)?;
 
-        let mut q = self
-            .to_q
-            .forward(ctx, hidden)?
-            .view([b, sq, self.heads, self.head_dim])?;
-        let mut k = self
-            .to_k
-            .forward(ctx, kv_src)?
-            .view([b, sk, self.heads, self.head_dim])?;
-        let v = self
-            .to_v
-            .forward(ctx, kv_src)?
-            .view([b, sk, self.heads, self.head_dim])?;
+        let (mut q, mut k, v) = if encoder_hidden.is_none() {
+            let prep =
+                Linear::prepare_int8_input(ctx, hidden, &[&self.to_q, &self.to_k, &self.to_v])?;
+            (
+                self.to_q
+                    .forward_prepared(ctx, &prep)?
+                    .view([b, sq, self.heads, self.head_dim])?,
+                self.to_k
+                    .forward_prepared(ctx, &prep)?
+                    .view([b, sk, self.heads, self.head_dim])?,
+                self.to_v
+                    .forward_prepared(ctx, &prep)?
+                    .view([b, sk, self.heads, self.head_dim])?,
+            )
+        } else {
+            let prep_kv = Linear::prepare_int8_input(ctx, kv_src, &[&self.to_k, &self.to_v])?;
+            (
+                self.to_q
+                    .forward(ctx, hidden)?
+                    .view([b, sq, self.heads, self.head_dim])?,
+                self.to_k
+                    .forward_prepared(ctx, &prep_kv)?
+                    .view([b, sk, self.heads, self.head_dim])?,
+                self.to_v
+                    .forward_prepared(ctx, &prep_kv)?
+                    .view([b, sk, self.heads, self.head_dim])?,
+            )
+        };
 
         if let Some(table) = rope {
             table.apply_qk_in_place(ctx, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
