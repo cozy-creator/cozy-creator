@@ -1226,12 +1226,21 @@ fn sent(api: &Api, key: &str) -> Result<Option<Run>, Error> {
     row.map(|row| calcifer.record(&row).map_err(|e| crate::api::Refusal::from(e).0)).transpose()
 }
 
-/// The Runtime the machine `on` describes code with, as it last said; none for a machine not
-/// chosen yet, or one that has not answered.
+/// Cache key for a machine's own interface reading: its Python Runtime version, or
+/// `strassen:<engine-version>` for zero-Python Strassen machines whose `runtime` is empty.
+pub(crate) fn runtime_cache_key(executor_backend: &str, version: &str, runtime: &str) -> Option<String> {
+    if executor_backend == "strassen" {
+        return (!version.is_empty()).then(|| format!("strassen:{version}"));
+    }
+    (!runtime.is_empty()).then(|| runtime.to_owned())
+}
+
+/// The Runtime (or Strassen engine cache key) the machine `on` describes code with, as it last said;
+/// none for a machine not chosen yet, or one that has not answered.
 async fn runtime(api: &Arc<Api>, on: &On) -> Option<String> {
     let On::Machine(name) = on else { return None };
     let machine = api.machines.show(name).await.ok()?;
-    machine.status.map(|status| status.runtime).filter(|runtime| !runtime.is_empty())
+    machine.status.and_then(|status| runtime_cache_key(&status.executor_backend, &status.version, &status.runtime))
 }
 
 /// `uv` (cozy's pinned uv, else PATH's: `tools::uv`) in `dir`, quiet and colorless.
@@ -1584,11 +1593,12 @@ pub(crate) fn forget_readings(project: &str) {
     DESCRIBED.lock().expect("described lock").retain(|(owner, _, _), _| owner.as_deref() != Some(project));
 }
 
-/// The Runtime the machine `on` last said it runs, asking it nothing: no machine starts for a read.
+/// The Runtime (or Strassen engine cache key) the machine `on` last said it runs, asking it nothing: no machine starts for a read.
 fn last_runtime(api: &Api, on: &On) -> Option<String> {
     let On::Machine(name) = on else { return None };
     let row = api.machines.named(name).ok()??;
-    Some(api.machines.frame(&row.name)?.runtime).filter(|runtime| !runtime.is_empty())
+    let frame = api.machines.frame(&row.name)?;
+    runtime_cache_key(&frame.executor_backend, &frame.version, &frame.runtime)
 }
 
 /// `code` as a run `on` its machine reads it: `local/<name>` (a checkout's first-party name, xs-195) and its interface. What that machine's Runtime said installing this

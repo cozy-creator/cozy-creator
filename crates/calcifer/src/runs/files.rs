@@ -205,6 +205,7 @@ pub(crate) fn hold_in(api: &Arc<Api>, project: &str, bytes: &[u8]) -> Result<Dig
 /// `digest`'s upload as `length` bytes: going, or begun from what the store kept of an earlier one.
 fn open(storage: Arc<Store>, digest: Digest, length: u64, project: Option<PathBuf>) -> Result<Arc<Upload>, Refusal> {
     let mut uploads = UPLOADS.lock().expect("uploads lock");
+    uploads.retain(|_, (_, weak)| weak.strong_count() > 0);
     let key = (storage.root().to_owned(), digest);
     if let Some((was, upload)) = uploads.get(&key).and_then(|(was, upload)| Some((*was, upload.upgrade()?))) {
         if was != length {

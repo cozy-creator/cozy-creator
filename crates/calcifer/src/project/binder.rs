@@ -76,6 +76,8 @@ pub(crate) struct Bound {
     pub payload: Map<String, Value>,
     pub warnings: Vec<String>,
     pub cuts: Vec<Cut>,
+    /// Exact RFC 6901 JSON pointer paths in `payload` that hold a `cut:<n>` placeholder.
+    pub cut_slots: Vec<String>,
     /// The mentions its tool can't use, left out.
     pub unused: Vec<Unused>,
 }
@@ -180,17 +182,24 @@ pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
 }
 
 impl Binder<'_> {
+    fn record_cut_slot(&mut self, ptr: &str, value: &str) {
+        if value.starts_with(CUT) {
+            self.bound.cut_slots.push(ptr.to_owned());
+        }
+    }
+
     /// Each declared field, as it's written.
     fn fields(&mut self) -> Result<(), Error> {
         let call = self.call;
         for field in &call.callable.request.fields {
             let at = field.name.as_str();
+            let ptr = pointer("", at);
             if let Type::Pickup(members) = field.ty.plain() {
                 let written = call.fields.get(at).filter(|written| !written.is_null());
                 let value = match (call.pickup, written) {
-                    (Some(pickup), _) => Some(self.pickup(field, members, &json!(pickup.take), pickup.out_frame, pickup.beats_from)?),
+                    (Some(pickup), _) => Some(self.pickup(field, &ptr, members, &json!(pickup.take), pickup.out_frame, pickup.beats_from)?),
                     // A run's own is its gesture, written: `pickup.take=<shot_1.3>` or a video file, and `pickup.out_frame=`.
-                    (None, Some(written)) if call.own.is_none() => Some(self.written_pickup(field, members, written)?),
+                    (None, Some(written)) if call.own.is_none() => Some(self.written_pickup(field, &ptr, members, written)?),
                     _ => None,
                 };
                 if written.is_some() && call.own.is_some() {
@@ -202,7 +211,7 @@ impl Binder<'_> {
                 continue;
             }
             let Some(value) = call.fields.get(at) else { continue };
-            if let Some(value) = self.typed(at, &field.ty, value)? {
+            if let Some(value) = self.typed(at, &ptr, &field.ty, value)? {
                 self.bound.payload.insert(at.to_owned(), value);
             }
         }
@@ -245,57 +254,84 @@ impl Binder<'_> {
     }
 
     /// `value`, written at `at`, as `ty` takes it. None: it's empty, and absent is its default.
-    fn typed(&mut self, at: &str, ty: &Type, value: &Value) -> Result<Option<Value>, Error> {
+    fn typed(&mut self, at: &str, ptr: &str, ty: &Type, value: &Value) -> Result<Option<Value>, Error> {
         if value.is_null() {
             return Ok(None);
         }
         Ok(Some(match (ty.plain(), value) {
             (Type::Str, Value::String(text)) => json!(self.words(at, text)),
-            (Type::Prompt(kinds), Value::String(text)) => self.prompt(at, kinds, text),
+            (Type::Prompt(kinds), Value::String(text)) => self.prompt(at, ptr, kinds, text),
             (Type::Prompt(_), Value::Object(_)) => value.clone(),
             (Type::Asset(kind), _) if is_file(kind) => match self.slot(at, kind, value, false)?.into_iter().next() {
-                Some(named) => json!(named.file),
+                Some(named) => {
+                    self.record_cut_slot(ptr, &named.file);
+                    json!(named.file)
+                }
                 None => return Ok(None),
             },
             // Written whole, as a run gives a file with the files beside it (`video=… video.latents=…`).
             (Type::Media { kind, extras }, Value::Object(written)) => {
                 let file = written.get("file").unwrap_or(&Value::Null);
                 match self.slot(at, kind, file, false)?.into_iter().next() {
-                    Some(named) => self.given(at, &named, extras, written)?,
+                    Some(named) => self.given(at, ptr, &named, extras, written)?,
                     None => return Ok(None),
                 }
             }
             (Type::Media { kind, extras }, _) => match self.slot(at, kind, value, false)?.into_iter().next() {
-                Some(named) => self.media(&named, extras),
+                Some(named) => {
+                    self.record_cut_slot(&pointer(ptr, "file"), &named.file);
+                    self.media(&named, extras)
+                }
                 None => return Ok(None),
             },
             (Type::List(item), _) if matches!(item.plain(), Type::Asset(kind) if is_file(kind)) => {
                 let Type::Asset(kind) = item.plain() else { unreachable!() };
-                Value::Array(self.slot(at, kind, value, true)?.into_iter().map(|named| json!(named.file)).collect())
+                let items = self.slot(at, kind, value, true)?;
+                Value::Array(
+                    items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, named)| {
+                            self.record_cut_slot(&format!("{ptr}/{idx}"), &named.file);
+                            json!(named.file)
+                        })
+                        .collect(),
+                )
             }
             (Type::List(item), _) if matches!(item.plain(), Type::Media { .. }) => {
                 let Type::Media { kind, extras } = item.plain() else { unreachable!() };
-                Value::Array(self.slot(at, kind, value, true)?.iter().map(|named| self.media(named, extras)).collect())
+                let items = self.slot(at, kind, value, true)?;
+                Value::Array(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, named)| {
+                            self.record_cut_slot(&format!("{ptr}/{idx}/file"), &named.file);
+                            self.media(named, extras)
+                        })
+                        .collect(),
+                )
             }
             (Type::List(item), Value::Array(rows)) => {
                 let mut out = vec![];
                 for (n, row) in rows.iter().enumerate() {
-                    out.extend(self.typed(&format!("{at}.{n}"), item, row)?);
+                    let idx = out.len();
+                    out.extend(self.typed(&format!("{at}.{n}"), &format!("{ptr}/{idx}"), item, row)?);
                 }
                 Value::Array(out)
             }
-            (Type::Struct(members), Value::Object(written)) => Value::Object(self.members(at, members, written)?),
+            (Type::Struct(members), Value::Object(written)) => Value::Object(self.members(at, ptr, members, written)?),
             (Type::Shape, Value::String(ratio)) => json!(ratio.trim()),
             _ => value.clone(),
         }))
     }
 
-    fn members(&mut self, at: &str, members: &Struct, written: &Map<String, Value>) -> Result<Map<String, Value>, Error> {
+    fn members(&mut self, at: &str, ptr: &str, members: &Struct, written: &Map<String, Value>) -> Result<Map<String, Value>, Error> {
         let mut out = Map::new();
         for (key, value) in written {
             match members.fields.iter().find(|field| field.name == *key) {
                 Some(field) => {
-                    if let Some(value) = self.typed(&format!("{at}.{key}"), &field.ty, value)? {
+                    if let Some(value) = self.typed(&format!("{at}.{key}"), &pointer(ptr, key), &field.ty, value)? {
                         out.insert(key.clone(), value);
                     }
                 }
@@ -333,7 +369,7 @@ impl Binder<'_> {
 
     /// A prompt: its text, each mention spelled as its box spells itself, and each box it mentions, once, in the order first mentioned; a
     /// version of words goes in place, as its words. What it can't use goes as its name, left out.
-    fn prompt(&mut self, at: &str, kinds: &[String], text: &str) -> Value {
+    fn prompt(&mut self, at: &str, ptr: &str, kinds: &[String], text: &str) -> Value {
         let takes: Vec<&str> = kinds.iter().map(String::as_str).chain(["text"]).collect();
         let (mut references, mut keys, mut said, mut nothing) = (vec![], BTreeSet::new(), vec![], vec![]);
         let text = mentions_replaced(text, &mut |inner| {
@@ -372,6 +408,8 @@ impl Binder<'_> {
                 return Some(words.unwrap_or_else(|| mention.name.to_owned()));
             }
             if keys.insert(named.key.clone()) {
+                let idx = references.len();
+                self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), &named.file);
                 let mut reference = json!({"key": named.key, "type": named.kind, "file": named.file, "description": OFF});
                 if !named.metadata.is_empty() {
                     reference["metadata"] = Value::Object(named.metadata.clone());
@@ -551,28 +589,36 @@ impl Binder<'_> {
             Span::Frames(..) => unreachable!("frames are a range"),
             Span::Angle(angle) if loops => Range::Frame(first(angle.rem_euclid(degrees)) % frames),
             Span::Angle(angle) => {
-                if angle > degrees {
+                if angle < 0.0 {
+                    self.warn(format!("{}: <{}> is before 0°, so Cozy used its first frame.", self.call.name, named.key));
+                } else if angle > degrees {
                     self.warn(format!("{}: <{}> is past its {degrees}° turn, so Cozy used its last frame.", self.call.name, named.key));
                 }
-                Range::Frame(first(angle.min(degrees)).min(frames - 1))
+                Range::Frame(first(angle.clamp(0.0, degrees)).min(frames - 1))
             }
             Span::Turn(from, to) if loops => {
                 let turn = if to - from >= degrees { degrees } else { (to - from).rem_euclid(degrees) };
                 if turn <= 0.0 {
                     return Err(format!("names no part of its {degrees}° turn"));
                 }
-                let start = from.rem_euclid(degrees);
-                let from = first(start) % frames;
+                let mut start = from.rem_euclid(degrees);
+                if start >= degrees || first(start) >= frames {
+                    start = 0.0;
+                }
+                let from = first(start);
                 match end(start + turn).clamp(from + 1, from + frames) {
                     to if to <= frames => Range::Frames { from, to: (to < frames).then_some(to) },
                     to => Range::Wrapped { from, to: to - frames },
                 }
             }
             Span::Turn(from, to) => {
+                if from < 0.0 {
+                    self.warn(format!("{}: <{}> starts before 0°, so Cozy started at 0°.", self.call.name, named.key));
+                }
                 if to > degrees {
                     self.warn(format!("{}: <{}> runs past its {degrees}° turn, so Cozy cut it at the end.", self.call.name, named.key));
                 }
-                let (start, stop) = (from.min(degrees), to.min(degrees));
+                let (start, stop) = (from.clamp(0.0, degrees), to.clamp(0.0, degrees));
                 if stop <= start {
                     return Err(format!("names no part of its {degrees}° turn, which doesn't loop past 0°"));
                 }
@@ -667,7 +713,8 @@ impl Binder<'_> {
 
     /// A file written with the files it's given beside it (`{file, latents}`): what its version holds, and over that each declared extra
     /// that holds a file, as a slot of its kind takes it. Any other is left out, said.
-    fn given(&mut self, at: &str, named: &Named, extras: &Struct, written: &Map<String, Value>) -> Result<Value, Error> {
+    fn given(&mut self, at: &str, ptr: &str, named: &Named, extras: &Struct, written: &Map<String, Value>) -> Result<Value, Error> {
+        self.record_cut_slot(&pointer(ptr, "file"), &named.file);
         let Value::Object(mut out) = self.media(named, extras) else { unreachable!("a file goes as an object") };
         for (key, value) in written.iter().filter(|(key, _)| !["type", "file", "description", "metadata"].contains(&key.as_str())) {
             let kind = extras.fields.iter().find(|extra| extra.name == *key).and_then(|extra| match extra.ty.plain() {
@@ -679,6 +726,7 @@ impl Binder<'_> {
                 continue;
             };
             if let Some(file) = self.slot(&format!("{at}.{key}"), &kind, value, false)?.into_iter().next() {
+                self.record_cut_slot(&pointer(ptr, key), &file.file);
                 out.insert(key.clone(), json!(file.file));
             }
         }
@@ -687,7 +735,7 @@ impl Binder<'_> {
 
     /// A run's own pickup as it's written: its take (a mention, or a file with what it's given), the frame it's picked up at and where
     /// in the beats the new part starts.
-    fn written_pickup(&mut self, field: &Field, members: &Struct, written: &Value) -> Result<Value, Error> {
+    fn written_pickup(&mut self, field: &Field, ptr: &str, members: &Struct, written: &Value) -> Result<Value, Error> {
         let at = &field.name;
         let malformed = || {
             let said = format!("{}'s {at} needs its take and the frame it's picked up at.", self.call.name);
@@ -700,16 +748,16 @@ impl Binder<'_> {
             self.warn(format!("{}'s {at}: {} has no {key}, so Cozy ignored it.", self.call.name, self.call.tool));
         }
         let beats_from = written.get("beats_from").and_then(Value::as_f64);
-        self.pickup(field, members, take, out_frame, beats_from)
+        self.pickup(field, ptr, members, take, out_frame, beats_from)
     }
 
     /// Pick up from here: the take, bound as the pickup's `take` is declared (a box's take by mention, or a file), and the frame it's
     /// picked up at, on the frames it may land on.
-    fn pickup(&mut self, field: &Field, members: &Struct, take: &Value, out_frame: u32, beats_from: Option<f64>) -> Result<Value, Error> {
+    fn pickup(&mut self, field: &Field, ptr: &str, members: &Struct, take: &Value, out_frame: u32, beats_from: Option<f64>) -> Result<Value, Error> {
         let name = self.call.name;
         let at = format!("{}.take", field.name);
         let took = match members.fields.iter().find(|member| member.name == "take") {
-            Some(member) => self.typed(&at, &member.ty, take)?,
+            Some(member) => self.typed(&at, &pointer(ptr, "take"), &member.ty, take)?,
             None => None,
         };
         let Some(took) = took else {
@@ -947,16 +995,238 @@ fn trimmed(number: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-/// Each `cut:<n>` in `payload` as the `n`th of `files`, the cuts' hashes.
-pub(crate) fn cuts_filled(value: &mut Value, files: &[String]) {
-    match value {
-        Value::String(text) => {
-            if let Some(file) = text.strip_prefix(CUT).and_then(|n| n.parse::<usize>().ok()).and_then(|n| files.get(n)) {
-                *text = file.clone();
-            }
+/// RFC 6901 JSON pointer segment appended to `prefix`.
+fn pointer(prefix: &str, key: &str) -> String {
+    let escaped = key.replace('~', "~0").replace('/', "~1");
+    format!("{prefix}/{escaped}")
+}
+
+/// Replaces `cut:<n>` placeholders strictly at the recorded `slots` (RFC 6901 JSON pointers)
+/// so literal `"cut:0"` text in user prompts or non-media fields is never overwritten.
+pub(crate) fn cuts_filled(value: &mut Value, slots: &[String], files: &[String]) {
+    for ptr in slots {
+        if let Some(Value::String(text)) = value.pointer_mut(ptr)
+            && let Some(file) = text.strip_prefix(CUT).and_then(|n| n.parse::<usize>().ok()).and_then(|n| files.get(n))
+        {
+            *text = file.clone();
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| cuts_filled(item, files)),
-        Value::Object(fields) => fields.values_mut().for_each(|item| cuts_filled(item, files)),
-        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::folder::Folder;
+    use super::super::format::State as AssetState;
+    use super::super::written::{Boxed, Written};
+    use api::interface::Callable;
+
+    fn orbit_binder<'a>(
+        call: &'a Call<'a>,
+        loops: bool,
+    ) -> (Binder<'a>, Named) {
+        let mut meta = Map::new();
+        meta.insert("orbit".into(), json!({"degrees": 360.0, "loops": loops}));
+        let sha = format!("sha256:{}", "a".repeat(64));
+        let named = Named {
+            key: "spin".into(),
+            kind: "video".into(),
+            file: sha,
+            files: Files::new(),
+            metadata: meta,
+            made_by: String::new(),
+            own: false,
+        };
+        (Binder { call, bound: Bound::default(), nothing: vec![], unturned: vec![], foreseen: false }, named)
+    }
+
+    fn make_orbit_fixtures(frames: u64) -> (tempfile::TempDir, Callable, Map<String, Value>, Doc, Lock) {
+        let dir = tempfile::tempdir().unwrap();
+        let callable: Callable = serde_json::from_value(json!({
+            "name": "test/tool",
+            "request": { "fields": [] }
+        }))
+        .unwrap();
+        let fields = Map::new();
+        let mut lock = Lock::default();
+        let sha = format!("sha256:{}", "a".repeat(64));
+        lock.files.insert(
+            sha.clone(),
+            folder::File {
+                sha256: sha,
+                path: format!("files/{}.mp4", "a".repeat(64)),
+                frames,
+                fps: 24.0,
+                here: true,
+                ..Default::default()
+            },
+        );
+        let doc = Doc::of(&Folder::at(dir.path()), &Written::default(), &lock).unwrap();
+        (dir, callable, fields, doc, lock)
+    }
+
+    #[test]
+    fn orbit_looping_turn_near_360_wraps_cleanly_without_full_video_clamp() {
+        let (_dir, callable, fields, doc, lock) = make_orbit_fixtures(48);
+        let gone = BTreeSet::new();
+        let call = Call {
+            name: "shot",
+            tool: "test/tool",
+            package: "test",
+            title: "Test",
+            callable: &callable,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &[],
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+        };
+
+        // Start within EVEN * degrees / frames of 360° must wrap start to 0.0 -> frames 0..4, not 0..48.
+        let (mut binder, named) = orbit_binder(&call, true);
+        let res = binder.turned(&named, Span::Turn(359.9999999999, 30.0)).unwrap().unwrap();
+        assert_eq!(res.0, "cut:0");
+        assert_eq!(binder.bound.cuts[0].range, Range::Frames { from: 0, to: Some(4) });
+
+        // -1e-17.rem_euclid(360.0) == 360.0 in IEEE 754: must normalize start to 0.0 -> frames 0..4.
+        let (mut binder, named) = orbit_binder(&call, true);
+        let _ = binder.turned(&named, Span::Turn(-1e-17, 30.0)).unwrap().unwrap();
+        assert_eq!(binder.bound.cuts[0].range, Range::Frames { from: 0, to: Some(4) });
+    }
+
+    #[test]
+    fn orbit_non_looping_negative_angles_warn_and_clamp() {
+        let (_dir, callable, fields, doc, lock) = make_orbit_fixtures(48);
+        let gone = BTreeSet::new();
+        let call = Call {
+            name: "shot",
+            tool: "test/tool",
+            package: "test",
+            title: "Test",
+            callable: &callable,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &[],
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+        };
+
+        let (mut binder, named) = orbit_binder(&call, false);
+        let _ = binder.turned(&named, Span::Angle(-15.0)).unwrap().unwrap();
+        assert_eq!(binder.bound.cuts[0].range, Range::Frame(0));
+        assert!(binder.bound.warnings.iter().any(|w| w.contains("before 0°")));
+
+        let (mut binder, named) = orbit_binder(&call, false);
+        let _ = binder.turned(&named, Span::Turn(-30.0, 90.0)).unwrap().unwrap();
+        assert_eq!(binder.bound.cuts[0].range, Range::Frames { from: 0, to: Some(12) });
+        assert!(binder.bound.warnings.iter().any(|w| w.contains("starts before 0°")));
+
+        let (mut binder, named) = orbit_binder(&call, false);
+        assert!(binder.turned(&named, Span::Turn(-30.0, -10.0)).is_err());
+    }
+
+    #[test]
+    fn cuts_filled_preserves_literal_cut_placeholder_in_prompt_and_strings() {
+        let mut payload = json!({
+            "prompt": {
+                "text": "cut:0",
+                "references": [
+                    {"key": "clip:0-10", "type": "video", "file": "cut:0", "description": ""}
+                ]
+            },
+            "note": "cut:0",
+            "video": "cut:0"
+        });
+        let slots = vec![
+            "/prompt/references/0/file".to_owned(),
+            "/video".to_owned(),
+        ];
+        let digest = format!("sha256:{}", "b".repeat(64));
+        cuts_filled(&mut payload, &slots, std::slice::from_ref(&digest));
+        // Recorded media cut slots are replaced.
+        assert_eq!(payload["prompt"]["references"][0]["file"], json!(digest));
+        assert_eq!(payload["video"], json!(digest));
+        // User prompt text and plain string fields containing literal "cut:0" are NEVER overwritten.
+        assert_eq!(payload["prompt"]["text"], json!("cut:0"));
+        assert_eq!(payload["note"], json!("cut:0"));
+    }
+
+    #[test]
+    fn binder_records_cut_slots_only_for_cut_media_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = format!("sha256:{}", "c".repeat(64));
+        let mut lock = Lock::default();
+        lock.files.insert(
+            sha.clone(),
+            folder::File {
+                sha256: sha.clone(),
+                path: format!("files/{}.mp4", "c".repeat(64)),
+                frames: 100,
+                fps: 24.0,
+                here: true,
+                ..Default::default()
+            },
+        );
+        let mut written = Written::default();
+        written.boxes.push(Boxed {
+            id: "clip-id".into(),
+            name: "clip".into(),
+            fields: vec![("node_kind".into(), json!("video"))],
+            at: None,
+        });
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![Standing {
+            state: AssetState::Current(1),
+            files: Some(Files::from([("video".into(), sha)])),
+            inputs: None,
+            reads: vec![],
+        }];
+        let callable: Callable = serde_json::from_value(json!({
+            "name": "test/tool",
+            "request": {
+                "fields": [
+                    {"name": "prompt", "type": {"prompt": ["video"]}, "wire": "required"},
+                    {"name": "caption", "type": "str", "wire": "optional"}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut fields = Map::new();
+        fields.insert("prompt".into(), json!("Keep literal cut:0 and reference <clip:0-24>"));
+        fields.insert("caption".into(), json!("cut:0"));
+        let gone = BTreeSet::new();
+        let call = Call {
+            name: "shot",
+            tool: "test/tool",
+            package: "test",
+            title: "Test",
+            callable: &callable,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+        };
+        let mut bound = bind(&call).unwrap();
+        assert_eq!(bound.cuts.len(), 1);
+        assert_eq!(bound.cut_slots, vec!["/prompt/references/0/file".to_owned()]);
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let mut payload = Value::Object(std::mem::take(&mut bound.payload));
+        cuts_filled(&mut payload, &bound.cut_slots, std::slice::from_ref(&digest));
+        assert_eq!(payload["prompt"]["references"][0]["file"], json!(digest));
+        assert_eq!(payload["prompt"]["text"], json!("Keep literal cut:0 and reference <clip:0-24>"));
+        assert_eq!(payload["caption"], json!("cut:0"));
     }
 }

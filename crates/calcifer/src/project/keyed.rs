@@ -271,3 +271,32 @@ fn replay(kept: Option<(u16, String, Vec<u8>)>) -> Response {
     headers.insert(REPLAYED, HeaderValue::from_static("true"));
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_preserves_keyed_claim_task_local() {
+        let claim = RefCell::new(Claim {
+            key: Some(("reclaim-key-1".to_owned(), "digest-1".to_owned())),
+            taken: None,
+            answer: None,
+        });
+        let (claimed_key, recorded) = CLAIM
+            .scope(claim, async {
+                super::super::blocking(|| {
+                    let claimed = claimed();
+                    answering(StatusCode::OK, &serde_json::json!({"deleted": true}));
+                    let answer = answer_now();
+                    (claimed, answer)
+                })
+            })
+            .await;
+        assert_eq!(claimed_key, Some(("reclaim-key-1".to_owned(), "digest-1".to_owned())));
+        let (key, said) = recorded.expect("keyed::answering must remain active inside blocking()");
+        assert_eq!(key, "reclaim-key-1");
+        assert_eq!(said.status, StatusCode::OK.as_u16());
+        assert_eq!((said.body)(0, &[]), br#"{"deleted":true}"#);
+    }
+}

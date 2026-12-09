@@ -447,11 +447,14 @@ pub(crate) fn pieces(fields: &Map<String, Value>, reads: &[ReadNow], folder: &Fo
             }
             continue;
         };
+        let Some(path) = folder.path(&file.path) else {
+            continue;
+        };
         let still = file.field() == "image";
         let shape = (file.fps > 0.0).then_some(Shape { width: file.width, height: file.height, fps: file.fps, frames: file.frames });
         pieces.push(Piece {
             asset: read.name.clone(),
-            path: folder.path(&file.path),
+            path,
             digest: file.sha256.clone(),
             file: file.path.clone(),
             shape,
@@ -1109,8 +1112,10 @@ pub(crate) fn files_in(value: &Value, folder: &Folder, lock: &Lock, clips: &Hash
             Value::Object(fields) => fields.iter().for_each(|(key, value)| walk(value, under(key.clone()), folder, lock, clips, found)),
             Value::Array(items) => items.iter().enumerate().for_each(|(n, value)| walk(value, under(n.to_string()), folder, lock, clips, found)),
             Value::String(text) => {
-                if let Some(file) = lock.files.get(text) {
-                    found.push((at, folder.path(&file.path), text.clone()));
+                if let Some(file) = lock.files.get(text)
+                    && let Some(path) = folder.path(&file.path)
+                {
+                    found.push((at, path, text.clone()));
                 } else if let Some(clip) = clips.get(text) {
                     found.push((at, clip.clone(), text.clone()));
                 }

@@ -164,6 +164,9 @@ impl Machines {
     /// computer ordered only by hand (cl-1224); and the newer cozy, the
     /// Hub's, whose line runs Runtimes this one's doesn't (cl-978).
     pub(crate) async fn runtimes(&self, name: &str, frame: &api::machine::StatusFrame, rc: bool) -> (Vec<String>, api::release::Moves, Option<api::release::Newer>) {
+        if frame.executor_backend == "strassen" {
+            return (vec![], api::release::Moves::No, None);
+        }
         let moves = match self.named(name).ok().flatten() {
             Some(row) if row.kind == MachineKind::Added => api::release::Moves::No,
             _ if self.held_by_hand(name).is_some() => api::release::Moves::Held,
@@ -235,7 +238,7 @@ impl Machines {
     /// says so, when nothing of the minor is published or PyPI can't be read.
     pub(crate) async fn own_runtime(&self, name: &str, frame: &api::machine::StatusFrame) -> Result<Option<String>, Error> {
         let local = self.named(name).ok().flatten().is_some_and(|row| row.kind == MachineKind::Local);
-        if !local || api::release::on_runtime_minor(&frame.runtime) {
+        if !local || frame.executor_backend == "strassen" || api::release::on_runtime_minor(&frame.runtime) {
             return Ok(None);
         }
         if crate::update::dev_build() || crate::update::rc_version() {
@@ -778,4 +781,76 @@ pub(crate) async fn check(api: &Arc<Api>, uv: &Path, python: &str, src: &Path, p
         }
         None => error.remedy(format!("import only what cozy-runtime {} has, or raise its floor to a Runtime that has them", floor.version)),
     })
+}
+
+#[cfg(test)]
+mod strassen_tests {
+    use super::*;
+    use api::calcifer::{Component, MachineUpdate};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strassen_skips_own_runtime_and_refuses_explicit_python_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let config = api::config::Config {
+            hub_url: api::config::Origin::parse("http://127.0.0.1:9").unwrap(),
+            ..Default::default()
+        };
+        let machines = Machines::start(calcifer.clone(), home, dir.path(), &config);
+        // Stop background local-engine startup so our recorded Strassen frame stays authoritative.
+        machines.close();
+
+        let frame = api::machine::StatusFrame {
+            version: crate::update::this_release().to_owned(),
+            runtime: String::new(),
+            tensorfs: String::new(),
+            executor_backend: "strassen".to_owned(),
+            platform: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+            ..Default::default()
+        };
+        // Register a Strassen machine row (no live link) so `machines.show` uses the recorded Strassen frame.
+        calcifer
+            .store()
+            .put_machine(&crate::store::MachineRow {
+                name: "strassen-pod".to_owned(),
+                kind: MachineKind::Rental,
+                hub: config.hub_url.as_str().to_owned(),
+                rental_id: Some("rent-strassen-1".to_owned()),
+                endpoint: None,
+                key: dir.path().join("strassen.key"),
+                state: api::calcifer::MachineState::Ready,
+                served: true,
+                reason: None,
+            })
+            .unwrap();
+        machines.record_test_frame("strassen-pod", frame.clone());
+
+        // `own_runtime` and `runtimes` must NOT request Python `cozy-runtime` wheels on Strassen.
+        assert_eq!(machines.own_runtime("local", &frame).await.unwrap(), None);
+        let (runtimes, moves, newer) = machines.runtimes("local", &frame, false).await;
+        assert!(runtimes.is_empty());
+        assert_eq!(moves, api::release::Moves::No);
+        assert!(newer.is_none());
+
+        // Explicit `runtime`, `tensorfs`, and `torch` updates must be refused on Strassen.
+        for (idx, ask) in [
+            MachineUpdate { runtime: Some(Component::Version("0.47.0".into())), ..Default::default() },
+            MachineUpdate { tensorfs: Some(Component::Version("0.20.0".into())), ..Default::default() },
+            MachineUpdate { torch: true, ..Default::default() },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = machines
+                .update(&format!("strassen-explicit-{idx}"), "strassen-pod", ask)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "strassen_no_python");
+        }
+
+        machines.close();
+        calcifer.close();
+    }
 }

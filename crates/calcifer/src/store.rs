@@ -600,6 +600,17 @@ const READERS: usize = 8;
 /// state.db's WAL, emptied once a deletion takes what must leave no trace (cl-984, cl-1031).
 static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("state.db");
 
+/// Runs a blocking operation via `block_in_place` when on a multi-thread Tokio runtime,
+/// or directly when on a current-thread runtime or outside Tokio.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// The store's read connections. WAL lets each read while the writer commits.
 struct Readers {
     idle: Mutex<Vec<Connection>>,
@@ -620,22 +631,31 @@ impl Readers {
 
     /// Every reader, once none reads: held, no read starts until they're let go.
     fn all(&self) -> std::sync::MutexGuard<'_, Vec<Connection>> {
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        while idle.len() < READERS {
-            idle = self.returned.wait(idle).unwrap_or_else(|e| e.into_inner());
-        }
-        idle
+        blocking(|| {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            while idle.len() < READERS {
+                idle = self.returned.wait(idle).unwrap_or_else(|e| e.into_inner());
+            }
+            idle
+        })
     }
 
     /// An idle reader, waited for while every one reads.
     fn take(&self) -> Reader<'_> {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(conn) = idle.pop() {
-                return Reader { readers: self, conn: Some(conn) };
-            }
-            idle = self.returned.wait(idle).unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = idle.pop() {
+            return Reader { readers: self, conn: Some(conn) };
         }
+        drop(idle);
+        blocking(|| {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(conn) = idle.pop() {
+                    return Reader { readers: self, conn: Some(conn) };
+                }
+                idle = self.returned.wait(idle).unwrap_or_else(|e| e.into_inner());
+            }
+        })
     }
 }
 
@@ -695,6 +715,7 @@ fn checkpoint_beside(writer: &mut Connection, path: &Path) -> rusqlite::Result<(
             let (path, beside) = (path.clone(), going.clone());
             let started = std::thread::Builder::new().name("state-checkpoint".into()).spawn(move || {
                 let done = Connection::open(&path).and_then(|conn| {
+                    conn.pragma_update(None, "synchronous", "FULL")?;
                     register_owner(&conn, None)?;
                     conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
                 });
@@ -716,14 +737,16 @@ fn checkpoint_beside(writer: &mut Connection, path: &Path) -> rusqlite::Result<(
 struct Durable {
     /// None: SQLite syncs each commit itself (not in WAL mode).
     wal: Option<PathBuf>,
+    /// Main database path, synced if the WAL was already checkpointed away.
+    db: PathBuf,
     committed: AtomicU64,
-    /// The newest commit a flush covers; held while flushing, so one flush runs at a time.
-    flushed: Mutex<u64>,
+    /// `(flushed_commit, wal_dir_synced)`: held while flushing, so one flush runs at a time.
+    flushed: Mutex<(u64, bool)>,
 }
 
 impl Durable {
     fn sqlite() -> Self {
-        Self { wal: None, committed: AtomicU64::new(0), flushed: Mutex::new(0) }
+        Self { wal: None, db: PathBuf::new(), committed: AtomicU64::new(0), flushed: Mutex::new((0, false)) }
     }
 
     /// Numbers a commit just made, under the writer lock.
@@ -735,19 +758,36 @@ impl Durable {
     /// every commit numbered so far.
     fn wait(&self, commit: u64) -> Result<()> {
         let Some(wal) = &self.wal else { return Ok(()) };
-        let mut flushed = self.flushed.lock().unwrap_or_else(|e| e.into_inner());
-        if *flushed >= commit {
-            return Ok(());
-        }
-        let covers = self.committed.load(Ordering::Acquire);
-        match std::fs::OpenOptions::new().write(true).open(wal) {
-            Ok(file) => file.sync_data().map_err(StoreError::Flush)?,
-            // No WAL: a checkpoint moved every commit into the database and synced it.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(StoreError::Flush(e)),
-        }
-        *flushed = covers;
-        Ok(())
+        blocking(|| {
+            let mut state = self.flushed.lock().unwrap_or_else(|e| e.into_inner());
+            if state.0 >= commit {
+                return Ok(());
+            }
+            let covers = self.committed.load(Ordering::Acquire);
+            match std::fs::OpenOptions::new().write(true).open(wal) {
+                Ok(file) => {
+                    file.sync_data().map_err(StoreError::Flush)?;
+                    if !state.1 {
+                        if let Some(parent) = wal.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            platform::durable::sync_dir(parent).map_err(|e| match e {
+                                platform::Error::Io { source, .. } => StoreError::Flush(source),
+                                other => StoreError::Flush(std::io::Error::other(other.to_string())),
+                            })?;
+                        }
+                        state.1 = true;
+                    }
+                }
+                // No WAL: a checkpoint removed it; sync `state.db` itself and re-sync parent dir on next WAL creation.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    state.1 = false;
+                    let db_file = std::fs::OpenOptions::new().write(true).open(&self.db).map_err(StoreError::Flush)?;
+                    db_file.sync_data().map_err(StoreError::Flush)?;
+                }
+                Err(e) => return Err(StoreError::Flush(e)),
+            }
+            state.0 = covers;
+            Ok(())
+        })
     }
 }
 
@@ -1561,6 +1601,23 @@ macro_rules! journal_methods {
         })
     }
 
+    /// Settles a `Sent` (or `Queued`) run that was canceled and whose machine confirmed it never received it.
+    pub(crate) fn cancel_unsent(&self, id: &str) -> Result<Vec<Event>> {
+        self.write(|tx| match run_in(tx, id)? {
+            Some(row) if matches!(row.state, State::Queued | State::Sent) && row.cancel_requested => end(
+                tx,
+                id,
+                Status::Canceled,
+                Some(Reason {
+                    code: "canceled".into(),
+                    message: "canceled before it was accepted".into(),
+                    ..Default::default()
+                }),
+            ),
+            _ => Ok(vec![]),
+        })
+    }
+
     /// Ends a run its machine never accepted, with `reason`.
     pub(crate) fn fail(&self, id: &str, reason: Reason) -> Result<Vec<Event>> {
         self.write(|tx| match run_in(tx, id)? {
@@ -2068,7 +2125,7 @@ impl Store {
         Ok(Self {
             writer: Mutex::new(writer),
             readers,
-            durable: Durable { wal: wal.then(|| journal.into()), ..Durable::sqlite() },
+            durable: Durable { wal: wal.then(|| journal.into()), db: path.to_path_buf(), ..Durable::sqlite() },
             path: path.to_path_buf(),
         })
     }

@@ -1108,23 +1108,47 @@ async fn fetch_tree(
     drop(preparing);
     fetch(link, target, item.rev, &[], item.length, &manifest, None, moved, gate).await?;
     check(&manifest, item.length, &item.digest).await?;
-    let listed = std::fs::read(&manifest).map_err(unwritable)?;
-    let _ = std::fs::remove_file(&manifest);
+    let reading = batch(gate).await.map_err(Failure::Again)?;
+    let listed = blocking({
+        let manifest = manifest.clone();
+        move || {
+            let bytes = std::fs::read(&manifest)?;
+            let _ = std::fs::remove_file(&manifest);
+            Ok(bytes)
+        }
+    })
+    .await
+    .map_err(unwritable)?;
+    drop(reading);
     let mut read: HashMap<String, PathBuf> = HashMap::new();
     let members =
         tree::parse(&listed).map_err(|e| Failure::Lost { code: "output_unreadable", why: format!("couldn't read the folder's manifest: {e}") })?;
     for (path, tree::Member { length, sha256, .. }) in members {
         let digest = format!("sha256:{sha256}");
         let file = stage.join(&path);
-        if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent).map_err(unwritable)?;
-        }
-        if let Some(first) = read.get(&digest) {
-            std::fs::copy(first, &file).map_err(unwritable)?;
+        let duplicate = read.get(&digest).cloned();
+        let preparing = batch(gate).await.map_err(Failure::Again)?;
+        let copied = blocking({
+            let file = file.clone();
+            move || {
+                if let Some(parent) = file.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if let Some(first) = duplicate {
+                    std::fs::copy(&first, &file)?;
+                    return Ok(true);
+                }
+                let empty = std::fs::File::create(&file)?;
+                empty.set_len(length)?;
+                Ok(false)
+            }
+        })
+        .await
+        .map_err(unwritable)?;
+        drop(preparing);
+        if copied {
             continue;
         }
-        let empty = std::fs::File::create(&file).and_then(|f| f.set_len(length));
-        empty.map_err(unwritable)?;
         let member = machine_client::OutputAt {
             member: path,
             ..target.clone()

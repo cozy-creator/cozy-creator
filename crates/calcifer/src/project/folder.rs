@@ -326,7 +326,11 @@ pub(crate) fn main_of(files: &Files) -> Option<&String> {
 
 /// The words a file of words in the project at `dir` holds (xs-204). None: it isn't here.
 pub(crate) fn words(dir: &Path, file: &File) -> Option<String> {
-    Some(String::from_utf8_lossy(&std::fs::read(dir.join(&file.path)).ok()?).into_owned())
+    let at = safe_file_path(dir, &file.path)?;
+    let mut opened = open_regular(&at).ok()?;
+    let mut bytes = Vec::new();
+    opened.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A piece a cut was made without, and why.
@@ -1581,13 +1585,25 @@ impl Folder {
 
     /// The revision: one more with each commit.
     pub(crate) fn seq(&self) -> u64 {
-        self.held().ok().and_then(|held| held.as_ref().map(|held| held.stored.seq)).unwrap_or(0)
+        match self.held() {
+            Ok(held) => held.as_ref().map_or(0, |held| held.stored.seq),
+            Err(error) => {
+                warn!(code = %error.code, "couldn't read project revision seq");
+                0
+            }
+        }
     }
 
     /// What moves with each commit, this Calcifer's or another connection's that it read again, and with each act that changed what a
     /// read shows and committed nothing.
     pub(crate) fn stamp(&self) -> String {
-        self.held().ok().and_then(|held| held.as_ref().map(|held| format!("{}.{}.{}", held.stored.seq, held.loads, held.shown))).unwrap_or_default()
+        match self.held() {
+            Ok(held) => held.as_ref().map(|held| format!("{}.{}.{}", held.stored.seq, held.loads, held.shown)).unwrap_or_default(),
+            Err(error) => {
+                warn!(code = %error.code, "couldn't read project revision stamp");
+                String::new()
+            }
+        }
     }
 
     /// `change` as one transaction: every write it makes to this project, its history entry and its request's key commit together, or
@@ -2129,7 +2145,7 @@ impl Folder {
     /// Why the files `named` leaves out may be all that's left of this project's takes, not what's done with: the lock lists no version or
     /// run while `files/` holds what nothing names. `reclaim --yes` deletes none of them.
     pub(crate) fn history_lost(&self, lock: &Lock, named: &BTreeSet<String>) -> Option<String> {
-        let unnamed = lock.files.values().filter(|file| !named.contains(&file.sha256) && self.path(&file.path).is_file()).count();
+        let unnamed = lock.files.values().filter(|file| !named.contains(&file.sha256) && self.file_exists(&file.path)).count();
         if unnamed == 0 || !lock.runs.is_empty() || lock.assets.values().any(|held| held.on_record().next().is_some()) {
             return None;
         }
@@ -2139,21 +2155,35 @@ impl Folder {
     /// `lock`'s file table whole, from what needs no record: each file in `files/` names itself, what a version or run names and isn't here has
     /// its hash, and what is measured comes from `measured`, which a read of the file can always make again.
     pub(super) fn fill(&self, lock: &mut Lock, measured: &BTreeMap<String, Measured>) {
+        lock.files.retain(|sha256, file| valid_sha256(sha256) && valid_ext(&file.ext));
         for (sha256, file) in &mut lock.files {
             file.sha256.clone_from(sha256);
             file.path = format!("{FILES}/{}{}", hex_of(sha256), file.ext);
             file.here = false;
         }
         for sha256 in lock.recorded() {
+            if !valid_sha256(&sha256) {
+                continue;
+            }
             let file = lock.files.entry(sha256.clone()).or_default();
+            if !valid_ext(&file.ext) {
+                file.ext.clear();
+            }
             file.path = format!("{FILES}/{}{}", hex_of(&sha256), file.ext);
             file.sha256 = sha256;
         }
         for entry in std::fs::read_dir(self.dir.join(FILES)).into_iter().flatten().flatten() {
+            // Reject symlinks, directories, and non-regular files in `files/`.
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let (hex, rest) = name.split_once('.').unwrap_or((&name, ""));
+            let (hex, ext) = match name.split_once('.') {
+                Some((hex, rest)) => (hex, format!(".{rest}")),
+                None => (name.as_str(), String::new()),
+            };
             // What is named more than its hash and its type is no file of the project's.
-            if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) && !rest.contains('.') {
+            if hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) && valid_ext(&ext) {
                 let file = lock.files.entry(format!("sha256:{hex}")).or_default();
                 file.path = format!("{FILES}/{name}");
                 file.sha256 = format!("sha256:{hex}");
@@ -2193,7 +2223,7 @@ impl Folder {
     pub(crate) fn keep_given(&self, source: &Path, sha256: &str, link: bool) -> Result<(), Error> {
         drop(self.held()?);
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
-        if self.lock()?.files.get(sha256).is_some_and(|file| self.path(&file.path).is_file()) {
+        if self.lock()?.files.get(sha256).is_some_and(|file| self.file_exists(&file.path)) {
             return Ok(());
         }
         let mut head = Vec::new();
@@ -2237,20 +2267,15 @@ impl Folder {
         let (path, old, unlisted) = {
             let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
             let path = file_of(digest, dest);
-            let at = self.dir.join(&path);
+            let at = self.path(&path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file digest {digest}")))?;
             // Held by another program, it's said at once and not waited out: the bytes are kept, and a walk's landing lists them (cl-837).
             let held = (self.held_elsewhere() == Some(true)).then(|| db::held(&self.db()));
             let unmeasured = held.or_else(|| measured.and_then(|measured| self.record_measured(&BTreeMap::from([(digest.to_owned(), measured.clone())])).err()));
-            if !at.is_file() {
-                let dir = self.dir.join(FILES);
-                std::fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
-                match std::fs::hard_link(dest, &at) {
-                    Ok(()) => {
-                        sealed(&at);
-                        durable::soon(&at);
-                    }
-                    Err(_) => drop(self.store(&path, |part| std::fs::copy(dest, part).map(drop))?),
-                }
+            if !valid_cas_file(&at) {
+                self.store(&path, |part| match std::fs::hard_link(dest, part) {
+                    Ok(()) => Ok(()),
+                    Err(_) => std::fs::copy(dest, part).map(drop),
+                })?;
                 // What the canvas draws of it, made now (cl-982): an open never waits on it.
                 if let Some(measured) = measured.filter(|measured| measured.width > 0) {
                     super::thumbs::landed(at.clone(), digest, measured.field(), measured.lasts_ms() as f64 / 1000.0, false);
@@ -2301,7 +2326,7 @@ impl Folder {
                     }),
                 }),
             };
-            (self.path(&path), old.into_inner(), listed.err())
+            (at, old.into_inner(), listed.err())
         };
         if unlisted.is_none() {
             self.drop_unused(&old)?;
@@ -2317,7 +2342,7 @@ impl Folder {
     /// The file `sha256` as the project has it, here or kept by a machine: nothing need come for it.
     pub(crate) fn own(&self, sha256: &str) -> Option<Kept> {
         let file = self.lock().ok()?.files.remove(sha256)?;
-        (file.stays() || self.path(&file.path).is_file()).then(|| Kept { field: file.field(), file, already: true })
+        (file.stays() || self.file_exists(&file.path)).then(|| Kept { field: file.field(), file, already: true })
     }
 
     /// What the file at `at` is, by its bytes: the field that names one of its kind.
@@ -2341,17 +2366,48 @@ impl Folder {
         })
     }
 
-    /// The `http(s)` URL `source`, fetched into `files/<sha256>.<ext>`, its type read from its bytes, and recorded in the lock.
+    /// The `http(s)` URL `source`, streamed directly into a `.part` file under `files/` with incremental SHA-256,
+    /// its type read from its bytes, and recorded in the lock.
     /// Err: why not. A client's own file comes held (`PUT /v1/files`), never by its path.
     pub(crate) async fn import(&self, source: &str) -> Result<Kept, String> {
         if !is_url(source) {
             return Err("it isn't an uploaded file's sha256:<hex>, a file in this project, or an http(s) link".into());
         }
-        let bytes = fetch_url(source).await?;
-        let (kind, field) = media(infer::get(&bytes))?;
-        let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
-        let path = file_named(&sha256, kind.extension());
-        self.recorded(path, sha256, field, |part| std::fs::write(part, &bytes))
+        let files_dir = self.dir.join(FILES);
+        let temp = tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::NamedTempFile> {
+            std::fs::create_dir_all(&files_dir)?;
+            tempfile::Builder::new().prefix(".import-").suffix(".part").tempfile_in(&files_dir)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let fetched = fetch_url_to_file(source, temp).await?;
+        let folder = Self {
+            dir: self.dir.clone(),
+            tools: self.tools.clone(),
+            shared: self.shared.clone(),
+            unsaved: Mutex::default(),
+        };
+        tokio::task::spawn_blocking(move || {
+            let (temp, sha256, head) = match fetched.rehash {
+                false => (fetched.temp, fetched.sha256, fetched.head),
+                true => {
+                    let mut head = Vec::new();
+                    let mut file = std::fs::File::open(fetched.temp.path()).map_err(|e| e.to_string())?;
+                    file.by_ref().take(8192).read_to_end(&mut head).map_err(|e| e.to_string())?;
+                    let sha256 = hash(fetched.temp.path()).map_err(|e| e.into_message())?;
+                    (fetched.temp, sha256, head)
+                }
+            };
+            let (kind, field) = media(infer::get(&head))?;
+            let path = file_named(&sha256, kind.extension());
+            let staged = temp.into_temp_path();
+            folder.recorded(path, sha256, field, |part| {
+                std::fs::rename(&staged, part).or_else(|_| std::fs::copy(&staged, part).map(drop))
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     /// An import's bytes at `path`, written by `write` unless the project has them under any name, named in the lock.
@@ -2360,35 +2416,59 @@ impl Folder {
         path: String,
         sha256: String,
         field: &'static str,
-        write: impl Fn(&Path) -> std::io::Result<()>,
+        write: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<Kept, String> {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(kept) = self.own(&sha256).filter(|kept| self.path(&kept.file.path).is_file()) {
+        if let Some(kept) = self.own(&sha256).filter(|kept| self.file_exists(&kept.file.path)) {
             return Ok(kept);
         }
         let already = !self.store(&path, write).map_err(|e| e.into_message())?;
         Ok(Kept { file: File { path, sha256, ..Default::default() }, field, already })
     }
 
-    /// `path` (a file's) made by `write` at a part beside it and then named, unless it is there. Whether it wrote it.
-    fn store(&self, path: &str, write: impl Fn(&Path) -> std::io::Result<()>) -> Result<bool, Error> {
-        let at = self.dir.join(path);
-        if at.is_file() {
+    /// `path` (a file's) made by `write` at a part beside it, synced before rename, and then named, unless a valid file is there.
+    /// Overwrites corrupt 0-byte files for non-empty digests and removes `.part` on error. Whether it wrote it.
+    fn store(&self, path: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<bool, Error> {
+        let at = self.path(path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file path {path}")))?;
+        if valid_cas_file(&at) {
             return Ok(false);
         }
         let dir = self.dir.join(FILES);
         std::fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
         let part = dir.join(format!(".{}.part", at.file_name().expect("a name").to_string_lossy()));
         let _ = std::fs::remove_file(&part);
-        write(&part).and_then(|()| std::fs::rename(&part, &at)).map_err(|e| io_at(&at, e))?;
+        let placed = write(&part).and_then(|()| {
+            sync_part(&part)?;
+            // If a corrupt 0-byte file or stray symlink occupies `at`, ensure it can be replaced.
+            if let Ok(meta) = std::fs::symlink_metadata(&at) {
+                if meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&at);
+                } else if meta.permissions().readonly() {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&at, perms);
+                }
+            }
+            durable::rename_over(&part, &at)
+        });
+        if let Err(e) = placed {
+            let _ = std::fs::remove_file(&part);
+            return Err(io_at(&at, e));
+        }
         sealed(&at);
         durable::soon(&at);
         Ok(true)
     }
 
-    /// A file's path, as the lock writes it, on this computer.
-    pub(crate) fn path(&self, file: &str) -> PathBuf {
-        self.dir.join(file)
+    /// A validated file path strictly under `files/` (`Component::Normal` only). None if invalid or escaping `files/`.
+    pub(crate) fn path(&self, file: &str) -> Option<PathBuf> {
+        safe_file_path(&self.dir, file)
+    }
+
+    /// Whether `file` is a valid, non-symlink, non-corrupt CAS regular file inside `files/`.
+    pub(crate) fn file_exists(&self, file: &str) -> bool {
+        self.path(file).is_some_and(|at| valid_cas_file(&at))
     }
 
     /// Whether a file the lock names should be here and isn't, so a pull is what it needs: what stays on a machine isn't.
@@ -2413,7 +2493,12 @@ impl Folder {
         }
         let (_, ffprobe) = platform::tools::ffmpeg(&self.tools, &crate::tools::path())?;
         let frames = super::tools::frames_of(&ffprobe, path);
-        self.shared.films.lock().expect("films lock").insert(path.to_owned(), (held, frames));
+        const FILMS_CACHE_MAX: usize = 512;
+        let mut films = self.shared.films.lock().expect("films lock");
+        if films.len() >= FILMS_CACHE_MAX && !films.contains_key(path) {
+            films.clear();
+        }
+        films.insert(path.to_owned(), (held, frames));
         frames
     }
 
@@ -2424,9 +2509,8 @@ impl Folder {
         }
         let Some((found, ffprobe)) = platform::tools::ffmpeg(&self.tools, &crate::tools::path()) else { return Ok(()) };
         let measured: BTreeMap<String, File> = (lock.files.values().filter(|file| file.unmeasured()))
-            .filter(|file| self.dir.join(&file.path).is_file())
             .filter_map(|file| {
-                let path = self.dir.join(&file.path);
+                let path = self.path(&file.path).filter(|at| is_regular_file(at))?;
                 let field = file.field();
                 let facts = if field == "video" && file.width > 0 && !file.shape_only {
                     // Refresh older measurements from the stream header; the duration and frame count are already known.
@@ -2447,8 +2531,10 @@ impl Folder {
                 file.measured_as(probed);
                 // A video that landed: the page plays its preview on a hover. A picture's is made as it lands (`adopt`, an import), not as an
                 // older project's files are measured: thousands at once would hold up its pages (web-scale 43380245255).
-                if needs_picture && file.field() == "video" && file.width > 0 {
-                    super::thumbs::landed(self.dir.join(&file.path), sha256, "video", file.lasts_ms() as f64 / 1000.0, front);
+                if needs_picture && file.field() == "video" && file.width > 0
+                    && let Some(path) = self.path(&file.path).filter(|at| is_regular_file(at))
+                {
+                    super::thumbs::landed(path, sha256, "video", file.lasts_ms() as f64 / 1000.0, front);
                 }
             }
         }
@@ -2504,24 +2590,48 @@ impl Folder {
     /// holds every byte of it, by sha256: else it may be an output's only copy (one `files/` couldn't take, or a folder), and stays, unheld.
     pub(crate) fn sweep(&self, named: &BTreeSet<String>, recorded: &BTreeSet<String>, delete: bool) -> Result<(u64, u64, u64, Vec<Unheld>), Error> {
         let _held = self.collecting();
-        self.swept(named, recorded, delete)
+        let (stats, plan) = self.act(|| {
+            let (stats, plan) = self.plan_sweep(named, recorded, delete)?;
+            if delete {
+                self.update_lock(|lock| {
+                    lock.files.retain(|sha256, _| named.contains(sha256));
+                    lock.runs.retain(|row| named.contains(&row.sha256));
+                })?;
+            }
+            Ok((stats, plan))
+        })?;
+        if delete {
+            self.apply_sweep(&plan);
+        }
+        Ok(stats)
     }
 
-    /// `sweep`, `collecting` held by the caller: in an act it is part of, its answer with it.
-    pub(crate) fn swept(&self, named: &BTreeSet<String>, recorded: &BTreeSet<String>, delete: bool) -> Result<(u64, u64, u64, Vec<Unheld>), Error> {
+    /// Computes what `reclaim` would free without touching disk yet. Called inside `self.act()` while holding `_collecting`.
+    /// Call [`Self::apply_sweep`] strictly *after* SQLite commits.
+    pub(crate) fn plan_sweep(&self, named: &BTreeSet<String>, recorded: &BTreeSet<String>, delete: bool) -> Result<((u64, u64, u64, Vec<Unheld>), SweepPlan), Error> {
         let lock = self.lock()?;
         let (mut files, mut bytes, mut unrecorded) = (0, 0, 0);
+        let mut plan = SweepPlan::default();
         // What stays in `files/`, by the sha256 its name says, which its bytes must say too before anything goes for it.
         let mut held = BTreeMap::new();
         for entry in std::fs::read_dir(self.dir.join(FILES)).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = format!("{FILES}/{name}");
-            let file = lock.files.values().find(|file| file.path == path);
-            if path.contains("/.") || entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let Ok(kind) = entry.file_type() else { continue };
+            // Reject symlinks and directories in `files/`.
+            if kind.is_symlink() || kind.is_dir() || !kind.is_file() {
                 continue;
             }
+            // Stale `.part` files left behind by crashed `Folder::store` writes (excluding active `.import-` downloads).
+            if name.starts_with('.') {
+                if delete && name.ends_with(".part") && !name.starts_with(".import-") {
+                    plan.files.push(entry.path());
+                }
+                continue;
+            }
+            let file = lock.files.values().find(|file| file.path == path);
             let hex = name.split('.').next().unwrap_or_default();
-            if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
                 held.insert(format!("sha256:{hex}"), entry.path());
             }
             if file.is_some_and(|file| named.contains(&file.sha256)) {
@@ -2540,14 +2650,20 @@ impl Folder {
             bytes += entry.metadata().map_or(0, |meta| meta.len());
             files += 1;
             if delete {
-                std::fs::remove_file(entry.path()).map_err(|e| io_at(&entry.path(), e))?;
+                plan.files.push(entry.path());
             }
         }
-        let holds = |sha256: &Option<String>| sha256.as_ref().is_some_and(|sha256| held.get(sha256).is_some_and(|at| hash(at).is_ok_and(|bytes| bytes == *sha256)));
+        let holds = |sha256: &Option<String>| sha256.as_ref().is_some_and(|sha256| held.get(sha256).is_some_and(|at| hash_regular(at).is_ok_and(|bytes| bytes == *sha256)));
         // What runs left where they land, each a file still there or a folder one made.
         let mut unheld = vec![];
         for entry in std::fs::read_dir(self.dir.join(RUNS)).into_iter().flatten().flatten() {
-            let (at, folder) = (entry.path(), entry.file_type().is_ok_and(|kind| kind.is_dir()));
+            let Ok(kind) = entry.file_type() else { continue };
+            let at = entry.path();
+            if kind.is_symlink() {
+                unheld.push(Unheld { path: format!("{RUNS}/{}", entry.file_name().to_string_lossy()), sha256: None, bytes: 0 });
+                continue;
+            }
+            let folder = kind.is_dir();
             let within = hashed(&at);
             let length = within.iter().map(|(_, length)| length).sum();
             if !within.iter().all(|(sha256, _)| holds(sha256)) {
@@ -2558,19 +2674,34 @@ impl Folder {
             files += within.len() as u64;
             bytes += length;
             if delete {
-                let gone = if folder { std::fs::remove_dir_all(&at) } else { std::fs::remove_file(&at) };
-                gone.map_err(|e| io_at(&at, e))?;
+                if folder {
+                    plan.run_dirs.push(at);
+                } else {
+                    plan.files.push(at);
+                }
             }
         }
-        if delete {
-            self.update_lock(|lock| {
-                lock.files.retain(|sha256, _| named.contains(sha256));
-                lock.runs.retain(|row| named.contains(&row.sha256));
-            })?;
-            // Gone once nothing is left in it.
-            let _ = std::fs::remove_dir(self.dir.join(RUNS));
+        Ok(((files, bytes, unrecorded, unheld), plan))
+    }
+
+    /// Executes post-commit disk removals planned by [`Self::plan_sweep`] while `_collecting` is still held.
+    pub(crate) fn apply_sweep(&self, plan: &SweepPlan) {
+        for path in &plan.files {
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(kind = %error.kind(), "a swept project file stays");
+            }
         }
-        Ok((files, bytes, unrecorded, unheld))
+        for dir in &plan.run_dirs {
+            if let Err(error) = std::fs::remove_dir_all(dir)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(kind = %error.kind(), "a swept run folder stays");
+            }
+        }
+        // Gone once nothing is left in it.
+        let _ = std::fs::remove_dir(self.dir.join(RUNS));
     }
 
     /// Held while files are deleted: a file isn't kept between.
@@ -2580,43 +2711,104 @@ impl Folder {
 
     /// Bytes on disk of `sha256`, if here.
     pub(crate) fn size(&self, lock: &Lock, sha256: &str) -> u64 {
-        lock.files.get(sha256).and_then(|file| std::fs::metadata(self.path(&file.path)).ok()).map_or(0, |meta| meta.len())
+        lock.files
+            .get(sha256)
+            .and_then(|file| self.path(&file.path))
+            .and_then(|at| std::fs::symlink_metadata(at).ok())
+            .filter(|meta| meta.file_type().is_file())
+            .map_or(0, |meta| meta.len())
     }
 
     /// Deletes those of `sha256s` nothing in the lock names any more: a tool's old version, free to make again.
+    /// Live-set check and DB update happen atomically inside `self.act()`, and disk unlinks run strictly after commit.
     pub(crate) fn drop_unused(&self, sha256s: &[String]) -> Result<(), Error> {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
-        let lock = self.lock()?;
-        let named = lock.recorded();
-        for sha256 in sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())) {
-            let Some(file) = lock.files.get(sha256) else { continue };
-            let at = self.path(&file.path);
-            let _ = std::fs::remove_file(&at);
-        }
-        let unused: Vec<&String> = sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())).collect();
-        // What was measured of an earlier revision goes with it.
-        self.act(|| {
-            if self.reading_measured(|held| unused.iter().any(|sha256| held.contains_key(*sha256)))? {
+        let paths: Vec<PathBuf> = self.act(|| {
+            let lock = self.lock()?;
+            let named = lock.recorded();
+            let unused: Vec<String> = sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())).cloned().collect();
+            if unused.is_empty() {
+                return Ok(vec![]);
+            }
+            let paths: Vec<PathBuf> = unused
+                .iter()
+                .filter_map(|sha256| lock.files.get(sha256))
+                .filter_map(|file| self.path(&file.path))
+                .collect();
+            // What was measured of an earlier revision goes with it.
+            if self.reading_measured(|held| unused.iter().any(|sha256| held.contains_key(sha256)))? {
                 self.writing_measured(|held| {
-                    held.retain(|sha256, _| !unused.contains(&sha256));
+                    held.retain(|sha256, _| !unused.contains(sha256));
                     Ok(())
                 })?;
             }
-            self.update_lock(|lock| lock.files.retain(|sha256, _| !unused.contains(&sha256)))
-        })
+            self.update_lock(|lock| lock.files.retain(|sha256, _| !unused.contains(sha256)))?;
+            Ok(paths)
+        })?;
+        for at in &paths {
+            if std::fs::symlink_metadata(at).is_ok_and(|meta| meta.file_type().is_file()) {
+                let _ = std::fs::remove_file(at);
+            }
+        }
+        Ok(())
     }
 }
 
-/// The file at `url`, public addresses only at every hop, up to `URL_MOST`. Err: why not.
-async fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
+/// Disk deletions planned inside a transaction, executed strictly after SQLite commits.
+#[derive(Default)]
+pub(crate) struct SweepPlan {
+    files: Vec<PathBuf>,
+    run_dirs: Vec<PathBuf>,
+}
+
+struct Fetched {
+    temp: tempfile::NamedTempFile,
+    sha256: String,
+    head: Vec<u8>,
+    rehash: bool,
+}
+
+/// Streams `url` directly into `temp`, public addresses only at every hop, up to `URL_MOST`,
+/// computing incremental SHA-256 and capturing the first 8 KiB for media detection.
+async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Result<Fetched, String> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let mut written: u64 = 0;
+    let mut hasher = Sha256::new();
+    let mut head = Vec::with_capacity(8192);
+    let mut rehash = false;
     let mut sink = |at: u64, frame: &[u8]| {
-        bytes.truncate(at as usize);
-        if bytes.len() + frame.len() > URL_MOST {
+        if at.saturating_add(frame.len() as u64) > URL_MOST as u64 {
             let detail = format!("it's larger than {}, the most Cozy downloads from a link, so download it yourself and import the file", crate::bytes(URL_MOST as f64));
             return Err(Refusal { code: Code::SOURCE_NOT_ALLOWED, detail });
         }
-        bytes.extend_from_slice(frame);
+        let mut write_io = || -> std::io::Result<()> {
+            let file = temp.as_file_mut();
+            if at != written {
+                file.seek(SeekFrom::Start(at))?;
+                file.set_len(at)?;
+                written = at;
+                rehash = true;
+            }
+            file.write_all(frame)?;
+            Ok(())
+        };
+        let result = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(write_io)
+            }
+            _ => write_io(),
+        };
+        if let Err(e) = result {
+            return Err(Refusal { code: Code::IO_FAILED, detail: e.to_string() });
+        }
+        if !rehash {
+            hasher.update(frame);
+            if head.len() < 8192 {
+                let take = (8192 - head.len()).min(frame.len());
+                head.extend_from_slice(&frame[..take]);
+            }
+        }
+        written = at + frame.len() as u64;
         Ok(())
     };
     match tokio::time::timeout(URL_LONGEST, tensorfs::fetch::get_link(url, &mut sink)).await {
@@ -2626,7 +2818,136 @@ async fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
             let why = refused.detail.split(". ").next().unwrap_or_default();
             Err(why.strip_prefix(&format!("{}: ", tensorfs::fetch::shown(url))).unwrap_or(why).to_owned())
         }
-        Ok(Ok(())) => Ok(bytes),
+        Ok(Ok(())) => {
+            let sha256 = if rehash { String::new() } else { format!("sha256:{}", hex::encode(hasher.finalize())) };
+            Ok(Fetched { temp, sha256, head, rehash })
+        }
+    }
+}
+
+/// SHA-256 hex digest of an empty (0-byte) file.
+const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Whether `sha256` is strictly `"sha256:"` followed by 64 lowercase hex digits.
+pub(super) fn valid_sha256(sha256: &str) -> bool {
+    sha256
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Whether `ext` is empty or `.` followed by ASCII alphanumeric characters.
+pub(super) fn valid_ext(ext: &str) -> bool {
+    ext.is_empty()
+        || ext
+            .strip_prefix('.')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Validates that `file` is strictly `files/<64 lowercase hex>[.<alnum>]` with `Component::Normal` only.
+pub(super) fn safe_file_path(dir: &Path, file: &str) -> Option<PathBuf> {
+    let mut parts = Path::new(file).components();
+    let Some(std::path::Component::Normal(first)) = parts.next() else { return None };
+    let Some(std::path::Component::Normal(name)) = parts.next() else { return None };
+    if first != FILES || parts.next().is_some() {
+        return None;
+    }
+    let name = name.to_str()?;
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    let (hex, ext) = match name.split_once('.') {
+        Some((hex, rest)) => (hex, format!(".{rest}")),
+        None => (name, String::new()),
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) || !valid_ext(&ext) {
+        return None;
+    }
+    Some(dir.join(FILES).join(name))
+}
+
+/// Whether `at` exists and is a regular file (never a symlink or directory).
+pub(super) fn is_regular_file(at: &Path) -> bool {
+    std::fs::symlink_metadata(at).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// Whether `at` is a valid, non-symlink CAS file (a 0-byte file is valid only for the empty SHA-256 digest).
+pub(super) fn valid_cas_file(at: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(at) else { return false };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    if meta.len() == 0 {
+        let hex = at.file_name().and_then(|n| n.to_str()).map(|n| n.split('.').next().unwrap_or_default());
+        return hex == Some(EMPTY_SHA256_HEX);
+    }
+    true
+}
+
+/// Opens `path` without following symlinks and verifies it is a regular file.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    let file = durable::open_nofollow(path, &opts).map_err(|e| match e {
+        platform::Error::Io { source, .. } => source,
+        other => std::io::Error::other(other.to_string()),
+    })?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Flushes a staged `.part` file's data to disk before renaming it into place.
+fn sync_part(part: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        struct RestoreReadOnly<'a>(&'a Path);
+        impl Drop for RestoreReadOnly<'_> {
+            fn drop(&mut self) {
+                if let Ok(meta) = std::fs::symlink_metadata(self.0) {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(true);
+                    let _ = std::fs::set_permissions(self.0, perms);
+                }
+            }
+        }
+        let mut _restore = None;
+        let file = match std::fs::OpenOptions::new().read(true).write(true).open(part) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if let Ok(meta) = std::fs::symlink_metadata(part)
+                    && meta.permissions().readonly()
+                {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    std::fs::set_permissions(part, perms)?;
+                    _restore = Some(RestoreReadOnly(part));
+                    std::fs::OpenOptions::new().read(true).write(true).open(part)?
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let res = match durable::ordered(&file) {
+            Ok(()) => Ok(()),
+            Err(_) => file.sync_data().or_else(|_| file.sync_all()),
+        };
+        drop(file);
+        res
+    }
+    #[cfg(not(windows))]
+    {
+        let file = match std::fs::OpenOptions::new().read(true).write(true).open(part) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::File::open(part)?,
+            Err(e) => return Err(e),
+        };
+        match durable::ordered(&file) {
+            Ok(()) => Ok(()),
+            Err(_) => file.sync_data().or_else(|_| file.sync_all()),
+        }
     }
 }
 
@@ -2661,38 +2982,62 @@ fn media(kind: Option<infer::Type>) -> Result<(infer::Type, &'static str), Strin
 
 /// A file's path, given its extension.
 fn file_named(sha256: &str, ext: &str) -> String {
-    format!("{FILES}/{}.{ext}", hex_of(sha256))
+    let ext = ext.to_ascii_lowercase();
+    let suffix = if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        format!(".{ext}")
+    } else {
+        String::new()
+    };
+    format!("{FILES}/{}{suffix}", hex_of(sha256))
 }
 
 /// A file's path: `files/<hex of sha256>.<the source's extension>`.
 fn file_of(sha256: &str, source: &Path) -> String {
-    let ext = source.extension().map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase())).unwrap_or_default();
+    let ext = source
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
     format!("{FILES}/{}{ext}", hex_of(sha256))
 }
 
-/// Each file at or under `path`, its sha256 and length. One that can't be read has no sha256.
+/// Each file at or under `path`, its sha256 and length. Symlinks and unreadable entries have no sha256.
 fn hashed(path: &Path) -> Vec<(Option<String>, u64)> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => match std::fs::read_dir(path) {
+        Ok(meta) if meta.file_type().is_symlink() => vec![(None, 0)],
+        Ok(meta) if meta.file_type().is_dir() => match std::fs::read_dir(path) {
             Ok(entries) => entries.flat_map(|entry| entry.map_or_else(|_| vec![(None, 0)], |entry| hashed(&entry.path()))).collect(),
             Err(_) => vec![(None, 0)],
         },
-        Ok(meta) => vec![(hash(path).ok(), meta.len())],
-        Err(_) => vec![(None, 0)],
+        Ok(meta) if meta.file_type().is_file() => vec![(hash_regular(path).ok(), meta.len())],
+        _ => vec![(None, 0)],
     }
 }
 
 /// A file in `files/` is named for its bytes: read-only, so that writing to it fails rather than make its name a lie.
 pub(super) fn sealed(path: &Path) {
-    if let Ok(meta) = std::fs::metadata(path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+    {
         let mut permissions = meta.permissions();
         permissions.set_readonly(true);
         let _ = std::fs::set_permissions(path, permissions);
     }
 }
 
+/// Hashes a regular file without following symlinks.
+pub(super) fn hash_regular(path: &Path) -> Result<String, Error> {
+    let mut file = open_regular(path).map_err(|e| io_at(path, e))?;
+    hash_reader(&mut file, path)
+}
+
 pub(crate) fn hash(path: &Path) -> Result<String, Error> {
     let mut file = std::fs::File::open(path).map_err(|e| io_at(path, e))?;
+    hash_reader(&mut file, path)
+}
+
+fn hash_reader(file: &mut std::fs::File, path: &Path) -> Result<String, Error> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 20];
     loop {
@@ -2720,4 +3065,221 @@ fn io_at(path: &Path, error: std::io::Error) -> Error {
 /// Whether two lists of a document's heads name the same ones.
 fn same_heads(a: &[String], b: &[String]) -> bool {
     a.iter().collect::<std::collections::BTreeSet<_>>() == b.iter().collect::<std::collections::BTreeSet<_>>()
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    fn init_project(dir: &Path) -> Folder {
+        let db_path = dir.join(db::DB);
+        db::create(&db_path, &db::Stored::default(), &[], &[]).unwrap();
+        db::set_identity(&mut db::open(&db_path).unwrap(), &db_path, "audit-test-id", "Audit Test", None).unwrap();
+        Folder::at(dir)
+    }
+
+    #[test]
+    fn path_validation_rejects_traversal_and_invalid_digests_and_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let good_hex = "a".repeat(64);
+        let good_sha = format!("sha256:{good_hex}");
+
+        assert!(valid_sha256(&good_sha));
+        assert!(!valid_sha256("sha256:../../.ssh/id_rsa"));
+        assert!(!valid_sha256(&format!("sha256:{}", "A".repeat(64))));
+        assert!(!valid_sha256("sha256:abcd"));
+        assert!(!valid_sha256(&good_hex));
+
+        assert!(valid_ext(""));
+        assert!(valid_ext(".png"));
+        assert!(valid_ext(".mp4"));
+        assert!(!valid_ext(".png/../../x"));
+        assert!(!valid_ext(".."));
+        assert!(!valid_ext("."));
+        assert!(!valid_ext(".foo-bar"));
+
+        assert_eq!(folder.path(&format!("files/{good_hex}.png")), Some(dir.path().join("files").join(format!("{good_hex}.png"))));
+        assert_eq!(folder.path(&format!("files/{good_hex}")), Some(dir.path().join("files").join(&good_hex)));
+        assert!(folder.path("../outside.txt").is_none());
+        assert!(folder.path("files/../../outside.txt").is_none());
+        assert!(folder.path("/etc/passwd").is_none());
+        assert!(folder.path(&format!("files/.{good_hex}.part")).is_none());
+        assert!(folder.path("files/not-a-hash.txt").is_none());
+    }
+
+    #[test]
+    fn db_read_rejects_traversal_sha256_and_ext_in_lock_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let _folder = init_project(dir.path());
+        let db_path = dir.path().join(db::DB);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+
+        // Inject a crafted traversal sha256 into lock_files.
+        conn.execute(
+            "INSERT INTO lock_files (sha256, record) VALUES (?1, ?2)",
+            rusqlite::params!["sha256:../../.ssh/id_rsa", r#"{"ext":".txt"}"#],
+        )
+        .unwrap();
+        let err = db::read(&conn, &db_path).unwrap_err();
+        assert_eq!(err.code, "project_db_invalid");
+
+        // Replace with a valid sha256 but crafted traversal ext.
+        conn.execute("DELETE FROM lock_files", []).unwrap();
+        let valid_sha = format!("sha256:{}", "b".repeat(64));
+        conn.execute(
+            "INSERT INTO lock_files (sha256, record) VALUES (?1, ?2)",
+            rusqlite::params![valid_sha, r#"{"ext":"/../../secret"}"#],
+        )
+        .unwrap();
+        let err = db::read(&conn, &db_path).unwrap_err();
+        assert_eq!(err.code, "project_db_invalid");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_in_files_and_runs_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, b"top-secret").unwrap();
+
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir_all(project_dir.join(FILES)).unwrap();
+        let folder = init_project(&project_dir);
+
+        let hex = "c".repeat(64);
+        let link_name = format!("{hex}.txt");
+        let link_path = project_dir.join(FILES).join(&link_name);
+        symlink(&outside, &link_path).unwrap();
+
+        // `fill` must not register symlinks as present files.
+        let mut lock = Lock::default();
+        folder.fill(&mut lock, &BTreeMap::new());
+        assert!(!lock.files.contains_key(&format!("sha256:{hex}")));
+
+        // `file_exists`, `open_regular`, `words`, and `hashed` must all reject the symlink.
+        let rel = format!("{FILES}/{link_name}");
+        assert!(!folder.file_exists(&rel));
+        assert!(open_regular(&link_path).is_err());
+        let file = File { sha256: format!("sha256:{hex}"), path: rel, here: true, ..Default::default() };
+        assert!(words(&project_dir, &file).is_none());
+        assert_eq!(hashed(&link_path), vec![(None, 0)]);
+    }
+
+    #[test]
+    fn store_cleans_part_on_error_and_self_heals_zero_byte_corrupt_cas_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let payload = b"hello crash-safe cas";
+        let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(payload)));
+        let rel = file_named(&sha256, "bin");
+        let at = folder.path(&rel).unwrap();
+        let part = dir.path().join(FILES).join(format!(".{}.part", at.file_name().unwrap().to_string_lossy()));
+
+        // Failed write must clean up its `.part` file.
+        let err = folder.store(&rel, |p| {
+            std::fs::write(p, b"partial")?;
+            Err(std::io::Error::other("simulated crash"))
+        });
+        assert!(err.is_err());
+        assert!(!part.exists(), "failed store must remove .part file");
+        assert!(!at.exists());
+
+        // Simulate a 0-byte read-only corrupt file left behind by power loss for a non-empty digest.
+        std::fs::create_dir_all(dir.path().join(FILES)).unwrap();
+        std::fs::write(&at, b"").unwrap();
+        sealed(&at);
+        assert!(!valid_cas_file(&at), "0-byte file for non-empty digest must be treated as corrupt");
+        assert!(!folder.file_exists(&rel));
+
+        // Re-storing must overwrite the corrupt 0-byte file cleanly.
+        let wrote = folder.store(&rel, |p| std::fs::write(p, payload)).unwrap();
+        assert!(wrote, "store must overwrite corrupt 0-byte file");
+        assert_eq!(std::fs::read(&at).unwrap(), payload);
+        assert!(valid_cas_file(&at));
+
+        // A 0-byte file whose digest IS the empty SHA-256 must be accepted and not rewritten.
+        let empty_rel = format!("{FILES}/{EMPTY_SHA256_HEX}.bin");
+        let empty_at = folder.path(&empty_rel).unwrap();
+        let wrote = folder.store(&empty_rel, |p| std::fs::write(p, b"")).unwrap();
+        assert!(wrote);
+        assert!(valid_cas_file(&empty_at));
+        let wrote_again = folder.store(&empty_rel, |p| std::fs::write(p, b"should-not-run")).unwrap();
+        assert!(!wrote_again);
+
+        // Hard-linking a sealed read-only source into `.part` must flush and commit cleanly.
+        let ro_payload = b"readonly-hardlink-cas";
+        let ro_src = dir.path().join("ro-source.bin");
+        std::fs::write(&ro_src, ro_payload).unwrap();
+        sealed(&ro_src);
+        let ro_sha = format!("sha256:{}", hex::encode(Sha256::digest(ro_payload)));
+        let ro_rel = file_named(&ro_sha, "bin");
+        let ro_at = folder.path(&ro_rel).unwrap();
+        let wrote = folder
+            .store(&ro_rel, |p| std::fs::hard_link(&ro_src, p).or_else(|_| std::fs::copy(&ro_src, p).map(drop)))
+            .unwrap();
+        assert!(wrote);
+        assert_eq!(std::fs::read(&ro_at).unwrap(), ro_payload);
+    }
+
+    #[test]
+    fn transactional_drop_unused_and_sweep_plan_only_unlink_post_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let used_bytes = b"used-file-bytes";
+        let dead_bytes = b"dead-file-bytes";
+        let used_src = dir.path().join("used.txt");
+        let dead_src = dir.path().join("dead.txt");
+        std::fs::write(&used_src, used_bytes).unwrap();
+        std::fs::write(&dead_src, dead_bytes).unwrap();
+
+        let used_sha = folder.keep(&used_src).unwrap();
+        let dead_sha = folder.keep(&dead_src).unwrap();
+        let used_path = folder.path(&file_of(&used_sha, &used_src)).unwrap();
+        let dead_path = folder.path(&file_of(&dead_sha, &dead_src)).unwrap();
+
+        // Record only `used_sha` on a live asset version.
+        folder
+            .update_lock(|lock| {
+                lock.asset_mut("shot", "text").versions.push(Version {
+                    number: 1,
+                    files: Files::from([("text".into(), used_sha.clone())]),
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+
+        // `drop_unused` must preserve the referenced file and delete the unreferenced one.
+        folder.drop_unused(&[used_sha.clone(), dead_sha.clone()]).unwrap();
+        assert!(used_path.exists());
+        assert!(!dead_path.exists());
+
+        // Stage another unreferenced file plus a stale `.part` and an active `.import-*.part`.
+        let dead2_sha = folder.keep(&dead_src).unwrap();
+        let stale_part = dir.path().join(FILES).join(format!(".{}.txt.part", hex_of(&dead2_sha)));
+        let active_import = dir.path().join(FILES).join(".import-live.part");
+        std::fs::write(&stale_part, b"stale").unwrap();
+        std::fs::write(&active_import, b"downloading").unwrap();
+
+        // Dry-run `sweep(..., false)` must report the file without deleting it.
+        let named = BTreeSet::from([used_sha.clone()]);
+        let recorded = BTreeSet::from([used_sha.clone(), dead2_sha.clone()]);
+        let (dry_files, _, _, _) = folder.sweep(&named, &recorded, false).unwrap();
+        assert_eq!(dry_files, 1);
+        assert!(dead_path.exists());
+
+        // `plan_sweep` must NOT touch disk before `apply_sweep` runs.
+        let ((files, _, _, _), plan) = folder.plan_sweep(&named, &recorded, true).unwrap();
+        assert_eq!(files, 1);
+        assert!(dead_path.exists(), "plan_sweep must not unlink before commit");
+        assert!(stale_part.exists(), "plan_sweep must not unlink stale .part before commit");
+
+        folder.apply_sweep(&plan);
+        assert!(!dead_path.exists());
+        assert!(!stale_part.exists(), "stale .part must be pruned by apply_sweep");
+        assert!(active_import.exists(), "active .import-*.part must not be pruned");
+        assert!(used_path.exists());
+    }
 }

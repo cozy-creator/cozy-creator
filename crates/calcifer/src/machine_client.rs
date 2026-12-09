@@ -735,18 +735,26 @@ fn transport(error: reqwest::Error) -> Error {
     }
 }
 
+/// How long `presented_leaf` waits for TCP connect + TLS handshake.
+const LEAF_WAIT: Duration = Duration::from_secs(10);
+
 /// The TLS leaf (DER) the machine at `address` presents, whatever it is. Nothing is sent: the
 /// handshake is refused once the leaf is seen.
 pub(crate) async fn presented_leaf(address: &str) -> Result<Vec<u8>, Error> {
     let unreachable = |e: std::io::Error| Error::Unreachable(format!("{address}: {e}"));
+    let timed_out = || Error::Unreachable(format!("{address}: TLS probe timed out after {}s", LEAF_WAIT.as_secs()));
     let pinned = Arc::new(Pinned::new([0; 32]));
-    let tcp = tokio::net::TcpStream::connect(address)
+    let tcp = tokio::time::timeout(LEAF_WAIT, tokio::net::TcpStream::connect(address))
         .await
+        .map_err(|_| timed_out())?
         .map_err(unreachable)?;
     let name = ServerName::try_from(SERVER_NAME).expect("a DNS name");
-    let refused = tokio_rustls::TlsConnector::from(Arc::new(tls(pinned.clone())))
-        .connect(name, tcp)
-        .await;
+    let refused = tokio::time::timeout(
+        LEAF_WAIT,
+        tokio_rustls::TlsConnector::from(Arc::new(tls(pinned.clone()))).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| timed_out())?;
     let seen = pinned.seen.lock().unwrap_or_else(|e| e.into_inner()).take();
     match (seen, refused) {
         (Some(leaf), _) => Ok(leaf),
@@ -849,6 +857,9 @@ mod sse {
         pub data: String,
     }
 
+    /// Maximum buffered bytes per SSE line or event before rejecting the stream (16 MiB).
+    pub(crate) const MAX_BUFFER: usize = 16 * 1024 * 1024;
+
     /// Events from bytes fed in pieces of any size.
     #[derive(Default)]
     pub(crate) struct Decoder {
@@ -856,6 +867,8 @@ mod sse {
         pending: Event,
         after_cr: bool,
         started: bool,
+        line_overflow: bool,
+        event_overflow: bool,
         ready: VecDeque<Result<Event, String>>,
     }
 
@@ -866,18 +879,31 @@ mod sse {
                     b'\n' if std::mem::take(&mut self.after_cr) => {}
                     b'\n' | b'\r' => {
                         self.after_cr = byte == b'\r';
+                        if std::mem::take(&mut self.line_overflow) {
+                            self.line.clear();
+                            continue;
+                        }
                         let line = std::mem::take(&mut self.line);
                         self.line_ended(&line);
                     }
                     _ => {
                         self.after_cr = false;
+                        if self.line_overflow {
+                            continue;
+                        }
+                        if self.line.len() >= MAX_BUFFER {
+                            self.line.clear();
+                            self.line_overflow = true;
+                            self.ready.push_back(Err("an event line exceeded 16 MiB".into()));
+                            continue;
+                        }
                         self.line.push(byte);
                     }
                 }
             }
         }
 
-        /// The next event decoded so far, or a line that is not UTF-8.
+        /// The next event decoded so far, or a line that is not UTF-8 or exceeds the buffer cap.
         pub(crate) fn next(&mut self) -> Option<Result<Event, String>> {
             self.ready.pop_front()
         }
@@ -891,6 +917,10 @@ mod sse {
                 line = line.strip_prefix('\u{feff}').unwrap_or(line);
             }
             if line.is_empty() {
+                if std::mem::take(&mut self.event_overflow) {
+                    self.pending = Event::default();
+                    return;
+                }
                 let mut event = std::mem::take(&mut self.pending);
                 if event.data.pop().is_some() {
                     if event.event.is_empty() {
@@ -900,11 +930,28 @@ mod sse {
                 }
                 return;
             }
+            if self.event_overflow {
+                return;
+            }
             let (field, value) = line.split_once(':').unwrap_or((line, ""));
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
-                "event" => self.pending.event = value.into(),
+                "event" => {
+                    if self.pending.data.len().saturating_add(value.len()) > MAX_BUFFER {
+                        self.pending = Event::default();
+                        self.event_overflow = true;
+                        self.ready.push_back(Err("an event exceeded 16 MiB".into()));
+                        return;
+                    }
+                    self.pending.event = value.into();
+                }
                 "data" => {
+                    if self.pending.event.len().saturating_add(self.pending.data.len()).saturating_add(value.len()).saturating_add(1) > MAX_BUFFER {
+                        self.pending = Event::default();
+                        self.event_overflow = true;
+                        self.ready.push_back(Err("an event exceeded 16 MiB".into()));
+                        return;
+                    }
                     self.pending.data.push_str(value);
                     self.pending.data.push('\n');
                 }
@@ -912,5 +959,33 @@ mod sse {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sse::{Decoder, MAX_BUFFER};
+
+    #[test]
+    fn sse_decoder_rejects_oversized_line_and_event() {
+        let mut decoder = Decoder::default();
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..(MAX_BUFFER / chunk.len() + 1) {
+            decoder.feed(&chunk);
+        }
+        let err = decoder.next().expect("expected overflow error").unwrap_err();
+        assert!(err.contains("16 MiB"), "unexpected error: {err}");
+
+        // Oversized multi-line event payload also fails closed.
+        let mut decoder = Decoder::default();
+        let mut line = Vec::with_capacity(1024 * 1024 + 8);
+        line.extend_from_slice(b"data: ");
+        line.extend(std::iter::repeat_n(b'x', 1024 * 1024));
+        line.push(b'\n');
+        for _ in 0..(MAX_BUFFER / (1024 * 1024) + 1) {
+            decoder.feed(&line);
+        }
+        let err = decoder.next().expect("expected event overflow error").unwrap_err();
+        assert!(err.contains("16 MiB"), "unexpected error: {err}");
     }
 }

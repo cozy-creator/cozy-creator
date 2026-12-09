@@ -24,6 +24,14 @@ fn from(args: &[String]) -> &str {
 }
 
 #[test]
+fn runtime_cache_key_uses_strassen_engine_version_when_runtime_is_empty() {
+    assert_eq!(super::runtime_cache_key("strassen", "0.29.0", ""), Some("strassen:0.29.0".to_owned()));
+    assert_eq!(super::runtime_cache_key("strassen", "", ""), None);
+    assert_eq!(super::runtime_cache_key("", "0.29.0", ""), None);
+    assert_eq!(super::runtime_cache_key("python", "0.29.0", "0.47.0"), Some("0.47.0".to_owned()));
+}
+
+#[test]
 fn source_describer_combines_normalized_runtime_bounds() {
     let project = tempfile::tempdir().unwrap();
     fs::write(

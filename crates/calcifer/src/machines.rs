@@ -288,6 +288,14 @@ impl Machines {
             .and_then(|seen| seen.frame.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn record_test_frame(&self, name: &str, frame: v1::StatusFrame) {
+        let mut seen = lock(&self.seen);
+        let entry = seen.entry(name.to_owned()).or_default();
+        entry.frame = Some(frame);
+        entry.heard = Some(crate::store::now_ms());
+    }
+
     /// The time left of downloads `ids` on `machine`, the longest, as its Status says them (cl-1205): what a run waiting on them waits
     /// at least. None: none of them says one.
     pub(crate) fn downloads_left_ms(&self, machine: &str, ids: &[String]) -> Option<f64> {

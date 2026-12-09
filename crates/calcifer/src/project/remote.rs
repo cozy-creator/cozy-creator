@@ -69,7 +69,9 @@ async fn fetch(project: &Project, endpoint: &Endpoint, wanted: folder::File) -> 
     let Some(objects) = held(endpoint, &wanted).await? else {
         return Err(Failed { code: Code::REF_NOT_FOUND, detail: format!("{path} is not stored at the Hub") });
     };
-    let at = project.folder.dir.join(&path);
+    let Some(at) = project.folder.path(&path) else {
+        return Err(local(format!("invalid project file path {path}")));
+    };
     let part = at.with_file_name(format!(".{}.part", at.file_name().expect("a name").to_string_lossy()));
     let named = |e: std::io::Error| local(format!("{}: {e}", part.display()));
     let file = File::options().create(true).truncate(false).write(true).open(&part).map_err(named)?;

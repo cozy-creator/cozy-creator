@@ -102,7 +102,7 @@ impl Machines {
             true => None,
             false => self.own_runtime(name, &frame).await?,
         };
-        if name == "local" && behind.is_none() && !api::release::on_runtime_minor(&frame.runtime) {
+        if name == "local" && behind.is_none() && frame.executor_backend != "strassen" && !api::release::on_runtime_minor(&frame.runtime) {
             tracing::info!(machine = name, version = %frame.version, platform = %frame.platform, held, "its Runtime {:?} is below this cozy's minor, and it isn't moved first", frame.runtime);
         }
         // The open RC's dev version moves no released machine to its minor: work goes to one as it runs, as when the RC's builds
@@ -210,6 +210,14 @@ impl Machines {
             }
         }
         let m = self.show(text).await?;
+        let strassen = m.status.as_ref().is_some_and(|status| status.executor_backend == "strassen");
+        if strassen && (ask.torch || asked.iter().any(|(member, _, _)| matches!(*member, "runtime" | "tensorfs"))) {
+            return Err(Error::new(
+                Kind::Validation,
+                "strassen_no_python",
+                format!("{} runs the zero-Python Strassen backend and doesn't install Python Runtime, TensorFS, or PyTorch.", m.name),
+            ));
+        }
         let hub = match m.hub.as_str() {
             "" => self.hubs.default_origin(),
             hub => hub.to_owned(),
@@ -232,7 +240,6 @@ impl Machines {
                     .next(format!("cozy machine show {}", m.name)));
             };
             let local = m.kind == MachineKind::Local;
-            let strassen = status.executor_backend == "strassen";
             if self.dev && (m.kind == MachineKind::Rental || (local && crate::checkout::configured())) {
                 // A dev home's rental moves to the open RC's builds for its platform (cl-922), and its `local` where its first-party
                 // packages run from the RC's source (xs-195): its Runtime and TensorFS, its engine the cozy installed here.
@@ -274,7 +281,10 @@ impl Machines {
                 }
             }
         }
-        let torch = self.torch(&m, &hub, ask.torch || hub_torch.is_some(), hub_torch).await?;
+        let torch = match strassen {
+            true => None,
+            false => self.torch(&m, &hub, ask.torch || hub_torch.is_some(), hub_torch).await?,
+        };
         let settings = ask.gpu_memory_limit.is_some() || ask.mode.is_some();
         if asked.is_empty() && placed.is_none() && torch.is_none() && !settings {
             // Nothing to move, and nothing named: it lets go of a hold by hand all the same (cl-952).

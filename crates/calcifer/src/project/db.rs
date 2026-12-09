@@ -456,7 +456,14 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
     let mut rows = conn.prepare("SELECT sha256, record FROM lock_files").map_err(e)?;
     for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(e)? {
         let (sha256, record) = row.map_err(e)?;
-        lock.files.insert(sha256, File { row: true, ..decode(at, record)? });
+        if !super::folder::valid_sha256(&sha256) {
+            return Err(Error::new(Kind::Validation, "project_db_invalid", format!("{} has an invalid file digest in lock_files.", at.display())));
+        }
+        let file: File = decode(at, record)?;
+        if !super::folder::valid_ext(&file.ext) {
+            return Err(Error::new(Kind::Validation, "project_db_invalid", format!("{} has an invalid file extension in lock_files.", at.display())));
+        }
+        lock.files.insert(sha256, File { row: true, ..file });
     }
     let mut rows = conn.prepare("SELECT record FROM lock_runs ORDER BY ord").map_err(e)?;
     for row in rows.query_map([], |row| row.get::<_, String>(0)).map_err(e)? {
