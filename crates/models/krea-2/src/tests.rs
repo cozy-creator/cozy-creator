@@ -1540,3 +1540,65 @@ fn regression_denoise_persists_scratch_depth_edit_and_row_bias_conditioning() {
     );
     assert_ne!(h_rb1, h_rb2, "geometry_hash must include row_bias shape");
 }
+
+#[test]
+fn krea2_generate_post_denoise_vae_row_strip_matches_untiled_qwen_rgb() {
+    use qwen_image_2::vae::{QWEN2_VAE_RMS_NORM_EPS, RowStripConfig};
+
+    let cfg = Krea2Config::tiny_test();
+    let engine = Engine::cpu(SmArch::Sm120);
+    let tf = Krea2Transformer2DModel::load(
+        &cfg,
+        &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 404),
+    )
+    .unwrap();
+    // Non-residual 5D Conv3d RGB VAE matching canonical Krea 2 (`AutoencoderKLQwenImage`),
+    // compact 2-stage (2x scale) so `patch_size = 2 * scale 2 = 4` pixel stride.
+    let vae_cfg = QwenImage21VaeConfig {
+        variant: QwenImageVaeVariant::QwenImageRgb,
+        in_channels: 3,
+        out_channels: 3,
+        z_dim: cfg.in_channels / (cfg.patch_size * cfg.patch_size),
+        base_dim: 8,
+        decoder_base_dim: 8,
+        dim_mult: vec![1, 2],
+        num_res_blocks: 1,
+        temperal_downsample: vec![false],
+        is_residual: false,
+        conv_weights_2d: false,
+        patch_size: None,
+        norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+        latents_mean: vec![0.0; cfg.in_channels / (cfg.patch_size * cfg.patch_size)],
+        latents_std: vec![1.0; cfg.in_channels / (cfg.patch_size * cfg.patch_size)],
+    };
+    let vae = QwenImage21Vae::load(
+        vae_cfg,
+        &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 505),
+    )
+    .unwrap();
+    let mut pipe = Krea2Pipeline::new(tf, Some(vae));
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+
+    let stride = pipe.pixel_stride();
+    let w = stride * 2;
+    let h = stride * 2;
+    let init = ctx.from_host_f32_as_bf16(&vec![0.1f32; 4 * cfg.in_channels], [1, 4, cfg.in_channels]).unwrap();
+    let pos = ctx
+        .from_host_f32_as_bf16(&vec![0.05f32; 3 * cfg.text_num_layers * cfg.text_dim], [1, 3, cfg.text_num_layers, cfg.text_dim])
+        .unwrap();
+    let params = Krea2GenerateParams::turbo(w, h).with_steps(2);
+
+    let out_untiled = pipe
+        .generate(&mut ctx, &init, &pos, None, &params, &Krea2ForwardConditioning::base(), None, |_, _, _| {})
+        .unwrap();
+    let strip_cfg = RowStripConfig::default();
+    let out_striped = pipe
+        .generate(&mut ctx, &init, &pos, None, &params, &Krea2ForwardConditioning::base(), Some(&strip_cfg), |_, _, _| {})
+        .unwrap();
+
+    let img_a = out_untiled.image.expect("untiled decoded image");
+    let img_b = out_striped.image.expect("row-striped decoded image");
+    assert_eq!((img_a.width, img_a.height), (w, h));
+    assert_eq!((img_b.width, img_b.height), (w, h));
+    assert_eq!(img_a.data, img_b.data, "row-strip decode must match untiled decode bit-for-bit on QwenImageRgb");
+}

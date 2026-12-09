@@ -425,14 +425,14 @@ impl Flux2Embedders {
             None
         };
         Ok(Self {
-            context_embedder: w.linear_no_quant("context_embedder", cfg.joint_attention_dim as usize, d)?,
-            mod_img: w.pp("double_stream_modulation_img").linear_no_quant("linear", d, 6 * d)?,
-            mod_txt: w.pp("double_stream_modulation_txt").linear_no_quant("linear", d, 6 * d)?,
-            mod_single: w.pp("single_stream_modulation").linear_no_quant("linear", d, 3 * d)?,
+            context_embedder: w.linear("context_embedder", cfg.joint_attention_dim as usize, d)?,
+            mod_img: w.pp("double_stream_modulation_img").linear("linear", d, 6 * d)?,
+            mod_txt: w.pp("double_stream_modulation_txt").linear("linear", d, 6 * d)?,
+            mod_single: w.pp("single_stream_modulation").linear("linear", d, 3 * d)?,
             timestep_1: ts.linear_no_quant("linear_1", td, d)?,
             timestep_2: ts.linear_no_quant("linear_2", d, d)?,
             x_embedder: w.linear_no_quant("x_embedder", cfg.in_channels as usize, d)?,
-            norm_out: w.pp("norm_out").linear_no_quant("linear", d, 2 * d)?,
+            norm_out: w.pp("norm_out").linear("linear", d, 2 * d)?,
             proj_out: w.linear_no_quant("proj_out", d, cfg.out_channels as usize)?,
             guidance,
         })
@@ -3802,6 +3802,52 @@ mod tests {
             .with_seed(55)
             .with_prompt_embeds(pe)
             .with_reference(ref_media);
+        let mut cb = strassen::model::NoopCallbacks::new();
+        let out = pipe.generate(&req, &mut cb).unwrap();
+        assert_eq!(out.latents.as_ref().unwrap().shape(), &[4, 8]);
+    }
+
+    #[test]
+    fn quantized_embedders_manifest_and_int8_convrot_forward() {
+        let cfg = mini_flux2_config(true);
+        let model = Flux2Model::new(cfg.clone());
+        let expected = model.expected_tensors();
+
+        for key in [
+            "context_embedder.weight",
+            "double_stream_modulation_img.linear.weight",
+            "double_stream_modulation_txt.linear.weight",
+            "single_stream_modulation.linear.weight",
+            "norm_out.linear.weight",
+        ] {
+            let entry = expected
+                .iter()
+                .find(|t| t.key == key)
+                .unwrap_or_else(|| panic!("missing expected tensor {key}"));
+            assert!(
+                entry.quantizable,
+                "FLUX.2 {key} must accept quantized checkpoints (e.g. flux-2-dev@0.1.0 Int8ConvRot)"
+            );
+        }
+
+        // Load with Int8ConvRot synthetic weights and execute a full forward step cleanly.
+        let engine = Engine::cpu(SmArch::Sm120);
+        let tf = Flux2Transformer::load(
+            cfg,
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Int8ConvRot, 303),
+        )
+        .unwrap();
+        assert_eq!(tf.embedders.context_embedder.weight.lane, QuantLane::Int8ConvRot);
+        assert_eq!(tf.embedders.mod_img.weight.lane, QuantLane::Int8ConvRot);
+        assert_eq!(tf.embedders.norm_out.weight.lane, QuantLane::Int8ConvRot);
+        assert_eq!(tf.embedders.x_embedder.weight.lane, QuantLane::Bf16);
+        assert_eq!(tf.embedders.proj_out.weight.lane, QuantLane::Bf16);
+
+        let mut pipe = Flux2Pipeline::new(Arc::clone(&engine), tf, false);
+        let pe = Tensor::from_host_bf16(&deterministic_bf16_vec(11, 3 * 12, 0.2), [3, 12]).unwrap();
+        let req = GenerateRequest::text_to_image(32, 32, 1)
+            .with_seed(77)
+            .with_prompt_embeds(pe);
         let mut cb = strassen::model::NoopCallbacks::new();
         let out = pipe.generate(&req, &mut cb).unwrap();
         assert_eq!(out.latents.as_ref().unwrap().shape(), &[4, 8]);

@@ -368,6 +368,20 @@ fn pack_clip_sequence(
     (ids, eos_pos, truncated)
 }
 
+/// Build a single HuggingFace CLIP ByteLevel `</w>` BPE [`Tokenizer`] directly from
+/// `vocab.json` + `merges.txt` bytes (the standard asset layout stored in TensorFS SDXL
+/// `tokenizer` and `tokenizer_2` components when `tokenizer.json` is absent).
+pub fn load_clip_bpe_tokenizer(
+    vocab_bytes: &[u8],
+    merges_bytes: &[u8],
+    pad_token: &str,
+    default_pad_id: u32,
+) -> Result<Tokenizer> {
+    let (tok, _, _, _) =
+        build_clip_bpe_tokenizer(vocab_bytes, merges_bytes, pad_token, default_pad_id)?;
+    Ok(tok)
+}
+
 fn build_clip_bpe_tokenizer(
     vocab_bytes: &[u8],
     merges_bytes: &[u8],

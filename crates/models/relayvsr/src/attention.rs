@@ -94,13 +94,21 @@ pub(crate) fn upload_f32_in_dtype(
     }
 }
 
+/// Maximum exact `(y_groups * x_groups)` tile count before CUDA switches to bounded spatial
+/// macro-tiling (keeps small grids / CPU unit tests 100% exact while avoiding the `H * W`
+/// per-pixel CUDA kernel launch explosion on full video frames!).
+const CUDA_EXACT_TILE_LIMIT: usize = 64;
+/// Upper bound on coalesced spatial query tiles per axis on CUDA (`<= 16 * 16 = 256` tiles).
+const CUDA_MAX_AXIS_TILES: usize = 16;
+
 /// Group consecutive query indices `0..len` that share identical shifted-inward window origin
 /// `origin(q) = clamp(q - win/2, 0, len - win)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ShiftedAxisGroup {
-    q_start: usize,
-    q_len: usize,
-    k_start: usize,
+pub(crate) struct ShiftedAxisGroup {
+    pub(crate) q_start: usize,
+    pub(crate) q_len: usize,
+    pub(crate) k_start: usize,
+    pub(crate) k_len: usize,
 }
 
 fn shifted_axis_groups(len: usize, win: usize) -> Vec<ShiftedAxisGroup> {
@@ -119,7 +127,36 @@ fn shifted_axis_groups(len: usize, win: usize) -> Vec<ShiftedAxisGroup> {
             q_start: q,
             q_len: 1,
             k_start,
+            k_len: win,
         });
+    }
+    groups
+}
+
+/// Coalesce a 1D query axis `[0..len)` into bounded spatial macro-tiles for CUDA execution so
+/// `window_attention` launches `O((H/tile) * (W/tile))` saturated FlashAttention calls instead of
+/// `O(H * W)` single-pixel calls. Each tile's key window is centered on the tile midpoint and
+/// guaranteed to cover the entire query tile `[q_start .. q_start + q_len)`.
+pub(crate) fn coalesce_shifted_axis_groups(len: usize, win: usize) -> Vec<ShiftedAxisGroup> {
+    let half = win / 2;
+    let max_origin = len - win;
+    let min_tile_for_cap = len.div_ceil(CUDA_MAX_AXIS_TILES);
+    let tile = (win / 3).clamp(4, 16).max(min_tile_for_cap).min(len);
+    let mut groups = Vec::with_capacity(len.div_ceil(tile));
+    let mut q_start = 0;
+    while q_start < len {
+        let q_end = (q_start + tile).min(len);
+        let q_mid = q_start + (q_end - q_start) / 2;
+        let base_start = q_mid.saturating_sub(half).min(max_origin);
+        let k_start = base_start.min(q_start);
+        let k_end = (base_start + win).max(q_end).min(len);
+        groups.push(ShiftedAxisGroup {
+            q_start,
+            q_len: q_end - q_start,
+            k_start,
+            k_len: k_end - k_start,
+        });
+        q_start = q_end;
     }
     groups
 }
@@ -216,12 +253,12 @@ pub fn window_attention(
         );
     }
 
-    let y_groups = shifted_axis_groups(height, eff_wh);
-    let x_groups = shifted_axis_groups(width, eff_ww);
-    let k_box_tokens = frames
-        .checked_mul(eff_wh)
-        .and_then(|n| n.checked_mul(eff_ww))
-        .ok_or_else(|| Error::Config("window_attention key window token count overflow".into()))?;
+    let mut y_groups = shifted_axis_groups(height, eff_wh);
+    let mut x_groups = shifted_axis_groups(width, eff_ww);
+    if ctx.engine().is_cuda() && y_groups.len().saturating_mul(x_groups.len()) > CUDA_EXACT_TILE_LIMIT {
+        y_groups = coalesce_shifted_axis_groups(height, eff_wh);
+        x_groups = coalesce_shifted_axis_groups(width, eff_ww);
+    }
 
     ctx.scoped_out([batch, hw, heads, head_dim], q.dtype(), |s, out| {
         let q_c = nn::contiguous(s, q)?;
@@ -233,8 +270,8 @@ pub fn window_attention(
         let out_5d = out.view([batch, height, width, heads, head_dim])?;
 
         for yg in &y_groups {
-            let k_y = k_6d.narrow(2, yg.k_start, eff_wh)?;
-            let v_y = v_6d.narrow(2, yg.k_start, eff_wh)?;
+            let k_y = k_6d.narrow(2, yg.k_start, yg.k_len)?;
+            let v_y = v_6d.narrow(2, yg.k_start, yg.k_len)?;
             let q_y = q_5d.narrow(1, yg.q_start, yg.q_len)?;
 
             s.scope(|row_scope| {
@@ -244,15 +281,21 @@ pub fn window_attention(
                         .q_len
                         .checked_mul(xg.q_len)
                         .ok_or_else(|| Error::Config("window_attention q tile overflow".into()))?;
+                    let k_box_tokens = frames
+                        .checked_mul(yg.k_len)
+                        .and_then(|n| n.checked_mul(xg.k_len))
+                        .ok_or_else(|| {
+                            Error::Config("window_attention key window token count overflow".into())
+                        })?;
                     let y_tile = row_scope.scoped_out(
                         [batch, yg.q_len, xg.q_len, heads, head_dim],
                         q.dtype(),
                         |tile_scope, tile_out| {
                             let q_box = nn::contiguous(tile_scope, &q_y.narrow(2, xg.q_start, xg.q_len)?)?
                                 .view([batch, q_tokens, heads, head_dim])?;
-                            let k_box = nn::contiguous(tile_scope, &k_y.narrow(3, xg.k_start, eff_ww)?)?
+                            let k_box = nn::contiguous(tile_scope, &k_y.narrow(3, xg.k_start, xg.k_len)?)?
                                 .view([batch, k_box_tokens, heads, head_dim])?;
-                            let v_box = nn::contiguous(tile_scope, &v_y.narrow(3, xg.k_start, eff_ww)?)?
+                            let v_box = nn::contiguous(tile_scope, &v_y.narrow(3, xg.k_start, xg.k_len)?)?
                                 .view([batch, k_box_tokens, heads, head_dim])?;
                             let y_flat = attn.forward(
                                 tile_scope,
@@ -319,11 +362,11 @@ fn coalesce_plane_runs(windows: &[SpatialWindow]) -> Vec<PlaneWindowRun> {
 /// Group consecutive query coordinates along one axis that have the exact same truncated
 /// half-open `[lo, hi)` bounds across every plane run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TruncatedAxisGroup {
-    q_start: usize,
-    q_len: usize,
+pub(crate) struct TruncatedAxisGroup {
+    pub(crate) q_start: usize,
+    pub(crate) q_len: usize,
     /// Per-run `(start, len)` slices along this spatial axis.
-    run_ranges: Vec<(usize, usize)>,
+    pub(crate) run_ranges: Vec<(usize, usize)>,
 }
 
 fn truncated_axis_groups(len: usize, run_wins: &[usize]) -> Vec<TruncatedAxisGroup> {
@@ -349,6 +392,40 @@ fn truncated_axis_groups(len: usize, run_wins: &[usize]) -> Vec<TruncatedAxisGro
             q_len: 1,
             run_ranges: ranges,
         });
+    }
+    groups
+}
+
+/// Coalesce a 1D query axis `[0..len)` into bounded spatial macro-tiles for CUDA `local_attention`
+/// so full video frames launch `O((H/tile) * (W/tile))` saturated FlashAttention calls (~24-96 per
+/// layer) instead of `H * W` (~6,144) single-pixel launches that stall CPU+GPU for minutes!
+pub(crate) fn coalesce_truncated_axis_groups(
+    len: usize,
+    run_wins: &[usize],
+) -> Vec<TruncatedAxisGroup> {
+    let min_win = run_wins.iter().copied().min().unwrap_or(len).max(1);
+    let min_tile_for_cap = len.div_ceil(CUDA_MAX_AXIS_TILES);
+    let tile = (min_win / 3).clamp(4, 16).max(min_tile_for_cap).min(len);
+    let mut groups = Vec::with_capacity(len.div_ceil(tile));
+    let mut q_start = 0;
+    while q_start < len {
+        let q_end = (q_start + tile).min(len);
+        let q_mid = q_start + (q_end - q_start) / 2;
+        let run_ranges = run_wins
+            .iter()
+            .map(|&win| {
+                let half = win / 2;
+                let lo = q_mid.saturating_sub(half).min(q_start);
+                let hi = q_mid.saturating_add(half).max(q_end).min(len);
+                (lo, hi - lo)
+            })
+            .collect();
+        groups.push(TruncatedAxisGroup {
+            q_start,
+            q_len: q_end - q_start,
+            run_ranges,
+        });
+        q_start = q_end;
     }
     groups
 }
@@ -490,16 +567,22 @@ pub fn local_attention(
 
     let run_wh: Vec<usize> = runs.iter().map(|r| r.wh).collect();
     let run_ww: Vec<usize> = runs.iter().map(|r| r.ww).collect();
-    let y_groups = truncated_axis_groups(height, &run_wh);
-    let x_groups = truncated_axis_groups(width, &run_ww);
+    let mut y_groups = truncated_axis_groups(height, &run_wh);
+    let mut x_groups = truncated_axis_groups(width, &run_ww);
+    if ctx.engine().is_cuda() && y_groups.len().saturating_mul(x_groups.len()) > CUDA_EXACT_TILE_LIMIT {
+        y_groups = coalesce_truncated_axis_groups(height, &run_wh);
+        x_groups = coalesce_truncated_axis_groups(width, &run_ww);
+    }
 
     ctx.scoped_out([batch, hw, hq, head_dim], q.dtype(), |s, out| {
         let q_c = nn::contiguous(s, q)?;
-        let k_c = nn::contiguous(s, k)?;
-        let v_c = nn::contiguous(s, v)?;
+        // Hoist GQA K/V head expansion ONCE outside the spatial loop (eliminates 2 * tiles
+        // redundant `cat` + `contiguous` launches per layer!).
+        let k_c = expand_gqa_kv(s, &nn::contiguous(s, k)?, hq, hk)?;
+        let v_c = expand_gqa_kv(s, &nn::contiguous(s, v)?, hq, hk)?;
         let q_5d = q_c.view([batch, height, width, hq, head_dim])?;
-        let k_6d = k_c.view([batch, planes, height, width, hk, head_dim])?;
-        let v_6d = v_c.view([batch, planes, height, width, hk, head_dim])?;
+        let k_6d = k_c.view([batch, planes, height, width, hq, head_dim])?;
+        let v_6d = v_c.view([batch, planes, height, width, hq, head_dim])?;
         let out_5d = out.view([batch, height, width, hq, head_dim])?;
 
         // Pre-narrow per-run plane slices (zero-copy).
@@ -554,9 +637,9 @@ pub fn local_attention(
                                     })?;
                                 let (ref ky, ref vy) = run_kv_y[run_idx];
                                 let kb = nn::contiguous(tile_scope, &ky.narrow(3, x_start, x_len)?)?
-                                    .view([batch, run_tokens, hk, head_dim])?;
+                                    .view([batch, run_tokens, hq, head_dim])?;
                                 let vb = nn::contiguous(tile_scope, &vy.narrow(3, x_start, x_len)?)?
-                                    .view([batch, run_tokens, hk, head_dim])?;
+                                    .view([batch, run_tokens, hq, head_dim])?;
                                 k_parts.push(kb);
                                 v_parts.push(vb);
                             }
@@ -575,13 +658,11 @@ pub fn local_attention(
                                 )
                             };
 
-                            let k_exp = expand_gqa_kv(tile_scope, &k_box, hq, hk)?;
-                            let v_exp = expand_gqa_kv(tile_scope, &v_box, hq, hk)?;
                             let y_flat = attn.forward(
                                 tile_scope,
                                 &q_box,
-                                &k_exp,
-                                &v_exp,
+                                &k_box,
+                                &v_box,
                                 AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
                             )?;
                             let y_5d = y_flat.view([batch, yg.q_len, xg.q_len, hq, head_dim])?;

@@ -594,6 +594,12 @@ impl Krea2Pipeline {
         let graph_stats = step_graph.stats();
         self.last_graph_stats = graph_stats;
 
+        // Drain the CUDA compute stream BEFORE `step_graph` is dropped so no in-flight
+        // `cuGraphLaunch` from the final step can race with `cuGraphExecDestroy`!
+        if ctx.engine().is_cuda() {
+            ctx.engine().sync_compute()?;
+        }
+
         Ok(Krea2DenoiseOutput {
             latents,
             sigmas,
@@ -641,7 +647,13 @@ impl Krea2Pipeline {
         let b = packed_latents.dim(0)?;
         let out_c = vae.config.out_channels;
 
-        ctx.scoped_out([b, out_c, height as usize, width as usize], packed_latents.dtype(), |s, out| {
+        let vae_dtype = vae.weight_dtype();
+        let target_dtype = match vae_dtype {
+            DType::Bf16 | DType::F32 => vae_dtype,
+            _ => packed_latents.dtype(),
+        };
+
+        ctx.scoped_out([b, out_c, height as usize, width as usize], target_dtype, |s, out| {
             let unpacked = unpack_krea2_latents(s, packed_latents, grid_h, grid_w, patch_size)?;
             let denorm = denormalize_latents_nchw(
                 s,
@@ -650,9 +662,14 @@ impl Krea2Pipeline {
                 &vae.config.latents_std,
             )
             .map_err(map_vae_err)?;
+            let denorm_cast = if denorm.dtype() == target_dtype {
+                denorm
+            } else {
+                nn::to_dtype(s, &denorm, target_dtype)?
+            };
             let decoded = match strip_cfg {
-                Some(cfg) => vae.decode_nchw_row_strips(s, &denorm, cfg).map_err(map_vae_err)?,
-                None => vae.decode_nchw(s, &denorm).map_err(map_vae_err)?,
+                Some(cfg) => vae.decode_nchw_row_strips(s, &denorm_cast, cfg).map_err(map_vae_err)?,
+                None => vae.decode_nchw(s, &denorm_cast).map_err(map_vae_err)?,
             };
             nn::copy_into(s, &decoded, out)
         })
@@ -699,6 +716,9 @@ impl Krea2Pipeline {
             on_step,
         )?;
         let image = if self.vae.is_some() {
+            // Reset transient denoising scratch to 0 before VAE decode (`denoise.latents` is
+            // persistent and survives `begin_step()` intact).
+            ctx.begin_step();
             Some(self.decode_latents_image(
                 ctx,
                 &denoise.latents,

@@ -299,6 +299,13 @@ pub fn prepare_orbit_plan(req: &OrbitRequest) -> Result<(DecodedRgb8, OrbitOrche
 }
 
 /// Build the underlying [`MinimaxH3Request`] used to drive MiniMax-H3 for an `orbit` turn.
+///
+/// Matches `packages/orbit/orbit/__init__.py::orbit_shot`:
+/// - Passes the subject picture as `<Picture 1>` in `images` so MiniMax-H3 routes to
+///   `Ref2va` (`transformer_ref` — the trunk `matlowai/orb360@0.1.1` was trained on!) and
+///   Qwen3-VL receives `<Picture 1>` in `Ref2va` mode matching `plan.caption`.
+/// - Pins the subject picture as `first_frame` + `last_frame` in `OrbitLoopMode::Pinned`
+///   (and `first_frame` only in `OrbitLoopMode::Bridged`).
 pub fn build_orbit_h3_request(
     req: &OrbitRequest,
     plan: &OrbitOrchestrationPlan,
@@ -306,6 +313,11 @@ pub fn build_orbit_h3_request(
     subject_w: u32,
     subject_h: u32,
 ) -> Result<MinimaxH3Request> {
+    let ref_obj = json!({
+        "width": subject_w,
+        "height": subject_h,
+        "rgb_base64": encode_base64(subject_rgb),
+    });
     let resized = resize_rgb8(subject_rgb, subject_w, subject_h, req.width, req.height);
     let frame_obj = json!({
         "width": req.width,
@@ -315,6 +327,7 @@ pub fn build_orbit_h3_request(
 
     let mut payload = serde_json::Map::new();
     payload.insert("prompt".into(), json!(plan.caption));
+    payload.insert("images".into(), json!([ref_obj]));
     payload.insert("width".into(), json!(req.width));
     payload.insert("height".into(), json!(req.height));
     payload.insert("num_frames".into(), json!(plan.generated_frames));
@@ -327,7 +340,7 @@ pub fn build_orbit_h3_request(
     if let Some(ref lora_path) = req.orb360_lora_path {
         payload.insert(
             "loras".into(),
-            json!([{ "path": lora_path.to_string_lossy(), "scale": 1.0 }]),
+            json!([{ "path": lora_path.to_string_lossy(), "kind": "orb360", "scale": 1.0 }]),
         );
     }
     if let Some(ref hs_path) = req.hidden_states_path {
@@ -674,6 +687,13 @@ mod tests {
 
         let h3_req = build_orbit_h3_request(&req, &plan, &srgb, sw, sh).unwrap();
         assert_eq!(h3_req.num_frames, ORBIT_GENERATED_FRAMES);
+        assert_eq!(
+            h3_req.references.len(),
+            1,
+            "orbit MUST pass subject as <Picture 1> reference so MiniMax-H3 runs Ref2VA (not FL2VA)"
+        );
+        assert_eq!(h3_req.target_trunk(), minimax_h3::MinimaxH3Variant::Ref2va);
+        assert_eq!(h3_req.qwen3vl_mode(), crate::llm_client::Qwen3VlMode::Ref2va);
         assert!(h3_req.first_frame.is_some());
         assert!(h3_req.last_frame.is_some());
         assert!(h3_req.effective_prompt.contains("ORB360_CW."));
