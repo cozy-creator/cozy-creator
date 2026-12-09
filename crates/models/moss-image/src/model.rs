@@ -5,12 +5,12 @@
 use std::sync::Arc;
 
 use flux_2::{
-    Flux2Vae, noise_start_latent_bf16, prepare_reference_rgb, resize_rgb_lanczos,
-    truncate_schedule_for_denoise,
+    Flux2Vae, noise_start_latent_bf16, prepare_reference_rgb, truncate_schedule_for_denoise,
 };
-use sdxl::png::encode_png_rgb;
 use sdxl::vae::{VaeConfig, VaeTileConfig};
 use serde::{Deserialize, Serialize};
+use strassen_media::image::encode_png_rgb;
+use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{
@@ -1410,8 +1410,15 @@ impl MossImagePipeline {
                 )
             })?;
             let canvas = if w != target_w || h != target_h {
-                resize_rgb_lanczos(&media.bytes, w, h, target_w, target_h)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?
+                resize_lanczos3_rgb8(
+                    &media.bytes,
+                    w as usize,
+                    h as usize,
+                    target_w as usize,
+                    target_h as usize,
+                    RoundingMode::HalfAwayFromZero,
+                )
+                .map_err(|e| strassen::Error::Config(e.to_string()))?
             } else {
                 media.bytes.clone()
             };
@@ -1552,8 +1559,15 @@ impl Pipeline for MossImagePipeline {
             let is_rgb8 = sm.bytes.len() == (sw as usize) * (sh as usize) * 3;
             if is_rgb8 {
                 let canvas_rgb = if sw != req.width || sh != req.height {
-                    resize_rgb_lanczos(&sm.bytes, sw, sh, req.width, req.height)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?
+                    resize_lanczos3_rgb8(
+                        &sm.bytes,
+                        sw as usize,
+                        sh as usize,
+                        req.width as usize,
+                        req.height as usize,
+                        RoundingMode::HalfAwayFromZero,
+                    )
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?
                 } else {
                     sm.bytes.clone()
                 };

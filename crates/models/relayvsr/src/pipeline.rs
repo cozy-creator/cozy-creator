@@ -47,24 +47,26 @@ pub enum Resolution {
 }
 
 impl Resolution {
+    /// Convert to the shared [`strassen_media::ResolutionTier`].
+    #[inline]
+    pub const fn to_tier(self) -> strassen_media::ResolutionTier {
+        match self {
+            Self::Hd1080p => strassen_media::ResolutionTier::R1080p,
+            Self::Qhd1440p => strassen_media::ResolutionTier::R1440p,
+            Self::Uhd2160p => strassen_media::ResolutionTier::R2160p,
+        }
+    }
+
     /// Vertical canvas height in pixels (`1080`, `1440`, or `2160`).
     #[inline]
     pub const fn edge(self) -> usize {
-        match self {
-            Self::Hd1080p => 1080,
-            Self::Qhd1440p => 1440,
-            Self::Uhd2160p => 2160,
-        }
+        self.canvas_size().1
     }
 
     /// 16:9 canvas `(width, height)` in pixels.
     #[inline]
     pub const fn canvas_size(self) -> (usize, usize) {
-        match self {
-            Self::Hd1080p => (1920, 1080),
-            Self::Qhd1440p => (2560, 1440),
-            Self::Uhd2160p => (3840, 2160),
-        }
+        self.to_tier().canvas()
     }
 
     /// Canonical label (`"1080p"`, `"1440p"`, `"2160p"`).
@@ -131,24 +133,15 @@ pub struct RgbFrame {
 }
 
 impl RgbFrame {
-    /// Construct a validated packed RGB8 frame.
+    /// Construct a validated packed RGB8 frame (delegating validation to [`strassen_media::RgbImage`]).
     pub fn new(width: usize, height: usize, rgb: Vec<u8>) -> Result<Self> {
-        if width == 0 || height == 0 {
-            return Err(Error::Config(format!(
-                "RgbFrame requires positive dimensions, got ({width}, {height})"
-            )));
-        }
-        let expected = width
-            .checked_mul(height)
-            .and_then(|n| n.checked_mul(3))
-            .ok_or_else(|| Error::Config("RgbFrame byte length overflow".into()))?;
-        if rgb.len() != expected {
-            return Err(Error::Config(format!(
-                "RgbFrame byte length {} != expected {expected} for {width}x{height}x3",
-                rgb.len()
-            )));
-        }
-        Ok(Self { width, height, rgb })
+        let img = strassen_media::RgbImage::new(width, height, rgb)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        Ok(Self {
+            width: img.width,
+            height: img.height,
+            rgb: img.data,
+        })
     }
 }
 
@@ -271,106 +264,15 @@ pub fn bilinear_upsample_2d(
 
     let x_c = nn::contiguous(ctx, x)?;
     let vals = ctx.to_host_f32(&x_c)?;
-    let in_hw = in_h
-        .checked_mul(in_w)
-        .ok_or_else(|| Error::Config("bilinear_upsample_2d in_h * in_w overflow".into()))?;
-    let out_hw = out_h
-        .checked_mul(out_w)
-        .ok_or_else(|| Error::Config("bilinear_upsample_2d out_h * out_w overflow".into()))?;
-    let out_numel = b
+    let planes = b
         .checked_mul(c)
-        .and_then(|v| v.checked_mul(out_hw))
-        .ok_or_else(|| Error::Config("bilinear_upsample_2d output numel overflow".into()))?;
-
-    let build_axis = |in_len: usize, out_len: usize| -> Vec<(usize, usize, f32)> {
-        let max_i = (in_len - 1) as f64;
-        (0..out_len)
-            .map(|o| {
-                let src = (((o as f64) + 0.5) * (in_len as f64) / (out_len as f64) - 0.5)
-                    .clamp(0.0, max_i);
-                let lo = src.floor() as usize;
-                let hi = (lo + 1).min(in_len - 1);
-                let frac = (src - lo as f64) as f32;
-                (lo, hi, frac)
-            })
-            .collect()
-    };
-    let y_map = build_axis(in_h, out_h);
-    let x_map = build_axis(in_w, out_w);
-
-    let mut out_vals = vec![0.0f32; out_numel];
-    for bi in 0..b {
-        for ci in 0..c {
-            let src_base = (bi * c + ci) * in_hw;
-            let dst_base = (bi * c + ci) * out_hw;
-            for (oy, &(y0, y1, fy)) in y_map.iter().enumerate() {
-                let wy0 = 1.0 - fy;
-                let row0 = src_base + y0 * in_w;
-                let row1 = src_base + y1 * in_w;
-                let dst_row = dst_base + oy * out_w;
-                for (ox, &(x0, x1, fx)) in x_map.iter().enumerate() {
-                    let wx0 = 1.0 - fx;
-                    let v00 = vals[row0 + x0];
-                    let v01 = vals[row0 + x1];
-                    let v10 = vals[row1 + x0];
-                    let v11 = vals[row1 + x1];
-                    let top = v00 * wx0 + v01 * fx;
-                    let bot = v10 * wx0 + v11 * fx;
-                    out_vals[dst_row + ox] = top * wy0 + bot * fy;
-                }
-            }
-        }
-    }
+        .ok_or_else(|| Error::Config("bilinear_upsample_2d plane count overflow".into()))?;
+    let out_vals = strassen_media::resize::bilinear_interpolate_planes_f32(
+        &vals, planes, in_h, in_w, out_h, out_w, false,
+    )
+    .map_err(|e| Error::Config(e.to_string()))?;
     Ok(upload_f32_in_dtype(ctx, &out_vals, &[b, c, out_h, out_w], x.dtype())?
         .with_layout(Layout::Nchw))
-}
-
-/// Area-averaging 2D resize (`F.interpolate(..., mode="area")` / `adaptive_avg_pool2d`) on CHW f32.
-fn area_resize_chw_f32(
-    src: &[f32],
-    channels: usize,
-    in_h: usize,
-    in_w: usize,
-    out_h: usize,
-    out_w: usize,
-) -> Vec<f32> {
-    let in_hw = in_h * in_w;
-    let out_hw = out_h * out_w;
-    let mut dst = vec![0.0f32; channels * out_hw];
-
-    let y_spans: Vec<(usize, usize)> = (0..out_h)
-        .map(|oy| {
-            let y0 = (oy * in_h) / out_h;
-            let y1 = ((oy + 1) * in_h).div_ceil(out_h).min(in_h).max(y0 + 1);
-            (y0, y1)
-        })
-        .collect();
-    let x_spans: Vec<(usize, usize)> = (0..out_w)
-        .map(|ox| {
-            let x0 = (ox * in_w) / out_w;
-            let x1 = ((ox + 1) * in_w).div_ceil(out_w).min(in_w).max(x0 + 1);
-            (x0, x1)
-        })
-        .collect();
-
-    for c in 0..channels {
-        let s_base = c * in_hw;
-        let d_base = c * out_hw;
-        for (oy, &(y0, y1)) in y_spans.iter().enumerate() {
-            for (ox, &(x0, x1)) in x_spans.iter().enumerate() {
-                let mut acc = 0.0f64;
-                let count = ((y1 - y0) * (x1 - x0)) as f64;
-                for sy in y0..y1 {
-                    let row = s_base + sy * in_w;
-                    for sx in x0..x1 {
-                        acc += src[row + sx] as f64;
-                    }
-                }
-                dst[d_base + oy * out_w + ox] = (acc / count) as f32;
-            }
-        }
-    }
-    dst
 }
 
 /// Crop a padded 4× frame `[1, 3, H_4x_pad, W_4x_pad]` in `[-1, 1]` to `4 × (src_height, src_width)`,
@@ -419,7 +321,8 @@ pub fn finish_frame_to_rgb8(
         ctx.to_host_f32(&cropped)?
     } else if fit_w < crop_w {
         let crop_f32 = ctx.to_host_f32(&cropped)?;
-        area_resize_chw_f32(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
+        strassen_media::resize::resize_area_chw_f32(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
+            .map_err(|e| Error::Config(e.to_string()))?
     } else {
         let resized = nn::interpolate_2d_bicubic(ctx, &cropped, fit_h, fit_w, false)?;
         ctx.to_host_f32(&resized)?

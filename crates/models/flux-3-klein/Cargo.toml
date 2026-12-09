@@ -22,6 +22,7 @@ sdxl = { path = "../sdxl" }
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
+strassen-media.workspace = true
 tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true
 

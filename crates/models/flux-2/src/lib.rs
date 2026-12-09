@@ -15,15 +15,15 @@ pub mod runner;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use sdxl::png::{
-    PixelIntegrityStats, convert_bytes_to_bf16, convert_bytes_to_f32, encode_png_rgb,
-    f32_chw_to_rgb_u8,
-};
+use sdxl::png::{convert_bytes_to_bf16, convert_bytes_to_f32};
 use sdxl::vae::{
-    VaeConfig, VaeDecoder, VaeEncoder, VaeTileConfig, check_finite_rgb, flux2_patchify_bn_f32,
+    VaeConfig, VaeDecoder, VaeEncoder, VaeTileConfig, flux2_patchify_bn_f32,
     flux2_unpatchify_bn_f32,
 };
 use serde::{Deserialize, Serialize};
+use strassen_media::image::{
+    PixelIntegrityStats, check_finite_rgb, encode_png_rgb, f32_chw_to_rgb_u8,
+};
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 

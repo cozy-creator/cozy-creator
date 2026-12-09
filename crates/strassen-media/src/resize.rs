@@ -939,6 +939,87 @@ pub fn replicate_pad_nchw_f32(
     Ok((out, out_h, out_w))
 }
 
+/// Padding mirror mode for [`pad_rgb8`] (matching NumPy `numpy.pad`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PadMode {
+    /// Mirror around the edge pixel without repeating it (`numpy.pad(..., mode="reflect")`:
+    /// `..., 2, 1, | 0, 1, 2, ...`).
+    Reflect,
+    /// Mirror including the edge pixel (`numpy.pad(..., mode="symmetric")`:
+    /// `..., 1, 0, | 0, 1, 2, ...`).
+    Symmetric,
+}
+
+#[inline]
+fn map_pad_coord(i: i64, n: i64, mode: PadMode) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let mut idx = i;
+    match mode {
+        PadMode::Reflect => {
+            while idx < 0 || idx >= n {
+                if idx < 0 {
+                    idx = -idx;
+                } else {
+                    idx = 2 * (n - 1) - idx;
+                }
+            }
+        }
+        PadMode::Symmetric => {
+            while idx < 0 || idx >= n {
+                if idx < 0 {
+                    idx = -idx - 1;
+                } else {
+                    idx = 2 * n - 1 - idx;
+                }
+            }
+        }
+    }
+    idx as usize
+}
+
+/// Reflect- or symmetric-pad an interleaved RGB8 image `[src_h, src_w, 3]` into `[dst_h, dst_w, 3]`
+/// with `(left, top)` offsets, matching `numpy.pad(..., mode="reflect" | "symmetric")`.
+pub fn pad_rgb8(
+    rgb: &[u8],
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+    offset: (u32, u32),
+    mode: PadMode,
+) -> Result<Vec<u8>> {
+    let (src_w, src_h) = src_size;
+    let (dst_w, dst_h) = dst_size;
+    let (left, top) = offset;
+    let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
+    let expected_src = sw
+        .checked_mul(sh)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("pad_rgb8 src dimensions overflow".into()))?;
+    let dst_len = dw
+        .checked_mul(dh)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("pad_rgb8 dst dimensions overflow".into()))?;
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || rgb.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "pad_rgb8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            rgb.len()
+        )));
+    }
+    let mut out = vec![0u8; dst_len];
+    for y in 0..dh {
+        let sy = map_pad_coord(y as i64 - i64::from(top), sh as i64, mode);
+        for x in 0..dw {
+            let sx = map_pad_coord(x as i64 - i64::from(left), sw as i64, mode);
+            let src_off = (sy * sw + sx) * 3;
+            let dst_off = (y * dw + x) * 3;
+            out[dst_off..dst_off + 3].copy_from_slice(&rgb[src_off..src_off + 3]);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,5 +1056,30 @@ mod tests {
         assert_eq!((ph, pw), (4, 4));
         assert_eq!(padded[3], 2.0);
         assert_eq!(padded[3 * 4 + 3], 4.0);
+
+        // Reflect vs Symmetric RGB8 padding
+        let row = [10u8, 0, 0, 20, 0, 0, 30, 0, 0];
+        let refl = pad_rgb8(&row, (3, 1), (5, 1), (1, 0), PadMode::Reflect).unwrap();
+        assert_eq!(
+            [refl[0], refl[3], refl[6], refl[9], refl[12]],
+            [20, 10, 20, 30, 20]
+        );
+        let symm = pad_rgb8(&row, (3, 1), (5, 1), (1, 0), PadMode::Symmetric).unwrap();
+        assert_eq!(
+            [symm[0], symm[3], symm[6], symm[9], symm[12]],
+            [10, 10, 20, 30, 30]
+        );
+        // 1x1 edge case must never panic or underflow in either mode, and zero dims must fail.
+        let px1 = [7u8, 8, 9];
+        assert_eq!(
+            pad_rgb8(&px1, (1, 1), (4, 4), (1, 1), PadMode::Reflect).unwrap(),
+            px1.repeat(16)
+        );
+        assert_eq!(
+            pad_rgb8(&px1, (1, 1), (4, 4), (1, 1), PadMode::Symmetric).unwrap(),
+            px1.repeat(16)
+        );
+        assert!(pad_rgb8(&[], (0, 1), (4, 4), (0, 0), PadMode::Reflect).is_err());
+        assert!(pad_rgb8(&px1, (1, 1), (0, 4), (0, 0), PadMode::Symmetric).is_err());
     }
 }

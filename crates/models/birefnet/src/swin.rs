@@ -282,77 +282,16 @@ pub(crate) fn bilinear_interpolate_planes_f32(
     out_w: usize,
     align_corners: bool,
 ) -> Result<Vec<f32>> {
-    let in_hw = checked_mul_many(&[in_h, in_w], "bilinear_interpolate in_hw")?;
-    let expected = checked_mul_many(&[num_planes, in_hw], "bilinear_interpolate input")?;
-    if in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 || src.len() != expected {
-        return Err(Error::Config(format!(
-            "bilinear_interpolate invalid shape: len={} for {num_planes}x{in_h}x{in_w} -> {out_h}x{out_w}",
-            src.len()
-        )));
-    }
-    if in_h == out_h && in_w == out_w {
-        return Ok(src.to_vec());
-    }
-    let out_hw = checked_mul_many(&[out_h, out_w], "bilinear_interpolate out_hw")?;
-    let out_len = checked_mul_many(&[num_planes, out_hw], "bilinear_interpolate output")?;
-
-    let mut y_coords = Vec::with_capacity(out_h);
-    for oy in 0..out_h {
-        let sy = if align_corners {
-            if out_h == 1 {
-                0.0
-            } else {
-                (oy as f64) * ((in_h - 1) as f64) / ((out_h - 1) as f64)
-            }
-        } else {
-            (((oy as f64) + 0.5) * (in_h as f64) / (out_h as f64) - 0.5)
-                .clamp(0.0, (in_h - 1) as f64)
-        };
-        let y0 = (sy.floor() as usize).min(in_h - 1);
-        let y1 = (y0 + 1).min(in_h - 1);
-        let wy = sy - (y0 as f64);
-        y_coords.push((y0, y1, wy));
-    }
-
-    let mut x_coords = Vec::with_capacity(out_w);
-    for ox in 0..out_w {
-        let sx = if align_corners {
-            if out_w == 1 {
-                0.0
-            } else {
-                (ox as f64) * ((in_w - 1) as f64) / ((out_w - 1) as f64)
-            }
-        } else {
-            (((ox as f64) + 0.5) * (in_w as f64) / (out_w as f64) - 0.5)
-                .clamp(0.0, (in_w - 1) as f64)
-        };
-        let x0 = (sx.floor() as usize).min(in_w - 1);
-        let x1 = (x0 + 1).min(in_w - 1);
-        let wx = sx - (x0 as f64);
-        x_coords.push((x0, x1, wx));
-    }
-
-    let mut out = vec![0.0f32; out_len];
-    for p in 0..num_planes {
-        let sp = &src[p * in_hw..(p + 1) * in_hw];
-        let dp = &mut out[p * out_hw..(p + 1) * out_hw];
-        for (oy, &(y0, y1, wy)) in y_coords.iter().enumerate() {
-            let row0 = &sp[y0 * in_w..(y0 + 1) * in_w];
-            let row1 = &sp[y1 * in_w..(y1 + 1) * in_w];
-            let wy0 = 1.0 - wy;
-            let dst_row = &mut dp[oy * out_w..(oy + 1) * out_w];
-            for (ox, &(x0, x1, wx)) in x_coords.iter().enumerate() {
-                let wx0 = 1.0 - wx;
-                let v00 = f64::from(row0[x0]);
-                let v01 = f64::from(row0[x1]);
-                let v10 = f64::from(row1[x0]);
-                let v11 = f64::from(row1[x1]);
-                dst_row[ox] =
-                    (wy0 * (wx0 * v00 + wx * v01) + wy * (wx0 * v10 + wx * v11)) as f32;
-            }
-        }
-    }
-    Ok(out)
+    strassen_media::resize::bilinear_interpolate_planes_f32(
+        src,
+        num_planes,
+        in_h,
+        in_w,
+        out_h,
+        out_w,
+        align_corners,
+    )
+    .map_err(|e| Error::Config(e.to_string()))
 }
 
 /// Rearrange `[B, C, H, W]` -> `[B, H*W, C]`.

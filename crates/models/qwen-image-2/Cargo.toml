@@ -23,6 +23,7 @@ cuda = ["strassen/cuda"]
 [dependencies]
 clap.workspace = true
 strassen = { path = "../../strassen" }
+strassen-media.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensorfs = { workspace = true, default-features = false }

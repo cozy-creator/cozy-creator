@@ -300,7 +300,15 @@ pub fn keep_unchanged_with_config(
     let source = if picture.width == width && picture.height == height {
         src_rgb_orig
     } else {
-        resize_lanczos3_chw(&src_rgb_orig, 3, picture.height, picture.width, height, width)
+        strassen_media::resize::resize_lanczos3_chw_f32(
+            &src_rgb_orig,
+            3,
+            picture.height,
+            picture.width,
+            height,
+            width,
+        )
+        .map_err(|e| QwenImage2Error::Config(e.to_string()))?
     };
     let mut output = vec![0.0_f32; 3 * hw];
     for i in 0..(3 * hw) {
@@ -309,8 +317,10 @@ pub fn keep_unchanged_with_config(
 
     // 4. Downsample to measurement resolution (max side = cfg.measure_side).
     let (sh, sw) = measurement_dims(height, width, cfg.measure_side);
-    let small_source = resize_area_chw(&source, 3, height, width, sh, sw);
-    let small_output = resize_area_chw(&output, 3, height, width, sh, sw);
+    let small_source = strassen_media::resize::resize_area_chw_f32(&source, 3, height, width, sh, sw)
+        .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
+    let small_output = strassen_media::resize::resize_area_chw_f32(&output, 3, height, width, sh, sw)
+        .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
 
     // 5. Phase-correlation alignment over isotropic & per-axis scale candidates.
     let (mut sx, mut sy, mut tx, mut ty, closer) = align_edges(&small_source, &small_output, sh, sw);
@@ -324,9 +334,9 @@ pub fn keep_unchanged_with_config(
     let shift = (tx * (width as f64) * 0.5, ty * (height as f64) * 0.5);
 
     // 6. CIE76 Lab ΔE on Gaussian-blurred measurement images + channel gain/offset fit.
-    let lab_source = rgb_to_lab_chw(&gaussian_blur_chw(&small_source, 3, sh, sw, cfg.blur_sigma), sh, sw);
+    let lab_source = rgb_to_lab_chw(&gaussian_blur_chw(&small_source, 3, sh, sw, cfg.blur_sigma)?, sh, sw);
     let moved = warp_chw(&small_output, 3, sh, sw, sx, sy, tx, ty, WarpMode::Bilinear);
-    let lab_moved = rgb_to_lab_chw(&gaussian_blur_chw(&moved, 3, sh, sw, cfg.blur_sigma), sh, sw);
+    let lab_moved = rgb_to_lab_chw(&gaussian_blur_chw(&moved, 3, sh, sw, cfg.blur_sigma)?, sh, sw);
     let shw = sh * sw;
 
     let mut still_indices = Vec::with_capacity(shw);
@@ -413,7 +423,7 @@ pub fn keep_unchanged_with_config(
         );
     }
 
-    let lab_corr = rgb_to_lab_chw(&gaussian_blur_chw(&corrected, 3, sh, sw, cfg.blur_sigma), sh, sw);
+    let lab_corr = rgb_to_lab_chw(&gaussian_blur_chw(&corrected, 3, sh, sw, cfg.blur_sigma)?, sh, sw);
     let mut changed_small = vec![0.0_f32; shw];
     let mut changed_count = 0usize;
     for i in 0..shw {
@@ -431,12 +441,12 @@ pub fn keep_unchanged_with_config(
 
     // 7. Dilate (`GROW * measure_side`), Gaussian feather (`grow / 2`), bilinear upsample, bicubic warp blend.
     let grow = ((cfg.grow_fraction * cfg.measure_side as f64).round() as usize).max(1);
-    let dilated = max_pool_2d(&changed_small, sh, sw, grow);
-    let mut feathered = gaussian_blur_chw(&dilated, 1, sh, sw, grow as f32 * 0.5);
-    for v in &mut feathered {
-        *v = v.clamp(0.0, 1.0);
-    }
-    let mask_full = resize_bilinear_2d(&feathered, sh, sw, height, width);
+    let dilated = strassen_media::mask::dilate_mask_separable_f32(&changed_small, sw, sh, grow)
+        .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
+    let feathered = gaussian_blur_chw(&dilated, 1, sh, sw, grow as f32 * 0.5)?;
+    let mask_full =
+        strassen_media::resize::bilinear_interpolate_planes_f32(&feathered, 1, sh, sw, height, width, false)
+            .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
 
     let warped_full = warp_chw(&output, 3, height, width, sx, sy, tx, ty, WarpMode::Bicubic);
     let mut out_decoded = vec![0.0_f32; channels * hw];
@@ -507,191 +517,6 @@ fn composite_over_white_chw(pic: &SourceImage) -> Vec<f32> {
             out[i] = (f32::from(px[0]) / 255.0) * a + inv_a;
             out[hw + i] = (f32::from(px[1]) / 255.0) * a + inv_a;
             out[2 * hw + i] = (f32::from(px[2]) / 255.0) * a + inv_a;
-        }
-    }
-    out
-}
-
-#[inline]
-fn lanczos3(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax < 1e-12 {
-        1.0
-    } else if ax >= 3.0 {
-        0.0
-    } else {
-        let px = PI * ax;
-        (px.sin() / px) * ((px / 3.0).sin() / (px / 3.0))
-    }
-}
-
-fn resize_lanczos3_chw(
-    src: &[f32],
-    channels: usize,
-    src_h: usize,
-    src_w: usize,
-    dst_h: usize,
-    dst_w: usize,
-) -> Vec<f32> {
-    // Horizontal pass -> [C, src_h, dst_w]
-    let scale_x = src_w as f64 / dst_w as f64;
-    let support_x = if scale_x > 1.0 { 3.0 * scale_x } else { 3.0 };
-    let inv_scale_x = if scale_x > 1.0 { 1.0 / scale_x } else { 1.0 };
-    let mut x_taps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(dst_w);
-    for dx in 0..dst_w {
-        let center = (dx as f64 + 0.5) * scale_x - 0.5;
-        let lo = (center - support_x).ceil().max(0.0) as usize;
-        let hi = ((center + support_x).floor().min((src_w - 1) as f64)).max(0.0) as usize;
-        let mut taps = Vec::with_capacity(hi.saturating_sub(lo) + 1);
-        let mut wsum = 0.0_f64;
-        for sx in lo..=hi {
-            let w = lanczos3((sx as f64 - center) * inv_scale_x);
-            if w != 0.0 {
-                taps.push((sx, w));
-                wsum += w;
-            }
-        }
-        let inv = if wsum.abs() > 1e-12 { 1.0 / wsum } else { 1.0 };
-        x_taps.push(taps.into_iter().map(|(i, w)| (i, (w * inv) as f32)).collect());
-    }
-
-    let mut tmp = vec![0.0_f32; channels * src_h * dst_w];
-    for c in 0..channels {
-        let s_base = c * src_h * src_w;
-        let t_base = c * src_h * dst_w;
-        for y in 0..src_h {
-            let s_row = &src[s_base + y * src_w..s_base + (y + 1) * src_w];
-            let t_row = &mut tmp[t_base + y * dst_w..t_base + (y + 1) * dst_w];
-            for (dx, taps) in x_taps.iter().enumerate() {
-                let mut acc = 0.0_f32;
-                for &(sx, w) in taps {
-                    acc += s_row[sx] * w;
-                }
-                t_row[dx] = acc;
-            }
-        }
-    }
-
-    // Vertical pass -> [C, dst_h, dst_w]
-    let scale_y = src_h as f64 / dst_h as f64;
-    let support_y = if scale_y > 1.0 { 3.0 * scale_y } else { 3.0 };
-    let inv_scale_y = if scale_y > 1.0 { 1.0 / scale_y } else { 1.0 };
-    let mut y_taps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(dst_h);
-    for dy in 0..dst_h {
-        let center = (dy as f64 + 0.5) * scale_y - 0.5;
-        let lo = (center - support_y).ceil().max(0.0) as usize;
-        let hi = ((center + support_y).floor().min((src_h - 1) as f64)).max(0.0) as usize;
-        let mut taps = Vec::with_capacity(hi.saturating_sub(lo) + 1);
-        let mut wsum = 0.0_f64;
-        for sy in lo..=hi {
-            let w = lanczos3((sy as f64 - center) * inv_scale_y);
-            if w != 0.0 {
-                taps.push((sy, w));
-                wsum += w;
-            }
-        }
-        let inv = if wsum.abs() > 1e-12 { 1.0 / wsum } else { 1.0 };
-        y_taps.push(taps.into_iter().map(|(i, w)| (i, (w * inv) as f32)).collect());
-    }
-
-    let mut out = vec![0.0_f32; channels * dst_h * dst_w];
-    for c in 0..channels {
-        let t_base = c * src_h * dst_w;
-        let o_base = c * dst_h * dst_w;
-        for (dy, taps) in y_taps.iter().enumerate() {
-            let o_row = &mut out[o_base + dy * dst_w..o_base + (dy + 1) * dst_w];
-            for &(sy, w) in taps {
-                let t_row = &tmp[t_base + sy * dst_w..t_base + (sy + 1) * dst_w];
-                for x in 0..dst_w {
-                    o_row[x] += t_row[x] * w;
-                }
-            }
-            for v in o_row.iter_mut() {
-                *v = v.clamp(0.0, 1.0);
-            }
-        }
-    }
-    out
-}
-
-/// Area interpolation matching PyTorch `F.interpolate(..., mode="area")`.
-fn resize_area_chw(
-    src: &[f32],
-    channels: usize,
-    src_h: usize,
-    src_w: usize,
-    dst_h: usize,
-    dst_w: usize,
-) -> Vec<f32> {
-    if src_h == dst_h && src_w == dst_w {
-        return src.to_vec();
-    }
-    let mut out = vec![0.0_f32; channels * dst_h * dst_w];
-    let y_bounds: Vec<(usize, usize)> = (0..dst_h)
-        .map(|dy| {
-            let y0 = (dy * src_h) / dst_h;
-            let y1 = ((dy + 1) * src_h).div_ceil(dst_h).max(y0 + 1).min(src_h);
-            (y0, y1)
-        })
-        .collect();
-    let x_bounds: Vec<(usize, usize)> = (0..dst_w)
-        .map(|dx| {
-            let x0 = (dx * src_w) / dst_w;
-            let x1 = ((dx + 1) * src_w).div_ceil(dst_w).max(x0 + 1).min(src_w);
-            (x0, x1)
-        })
-        .collect();
-    for c in 0..channels {
-        let s_base = c * src_h * src_w;
-        let o_base = c * dst_h * dst_w;
-        for (dy, &(y0, y1)) in y_bounds.iter().enumerate() {
-            for (dx, &(x0, x1)) in x_bounds.iter().enumerate() {
-                let mut sum = 0.0_f64;
-                for sy in y0..y1 {
-                    let row = &src[s_base + sy * src_w..s_base + (sy + 1) * src_w];
-                    for &v in &row[x0..x1] {
-                        sum += f64::from(v);
-                    }
-                }
-                let area = ((y1 - y0) * (x1 - x0)) as f64;
-                out[o_base + dy * dst_w + dx] = (sum / area) as f32;
-            }
-        }
-    }
-    out
-}
-
-/// Bilinear 2D upsample matching `F.interpolate(..., mode="bilinear", align_corners=False)`.
-fn resize_bilinear_2d(
-    src: &[f32],
-    src_h: usize,
-    src_w: usize,
-    dst_h: usize,
-    dst_w: usize,
-) -> Vec<f32> {
-    if src_h == dst_h && src_w == dst_w {
-        return src.to_vec();
-    }
-    let scale_y = src_h as f64 / dst_h as f64;
-    let scale_x = src_w as f64 / dst_w as f64;
-    let mut out = vec![0.0_f32; dst_h * dst_w];
-    for dy in 0..dst_h {
-        let fy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f64);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = (fy - y0 as f64) as f32;
-        for dx in 0..dst_w {
-            let fx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f64);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let wx = (fx - x0 as f64) as f32;
-            let v00 = src[y0 * src_w + x0];
-            let v01 = src[y0 * src_w + x1];
-            let v10 = src[y1 * src_w + x0];
-            let v11 = src[y1 * src_w + x1];
-            let top = v00 + (v01 - v00) * wx;
-            let bot = v10 + (v11 - v10) * wx;
-            out[dy * dst_w + dx] = top + (bot - top) * wy;
         }
     }
     out
@@ -827,87 +652,24 @@ fn warp_chw(
     out
 }
 
-/// Separable Gaussian blur over `[C, H, W]` with edge replication (`keep.py::_blur`).
-fn gaussian_blur_chw(x: &[f32], channels: usize, h: usize, w: usize, sigma: f32) -> Vec<f32> {
-    let radius = ((3.0 * sigma) as usize).max(1);
-    let klen = 2 * radius + 1;
-    let mut kernel = vec![0.0_f32; klen];
-    let denom = 2.0 * sigma * sigma;
-    let mut sum = 0.0_f32;
-    for (idx, k) in kernel.iter_mut().enumerate() {
-        let d = idx as f32 - radius as f32;
-        let val = (-(d * d) / denom).exp();
-        *k = val;
-        sum += val;
-    }
-    let inv_sum = 1.0 / sum;
-    for k in &mut kernel {
-        *k *= inv_sum;
-    }
-
+/// Separable Gaussian blur over `[C, H, W]` with edge replication (`keep.py::_blur`,
+/// delegated per channel to [`strassen_media::mask::gaussian_blur_mask_separable_f32`]).
+fn gaussian_blur_chw(
+    x: &[f32],
+    channels: usize,
+    h: usize,
+    w: usize,
+    sigma: f32,
+) -> Result<Vec<f32>> {
     let hw = h * w;
-    let mut tmp = vec![0.0_f32; channels * hw];
-    let mut out = vec![0.0_f32; channels * hw];
-    let max_x = (w - 1) as isize;
-    let max_y = (h - 1) as isize;
-
+    let mut out = Vec::with_capacity(channels * hw);
     for c in 0..channels {
-        let base = c * hw;
-        // Horizontal pass.
-        for y in 0..h {
-            let row = base + y * w;
-            for ix in 0..w {
-                let mut acc = 0.0_f32;
-                for (ki, &kv) in kernel.iter().enumerate() {
-                    let sx = (ix as isize + ki as isize - radius as isize).clamp(0, max_x) as usize;
-                    acc += x[row + sx] * kv;
-                }
-                tmp[row + ix] = acc;
-            }
-        }
-        // Vertical pass.
-        for iy in 0..h {
-            for ix in 0..w {
-                let mut acc = 0.0_f32;
-                for (ki, &kv) in kernel.iter().enumerate() {
-                    let sy = (iy as isize + ki as isize - radius as isize).clamp(0, max_y) as usize;
-                    acc += tmp[base + sy * w + ix] * kv;
-                }
-                out[base + iy * w + ix] = acc;
-            }
-        }
+        let blurred =
+            strassen_media::mask::gaussian_blur_mask_separable_f32(&x[c * hw..(c + 1) * hw], w, h, sigma)
+                .map_err(|e| QwenImage2Error::Config(e.to_string()))?;
+        out.extend_from_slice(&blurred);
     }
-    out
-}
-
-/// Separable 2D max-pool with square radius `grow` (kernel `2*grow + 1`, zero-padded for non-negative masks).
-fn max_pool_2d(src: &[f32], h: usize, w: usize, grow: usize) -> Vec<f32> {
-    let mut tmp = vec![0.0_f32; h * w];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let lo = x.saturating_sub(grow);
-            let hi = (x + grow).min(w - 1);
-            let mut m = 0.0_f32;
-            for sx in lo..=hi {
-                m = m.max(src[row + sx]);
-            }
-            tmp[row + x] = m;
-        }
-    }
-    let mut out = vec![0.0_f32; h * w];
-    for y in 0..h {
-        let lo = y.saturating_sub(grow);
-        let hi = (y + grow).min(h - 1);
-        for x in 0..w {
-            let mut m = 0.0_f32;
-            for sy in lo..=hi {
-                m = m.max(tmp[sy * w + x]);
-            }
-            out[y * w + x] = m;
-        }
-    }
-    out
+    Ok(out)
 }
 
 /// sRGB `[0, 1]` pixel to CIE Lab (D65), exact match to `keep.py::_lab`.

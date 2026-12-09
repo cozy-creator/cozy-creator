@@ -1208,13 +1208,14 @@ pub fn blend_v(ctx: &StepCtx, a: &Tensor, b: &Tensor, blend_extent: usize) -> Re
 
     Ok(ctx.scoped_out([bs, c, t, hb, wb], dtype, |s, out| {
         let mut parts: Vec<Tensor> = Vec::with_capacity(extent + usize::from(hb > extent));
+        let (weights_a, weights_b) = strassen_media::tiling::linear_blend_weights(extent);
         for y in 0..extent {
             let a_row = a.narrow(3, ha - extent + y, 1)?;
             if y == 0 {
                 parts.push(a_row.contiguous(s)?);
             } else {
-                let w_b = (y as f32) / (extent as f32);
-                let w_a = 1.0 - w_b;
+                let w_a = weights_a[y];
+                let w_b = weights_b[y];
                 let row = s.scoped_out([bs, c, t, 1, wb], dtype, |rs, row_out| {
                     copy_into(rs, &a_row, row_out)?;
                     scale_in_place(rs, row_out, w_a)?;
@@ -1258,13 +1259,14 @@ pub fn blend_h(ctx: &StepCtx, a: &Tensor, b: &Tensor, blend_extent: usize) -> Re
 
     Ok(ctx.scoped_out([bs, c, t, hb, wb], dtype, |s, out| {
         let mut parts: Vec<Tensor> = Vec::with_capacity(extent + usize::from(wb > extent));
+        let (weights_a, weights_b) = strassen_media::tiling::linear_blend_weights(extent);
         for x in 0..extent {
             let a_col = a.narrow(4, wa - extent + x, 1)?;
             if x == 0 {
                 parts.push(a_col.contiguous(s)?);
             } else {
-                let w_b = (x as f32) / (extent as f32);
-                let w_a = 1.0 - w_b;
+                let w_a = weights_a[x];
+                let w_b = weights_b[x];
                 let col = s.scoped_out([bs, c, t, hb, 1], dtype, |rs, col_out| {
                     copy_into(rs, &a_col, col_out)?;
                     scale_in_place(rs, col_out, w_a)?;

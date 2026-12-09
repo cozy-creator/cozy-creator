@@ -1999,6 +1999,22 @@ mod tests {
                 "newline in concat path must be refused"
             );
         }
+
+        // Private temp dir must be created with 0o700 on Unix and cleaned up on Drop.
+        let guard = TempDirGuard::create_private(dir.path(), "security_test").unwrap();
+        let dir_path = guard.path().to_path_buf();
+        assert!(dir_path.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        drop(guard);
+        assert!(
+            !dir_path.exists(),
+            "TempDirGuard must remove its directory on Drop"
+        );
     }
 
     #[cfg(feature = "ffmpeg")]
