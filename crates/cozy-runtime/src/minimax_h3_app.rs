@@ -47,8 +47,9 @@ use minimax_h3::ref2va::{
     pack_ref2va_noised_latents, validate_reference_policy, within_ratio,
 };
 use minimax_h3::regenerate::{
-    H3_REGENERATE_STARTS, LatentResizer3D, Regenerate2kPlan, RegeneratePreset,
-    RegenerateResolution, blend_temporal_windows, interpolate_trilinear_f32,
+    H3_REGENERATE_STARTS, H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3D,
+    Regenerate2kPlan, RegeneratePreset, RegenerateResolution, blend_temporal_windows,
+    interpolate_trilinear_f32,
 };
 #[cfg(feature = "cuda")]
 use minimax_h3::regenerate::LatentResizer3DConfig;
@@ -61,7 +62,9 @@ use minimax_h3::video_vae::decoder::H3ViTDecoderConfig;
 use minimax_h3::video_vae::encoder::H3VaeEncoder;
 #[cfg(feature = "cuda")]
 use minimax_h3::video_vae::encoder::H3VaeEncoderConfig;
-use minimax_h3::video_vae::tiling::{CONDITION_POSTERIOR_SEED, normalize_rgb8_frames_to_ncthw};
+use minimax_h3::video_vae::tiling::{
+    CONDITION_POSTERIOR_SEED, LatentStats, normalize_rgb8_frames_to_ncthw,
+};
 use minimax_h3::{
     H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
     H3_DEFAULT_WIDTH, H3_FPS, H3_VAE_SPATIAL_COMPRESSION, H3DualSchedule, KeyframeAnchor,
@@ -4241,17 +4244,16 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         let pass_t0 = Instant::now();
         let target_thw = (lat_shape[2], dst_h_lat, dst_w_lat);
         if let Some(rz) = resizer {
-            let up_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?;
-            let x_t = if engine.is_cuda() {
-                up_ctx.from_host_f32_as_bf16(&lat_vals, lat_shape)?
-            } else {
-                up_ctx.from_host_f32(&lat_vals, lat_shape)?
-            };
-            let y_t = rz
-                .forward(&up_ctx, &x_t, None, Some(target_thw))
-                .map_err(|e| Error::Kernel(format!("LatentResizer3D::forward failed: {e}")))?;
-            lat_shape = [y_t.dim(0)?, y_t.dim(1)?, y_t.dim(2)?, y_t.dim(3)?, y_t.dim(4)?];
-            lat_vals = up_ctx.to_host_f32(&y_t.contiguous(&up_ctx)?)?;
+            let (next_shape, next_vals) = run_latent_resizer_pass(
+                &engine,
+                rz,
+                &lat_vals,
+                lat_shape,
+                dst_h_lat,
+                dst_w_lat,
+            )?;
+            lat_shape = next_shape;
+            lat_vals = next_vals;
         } else if allow_synthetic_fallbacks {
             lat_vals = interpolate_trilinear_f32(
                 &lat_vals,
@@ -4474,9 +4476,19 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         }
     }
 
-    // 9. Unpatchify refined latents -> stream decode via `H3ViTDecoder` -> center-crop
-    //    `(comp_h, comp_w) -> (kept_h, kept_w)` -> trim to `src.orig_frames` -> mux MP4 with
-    //    original stereo audio and original fps!
+    // 9. Fail loudly on any non-finite refined latent before VAE decode, then unpatchify ->
+    //    stream decode via `H3ViTDecoder` -> center-crop `(comp_h, comp_w) -> (kept_h, kept_w)` ->
+    //    trim to `src.orig_frames` -> mux MP4 with original stereo audio and original fps!
+    if let Some((bad_idx, bad_val)) = video_rows
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|&(_, v)| !v.is_finite())
+    {
+        return Err(Error::Kernel(format!(
+            "minimax-h3/upscale produced non-finite refined video latent ({bad_val}) at index {bad_idx} before VAE decode"
+        )));
+    }
     let refined_ncthw = unpatchify_video_latents(
         &video_rows,
         v_channels,
@@ -4600,6 +4612,59 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         upscale_resolution: Some(req.resolution),
         upscale_strength: Some(req.strength),
     })
+}
+
+/// Execute one Stage-4 spatial latent upscaling pass through `LatentResizer3D`, matching
+/// `packages/minimax-h3/minimax_h3/latent_upscaler/__init__.py` 1:1:
+/// 1. Compute `scale = ((dst_h / src_h) + (dst_w / src_w)) * 0.5` for the scale embedding.
+/// 2. Normalize `[1, C, T, H, W]` latents in FP32 with `H3_VIDEO_LATENT_MEAN` / `H3_VIDEO_LATENT_STD`
+///    when `C == 24` (`(z - mean) / std`), run `LatentResizer3D::forward(..., Some(scale), Some(target_thw))`,
+///    and denormalize the output in FP32 (`y * std + mean`).
+fn run_latent_resizer_pass(
+    engine: &Arc<Engine>,
+    resizer: &LatentResizer3D,
+    lat_vals: &[f32],
+    lat_shape: [usize; 5],
+    dst_h_lat: usize,
+    dst_w_lat: usize,
+) -> Result<([usize; 5], Vec<f32>)> {
+    let v_channels = lat_shape[1];
+    let target_thw = (lat_shape[2], dst_h_lat, dst_w_lat);
+    let scale = (((dst_h_lat as f32) / (lat_shape[3] as f32))
+        + ((dst_w_lat as f32) / (lat_shape[4] as f32)))
+        * 0.5_f32;
+    let normalize_stats = (v_channels == H3_VIDEO_LATENT_MEAN.len()).then(|| {
+        LatentStats::new(
+            H3_VIDEO_LATENT_MEAN.to_vec(),
+            H3_VIDEO_LATENT_STD.to_vec(),
+        )
+        .expect("canonical 24-channel H3_VIDEO_LATENT_MEAN/STD are valid")
+    });
+
+    let mut input_vals = lat_vals.to_vec();
+    if let Some(ref stats) = normalize_stats {
+        stats
+            .normalize_slice_in_place(&mut input_vals, lat_shape[0])
+            .map_err(|e| Error::Kernel(format!("LatentResizer3D normalize failed: {e}")))?;
+    }
+
+    let up_ctx = StepCtx::with_engine(Arc::clone(engine), 128 * 1024 * 1024)?;
+    let x_t = if engine.is_cuda() {
+        up_ctx.from_host_f32_as_bf16(&input_vals, lat_shape)?
+    } else {
+        up_ctx.from_host_f32(&input_vals, lat_shape)?
+    };
+    let y_t = resizer
+        .forward(&up_ctx, &x_t, Some(scale), Some(target_thw))
+        .map_err(|e| Error::Kernel(format!("LatentResizer3D::forward failed: {e}")))?;
+    let out_shape = [y_t.dim(0)?, y_t.dim(1)?, y_t.dim(2)?, y_t.dim(3)?, y_t.dim(4)?];
+    let mut out_vals = up_ctx.to_host_f32(&y_t.contiguous(&up_ctx)?)?;
+    if let Some(ref stats) = normalize_stats {
+        stats
+            .denormalize_slice_in_place(&mut out_vals, out_shape[0])
+            .map_err(|e| Error::Kernel(format!("LatentResizer3D denormalize failed: {e}")))?;
+    }
+    Ok((out_shape, out_vals))
 }
 
 fn encode_upscale_draft_video(
@@ -6411,6 +6476,13 @@ mod tests {
         let probed = Mp4Reader::probe(&out_mp4).unwrap();
         assert_eq!((probed.width, probed.height), (64, 64));
         assert!(probed.has_audio, "upscaled MP4 must preserve original audio track");
+        let decoded = Mp4Reader::read_video_frames_rgb8(&out_mp4, 0, None).unwrap();
+        assert_eq!(decoded.frame_count, 5);
+        let max_rgb = decoded.data.iter().copied().max().unwrap_or(0);
+        assert!(
+            max_rgb > 0,
+            "upscaled MP4 frames must be non-black (regression guard for audio 0.0/0.0 NaN bomb)"
+        );
 
         // 5. `load_regenerate_2k_overlay_from_checkpoint` preserves `.lora.down.weight` /
         //    `.lora.up.weight` / `.alpha` keys via `parse_h3_adapter_key`.
@@ -6497,6 +6569,102 @@ mod tests {
             (deltas[0].lora_scale - 2.0).abs() < 1e-5,
             "expected lora_scale=2.0 from preserved .alpha=4.0 / rank=2, got {}",
             deltas[0].lora_scale
+        );
+    }
+
+    #[test]
+    fn minimax_h3_upscale_stage4_latent_resizer_normalizes_and_passes_scale() {
+        use minimax_h3::regenerate::LatentResizer3DConfig;
+        use strassen::v1::weights::WeightLoader;
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let rz_cfg = LatentResizer3DConfig {
+            in_channels: 24,
+            channels: 8,
+            in_blocks: 1,
+            out_blocks: 1,
+            embed_dim: 4,
+            norm_num_groups: 4,
+            norm_eps: 1e-5,
+            temporal_every: 2,
+            temporal_kernel: 3,
+        };
+        let rz_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 131);
+        let resizer = LatentResizer3D::load(&rz_cfg, &rz_loader).unwrap();
+
+        let src_shape = [1usize, 24, 2, 2, 2];
+        let (dst_h, dst_w) = (4usize, 6usize);
+        let expected_scale = (((dst_h as f32) / (src_shape[3] as f32))
+            + ((dst_w as f32) / (src_shape[4] as f32)))
+            * 0.5_f32;
+        assert!((expected_scale - 2.5_f32).abs() < 1e-6);
+
+        let lat_vals: Vec<f32> = (0..24 * 2 * 2 * 2)
+            .map(|i| 0.5 * ((i as f32) * 0.13).sin() - 0.1)
+            .collect();
+
+        let (got_shape, got_vals) =
+            run_latent_resizer_pass(&engine, &resizer, &lat_vals, src_shape, dst_h, dst_w).unwrap();
+        assert_eq!(got_shape, [1, 24, 2, dst_h, dst_w]);
+
+        // Reference: explicit `(z - mean) / std` -> `resizer.forward(..., Some(scale), Some(target_thw))` -> `y * std + mean`.
+        let stats =
+            LatentStats::new(H3_VIDEO_LATENT_MEAN.to_vec(), H3_VIDEO_LATENT_STD.to_vec()).unwrap();
+        let mut norm_in = lat_vals.clone();
+        stats.normalize_slice_in_place(&mut norm_in, 1).unwrap();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
+        let x_norm = ctx.from_host_f32(&norm_in, src_shape).unwrap();
+        let y_norm = resizer
+            .forward(&ctx, &x_norm, Some(expected_scale), Some((2, dst_h, dst_w)))
+            .unwrap();
+        let mut ref_vals = ctx.to_host_f32(&y_norm.contiguous(&ctx).unwrap()).unwrap();
+        stats.denormalize_slice_in_place(&mut ref_vals, 1).unwrap();
+
+        let max_err = got_vals
+            .iter()
+            .zip(ref_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1e-6,
+            "run_latent_resizer_pass must match explicit normalize -> forward(Some(scale)) -> denormalize (max_err={max_err})"
+        );
+
+        // Must diverge cleanly from BOTH the unnormalized-input bug AND the `scale = None` bug!
+        let x_raw = ctx.from_host_f32(&lat_vals, src_shape).unwrap();
+        let y_raw_no_scale = resizer
+            .forward(&ctx, &x_raw, None, Some((2, dst_h, dst_w)))
+            .unwrap();
+        let raw_vals = ctx
+            .to_host_f32(&y_raw_no_scale.contiguous(&ctx).unwrap())
+            .unwrap();
+        let diff_vs_unnorm = got_vals
+            .iter()
+            .zip(raw_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            diff_vs_unnorm > 1e-3,
+            "normalized+scaled pass must diverge cleanly from unnormalized/scale=None pass (diff={diff_vs_unnorm})"
+        );
+
+        let y_norm_no_scale = resizer
+            .forward(&ctx, &x_norm, None, Some((2, dst_h, dst_w)))
+            .unwrap();
+        let mut norm_no_scale_vals = ctx
+            .to_host_f32(&y_norm_no_scale.contiguous(&ctx).unwrap())
+            .unwrap();
+        stats
+            .denormalize_slice_in_place(&mut norm_no_scale_vals, 1)
+            .unwrap();
+        let diff_vs_no_scale = got_vals
+            .iter()
+            .zip(norm_no_scale_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            diff_vs_no_scale > 1e-5,
+            "passing Some(scale) must measurably shift scale embedding vs None (diff={diff_vs_no_scale})"
         );
     }
 }

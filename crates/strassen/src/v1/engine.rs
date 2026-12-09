@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,63 @@ impl EngineConfig {
 type CpuWeightMap = HashMap<(String, String), Arc<Vec<u8>>>;
 type CpuWeightSeedMap = HashMap<(String, String), u64>;
 
+/// Engine-level CUDA graph slot key `(slot_namespace, block_id, phase_id, seg_idx)`.
+pub(crate) type GraphSlotKey = (u16, usize, u16, u16);
+
+/// Tracks dense `CUgraphExec` slot assignments with live-owner collision detection and
+/// automatic slot reuse once a prior owning [`crate::v1::graph::StepGraph`] is dropped.
+#[derive(Debug)]
+pub(crate) struct GraphSlotTable {
+    slots: HashMap<GraphSlotKey, (usize, Weak<()>)>,
+    next_slot: usize,
+    max_slots: usize,
+}
+
+impl GraphSlotTable {
+    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+    pub(crate) fn new(max_slots: usize) -> Self {
+        Self {
+            slots: HashMap::new(),
+            next_slot: 0,
+            max_slots,
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+    pub(crate) fn resolve(&mut self, key: GraphSlotKey, caller_owner: &Weak<()>) -> Result<usize> {
+        let (slot_namespace, block_id, phase_id, seg_idx) = key;
+        if let Some((slot_idx, existing_owner)) = self.slots.get_mut(&key) {
+            if existing_owner.upgrade().is_some() {
+                if !Weak::ptr_eq(existing_owner, caller_owner) {
+                    return Err(Error::Schedule(format!(
+                        "StepGraph slot collision: two live StepGraph instances share (slot_namespace={slot_namespace}, block_id={block_id}, phase_id={phase_id}, seg_idx={seg_idx}); share one StepGraph or assign distinct StepGraph::with_slot_namespace(...) values"
+                    )));
+                }
+                return Ok(*slot_idx);
+            }
+            *existing_owner = Weak::clone(caller_owner);
+            return Ok(*slot_idx);
+        }
+        if self.next_slot >= self.max_slots {
+            return Err(Error::Schedule(format!(
+                "StepGraph exceeded Engine max_graph_slots ({}); increase EngineConfig::max_graph_slots",
+                self.max_slots
+            )));
+        }
+        let slot_idx = self.next_slot;
+        self.next_slot += 1;
+        self.slots
+            .insert(key, (slot_idx, Weak::clone(caller_owner)));
+        Ok(slot_idx)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        self.next_slot = 0;
+    }
+}
+
 /// CPU in-memory slab & weight storage backing [`Engine::cpu`].
 #[derive(Debug, Default)]
 pub(crate) struct CpuEngineInner {
@@ -162,8 +219,7 @@ pub(crate) struct CudaEngineInner {
     cublas_workspace: DeviceBuf,
     scratch_slabs: Mutex<HashMap<u64, DeviceBuf>>,
     weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
-    graph_slots: Mutex<HashMap<(usize, u16, u16), usize>>,
-    next_graph_slot: Mutex<usize>,
+    graph_slots: Mutex<GraphSlotTable>,
     max_graph_slots: usize,
     cublas: CublasLt,
     ops: StrassenKernelOps,
@@ -332,8 +388,7 @@ impl Engine {
                 cublas_workspace,
                 scratch_slabs: Mutex::new(HashMap::new()),
                 weight_regions: Mutex::new(HashMap::new()),
-                graph_slots: Mutex::new(HashMap::new()),
-                next_graph_slot: Mutex::new(0),
+                graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
                 max_graph_slots: config.max_graph_slots,
                 cublas,
                 ops,
@@ -623,10 +678,6 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
-                *cuda
-                    .next_graph_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = 0;
                 cuda.lora_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1473,23 +1524,16 @@ impl CudaEngineInner {
         Ok(pair)
     }
 
-    /// Assign or retrieve a dense `CUgraphExec` slot index for `(block_id, phase_id, seg_idx)`.
-    pub(crate) fn graph_slot_for(&self, key: (usize, u16, u16)) -> Result<usize> {
+    /// Assign or retrieve a dense `CUgraphExec` slot index for
+    /// `(slot_namespace, block_id, phase_id, seg_idx)`, refusing collisions between two live
+    /// `StepGraph` instances while cleanly reusing slots after a prior owner is dropped.
+    pub(crate) fn graph_slot_for(
+        &self,
+        key: GraphSlotKey,
+        caller_owner: &Weak<()>,
+    ) -> Result<usize> {
         let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&slot) = slots.get(&key) {
-            return Ok(slot);
-        }
-        let mut next = self.next_graph_slot.lock().unwrap_or_else(|e| e.into_inner());
-        if *next >= self.max_graph_slots {
-            return Err(Error::Schedule(format!(
-                "StepGraph exceeded Engine max_graph_slots ({}); increase EngineConfig::max_graph_slots",
-                self.max_graph_slots
-            )));
-        }
-        let slot = *next;
-        *next += 1;
-        slots.insert(key, slot);
-        Ok(slot)
+        slots.resolve(key, caller_owner)
     }
 
     /// Begin capturing a graph segment into `slot` without retaining `self.runtime`'s mutex across

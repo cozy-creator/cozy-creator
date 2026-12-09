@@ -138,15 +138,47 @@ pub struct GenerationOutput {
     pub stats: GenerationStats,
 }
 
-/// Parse the first CUDA device ordinal from TensorD's `devices` string (e.g. `"0"`, `"1,2"`, `""`).
-pub fn parse_first_device(devices: &str) -> i32 {
-    devices
+/// Resolve the logical CUDA device ordinal given TensorD's `devices` string (e.g. `"0"`,
+/// `"cuda:1"`, `"1,2"`, `"GPU-..."`, `""`) and an optional `CUDA_VISIBLE_DEVICES` mask.
+pub fn resolve_cuda_device_ordinal(devices: &str, cuda_visible_devices: Option<&str>) -> i32 {
+    let token = devices
         .split(',')
         .map(str::trim)
         .find(|s| !s.is_empty())
-        .and_then(|s| s.parse::<i32>().ok())
-        .filter(|&d| d >= 0)
-        .unwrap_or(0)
+        .map(|s| s.strip_prefix("cuda:").unwrap_or(s))
+        .unwrap_or("");
+    if token.is_empty() {
+        return 0;
+    }
+
+    if let Some(cvd) = cuda_visible_devices {
+        let visible: Vec<&str> = cvd
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !visible.is_empty() {
+            if let Some(pos) = visible.iter().position(|&v| v == token) {
+                return pos as i32;
+            }
+            if let Ok(idx) = token.parse::<i32>()
+                && idx >= 0
+                && (idx as usize) < visible.len()
+            {
+                return idx;
+            }
+            return 0;
+        }
+    }
+
+    token.parse::<i32>().ok().filter(|&d| d >= 0).unwrap_or(0)
+}
+
+/// Parse the first logical CUDA device ordinal from TensorD's `devices` string (e.g. `"0"`,
+/// `"cuda:1"`, `"1,2"`, `""`), accounting for `CUDA_VISIBLE_DEVICES` isolation.
+pub fn parse_first_device(devices: &str) -> i32 {
+    let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    resolve_cuda_device_ordinal(devices, cvd.as_deref())
 }
 
 /// Read peak host resident set size (`VmHWM`) in bytes from `/proc/self/status` on Linux.
@@ -3922,6 +3954,11 @@ mod tests {
         assert_eq!(parse_first_device(" 1 , 3 "), 1);
         assert_eq!(parse_first_device("-1"), 0);
         assert_eq!(parse_first_device("bad"), 0);
+        assert_eq!(resolve_cuda_device_ordinal("1", Some("1")), 0);
+        assert_eq!(resolve_cuda_device_ordinal("cuda:1", Some("1")), 0);
+        assert_eq!(resolve_cuda_device_ordinal("3", Some("2,3")), 1);
+        assert_eq!(resolve_cuda_device_ordinal("1", None), 1);
+        assert_eq!(resolve_cuda_device_ordinal("GPU-abc", Some("GPU-abc")), 0);
     }
 
     #[test]
