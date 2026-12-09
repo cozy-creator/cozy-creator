@@ -183,6 +183,12 @@ class WorkingStats(TypedDict):
     driver_physical_ooms: int
     driver_memory_ns: int
     driver_memory_longest_ns: int
+    remapped_bytes: int
+    remapped_chunks: int
+    retire_unmap_ns: int
+    retire_unmap_longest_ns: int
+    pending_cross_stream: int
+    pending_cross_stream_bytes: int
     observed_mapped: int
     observed_retired: int
     observed_ns: int
