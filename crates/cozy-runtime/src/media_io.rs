@@ -16,6 +16,289 @@ use strassen::{Error, Result};
 use crate::llm_client::decode_base64;
 use crate::server::send_progress_frame;
 
+/// Strictly parse a `"sha256:<64-lowercase-hex>"` TensorFS digest reference.
+///
+/// Returns the bare 64-character lowercase hex digest on success, or `None` for any malformed
+/// input (wrong prefix, wrong length, uppercase, non-hex, or path traversal characters).
+pub fn parse_sha256_digest(raw: &str) -> Option<&str> {
+    let hex = raw.trim().strip_prefix("sha256:")?;
+    if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(hex)
+    } else {
+        None
+    }
+}
+
+/// Compute `<store_root>/blobs/<d[0..2]>/<d[2..4]>/<d>` for a validated 64-char lowercase hex digest.
+pub fn tensorfs_blob_path(store_root: &Path, hex_digest: &str) -> PathBuf {
+    store_root
+        .join("blobs")
+        .join(&hex_digest[0..2])
+        .join(&hex_digest[2..4])
+        .join(hex_digest)
+}
+
+/// Internal key carrying the active TensorFS store root inside an `inputs_map` so
+/// `resolve_inputs(&input_paths)` can resolve `"sha256:<64-hex>"` blob refs without needing
+/// global state or changing every app's `resolve_inputs` signature. Contains NUL so it can never
+/// collide with any JSON field path or OS path key.
+pub const TENSORFS_ROOT_INPUT_KEY: &str = "\0cozy_tensorfs_root";
+
+/// Build the `inputs_map` passed to `resolve_inputs` from Engine's `Invoke.inputs` plus an
+/// optional active TensorFS store root (`Invoke.store` or `Start.root`).
+///
+/// Indexes every staged [`executor_api::InputFile`] by:
+/// - its field key (e.g. `"image"`, `"video.file"`, `"prompt.references.0.file"`),
+/// - its full digest (e.g. `"sha256:<64-hex>"`), and
+/// - its bare 64-char hex digest when valid.
+///
+/// Never allows caller-controlled keys to overwrite [`TENSORFS_ROOT_INPUT_KEY`].
+pub fn build_invoke_input_paths(
+    inputs: &BTreeMap<String, executor_api::InputFile>,
+    tensorfs_root: Option<&Path>,
+) -> BTreeMap<String, PathBuf> {
+    let mut map = BTreeMap::new();
+    for (field, file) in inputs {
+        if field != TENSORFS_ROOT_INPUT_KEY {
+            map.insert(field.clone(), file.local.clone());
+        }
+        let digest = file.digest.trim();
+        if !digest.is_empty() && digest != TENSORFS_ROOT_INPUT_KEY {
+            map.insert(digest.to_owned(), file.local.clone());
+            if let Some(hex) = parse_sha256_digest(digest) {
+                map.insert(hex.to_owned(), file.local.clone());
+            }
+        }
+    }
+    if let Some(root) = tensorfs_root {
+        map.insert(TENSORFS_ROOT_INPUT_KEY.to_owned(), root.to_path_buf());
+    }
+    map
+}
+
+/// Resolve a media input path (uploaded file field key, `"sha256:<64-hex>"` TensorFS blob ref,
+/// or filesystem path) against Engine's `Invoke.inputs` map and the active TensorFS store root.
+///
+/// Lookup order:
+/// 1. Exact key match in `inputs_map` (field path like `"image"` or `"video.file"`, or digest key
+///    `"sha256:<64-hex>"`), strictly rejecting [`TENSORFS_ROOT_INPUT_KEY`].
+/// 2. Bare 64-hex digest match in `inputs_map` when `path` is `"sha256:<64-hex>"`.
+/// 3. TensorFS blob path `<root>/blobs/<d[0..2]>/<d[2..4]>/<d>` using `tensorfs_root`, or
+///    `TENSORFS_ROOT_INPUT_KEY` in `inputs_map`, or (when NOT in `PrepareRequest` where
+///    `inputs_map` is `Some(empty)`) `TENSORFS_HOME` / `COZY_TENSORFS_ROOT`.
+/// 4. Original `path` unchanged.
+pub fn resolve_media_input_path(
+    path: &Path,
+    inputs_map: Option<&BTreeMap<String, PathBuf>>,
+    tensorfs_root: Option<&Path>,
+) -> PathBuf {
+    resolve_media_input_path_with_env(path, inputs_map, tensorfs_root, || {
+        for env_key in ["TENSORFS_HOME", "COZY_TENSORFS_ROOT"] {
+            if let Some(root) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(root));
+            }
+        }
+        None
+    })
+}
+
+fn resolve_media_input_path_with_env(
+    path: &Path,
+    inputs_map: Option<&BTreeMap<String, PathBuf>>,
+    tensorfs_root: Option<&Path>,
+    env_root: impl FnOnce() -> Option<PathBuf>,
+) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let trimmed = raw.trim();
+    if let Some(map) = inputs_map {
+        if trimmed != TENSORFS_ROOT_INPUT_KEY {
+            if let Some(mapped) = map.get(trimmed) {
+                return mapped.clone();
+            }
+        }
+        if let Some(hex) = parse_sha256_digest(trimmed) {
+            if let Some(mapped) = map.get(hex) {
+                return mapped.clone();
+            }
+        }
+    }
+    if let Some(hex) = parse_sha256_digest(trimmed) {
+        if let Some(root) = tensorfs_root
+            .or_else(|| inputs_map.and_then(|m| m.get(TENSORFS_ROOT_INPUT_KEY).map(PathBuf::as_path)))
+        {
+            return tensorfs_blob_path(root, hex);
+        }
+        // During `PrepareRequest`, callers pass `Some(&BTreeMap::new())` before `Invoke.inputs`
+        // arrives. Preserve `"sha256:<64-hex>"` rather than prematurely rewriting via host env
+        // vars so `Invoke`'s verified staged spool path in `Invoke.inputs` takes precedence.
+        let is_prepare_phase = inputs_map.is_some_and(BTreeMap::is_empty);
+        if !is_prepare_phase {
+            if let Some(root) = env_root() {
+                return tensorfs_blob_path(&root, hex);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Extracted text and image references from a Calcifer `prompt` or `instructions` field.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractedPrompt {
+    pub text: String,
+    pub field_prefix: String,
+    pub image_references: Vec<(String, ImageInputSource)>,
+}
+
+/// Extract text from a single prompt-like JSON value: accepts `null` (empty), a plain string, or
+/// Calcifer's structured `{"text": "...", "references": [...]}` object. Rejects other JSON types.
+pub fn extract_prompt_value_text(
+    val: &Value,
+    field_name: &str,
+) -> std::result::Result<String, String> {
+    match val {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s.clone()),
+        Value::Object(map) => match map.get("text") {
+            None | Some(Value::Null) => Ok(String::new()),
+            Some(Value::String(s)) => Ok(s.clone()),
+            Some(_) => Err(format!("`{field_name}.text` must be a string")),
+        },
+        _ => Err(format!(
+            "`{field_name}` must be a string or `{{\"text\": ...}}` object"
+        )),
+    }
+}
+
+/// Universally extract prompt text and structured image references from `obj["prompt"]` or
+/// `obj["instructions"]`.
+///
+/// Accepts:
+/// - Plain string: `"a cat"`
+/// - Calcifer structured object: `{"text": "a cat", "references": [...]}` (array or object form)
+/// - Absent / `null`: empty text, no references
+///
+/// Rejects invalid non-string / non-object values cleanly.
+pub fn extract_prompt_and_references(
+    obj: &serde_json::Map<String, Value>,
+    inputs_map: &BTreeMap<String, PathBuf>,
+) -> std::result::Result<ExtractedPrompt, String> {
+    let (field_prefix, val) = if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
+        ("prompt", v)
+    } else if let Some(v) = obj.get("instructions").filter(|v| !v.is_null()) {
+        ("instructions", v)
+    } else {
+        return Ok(ExtractedPrompt {
+            text: String::new(),
+            field_prefix: "prompt".to_owned(),
+            image_references: Vec::new(),
+        });
+    };
+
+    let text = extract_prompt_value_text(val, field_prefix)?;
+    let mut image_references = Vec::new();
+
+    let has_image_locator = |m: &serde_json::Map<String, Value>| -> bool {
+        [
+            "path",
+            "asset_ref",
+            "sha256",
+            "digest",
+            "rgb_base64",
+            "rgba_base64",
+            "base64",
+            "image_base64",
+            "data_uri",
+            "url",
+        ]
+        .iter()
+        .any(|k| m.get(*k).is_some_and(|v| !v.is_null()))
+    };
+
+    if let Some(p_obj) = val.as_object()
+        && let Some(refs_val) = p_obj.get("references").filter(|v| !v.is_null())
+    {
+        match refs_val {
+            Value::Array(arr) => {
+                for (i, item) in arr.iter().enumerate() {
+                    let placeholder_key = format!("{field_prefix}.references.{i}.file");
+                    if let Some(s) = item.as_str() {
+                        if !s.trim().is_empty() {
+                            let src = ImageInputSource::from_json(item, inputs_map, &placeholder_key)?;
+                            image_references.push((format!("image_{}", i + 1), src));
+                        }
+                        continue;
+                    }
+                    let Some(item_obj) = item.as_object() else {
+                        continue;
+                    };
+                    if let Some(ty) = item_obj.get("type").and_then(Value::as_str)
+                        && !ty.eq_ignore_ascii_case("image")
+                    {
+                        continue;
+                    }
+                    let key = item_obj
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("image_{}", i + 1));
+                    let source = if let Some(file_val) =
+                        item_obj.get("file").filter(|v| !v.is_null())
+                    {
+                        ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
+                    } else if has_image_locator(item_obj) {
+                        ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
+                    } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
+                        ImageInputSource::Path(mapped.clone())
+                    } else {
+                        ImageInputSource::Path(PathBuf::from(placeholder_key))
+                    };
+                    image_references.push((key, source));
+                }
+            }
+            Value::Object(refs_obj) => {
+                for (key, item) in refs_obj {
+                    if item.is_null() {
+                        continue;
+                    }
+                    let placeholder_key = format!("{field_prefix}.references.{key}.file");
+                    let source = if let Some(item_obj) = item.as_object() {
+                        if let Some(ty) = item_obj.get("type").and_then(Value::as_str)
+                            && !ty.eq_ignore_ascii_case("image")
+                        {
+                            continue;
+                        }
+                        if let Some(file_val) = item_obj.get("file").filter(|v| !v.is_null()) {
+                            ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
+                        } else if has_image_locator(item_obj) {
+                            ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
+                        } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
+                            ImageInputSource::Path(mapped.clone())
+                        } else {
+                            ImageInputSource::Path(PathBuf::from(placeholder_key))
+                        }
+                    } else {
+                        ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
+                    };
+                    image_references.push((key.clone(), source));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "`{field_prefix}.references` must be a JSON array or object"
+                ));
+            }
+        }
+    }
+
+    Ok(ExtractedPrompt {
+        text,
+        field_prefix: field_prefix.to_owned(),
+        image_references,
+    })
+}
+
 /// Output image container format requested by a client payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImageFormat {
@@ -84,10 +367,8 @@ impl ImageInputSource {
             if let Some(encoded) = try_decode_image_data_uri(s, field_name)? {
                 return Ok(Self::InlineEncoded(encoded));
             }
-            if let Some(mapped) = inputs_map.get(s) {
-                return Ok(Self::Path(mapped.clone()));
-            }
-            return Ok(Self::Path(PathBuf::from(s)));
+            let resolved = resolve_media_input_path(Path::new(s), Some(inputs_map), None);
+            return Ok(Self::Path(resolved));
         }
         let obj = val.as_object().ok_or_else(|| {
             format!("`{field_name}` must be a path string or JSON object")
@@ -150,29 +431,28 @@ impl ImageInputSource {
         let path_str = obj
             .get("path")
             .or_else(|| obj.get("asset_ref"))
+            .or_else(|| obj.get("sha256"))
+            .or_else(|| obj.get("digest"))
+            .or_else(|| obj.get("file"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
                 format!(
-                    "`{field_name}` object requires `path`, `asset_ref`, `rgb_base64`, `rgba_base64`, `base64`, or `data_uri`"
+                    "`{field_name}` object requires `path`, `asset_ref`, `sha256`, `digest`, `file`, `rgb_base64`, `rgba_base64`, `base64`, or `data_uri`"
                 )
             })?;
         if let Some(decoded) = try_decode_image_data_uri(path_str, field_name)? {
             return Ok(Self::InlineEncoded(decoded));
         }
-        if let Some(mapped) = inputs_map.get(path_str) {
-            return Ok(Self::Path(mapped.clone()));
-        }
-        Ok(Self::Path(PathBuf::from(path_str)))
+        let resolved = resolve_media_input_path(Path::new(path_str), Some(inputs_map), None);
+        Ok(Self::Path(resolved))
     }
 
-    /// Resolve an asset reference path against TensorD's `Invoke.inputs` map.
+    /// Resolve an asset reference or `sha256:<64-hex>` path against Engine's `Invoke.inputs`
+    /// map and TensorFS store root.
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        if let Self::Path(p) = self
-            && let Some(key) = p.to_str()
-            && let Some(mapped) = inputs_map.get(key)
-        {
-            *p = mapped.clone();
+        if let Self::Path(p) = self {
+            *p = resolve_media_input_path(p, Some(inputs_map), None);
         }
     }
 
@@ -364,13 +644,15 @@ fn parse_dim(
 }
 
 fn decode_file_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    strassen_media::image::decode_image_file_rgba(path)
-        .map_err(|e| Error::Config(format!("failed to decode RGBA image {:?}: {e}", path)))
+    let resolved = resolve_media_input_path(path, None, None);
+    strassen_media::image::decode_image_file_rgba(&resolved)
+        .map_err(|e| Error::Config(format!("failed to decode RGBA image {:?}: {e}", resolved)))
 }
 
 fn decode_file_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    strassen_media::image::decode_image_file_rgb(path)
-        .map_err(|e| Error::Config(format!("failed to decode RGB image {:?}: {e}", path)))
+    let resolved = resolve_media_input_path(path, None, None);
+    strassen_media::image::decode_image_file_rgb(&resolved)
+        .map_err(|e| Error::Config(format!("failed to decode RGB image {:?}: {e}", resolved)))
 }
 
 /// Pure-Rust 8-bit RGBA PNG encoder (`color_type = 6`, zlib IDAT, IEEE-802.3 CRC32).
@@ -501,5 +783,201 @@ mod tests {
         let (dw, dh, drgba) = src.decode_rgba().unwrap();
         assert_eq!((dw, dh), (2, 1));
         assert_eq!(drgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn resolves_calcifer_sha256_inputs_via_invoke_inputs_and_tensorfs_store_without_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest_hex = "1fee14ffdc1355d48c00110db8c3049e8a29e5bc7c6faf1fea0e7d504ecc807a";
+        let digest_ref = format!("sha256:{digest_hex}");
+        let staged_path = dir.path().join("spool/inputs/000-image");
+        std::fs::create_dir_all(staged_path.parent().unwrap()).unwrap();
+
+        // 1. Staged `Invoke.inputs` keyed by field `"image"` with `digest: "sha256:..."`
+        //    must resolve a payload value `"sha256:..."` to the verified spool file.
+        let mut invoke_inputs = BTreeMap::new();
+        invoke_inputs.insert(
+            "image".into(),
+            executor_api::InputFile {
+                local: staged_path.clone(),
+                media_type: "image/png".into(),
+                digest: digest_ref.clone(),
+                length: 2526238,
+                order: 0,
+            },
+        );
+        let input_paths = build_invoke_input_paths(&invoke_inputs, Some(dir.path()));
+        let mut img_src = ImageInputSource::from_json(
+            &serde_json::json!(digest_ref),
+            &BTreeMap::new(),
+            "image",
+        )
+        .unwrap();
+        img_src.resolve_inputs(&input_paths);
+        assert_eq!(img_src, ImageInputSource::Path(staged_path));
+
+        // 2. Without `Invoke.inputs`, `"sha256:<64-hex>"` resolves directly into the TensorFS
+        //    blob store `<root>/blobs/<d[0..2]>/<d[2..4]>/<d>`.
+        let tfs_root = dir.path().join("tensorfs");
+        let blob_path = tensorfs_blob_path(&tfs_root, digest_hex);
+        std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        let png = encode_png_rgba(&[12, 34, 56, 255], 1, 1).unwrap();
+        std::fs::write(&blob_path, &png).unwrap();
+
+        let root_only_paths = build_invoke_input_paths(&BTreeMap::new(), Some(&tfs_root));
+        let mut blob_src = ImageInputSource::from_json(
+            &serde_json::json!({ "sha256": digest_ref }),
+            &BTreeMap::new(),
+            "image",
+        )
+        .unwrap();
+        blob_src.resolve_inputs(&root_only_paths);
+        assert_eq!(blob_src, ImageInputSource::Path(blob_path));
+        let (w, h, rgb) = blob_src.decode_rgb().unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgb, vec![12, 34, 56]);
+
+        // 3. Strict validation: path traversal, uppercase hex, or wrong length must NEVER parse as
+        //    a TensorFS digest.
+        for bad in [
+            "sha256:../etc/passwd",
+            "sha256:1FEE14ffdc1355d48c00110db8c3049e8a29e5bc7c6faf1fea0e7d504ecc807a",
+            "sha256:1fee14",
+            "sha256:zzzz14ffdc1355d48c00110db8c3049e8a29e5bc7c6faf1fea0e7d504ecc807a",
+        ] {
+            assert!(
+                parse_sha256_digest(bad).is_none(),
+                "malformed digest {bad:?} must be rejected"
+            );
+            assert_eq!(
+                resolve_media_input_path(Path::new(bad), None, Some(&tfs_root)),
+                PathBuf::from(bad)
+            );
+        }
+
+        // 4. PrepareRequest phase (`Some(empty_map)`) MUST NOT eagerly resolve `"sha256:<64-hex>"`
+        //    via `TENSORFS_HOME` env vars so `Invoke`'s staged spool copy always wins at invoke time.
+        let empty = BTreeMap::new();
+        let prep_resolved = resolve_media_input_path_with_env(
+            Path::new(&digest_ref),
+            Some(&empty),
+            None,
+            || Some(tfs_root.clone()),
+        );
+        assert_eq!(
+            prep_resolved,
+            PathBuf::from(&digest_ref),
+            "PrepareRequest with empty inputs_map must preserve sha256 ref even when TENSORFS_HOME is set"
+        );
+        let mut prepared_src = ImageInputSource::from_json(
+            &serde_json::json!(digest_ref),
+            &empty,
+            "image",
+        )
+        .unwrap();
+        assert_eq!(prepared_src, ImageInputSource::Path(PathBuf::from(&digest_ref)));
+        prepared_src.resolve_inputs(&input_paths);
+        assert_eq!(
+            prepared_src,
+            ImageInputSource::Path(dir.path().join("spool/inputs/000-image")),
+            "Invoke resolve_inputs must select staged spool path over host TENSORFS_HOME"
+        );
+        // Meanwhile direct decode (`inputs_map == None`) DOES use the env fallback.
+        let decode_resolved = resolve_media_input_path_with_env(
+            Path::new(&digest_ref),
+            None,
+            None,
+            || Some(tfs_root.clone()),
+        );
+        assert_eq!(decode_resolved, tensorfs_blob_path(&tfs_root, digest_hex));
+
+        // 5. Security: caller-controlled `TENSORFS_ROOT_INPUT_KEY` sentinel must never resolve to
+        //    or leak the host TensorFS root path, nor overwrite it via `Invoke.inputs`.
+        let mut poisoned_inputs = BTreeMap::new();
+        poisoned_inputs.insert(
+            TENSORFS_ROOT_INPUT_KEY.to_owned(),
+            executor_api::InputFile {
+                local: PathBuf::from("/attacker/override"),
+                media_type: "image/png".into(),
+                digest: TENSORFS_ROOT_INPUT_KEY.to_owned(),
+                length: 1,
+                order: 0,
+            },
+        );
+        let guarded_paths = build_invoke_input_paths(&poisoned_inputs, Some(&tfs_root));
+        assert_eq!(
+            guarded_paths.get(TENSORFS_ROOT_INPUT_KEY),
+            Some(&tfs_root),
+            "trusted tensorfs_root must not be overwritten by poisoned Invoke.inputs"
+        );
+        assert_eq!(
+            resolve_media_input_path(Path::new(TENSORFS_ROOT_INPUT_KEY), Some(&guarded_paths), None),
+            PathBuf::from(TENSORFS_ROOT_INPUT_KEY),
+            "sentinel key in payload must never resolve to host TensorFS root"
+        );
+        let mut sentinel_src = ImageInputSource::from_json(
+            &serde_json::json!(TENSORFS_ROOT_INPUT_KEY),
+            &guarded_paths,
+            "image",
+        )
+        .unwrap();
+        sentinel_src.resolve_inputs(&guarded_paths);
+        assert_eq!(sentinel_src, ImageInputSource::Path(PathBuf::from(TENSORFS_ROOT_INPUT_KEY)));
+    }
+
+    #[test]
+    fn extract_prompt_and_references_handles_string_and_calcifer_structured_objects() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut inputs = BTreeMap::new();
+        inputs.insert(digest.clone(), PathBuf::from("/spool/ref0.png"));
+
+        // Structured Calcifer `prompt` with image reference.
+        let structured = serde_json::json!({
+            "prompt": {
+                "text": "a red fox in fresh snow",
+                "references": [
+                    { "key": "fox", "type": "image", "file": digest }
+                ]
+            }
+        });
+        let extracted = extract_prompt_and_references(structured.as_object().unwrap(), &inputs)
+            .expect("structured prompt must parse");
+        assert_eq!(extracted.text, "a red fox in fresh snow");
+        assert_eq!(extracted.image_references.len(), 1);
+        assert_eq!(extracted.image_references[0].0, "fox");
+        assert_eq!(
+            extracted.image_references[0].1,
+            ImageInputSource::Path(PathBuf::from("/spool/ref0.png"))
+        );
+
+        // Structured `instructions` fallback (e.g. `_/qwen-image-2/image`).
+        let instr = serde_json::json!({
+            "instructions": { "text": "pottery studio", "references": [] }
+        });
+        let ext_instr = extract_prompt_and_references(instr.as_object().unwrap(), &inputs)
+            .expect("structured instructions must parse");
+        assert_eq!(ext_instr.text, "pottery studio");
+        assert!(ext_instr.image_references.is_empty());
+
+        // Plain string prompt still works.
+        let plain = serde_json::json!({ "prompt": "plain string" });
+        assert_eq!(
+            extract_prompt_and_references(plain.as_object().unwrap(), &inputs)
+                .unwrap()
+                .text,
+            "plain string"
+        );
+
+        // Non-string / non-object prompt is rejected cleanly.
+        for bad in [
+            serde_json::json!({ "prompt": 12345 }),
+            serde_json::json!({ "prompt": ["list"] }),
+            serde_json::json!({ "prompt": { "text": 99 } }),
+        ] {
+            assert!(
+                extract_prompt_and_references(bad.as_object().unwrap(), &inputs).is_err(),
+                "invalid prompt {bad} must fail"
+            );
+        }
     }
 }

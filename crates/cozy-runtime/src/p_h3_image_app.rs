@@ -104,22 +104,11 @@ impl PH3ImageRequest {
         let upscale = entrypoint.to_ascii_lowercase().contains("upscale")
             || obj.get("upscale").and_then(Value::as_bool).unwrap_or(false);
 
-        let prompt = match obj.get("prompt") {
-            None | Some(Value::Null) => {
-                if upscale {
-                    PH3_IMAGE_UPSCALE_PROMPT.to_owned()
-                } else {
-                    String::new()
-                }
-            }
-            Some(Value::String(s)) => {
-                if upscale && s.trim().is_empty() {
-                    PH3_IMAGE_UPSCALE_PROMPT.to_owned()
-                } else {
-                    s.clone()
-                }
-            }
-            Some(_) => return Err("`prompt` must be a string".into()),
+        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let prompt = if upscale && extracted_prompt.text.trim().is_empty() {
+            PH3_IMAGE_UPSCALE_PROMPT.to_owned()
+        } else {
+            extracted_prompt.text
         };
 
         let denoise = match obj
@@ -239,6 +228,10 @@ impl PH3ImageRequest {
             .filter(|v| !v.is_null())
         {
             references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
+        } else if !extracted_prompt.image_references.is_empty() {
+            for (_, src) in extracted_prompt.image_references {
+                references.push(src);
+            }
         }
 
         if upscale && references.is_empty() {

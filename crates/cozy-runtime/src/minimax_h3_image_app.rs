@@ -86,11 +86,8 @@ impl MinimaxH3ImageRequest {
         };
         let canonical = MinimaxH3ImageConfig::canonical();
 
-        let prompt = match obj.get("prompt") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(_) => return Err("`prompt` must be a string".into()),
-        };
+        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let prompt = extracted_prompt.text;
 
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
             None => H3_IMAGE_DEFAULT_MEGAPIXELS,
@@ -188,6 +185,16 @@ impl MinimaxH3ImageRequest {
             }
         } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
             references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
+        } else if !extracted_prompt.image_references.is_empty() {
+            if extracted_prompt.image_references.len() > H3_IMAGE_MAX_PICTURES {
+                return Err(format!(
+                    "minimax-h3-image accepts at most {H3_IMAGE_MAX_PICTURES} reference pictures (got {})",
+                    extracted_prompt.image_references.len()
+                ));
+            }
+            for (_, src) in extracted_prompt.image_references {
+                references.push(src);
+            }
         }
 
         let seed = match obj.get("seed").filter(|v| !v.is_null()) {

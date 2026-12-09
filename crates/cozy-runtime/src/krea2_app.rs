@@ -170,6 +170,18 @@ impl Krea2RequestExtras {
                 )?);
             }
         }
+        if reference_images.is_empty() {
+            let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            if extracted.image_references.len() > 8 {
+                return Err(format!(
+                    "Krea 2 supports at most 8 reference images (got {})",
+                    extracted.image_references.len()
+                ));
+            }
+            for (_, src) in extracted.image_references {
+                reference_images.push(src);
+            }
+        }
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,

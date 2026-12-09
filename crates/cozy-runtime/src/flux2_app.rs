@@ -143,6 +143,12 @@ impl Flux2RequestExtras {
                 references.push(ImageInputSource::from_json(img_val, inputs_map, "image")?);
             }
         }
+        if references.is_empty() {
+            let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            for (_, src) in extracted.image_references {
+                references.push(src);
+            }
+        }
         if references.len() > flux_2::MAX_REFERENCES {
             return Err(format!(
                 "FLUX.2 supports at most {} reference images (got {})",
@@ -189,7 +195,10 @@ pub(crate) fn extract_flux2_lora_slots<'a>(
     let primary_sha = &primary_checkpoint.id().sha256;
     let mut out = Vec::new();
     for (slot_name, ck) in slots {
-        if Arc::ptr_eq(ck, primary_checkpoint) || &ck.id().sha256 == primary_sha {
+        if Arc::ptr_eq(ck, primary_checkpoint)
+            || &ck.id().sha256 == primary_sha
+            || crate::server::is_optional_companion_slot(slot_name)
+        {
             continue;
         }
         let Some(tf) = ck.header().component("transformer") else {

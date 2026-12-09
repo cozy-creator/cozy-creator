@@ -631,9 +631,14 @@ pub(crate) fn extract_anima_lora_sources<'a>(
         }
     }
 
-    // Automatically attach any bound TensorFS LoRA slots not explicitly overridden by `payload.loras`.
+    // Automatically attach any bound TensorFS LoRA slots not explicitly overridden by `payload.loras`,
+    // skipping optional companion slots (`ip_adapter`, `control_pose`, `depth`, `inpainting`,
+    // `lineart`, `image_encoder`, etc.) whose blobs Calcifer does not download for plain T2I.
     for (slot_name, ck) in &slot_map {
-        if &ck.id().sha256 == primary_sha || explicitly_handled_slots.contains_key(slot_name) {
+        if &ck.id().sha256 == primary_sha
+            || explicitly_handled_slots.contains_key(slot_name)
+            || crate::server::is_optional_companion_slot(slot_name)
+        {
             continue;
         }
         if checkpoint_has_anima_lora(ck) {
@@ -1472,5 +1477,120 @@ mod tests {
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
         assert!(load_anima_lora_set(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn extract_anima_lora_sources_skips_undownloaded_ip_adapter_and_control_slots() {
+        use std::collections::BTreeMap;
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, ObjectRef, Tensor};
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let primary_chunk = store.put_bytes(&[0u8; 64]).unwrap();
+        let primary_hdr = Header::new(
+            vec![primary_chunk],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0", "CosmosTransformer3DModel"),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: "blocks.0.attn.q_proj.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 4],
+                    body: Body::Data(Location { chunk: 0, offset: 0, length: 32 }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let primary_ck = Arc::new(
+            store
+                .checkpoint(&store.put_bytes(&primary_hdr.to_cbor().unwrap()).unwrap())
+                .unwrap(),
+        );
+
+        // Mimic `lucifertc/ip-adapter`: has LoRA factor tensors in its header, but its chunk blob
+        // is NOT downloaded into the local TensorFS store (plain T2I skips downloading ip_adapter).
+        let absent_blob = ObjectRef {
+            sha256: "53fe306e47574709a1004a24cd670545abd13dfafc7da902a3096906c3680bcc".into(),
+            length: 8192,
+        };
+        let ip_hdr = Header::new(
+            vec![absent_blob],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("anima", "1", "IpAdapter"),
+                config: Config::new(),
+                tensors: vec![
+                    Tensor {
+                        key: "lora.base_model.model.blocks.0.cross_attn.k_proj.lora_A.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![2, 4],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 16 }),
+                    },
+                    Tensor {
+                        key: "lora.base_model.model.blocks.0.cross_attn.k_proj.lora_B.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 2],
+                        body: Body::Data(Location { chunk: 0, offset: 4096, length: 16 }),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ip_ck = Arc::new(
+            store
+                .checkpoint(&store.put_bytes(&ip_hdr.to_cbor().unwrap()).unwrap())
+                .unwrap(),
+        );
+
+        // Plain T2I: `ip_adapter` and `control_pose` slots must NOT be auto-attached as ambient LoRAs.
+        let slots = [
+            ("model", &primary_ck),
+            ("ip_adapter", &ip_ck),
+            ("generate.models.control_pose", &ip_ck),
+            ("depth", &ip_ck),
+            ("inpainting", &ip_ck),
+            ("lineart", &ip_ck),
+        ];
+        let sources = extract_anima_lora_sources(&primary_ck, slots.into_iter(), &[])
+            .expect("plain T2I must skip undownloaded optional companion slots");
+        assert!(
+            sources.is_empty(),
+            "no optional companion slot should auto-attach as ambient LoRA (got {})",
+            sources.len()
+        );
+
+        // Explicit `payload.loras` referencing `ip_adapter` still attaches it cleanly.
+        let explicit = vec![AnimaLoraSpec {
+            slot: Some("ip_adapter".into()),
+            path: None,
+            strength: 0.75,
+        }];
+        let explicit_sources = extract_anima_lora_sources(
+            &primary_ck,
+            [("model", &primary_ck), ("ip_adapter", &ip_ck)].into_iter(),
+            &explicit,
+        )
+        .expect("explicit LoRA slot request must attach");
+        assert_eq!(explicit_sources.len(), 1);
+
+        // A genuinely bound caller LoRA slot (not an optional companion) still auto-attaches.
+        let caller_lora_sources = extract_anima_lora_sources(
+            &primary_ck,
+            [("model", &primary_ck), ("style_lora", &ip_ck)].into_iter(),
+            &[],
+        )
+        .expect("non-companion LoRA slot attaches");
+        assert_eq!(caller_lora_sources.len(), 1);
     }
 }

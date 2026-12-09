@@ -175,10 +175,12 @@ fn parse_sdxl_init_image(
     inputs_map: &BTreeMap<String, PathBuf>,
 ) -> std::result::Result<MediaSource, String> {
     if let Some(s) = val.as_str() {
-        if let Some(mapped) = inputs_map.get(s) {
-            return Ok(MediaSource::Path(mapped.clone()));
-        }
-        return Ok(MediaSource::Path(PathBuf::from(s)));
+        let resolved = crate::media_io::resolve_media_input_path(
+            std::path::Path::new(s),
+            Some(inputs_map),
+            None,
+        );
+        return Ok(MediaSource::Path(resolved));
     }
     let obj = val
         .as_object()
@@ -208,13 +210,20 @@ fn parse_sdxl_init_image(
     let path_str = obj
         .get("path")
         .or_else(|| obj.get("asset_ref"))
+        .or_else(|| obj.get("sha256"))
+        .or_else(|| obj.get("digest"))
+        .or_else(|| obj.get("file"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "`init_image` object requires `path`, `asset_ref`, or `rgb_base64`".to_owned())?;
-    if let Some(mapped) = inputs_map.get(path_str) {
-        return Ok(MediaSource::Path(mapped.clone()));
-    }
-    Ok(MediaSource::Path(PathBuf::from(path_str)))
+        .ok_or_else(|| {
+            "`init_image` object requires `path`, `asset_ref`, `sha256`, `digest`, `file`, or `rgb_base64`".to_owned()
+        })?;
+    let resolved = crate::media_io::resolve_media_input_path(
+        std::path::Path::new(path_str),
+        Some(inputs_map),
+        None,
+    );
+    Ok(MediaSource::Path(resolved))
 }
 
 /// Host-ready dual-CLIP conditioning buffers produced by [`encode_sdxl_conditioning`].

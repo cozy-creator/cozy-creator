@@ -74,10 +74,12 @@ impl VideoInputSource {
             if s.trim().is_empty() {
                 return Err(format!("`{field_name}` path must not be empty"));
             }
-            if let Some(mapped) = inputs_map.get(s) {
-                return Ok(Self::Path(mapped.clone()));
-            }
-            return Ok(Self::Path(PathBuf::from(s)));
+            let resolved = crate::media_io::resolve_media_input_path(
+                Path::new(s),
+                Some(inputs_map),
+                None,
+            );
+            return Ok(Self::Path(resolved));
         }
         let obj = val
             .as_object()
@@ -132,25 +134,27 @@ impl VideoInputSource {
         let path_str = obj
             .get("path")
             .or_else(|| obj.get("asset_ref"))
+            .or_else(|| obj.get("sha256"))
+            .or_else(|| obj.get("digest"))
+            .or_else(|| obj.get("file"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
                 format!(
-                    "`{field_name}` object requires `path`, `asset_ref`, or `frames_rgb_base64`"
+                    "`{field_name}` object requires `path`, `asset_ref`, `sha256`, `digest`, `file`, or `frames_rgb_base64`"
                 )
             })?;
-        if let Some(mapped) = inputs_map.get(path_str) {
-            return Ok(Self::Path(mapped.clone()));
-        }
-        Ok(Self::Path(PathBuf::from(path_str)))
+        let resolved = crate::media_io::resolve_media_input_path(
+            Path::new(path_str),
+            Some(inputs_map),
+            None,
+        );
+        Ok(Self::Path(resolved))
     }
 
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        if let Self::Path(p) = self
-            && let Some(key) = p.to_str()
-            && let Some(mapped) = inputs_map.get(key)
-        {
-            *p = mapped.clone();
+        if let Self::Path(p) = self {
+            *p = crate::media_io::resolve_media_input_path(p, Some(inputs_map), None);
         }
     }
 
@@ -169,11 +173,12 @@ impl VideoInputSource {
                 Ok((frames, *fps))
             }
             Self::Path(path) => {
-                let probe = Mp4Reader::probe(path).map_err(|e| {
-                    Error::Config(format!("failed to probe relayvsr input {:?}: {e}", path))
+                let resolved = crate::media_io::resolve_media_input_path(path, None, None);
+                let probe = Mp4Reader::probe(&resolved).map_err(|e| {
+                    Error::Config(format!("failed to probe relayvsr input {:?}: {e}", resolved))
                 })?;
-                let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, None).map_err(|e| {
-                    Error::Config(format!("failed to decode relayvsr input {:?}: {e}", path))
+                let decoded = Mp4Reader::read_video_frames_rgb8(&resolved, 0, None).map_err(|e| {
+                    Error::Config(format!("failed to decode relayvsr input {:?}: {e}", resolved))
                 })?;
                 let w = decoded.width as usize;
                 let h = decoded.height as usize;

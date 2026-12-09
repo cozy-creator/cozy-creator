@@ -123,6 +123,18 @@ impl MossImageRequestExtras {
                 )?);
             }
         }
+        if references.is_empty() {
+            let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            if extracted.image_references.len() > MOSS_MAX_REFERENCES {
+                return Err(format!(
+                    "MOSS-Image supports at most {MOSS_MAX_REFERENCES} reference images (got {})",
+                    extracted.image_references.len()
+                ));
+            }
+            for (_, src) in extracted.image_references {
+                references.push(src);
+            }
+        }
 
         let init_image = obj
             .get("init_image")

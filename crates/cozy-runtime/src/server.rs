@@ -2037,11 +2037,10 @@ impl ExecutorSession {
             loaded.text_encoder_binding.as_ref(),
         );
 
-        let input_paths: BTreeMap<String, PathBuf> = invoke
-            .inputs
-            .iter()
-            .map(|(k, v)| (k.clone(), v.local.clone()))
-            .collect();
+        let input_paths = crate::media_io::build_invoke_input_paths(
+            &invoke.inputs,
+            invoke.store.as_deref().or(self.config.root.as_deref()),
+        );
 
         if family == ModelFamily::MinimaxH3
             && (prepared.as_ref().is_some_and(|p| p.orbit.is_some())
@@ -4698,28 +4697,19 @@ fn parse_generation_params(
         _ => return Err("request payload must be a JSON object".into()),
     };
 
-    let prompt = match obj.get("prompt").or_else(|| {
-        matches!(family, ModelFamily::Fibo2 | ModelFamily::Anima)
-            .then(|| obj.get("instructions"))
-            .flatten()
-    }) {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Object(map)) if matches!(family, ModelFamily::Fibo2 | ModelFamily::Anima) => {
-            map.get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        }
-        Some(_) => return Err("`prompt` must be a string".into()),
+    let prompt = if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
+        crate::media_io::extract_prompt_value_text(v, "prompt")?
+    } else if let Some(v) = obj.get("instructions").filter(|v| !v.is_null()) {
+        crate::media_io::extract_prompt_value_text(v, "instructions")?
+    } else {
+        String::new()
     };
     let negative_prompt = match obj.get("negative_prompt") {
         None | Some(Value::Null) if family == ModelFamily::Anima => {
             anima::ANIMA_CARD_NEGATIVE.to_owned()
         }
         None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(_) => return Err("`negative_prompt` must be a string".into()),
+        Some(v) => crate::media_io::extract_prompt_value_text(v, "negative_prompt")?,
     };
 
     let aspect_ratio = match obj.get("aspect_ratio") {
@@ -5173,6 +5163,57 @@ pub fn serve_listen(endpoint: &Path, config: ServerConfig) -> Result<()> {
     let _cleanup = SocketCleanup(endpoint);
 
     serve_listen_once(&listener, config)
+}
+
+/// Returns `true` when a `Load.models` slot name identifies an optional companion adapter,
+/// control, reference encoder, upsampler, or edit-only model (e.g. `ip_adapter`, `control_pose`,
+/// `depth`, `inpainting`, `lineart`, `image_encoder`, `upsampler`, `edit_model`, `edit_turbo_lora`)
+/// that must NOT be eagerly opened or auto-attached as an ambient LoRA during plain generation.
+pub(crate) fn is_optional_companion_slot(slot_name: &str) -> bool {
+    let leaf = slot_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(slot_name)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    matches!(
+        leaf.as_str(),
+        "ip_adapter"
+            | "ipadapter"
+            | "image_encoder"
+            | "controlnet"
+            | "depth"
+            | "pose"
+            | "lineart"
+            | "sketch"
+            | "canny"
+            | "scribble"
+            | "inpaint"
+            | "inpainting"
+            | "identity"
+            | "faceid"
+            | "buffalo"
+            | "upsampler"
+            | "edit_upsampler"
+            | "upscaler"
+            | "latent_upscaler"
+            | "latent_upsampler"
+            | "expander"
+            | "expander_t2i"
+            | "expander_i2i"
+            | "drafter"
+            | "edit_model"
+            | "edit_turbo_lora"
+            | "refiner"
+    ) || leaf.starts_with("ip_adapter")
+        || leaf.starts_with("control_")
+        || leaf.ends_with("_control")
+        || leaf.contains("controlnet")
+        || leaf.starts_with("lllite_")
+        || leaf.starts_with("edit_")
+        || leaf.ends_with("_edit")
+        || leaf.contains("faceid")
 }
 
 fn binding_slot_name(binding: &executor_api::Binding, idx: usize) -> String {
@@ -8585,5 +8626,102 @@ mod tests {
             session.resolve_output_schema("image"),
             OutputSchema::Single("image".into())
         );
+    }
+
+    #[test]
+    fn calcifer_structured_prompt_accepted_universally_across_all_model_families() {
+        let calcifer_payload = json!({
+            "prompt": {
+                "references": [],
+                "text": "A red fox standing in fresh powder snow"
+            },
+            "aspect_ratio": "1:1",
+            "steps": 8,
+            "seed": 42
+        });
+        for (family, ep, variant) in [
+            (ModelFamily::Sdxl, "generate", "sdxl-base-1.0"),
+            (ModelFamily::Krea2, "generate_turbo", "krea-2-turbo"),
+            (ModelFamily::QwenImage2, "generate_turbo", "qwen-image-2.1"),
+            (ModelFamily::Flux2, "generate", "flux-2-dev"),
+            (ModelFamily::Flux3Klein, "generate", "flux-3-klein-4b"),
+            (ModelFamily::MossImage, "generate", "moss-image"),
+            (ModelFamily::Fibo2, "generate_turbo", "fibo-2-dev"),
+            (ModelFamily::Anima, "generate", "anima-base-28l-2048d"),
+        ] {
+            let params = parse_generation_params(&calcifer_payload, ep, family, variant)
+                .unwrap_or_else(|e| panic!("family {family:?} rejected Calcifer structured prompt: {e}"));
+            assert_eq!(params.prompt, "A red fox standing in fresh powder snow");
+        }
+
+        // Qwen-Image-2 `image` entrypoint sends structured `instructions`.
+        let qwen_instr = json!({
+            "instructions": { "references": [], "text": "Japanese pottery studio" },
+            "seed": 42
+        });
+        let qp = parse_generation_params(&qwen_instr, "image", ModelFamily::QwenImage2, "qwen-image-2.1")
+            .expect("QwenImage2 must accept structured `instructions`");
+        assert_eq!(qp.prompt, "Japanese pottery studio");
+
+        // Video & H3-Image families also accept Calcifer structured prompts.
+        let empty = BTreeMap::new();
+        let ltx = Ltx25Request::from_payload(&calcifer_payload, "generate", &empty)
+            .expect("LTX-2.5 must accept Calcifer structured prompt");
+        assert_eq!(ltx.prompt, "A red fox standing in fresh powder snow");
+
+        let h3 = MinimaxH3Request::from_payload(&calcifer_payload, "generate", &empty)
+            .expect("MiniMax-H3 must accept Calcifer structured prompt");
+        assert_eq!(h3.prompt, "A red fox standing in fresh powder snow");
+
+        let h3_img = MinimaxH3ImageRequest::from_payload(&calcifer_payload, "generate", &empty)
+            .expect("MiniMax-H3-Image must accept Calcifer structured prompt");
+        assert_eq!(h3_img.prompt, "A red fox standing in fresh powder snow");
+
+        let ph3 = PH3ImageRequest::from_payload(&calcifer_payload, "generate", &empty)
+            .expect("P-H3-Image must accept Calcifer structured prompt");
+        assert_eq!(ph3.prompt, "A red fox standing in fresh powder snow");
+
+        // Real Pass 7 `_/minimax-h3/upscale` payload + `Invoke.inputs` digest resolution.
+        let video_sha = format!("sha256:{}", "7".repeat(64));
+        let upscale_payload = json!({
+            "prompt": { "references": [], "text": "A barista pouring latte art" },
+            "strength": 0.7,
+            "to": "1080p",
+            "video": {
+                "description": "",
+                "file": video_sha,
+                "latents": null,
+                "own": false,
+                "type": "video"
+            }
+        });
+        let mut up_req = MinimaxH3UpscaleRequest::from_payload(&upscale_payload, &empty)
+            .expect("MiniMax-H3 upscale must parse real Calcifer payload");
+        let mut invoke_inputs = BTreeMap::new();
+        invoke_inputs.insert(
+            "video.file".into(),
+            executor_api::InputFile {
+                local: PathBuf::from("/spool/inputs/000-video.file"),
+                media_type: "video/mp4".into(),
+                digest: video_sha,
+                length: 7305582,
+                order: 0,
+            },
+        );
+        let input_paths = crate::media_io::build_invoke_input_paths(&invoke_inputs, None);
+        up_req.resolve_inputs(&input_paths);
+        assert_eq!(up_req.prompt, "A barista pouring latte art");
+        assert_eq!(
+            up_req.video,
+            crate::minimax_h3_app::MediaSource::Path(PathBuf::from("/spool/inputs/000-video.file"))
+        );
+
+        // Truly invalid non-string / non-object prompts are still refused.
+        let bad = json!({ "prompt": 42 });
+        assert!(parse_generation_params(&bad, "generate", ModelFamily::Sdxl, "sdxl").is_err());
+        assert!(Ltx25Request::from_payload(&bad, "generate", &empty).is_err());
+        assert!(MinimaxH3Request::from_payload(&bad, "generate", &empty).is_err());
+        assert!(MinimaxH3ImageRequest::from_payload(&bad, "generate", &empty).is_err());
+        assert!(PH3ImageRequest::from_payload(&bad, "generate", &empty).is_err());
     }
 }

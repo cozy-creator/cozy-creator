@@ -17,7 +17,7 @@ use crate::{
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -1077,16 +1077,13 @@ impl Publisher {
         if request.release.is_empty() {
             let origin = request.origin();
             let held = service.engine.installations(actor)?;
-            let ours = held.iter().filter(|i| {
-                i.package == request.package
-                    && (i.hub.is_empty() || i.hub == origin)
-                    && service
-                        .catalog
-                        .record(&i.generation)
-                        .ok()
-                        .is_some_and(|rec| rec.native_executor == expected_native)
-            });
-            if let Some(newest) = tensorfs::format::newest_by(ours, |i| i.release.as_str()) {
+            if let Some(newest) = select_unpinned_installation(
+                &held,
+                &request.package,
+                &origin,
+                expected_native.as_ref(),
+                &service.catalog,
+            ) {
                 return Ok(newest.alias.clone());
             }
         }
@@ -1141,14 +1138,7 @@ impl Publisher {
         release: &str,
         native: &crate::native_executor::NativeExecutor,
     ) -> String {
-        let origin = request.origin();
-        let key = format!(
-            "{origin}\0{}\0{release}\0native:{}:{}",
-            request.package,
-            native.kind_str(),
-            native.binary().display()
-        );
-        format!("hub-{}", &sha256::hex_digest(key.as_bytes())[..32])
+        native_release_alias_for(&request.origin(), &request.package, release, native)
     }
 
     /// A held resolution's key: the request, under the machine's GPUs as the lane rule reads
@@ -1459,13 +1449,19 @@ impl Publisher {
             }
         }
         let card = self.card_for(service, actor, request, release, catalog, false)?;
+        let normalized_interface = match native {
+            crate::native_executor::NativeExecutor::Strassen(_) => {
+                promote_native_parent_entrypoint_models(&request.package, &card.interface)
+            }
+            crate::native_executor::NativeExecutor::Llm(_) => card.interface.clone(),
+        };
         let identity = sha256::hex_digest(
             json!({
                 "native": native.kind_str(),
                 "binary": native.binary(),
                 "package": request.package,
                 "release": release,
-                "interface": card.interface,
+                "interface": normalized_interface,
                 "digest": card.digest,
                 "hub": hub::origin_key(&source.origin),
             })
@@ -1476,7 +1472,7 @@ impl Publisher {
         let source_digest = match card.digest.is_empty() {
             true => format!(
                 "sha256:{}",
-                sha256::hex_digest(card.interface.to_string().as_bytes())
+                sha256::hex_digest(normalized_interface.to_string().as_bytes())
             ),
             false => card.digest.clone(),
         };
@@ -1490,7 +1486,7 @@ impl Publisher {
             &identity,
             &request.package,
             release,
-            &card.interface,
+            &normalized_interface,
             &source_digest,
             &native,
             job,
@@ -1619,7 +1615,13 @@ impl Publisher {
             false => request.release.clone(),
         };
         let card = self.card(service, actor, request, &release, &catalog)?;
-        let interface = serde_json::to_vec(&card.interface).map_err(|e| io_failure(io::Error::other(e)))?;
+        let raw_interface = match crate::native_executor::NativeDiscovery::from_env().select(&request.package) {
+            Ok(crate::native_executor::ExecutorChoice::Native(
+                crate::native_executor::NativeExecutor::Strassen(_),
+            )) => promote_native_parent_entrypoint_models(&request.package, &card.interface),
+            _ => card.interface.clone(),
+        };
+        let interface = serde_json::to_vec(&raw_interface).map_err(|e| io_failure(io::Error::other(e)))?;
         Ok(Installation { actor: actor.into(), package: request.package.clone(), release, interface, hub: request.origin(), ..Default::default() })
     }
 
@@ -1974,7 +1976,12 @@ impl Publisher {
                 grant.components = self.components(&grant.manifest)?;
             }
             let parameter = grant.slot.rsplit('.').next().unwrap_or_default().to_string();
-            if let Some(choice) = request.choices.iter().find(|c| c.parameter == grant.slot || c.parameter == parameter) {
+            let source_path = slot.get("source_path").and_then(Value::as_str);
+            if let Some(choice) = request.choices.iter().find(|c| {
+                c.parameter == grant.slot
+                    || c.parameter == parameter
+                    || source_path.is_some_and(|sp| c.parameter == sp)
+            }) {
                 // An adapter resolves for the run's hardware: `--lane` is the main model's.
                 let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, crate::ahead::hidden(&job.caller));
                 // It adapts a component this call runs (`components=`; none declared: any).
@@ -2250,6 +2257,282 @@ fn held_local(store: &Store, model: &str) -> Result<storage::Local, Failure> {
          machine as {model} first.")))
 }
 
+/// Promote transitive same-package GPU child model slots onto CPU-orchestrated parent entrypoints
+/// (`accelerator: false`, `models: []`, non-empty `calls` to internal GPU tasks — e.g.
+/// `_/moss-image/generate` -> `text_to_image`, `_/minimax-h3/upscale` -> `regenerate_shot`,
+/// `_/minimax-h3/generate` -> `fl2va_segment`) when publishing a native Strassen (`cozy-runtime`)
+/// generation.
+///
+/// In Python, these CPU parents ran Python orchestration code that invoked internal GPU children
+/// via `ChildCall` RPC. In Strassen zero-Python, `cozy-runtime` executes the full pipeline
+/// directly on GPU, so Engine must resolve and bind the child GPU models onto the parent's `Load`
+/// command and allocate a GPU for it.
+///
+/// Entrypoints that already declare `models`, internal entrypoints, and `quantize` are left
+/// untouched. The primary callee's slots preserve their original `on_demand` flags; secondary
+/// callees' additional slots are marked `on_demand: true` so plain T2I does not eagerly download
+/// optional edit/controlnet/upscaler weights.
+pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: &Value) -> Value {
+    let mut normalized = interface.clone();
+    let Some(entries_snapshot) = interface.get("entrypoints").and_then(Value::as_array) else {
+        return normalized;
+    };
+    let by_name: BTreeMap<String, Value> = entries_snapshot
+        .iter()
+        .filter_map(|e| Some((api::interface::name(e)?.to_owned(), e.clone())))
+        .collect();
+
+    let pkg_short = package
+        .rsplit('/')
+        .next()
+        .unwrap_or(package)
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let same_package = |call_pkg: &str, call_fn: &str| -> bool {
+        if call_pkg.is_empty() || call_pkg == package {
+            return true;
+        }
+        let call_short = call_pkg
+            .rsplit('/')
+            .next()
+            .unwrap_or(call_pkg)
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        !pkg_short.is_empty() && call_short == pkg_short && by_name.contains_key(call_fn)
+    };
+
+    let callee_priority = |parent_name: &str, callee_fn: &str| -> u8 {
+        let p = parent_name.to_ascii_lowercase();
+        let c = callee_fn.to_ascii_lowercase();
+        if p.contains("upscale") || p.contains("regenerate") {
+            if c.contains("regenerate") {
+                0
+            } else if c.contains("upscal") {
+                1
+            } else {
+                2
+            }
+        } else if matches!(
+            c.as_str(),
+            "text_to_image"
+                | "t2i"
+                | "fl2va_segment"
+                | "fl2va"
+                | "generate_inner"
+                | "render_segment"
+                | "render"
+                | "base"
+        ) {
+            0
+        } else if c.contains("edit")
+            || c.contains("control")
+            || c.contains("inpaint")
+            || c.contains("upscal")
+            || c.contains("regenerate")
+            || c.contains("ref2va")
+            || c.contains("upsampl")
+            || c.contains("caption")
+            || c.contains("lora")
+            || c.contains("depth")
+            || c.contains("pose")
+            || c.contains("canny")
+            || c.contains("scribble")
+            || c.contains("lineart")
+        {
+            2
+        } else {
+            1
+        }
+    };
+
+    let Some(entries_mut) = normalized
+        .get_mut("entrypoints")
+        .and_then(Value::as_array_mut)
+    else {
+        return normalized;
+    };
+
+    for entry in entries_mut.iter_mut() {
+        let Some(parent_name) = api::interface::name(entry).map(str::to_owned) else {
+            continue;
+        };
+        if api::interface::internal(entry) || parent_name == api::interface::RECIPES {
+            continue;
+        }
+        if !api::interface::models(entry).is_empty() {
+            continue;
+        }
+
+        // Collect same-package GPU callees transitively from `calls`.
+        let mut collected: Vec<(String, Vec<Value>)> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::from([parent_name.clone()]);
+        let mut queue: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+        queue.push_back(entry.clone());
+
+        while let Some(cur) = queue.pop_front() {
+            let Some(calls) = cur.get("calls").and_then(Value::as_array) else {
+                continue;
+            };
+            for call in calls {
+                if call.get("accelerator").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let call_pkg = call.get("package").and_then(Value::as_str).unwrap_or_default();
+                let call_fn = call.get("function").and_then(Value::as_str).unwrap_or_default();
+                if call_fn.is_empty() || !same_package(call_pkg, call_fn) {
+                    continue;
+                }
+                if !visited.insert(call_fn.to_owned()) {
+                    continue;
+                }
+                let callee_entry = by_name.get(call_fn);
+                if let Some(ce) = callee_entry {
+                    if api::interface::cpu(ce) {
+                        if ce
+                            .get("calls")
+                            .and_then(Value::as_array)
+                            .is_some_and(|c| !c.is_empty())
+                        {
+                            queue.push_back(ce.clone());
+                        }
+                        continue;
+                    }
+                }
+                let entry_models = callee_entry
+                    .map(|ce| api::interface::models(ce).to_vec())
+                    .unwrap_or_default();
+                let call_models = call
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let slots = if !entry_models.is_empty() {
+                    entry_models
+                } else {
+                    call_models
+                };
+                if !slots.is_empty() {
+                    collected.push((call_fn.to_owned(), slots));
+                } else if let Some(ce) = callee_entry {
+                    if ce
+                        .get("calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|c| !c.is_empty())
+                    {
+                        queue.push_back(ce.clone());
+                    }
+                }
+            }
+        }
+
+        // Legacy interface fallback (matching `api::interface::Interface::needs_gpu`):
+        // an `accelerator: false` parent with no `calls` array in a package whose internal GPU
+        // entrypoints declare models.
+        let has_calls = entry
+            .get("calls")
+            .and_then(Value::as_array)
+            .is_some_and(|c| !c.is_empty());
+        if collected.is_empty() && api::interface::cpu(entry) && !has_calls {
+            for other in entries_snapshot {
+                let Some(other_name) = api::interface::name(other) else {
+                    continue;
+                };
+                if !api::interface::internal(other) || api::interface::cpu(other) {
+                    continue;
+                }
+                let slots = api::interface::models(other);
+                if !slots.is_empty() {
+                    collected.push((other_name.to_owned(), slots.to_vec()));
+                }
+            }
+        }
+
+        if collected.is_empty() {
+            continue;
+        }
+
+        collected.sort_by_key(|(callee_fn, _)| callee_priority(&parent_name, callee_fn));
+
+        let mut promoted: Vec<Value> = Vec::new();
+        let mut used_params: HashSet<String> = HashSet::new();
+        let mut seen_param_default: HashSet<(String, String)> = HashSet::new();
+
+        for (callee_idx, (callee_fn, slots)) in collected.into_iter().enumerate() {
+            let is_primary_callee = callee_idx == 0;
+            for mut slot in slots {
+                let Some(slot_obj) = slot.as_object_mut() else {
+                    continue;
+                };
+                let orig_path = slot_obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let raw_param = orig_path
+                    .rsplit_once(".models.")
+                    .map(|(_, p)| p)
+                    .or_else(|| orig_path.rsplit('.').next())
+                    .unwrap_or_default()
+                    .to_owned();
+                if raw_param.is_empty() || raw_param.contains('.') {
+                    continue;
+                }
+                let default_str = slot_obj
+                    .get("default")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !seen_param_default.insert((raw_param.clone(), default_str)) {
+                    continue;
+                }
+                let param = if !used_params.contains(&raw_param) {
+                    raw_param
+                } else {
+                    let prefix: String = callee_fn
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect();
+                    let disambiguated = format!("{prefix}_{raw_param}");
+                    if used_params.contains(&disambiguated) {
+                        continue;
+                    }
+                    disambiguated
+                };
+                used_params.insert(param.clone());
+                slot_obj.insert(
+                    "path".into(),
+                    Value::String(format!("{parent_name}.models.{param}")),
+                );
+                if !orig_path.is_empty() {
+                    slot_obj.insert("source_path".into(), Value::String(orig_path));
+                }
+                if slot_obj
+                    .get("class")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    slot_obj.insert("class".into(), Value::String("Model".into()));
+                }
+                if !is_primary_callee {
+                    slot_obj.insert("on_demand".into(), Value::Bool(true));
+                }
+                promoted.push(slot);
+            }
+        }
+
+        if !promoted.is_empty() {
+            if let Some(entry_obj) = entry.as_object_mut() {
+                entry_obj.insert("models".into(), Value::Array(promoted));
+                if entry_obj.get("accelerator").and_then(Value::as_bool) == Some(false) {
+                    entry_obj.remove("accelerator");
+                }
+            }
+        }
+    }
+
+    normalized
+}
+
 /// Write an atomic zero-`uv`, zero-Python generation directory for a native Rust executor
 /// (`cozy-runtime` / `cozy-llm`). Only the atomic `generation.json` rename makes it resolvable by
 /// [`crate::catalog::Catalog::resolve`].
@@ -2271,7 +2554,13 @@ pub(crate) fn publish_native_generation(
     }
     fs::create_dir_all(&dir).map_err(io_failure)?;
     environment::hold(&dir)?;
-    let application = api::interface::application(interface).ok_or((
+    let effective_interface = match native {
+        crate::native_executor::NativeExecutor::Strassen(_) => {
+            promote_native_parent_entrypoint_models(package, interface)
+        }
+        crate::native_executor::NativeExecutor::Llm(_) => interface.clone(),
+    };
+    let application = api::interface::application(&effective_interface).ok_or((
         "package_prepare_interface_invalid",
         "the package interface names no application".to_string(),
     ))?;
@@ -2286,7 +2575,7 @@ pub(crate) fn publish_native_generation(
             {"name": native.kind_str(), "version": env!("CARGO_PKG_VERSION")},
             {"name": "tensorfs", "version": tensorfs::VERSION},
         ],
-        "interface": interface,
+        "interface": effective_interface,
         "sdk": "native",
         "sdk_fallback": "",
         "runtime_build": "",
@@ -2692,7 +2981,14 @@ pub(crate) fn default_choice(slot: &Value, path: &str) -> Option<stored::ModelCh
 fn slot_choice(slot: &Value, choices: &[stored::ModelChoice]) -> Option<stored::ModelChoice> {
     let path = slot["path"].as_str().unwrap_or_default();
     let parameter = path.rsplit('.').next().unwrap_or_default();
-    let asked = choices.iter().find(|c| c.parameter == path || c.parameter == parameter)
+    let source_path = slot.get("source_path").and_then(Value::as_str);
+    let asked = choices
+        .iter()
+        .find(|c| {
+            c.parameter == path
+                || c.parameter == parameter
+                || source_path.is_some_and(|sp| c.parameter == sp)
+        })
         .filter(|c| !c.model.is_empty() || c.manifest.is_some() || !c.source.is_empty());
     asked.cloned().or_else(|| default_choice(slot, path))
 }
@@ -2944,4 +3240,119 @@ fn elsewhere(markers: &[String], here: &str, machines: &[&str]) -> Option<String
         value(marker, "platform_machine").map_or(os.clone(), |arch| format!("{os} {arch}"))
     };
     Some(markers.iter().map(named).collect::<Vec<_>>().join(", "))
+}
+
+/// Installation alias for a native Rust executor (`cozy-runtime` / `cozy-llm`) at `(origin, package, release)`.
+/// Versioned as `native-v2:` so pre-fix cached native installations with unpromoted CPU-parent
+/// interfaces are invalidated for both pinned and unpinned requests.
+fn native_release_alias_for(
+    origin: &str,
+    package: &str,
+    release: &str,
+    native: &crate::native_executor::NativeExecutor,
+) -> String {
+    let key = format!(
+        "{origin}\0{package}\0{release}\0native-v2:{}:{}",
+        native.kind_str(),
+        native.binary().display()
+    );
+    format!("hub-{}", &sha256::hex_digest(key.as_bytes())[..32])
+}
+
+/// Pick the newest cached installation for an unpinned request (`request.release.is_empty()`),
+/// filtering out installations whose executor differs OR whose native alias does not match the
+/// current `native-v2:` schema (invalidating stale pre-fix `native:` installations).
+fn select_unpinned_installation<'a>(
+    held: &'a [Installation],
+    package: &str,
+    origin: &str,
+    expected_native: Option<&crate::native_executor::NativeExecutor>,
+    catalog: &crate::catalog::Catalog,
+) -> Option<&'a Installation> {
+    let ours = held.iter().filter(|i| {
+        i.package == package
+            && (i.hub.is_empty() || i.hub == origin)
+            && expected_native.is_none_or(|native| {
+                i.alias == native_release_alias_for(origin, package, &i.release, native)
+            })
+            && catalog
+                .record(&i.generation)
+                .ok()
+                .is_some_and(|rec| rec.native_executor.as_ref() == expected_native)
+    });
+    tensorfs::format::newest_by(ours, |i| i.release.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_executor::NativeExecutor;
+
+    #[test]
+    fn unpinned_native_lookup_ignores_stale_v1_alias_and_matches_native_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("cozy-runtime");
+        fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let native = NativeExecutor::Strassen(fake_bin);
+        let origin = "https://tensorhub.com";
+        let package = "_/moss-image";
+        let interface = json!({
+            "format": "cozy.package.interface/1",
+            "application": "moss_image:app",
+            "entrypoints": [{ "name": "generate", "models": [] }]
+        });
+
+        let gen_v1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let gen_v2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        publish_native_generation(dir.path(), gen_v1, package, "0.14.0", &interface, "sha256:v1", &native).unwrap();
+        publish_native_generation(dir.path(), gen_v2, package, "0.14.0", &interface, "sha256:v2", &native).unwrap();
+        let catalog = crate::catalog::Catalog::new(dir.path()).unwrap();
+
+        // Pre-fix `native:` alias (even on a newer release string) MUST be ignored.
+        let stale_key = format!(
+            "{origin}\0{package}\00.14.0\0native:{}:{}",
+            native.kind_str(),
+            native.binary().display()
+        );
+        let stale_alias = format!("hub-{}", &sha256::hex_digest(stale_key.as_bytes())[..32]);
+        let current_alias = native_release_alias_for(origin, package, "0.14.0", &native);
+        assert_ne!(stale_alias, current_alias);
+
+        let stale_install = Installation {
+            actor: "a".into(),
+            alias: stale_alias,
+            generation: gen_v1.into(),
+            package: package.into(),
+            release: "0.14.0".into(),
+            interface: vec![],
+            hub: origin.into(),
+            manifest: String::new(),
+        };
+        assert!(
+            select_unpinned_installation(&[stale_install.clone()], package, origin, Some(&native), &catalog).is_none(),
+            "stale pre-fix native: installation must be ignored on unpinned lookup"
+        );
+
+        let current_install = Installation {
+            alias: current_alias.clone(),
+            generation: gen_v2.into(),
+            ..stale_install.clone()
+        };
+        let held = [stale_install, current_install];
+        let picked = select_unpinned_installation(
+            &held,
+            package,
+            origin,
+            Some(&native),
+            &catalog,
+        )
+        .expect("current native-v2: installation must match unpinned lookup");
+        assert_eq!(picked.alias, current_alias);
+        assert_eq!(picked.generation, gen_v2);
+    }
 }
