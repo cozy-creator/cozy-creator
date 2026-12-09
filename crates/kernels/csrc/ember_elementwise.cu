@@ -891,7 +891,15 @@ __global__ void euler_step_bf16_kernel(
 }
 
 // ============================================================================
-// 10. In-place row-broadcast bias add: y[r, c] = bf16(float(y[r, c]) + float(bias[c]))
+// 10. In-place row-broadcast bias add + LTX-2.5 Dual-Stream Audio-Video Kernels
+//    - add_bias_bf16: y[r, c] += bias[c]
+//    - add_table_mod_bf16: out[f, p, d] = temb[f, p, d] + table[p, d]
+//      (broadcast_temb != 0 -> out[f, p, d] = temb[f, 0, d] + table[p, d])
+//    - rms_adaln_modulate_bf16: RMSNorm(x, eps) * (1 + scale[row / rpf]) + shift[row / rpf]
+//    - affine_modulate_bf16: x * (1 + scale[row / rpf]) + shift[row / rpf]
+//    - rope_split_per_head_bf16: Diffusers LTX2 `rope_type="split"` with per-head cos/sin tables
+//    - attn_head_gate_bf16: attn_out[t, h, d] *= 2.0 * sigmoid(gate_logits[t, h])
+//    - gelu_tanh_bf16: Diffusers `gelu-approximate` (tanh approximation)
 // ============================================================================
 
 __global__ void add_bias_bf16_kernel(
@@ -907,6 +915,173 @@ __global__ void add_bias_bf16_kernel(
     const int col = static_cast<int>(idx % dim);
     const float v = bf16_to_f32(y[idx]) + bf16_to_f32(bias[col]);
     y[idx] = f32_to_bf16(v);
+}
+
+__global__ void add_table_mod_bf16_kernel(
+    const __nv_bfloat16* __restrict__ temb,
+    const __nv_bfloat16* __restrict__ table,
+    __nv_bfloat16* __restrict__ out,
+    int64_t frames,
+    int num_params,
+    int dim,
+    int broadcast_temb) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = frames * static_cast<int64_t>(num_params) * dim;
+    if (idx >= total) {
+        return;
+    }
+    // Output layout is param-major `[num_params, frames, dim]` so each modulation slice `p`
+    // is a contiguous `[frames, dim]` tensor compatible with `rows_per_frame` kernels.
+    const int d = static_cast<int>(idx % dim);
+    const int64_t tmp = idx / dim;
+    const int64_t f = tmp % frames;
+    const int p = static_cast<int>(tmp / frames);
+
+    const float tv = bf16_to_f32(table[static_cast<int64_t>(p) * dim + d]);
+    float ev = 0.0f;
+    if (temb != nullptr) {
+        const int64_t temb_idx =
+            broadcast_temb != 0
+                ? (f * dim + d)
+                : ((f * num_params + p) * dim + d);
+        ev = bf16_to_f32(temb[temb_idx]);
+    }
+    out[idx] = f32_to_bf16(tv + ev);
+}
+
+__global__ void rms_adaln_modulate_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ shift,
+    const __nv_bfloat16* __restrict__ scale,
+    __nv_bfloat16* __restrict__ out,
+    int64_t rows,
+    int dim,
+    int64_t rows_per_frame,
+    int64_t mod_stride,
+    float eps) {
+    __shared__ float smem[32];
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const __nv_bfloat16* row_in = x + row * dim;
+    __nv_bfloat16* row_out = out + row * dim;
+    const int64_t mod_row = rows_per_frame > 0 ? (row / rows_per_frame) : 0;
+    const __nv_bfloat16* shift_row = shift != nullptr ? (shift + mod_row * mod_stride) : nullptr;
+    const __nv_bfloat16* scale_row = scale != nullptr ? (scale + mod_row * mod_stride) : nullptr;
+
+    float sum_sq = 0.0f;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+        const float v = bf16_to_f32(row_in[c]);
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    const float inv_rms = rsqrtf(block_reduce_sum(sum_sq, smem) / static_cast<float>(dim) + eps);
+
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+        const float norm = bf16_to_f32(f32_to_bf16(bf16_to_f32(row_in[c]) * inv_rms));
+        const float sc = scale_row != nullptr ? (1.0f + bf16_to_f32(scale_row[c])) : 1.0f;
+        const float sh = shift_row != nullptr ? bf16_to_f32(shift_row[c]) : 0.0f;
+        row_out[c] = f32_to_bf16(fmaf(norm, sc, sh));
+    }
+}
+
+__global__ void affine_modulate_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ shift,
+    const __nv_bfloat16* __restrict__ scale,
+    __nv_bfloat16* __restrict__ out,
+    int64_t rows,
+    int dim,
+    int64_t rows_per_frame,
+    int64_t mod_stride) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = rows * dim;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row = idx / dim;
+    const int col = static_cast<int>(idx % dim);
+    const int64_t mod_row = rows_per_frame > 0 ? (row / rows_per_frame) : 0;
+    const float xv = bf16_to_f32(x[idx]);
+    const float sc = scale != nullptr ? (1.0f + bf16_to_f32(scale[mod_row * mod_stride + col])) : 1.0f;
+    const float sh = shift != nullptr ? bf16_to_f32(shift[mod_row * mod_stride + col]) : 0.0f;
+    out[idx] = f32_to_bf16(fmaf(xv, sc, sh));
+}
+
+__global__ void rope_split_per_head_kernel(
+    __nv_bfloat16* __restrict__ q,
+    __nv_bfloat16* __restrict__ k,
+    const float* __restrict__ cos_table,
+    const float* __restrict__ sin_table,
+    int batch,
+    int seq,
+    int heads,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride) {
+    const int half_dim = head_dim >> 1;
+    const int64_t total_pairs = static_cast<int64_t>(batch) * seq * heads * half_dim;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) {
+        return;
+    }
+    const int pair = static_cast<int>(idx % half_dim);
+    int64_t tmp = idx / half_dim;
+    const int head = static_cast<int>(tmp % heads);
+    tmp /= heads;
+    const int s = static_cast<int>(tmp % seq);
+    const int b = static_cast<int>(tmp / seq);
+
+    // Table layout: [seq, heads, head_dim / 2] (distinct frequencies per head for LTX2 split RoPE).
+    const int64_t f_idx =
+        (static_cast<int64_t>(s) * heads + static_cast<int64_t>(head)) * half_dim + pair;
+    const float c = cos_table[f_idx];
+    const float sv = sin_table[f_idx];
+
+    const int64_t q_base = (static_cast<int64_t>(b) * seq + s) * q_seq_stride
+                           + static_cast<int64_t>(head) * head_dim;
+    apply_rope_pair(q + q_base, pair, half_dim, c, sv, 0);
+
+    if (k != nullptr) {
+        const int64_t k_base = (static_cast<int64_t>(b) * seq + s) * k_seq_stride
+                               + static_cast<int64_t>(head) * head_dim;
+        apply_rope_pair(k + k_base, pair, half_dim, c, sv, 0);
+    }
+}
+
+__global__ void attn_head_gate_bf16_kernel(
+    __nv_bfloat16* __restrict__ attn_out,
+    const __nv_bfloat16* __restrict__ gate_logits,
+    int64_t tokens,
+    int heads,
+    int head_dim) {
+    const int64_t inner = static_cast<int64_t>(heads) * head_dim;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = tokens * inner;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t tok = idx / inner;
+    const int head = static_cast<int>((idx % inner) / head_dim);
+    const float logit = bf16_to_f32(gate_logits[tok * heads + head]);
+    const float gate = __fdiv_rn(2.0f, 1.0f + expf(-logit));
+    attn_out[idx] = f32_to_bf16(bf16_to_f32(attn_out[idx]) * gate);
+}
+
+__global__ void gelu_tanh_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int64_t count) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= count) {
+        return;
+    }
+    const float v = bf16_to_f32(x[idx]);
+    const float inner = kSqrt2OverPi * (v + kCoeff * v * v * v);
+    const float y = 0.5f * v * (1.0f + tanhf(inner));
+    out[idx] = f32_to_bf16(y);
 }
 
 }  // namespace
@@ -1275,6 +1450,160 @@ int ember_add_bias_bf16(
         static_cast<const __nv_bfloat16*>(bias),
         rows,
         dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ember_add_table_mod_bf16(
+    const void* temb,
+    const void* table,
+    void* out,
+    int64_t frames,
+    int num_params,
+    int dim,
+    int broadcast_temb,
+    cudaStream_t stream) {
+    if (frames <= 0 || num_params <= 0 || dim <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total = frames * static_cast<int64_t>(num_params) * dim;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    ember::add_table_mod_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(temb),
+        static_cast<const __nv_bfloat16*>(table),
+        static_cast<__nv_bfloat16*>(out),
+        frames,
+        num_params,
+        dim,
+        broadcast_temb);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ember_rms_adaln_modulate_bf16(
+    const void* x,
+    const void* shift,
+    const void* scale,
+    void* out,
+    int64_t rows,
+    int dim,
+    int64_t rows_per_frame,
+    float eps,
+    cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    constexpr int kThreads = 256;
+    ember::rms_adaln_modulate_kernel<<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x),
+        static_cast<const __nv_bfloat16*>(shift),
+        static_cast<const __nv_bfloat16*>(scale),
+        static_cast<__nv_bfloat16*>(out),
+        rows,
+        dim,
+        rows_per_frame,
+        static_cast<int64_t>(dim),
+        eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ember_affine_modulate_bf16(
+    const void* x,
+    const void* shift,
+    const void* scale,
+    void* out,
+    int64_t rows,
+    int dim,
+    int64_t rows_per_frame,
+    cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total = rows * dim;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    ember::affine_modulate_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x),
+        static_cast<const __nv_bfloat16*>(shift),
+        static_cast<const __nv_bfloat16*>(scale),
+        static_cast<__nv_bfloat16*>(out),
+        rows,
+        dim,
+        rows_per_frame,
+        static_cast<int64_t>(dim));
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ember_rope_split_per_head_bf16(
+    void* q,
+    void* k,
+    const float* cos_table,
+    const float* sin_table,
+    int batch,
+    int seq,
+    int heads,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    cudaStream_t stream) {
+    if (batch <= 0 || seq <= 0 || heads <= 0 || head_dim <= 0 || (head_dim & 1) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
+    const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_stride;
+    const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_stride;
+    const int64_t total_pairs = static_cast<int64_t>(batch) * seq * heads * (head_dim >> 1);
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total_pairs + kThreads - 1) / kThreads);
+    ember::rope_split_per_head_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(q),
+        static_cast<__nv_bfloat16*>(k),
+        cos_table,
+        sin_table,
+        batch,
+        seq,
+        heads,
+        head_dim,
+        eff_q,
+        eff_k);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ember_attn_head_gate_bf16(
+    void* attn_out,
+    const void* gate_logits,
+    int64_t tokens,
+    int heads,
+    int head_dim,
+    cudaStream_t stream) {
+    if (tokens <= 0 || heads <= 0 || head_dim <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total = tokens * static_cast<int64_t>(heads) * head_dim;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    ember::attn_head_gate_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(attn_out),
+        static_cast<const __nv_bfloat16*>(gate_logits),
+        tokens,
+        heads,
+        head_dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ember_gelu_tanh_bf16(
+    const void* x,
+    void* out,
+    int64_t count,
+    cudaStream_t stream) {
+    if (count <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
+    ember::gelu_tanh_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x),
+        static_cast<__nv_bfloat16*>(out),
+        count);
     return static_cast<int>(cudaGetLastError());
 }
 

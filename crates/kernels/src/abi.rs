@@ -380,6 +380,111 @@ pub type FnEmberCudnnConv2dBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// Additional BF16 modulation/RoPE/gating/GELU kernels used by dual-stream
+/// video+audio DiTs (`ltx-2-5`) exported by `ember_elementwise.cu`.
+pub type FnEmberAddTableModBf16 = unsafe extern "C" fn(
+    temb: *const c_void,
+    table: *const c_void,
+    out: *mut c_void,
+    frames: i64,
+    num_params: c_int,
+    dim: c_int,
+    broadcast_temb: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberRmsAdalnModulateBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    shift: *const c_void,
+    scale: *const c_void,
+    out: *mut c_void,
+    rows: i64,
+    dim: c_int,
+    rows_per_frame: i64,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberAffineModulateBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    shift: *const c_void,
+    scale: *const c_void,
+    out: *mut c_void,
+    rows: i64,
+    dim: c_int,
+    rows_per_frame: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberRopeSplitPerHeadBf16 = unsafe extern "C" fn(
+    q: *mut c_void,
+    k: *mut c_void,
+    cos_table: *const f32,
+    sin_table: *const f32,
+    batch: c_int,
+    seq: c_int,
+    heads: c_int,
+    head_dim: c_int,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberAttnHeadGateBf16 = unsafe extern "C" fn(
+    attn_out: *mut c_void,
+    gate_logits: *const c_void,
+    tokens: i64,
+    heads: c_int,
+    head_dim: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberGeluTanhBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    out: *mut c_void,
+    count: i64,
+    stream: CuStream,
+) -> CuResult;
+
+/// Optional LTX-2.5 BF16 kernel bundle resolved from `libember_kernels_sm{arch}.so`.
+#[derive(Clone, Copy)]
+pub struct EmberLtxOpsBundle {
+    pub add_table_mod_bf16: FnEmberAddTableModBf16,
+    pub rms_adaln_modulate_bf16: FnEmberRmsAdalnModulateBf16,
+    pub affine_modulate_bf16: FnEmberAffineModulateBf16,
+    pub rope_split_per_head_bf16: FnEmberRopeSplitPerHeadBf16,
+    pub attn_head_gate_bf16: FnEmberAttnHeadGateBf16,
+    pub gelu_tanh_bf16: FnEmberGeluTanhBf16,
+}
+
+#[cfg(feature = "cuda")]
+impl EmberLtxOpsBundle {
+    fn try_from_library(lib: &Library) -> Option<Self> {
+        // SAFETY: All symbols match the exact `extern "C"` signatures in `ember_elementwise.cu`.
+        unsafe {
+            Some(Self {
+                add_table_mod_bf16: *lib
+                    .get::<FnEmberAddTableModBf16>(b"ember_add_table_mod_bf16\0")
+                    .ok()?,
+                rms_adaln_modulate_bf16: *lib
+                    .get::<FnEmberRmsAdalnModulateBf16>(b"ember_rms_adaln_modulate_bf16\0")
+                    .ok()?,
+                affine_modulate_bf16: *lib
+                    .get::<FnEmberAffineModulateBf16>(b"ember_affine_modulate_bf16\0")
+                    .ok()?,
+                rope_split_per_head_bf16: *lib
+                    .get::<FnEmberRopeSplitPerHeadBf16>(b"ember_rope_split_per_head_bf16\0")
+                    .ok()?,
+                attn_head_gate_bf16: *lib
+                    .get::<FnEmberAttnHeadGateBf16>(b"ember_attn_head_gate_bf16\0")
+                    .ok()?,
+                gelu_tanh_bf16: *lib
+                    .get::<FnEmberGeluTanhBf16>(b"ember_gelu_tanh_bf16\0")
+                    .ok()?,
+            })
+        }
+    }
+}
 /// Resolved function-pointer table for the BF16 elementwise / norm / RoPE / SDPA / Euler
 /// kernels compiled from `crates/kernels/csrc/ember_elementwise.cu`.
 #[derive(Clone, Copy)]
@@ -487,6 +592,7 @@ pub struct KernelSidecarBundle {
     _lib: Library,
     pub elementwise: Option<EmberElementwiseBundle>,
     pub cudnn: Option<EmberCudnnBundle>,
+    pub ltx_ops: Option<EmberLtxOpsBundle>,
     pub rms_rope: Option<FnCozyRmsRope>,
     pub int8_rotate_quantize: Option<FnCozyInt8RotateQuantize>,
     pub int8_mma_sync_gemm: Option<FnCozyInt8MmaSyncGemm>,
@@ -510,6 +616,7 @@ impl KernelSidecarBundle {
         })?;
         let elementwise = EmberElementwiseBundle::try_from_library(&lib);
         let cudnn = EmberCudnnBundle::try_from_library(&lib);
+        let ltx_ops = EmberLtxOpsBundle::try_from_library(&lib);
         // SAFETY: Optional symbol lookups matching C-ABI signatures exported from `ember-kernels`.
         let rms_rope = unsafe { lib.get::<FnCozyRmsRope>(b"launch_rms_rope_kernel\0") }
             .ok()
@@ -544,6 +651,7 @@ impl KernelSidecarBundle {
             _lib: lib,
             elementwise,
             cudnn,
+            ltx_ops,
             rms_rope,
             int8_rotate_quantize,
             int8_mma_sync_gemm,
@@ -560,6 +668,16 @@ impl KernelSidecarBundle {
         self.elementwise.ok_or_else(|| {
             Error::Kernel(
                 "loaded sidecar library is missing required ember_*_bf16 symbols; rebuild with crates/kernels/scripts/build_sidecar.sh"
+                    .into(),
+            )
+        })
+    }
+
+    /// Return the LTX-2.5 dual-stream BF16 kernel bundle, or a clear error if the sidecar predates it.
+    pub fn require_ltx_ops(&self) -> Result<EmberLtxOpsBundle> {
+        self.ltx_ops.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar library is missing LTX-2.5 ember_*_bf16 symbols (add_bias/add_table_mod/rms_adaln/affine_modulate/rope_split_per_head/attn_head_gate/gelu_tanh); rebuild with crates/kernels/scripts/build_sidecar.sh"
                     .into(),
             )
         })
