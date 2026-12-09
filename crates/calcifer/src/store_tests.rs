@@ -81,3 +81,65 @@ fn reads_work_on_current_thread_runtime_and_without_runtime() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     assert_eq!(runtime.block_on(async { store.read(|_| Ok(9)) }).unwrap(), 9);
 }
+
+#[test]
+fn cancel_unsent_settles_canceled_sent_run_and_ignores_uncanceled() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    let id = RunId::mint([7u8; 12]);
+    let new = NewRun {
+        project: None,
+        id: id.clone(),
+        kind: Kind::Call,
+        target: "test/fn".into(),
+        hub: None,
+        machine: None,
+        pinned: false,
+        spec: v1::RunSpec::default(),
+        out_dir: dir.path().join("out"),
+        warnings: vec![],
+        inputs: vec![],
+        wants: None,
+        agreed: None,
+        stays: vec![],
+        batch: String::new(),
+        job: None,
+        task: Task::None,
+    };
+    store
+        .put_machine(&MachineRow {
+            name: "pod-1".into(),
+            kind: MachineKind::Rental,
+            hub: String::new(),
+            rental_id: None,
+            endpoint: None,
+            key: dir.path().join("pod-1.key"),
+            state: MachineState::Ready,
+            served: true,
+            reason: None,
+        })
+        .unwrap();
+    store.submit("key-sent-cancel", "digest-1", new).unwrap();
+    assert!(store.place(id.as_str(), "pod-1").unwrap());
+    assert!(store.mark_sent(id.as_str(), "pod-1").unwrap());
+
+    // Uncanceled Sent run must NOT be settled by `cancel_unsent`.
+    assert!(store.cancel_unsent(id.as_str()).unwrap().is_empty());
+    let row = store.run(id.as_str()).unwrap().unwrap();
+    assert_eq!(row.state, State::Sent);
+    assert!(!row.cancel_requested);
+
+    // Requesting cancel on a Sent run leaves `state == Sent` with `cancel_requested == true`.
+    store.request_cancel(id.as_str()).unwrap();
+    let row = store.run(id.as_str()).unwrap().unwrap();
+    assert_eq!(row.state, State::Sent);
+    assert!(row.cancel_requested);
+
+    // Once the machine confirms `NoRun | NotFound`, `cancel_unsent` settles it cleanly as `Canceled`.
+    let events = store.cancel_unsent(id.as_str()).unwrap();
+    assert!(!events.is_empty());
+    let row = store.run(id.as_str()).unwrap().unwrap();
+    assert_eq!(row.state, State::Settled);
+    let record = store.record(&row).unwrap();
+    assert_eq!(record.status, Status::Canceled);
+}

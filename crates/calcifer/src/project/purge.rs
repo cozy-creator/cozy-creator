@@ -319,7 +319,8 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         }
     }
     for name in &films {
-        if Path::new(name).components().count() != 1 {
+        let mut comps = Path::new(name).components();
+        if !matches!(comps.next(), Some(std::path::Component::Normal(_))) || comps.next().is_some() {
             continue;
         }
         for film in [folder.dir.join(name), folder.dir.join(Path::new(name).with_extension("otio"))] {

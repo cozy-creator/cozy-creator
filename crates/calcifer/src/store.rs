@@ -1601,6 +1601,23 @@ macro_rules! journal_methods {
         })
     }
 
+    /// Settles a `Sent` (or `Queued`) run that was canceled and whose machine confirmed it never received it.
+    pub(crate) fn cancel_unsent(&self, id: &str) -> Result<Vec<Event>> {
+        self.write(|tx| match run_in(tx, id)? {
+            Some(row) if matches!(row.state, State::Queued | State::Sent) && row.cancel_requested => end(
+                tx,
+                id,
+                Status::Canceled,
+                Some(Reason {
+                    code: "canceled".into(),
+                    message: "canceled before it was accepted".into(),
+                    ..Default::default()
+                }),
+            ),
+            _ => Ok(vec![]),
+        })
+    }
+
     /// Ends a run its machine never accepted, with `reason`.
     pub(crate) fn fail(&self, id: &str, reason: Reason) -> Result<Vec<Event>> {
         self.write(|tx| match run_in(tx, id)? {

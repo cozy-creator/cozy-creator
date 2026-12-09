@@ -2899,14 +2899,55 @@ pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Flushes a staged `.part` file's data to disk before renaming it into place.
 fn sync_part(part: &Path) -> std::io::Result<()> {
-    let file = match std::fs::OpenOptions::new().read(true).write(true).open(part) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::File::open(part)?,
-        Err(e) => return Err(e),
-    };
-    match durable::ordered(&file) {
-        Ok(()) => Ok(()),
-        Err(_) => file.sync_data().or_else(|_| file.sync_all()),
+    #[cfg(windows)]
+    {
+        struct RestoreReadOnly<'a>(&'a Path);
+        impl Drop for RestoreReadOnly<'_> {
+            fn drop(&mut self) {
+                if let Ok(meta) = std::fs::symlink_metadata(self.0) {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(true);
+                    let _ = std::fs::set_permissions(self.0, perms);
+                }
+            }
+        }
+        let mut _restore = None;
+        let file = match std::fs::OpenOptions::new().read(true).write(true).open(part) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if let Ok(meta) = std::fs::symlink_metadata(part)
+                    && meta.permissions().readonly()
+                {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    std::fs::set_permissions(part, perms)?;
+                    _restore = Some(RestoreReadOnly(part));
+                    std::fs::OpenOptions::new().read(true).write(true).open(part)?
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let res = match durable::ordered(&file) {
+            Ok(()) => Ok(()),
+            Err(_) => file.sync_data().or_else(|_| file.sync_all()),
+        };
+        drop(file);
+        res
+    }
+    #[cfg(not(windows))]
+    {
+        let file = match std::fs::OpenOptions::new().read(true).write(true).open(part) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::File::open(part)?,
+            Err(e) => return Err(e),
+        };
+        match durable::ordered(&file) {
+            Ok(()) => Ok(()),
+            Err(_) => file.sync_data().or_else(|_| file.sync_all()),
+        }
     }
 }
 
@@ -3167,6 +3208,20 @@ mod audit_tests {
         assert!(valid_cas_file(&empty_at));
         let wrote_again = folder.store(&empty_rel, |p| std::fs::write(p, b"should-not-run")).unwrap();
         assert!(!wrote_again);
+
+        // Hard-linking a sealed read-only source into `.part` must flush and commit cleanly.
+        let ro_payload = b"readonly-hardlink-cas";
+        let ro_src = dir.path().join("ro-source.bin");
+        std::fs::write(&ro_src, ro_payload).unwrap();
+        sealed(&ro_src);
+        let ro_sha = format!("sha256:{}", hex::encode(Sha256::digest(ro_payload)));
+        let ro_rel = file_named(&ro_sha, "bin");
+        let ro_at = folder.path(&ro_rel).unwrap();
+        let wrote = folder
+            .store(&ro_rel, |p| std::fs::hard_link(&ro_src, p).or_else(|_| std::fs::copy(&ro_src, p).map(drop)))
+            .unwrap();
+        assert!(wrote);
+        assert_eq!(std::fs::read(&ro_at).unwrap(), ro_payload);
     }
 
     #[test]

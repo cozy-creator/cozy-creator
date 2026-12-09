@@ -2745,22 +2745,42 @@ impl Calcifer {
                 // It may be there: attach first, and send again only to a machine that never got it.
                 match self.answered(&run.id, machine, link.attach(&sent, run.cursor)).await {
                     Err(LinkError::NoRun | LinkError::NotFound) if run.state == State::Sent => {
+                        // The machine confirmed it never received this `Sent` run: if canceled before,
+                        // during, or right after input upload, settle it as `Canceled` instead of looping
+                        // back into `write_inputs` and re-uploading a canceled run.
+                        let settle_if_canceled = || -> Result<bool, Stop> {
+                            let Some(latest) = self.with_run_store(run.id.as_str(), |store| store.run(run.id.as_str()))? else {
+                                return Ok(true);
+                            };
+                            if latest.state == State::Settled {
+                                return Ok(true);
+                            }
+                            if latest.cancel_requested {
+                                let events = self.with_run_store(run.id.as_str(), |store| store.cancel_unsent(run.id.as_str()))?;
+                                self.publish(&run.id, events);
+                                return Ok(true);
+                            }
+                            Ok(lock(&self.canceling).contains(run.id.as_str()))
+                        };
+                        if settle_if_canceled()? {
+                            return Ok(());
+                        }
                         let write = self.write_inputs(link, run, machine, CARRIED_TOTAL);
                         tokio::pin!(write);
                         let carried = loop {
                             tokio::select! {
                                 carried = &mut write => break carried?,
                                 () = wake.notified() => {
-                                    let ended = self.with_run_store(run.id.as_str(), |store| store.run(run.id.as_str()));
-                                    if ended.ok().flatten().is_none_or(|row| row.state == State::Settled || row.cancel_requested)
-                                        || lock(&self.canceling).contains(run.id.as_str())
-                                    {
+                                    if settle_if_canceled()? {
                                         return Ok(());
                                     }
                                 }
                             }
                         };
                         let _turn = sending.lock().await;
+                        if settle_if_canceled()? {
+                            return Ok(());
+                        }
                         match self.deliver(run, machine, link, carried).await? {
                             Some(delivered) => delivered,
                             None => return Ok(()),

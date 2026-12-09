@@ -2699,6 +2699,17 @@ fn kept_files(doc: &Doc, lock: &Lock) -> BTreeSet<String> {
     kept
 }
 
+/// Runs blocking disk/SQLite work via `block_in_place` on a multi-thread Tokio runtime (preserving
+/// `tokio::task_local!` bindings such as `keyed::CLAIM` and `history::EDITING`), or directly otherwise.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// `POST /v1/projects/{id}/reclaim`: what it would free, and with `yes` frees it: orphans' versions, and any file nothing else
 /// names. What a run left in `.runs/` that `files/` doesn't hold stays, listed. Refused while the project renders. Never automatic.
 async fn reclaim(
@@ -2709,7 +2720,9 @@ async fn reclaim(
     let asked: Reclaim = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
     let id = project.id.clone();
-    let reclaimed = tokio::task::spawn_blocking(move || -> Result<Reclaimed, Refusal> {
+    // Run via `block_in_place` (not `spawn_blocking`) so `keyed::CLAIM` and `history::EDITING`
+    // task-locals remain active throughout `folder.act()` and `keyed::answering(...)`.
+    let reclaimed = blocking(|| -> Result<Reclaimed, Refusal> {
         let folder = &project.folder;
         let filter = crate::store::RunFilter {
             status: None,
@@ -2796,7 +2809,8 @@ async fn reclaim(
         // SQLite committed cleanly: now execute disk removals while still holding `_collecting`.
         folder.apply_sweep(&plan);
         for name in &films {
-            if FsPath::new(name).components().count() != 1 {
+            let mut comps = FsPath::new(name).components();
+            if !matches!(comps.next(), Some(std::path::Component::Normal(_))) || comps.next().is_some() {
                 continue;
             }
             for film in [folder.dir.join(name), folder.dir.join(FsPath::new(name).with_extension("otio"))] {
@@ -2806,9 +2820,7 @@ async fn reclaim(
             }
         }
         Ok(reclaimed)
-    })
-    .await
-    .map_err(|e| Refusal(Error::new(Kind::Internal, "reclaim_task", e.to_string())))??;
+    })?;
     Ok(Json(reclaimed))
 }
 
