@@ -1708,6 +1708,7 @@ struct CublasLtPlanKey {
     out_type: CublasDataType,
     compute_type: CublasComputeType,
     scale_type: CublasDataType,
+    trans_w: bool,
     m: usize,
     n: usize,
     k: usize,
@@ -1983,6 +1984,86 @@ impl CublasLt {
         )
     }
 
+    /// Row-major BF16 scaled linear projection `Y[M, N] = alpha * (X[M, K] @ W[N, K]^T)` using
+    /// FP32 accumulation (`CUDA_R_16BF`, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` scale).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16_scaled(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major_ex(
+            CublasDataType::Bf16,
+            CublasDataType::Bf16,
+            CublasDataType::Bf16,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            true,
+            alpha,
+            x,
+            k,
+            w,
+            k,
+            y,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
+    /// Row-major BF16 matrix multiplication `Y[M, N] = X[M, K] @ B[K, N]` (non-transposed B)
+    /// using FP32 accumulation (`CUDA_R_16BF`, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` scale).
+    ///
+    /// Handled cleanly via the column-major transpose identity:
+    /// `Y^T[N, M] = op_N(B^T[N, K]) @ op_N(X^T[K, M])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_nn_bf16(
+        &self,
+        x: CuDevicePtr,
+        b: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major_ex(
+            CublasDataType::Bf16,
+            CublasDataType::Bf16,
+            CublasDataType::Bf16,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            false,
+            1.0,
+            x,
+            k,
+            b,
+            n,
+            y,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn linear_row_major(
         &self,
@@ -2005,15 +2086,64 @@ impl CublasLt {
         workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<()> {
+        self.linear_row_major_ex(
+            a_type,
+            b_type,
+            out_type,
+            compute_type,
+            scale_type,
+            true,
+            1.0,
+            x,
+            x_stride,
+            w,
+            w_stride,
+            y,
+            y_stride,
+            m,
+            n,
+            k,
+            a_scale_ptr,
+            b_scale_ptr,
+            workspace,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_row_major_ex(
+        &self,
+        a_type: CublasDataType,
+        b_type: CublasDataType,
+        out_type: CublasDataType,
+        compute_type: CublasComputeType,
+        scale_type: CublasDataType,
+        trans_w: bool,
+        alpha: f32,
+        x: CuDevicePtr,
+        x_stride: usize,
+        w: CuDevicePtr,
+        w_stride: usize,
+        y: CuDevicePtr,
+        y_stride: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_scale_ptr: Option<CuDevicePtr>,
+        b_scale_ptr: Option<CuDevicePtr>,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
         if m == 0 || n == 0 || k == 0 {
             return Ok(());
         }
         if x == 0 || w == 0 || y == 0 {
             return Err(Error::Kernel("null device pointer in cublasLtMatmul".into()));
         }
-        if x_stride < k || w_stride < k || y_stride < n {
+        let min_w_stride = if trans_w { k } else { n };
+        if x_stride < k || w_stride < min_w_stride || y_stride < n {
             return Err(Error::Kernel(format!(
-                "invalid cuBLASLt strides (x={x_stride}, w={w_stride}, y={y_stride}) for M={m}, N={n}, K={k}"
+                "invalid cuBLASLt strides (x={x_stride}, w={w_stride}, y={y_stride}, trans_w={trans_w}) for M={m}, N={n}, K={k}"
             )));
         }
 
@@ -2022,7 +2152,7 @@ impl CublasLt {
         } else {
             std::ptr::null_mut()
         };
-        let alpha_f32: f32 = 1.0;
+        let alpha_f32: f32 = alpha;
         let beta_f32: f32 = 0.0;
         let alpha_i32: i32 = 1;
         let beta_i32: i32 = 0;
@@ -2045,6 +2175,7 @@ impl CublasLt {
                 out_type,
                 compute_type,
                 scale_type,
+                trans_w,
                 m,
                 n,
                 k,
@@ -2298,10 +2429,10 @@ impl CublasLt {
             }
         };
 
-        let trans_a: c_int = CUBLAS_OP_T;
+        let trans_a: c_int = if key.trans_w { CUBLAS_OP_T } else { CUBLAS_OP_N };
         let trans_b: c_int = CUBLAS_OP_N;
         let set_res = (|| {
-            // SAFETY: Setting TRANSA=T, TRANSB=N for column-major `(W @ X^T) = Y^T`.
+            // SAFETY: Setting TRANSA (`T` for `X @ W^T`, `N` for `X @ B`), TRANSB=N.
             check_cublas("cublasLtMatmulDescSetAttribute(TRANSA)", unsafe {
                 (self.desc_set_attr)(
                     desc,
@@ -2328,14 +2459,19 @@ impl CublasLt {
         let mut a_layout: CublasLtMatrixLayout = std::ptr::null_mut();
         let mut b_layout: CublasLtMatrixLayout = std::ptr::null_mut();
         let mut c_layout: CublasLtMatrixLayout = std::ptr::null_mut();
+        let (a_rows, a_cols) = if key.trans_w {
+            (key.k as u64, key.n as u64)
+        } else {
+            (key.n as u64, key.k as u64)
+        };
         let layouts_res = (|| {
-            // SAFETY: Valid layout parameters for A_col = W^T [K, N].
+            // SAFETY: Valid layout parameters for A_col (`W^T [K, N]` when `trans_w`, `B^T [N, K]` otherwise).
             check_cublas("cublasLtMatrixLayoutCreate(A)", unsafe {
                 (self.layout_create)(
                     &mut a_layout,
                     key.a_type as c_int,
-                    key.k as u64,
-                    key.n as u64,
+                    a_rows,
+                    a_cols,
                     key.w_stride as i64,
                 )
             })?;
@@ -2576,12 +2712,25 @@ impl StrassenKernelOps {
         self.sidecar.has_rms_rope()
     }
 
+    /// Query the cuDNN workspace / NHWC scratch reallocation generation for `device`, or `None`
+    /// if the loaded sidecar does not export `strassen_cudnn_scratch_generation`.
+    pub fn cudnn_scratch_generation(&self, device: i32) -> Option<u64> {
+        let f = self.sidecar.cudnn().and_then(|c| c.scratch_generation)?;
+        // SAFETY: Pure thread-safe C getter locking cuDNN global state for `device`.
+        Some(unsafe { f(device) })
+    }
+
     /// Whether runtime-loaded cuDNN 9 Flash SDPA is available on the current CUDA device.
     pub fn cudnn_sdpa_available(&self) -> bool {
         self.sidecar.cudnn().is_some_and(|c| {
             // SAFETY: Zero-arg pure C probe in `strassen_cudnn.cu` (`dlopen("libcudnn.so.9")`).
             unsafe { (c.sdpa_available)() != 0 }
         })
+    }
+
+    /// Whether runtime-loaded cuDNN 9 bottom-right causal Flash SDPA is available on the current CUDA device.
+    pub fn cudnn_sdpa_causal_available(&self) -> bool {
+        self.sidecar.has_cudnn_sdpa_causal() && self.cudnn_sdpa_available()
     }
 
     /// Alias for [`Self::cudnn_sdpa_available`].
@@ -2745,6 +2894,114 @@ impl StrassenKernelOps {
             scale,
             stream,
         )
+    }
+
+    /// Pre-build and cache a cuDNN 9 bottom-right causal SDPA execution plan OUTSIDE CUDA Graph capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_sdpa_causal_prepare(
+        &self,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .cudnn()
+            .and_then(|c| c.sdpa_causal_prepare)
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "loaded sidecar does not export strassen_cudnn_sdpa_causal_prepare".into(),
+                )
+            })?;
+        // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
+        let rc = unsafe {
+            func(
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+            )
+        };
+        if rc == 801 {
+            return Err(Error::Unsupported(format!(
+                "strassen_cudnn_sdpa_causal_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+            )));
+        }
+        check_cu("strassen_cudnn_sdpa_causal_prepare", rc)
+    }
+
+    /// Run cuDNN 9 bottom-right causal Flash SDPA (`row + (S_k - S_q) >= col`).
+    ///
+    /// Returns `Error::Unsupported` whenever the sidecar lacks causal cuDNN SDPA or cuDNN declines
+    /// the shape (`cudaErrorNotSupported = 801`) so callers can fall back cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_sdpa_causal_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .cudnn()
+            .and_then(|c| c.sdpa_causal_bf16)
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "loaded sidecar does not export strassen_cudnn_sdpa_causal_bf16".into(),
+                )
+            })?;
+        // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
+        let rc = unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream.raw(),
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        if rc == 801 {
+            return Err(Error::Unsupported(format!(
+                "strassen_cudnn_sdpa_causal_bf16 declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+            )));
+        }
+        check_cu("strassen_cudnn_sdpa_causal_bf16", rc)
     }
 
     /// Pre-build and cache a cuDNN 9 NHWC Graph Conv2d execution plan + NHWC scratch OUTSIDE
@@ -4297,6 +4554,34 @@ impl StrassenKernelOps {
     #[inline]
     pub fn has_conv3d_dense(&self) -> bool {
         self.sidecar.has_conv3d_dense()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_row_softmax_bf16`.
+    #[inline]
+    pub fn has_row_softmax_bf16(&self) -> bool {
+        self.ew().row_softmax_bf16.is_some()
+    }
+
+    /// In-place exact FP32 row-wise softmax over contiguous BF16 `[rows, cols]`.
+    pub fn row_softmax_bf16(
+        &self,
+        data: CuDevicePtr,
+        rows: i64,
+        cols: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let func = self.ew().row_softmax_bf16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_row_softmax_bf16; rebuild sidecar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies a valid contiguous BF16 `[rows, cols]` device buffer on `stream`.
+        check_cu("strassen_row_softmax_bf16", unsafe {
+            func(data as *mut c_void, rows, cols, stream.raw())
+        })
     }
 
     /// Whether the loaded sidecar exports `strassen_fused_qk_rmsnorm_rope_bf16`.

@@ -397,7 +397,11 @@ impl Attention {
                 for qi in 0..s_q {
                     let q_base = ((bi * s_q + qi) * h_q + h) * d;
                     let max_ki = if spec.causal {
-                        (qi + 1).min(s_k)
+                        if s_k >= s_q {
+                            qi + 1 + (s_k - s_q)
+                        } else {
+                            (qi + 1).min(s_k)
+                        }
                     } else {
                         s_k
                     };
@@ -553,9 +557,9 @@ impl Attention {
                 "CUDA GQA (heads={h_q} != kv_heads={h_kv}) requires KV head expansion or GQA sidecar kernel"
             )));
         }
-        if spec.causal {
+        if spec.causal && (d > 256 || !cuda.ops().cudnn_sdpa_causal_available()) {
             return Err(Error::Unsupported(
-                "CUDA causal SDPA mask is not yet exported by the sidecar kernel".into(),
+                "CUDA causal SDPA requires cuDNN 9 bottom-right causal SDPA support (head_dim <= 256)".into(),
             ));
         }
 
@@ -569,7 +573,32 @@ impl Attention {
         };
         let o_stride = out_target.strides()[1] as i64;
 
-        if d > 256 {
+        if spec.causal {
+            let out_va = cuda.resolve_va(&out_target)?;
+            let q_va = cuda.resolve_va(q)?;
+            let k_va = cuda.resolve_va(k)?;
+            let v_va = cuda.resolve_va(v)?;
+            let q_stride = q.strides()[1] as i64;
+            let k_stride = k.strides()[1] as i64;
+            let v_stride = v.strides()[1] as i64;
+            cuda.ops().cudnn_sdpa_causal_bf16(
+                q_va,
+                k_va,
+                v_va,
+                out_va,
+                b as i32,
+                h_q as i32,
+                s_q as i32,
+                s_k as i32,
+                d as i32,
+                q_stride,
+                k_stride,
+                v_stride,
+                o_stride,
+                scale,
+                cuda.compute_stream(),
+            )?;
+        } else if d > 256 {
             let q_c = contiguous(ctx, q)?;
             let k_c = contiguous(ctx, k)?;
             let v_c = contiguous(ctx, v)?;

@@ -623,6 +623,8 @@ pub(crate) struct WarmSdxlRunner {
     unet: sdxl::SdxlUnet,
     vae_decoder: VaeDecoder,
     vae_encoder: Option<VaeEncoder>,
+    vae_decoder_primed: bool,
+    vae_encoder_primed_hw: Option<(u32, u32)>,
     step_cache: Option<WarmSdxlStepCache>,
 }
 
@@ -954,6 +956,10 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 QuantPolicy::force_bf16(),
             )?;
             let vae_decoder = VaeDecoder::load(vae_cfg.clone(), &vae_dec_loader)?;
+            // Pre-warm cuDNN 9 NHWC Graph Conv2d scratch for the largest default VAE decoder tile
+            // (`1×256×512×512 -> 128, 3×3, pad=1, stride=1`) so first VAE decode never triggers a
+            // post-capture cuDNN scratch reallocation underneath resident UNet CUDA graphs.
+            let _ = engine.prepare_cudnn_conv2d(1, 256, 512, 512, 128, 3, 3, 1, 1, 1, 1);
             *warm_sdxl = Some(WarmSdxlRunner {
                 primary_sha256: primary_sha.clone(),
                 vae_sha256: vae_sha.clone(),
@@ -967,6 +973,8 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 unet,
                 vae_decoder,
                 vae_encoder: None,
+                vae_decoder_primed: false,
+                vae_encoder_primed_hw: None,
                 step_cache: None,
             });
         }
@@ -1019,6 +1027,17 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 [1, 3, params.height as usize, params.width as usize],
             )?;
             let clean = vae_enc.encode_nchw(&enc_ctx, &rgb_t, true)?;
+            let enc_hw = (params.width, params.height);
+            if warm.vae_encoder_primed_hw != Some(enc_hw) {
+                warm.vae_encoder_primed_hw = Some(enc_hw);
+                // Defense-in-depth for older sidecars without `strassen_cudnn_scratch_generation`:
+                // invalidate resident UNet graphs after `VaeEncoder` runs at a new resolution.
+                if !warm.engine.has_cudnn_scratch_generation()
+                    && let Some(ref mut sc) = warm.step_cache
+                {
+                    sc.graph.invalidate_all();
+                }
+            }
             let clean_f32 = enc_ctx.to_host_f32(&clean)?;
             validate_and_log_encoded_latent(&clean_f32, params.width, params.height)?;
             Some(clean_f32)
@@ -1105,6 +1124,16 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 params.height,
                 VaeTileConfig::default(),
             )?;
+            if !warm.vae_decoder_primed {
+                warm.vae_decoder_primed = true;
+                // Defense-in-depth for older sidecars without `strassen_cudnn_scratch_generation`:
+                // invalidate resident UNet graphs after the first `VaeDecoder` run.
+                if !warm.engine.has_cudnn_scratch_generation()
+                    && let Some(ref mut sc) = warm.step_cache
+                {
+                    sc.graph.invalidate_all();
+                }
+            }
             if let Some((used, _)) = warm.engine.mem_info() {
                 peak_vram_bytes = peak_vram_bytes.max(used);
             }

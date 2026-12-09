@@ -77,6 +77,28 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
     return result;
 }
 
+__device__ __forceinline__ float block_reduce_max(float val, float* smem) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int num_warps = blockDim.x >> 5;
+    val = warp_reduce_max(val);
+    if (lane == 0) {
+        smem[warp] = val;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < num_warps) ? smem[lane] : -INFINITY;
+        m = warp_reduce_max(m);
+        if (lane == 0) {
+            smem[0] = m;
+        }
+    }
+    __syncthreads();
+    const float result = smem[0];
+    __syncthreads();
+    return result;
+}
+
 // ============================================================================
 // 1. RMSNorm (contiguous [rows, dim] and strided head-wise [tokens, heads, head_dim])
 // ============================================================================
@@ -1717,6 +1739,36 @@ __global__ void sigmoid_mul_bf16_kernel(
     }
 }
 
+// In-place exact FP32 row-wise softmax over contiguous BF16 `[rows, cols]`.
+__global__ void row_softmax_bf16_kernel(
+    __nv_bfloat16* __restrict__ data,
+    int64_t rows,
+    int cols) {
+    __shared__ float smem[32];
+    for (int64_t row = static_cast<int64_t>(blockIdx.x); row < rows; row += gridDim.x) {
+        __nv_bfloat16* row_ptr = data + row * static_cast<int64_t>(cols);
+        float local_max = -INFINITY;
+        for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+            local_max = fmaxf(local_max, bf16_to_f32(row_ptr[c]));
+        }
+        const float row_max = block_reduce_max(local_max, smem);
+
+        float local_sum = 0.0f;
+        if (isfinite(row_max)) {
+            for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+                local_sum += expf(bf16_to_f32(row_ptr[c]) - row_max);
+            }
+        }
+        const float row_sum = block_reduce_sum(local_sum, smem);
+        const float inv_sum = (isfinite(row_max) && row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
+
+        for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+            const float p = isfinite(row_max) ? (expf(bf16_to_f32(row_ptr[c]) - row_max) * inv_sum) : 0.0f;
+            row_ptr[c] = f32_to_bf16(p);
+        }
+    }
+}
+
 }  // namespace
 }  // namespace strassen
 
@@ -2630,6 +2682,29 @@ STRASSEN_EXPORT int strassen_sigmoid_mul_bf16(
         static_cast<const __nv_bfloat16*>(gate),
         static_cast<__nv_bfloat16*>(out),
         count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_row_softmax_bf16(
+    void* data,
+    int64_t rows,
+    int cols,
+    cudaStream_t stream) {
+    if (rows < 0 || cols < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (rows == 0 || cols == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (data == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = strassen::grid_1d_ew(rows, 1);
+    strassen::row_softmax_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(data),
+        rows,
+        cols);
     return static_cast<int>(cudaGetLastError());
 }
 

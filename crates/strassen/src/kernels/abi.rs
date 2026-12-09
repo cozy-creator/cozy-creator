@@ -529,6 +529,9 @@ pub type FnStrassenAddBiasBf16 = unsafe extern "C" fn(
 /// Runtime-loaded cuDNN 9 Flash SDPA / Conv2d availability probe (`1` = ready, `0` = unavailable).
 pub type FnStrassenCudnnAvailable = unsafe extern "C" fn() -> c_int;
 
+/// Monotonic cuDNN workspace / NHWC scratch reallocation generation counter for `device`.
+pub type FnStrassenCudnnScratchGeneration = unsafe extern "C" fn(device: c_int) -> u64;
+
 /// Pre-build and cache a cuDNN 9 Composite SDPA execution plan outside CUDA Graph capture.
 pub type FnStrassenCudnnSdpaPrepare = unsafe extern "C" fn(
     batch: c_int,
@@ -863,6 +866,14 @@ pub type FnStrassenSigmoidMulBf16 = unsafe extern "C" fn(
     gate: *const c_void,
     out: *mut c_void,
     count: i64,
+    stream: CuStream,
+) -> CuResult;
+
+/// In-place exact FP32 row-wise softmax over contiguous BF16 `[rows, cols]` (`strassen_elementwise.cu`).
+pub type FnStrassenRowSoftmaxBf16 = unsafe extern "C" fn(
+    data: *mut c_void,
+    rows: i64,
+    cols: c_int,
     stream: CuStream,
 ) -> CuResult;
 
@@ -1355,6 +1366,7 @@ pub(crate) struct StrassenElementwiseBundle {
     pub(crate) zero_center_rms_norm_bf16: Option<FnStrassenZeroCenterRmsNormBf16>,
     pub(crate) situ_bf16: Option<FnStrassenSituBf16>,
     pub(crate) sigmoid_mul_bf16: Option<FnStrassenSigmoidMulBf16>,
+    pub(crate) row_softmax_bf16: Option<FnStrassenRowSoftmaxBf16>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1438,6 +1450,10 @@ impl StrassenElementwiseBundle {
                     .get::<FnStrassenSigmoidMulBf16>(b"strassen_sigmoid_mul_bf16\0")
                     .ok()
                     .map(|s| *s),
+                row_softmax_bf16: lib
+                    .get::<FnStrassenRowSoftmaxBf16>(b"strassen_row_softmax_bf16\0")
+                    .ok()
+                    .map(|s| *s),
             })
         }
     }
@@ -1453,6 +1469,9 @@ pub(crate) struct StrassenCudnnBundle {
     pub(crate) sdpa_available: FnStrassenCudnnAvailable,
     pub(crate) sdpa_prepare: FnStrassenCudnnSdpaPrepare,
     pub(crate) sdpa_bf16: FnStrassenFlashSdpaBf16,
+    pub(crate) sdpa_causal_prepare: Option<FnStrassenCudnnSdpaPrepare>,
+    pub(crate) sdpa_causal_bf16: Option<FnStrassenFlashSdpaBf16>,
+    pub(crate) scratch_generation: Option<FnStrassenCudnnScratchGeneration>,
     pub(crate) conv2d_available: Option<FnStrassenCudnnAvailable>,
     pub(crate) conv2d_prepare: Option<FnStrassenCudnnConv2dPrepare>,
     pub(crate) conv2d_bf16: Option<FnStrassenCudnnConv2dBf16>,
@@ -1475,6 +1494,18 @@ impl StrassenCudnnBundle {
                 sdpa_bf16: *lib
                     .get::<FnStrassenFlashSdpaBf16>(b"strassen_cudnn_sdpa_bf16\0")
                     .ok()?,
+                sdpa_causal_prepare: lib
+                    .get::<FnStrassenCudnnSdpaPrepare>(b"strassen_cudnn_sdpa_causal_prepare\0")
+                    .ok()
+                    .map(|s| *s),
+                sdpa_causal_bf16: lib
+                    .get::<FnStrassenFlashSdpaBf16>(b"strassen_cudnn_sdpa_causal_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                scratch_generation: lib
+                    .get::<FnStrassenCudnnScratchGeneration>(b"strassen_cudnn_scratch_generation\0")
+                    .ok()
+                    .map(|s| *s),
                 conv2d_available: lib
                     .get::<FnStrassenCudnnAvailable>(b"strassen_cudnn_conv2d_available\0")
                     .ok()
@@ -2038,6 +2069,30 @@ impl KernelSidecarBundle {
             .is_some_and(|c| c.conv2d_nhwc_bf16.is_some() && c.conv2d_prepare.is_some())
     }
 
+    /// Whether the loaded sidecar exports `strassen_cudnn_scratch_generation`.
+    #[inline]
+    pub fn has_cudnn_scratch_generation(&self) -> bool {
+        self.cudnn
+            .as_ref()
+            .is_some_and(|c| c.scratch_generation.is_some())
+    }
+
+    /// Whether the loaded sidecar exports cuDNN 9 causal SDPA (`strassen_cudnn_sdpa_causal_bf16`).
+    #[inline]
+    pub fn has_cudnn_sdpa_causal(&self) -> bool {
+        self.cudnn
+            .as_ref()
+            .is_some_and(|c| c.sdpa_causal_bf16.is_some())
+    }
+
+    /// Whether the loaded sidecar exports `strassen_row_softmax_bf16`.
+    #[inline]
+    pub fn has_row_softmax_bf16(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.row_softmax_bf16.is_some())
+    }
+
     /// Borrow the required BF16 elementwise/norm/RoPE/SDPA/Euler function table tied to `&self`.
     pub(crate) fn require_elementwise(&self) -> Result<&StrassenElementwiseBundle> {
         self.elementwise.as_ref().ok_or_else(|| {
@@ -2172,6 +2227,11 @@ mod tests {
         );
         assert_eq!(size_of::<FnStrassenSituBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenSigmoidMulBf16>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenRowSoftmaxBf16>(), size_of::<usize>());
+        assert_eq!(
+            size_of::<FnStrassenCudnnScratchGeneration>(),
+            size_of::<usize>()
+        );
         assert_eq!(size_of::<FnStrassenW4A8Gemm>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenNvfp4Gemm>(), size_of::<usize>());
 
@@ -2198,6 +2258,7 @@ mod tests {
             "STRASSEN_EXPORT int strassen_zero_center_rms_norm_bf16(",
             "STRASSEN_EXPORT int strassen_situ_bf16(",
             "STRASSEN_EXPORT int strassen_sigmoid_mul_bf16(",
+            "STRASSEN_EXPORT int strassen_row_softmax_bf16(",
         ] {
             assert!(
                 ew_src.contains(sym),
@@ -2244,6 +2305,9 @@ mod tests {
 
         let cudnn_src = include_str!("../../csrc/strassen_cudnn.cu");
         for sym in [
+            "uint64_t strassen_cudnn_scratch_generation(",
+            "int strassen_cudnn_sdpa_causal_prepare(",
+            "int strassen_cudnn_sdpa_causal_bf16(",
             "int strassen_cudnn_conv2d_available(",
             "int strassen_cudnn_conv2d_prepare(",
             "int strassen_cudnn_conv2d_nhwc_prepare(",
@@ -2448,6 +2512,9 @@ mod tests {
             assert!(!bundle.has_audio_f32_ew());
             assert!(!bundle.has_zero_center_rms_norm());
             assert!(!bundle.has_situ_ops());
+            assert!(!bundle.has_row_softmax_bf16());
+            assert!(!bundle.has_cudnn_scratch_generation());
+            assert!(!bundle.has_cudnn_sdpa_causal());
             assert!(!bundle.has_int8_convrot());
             assert!(!bundle.has_fp8_gemm());
             assert!(!bundle.has_int8_tma_gemm());

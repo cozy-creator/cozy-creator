@@ -167,6 +167,7 @@ impl Drop for ReplayFreezeGuard {
 #[derive(Debug, Clone)]
 struct GraphEntry {
     geometry_hash: u64,
+    scratch_gen: u64,
     state: GraphState,
     cursor_start: usize,
     cursor_end: usize,
@@ -464,11 +465,11 @@ impl StepGraph {
         }
 
         let slot = (key.block_id, key.phase_id);
-        let geometry_changed = self
-            .entries
-            .get(&slot)
-            .is_some_and(|e| e.geometry_hash != key.geometry_hash);
-        if geometry_changed {
+        let current_scratch_gen = ctx.engine().graph_scratch_generation();
+        let invalidated = self.entries.get(&slot).is_some_and(|e| {
+            e.geometry_hash != key.geometry_hash || e.scratch_gen != current_scratch_gen
+        });
+        if invalidated {
             self.entries.remove(&slot);
             self.stats.invalidations += 1;
         }
@@ -479,10 +480,12 @@ impl StepGraph {
                 let cursor_start = ctx.scratch().cursor();
                 record(ctx)?;
                 let cursor_end = ctx.scratch().cursor();
+                let scratch_gen = ctx.engine().graph_scratch_generation();
                 self.entries.insert(
                     slot,
                     GraphEntry {
                         geometry_hash: key.geometry_hash,
+                        scratch_gen,
                         state: GraphState::WarmedUp,
                         cursor_start,
                         cursor_end,
@@ -503,6 +506,7 @@ impl StepGraph {
                 record(ctx)?;
                 let cursor_end = ctx.scratch().cursor();
                 let (segments, segment_cursors) = guard.finish(cursor_start, cursor_end)?;
+                entry.scratch_gen = ctx.engine().graph_scratch_generation();
                 entry.state = GraphState::Captured;
                 entry.cursor_start = cursor_start;
                 entry.cursor_end = cursor_end;
@@ -647,6 +651,94 @@ mod tests {
         assert_eq!(graph.geometry_of(0, 0), Some(geom_b));
         assert_eq!(graph.stats().invalidations, 1);
         assert_eq!(record_invocations, 3);
+    }
+
+    #[test]
+    fn step_graph_scratch_generation_bump_invalidates_captured_slot() {
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(3, 0, geometry_hash(&[1, 128, 128]));
+
+        let mut runs = 0usize;
+        // Step 0 -> Warmup
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |_| {
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        // Step 1 -> Capture
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |_| {
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Captured
+        );
+        // Step 2 -> Replay
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |_| {
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Replayed
+        );
+        assert_eq!(runs, 2);
+        assert_eq!(graph.stats().invalidations, 0);
+
+        // Simulate cuDNN / Conv2d scratch reallocation bumping the engine scratch generation.
+        ctx.engine().bump_graph_scratch_generation_for_test();
+
+        // Next call MUST invalidate the stale captured slot and re-warm eagerly (not replay!).
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |c| {
+                    assert!(!c.is_capturing());
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        assert_eq!(runs, 3);
+        assert_eq!(graph.stats().invalidations, 1);
+        assert_eq!(graph.state_of(3, 0), Some(GraphState::WarmedUp));
+
+        // Subsequent steps re-capture and replay cleanly at the new generation.
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |c| {
+                    assert!(c.is_capturing());
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Captured
+        );
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |_| {
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Replayed
+        );
+        assert_eq!(runs, 4);
+        assert_eq!(graph.stats().invalidations, 1);
     }
 
     #[test]
