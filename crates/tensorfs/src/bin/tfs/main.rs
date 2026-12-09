@@ -3,6 +3,7 @@
 #![deny(unreachable_pub)]
 
 mod dev;
+mod quantize;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ const VERBS: &[&str] = &[
     "export <ref> <dir> [--safetensors [--decode] | --gguf]",
     "inspect <ref>",
     "verify <ref>",
+    "quantize <ref> [--scheme <s|int8.convrot>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--lane <lane>] (--upload <org/name> | --name local/<name> | --dest <path.cozytensors>) [--max-buffer-mib <n>] [--max-relative-frobenius <f>] [--resume <key>]",
     "ceiling [<path>] [--gpu <n>]              measure what reads from <path>'s volume (and to GPU n) reach",
     "conform endpoint <url> [--write] [--token-env <VAR>]",
     "dev ckpt [--name local/<name>] [--blocks <n>] [--scale <n>] [--plain] [--no-configs]",
@@ -53,16 +55,17 @@ source's weights variant (fp16). The store is --store, else $TENSORFS_HOME, else
 const SWITCHES: &[&str] = &["help", "json", "safetensors", "decode", "gguf", "plain", "no-configs", "write"];
 const VALUED: &[&str] = &[
     "store", "endpoint", "name", "converter", "lane", "source-variant", "blocks", "scale",
-    "token-env", "dir", "gpu",
+    "token-env", "dir", "gpu", "scheme", "component", "include", "exclude", "upload", "dest",
+    "max-buffer-mib", "max-relative-frobenius", "resume",
 ];
 
-struct Args {
-    pos: Vec<String>,
+pub(crate) struct Args {
+    pub(crate) pos: Vec<String>,
     flags: Vec<(String, String)>,
 }
 
 impl Args {
-    fn parse(argv: &[String]) -> std::result::Result<Args, String> {
+    pub(crate) fn parse(argv: &[String]) -> std::result::Result<Args, String> {
         let (mut pos, mut flags) = (Vec::new(), Vec::new());
         let mut it = argv.iter();
         while let Some(token) = it.next() {
@@ -92,15 +95,24 @@ impl Args {
         Ok(Args { pos, flags })
     }
 
-    fn get(&self, name: &str) -> Option<&str> {
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.flags.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    #[cfg_attr(not(feature = "quantize"), allow(dead_code))]
+    pub(crate) fn all(&self, name: &str) -> Vec<&str> {
+        self.flags
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
     }
 
     fn on(&self, name: &str) -> bool {
         self.get(name).is_some()
     }
 
-    fn number(&self, name: &str, default: u64) -> Result<u64> {
+    pub(crate) fn number(&self, name: &str, default: u64) -> Result<u64> {
         match self.get(name) {
             None => Ok(default),
             Some(v) => v
@@ -153,7 +165,7 @@ fn main() -> ExitCode {
     }
 }
 
-type Done = Result<Option<(Json, String)>>;
+pub(crate) type Done = Result<Option<(Json, String)>>;
 
 fn config(args: &Args) -> Result<Config> {
     let mut config = Config::from_env();
@@ -166,7 +178,7 @@ fn config(args: &Args) -> Result<Config> {
     Ok(config)
 }
 
-fn object(o: &ObjectRef) -> Json {
+pub(crate) fn object(o: &ObjectRef) -> Json {
     json!({"sha256": o.sha256, "length": o.length})
 }
 
@@ -256,6 +268,7 @@ async fn run(args: &Args) -> Done {
             Ok(Some((Json::Object(doc), human)))
         }
         ["inspect", reference] => inspect(&open(&client, args, reference).await?),
+        ["quantize", _] => quantize::run(&client, &root, args).await,
         ["verify", reference] => {
             let ck = open(&client, args, reference).await?;
             let report = ck.verify(&Selection::All)?;
