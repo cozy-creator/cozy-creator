@@ -20,8 +20,7 @@ pub struct Binary {
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 
-/// What a wheel's prebuilt catalog holds: every core kind and GGUF struct, three dtypes, for each sm family
-/// (`crates/tensorfs-py/kernels/build.py`).
+/// What a prebuilt AOT catalog holds: every core kind and GGUF struct, three dtypes, for each sm family.
 #[cfg(require_aot)]
 const FAMILIES: [u32; 6] = [80, 86, 89, 90, 100, 120];
 #[cfg(require_aot)]

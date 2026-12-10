@@ -30,7 +30,7 @@ everything = ["cli", "imports", "cpu", "model", "gpu", "gpu-datacenter", "varena
 release = ["everything", "os:macos", "os:windows", "cli-release"]
 
 [cozy-creator]
-unmapped = ["everything", "build:cozy", "build:tensorfs"]
+unmapped = ["everything", "build:cozy"]
 rules = [
   { paths = ["**/*.md", "docs/**", "LICENSE", ".gitignore"], select = [] },
   # The page cozy embeds; web/app imports web/player, which pages.yaml also deploys.
@@ -66,7 +66,7 @@ select = ["os:macos", "os:windows"]
 # the packages' questions, and of the crates that install, load and run them; a crate Engine only depends on
 # (api, platform) is not.
 [[cozy-creator.also]]
-paths = ["crates/engine/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/tensorfs-py/**", "crates/varena/**"]
+paths = ["crates/engine/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/varena/**"]
 select = ["imports", "model", "cpu"]
 
 # Model-execution checks follow the controller paths that describe, bind and dispatch models.
@@ -86,9 +86,8 @@ platform = ["cli", "os:macos", "os:windows", "build:cozy"]
 executor-api = ["cli", "build:cozy"]
 engine = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
 tensorfs = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
-tensorfs-cuda = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:tensorfs"]
+tensorfs-cuda = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
 varena = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
-tensorfs-py = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:tensorfs"]
 
 [cozy-runtime]
 unmapped = ["everything", "build:runtime"]
@@ -215,6 +214,6 @@ web-2d = ["web/**", "e2e/cli/web/**"]
 web-engines = ["web/**", "crates/project-mount/**", "crates/calcifer/src/project/vault*", "e2e/cli/web/**",
   "e2e/cli/install-browser-deps.sh"]
 # Suites judged the same way on an RC push (their jobs: `cpu`, `imports 1/2`).
-cpu = ["crates/engine/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/tensorfs-py/**", "crates/varena*/**",
+cpu = ["crates/engine/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/varena*/**",
   "crates/calcifer/src/local_code*", "crates/calcifer/src/runs/bind.rs", "crates/calcifer/src/toolbox.rs", "e2e/cpu/**"]
-imports = ["crates/engine/src/machine/**", "crates/engine/src/published*", "crates/tensorfs-py/**", "e2e/imports/**"]
+imports = ["crates/engine/src/machine/**", "crates/engine/src/published*", "e2e/imports/**"]

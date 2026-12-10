@@ -19,23 +19,14 @@ fn main() {
             ".".to_owned()
         }
     );
-    println!("cargo:rerun-if-changed=../tensorfs-py/kernels");
     if env::var("TENSORFS_REQUIRE_AOT").is_ok_and(|v| v == "1") {
         assert!(
             catalog.exists(),
-            "CUDA wheels require prebuilt TensorFS kernels; run crates/tensorfs-py/kernels/build.py first"
+            "TENSORFS_REQUIRE_AOT=1 requires a prebuilt TensorFS CUDA kernel catalog"
         );
         println!("cargo:rustc-cfg=require_aot");
     }
     let source = if catalog.exists() {
-        for name in ["kernels.py", "build.py", "abi.py"] {
-            assert_eq!(
-                fs::read(root.join("../tensorfs-py/kernels").join(name)).unwrap(),
-                fs::read(aot_dir.join(format!("source-{name}")))
-                    .expect("AOT source receipt"),
-                "prebuilt TensorFS kernels are stale; rebuild the AOT catalog"
-            );
-        }
         let raw = fs::read_to_string(&catalog).expect("read the prebuilt CUDA kernel catalog");
         if is_legacy {
             raw.replace("\"/kernels/aot/", "\"/../tensorfs/kernels/aot/")

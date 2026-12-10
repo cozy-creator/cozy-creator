@@ -209,10 +209,8 @@ runs:
           echo "NEEDS_ANSWERS=$out/needs-answers$exe" >> "$GITHUB_ENV"
         fi
         if [ -z "$FROM" ]; then
-          creator=.stack runtime=.rt
-          [ "$REPO" != cozy-creator ] || creator=.src
+          runtime=.rt
           [ "$REPO" != cozy-runtime ] || runtime=.src
-          [ -n "$TENSORFS" ] || [ -z "$machine" ] || bash "$BUILD_SH" tensorfs "$creator" "$out" > /dev/null
           [ -n "$RUNTIME" ] || bash "$BUILD_SH" runtime "$runtime" "$out" > /dev/null
         fi
         if [ "$FROM" = native-artifact ] && [ -z "$RUNTIME" ]; then
@@ -229,7 +227,10 @@ runs:
           [ -n "$ENGINE" ] || { ENGINE=$out/cozy$exe; chmod +x "$ENGINE"; echo "Engine: $("$ENGINE" --version)"; }
           args=(--engine "$ENGINE")
         fi
-        [ -z "$machine" ] || args+=(--tensorfs "${TENSORFS:-$(ls "$out"/tensorfs-*.whl)}" --runtime "${RUNTIME:-$(ls "$out"/cozy_runtime-*.whl)}")
+        if [ -n "$machine" ]; then
+          [ -z "$TENSORFS" ] || args+=(--tensorfs "$TENSORFS")
+          args+=(--runtime "${RUNTIME:-$(ls "$out"/cozy_runtime-*.whl)}")
+        fi
         # A packages change is the packages checkout, whatever its selection's build tokens (a `select=cpu` dispatch has none).
         [ "$REPO" != packages ] && [[ " $BUILD " != *" package "* ]] || args+=(--packages .src)
         [ -z "$pod" ] || args+=(--pod-engine "$pod")

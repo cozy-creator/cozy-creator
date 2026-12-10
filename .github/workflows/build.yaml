@@ -11,7 +11,7 @@ name: build
 # advisory checks run daily and on demand in advisories.yaml (scripts/advisories.sh) so upstream advisory drops
 # never eject unrelated PRs from the merge queue.
 # Fast, zero-network Rust unit tests run for api, platform and engine after clippy.
-# The Python type check (scripts/typecheck.sh: mypy --strict per import root) and executor.pyi's freshness.
+# The Python type check (scripts/typecheck.sh: mypy --strict per import root).
 # A queue entry that deletes what a tracker issue or changelog.d entry added names it under `## Removed` (xs-199).
 on:
   pull_request:
@@ -93,7 +93,6 @@ jobs:
       - if: steps.scope.outputs.run == 'true'
         run: scripts/web-routes.sh
       # The type check (mypy --strict, scripts/typecheck.sh): new errors fail, .mypy-baseline.txt holds the known ones.
-      # executor.pyi is generated from executor-api's structs: `pyi.py --check` fails when it is stale.
       - if: steps.scope.outputs.run == 'true'
         uses: astral-sh/setup-uv@v7
         with:
@@ -107,7 +106,7 @@ jobs:
           key: typecheck-${{ runner.os }}-${{ hashFiles('scripts/typecheck-requirements.txt') }}-${{ github.sha }}
           restore-keys: typecheck-${{ runner.os }}-${{ hashFiles('scripts/typecheck-requirements.txt') }}-
       - if: steps.scope.outputs.run == 'true'
-        run: python3 crates/executor-api/scripts/pyi.py --check && scripts/typecheck.sh
+        run: scripts/typecheck.sh
       - if: steps.scope.outputs.run == 'true'
         uses: actions/setup-node@v4
         with:
@@ -141,7 +140,7 @@ jobs:
       - if: steps.scope.outputs.run == 'true'
         run: |
           cd .github/workflows
-          ! grep -nE '^\s*(- )?uses: *[^. ]' cozy-publish.yaml cozy-attestations.yaml cozy-promote.yaml tensorfs-publish.yaml rc-dev.yaml dev-build.yaml \
+          ! grep -nE '^\s*(- )?uses: *[^. ]' cozy-publish.yaml cozy-attestations.yaml cozy-promote.yaml rc-dev.yaml dev-build.yaml \
             | grep -vE '@[0-9a-f]{40} # '
       - if: steps.scope.outputs.run == 'true'
         run: cargo check --workspace --all-targets --locked

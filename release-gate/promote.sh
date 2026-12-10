@@ -3,7 +3,7 @@
 # the one step that hands a passed candidate set to users, the same bytes the gate ran (tracker design ci-v2, pre-release
 # and promotion). Testing is manual: the evidence is the passing release-gate.yml run the release agent dispatched, or the
 # hand gate's dirs with the URL where their result is recorded. verify.sh first; then, each waiting for the last to succeed:
-#   PyPI      TensorFS tensorfs-publish.yaml and the Runtime runtime-publish.yaml prebuilt, with gate_run: the prereleases' files;
+#   PyPI      the Runtime runtime-publish.yaml prebuilt, with gate_run: the prerelease's files;
 #   smoke     e2e cpu: the release cozy locks a gated source package fresh against PyPI's Runtime and runs it from that lock
 #             (hard stop); its committed lock, the RC's, isn't the question;
 #   cozy      cozy-promote.yaml: the v<V> prerelease becomes Latest (`cozy update`, the installer) and Homebrew's;
@@ -165,7 +165,8 @@ go() {
 }
 run() { echo "+ $*"; [ -n "$DRY" ] || "$@"; }
 if want pypi && [ -n "$(field tensorfs_sha256)" ]; then
-  go cozy-creator/cozy-creator tensorfs-publish.yaml --ref "tensorfs-v$(field tensorfs)" -f gate_run="$gate"
+  echo "tensorfs Python wheel promotion is retired (tensorfs-publish.yaml removed): nothing promoted" >&2
+  exit 2
 fi
 if want pypi && [ -n "$(field runtime_sha256)" ]; then
   v=$(field runtime)
