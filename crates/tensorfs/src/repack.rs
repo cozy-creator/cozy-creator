@@ -1,0 +1,1060 @@
+//! Pure-CPU lossless checkpoint repacking into TensorFS's block-scoped 64 MiB aligned slab layout.
+//!
+//! Streams raw plain tensor bytes, encoded tensor parts (zero decoding / zero re-quantization),
+//! and companion assets directly from a source [`Checkpoint`] into fresh `<= 64 MiB` block-scoped
+//! chunks in `dst_store` with zero temporary spool file and bounded memory. Before committing the
+//! new header, independently reads back every tensor part and companion asset from the newly
+//! admitted blobs in `dst_store` and verifies 100% bit-exact SHA-256 parity against the source.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+
+use sha2::{Digest, Sha256};
+
+use crate::format::layout::{self, ALIGN};
+use crate::format::{Body, Component, Header, Location, ObjectRef, Part, Tensor};
+use crate::store::retention::Hold;
+use crate::store::{fail, Checkpoint, Error, Result, Store};
+
+const COPY_BUF_BYTES: usize = 1 << 20;
+const MAX_OPEN_CHUNKS: usize = 64;
+const ZEROS: [u8; ALIGN as usize] = [0; ALIGN as usize];
+
+/// Summary of a completed lossless block-slab checkpoint repack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepackReport {
+    /// Source checkpoint header digest & length.
+    pub source_header: ObjectRef,
+    /// Repacked checkpoint header digest & length.
+    pub header: ObjectRef,
+    /// Number of chunks in the source checkpoint.
+    pub source_chunks: usize,
+    /// Number of chunks in the repacked checkpoint.
+    pub repacked_chunks: usize,
+    /// Total tensors verified bit-exact (per-tensor & per-part SHA-256 parity).
+    pub verified_tensors: usize,
+    /// Total stored parts (plain tensors + encoded parts) verified bit-exact.
+    pub verified_parts: usize,
+    /// Total companion assets verified bit-exact.
+    pub verified_assets: usize,
+    /// Total raw tensor payload bytes streamed.
+    pub tensor_bytes: u64,
+    /// Total repacked chunk bytes on disk (including 4 KiB intra-chunk alignment padding).
+    pub chunk_bytes: u64,
+}
+
+struct SourcePart<'a> {
+    component: &'a str,
+    key: &'a str,
+    loc: Location,
+}
+
+struct DestSlice {
+    dst_offset: u64,
+    part_idx: usize,
+    part_offset: u64,
+    length: u64,
+}
+
+/// Losslessly repack `src` into `dst_store` using TensorFS's block-scoped 64 MiB aligned
+/// chunk layout, verifying bit-exact per-tensor and per-asset SHA-256 parity before
+/// committing the new header into `dst_store`.
+///
+/// Pure CPU, zero GPU, zero decoding or re-quantization.
+pub fn repack_checkpoint(dst_store: &Store, src: &Checkpoint) -> Result<RepackReport> {
+    repack_checkpoint_with_progress(dst_store, src, &|_, _| {})
+}
+
+/// Like [`repack_checkpoint`], reporting `(streamed_bytes, total_tensor_bytes)` as chunks seal.
+pub fn repack_checkpoint_with_progress(
+    dst_store: &Store,
+    src: &Checkpoint,
+    progress: &dyn Fn(u64, u64),
+) -> Result<RepackReport> {
+    let src_header = src.header();
+    // Do NOT hold a retention acquisition fence across the entire repack: `dst_store.admit(None)`
+    // runs `Store::maintain(0)` to evict unheld cache entries under pressure, which would be
+    // blocked by a function-wide fence. Instead, acquire the fence tightly around each
+    // `(admit.finish() / reuse) + hold.extend(...)` critical section so newly admitted/reused
+    // blobs are never raced by GC while cache eviction remains unblocked between slabs.
+    let hold = Hold::new(dst_store, std::iter::empty::<String>())?;
+
+    // 1. Enumerate every stored part in exact header construction order.
+    let mut parts: Vec<SourcePart<'_>> = Vec::new();
+    let mut total_tensors = 0usize;
+    for comp in src_header.components() {
+        for tensor in &comp.tensors {
+            total_tensors += 1;
+            match &tensor.body {
+                Body::Data(loc) => parts.push(SourcePart {
+                    component: comp.name.as_str(),
+                    key: tensor.key.as_str(),
+                    loc: *loc,
+                }),
+                Body::Encoded { parts: enc_parts, .. } => {
+                    for p in enc_parts {
+                        parts.push(SourcePart {
+                            component: comp.name.as_str(),
+                            key: tensor.key.as_str(),
+                            loc: p.at(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let items: Vec<layout::Item<'_>> = parts
+        .iter()
+        .map(|p| layout::Item {
+            component: p.component,
+            key: p.key,
+            length: p.loc.length,
+            standalone: false,
+        })
+        .collect();
+    let plan = layout::plan(&items);
+
+    // 2. Slice each part across its destination chunks in `plan`.
+    let mut chunk_slices: Vec<Vec<DestSlice>> = (0..plan.chunks.len()).map(|_| Vec::new()).collect();
+    let mut total_tensor_bytes = 0u64;
+    for (part_idx, (part, place)) in parts.iter().zip(&plan.places).enumerate() {
+        if part.loc.length == 0 {
+            continue;
+        }
+        total_tensor_bytes = total_tensor_bytes.saturating_add(part.loc.length);
+        let mut chunk_idx = place.chunk as usize;
+        let mut dst_offset = place.offset;
+        let mut part_offset = 0u64;
+        let mut left = place.length;
+        while left > 0 {
+            let room = plan.chunks[chunk_idx] - dst_offset;
+            let take = left.min(room);
+            chunk_slices[chunk_idx].push(DestSlice {
+                dst_offset,
+                part_idx,
+                part_offset,
+                length: take,
+            });
+            left -= take;
+            part_offset += take;
+            chunk_idx += 1;
+            dst_offset = 0;
+        }
+    }
+
+    // 3. Stream raw bytes chunk-by-chunk straight into `dst_store`, computing per-part SHA-256
+    //    digests over the source stream as bytes flow through.
+    let mut src_part_hashers: Vec<Sha256> = (0..parts.len()).map(|_| Sha256::new()).collect();
+    let mut part_hashed_bytes: Vec<u64> = vec![0u64; parts.len()];
+    let mut open_src_chunks: BTreeMap<usize, File> = BTreeMap::new();
+    let mut new_chunks: Vec<ObjectRef> = Vec::with_capacity(plan.chunks.len());
+    let mut buf = vec![0u8; COPY_BUF_BYTES];
+    let mut streamed = 0u64;
+    progress(0, total_tensor_bytes);
+
+    for (chunk_idx, slices) in chunk_slices.iter_mut().enumerate() {
+        slices.sort_by_key(|s| s.dst_offset);
+        let mut admit = dst_store.admit(None)?;
+        let mut end = 0u64;
+        for slice in slices.iter() {
+            let pad = (slice.dst_offset - end) as usize;
+            if pad > 0 {
+                admit
+                    .write_all(&ZEROS[..pad])
+                    .map_err(fail("write", dst_store.root()))?;
+            }
+            debug_assert_eq!(part_hashed_bytes[slice.part_idx], slice.part_offset);
+            stream_location_slice(
+                src,
+                &mut open_src_chunks,
+                &parts[slice.part_idx].loc,
+                slice.part_offset,
+                slice.length,
+                &mut buf,
+                &mut admit,
+                &mut src_part_hashers[slice.part_idx],
+            )?;
+            part_hashed_bytes[slice.part_idx] += slice.length;
+            end = slice.dst_offset + slice.length;
+            streamed += slice.length;
+        }
+        let obj = {
+            let _acquisition = hold.acquire()?;
+            let obj = admit.finish()?;
+            hold.extend([obj.sha256.clone()])?;
+            obj
+        };
+        if obj.length != plan.chunks[chunk_idx] {
+            return Err(Error::Mismatch {
+                expected: ObjectRef {
+                    sha256: obj.sha256.clone(),
+                    length: plan.chunks[chunk_idx],
+                },
+                got: format!("repacked chunk {chunk_idx} length {} bytes", obj.length),
+            });
+        }
+        new_chunks.push(obj);
+        progress(streamed, total_tensor_bytes);
+    }
+    drop(open_src_chunks);
+
+    let expected_part_digests: Vec<[u8; 32]> = src_part_hashers
+        .into_iter()
+        .map(|h| h.finalize().into())
+        .collect();
+
+    // 4. Copy & verify all companion assets into `dst_store`.
+    let mut copied_assets: BTreeSet<String> = BTreeSet::new();
+    let mut verified_assets = 0usize;
+    for (comp_name, asset_name, asset_ref) in src_header.assets() {
+        if copied_assets.insert(asset_ref.sha256.clone()) {
+            copy_asset_verified(dst_store, &hold, src, comp_name, asset_name, asset_ref, &mut buf)?;
+        }
+        verified_assets += 1;
+    }
+
+    // 5. Assemble the repacked `Header` preserving every component, class, config, asset,
+    //    metadata, and tensor order/encoding verbatim.
+    let mut place_iter = plan.places.iter();
+    let new_components: Vec<Component> = src_header
+        .components()
+        .iter()
+        .map(|comp| {
+            let tensors: Vec<Tensor> = comp
+                .tensors
+                .iter()
+                .map(|t| {
+                    let body = match &t.body {
+                        Body::Data(_) => {
+                            let loc = *place_iter.next().expect("one place per plain tensor");
+                            Body::Data(loc)
+                        }
+                        Body::Encoded { encoding, parts: enc_parts } => {
+                            let new_parts: Vec<Part> = enc_parts
+                                .iter()
+                                .map(|p| {
+                                    let loc = *place_iter.next().expect("one place per encoded part");
+                                    Part {
+                                        role: p.role.clone(),
+                                        dtype: p.dtype.clone(),
+                                        shape: p.shape.clone(),
+                                        chunk: loc.chunk,
+                                        offset: loc.offset,
+                                        length: loc.length,
+                                    }
+                                })
+                                .collect();
+                            Body::Encoded {
+                                encoding: encoding.clone(),
+                                parts: new_parts,
+                            }
+                        }
+                    };
+                    Tensor {
+                        key: t.key.clone(),
+                        dtype: t.dtype.clone(),
+                        shape: t.shape.clone(),
+                        body,
+                    }
+                })
+                .collect();
+            Component {
+                name: comp.name.clone(),
+                class: comp.class.clone(),
+                config: comp.config.clone(),
+                tensors,
+                assets: comp.assets.clone(),
+                config_file: comp.config_file.clone(),
+            }
+        })
+        .collect();
+
+    let new_header = Header::new(
+        new_chunks,
+        src_header.pipeline().cloned(),
+        new_components,
+        src_header.metadata.clone(),
+    )?;
+
+    // 6. Pre-commit independent bit-exact SHA-256 verification: read back every tensor part
+    //    from the newly admitted blobs in `dst_store` and assert bit-exact parity against
+    //    the source stream digests before writing or registering the new header.
+    verify_repacked_before_commit(dst_store, &new_header, &expected_part_digests, &mut buf)?;
+
+    // 7. Commit the verified header into `dst_store` and record its retention closure.
+    let header_cbor = new_header.to_cbor()?;
+    let mut header_admit = dst_store.admit(None)?;
+    header_admit
+        .write_all(&header_cbor)
+        .map_err(fail("write", dst_store.root()))?;
+    let header_ref = {
+        let _acquisition = hold.acquire()?;
+        let header_ref = header_admit.finish()?;
+        hold.extend([header_ref.sha256.clone()])?;
+        header_ref
+    };
+    dst_store.used(
+        &header_ref.sha256,
+        std::iter::once(&header_ref).chain(new_header.objects()),
+    )?;
+
+    let chunk_bytes: u64 = new_header.chunks.iter().map(|c| c.length).sum();
+    Ok(RepackReport {
+        source_header: src.id().clone(),
+        header: header_ref,
+        source_chunks: src_header.chunks.len(),
+        repacked_chunks: new_header.chunks.len(),
+        verified_tensors: total_tensors,
+        verified_parts: parts.len(),
+        verified_assets,
+        tensor_bytes: total_tensor_bytes,
+        chunk_bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_location_slice(
+    src: &Checkpoint,
+    open_chunks: &mut BTreeMap<usize, File>,
+    loc: &Location,
+    mut skip: u64,
+    mut take: u64,
+    buf: &mut [u8],
+    dst: &mut dyn Write,
+    hasher: &mut Sha256,
+) -> Result<()> {
+    let header = src.header();
+    for span in header.spans(loc) {
+        if take == 0 {
+            break;
+        }
+        if skip >= span.length {
+            skip -= span.length;
+            continue;
+        }
+        let start = span.start + skip;
+        let want = take.min(span.length - skip);
+        skip = 0;
+
+        if open_chunks.len() >= MAX_OPEN_CHUNKS && !open_chunks.contains_key(&span.chunk) {
+            open_chunks.clear();
+        }
+        if let std::collections::btree_map::Entry::Vacant(entry) = open_chunks.entry(span.chunk) {
+            entry.insert(src.chunk(span.chunk)?);
+        }
+        let file = open_chunks.get_mut(&span.chunk).expect("chunk opened");
+        let chunk_path = src.chunk_path(span.chunk);
+        file.seek(SeekFrom::Start(start))
+            .map_err(fail("seek", &chunk_path))?;
+
+        let mut left = want;
+        while left > 0 {
+            let step = left.min(buf.len() as u64) as usize;
+            let n = read_retry(file, &mut buf[..step]).map_err(fail("read", &chunk_path))?;
+            if n == 0 {
+                return Err(Error::Mismatch {
+                    expected: header.chunks[span.chunk].clone(),
+                    got: format!("unexpected EOF reading chunk {}", span.chunk),
+                });
+            }
+            let chunk_bytes = &buf[..n];
+            dst.write_all(chunk_bytes)
+                .map_err(fail("write", &chunk_path))?;
+            hasher.update(chunk_bytes);
+            left -= n as u64;
+        }
+        take -= want;
+    }
+    if take != 0 {
+        return Err(Error::Io {
+            op: "read",
+            path: PathBuf::from("repack source"),
+            source: io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("short read: {take} bytes remaining"),
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn copy_asset_verified(
+    dst_store: &Store,
+    hold: &Hold,
+    src: &Checkpoint,
+    component: &str,
+    asset_name: &str,
+    asset_ref: &ObjectRef,
+    buf: &mut [u8],
+) -> Result<()> {
+    // Pin an already-present asset atomically under the acquisition fence before dropping the
+    // fence so `dst_store.admit(None)` below can run `maintain(0)` freely if admission is needed.
+    let need_admit = {
+        let _acquisition = hold.acquire()?;
+        if dst_store.reuse(asset_ref)? {
+            hold.extend([asset_ref.sha256.clone()])?;
+            false
+        } else {
+            true
+        }
+    };
+    // Always stream and verify source asset bytes against `asset_ref` (and admit into `dst_store` if absent).
+    let mut src_file = src.object(asset_ref)?;
+    let mut admit = if need_admit {
+        Some(dst_store.admit(None)?)
+    } else {
+        None
+    };
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let n = read_retry(&mut src_file, buf)
+            .map_err(fail("read", format!("{component}/{asset_name}")))?;
+        if n == 0 {
+            break;
+        }
+        let slice = &buf[..n];
+        hasher.update(slice);
+        if let Some(a) = admit.as_mut() {
+            a.write_all(slice)
+                .map_err(fail("write", dst_store.root()))?;
+        }
+        total += n as u64;
+    }
+    let src_hex = hex_digest(&hasher.finalize());
+    if total != asset_ref.length || src_hex != asset_ref.sha256 {
+        return Err(Error::Mismatch {
+            expected: asset_ref.clone(),
+            got: format!("source asset {component}/{asset_name}: {src_hex} ({total} bytes)"),
+        });
+    }
+    if let Some(a) = admit {
+        let _acquisition = hold.acquire()?;
+        let got = a.finish()?;
+        if got != *asset_ref {
+            return Err(Error::Mismatch {
+                expected: asset_ref.clone(),
+                got: format!(
+                    "admitted asset {component}/{asset_name}: {} ({} bytes)",
+                    got.sha256, got.length
+                ),
+            });
+        }
+        hold.extend([asset_ref.sha256.clone()])?;
+    }
+    Ok(())
+}
+
+fn verify_repacked_before_commit(
+    dst_store: &Store,
+    new_header: &Header,
+    expected_part_digests: &[[u8; 32]],
+    buf: &mut [u8],
+) -> Result<()> {
+    let mut open_dst_chunks: BTreeMap<usize, File> = BTreeMap::new();
+    let mut part_idx = 0usize;
+
+    for comp in new_header.components() {
+        for tensor in &comp.tensors {
+            for (role, loc) in tensor.locations() {
+                let mut hasher = Sha256::new();
+                for span in new_header.spans(&loc) {
+                    if open_dst_chunks.len() >= MAX_OPEN_CHUNKS
+                        && !open_dst_chunks.contains_key(&span.chunk)
+                    {
+                        open_dst_chunks.clear();
+                    }
+                    let chunk_ref = &new_header.chunks[span.chunk];
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        open_dst_chunks.entry(span.chunk)
+                    {
+                        entry.insert(dst_store.file(chunk_ref)?);
+                    }
+                    let file = open_dst_chunks.get_mut(&span.chunk).expect("chunk opened");
+                    let path = dst_store.object_path(&chunk_ref.sha256);
+                    file.seek(SeekFrom::Start(span.start))
+                        .map_err(fail("seek", &path))?;
+                    let mut left = span.length;
+                    while left > 0 {
+                        let step = left.min(buf.len() as u64) as usize;
+                        let n = read_retry(file, &mut buf[..step]).map_err(fail("read", &path))?;
+                        if n == 0 {
+                            return Err(Error::Mismatch {
+                                expected: chunk_ref.clone(),
+                                got: format!(
+                                    "unexpected EOF verifying {}/{}{}",
+                                    comp.name,
+                                    tensor.key,
+                                    if role.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" part {role}")
+                                    }
+                                ),
+                            });
+                        }
+                        hasher.update(&buf[..n]);
+                        left -= n as u64;
+                    }
+                }
+                let actual: [u8; 32] = hasher.finalize().into();
+                let expected = expected_part_digests[part_idx];
+                if actual != expected {
+                    return Err(Error::Mismatch {
+                        expected: ObjectRef {
+                            sha256: hex_digest(&expected),
+                            length: loc.length,
+                        },
+                        got: format!(
+                            "repack parity mismatch for {}/{}{}: got {}",
+                            comp.name,
+                            tensor.key,
+                            if role.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" part {role}")
+                            },
+                            hex_digest(&actual)
+                        ),
+                    });
+                }
+                part_idx += 1;
+            }
+        }
+    }
+    drop(open_dst_chunks);
+
+    // Independently verify every unique companion asset in `dst_store`.
+    let mut verified_asset_shas: BTreeSet<String> = BTreeSet::new();
+    for (comp_name, asset_name, asset_ref) in new_header.assets() {
+        if !verified_asset_shas.insert(asset_ref.sha256.clone()) {
+            continue;
+        }
+        let mut file = dst_store.file(asset_ref)?;
+        let path = dst_store.object_path(&asset_ref.sha256);
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        loop {
+            let n = read_retry(&mut file, buf).map_err(fail("read", &path))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total += n as u64;
+        }
+        let actual_hex = hex_digest(&hasher.finalize());
+        if total != asset_ref.length || actual_hex != asset_ref.sha256 {
+            return Err(Error::Mismatch {
+                expected: asset_ref.clone(),
+                got: format!(
+                    "repack asset parity mismatch for {comp_name}/{asset_name}: {actual_hex} ({total} bytes)"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_retry(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match file.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            res => return res,
+        }
+    }
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::layout::{block_of, ALIGN, PACK};
+    use crate::format::{ClassRef, Config, Dtype, Encoding, Pipeline, Value};
+
+    fn pattern_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        for chunk in out.chunks_mut(8) {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let v = s.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&v[..n]);
+        }
+        out
+    }
+
+    /// Build a realistic OLD-layout checkpoint directly:
+    /// - Cross-block packed chunk (mixing `blocks.0` small tensors with `blocks.1` small tensors,
+    ///   as the old `BLOCK_CLOSE = 16 MiB` rule did!)
+    /// - `>= 16 MiB` tensors split out into standalone chunks (as the old `STANDALONE = 16 MiB` rule did!)
+    /// - Encoded multi-part `int8.convrot` tensor (`weight` + `scale`)
+    /// - Shared/non-block tensors (`img_in.weight`, `norm_out.weight`)
+    /// - Companion assets (`tokenizer.json`, `vocab.json`)
+    fn build_legacy_layout_checkpoint(store: &Store) -> (Checkpoint, BTreeMap<String, Vec<u8>>) {
+        let mib = 1usize << 20;
+        let mut expected_raw: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+        // Shared prefix tensor (small)
+        let img_in = pattern_bytes(1, 8192);
+        // Block 0: two >= 16 MiB tensors (split out standalone in legacy layout!) + one small norm + one encoded int8.convrot
+        let b0_qkv = pattern_bytes(2, 20 * mib);
+        let b0_mlp = pattern_bytes(3, 18 * mib);
+        let b0_norm = pattern_bytes(4, 4096);
+        let b0_enc_w = pattern_bytes(5, 256 * 256); // i8 [256, 256]
+        let b0_enc_s = pattern_bytes(6, 256 * 4); // f32 [256]
+        // Block 1: one small norm + one >= 16 MiB tensor + one nested ff.net.0 tensor
+        let b1_norm = pattern_bytes(7, 4096);
+        let b1_qkv = pattern_bytes(8, 17 * mib);
+        let b1_ff = pattern_bytes(9, 12 * mib);
+        // Shared suffix tensors
+        let norm_out = pattern_bytes(10, 4096);
+        let proj_out = pattern_bytes(11, 16_384);
+
+        expected_raw.insert("img_in.weight".into(), img_in.clone());
+        expected_raw.insert("blocks.0.attn.qkv.weight".into(), b0_qkv.clone());
+        expected_raw.insert("blocks.0.mlp.fc1.weight".into(), b0_mlp.clone());
+        expected_raw.insert("blocks.0.norm1.weight".into(), b0_norm.clone());
+        expected_raw.insert("blocks.0.attn.out.weight#weight".into(), b0_enc_w.clone());
+        expected_raw.insert("blocks.0.attn.out.weight#scale".into(), b0_enc_s.clone());
+        expected_raw.insert("blocks.1.norm1.weight".into(), b1_norm.clone());
+        expected_raw.insert("blocks.1.attn.qkv.weight".into(), b1_qkv.clone());
+        expected_raw.insert("blocks.1.ff.net.0.proj.weight".into(), b1_ff.clone());
+        expected_raw.insert("norm_out.weight".into(), norm_out.clone());
+        expected_raw.insert("proj_out.weight".into(), proj_out.clone());
+
+        // Legacy chunk 0: mixes img_in, b0_norm, b0_enc_w, b0_enc_s, b1_norm, b1_ff, norm_out, proj_out
+        // (exact behavior of legacy layout with BLOCK_CLOSE = 16 MiB and STANDALONE = 16 MiB!).
+        let mut c0 = Vec::new();
+        let push_aligned = |buf: &mut Vec<u8>, data: &[u8]| -> u64 {
+            let rem = buf.len() % (ALIGN as usize);
+            if rem != 0 {
+                buf.resize(buf.len() + (ALIGN as usize - rem), 0);
+            }
+            let off = buf.len() as u64;
+            buf.extend_from_slice(data);
+            off
+        };
+        let off_img_in = push_aligned(&mut c0, &img_in);
+        let off_b0_norm = push_aligned(&mut c0, &b0_norm);
+        let off_b0_enc_w = push_aligned(&mut c0, &b0_enc_w);
+        let off_b0_enc_s = push_aligned(&mut c0, &b0_enc_s);
+        let off_b1_norm = push_aligned(&mut c0, &b1_norm);
+        let off_b1_ff = push_aligned(&mut c0, &b1_ff);
+        let off_norm_out = push_aligned(&mut c0, &norm_out);
+        let off_proj_out = push_aligned(&mut c0, &proj_out);
+
+        let obj_c0 = store.put_bytes(&c0).unwrap();
+        // Legacy standalone chunks for >= 16 MiB tensors:
+        let obj_c1 = store.put_bytes(&b0_qkv).unwrap();
+        let obj_c2 = store.put_bytes(&b0_mlp).unwrap();
+        let obj_c3 = store.put_bytes(&b1_qkv).unwrap();
+
+        let tok_bytes = br#"{"version":"1.0","model":"test"}"#;
+        let vocab_bytes = br#"{"hello":1,"world":2}"#;
+        let asset_tok = store.put_bytes(tok_bytes).unwrap();
+        let asset_vocab = store.put_bytes(vocab_bytes).unwrap();
+
+        let mut enc_params = BTreeMap::new();
+        enc_params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
+        enc_params.insert("rotation_size".into(), Value::Int(256));
+        let encoding = Encoding {
+            scheme: "int8.convrot".into(),
+            params: enc_params,
+        };
+
+        let tensors = vec![
+            Tensor {
+                key: "img_in.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![(img_in.len() / 2) as u64],
+                body: Body::Data(Location { chunk: 0, offset: off_img_in, length: img_in.len() as u64 }),
+            },
+            Tensor {
+                key: "blocks.0.attn.qkv.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![(b0_qkv.len() / 2) as u64],
+                body: Body::Data(Location { chunk: 1, offset: 0, length: b0_qkv.len() as u64 }),
+            },
+            Tensor {
+                key: "blocks.0.mlp.fc1.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![(b0_mlp.len() / 2) as u64],
+                body: Body::Data(Location { chunk: 2, offset: 0, length: b0_mlp.len() as u64 }),
+            },
+            Tensor {
+                key: "blocks.0.norm1.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![(b0_norm.len() / 2) as u64],
+                body: Body::Data(Location { chunk: 0, offset: off_b0_norm, length: b0_norm.len() as u64 }),
+            },
+            Tensor {
+                key: "blocks.0.attn.out.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![256, 256],
+                body: Body::Encoded {
+                    encoding,
+                    parts: vec![
+                        Part {
+                            role: "weight".into(),
+                            dtype: Dtype::I8,
+                            shape: vec![256, 256],
+                            chunk: 0,
+                            offset: off_b0_enc_w,
+                            length: b0_enc_w.len() as u64,
+                        },
+                        Part {
+                            role: "scale".into(),
+                            dtype: Dtype::F32,
+                            shape: vec![256],
+                            chunk: 0,
+                            offset: off_b0_enc_s,
+                            length: b0_enc_s.len() as u64,
+                        },
+                    ],
+                },
+            },
+            Tensor {
+                key: "blocks.1.norm1.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![(b1_norm.len() / 2) as u64],
+                body: Body::Data(Location { chunk: 0, offset: off_b1_norm, length: b1_norm.len() as u64 }),
+            },
+            Tensor {
+                key: "blocks.1.attn.qkv.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![(b1_qkv.len() / 2) as u64],
+                body: Body::Data(Location { chunk: 3, offset: 0, length: b1_qkv.len() as u64 }),
+            },
+            Tensor {
+                key: "blocks.1.ff.net.0.proj.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![(b1_ff.len() / 2) as u64],
+                body: Body::Data(Location { chunk: 0, offset: off_b1_ff, length: b1_ff.len() as u64 }),
+            },
+            Tensor {
+                key: "norm_out.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![(norm_out.len() / 2) as u64],
+                body: Body::Data(Location { chunk: 0, offset: off_norm_out, length: norm_out.len() as u64 }),
+            },
+            Tensor {
+                key: "proj_out.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![(proj_out.len() / 2) as u64],
+                body: Body::Data(Location { chunk: 0, offset: off_proj_out, length: proj_out.len() as u64 }),
+            },
+        ];
+
+        let mut assets = BTreeMap::new();
+        assets.insert("tokenizer.json".into(), asset_tok);
+        assets.insert("nested/vocab.json".into(), asset_vocab);
+
+        let mut config = Config::new();
+        config.insert("num_layers".into(), serde_json::json!(2));
+
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("diffusers", "0.35.0", "TestTransformer"),
+            config,
+            tensors,
+            assets,
+            config_file: None,
+        };
+        let mut metadata = BTreeMap::new();
+        metadata.insert("source".into(), Value::Str("legacy-test".into()));
+
+        let header = Header::new(
+            vec![obj_c0, obj_c1, obj_c2, obj_c3],
+            Some(Pipeline {
+                class: ClassRef::new("diffusers", "0.35.0", "TestPipeline"),
+                config: Config::new(),
+            }),
+            vec![comp],
+            metadata,
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        (store.checkpoint(&header_ref).unwrap(), expected_raw)
+    }
+
+    #[test]
+    fn repack_old_layout_to_block_slabs_preserves_bit_exact_parity_and_eliminates_cross_block_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (legacy_ck, expected_raw) = build_legacy_layout_checkpoint(&store);
+
+        // Sanity-check legacy checkpoint has cross-block chunk 0 and standalone >= 16 MiB chunks.
+        assert_eq!(legacy_ck.header().chunks.len(), 4);
+
+        let report = repack_checkpoint(&store, &legacy_ck).expect("repack must succeed");
+        assert_eq!(report.source_header, *legacy_ck.id());
+        assert_eq!(report.source_chunks, 4);
+        assert_eq!(report.verified_tensors, 10);
+        assert_eq!(report.verified_parts, 11);
+        assert_eq!(report.verified_assets, 2);
+
+        let repacked_ck = store.checkpoint(&report.header).unwrap();
+        let rh = repacked_ck.header();
+
+        // Expected chunks under block-scoped 64 MiB slabs:
+        // - Chunk 0: shared prefix (`img_in.weight`)
+        // - Chunk 1: `blocks.0` (20 + 18 MiB + 4 KiB + 64 KiB + 1 KiB < 64 MiB -> ONE slab!)
+        // - Chunk 2: `blocks.1` (4 KiB + 17 MiB + 12 MiB < 64 MiB -> ONE slab!)
+        // - Chunk 3: shared suffix (`norm_out.weight` + `proj_out.weight`)
+        assert_eq!(rh.chunks.len(), 4);
+        for (i, c) in rh.chunks.iter().enumerate() {
+            assert!(c.length <= PACK, "chunk {i} exceeds 64 MiB: {}", c.length);
+        }
+
+        // Assert ZERO cross-block chunks and ZERO >= 16 MiB split-outs inside any block.
+        let mut chunk_scopes: BTreeMap<usize, BTreeSet<(&str, &str)>> = BTreeMap::new();
+        let mut block_chunks: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        for (comp_name, tensor) in rh.tensors() {
+            let blk = block_of(&tensor.key);
+            for (_, loc) in tensor.locations() {
+                assert_eq!(loc.offset % ALIGN, 0, "part offset must be 4 KiB aligned");
+                for span in rh.spans(&loc) {
+                    chunk_scopes
+                        .entry(span.chunk)
+                        .or_default()
+                        .insert((comp_name, blk));
+                    if !blk.is_empty() {
+                        block_chunks.entry(blk).or_default().insert(span.chunk);
+                    }
+                }
+            }
+        }
+        for (chunk_idx, scopes) in &chunk_scopes {
+            assert_eq!(
+                scopes.len(),
+                1,
+                "repacked chunk {chunk_idx} mixes multiple block scopes: {scopes:?}"
+            );
+        }
+        // Every < 64 MiB block (even with multiple >= 16 MiB tensors!) lives in ONE slab!
+        assert_eq!(block_chunks["blocks.0"].len(), 1);
+        assert_eq!(block_chunks["blocks.1"].len(), 1);
+
+        // Both old-layout and repacked checkpoints must read identically for every tensor & asset.
+        for (comp_name, tensor) in legacy_ck.header().tensors() {
+            // Raw stored bytes per part
+            let legacy_locs = tensor.locations();
+            let repacked_tensor = repacked_ck.tensor(comp_name, &tensor.key).unwrap();
+            let repacked_locs = repacked_tensor.locations();
+            assert_eq!(legacy_locs.len(), repacked_locs.len());
+            for ((role_l, loc_l), (role_r, loc_r)) in legacy_locs.iter().zip(&repacked_locs) {
+                assert_eq!(role_l, role_r);
+                assert_eq!(loc_l.length, loc_r.length);
+                let mut raw_l = vec![0u8; loc_l.length as usize];
+                let mut raw_r = vec![0u8; loc_r.length as usize];
+                legacy_ck.bytes_into(loc_l, &mut raw_l).unwrap();
+                repacked_ck.bytes_into(loc_r, &mut raw_r).unwrap();
+                assert_eq!(raw_l, raw_r, "raw byte mismatch for {comp_name}/{}/{}", tensor.key, role_l);
+                let map_key = if role_l.is_empty() {
+                    tensor.key.clone()
+                } else {
+                    format!("{}#{}", tensor.key, role_l)
+                };
+                assert_eq!(raw_r, expected_raw[&map_key]);
+            }
+            // Logical decoded bytes via `Checkpoint::read`
+            assert_eq!(
+                legacy_ck.read(comp_name, &tensor.key).unwrap(),
+                repacked_ck.read(comp_name, &tensor.key).unwrap(),
+                "decoded read mismatch for {comp_name}/{}",
+                tensor.key
+            );
+        }
+
+        // Assets & metadata & pipeline preserved identically.
+        assert_eq!(repacked_ck.pipeline(), legacy_ck.pipeline());
+        assert_eq!(repacked_ck.header().metadata, legacy_ck.header().metadata);
+        for (comp_name, asset_name, _) in legacy_ck.header().assets() {
+            assert_eq!(
+                legacy_ck.asset(comp_name, asset_name).unwrap(),
+                repacked_ck.asset(comp_name, asset_name).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn repack_handles_block_exceeding_64mib_across_contiguous_slabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mib = 1usize << 20;
+
+        // Write a > 64 MiB block (36 + 36 = 72 MiB) via Writer, then repack into another store.
+        let t0 = pattern_bytes(100, 36 * mib);
+        let t1 = pattern_bytes(101, 36 * mib);
+        let t2 = pattern_bytes(102, 8192);
+        let mut w = store.writer(None, None).unwrap();
+        {
+            let mut c = w
+                .component("dit", ClassRef::default(), Config::new(), None)
+                .unwrap();
+            c.put(
+                "blocks.0.a.weight",
+                &Dtype::U8,
+                &[t0.len() as u64],
+                crate::writer::Data::Plain(crate::writer::Source::Read(&mut &t0[..])),
+            )
+            .unwrap();
+            c.put(
+                "blocks.0.b.weight",
+                &Dtype::U8,
+                &[t1.len() as u64],
+                crate::writer::Data::Plain(crate::writer::Source::Read(&mut &t1[..])),
+            )
+            .unwrap();
+            c.put(
+                "blocks.1.norm.weight",
+                &Dtype::U8,
+                &[t2.len() as u64],
+                crate::writer::Data::Plain(crate::writer::Source::Read(&mut &t2[..])),
+            )
+            .unwrap();
+        }
+        let orig_id = w.commit().unwrap();
+        let orig_ck = store.checkpoint(&orig_id).unwrap();
+        // Verify Writer itself already laid out 64 MiB + 8 MiB for blocks.0, and 8 KiB for blocks.1!
+        assert_eq!(orig_ck.header().chunks.len(), 3);
+        assert_eq!(orig_ck.header().chunks[0].length, 64 * mib as u64);
+        assert_eq!(orig_ck.header().chunks[1].length, 8 * mib as u64);
+        assert_eq!(orig_ck.header().chunks[2].length, 8192);
+        assert_eq!(orig_ck.read("dit", "blocks.0.a.weight").unwrap(), t0);
+        assert_eq!(orig_ck.read("dit", "blocks.0.b.weight").unwrap(), t1);
+        assert_eq!(orig_ck.read("dit", "blocks.1.norm.weight").unwrap(), t2);
+
+        // Repack into a completely fresh second store and verify identical header & bytes.
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst_store = Store::open(dst_dir.path()).unwrap();
+        let report = repack_checkpoint(&dst_store, &orig_ck).unwrap();
+        assert_eq!(report.repacked_chunks, 3);
+        assert_eq!(report.header, orig_id);
+        let dst_ck = dst_store.checkpoint(&report.header).unwrap();
+        assert_eq!(dst_ck.read("dit", "blocks.0.a.weight").unwrap(), t0);
+        assert_eq!(dst_ck.read("dit", "blocks.0.b.weight").unwrap(), t1);
+        assert_eq!(dst_ck.read("dit", "blocks.1.norm.weight").unwrap(), t2);
+    }
+
+    #[test]
+    fn repack_does_not_hold_retention_fence_across_slabs_allowing_gc_eviction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_store = Store::open(src_dir.path()).unwrap();
+        let (legacy_ck, _) = build_legacy_layout_checkpoint(&src_store);
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst_store = Store::open(dst_dir.path()).unwrap();
+
+        // Seed `dst_store` with an unheld stale object and trigger an expired sweep stamp so
+        // `maintain(0)` has work to do if the retention fence is NOT held across repack.
+        let stale = dst_store.put_bytes(b"unheld-stale-blob-to-evict").unwrap();
+        assert!(dst_store.holds(&stale));
+
+        let gc_acquired_mid_repack = AtomicUsize::new(0);
+        let progress = |done: u64, _total: u64| {
+            // Between slabs, no retention acquisition fence may be held by `repack`, so
+            // `collect_fence` / `maintain(0)` must succeed immediately without deadlocking or
+            // being held off, while newly admitted chunks stay protected by `hold`.
+            if done > 0 {
+                // Verify GC can run (exclusive collect lock is unblocked!) mid-repack:
+                let _ = dst_store.maintain(0).unwrap();
+                if crate::store::retention::try_collect(&dst_store)
+                    .unwrap()
+                    .is_some()
+                {
+                    gc_acquired_mid_repack.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        };
+
+        let report =
+            repack_checkpoint_with_progress(&dst_store, &legacy_ck, &progress).expect("repack must succeed");
+        assert!(
+            gc_acquired_mid_repack.load(Ordering::Relaxed) >= 1,
+            "GC collect fence must be acquirable between slabs during repack (not blocked by a function-wide retention fence)"
+        );
+
+        // Verify the repacked checkpoint committed cleanly and reads all tensors bit-identically.
+        let repacked_ck = dst_store.checkpoint(&report.header).unwrap();
+        assert_eq!(report.verified_tensors, 10);
+        assert_eq!(report.verified_assets, 2);
+        for (comp_name, tensor) in legacy_ck.header().tensors() {
+            assert_eq!(
+                legacy_ck.read(comp_name, &tensor.key).unwrap(),
+                repacked_ck.read(comp_name, &tensor.key).unwrap(),
+            );
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn client_open_and_repack_reads_old_and_repacked_checkpoints_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (legacy_ck, _) = build_legacy_layout_checkpoint(&store);
+        let legacy_ref = format!("sha256:{}", legacy_ck.id().sha256);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut cfg = crate::Config::from_env();
+            cfg.cache_dir = dir.path().to_path_buf();
+            let client = crate::Client::new(cfg).unwrap();
+
+            let opened_legacy = client
+                .open(&legacy_ref, &crate::Open::default())
+                .await
+                .unwrap();
+            let (opened_repacked, report) = client.repack(&opened_legacy, None).await.unwrap();
+            assert_eq!(report.verified_tensors, 10);
+            assert_eq!(report.verified_parts, 11);
+            assert_eq!(report.verified_assets, 2);
+
+            let published_ref: crate::Ref = "local/repacked-test".parse().unwrap();
+            let _commit = client
+                .publish_checkpoint(&published_ref, &report.header, "bf16")
+                .await
+                .unwrap();
+            let reopened = client
+                .open("local/repacked-test", &crate::Open::default())
+                .await
+                .unwrap();
+            assert_eq!(reopened.id(), opened_repacked.id());
+
+            for comp in opened_legacy.components() {
+                let repacked_comp = reopened.component(comp.name()).unwrap();
+                for tensor in comp.tensors() {
+                    let a_raw = comp.read(&tensor.key).unwrap();
+                    let b_raw = repacked_comp.read(&tensor.key).unwrap();
+                    assert_eq!(
+                        a_raw, b_raw,
+                        "Client::open raw read mismatch between legacy and repacked for {}/{}",
+                        comp.name(),
+                        tensor.key
+                    );
+                    let a_dec = comp.read_decoded(&tensor.key).unwrap();
+                    let b_dec = repacked_comp.read_decoded(&tensor.key).unwrap();
+                    assert_eq!(
+                        a_dec, b_dec,
+                        "Client::open decoded read mismatch between legacy and repacked for {}/{}",
+                        comp.name(),
+                        tensor.key
+                    );
+                }
+            }
+        });
+    }
+}

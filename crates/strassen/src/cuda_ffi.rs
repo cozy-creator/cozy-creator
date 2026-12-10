@@ -7197,6 +7197,112 @@ pub mod varena_bridge {
             Ok(Some(pin))
         }
 
+        /// Fill a `varena::Fill` by streaming contiguous windows directly from a producer callback
+        /// (e.g. `DirectChunkPlan::fill_window` reading TensorFS chunk files via `pread`) through
+        /// the reusable bounded pinned staging buffer (`PAGEABLE_STAGING_BYTES`, 32 MiB) into GPU
+        /// VRAM via `cuMemcpyHtoDAsync`, avoiding any duplicate full-region host-RAM copy.
+        pub fn fill_from_windowed_reader<F>(
+            &self,
+            fill: varena::Fill,
+            region_len: usize,
+            mut fill_window: F,
+        ) -> varena::Result<Option<varena::Pin>>
+        where
+            F: FnMut(usize, &mut [u8]) -> std::result::Result<(), String>,
+        {
+            let copy_len = fill.len().min(region_len);
+            if copy_len == 0 {
+                let pin = commit_completed(fill)?;
+                return Ok(Some(pin));
+            }
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut staging_guard = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: Primary context pushed/popped; staging buffer is synchronized on
+            // `self.copy_stream` before reuse or `commit_completed`.
+            unsafe {
+                let _ctx = self
+                    .driver
+                    .ctx_push_current(self.context)
+                    .map_err(|e| varena::Error::Source {
+                        status: -1,
+                        detail: e.to_string(),
+                        bytes: copy_len as u64,
+                    })?;
+                if let Some(staging) = staging_guard.as_mut() {
+                    let chunk_cap = staging.len();
+                    let mut offset = 0usize;
+                    while offset < copy_len {
+                        let n = (copy_len - offset).min(chunk_cap);
+                        fill_window(offset, &mut staging.as_mut_slice()[..n]).map_err(|detail| {
+                            varena::Error::Source {
+                                status: -1,
+                                detail,
+                                bytes: n as u64,
+                            }
+                        })?;
+                        self.driver
+                            .memcpy_htod_async(
+                                fill.ptr() + offset as u64,
+                                staging.as_ptr().cast(),
+                                n,
+                                self.copy_stream,
+                            )
+                            .map_err(|e| varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: n as u64,
+                            })?;
+                        self.driver
+                            .stream_synchronize(self.copy_stream)
+                            .map_err(|e| varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: n as u64,
+                            })?;
+                        offset += n;
+                    }
+                } else {
+                    const FALLBACK_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+                    let mut bounce = vec![0u8; copy_len.min(FALLBACK_WINDOW_BYTES)];
+                    let mut offset = 0usize;
+                    while offset < copy_len {
+                        let n = (copy_len - offset).min(bounce.len());
+                        fill_window(offset, &mut bounce[..n]).map_err(|detail| {
+                            varena::Error::Source {
+                                status: -1,
+                                detail,
+                                bytes: n as u64,
+                            }
+                        })?;
+                        self.driver
+                            .memcpy_htod_async(
+                                fill.ptr() + offset as u64,
+                                bounce.as_ptr().cast(),
+                                n,
+                                self.copy_stream,
+                            )
+                            .map_err(|e| varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: n as u64,
+                            })?;
+                        self.driver
+                            .stream_synchronize(self.copy_stream)
+                            .map_err(|e| varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: n as u64,
+                            })?;
+                        offset += n;
+                    }
+                }
+            }
+            self.h2d_bytes_moved
+                .fetch_add(copy_len as u64, Ordering::Relaxed);
+            let pin = commit_completed(fill)?;
+            Ok(Some(pin))
+        }
+
         /// Synchronously upload `data` into a mapped `varena::Fill` at `byte_offset`.
         pub fn upload_slice(
             &self,

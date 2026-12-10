@@ -3,10 +3,12 @@
 //! - `component(name, class, config, config_file)` declares a component and hands back its
 //!   [`ComponentWriter`]: `put` tensors, `copy_as` them from another checkpoint, add `asset`s.
 //!   The header is sealed at `commit`.
-//! - A part of 16 MiB or more streams straight into objects on the 64 MiB grid. Smaller parts
-//!   wait in a spool; `commit` packs them by the chunk rule (`format::layout`).
-//! - `copy_as` takes a tensor from any checkpoint. A large part already on the grid keeps its
-//!   objects, which is what a model's commits share; the rest is re-laid from its bytes.
+//! - Parts stream into the writer's spool; `commit` packs them into block-scoped `<= 64 MiB`
+//!   aligned slabs by the chunk rule (`format::layout`), never mixing different numbered
+//!   transformer blocks in the same chunk and keeping `>= 16 MiB` block tensors packed with their
+//!   block instead of breaking them out into standalone chunks.
+//! - `copy_as` takes a tensor from any checkpoint and lays it out under the same block-scoped
+//!   chunk rule.
 //! - With a base, every base component, tensor and asset not written again carries over.
 //! - Order is data: components in the base's order, then in order of declaration; tensors in
 //!   the order the producer `put`s or copies them (a base's keep the base's order, ones written
@@ -32,7 +34,7 @@ use platform::durable::FileId;
 use serde::{Deserialize, Serialize};
 
 use crate::err;
-use crate::format::layout::{self, GRID, STANDALONE};
+use crate::format::layout::{self, GRID};
 use crate::format::{
     self, segment, Body, ClassRef, Component, Config, Dtype, Encoding, Header, Metadata,
     ObjectRef, Part, Pipeline, Tensor, Tree, Value, CONFIG_FILE,
@@ -45,6 +47,8 @@ const JOURNAL: &str = "journal";
 const LOCK: &str = "lock";
 /// Keyless writers' directories; no key starts with a dot.
 const ANONYMOUS: &str = ".anon-";
+/// Flush the crash-recovery journal after this many spooled/written bytes accumulate.
+const JOURNAL_FLUSH_BYTES: u64 = 16 << 20;
 /// Padding between packed parts, which never reaches an alignment unit.
 const ZEROS: [u8; layout::ALIGN as usize] = [0; layout::ALIGN as usize];
 
@@ -553,12 +557,20 @@ impl Writer {
                 component: &e.component,
                 key: &e.key,
                 length: s.length,
+                standalone: matches!(s.at, At::Grid(_) | At::Reused(_)),
             })
             .collect();
         let plan = layout::plan(&items);
 
+        struct ChunkSlice {
+            dst_offset: u64,
+            spool_offset: u64,
+            length: u64,
+            item: usize,
+        }
+
         let mut chunks: Vec<Option<ObjectRef>> = vec![None; plan.chunks.len()];
-        let mut packs: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        let mut packs: BTreeMap<usize, Vec<ChunkSlice>> = BTreeMap::new();
         for (i, (_, _, s)) in list.iter().enumerate() {
             match &s.at {
                 At::Grid(objects) | At::Reused(objects) => {
@@ -566,36 +578,56 @@ impl Writer {
                         chunks[plan.places[i].chunk as usize + j] = Some(object.clone());
                     }
                 }
-                At::Spool(_) if s.length > 0 => packs.entry(plan.places[i].chunk).or_default().push(i),
+                At::Spool(spool_base) if s.length > 0 => {
+                    let place = plan.places[i];
+                    let mut chunk_idx = place.chunk as usize;
+                    let mut dst_offset = place.offset;
+                    let mut spool_offset = *spool_base;
+                    let mut left = place.length;
+                    while left > 0 {
+                        let room = plan.chunks[chunk_idx] - dst_offset;
+                        let take = left.min(room);
+                        packs.entry(chunk_idx).or_default().push(ChunkSlice {
+                            dst_offset,
+                            spool_offset,
+                            length: take,
+                            item: i,
+                        });
+                        left -= take;
+                        spool_offset += take;
+                        chunk_idx += 1;
+                        dst_offset = 0;
+                    }
+                }
                 At::Spool(_) => {}
             }
         }
-        let total: u64 = packs.values().flatten().map(|i| list[*i].2.length).sum();
+        let total: u64 = packs
+            .values()
+            .flatten()
+            .map(|slice| slice.length)
+            .sum();
         let mut packed = 0;
         progress(packed, total);
-        for (chunk, mut members) in packs {
-            members.sort_by_key(|i| plan.places[*i].offset);
+        for (chunk, mut slices) in packs {
+            slices.sort_by_key(|s| s.dst_offset);
             let mut admit = self.dest.admit(self.hold.as_ref())?;
             let mut end = 0;
-            for i in members {
-                let (place, stored) = (plan.places[i], list[i].2);
-                let pad = &ZEROS[..(place.offset - end) as usize];
+            for slice in slices {
+                let pad = &ZEROS[..(slice.dst_offset - end) as usize];
                 admit.write_all(pad).map_err(fail("write", &self.dir))?;
-                let At::Spool(offset) = stored.at else {
-                    unreachable!("grid parts are standalone")
-                };
                 let mut spool = &self.spool;
                 spool
-                    .seek(SeekFrom::Start(offset))
+                    .seek(SeekFrom::Start(slice.spool_offset))
                     .map_err(fail("seek", self.dir.join(SPOOL)))?;
-                let what = format!("{}/{}", list[i].0.component, list[i].0.key);
-                pour(&mut spool, &mut admit, stored.length, &mut self.buffer, &what)?;
-                end = place.offset + stored.length;
-                packed += stored.length;
+                let what = format!("{}/{}", list[slice.item].0.component, list[slice.item].0.key);
+                pour(&mut spool, &mut admit, slice.length, &mut self.buffer, &what)?;
+                end = slice.dst_offset + slice.length;
+                packed += slice.length;
             }
             let object = admit.finish()?;
-            debug_assert_eq!(object.length, plan.chunks[chunk as usize]);
-            chunks[chunk as usize] = Some(object);
+            debug_assert_eq!(object.length, plan.chunks[chunk]);
+            chunks[chunk] = Some(object);
             progress(packed, total);
         }
 
@@ -761,28 +793,6 @@ impl Writer {
         self.live()
     }
 
-    /// `length` bytes of `data` as objects, one per 64 MiB from the first byte.
-    fn grid(&mut self, data: &mut dyn Read, length: u64, what: &str) -> Result<Vec<ObjectRef>> {
-        let mut buffer = std::mem::take(&mut self.buffer);
-        let mut objects = Vec::new();
-        let mut left = length;
-        let laid = loop {
-            if left == 0 {
-                break Ok(());
-            }
-            let n = left.min(GRID);
-            let written = (self.dest.admit(self.hold.as_ref()))
-                .and_then(|mut admit| pour(data, &mut admit, n, &mut buffer, what).and_then(|()| admit.finish()));
-            match written {
-                Ok(object) => objects.push(object),
-                Err(e) => break Err(e),
-            }
-            left -= n;
-        };
-        self.buffer = buffer;
-        laid.map(|()| objects)
-    }
-
     fn retain_referenced(&self) -> Result<()> {
         if let Some(hold) = &self.hold { hold.extend(self.referenced().into_iter().map(|o| o.sha256))?; }
         Ok(())
@@ -847,9 +857,8 @@ impl Writer {
         Ok(out)
     }
 
-    /// `from`'s tensor as an entry of this writer: a large part on the grid keeps its objects
-    /// (copied here when absent), one laid off the grid is split onto it, a small one goes to
-    /// the spool.
+    /// `from`'s tensor as an entry of this writer: streams each part into the spool so `commit`
+    /// packs every block into contiguous block-scoped `<= 64 MiB` aligned slabs.
     fn adopt(&mut self, component: &str, key: &str, from: &Checkpoint) -> Result<Entry> {
         let tensor = from.tensor(component, key)?;
         let (header, what) = (from.header(), format!("{component}/{key}"));
@@ -864,22 +873,8 @@ impl Writer {
             let ranges: Vec<(ObjectRef, u64, u64)> = (header.spans(&at).iter())
                 .map(|s| (header.chunks[s.chunk].clone(), s.start, s.length))
                 .collect();
-            let last = ranges.len().saturating_sub(1);
-            let on_grid = (ranges.iter().enumerate())
-                .all(|(i, (object, start, length))| {
-                    *start == 0 && *length == object.length && (i == last || *length == GRID)
-                });
             let mut src = Ranges::new(from, &ranges);
-            let place = match (at.length >= STANDALONE, on_grid) {
-                (true, true) => {
-                    for (object, ..) in &ranges {
-                        self.dest.copy_in(&self.dir, from, object, self.hold.as_ref())?;
-                    }
-                    At::Grid(ranges.iter().map(|r| r.0.clone()).collect())
-                }
-                (true, false) => At::Grid(self.grid(&mut src, at.length, &what)?),
-                (false, _) => At::Spool(self.spool_in(&mut src, at.length, &what)?),
-            };
+            let place = At::Spool(self.spool_in(&mut src, at.length, &what)?);
             let part = Stored {
                 dtype: dtype.clone(),
                 shape: shape.to_vec(),
@@ -936,10 +931,7 @@ impl Writer {
                 )))
             }
         };
-        let at = match length >= STANDALONE {
-            true => At::Grid(self.grid(data, length, what)?),
-            false => At::Spool(self.spool_in(data, length, what)?),
-        };
+        let at = At::Spool(self.spool_in(data, length, what)?);
         let more = loop {
             match data.read(&mut [0]) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -966,7 +958,7 @@ impl Writer {
         }
         self.apply(line);
         self.retain_referenced()?;
-        if self.unflushed >= STANDALONE {
+        if self.unflushed >= JOURNAL_FLUSH_BYTES {
             self.flush()?;
         }
         Ok(())
@@ -1394,13 +1386,14 @@ impl Read for Ranges<'_> {
 fn reused(what: &str, dtype: Dtype, shape: Vec<u64>, objects: Vec<ObjectRef>) -> Result<Stored> {
     let length: u64 = objects.iter().map(|o| o.length).sum();
     let last = objects.len().saturating_sub(1);
-    let on_grid = (objects.iter().enumerate())
-        .all(|(i, o)| o.length > 0 && o.length <= GRID && (i == last || o.length == GRID));
+    let on_grid = !objects.is_empty()
+        && (objects.iter().enumerate())
+            .all(|(i, o)| o.length > 0 && o.length <= GRID && (i == last || o.length == GRID));
     let sized = match dtype.byte_len(&shape) {
         Some(n) => n == length,
         None => dtype.bits().is_none(),
     };
-    if length < STANDALONE || !on_grid || !sized {
+    if !on_grid || !sized {
         return Err(bad(format!(
             "{what}: {} objects of {length} bytes are not a {dtype} {shape:?} part on the grid",
             objects.len()

@@ -4,6 +4,7 @@
 
 mod dev;
 mod quantize;
+mod repack;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ const VERBS: &[&str] = &[
     "export <ref> <dir> [--safetensors [--decode] | --gguf]",
     "inspect <ref>",
     "verify <ref>",
+    "repack <src-ref> <dst-ref> [--lane <lane>]  lossless CPU repack into block-scoped 64 MiB slabs",
     "quantize <ref> [--scheme <s|int8.convrot>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--lane <lane>] (--upload <org/name> | --name local/<name> | --dest <path.cozytensors>) [--max-buffer-mib <n>] [--max-relative-frobenius <f>] [--resume <key>]",
     "ceiling [<path>] [--gpu <n>]              measure what reads from <path>'s volume (and to GPU n) reach",
     "conform endpoint <url> [--write] [--token-env <VAR>]",
@@ -268,6 +270,7 @@ async fn run(args: &Args) -> Done {
             Ok(Some((Json::Object(doc), human)))
         }
         ["inspect", reference] => inspect(&open(&client, args, reference).await?),
+        ["repack", src_ref, dst_ref] => repack::run(&client, args, src_ref, dst_ref).await,
         ["quantize", _] => quantize::run(&client, &root, args).await,
         ["verify", reference] => {
             let ck = open(&client, args, reference).await?;
