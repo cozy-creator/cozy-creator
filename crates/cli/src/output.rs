@@ -70,13 +70,14 @@ fn hyperlinks() -> bool {
     ["DOMTERM", "WT_SESSION", "KONSOLE_VERSION"].iter().any(|name| var(name).is_some()) || vte || program || term || colorterm
 }
 
-/// Prints one JSON document on stdout: indented for a terminal, one line for anything else.
+/// Formats one JSON document as compact single-line JSON (never pretty-printed, even on a PTY).
+pub(crate) fn format_json<T: Serialize + ?Sized>(document: &T) -> String {
+    serde_json::to_string(document).expect("a document serializes")
+}
+
+/// Prints one compact single-line JSON document on stdout, even on a PTY.
 pub(crate) fn json<T: Serialize + ?Sized>(document: &T) {
-    let text = match std::io::stdout().is_terminal() {
-        true => serde_json::to_string_pretty(document),
-        false => serde_json::to_string(document),
-    };
-    anstream::println!("{}", text.expect("a document serializes"));
+    anstream::println!("{}", format_json(document));
 }
 
 /// Print a structured document in the selected output format.
@@ -194,10 +195,33 @@ pub(crate) fn cut(ctx: &Context, text: &str, tail: bool) -> String {
     }
 }
 
-/// Prints one NDJSON line on stdout, flushed: a follower's reader sees it at once.
+/// Typed NDJSON envelope adding a top-level `"type"` discriminator around `payload`.
+#[derive(Serialize)]
+pub(crate) struct TypedEvent<T: Serialize> {
+    #[serde(rename = "type")]
+    pub(crate) kind: &'static str,
+    #[serde(flatten)]
+    pub(crate) payload: T,
+}
+
+/// Serializes one NDJSON event as a single compact JSON line carrying a non-empty `"type"` discriminator.
+pub(crate) fn format_ndjson<T: Serialize + ?Sized>(event: &T) -> String {
+    let line = serde_json::to_string(event).expect("an event serializes");
+    debug_assert!(!line.contains('\n'), "NDJSON event must be single-line: {line}");
+    debug_assert!(
+        serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| !s.is_empty()))
+            .unwrap_or(false),
+        "NDJSON event must carry a non-empty string \"type\" discriminator: {line}"
+    );
+    line
+}
+
+/// Prints one typed single-line NDJSON event on stdout, flushed: a follower's reader sees it at once.
 pub(crate) fn ndjson<T: Serialize + ?Sized>(event: &T) {
     let mut out = anstream::stdout().lock();
-    let line = serde_json::to_string(event).expect("an event serializes");
+    let line = format_ndjson(event);
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
@@ -415,28 +439,12 @@ fn plain(value: &serde_json::Value) -> String {
     }
 }
 
-/// A byte count in binary units: `512 B`, `6.9 GiB`.
-pub(crate) fn bytes(n: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let mut value = n as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    match unit {
-        0 => format!("{n} B"),
-        _ if value < 10.0 => format!("{value:.1} {}", UNITS[unit]),
-        _ => format!("{value:.0} {}", UNITS[unit]),
-    }
-}
+pub(crate) use crate::util::bytes;
 
 /// How long ago a Unix-milliseconds instant was, in its two largest units: `42s`, `3m12s`,
 /// `5h3m`, `2d4h`.
 pub(crate) fn age(at_ms: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64);
+    let now = crate::util::now_ms();
     span((now - at_ms).max(0) / 1000)
 }
 
@@ -555,7 +563,7 @@ mod tests {
         let text = human_error(&error);
         assert_eq!(text, "error[machine_offline]: The machine is offline.\n  Connection refused.\ncause: connection_refused\nhint: try again after 5 seconds\nhint: Start its service.\n  Then retry this request.\nnext: cozy machine ls\nnext: cozy doctor\n");
         assert!(!text.contains("\\n"));
-        assert_eq!(error.exit_code(), 1);
+        assert_eq!(error.exit_code(), api::error::exit_code::UNAVAILABLE);
     }
 
     #[test]
@@ -593,5 +601,23 @@ mod tests {
         }
         let error = super::toon(&Unserializable).unwrap_err();
         assert_eq!(error.code, "output_encoding");
+    }
+
+    #[test]
+    fn json_and_ndjson_always_emit_compact_single_line_and_typed_events() {
+        let doc = json!({"a": 1, "nested": {"b": [1, 2]}});
+        let line = super::format_json(&doc);
+        assert!(!line.contains('\n'));
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), doc);
+
+        let typed = super::format_ndjson(&super::TypedEvent {
+            kind: "machine.log",
+            payload: json!({"machine": "local", "log": "engine", "text": "ready"}),
+        });
+        assert!(!typed.contains('\n'));
+        let parsed: Value = serde_json::from_str(&typed).unwrap();
+        assert_eq!(parsed["type"], "machine.log");
+        assert_eq!(parsed["machine"], "local");
+        assert_eq!(parsed["text"], "ready");
     }
 }

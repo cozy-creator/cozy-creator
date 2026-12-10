@@ -31,6 +31,7 @@ mod settings;
 mod tools;
 mod tui;
 mod update;
+mod util;
 
 use context::Context;
 

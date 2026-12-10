@@ -51,7 +51,8 @@ pub(crate) async fn publish(ctx: &Context, root: bool) -> Result<ExitCode, Error
         record.print(ctx);
     }
     if !result.changed {
-        output::next(ctx, &["bump [project] version in pyproject.toml to publish a change"]);
+        output::say(ctx, "bump [project] version in pyproject.toml to publish a change");
+        output::next(ctx, &["cozy package publish"]);
     }
     Ok(ExitCode::SUCCESS)
 }

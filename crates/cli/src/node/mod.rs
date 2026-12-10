@@ -146,7 +146,7 @@ pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
     }
     if nodes.nodes.is_empty() {
         output::nothing(ctx, "0 nodes");
-        output::next(ctx, &["cozy explain says what a file holds; cozy apply -f FILE makes its nodes"]);
+        output::next(ctx, &["cozy explain", "cozy apply -f <file>"]);
         return Ok(ExitCode::SUCCESS);
     }
     anstream::print!("{}", yaml::file(&nodes.nodes, &nodes.older));
@@ -169,7 +169,7 @@ async fn list(ctx: &Context, project: &Project) -> Result<ExitCode, Error> {
     }
     if rows.is_empty() {
         output::nothing(ctx, "0 nodes");
-        output::next(ctx, &["cozy explain says what a file holds; cozy apply -f FILE makes its nodes"]);
+        output::next(ctx, &["cozy explain", "cozy apply -f <file>"]);
         return Ok(ExitCode::SUCCESS);
     }
     let mut table = output::Table::new(ctx, ["NAME", "KIND", "TOOL", "APPROVED", "LATEST"]);
@@ -182,7 +182,7 @@ async fn list(ctx: &Context, project: &Project) -> Result<ExitCode, Error> {
         table = table.row([text("name"), text("kind"), text("tool"), text("approved"), text("latest")]);
     }
     table.print();
-    output::next(ctx, &["cozy get NAME prints every field"]);
+    output::next(ctx, &["cozy get <name>"]);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -205,16 +205,23 @@ pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Er
     let project = crate::project::address(ctx).await.ok().map(|address| address.id);
     let tools = listed(&calcifer, project.as_deref(), None).await?;
     let Some(asked) = args.path.as_deref().map(str::trim).filter(|asked| !asked.is_empty()) else {
-        match args.schema {
-            true => output::json(&node::schema(&tools)),
-            false => print(&node::explain_file(&tools)),
+        if args.schema {
+            output::json(&node::schema(&tools));
+        } else if ctx.json {
+            output::json(&explain_file_json(&tools));
+        } else {
+            print(&node::explain_file(&tools));
         }
         return Ok(ExitCode::SUCCESS);
     };
     if node::KINDS.contains(&asked) {
-        match args.schema {
-            true => output::json(&node::schema(&tools.into_iter().filter(|tool| node::kind_of(&tool.makes, Some(&tool.id)) == asked).collect::<Vec<_>>())),
-            false => print(&node::explain_kind(asked, &tools)),
+        let matching: Vec<Tool> = tools.into_iter().filter(|tool| node::kind_of(&tool.makes, Some(&tool.id)) == asked).collect();
+        if args.schema {
+            output::json(&node::schema(&matching));
+        } else if ctx.json {
+            output::json(&explain_kind_json(asked, &matching));
+        } else {
+            print(&node::explain_kind(asked, &matching));
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -254,11 +261,74 @@ pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Er
         output::json(&schema);
         return Ok(ExitCode::SUCCESS);
     }
+    if ctx.json {
+        let doc = explain_tool_json(&tool, &fields)
+            .map_err(|said| Error::new(Kind::NotFound, "explain_unknown", said).next(format!("cozy explain {}", tool.id)))?;
+        output::json(&doc);
+        return Ok(ExitCode::SUCCESS);
+    }
     match node::explain_tool(&tool, &fields) {
         Ok(lines) => print(&lines),
         Err(said) => return Err(Error::new(Kind::NotFound, "explain_unknown", said).next(format!("cozy explain {}", tool.id))),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn explain_file_json(tools: &[Tool]) -> Value {
+    json!({
+        "kinds": node::KINDS,
+        "tools": tools,
+    })
+}
+
+fn explain_kind_json(kind: &str, tools: &[Tool]) -> Value {
+    json!({
+        "kind": kind,
+        "tools": tools,
+    })
+}
+
+fn explain_tool_json(tool: &Tool, path: &[&str]) -> Result<Value, String> {
+    let Some((first, rest)) = path.split_first() else {
+        return Ok(json!({
+            "kind": node::kind_of(&tool.makes, Some(&tool.id)),
+            "tool": tool,
+        }));
+    };
+    if let Some(mut field) = tool.fields.iter().find(|held| held.field == *first) {
+        for step in rest {
+            let Some(member) = field.members.iter().find(|member| member.field == *step) else {
+                return Err(node::explain_tool(tool, path).err().unwrap_or_default());
+            };
+            field = member;
+        }
+        return Ok(json!({
+            "tool": tool.id,
+            "path": format!("{}.{}", tool.id, path.join(".")),
+            "field": field,
+        }));
+    }
+    if rest.is_empty() {
+        if let Some(slot) = tool.models.iter().find(|slot| slot.slot == *first).or_else(|| tool.model.as_ref().filter(|slot| slot.slot == *first)) {
+            return Ok(json!({
+                "tool": tool.id,
+                "path": format!("{}.{first}", tool.id),
+                "model": slot,
+            }));
+        }
+        if *first == "loras" {
+            return Ok(json!({
+                "tool": tool.id,
+                "path": format!("{}.loras", tool.id),
+                "field": {
+                    "field": "loras",
+                    "type": "loras",
+                    "description": "list of ref (a LoRA, [org/]name@release) and strength (default 1)",
+                },
+            }));
+        }
+    }
+    Err(node::explain_tool(tool, path).err().unwrap_or_default())
 }
 
 /// The tools a box can be, as the page lists them: of this project's local code too, and with `q`, the Hub's search.
@@ -363,7 +433,7 @@ pub(crate) async fn apply(ctx: &Context, args: Apply) -> Result<ExitCode, Error>
         return Ok(if applied.applied { ExitCode::SUCCESS } else { ExitCode::from(1) });
     }
     if !applied.applied {
-        refused(&applied);
+        refused(&applied, &args.file);
         return Ok(ExitCode::from(1));
     }
     said(&applied);
@@ -432,7 +502,7 @@ pub(crate) async fn diff(ctx: &Context, args: Diff) -> Result<ExitCode, Error> {
         for error in &applied.errors {
             anstream::println!("error: {}: {}", error.path, error.message);
         }
-        conflicts(&applied);
+        conflicts(&applied, &args.file);
         return Ok(ExitCode::from(code));
     }
     match applied.changes.is_empty() {
@@ -443,7 +513,7 @@ pub(crate) async fn diff(ctx: &Context, args: Diff) -> Result<ExitCode, Error> {
 }
 
 /// A refused apply: every error with its fix and every conflict, and what to do.
-fn refused(applied: &Applied) {
+fn refused(applied: &Applied, file: &Path) {
     said(applied);
     let mut counted = vec![];
     if !applied.errors.is_empty() {
@@ -459,16 +529,16 @@ fn refused(applied: &Applied) {
     for conflict in &applied.conflicts {
         anstream::eprintln!("  {}", conflict_line(conflict));
     }
-    if let Some(next) = conflict_next(applied) {
+    if let Some(next) = conflict_next(applied, file) {
         anstream::eprintln!("next: {next}");
     }
 }
 
-fn conflicts(applied: &Applied) {
+fn conflicts(applied: &Applied, file: &Path) {
     for conflict in &applied.conflicts {
         anstream::println!("{}", conflict_line(conflict));
     }
-    if let Some(next) = conflict_next(applied) {
+    if let Some(next) = conflict_next(applied, file) {
         anstream::println!("next: {next}");
     }
 }
@@ -478,14 +548,8 @@ fn conflict_line(conflict: &node::Conflict) -> String {
     format!("conflict: {}: yours {}, {}'s {} since its rev {}", conflict.path, inline(&conflict.yours), conflict.by, inline(&conflict.theirs), conflict.rev)
 }
 
-fn conflict_next(applied: &Applied) -> Option<String> {
-    match applied.conflicts.as_slice() {
-        [] => None,
-        [one] if !one.theirs.is_object() && !one.theirs.is_array() => {
-            Some(format!("set {} and apply, or apply --force-conflicts to keep {}", inline(&one.theirs), inline(&one.yours)))
-        }
-        _ => Some("settle each in the file and apply, or apply --force-conflicts to keep yours".to_owned()),
-    }
+fn conflict_next(applied: &Applied, file: &Path) -> Option<String> {
+    (!applied.conflicts.is_empty()).then(|| format!("cozy apply -f {} --force-conflicts", file.display()))
 }
 
 /// What the project changed since the file's rev that the file left as it was: it stands, said once, as nothing changes silently.
@@ -564,4 +628,53 @@ pub(crate) async fn delete(ctx: &Context, args: Delete) -> Result<ExitCode, Erro
     anstream::println!("deleted: {}", gone.join(", "));
     anstream::println!("the page's Undo brings {} back", if gone.len() == 1 { "it" } else { "them" });
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explain_json_returns_structured_documents_for_file_kind_tool_and_field() {
+        let edit = api::calcifer::tool::edit();
+        let tools = vec![edit.clone()];
+
+        let file = explain_file_json(&tools);
+        assert!(file["kinds"].as_array().unwrap().iter().any(|k| k == "edit"));
+        assert_eq!(file["tools"].as_array().unwrap().len(), 1);
+
+        let kind = explain_kind_json("edit", &tools);
+        assert_eq!(kind["kind"], "edit");
+        assert_eq!(kind["tools"][0]["id"], "cozy/edit");
+
+        let tool = explain_tool_json(&edit, &[]).unwrap();
+        assert_eq!(tool["kind"], "edit");
+        assert_eq!(tool["tool"]["id"], "cozy/edit");
+
+        let field = explain_tool_json(&edit, &["fps"]).unwrap();
+        assert_eq!(field["tool"], "cozy/edit");
+        assert_eq!(field["path"], "cozy/edit.fps");
+        assert_eq!(field["field"]["field"], "fps");
+
+        let loras = explain_tool_json(&edit, &["loras"]).unwrap();
+        assert_eq!(loras["path"], "cozy/edit.loras");
+
+        assert!(explain_tool_json(&edit, &["nonexistent_field"]).is_err());
+    }
+
+    #[test]
+    fn conflict_next_emits_runnable_cozy_command() {
+        let mut applied = Applied::default();
+        assert_eq!(conflict_next(&applied, Path::new("shot.yaml")), None);
+        applied.conflicts.push(node::Conflict {
+            path: "shot_1.prompt".into(),
+            yours: json!("a"),
+            theirs: json!("b"),
+            by: "the page".into(),
+            rev: "abc".into(),
+        });
+        let next = conflict_next(&applied, Path::new("shot.yaml")).unwrap();
+        assert_eq!(next, "cozy apply -f shot.yaml --force-conflicts");
+        assert!(next.starts_with("cozy "));
+    }
 }

@@ -96,8 +96,8 @@ pub(crate) struct LogQuery {
     /// The newest N lines; 0 prints every line it keeps.
     #[arg(short = 'n', long, value_name = "N", default_value_t = 200)]
     lines: usize,
-    /// Only lines from the last DURATION, such as 90s, 30m or 2h.
-    #[arg(long, value_name = "DURATION", value_parser = since)]
+    /// Only lines from the last DURATION, such as 90s, 30m, 48h, 7d or 2w.
+    #[arg(long, value_name = "DURATION", value_parser = crate::util::parse_since)]
     since: Option<SignedDuration>,
 }
 
@@ -118,11 +118,6 @@ impl LogName {
             LogName::Calcifer => "calcifer",
         }
     }
-}
-
-fn since(text: &str) -> Result<SignedDuration, String> {
-    text.parse()
-        .map_err(|_| format!("{text:?} is not a duration such as 90s, 30m or 2h"))
 }
 
 /// A machine's log through Calcifer: its newest lines from the last `--since`, then, with
@@ -168,7 +163,7 @@ pub(crate) async fn machine_log(
     let mut lines = calcifer.follow_log(&path, q.lines as u64);
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(ExitCode::SUCCESS),
+            _ = crate::util::interrupt() => return Ok(ExitCode::SUCCESS),
             batch = lines.next() => {
                 for line in batch?.text.lines().filter(|l| !l.is_empty()) {
                     print_log_line(ctx, name, q.log, line);
@@ -186,9 +181,20 @@ fn stamp(line: &str) -> Option<Timestamp> {
     })
 }
 
+fn log_line_event(machine: &str, log: LogName, line: &str) -> output::TypedEvent<serde_json::Value> {
+    output::TypedEvent {
+        kind: "machine.log",
+        payload: json!({
+            "machine": machine,
+            "log": log.as_str(),
+            "text": line,
+        }),
+    }
+}
+
 fn print_log_line(ctx: &Context, machine: &str, log: LogName, line: &str) {
     if ctx.json {
-        output::ndjson(&json!({ "machine": machine, "log": log.as_str(), "text": line }));
+        output::ndjson(&log_line_event(machine, log, line));
     } else {
         println!("{line}");
     }
@@ -255,7 +261,7 @@ async fn calcifer_log(ctx: &Context, q: &LogQuery) -> Result<ExitCode, Error> {
     });
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(ExitCode::SUCCESS),
+            _ = crate::util::interrupt() => return Ok(ExitCode::SUCCESS),
             batch = batches.recv() => match batch {
                 Some(batch) => emit(&batch.text),
                 None => {
@@ -266,5 +272,36 @@ async fn calcifer_log(ctx: &Context, q: &LogQuery) -> Result<ExitCode, Error> {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct LogsCli {
+        #[command(flatten)]
+        query: LogQuery,
+    }
+
+    #[test]
+    fn log_query_since_accepts_unified_duration_units() {
+        for (raw, secs) in [("90s", 90), ("30m", 1800), ("2h", 7200), ("7d", 7 * 86_400), ("2w", 2 * 604_800)] {
+            let parsed = LogsCli::try_parse_from(["logs", "--since", raw]).unwrap();
+            assert_eq!(parsed.query.since, Some(SignedDuration::from_secs(secs)));
+        }
+    }
+
+    #[test]
+    fn machine_log_ndjson_includes_type_discriminator() {
+        let line = output::format_ndjson(&log_line_event("local", LogName::Engine, "hello"));
+        assert!(!line.contains('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["type"], "machine.log");
+        assert_eq!(parsed["machine"], "local");
+        assert_eq!(parsed["log"], "engine");
+        assert_eq!(parsed["text"], "hello");
     }
 }

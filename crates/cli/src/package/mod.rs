@@ -40,6 +40,11 @@ enum Command {
         #[arg(long, value_name = "MACHINE")]
         on: Option<String>,
     },
+    /// Show a package's releases and details from the Hub.
+    Show {
+        /// `[org/]name[@release]`.
+        package: String,
+    },
     /// Install a package, directory, script or public repository on a machine.
     Install {
         /// Package reference, ./directory, script.py, or a repository's URL[@ref] (https://github.com/<owner>/<repository>).
@@ -93,6 +98,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             Some(on) => machine::list(ctx, (on != "all").then(|| on.into()), &query).await,
             None => catalog::search(ctx, &query.join(" "), output::at_most("--limit", limit, 200), offset).await,
         },
+        Command::Show { package } => catalog::show(ctx, &PackageRef::parse(&package)?).await,
         // A public repository's URL: Calcifer fetches it at a commit and installs it as local code (cl-1127).
         Command::Install { package, placement } if api::target::Git::parse(&package).is_some() => {
             machine::install(ctx, package.trim().to_owned(), None, None, placement.on()?, None).await
@@ -216,5 +222,13 @@ mod tests {
         assert!(Cli::try_parse_from(["package", "delete", "example"]).is_ok());
         assert!(Cli::try_parse_from(["package", "lock", "--help"]).is_err());
         assert!(Cli::try_parse_from(["package", "info", "example"]).is_err());
+    }
+
+    #[test]
+    fn package_show_parses_package_and_optional_release() {
+        let parsed = Cli::try_parse_from(["package", "show", "sdxl"]).unwrap();
+        assert!(matches!(parsed.args.command, Command::Show { ref package } if package == "sdxl"));
+        let parsed = Cli::try_parse_from(["package", "show", "acme/tool@1.2.3"]).unwrap();
+        assert!(matches!(parsed.args.command, Command::Show { ref package } if package == "acme/tool@1.2.3"));
     }
 }

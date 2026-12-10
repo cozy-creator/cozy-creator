@@ -8,7 +8,7 @@ use std::{
 use clap::ValueHint;
 use clap_complete::ArgValueCompleter;
 use api::{
-    calcifer::{FileTerm, On, ReleaseFrom, Run, RunRequest, Target},
+    calcifer::{FileTerm, On, ReleaseFrom, Run, RunRequest, Status, Target},
     code::LocalCode,
     error::{Error, Kind},
 };
@@ -40,7 +40,7 @@ model.<slot>= inputs and the request file.
 A run is kept in its project: run these inside one (`cozy new <folder>` makes one).";
 
 #[derive(clap::Args, Debug)]
-#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true, arg_required_else_help = true, subcommand_value_name = "ls|watch|cancel|retry", after_help = EXAMPLES)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true, arg_required_else_help = true, subcommand_value_name = "ls|show|watch|cancel|retry", after_help = EXAMPLES)]
 pub(crate) struct Args {
     #[command(subcommand)]
     verb: Option<Verb>,
@@ -97,6 +97,9 @@ struct RunArgs {
     /// Save previews of what it's making to this directory while it runs.
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     previews: Option<PathBuf>,
+    /// Submit the run and return its ID immediately without waiting for it to finish.
+    #[arg(short = 'd', long, conflicts_with_all = ["output", "previews"])]
+    detach: bool,
 }
 
 impl RunArgs {
@@ -151,6 +154,14 @@ enum Verb {
         #[arg(long)]
         all: bool,
     },
+    /// Show a run's current state, result, outputs and diagnostics without following.
+    Show {
+        /// The run's name (`SE-5`, from any folder), its number in this project, or its id.
+        run: String,
+        /// Export output copies to this directory. Project locks do not protect exported copies.
+        #[arg(short = 'o', long = "output", value_name = "DIR", value_hint = ValueHint::DirPath)]
+        output: Option<PathBuf>,
+    },
     /// Watch a run's progress, result, outputs and logs.
     Watch {
         /// The run's name (`SE-5`, from any folder), its number in this project, or its id.
@@ -204,6 +215,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             let query = list::Query { status: state, package, machine: on, project, before: None, limit };
             list::exec(ctx, query).await
         }
+        Some(Verb::Show { run, output }) => watch::exec(ctx, &run, true, output.as_deref(), None).await,
         Some(Verb::Watch { run, once, output, previews }) => watch::exec(ctx, &run, once, output.as_deref(), previews.as_deref()).await,
         Some(Verb::Cancel { run }) => {
             let calcifer = ctx.calcifer().await?;
@@ -269,7 +281,8 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
             || args.attention_kernel.is_some()
             || args.attention_capture.is_some()
             || args.output.is_some()
-            || args.previews.is_some();
+            || args.previews.is_some()
+            || args.detach;
         if for_a_run {
             output::warn(&format!("--describe runs nothing, so Cozy ignored what was given to run it with. Leave out --describe to run {written}."));
         }
@@ -297,11 +310,18 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
         }
     }
     let ask = request(ctx, &args, target.clone(), code.clone(), &cwd, within.clone()).await?;
-    match send(ctx, ask, package.as_deref(), args.previews.as_deref()).await {
+    match send(ctx, ask, package.as_deref(), args.previews.as_deref(), args.detach).await {
         // A package's functions, when the run names none and gives it nothing.
         Err(e) if e.code == "function_unnamed" && !inputs => functions(ctx, &target, code.as_ref(), args.on.as_deref(), Some(&within)).await,
         Err(e) => Err(e),
-        Ok(run) => {
+        Ok(SubmittedRun::Detached(run)) => {
+            follow::record(ctx, &run);
+            Ok(match run.status {
+                Status::Failed | Status::Canceled => ExitCode::FAILURE,
+                _ => ExitCode::SUCCESS,
+            })
+        }
+        Ok(SubmittedRun::Followed(run)) => {
             if let Some(dir) = &args.output {
                 downloaded(ctx, &run, dir).await?;
             }
@@ -439,11 +459,24 @@ fn capture(ctx: &Context, spec: &str, cwd: &Path) -> Result<String, Error> {
     }
 }
 
-/// Submits `ask` under a key minted for it (its seed derives from it) and follows the run. Local
-/// code not yet ready on its machine is installed first: that run is followed, then the same
-/// request goes again under the same key. The uv.lock Calcifer made for local code goes into its
-/// `package` folder, as `cargo run` writes Cargo.lock (cl-871).
-async fn send(ctx: &Context, ask: RunRequest, package: Option<&Path>, previews: Option<&Path>) -> Result<Run, Error> {
+enum SubmittedRun {
+    /// Submitted with `-d`/`--detach`: caller explicitly asked not to block following.
+    Detached(Run),
+    /// Followed to completion (or interrupted mid-follow / mid-prepare).
+    Followed(Run),
+}
+
+/// Submits `ask` under a key minted for it (its seed derives from it) and follows the run unless
+/// `detach` is set. Local code not yet ready on its machine is installed first: that run is
+/// followed, then the same request goes again under the same key. The uv.lock Calcifer made for
+/// local code goes into its `package` folder, as `cargo run` writes Cargo.lock (cl-871).
+async fn send(
+    ctx: &Context,
+    ask: RunRequest,
+    package: Option<&Path>,
+    previews: Option<&Path>,
+    detach: bool,
+) -> Result<SubmittedRun, Error> {
     let key = follow::mint_key();
     loop {
         let submitted = follow::submit_request(ctx, &ask, &key).await?;
@@ -454,12 +487,15 @@ async fn send(ctx: &Context, ask: RunRequest, package: Option<&Path>, previews: 
             output::say(ctx, &format!("wrote {}", path.display()));
         }
         if !submitted.preparing {
-            return previewed(ctx, submitted.run, previews).await;
+            if detach {
+                return Ok(SubmittedRun::Detached(submitted.run));
+            }
+            return previewed(ctx, submitted.run, previews).await.map(SubmittedRun::Followed);
         }
         let install = follow::settle(ctx, submitted.run).await?;
         if !settled(&install) {
             // Following stopped: the install goes on, and nothing is called.
-            return Ok(install);
+            return Ok(SubmittedRun::Followed(install));
         }
         // cozy updated itself for it (cl-978): the run goes on as the new cozy.
         crate::update::after_update(ctx, &install)?;
@@ -586,5 +622,26 @@ mod tests {
             let error = Command::try_parse_from(["run", "sdxl/generate", flag]).unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
         }
+    }
+
+    #[test]
+    fn detach_flag_parses_short_and_long_and_conflicts_with_output_and_previews() {
+        for flag in ["-d", "--detach"] {
+            let parsed = Command::try_parse_from(["run", "sdxl/generate", flag]).unwrap();
+            assert!(parsed.args.run.detach);
+        }
+        let err = Command::try_parse_from(["run", "sdxl/generate", "-d", "-o", "./out"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let err = Command::try_parse_from(["run", "sdxl/generate", "--detach", "--previews", "./prev"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn run_show_subcommand_parses() {
+        let parsed = Command::try_parse_from(["run", "show", "SE-5", "-o", "./out"]).unwrap();
+        assert!(matches!(
+            parsed.args.verb,
+            Some(Verb::Show { ref run, output: Some(ref dir) }) if run == "SE-5" && dir == Path::new("./out")
+        ));
     }
 }

@@ -30,8 +30,6 @@ pub(crate) struct Args {
     verb: Verb,
 }
 
-// This computer's machine role reads its arguments once it lands.
-#[allow(dead_code)]
 #[derive(Subcommand, Debug)]
 enum Verb {
     /// List local, rented and added machines.
@@ -40,8 +38,14 @@ enum Verb {
         /// Show rental history and daily spending totals.
         #[arg(long)]
         history: bool,
-        /// Show rental history from the last 48h, 7d, or another duration.
-        #[arg(long, value_name = "DURATION", value_parser = history::since)]
+        /// Show rental history from the last 90s, 30m, 48h, 7d, or 2w.
+        #[arg(long, value_name = "DURATION", value_parser = crate::util::parse_since)]
+        since: Option<jiff::SignedDuration>,
+    },
+    /// Show rental history and daily spending totals.
+    History {
+        /// Show rental history from the last 90s, 30m, 48h, 7d, or 2w.
+        #[arg(long, value_name = "DURATION", value_parser = crate::util::parse_since)]
         since: Option<jiff::SignedDuration>,
     },
     /// Show a machine's status and activity.
@@ -145,6 +149,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     match args.verb {
         Verb::Ls { history, since } if history || since.is_some() => history::list(ctx, since).await,
         Verb::Ls { .. } => list::list(ctx).await,
+        Verb::History { since } => history::list(ctx, since).await,
         Verb::Show { name } => list::show(ctx, &name).await,
         Verb::Logs { name, query } => crate::daemon::machine_log(ctx, &name, &query).await,
         Verb::Rent(rent) => rent::exec(ctx, rent).await,
@@ -377,11 +382,7 @@ pub(crate) fn usd(micros: i64) -> String {
     format!("${:.2}", micros as f64 / 1e6)
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
+use crate::util::now_ms;
 
 #[cfg(test)]
 mod tests {
@@ -411,5 +412,23 @@ mod tests {
             let parsed = MachineCli::try_parse_from(["machine", alias, "ryuk"]).unwrap();
             assert!(matches!(parsed.args.verb, Verb::End { ref name, force: false } if name == "ryuk"));
         }
+    }
+
+    #[test]
+    fn machine_history_and_ls_since_use_unified_duration_parser() {
+        let parsed = MachineCli::try_parse_from(["machine", "history"]).unwrap();
+        assert!(matches!(parsed.args.verb, Verb::History { since: None }));
+
+        let parsed = MachineCli::try_parse_from(["machine", "history", "--since", "90s"]).unwrap();
+        assert!(matches!(
+            parsed.args.verb,
+            Verb::History { since: Some(d) } if d == jiff::SignedDuration::from_secs(90)
+        ));
+
+        let parsed = MachineCli::try_parse_from(["machine", "ls", "--since", "7d"]).unwrap();
+        assert!(matches!(
+            parsed.args.verb,
+            Verb::Ls { history: false, since: Some(d) } if d == jiff::SignedDuration::from_secs(7 * 86_400)
+        ));
     }
 }
