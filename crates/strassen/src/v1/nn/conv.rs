@@ -1026,7 +1026,8 @@ impl Conv3d {
                 .quant_policy()
                 .resolve_lane(&self.weight.key, self.weight.lane, arch);
             if effective_lane == QuantLane::Int8ConvRot
-                && cuda.ops().has_conv8()
+                && self.weight.lane == QuantLane::Int8ConvRot
+                && crate::ops::select_conv8_config(arch, cuda.ops().has_conv8()).is_some()
                 && cfg.stride == (1, 1, 1)
                 && pt_l == pt_r
             {
