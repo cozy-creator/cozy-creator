@@ -24,7 +24,7 @@ macro_rules! family {
 }
 
 /// The built-in families.
-pub(crate) const FAMILIES: [&str; 16] = [
+pub(crate) const FAMILIES: [&str; 17] = [
     family!("minimax-h3"),
     family!("sdxl"),
     family!("anima"),
@@ -33,6 +33,7 @@ pub(crate) const FAMILIES: [&str; 16] = [
     family!("krea-2"),
     family!("moss"),
     family!("ideogram-4"),
+    family!("ideogram-4-6"),
     family!("seedvr2"),
     family!("flux-2"),
     family!("flux-3-klein"),
@@ -885,6 +886,59 @@ mod tests {
         assert!(flux2.forms.contains_key("klein-4b"));
         assert!(named("minimax-h3").expect("minimax-h3").forms.contains_key("curve"));
         assert!(named("pan2").expect("pan2").forms.contains_key("curve"));
+        assert!(named("ideogram-4-6").expect("ideogram-4-6").forms.contains_key("fused"));
+    }
+
+    #[test]
+    fn ideogram_4_6_detects_canonical_529_and_fused_461_forms() {
+        let fam = named("ideogram-4-6").expect("ideogram-4-6 family");
+        let canonical_keys = fam.components["transformer"].keys.clone();
+        assert_eq!(canonical_keys.len(), 529);
+
+        let header = make_header(
+            ("diffusers", "0.41.0", "Ideogram46Pipeline"),
+            vec![
+                make_component(
+                    "transformer",
+                    ("diffusers", "0.41.0", "Ideogram46Transformer2DModel"),
+                    canonical_keys,
+                ),
+                make_component(
+                    "text_encoder",
+                    ("transformers", "4.57.0", "Qwen3VLModel"),
+                    fam.components["text_encoder"].keys.clone(),
+                ),
+                make_component(
+                    "vae",
+                    ("diffusers", "0.41.0", "AutoencoderKLFlux2"),
+                    fam.components["vae"].keys.clone(),
+                ),
+            ],
+        );
+        let facts = Facts::of(&header).expect("ideogram-4-6 canonical facts");
+        assert!(!facts.lora);
+        assert_eq!(facts.family.as_deref(), Some("ideogram-4-6"));
+        let record = Record::of(&header).expect("ideogram-4-6 canonical record");
+        assert_eq!(record.name, "ideogram-4-6");
+        assert_eq!(record.form, CANONICAL);
+
+        let fused_expected = fam.expected("transformer", "fused").expect("fused form");
+        assert_eq!(fused_expected.len(), 461);
+        let fused_keys: Vec<(String, Vec<u64>)> = fused_expected
+            .into_iter()
+            .map(|(k, s)| (k, s.into_iter().map(|d| d.expect("concrete dim")).collect()))
+            .collect();
+        let fused_header = make_header(
+            ("ideogram4", "0.1.0", "Ideogram4_6Pipeline"),
+            vec![make_component(
+                "transformer",
+                ("ideogram4", "0.1.0", "Ideogram4_6Transformer"),
+                fused_keys,
+            )],
+        );
+        let fused_record = Record::of(&fused_header).expect("ideogram-4-6 fused record");
+        assert_eq!(fused_record.name, "ideogram-4-6");
+        assert_eq!(fused_record.form, "fused");
     }
 
     #[test]

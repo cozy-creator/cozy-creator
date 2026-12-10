@@ -848,6 +848,7 @@ dependencies = [
  "fibo-2",
  "flux-2",
  "flux-3-klein",
+ "ideogram-4-6",
  "krea-2",
  "ltx-2-5",
  "minimax-h3",
@@ -2283,6 +2284,19 @@ name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
+
+[[package]]
+name = "ideogram-4-6"
+version = "0.29.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "tracing",
+]
 
 [[package]]
 name = "idna"

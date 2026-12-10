@@ -1,0 +1,29 @@
+[package]
+name = "ideogram-4-6"
+description = "Ideogram 4.6 dev (9.28B 34-layer single-stream DiT, 529-tensor Diffusers split & 461-tensor Comfy fused layouts, 13-layer Qwen3-VL-8B GemmaInterleaved conditioning, FP64 MRoPE, V4_6_TURBO_12 CFG-free Euler schedule, shared AutoencoderKLFlux2 with (ph, pw, C) patchify, and pixel-space diff_snapback) on strassen v1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ideogram_4_6"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
+cuda = ["strassen/cuda", "strassen-components/cuda"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../../strassen" }
+strassen-components.workspace = true
+strassen-media.workspace = true
+tensorfs = { workspace = true, default-features = false }
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -557,6 +557,39 @@ impl LlmHiddenStateQuery {
         }
     }
 
+    /// Build an Ideogram 4.6 dev Qwen3-VL-8B-Instruct 13-layer raw interleaved hidden-state
+    /// request (`l_out-{0,3,6,9,12,15,18,21,24,27,30,33,35}`, `packing = "gemma_interleaved"`,
+    /// `[S, 13 * 4096 = 53248]` BF16).
+    ///
+    /// Uses `add_generation_prompt = !has_references` (`<|im_start|>assistant\n` for T2I only).
+    pub fn ideogram_4_6(
+        prompt: &str,
+        has_references: bool,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        Self {
+            prompt: ideogram_4_6::ideogram46_format_prompt(prompt, has_references),
+            layers: ideogram_4_6::IDEOGRAM46_QWEN3_VL_ACTIVATION_LAYERS.to_vec(),
+            gemma4_all_layers: None,
+            packing: Some("gemma_interleaved".into()),
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(ideogram_4_6::IDEOGRAM46_MAX_TEXT_TOKENS),
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
+            expected_hidden_dim,
+        }
+    }
+
     /// Build a MiniMax-H3-Image Qwen3-VL layer-50 (`l_out-49`) hidden-state request.
     ///
     /// Uses `Ref2va` multimodal framing when reference pictures are attached, otherwise `T2va`.
@@ -2772,6 +2805,51 @@ pub fn resolve_ltx25_gemma_hidden_states_cached(
     }
     Err(Error::Config(format!(
         "LTX-2.5 Gemma hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Resolve Ideogram 4.6 dev Qwen3-VL-8B-Instruct 13-layer raw interleaved hidden states
+/// (`l_out-{0,3,6,9,12,15,18,21,24,27,30,33,35}`, `packing = "gemma_interleaved"`, `[S, 53248]`
+/// BF16) via `cozy-llama` or precomputed `.safetensors` override (refusing silent fallback!).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_ideogram46_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    has_references: bool,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::ideogram_4_6(
+            prompt,
+            has_references,
+            Some(expected_hidden_dim),
+        );
+        return match client_cache {
+            Some(slot) => {
+                slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query))
+            }
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &["gemma_interleaved"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "Ideogram 4.6 Qwen3-VL-8B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
     )))
 }
 
