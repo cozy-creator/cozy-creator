@@ -838,21 +838,23 @@ export class CanvasStore {
       else rows.delete(to)
     }
     for (const [key, view] of this.views) if (view.placing && this.rows?.has(key)) rows.set(key, this.rows.get(key)!)
-    for (const [name, at] of this.movedAt) {
-      const mine = this.rows?.get(name)
-      if (at >= began && mine) rows.set(name, mine)
-    }
     for (const [name, mask] of this.masks) {
       const incoming = rows.get(name)
       if (incoming && sameCard(mask, incoming)) this.masks.delete(name)
       else rows.set(name, mask)
+    }
+    for (const [name, at] of this.movedAt) {
+      const mine = this.rows?.get(name)
+      if (at >= began && mine) rows.set(name, mine)
     }
     this.rows = rows
     if (first) {
       if (this.state && this.viewport) this.reconcile()
       return
     }
-    for (const [name, row] of this.rows) this.applyRow(name, row)
+    for (const [name, row] of this.rows) {
+      if (!this.masks.has(name)) this.applyRow(name, row)
+    }
   }
 
   /** Heard the canvas at revision `seq`. */

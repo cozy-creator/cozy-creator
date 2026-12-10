@@ -202,17 +202,22 @@ export function fit(box: Box, field: Field, { tall, pushes, was }: Give = {}): F
  */
 export function fitGroup(anchors: Map<string, Box>, field: Field, may: (name: string) => boolean): GroupFitted {
   if (!anchors.size) return { anchors: new Map(), pushed: new Map() }
-  const direct = resolveAnchored(anchors, field, may)
-  if (direct !== null) return { anchors: new Map(anchors), pushed: direct }
+  const valid = new Map<string, Box>()
+  for (const [name, box] of anchors) {
+    if (finiteBox(box)) valid.set(name, box)
+  }
+  if (!valid.size) return { anchors: new Map(), pushed: new Map() }
+  const direct = resolveAnchored(valid, field, may)
+  if (direct !== null) return { anchors: new Map(valid), pushed: direct }
 
   // Some anchor strictly overlaps an immovable (`!may`) box: translate the whole group minimally as a rigid unit to clear all immovable boxes.
   const immovable = new Field()
   for (const [name, box] of field.entries()) {
     if (!may(name)) immovable.add(name, box)
   }
-  const shift = findGroupClearShift(anchors, immovable)
+  const shift = findGroupClearShift(valid, immovable)
   const movedAnchors = new Map<string, Box>()
-  for (const [name, box] of anchors) {
+  for (const [name, box] of valid) {
     movedAnchors.set(name, { ...box, x: box.x + shift.dx, y: box.y + shift.dy })
   }
   const pushed = resolveAnchored(movedAnchors, field, may) ?? new Map()
@@ -612,14 +617,17 @@ function sizesOf(box: Box, tall: ((w: number) => number) | undefined, smallest: 
 
 /** Shrunk to fit, it grows back about its centre as far as it stays clear by a gap, up to its own width. */
 function grown(box: Box, most: number, field: Field, tall?: (w: number) => number): Box {
-  if (!tall || box.w >= most) return box
+  if (!tall || !Number.isFinite(most) || box.w >= most) return box
   const [cx, cy] = [box.x + box.w / 2, box.y + box.h / 2]
   const at = (w: number): Box => {
     const h = tall(w)
     return { x: Math.round(cx - w / 2), y: Math.round(cy - h / 2), w, h }
   }
-  const clear = (w: number) => !field.under(around(at(w), GAP)).size
-  let [fits, not] = [box.w, most + 1]
+  const clear = (w: number) => {
+    const candidate = at(w)
+    return Number.isFinite(candidate.h) && candidate.h > 0 && !field.under(around(candidate, GAP)).size
+  }
+  let [fits, not] = [Math.floor(box.w), Math.floor(most) + 1]
   while (not - fits > 1) {
     const mid = Math.floor((fits + not) / 2)
     if (clear(mid)) fits = mid

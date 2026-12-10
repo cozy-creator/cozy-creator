@@ -587,3 +587,87 @@ test("CanvasStore.separate() on project open separates overlapping image boxes w
 
   store.retire()
 })
+
+test("fit() and grown() terminate cleanly on non-integer fractional widths (bodyWidth) and fitGroup skips non-finite boxes", async () => {
+  const { Field, fit, fitGroup } = await loadTs("canvas/clear.ts")
+  // Tight gap where box.w = 233.333333 shrinks slightly and grown() binary-searches up to most = 233.333333.
+  const field = new Field()
+  field.add("left", { x: 0, y: 0, w: 200, h: 200 })
+  field.add("right", { x: 465, y: 0, w: 200, h: 200 })
+  const fracBox = { x: 215, y: 0, w: 233.3333333, h: 200 }
+  const fitted = fit(fracBox, field, {
+    pushes: () => true,
+    tall: (w) => (w * 200) / 233.3333333,
+  })
+  assert.ok(Number.isFinite(fitted.x) && Number.isFinite(fitted.w) && fitted.w > 0)
+  assertNoOverlaps(
+    new Map([
+      ["left", fitted.pushed.get("left") ?? { x: 0, y: 0, w: 200, h: 200 }],
+      ["right", fitted.pushed.get("right") ?? { x: 465, y: 0, w: 200, h: 200 }],
+      ["mover", { x: fitted.x, y: fitted.y, w: fitted.w, h: fitted.h }],
+    ]),
+    0,
+    "non-integer width fit",
+  )
+
+  // fitGroup gracefully ignores non-finite anchors.
+  const res = fitGroup(new Map([["bad", { x: NaN, y: 0, w: 240, h: 200 }]]), field, () => true)
+  assert.equal(res.anchors.size, 0)
+})
+
+test("stale applyCanvas preserves local move masks instead of clearing them prematurely", async () => {
+  const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+  const { Board } = await loadTs("canvas/board/Board.ts")
+
+  let moveCount = 0
+  const client = {
+    async moveCards() {
+      moveCount++
+      return { seq: moveCount + 10, kept: {} }
+    },
+  }
+  const outbox = {
+    add(action) {
+      Promise.resolve()
+        .then(() => action.send(new AbortController().signal, "act-1"))
+        .then((res) => action.done?.(res), (err) => action.refused?.(err))
+    },
+    owing: () => () => {},
+    wait: () => Promise.resolve(),
+  }
+
+  const store = new CanvasStore(client, outbox, "proj-mask", [])
+  const board = new Board()
+  store.attach(board)
+  store.applyCanvas({ boxA: { x: 0, y: 0, w: 240 } }, 0, 1)
+  store.applyState({
+    id: "proj-mask",
+    assets: [{ name: "boxA", standing: "missing", kind: "image", noun: "version", tool: "fibo-2/image", versions: 0, status: "", fields: { node_kind: "image" }, chosen: [] }],
+    entities: [],
+    began: 1,
+    wholeBegan: 1,
+  })
+
+  // User drags boxA to (300, 100), installing a mask at (300, 100).
+  const node = board.byName("boxA")
+  store.dragStarted([node])
+  board.updateNode(node.id, { position: { x: 300, y: 100 } })
+  store.dragStopped([board.getNode(node.id)])
+  await new Promise((r) => setTimeout(r, 15))
+  const callsAfterDrag = moveCount
+
+  // Stale full GET /canvas arrives with old position (0, 0) while mask is still active.
+  store.applyCanvas({ boxA: { x: 0, y: 0, w: 240 } }, 0, 2)
+  assert.equal(store.position("boxA")?.x, 300, "stale applyCanvas must not revert boxA")
+
+  // Subsequent stale SSE echo (0, 0) must STILL be ignored because mask was NOT cleared by stale applyCanvas!
+  store.applyRows({ boxA: { x: 0, y: 0, w: 240 } }, 3)
+  assert.equal(store.position("boxA")?.x, 300, "stale SSE echo after stale applyCanvas must still be masked")
+  assert.equal(moveCount, callsAfterDrag, "masked echoes must not re-trigger moves")
+
+  // Finally our own echo (300, 100) arrives and cleanly clears the mask without re-settling.
+  store.applyRows({ boxA: { x: 300, y: 100, w: 240 } }, 4)
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(moveCount, callsAfterDrag)
+  store.retire()
+})
