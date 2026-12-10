@@ -426,7 +426,7 @@ running() {
   python3 -c 'import re, sys
 for line in open(sys.argv[1], encoding="utf-8"):
     if re.match(r"^│?\s*local\b", line):
-        m = re.search(r"\b(\d+)/(\d+)\b", line)
+        m = re.search(r"(?<=\s)(\d+)/(\d+)(?=\s|$)", line)
         if m:
             print(int(m.group(1)))
             break' "$1" 2> /dev/null

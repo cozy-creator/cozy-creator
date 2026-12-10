@@ -204,6 +204,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         &action_tx,
     )
     .await?;
+    drop(keys);
     drop(tasks);
     drop(guard);
     Ok(ExitCode::SUCCESS)
@@ -605,12 +606,12 @@ impl App {
                 self.gpu_use.retain(|name, _| {
                     self.machines
                         .iter()
-                        .any(|m| m.name == *name && m.state != MachineState::Ended)
+                        .any(|m| m.name == *name && m.state == MachineState::Ready)
                 });
             }
             LiveEvent::MachineUpdated(machine) => {
                 let machine = *machine;
-                if machine.state == MachineState::Ended {
+                if machine.state != MachineState::Ready {
                     self.gpu_use.remove(&machine.name);
                 }
                 match self.machines.iter_mut().find(|m| m.name == machine.name) {
@@ -1324,6 +1325,12 @@ fn machine_detail_lines(machine: &Machine, gpu_use: Option<&GpuUse>) -> Vec<Line
             Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
         )));
     }
+    if let Some(why) = &machine.end_failed {
+        lines.push(Line::from(Span::styled(
+            format!("alert: end failed: {why}"),
+            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    }
     if let Some(status) = &machine.status {
         for slow in status.slowed() {
             lines.push(Line::from(Span::styled(
@@ -1404,6 +1411,7 @@ async fn drive<B: Backend>(
     actions: &mpsc::UnboundedSender<PendingAction>,
 ) -> Result<(), Error> {
     let drew = |e: B::Error| terminal_error(io::Error::other(e.to_string()));
+    let mut events_open = true;
     loop {
         terminal.draw(|frame| app.draw(frame)).map_err(drew)?;
         enum Wake {
@@ -1413,7 +1421,7 @@ async fn drive<B: Backend>(
             Signal,
         }
         let wake = tokio::select! {
-            event = events.recv() => Wake::Event(event),
+            event = events.recv(), if events_open => Wake::Event(event),
             input = keys.next() => Wake::Input(input),
             () = signals.next() => Wake::Signal,
             () = tokio::time::sleep(TICK_INTERVAL) => Wake::Tick,
@@ -1422,7 +1430,7 @@ async fn drive<B: Backend>(
             Wake::Signal => return Ok(()),
             Wake::Tick => {}
             Wake::Event(Some(event)) => app.apply_event(event),
-            Wake::Event(None) => {}
+            Wake::Event(None) => events_open = false,
             Wake::Input(None) => return Ok(()),
             Wake::Input(Some(input)) => match input.map_err(terminal_error)? {
                 Input::Key(key) if key.kind == KeyEventKind::Press => match app.handle_key(key) {

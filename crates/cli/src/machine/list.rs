@@ -148,7 +148,7 @@ pub(crate) async fn show(ctx: &Context, name: &str) -> Result<ExitCode, Error> {
 
 /// Its GPUs' use now, as the machine reads it; none from a machine not up, one whose Cozy (or this computer's Calcifer) is from
 /// before it reported it, or one that didn't answer.
-pub(crate) async fn gpu_use_now(ctx: &Context, m: &Machine) -> Option<GpuUse> {
+async fn gpu_use_now(ctx: &Context, m: &Machine) -> Option<GpuUse> {
     if m.state != MachineState::Ready {
         return None;
     }
