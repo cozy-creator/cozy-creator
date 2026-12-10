@@ -21,16 +21,34 @@ export const held = new Set<number>()
 export const notes = signal<Note[]>([])
 /** Every note this page has said, newest last (Paul, 11-16: "go back and read ones you missed"). Kept for the page's life, nowhere else. */
 export const past = signal<Note[]>([])
-/** Notes said since the history was last open. */
+/** IDs of notifications in `past` that have not yet been viewed (Paul, 2026-12-09). */
+export const unviewed = signal<ReadonlySet<number>>(new Set())
+/** Count of unviewed notifications; always synchronized with `unviewed.get().size`. */
 export const unread = signal(0)
 /** What's open over the notes: the history, or one note in full (`back`: Esc goes back to the history). */
 export const opened = signal<{ history: true } | { note: number; back: boolean } | null>(null)
 let last = 0
+const timers = new Map<number, ReturnType<typeof setTimeout>>()
 
 /** Every note goes by itself (Paul, 11-16): after this long, or `OFFERED_MS` with something to press. */
 const SAID_MS = 6_000
 const OFFERED_MS = 10_000
-const KEPT = 100
+export const KEPT = 100
+
+function setUnviewed(next: Set<number>) {
+  unviewed.set(next)
+  unread.set(next.size)
+}
+
+function clearTimer(id: number) {
+  const timer = timers.get(id)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    timers.delete(id)
+  }
+}
+
+export const isUnviewed = (id: number) => unviewed.get().has(id)
 
 export function say(message: string, error?: unknown, offer?: { action?: NonNullable<Note["action"]>; picture?: Note["picture"] }): number {
   const body = error instanceof ApiError ? error.body : undefined
@@ -40,28 +58,73 @@ export function say(message: string, error?: unknown, offer?: { action?: NonNull
   const copy = error === undefined ? undefined : body ? bodyText({ ...body, message: text }) : errorText({ message: text })
   const note = { id, message: text, remedy: body?.remedy ?? undefined, action: offer?.action, copy, picture: offer?.picture }
   notes.set([...notes.get().slice(-7), note])
-  past.set([...past.get().slice(1 - KEPT), note])
-  const open = opened.get()
-  if (!open || ("back" in open && !open.back)) unread.set(unread.get() + 1)
+  const nextPast = [...past.get().slice(1 - KEPT), note]
+  past.set(nextPast)
+  const kept = new Set(nextPast.map((item) => item.id))
+  const nextUnviewed = new Set<number>()
+  for (const existing of unviewed.get()) {
+    if (kept.has(existing)) nextUnviewed.add(existing)
+  }
+  nextUnviewed.add(id)
+  setUnviewed(nextUnviewed)
   expire(id, offer?.action ? OFFERED_MS : SAID_MS)
   return id
 }
 
 /** Its time runs out after `ms`, unless the notes are held then: the pointer or the keys on one, its text selected, or a note or the history
- *  open over them. Then it waits until they're let go. */
+ *  open over them. Then it waits until they're let go. Auto-expiring hides the live toast without marking the notification viewed. */
 function expire(id: number, ms: number) {
-  setTimeout(() => {
-    const selected = window.getSelection()
+  clearTimer(id)
+  const timer = setTimeout(() => {
+    timers.delete(id)
+    if (!notes.get().some((note) => note.id === id)) return
+    const selected = typeof window !== "undefined" ? window.getSelection?.() : null
     const inIt = Boolean(selected && !selected.isCollapsed && selected.anchorNode?.parentElement?.closest(`[data-note="${id}"]`))
-    const keys = Boolean(document.activeElement?.closest(".note-stack"))
+    const keys = Boolean(typeof document !== "undefined" && document.activeElement?.closest?.(".note-stack"))
     if (opened.get() || notes.get().some((note) => held.has(note.id)) || inIt || keys) expire(id, 1_000)
     else dismiss(id)
   }, ms)
+  timers.set(id, timer)
 }
 
-export function dismiss(id: number) {
+export function markViewed(id: number) {
+  const current = unviewed.get()
+  if (!current.has(id)) return
+  const next = new Set(current)
+  next.delete(id)
+  setUnviewed(next)
+}
+
+export function markAllViewed() {
+  if (unviewed.get().size === 0 && unread.get() === 0) return
+  setUnviewed(new Set())
+}
+
+export function dismiss(id: number, options?: { viewed?: boolean }) {
+  clearTimer(id)
   held.delete(id)
   notes.set(notes.get().filter((note) => note.id !== id))
+  if (options?.viewed) markViewed(id)
+}
+
+export function removePast(id: number) {
+  clearTimer(id)
+  held.delete(id)
+  notes.set(notes.get().filter((note) => note.id !== id))
+  past.set(past.get().filter((note) => note.id !== id))
+  markViewed(id)
+  const open = opened.get()
+  if (open && "note" in open && open.note === id) close()
+}
+
+export function clearHistory() {
+  for (const id of [...timers.keys()]) clearTimer(id)
+  held.clear()
+  notes.set([])
+  past.set([])
+  markAllViewed()
+  const open = opened.get()
+  if (open && "note" in open) close()
 }
 
 /** What its one line leaves out, beyond words cut short: the error's text past its message and remedy (its code, run, what it said in full). */
@@ -71,18 +134,18 @@ export const details = (note: Note) =>
     .filter((line) => line !== note.message && line !== note.remedy)
     .join("\n") ?? ""
 
-/** A note opens in full when its line can't show all of it: a remedy, an error's details or a picture (or its words cut short, which the line
- *  measures). */
-export const hasMore = (note: Note) => Boolean(note.remedy || note.picture || details(note))
+/** A note opens in full when its line can't show all of it: copyable error text, a remedy, an error's details or a picture (or its words
+ *  cut short, which the line measures). */
+export const hasMore = (note: Note) => Boolean(note.copy || note.remedy || note.picture || details(note))
 
 export function openNote(id: number, back: boolean) {
   held.clear()
+  markViewed(id)
   opened.set({ note: id, back })
 }
 
 export function openHistory() {
   held.clear()
-  unread.set(0)
   opened.set({ history: true })
 }
 

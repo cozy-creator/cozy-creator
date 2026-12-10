@@ -142,6 +142,39 @@
 }
 .notes-log {
   padding: 6px;
+  gap: 4px;
+}
+.notes-log-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.notes-log-title {
+  font-size: var(--heading);
+  font-weight: var(--w-heading);
+  color: var(--ink);
+}
+.notes-log-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.notes-log-action {
+  padding: 2px 7px;
+  border: none;
+  border-radius: var(--round);
+  background: none;
+  color: var(--mute);
+  font: 600 var(--small) / 1.4 var(--sans);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.notes-log-action:hover {
+  background: var(--tint2);
+  color: var(--ink);
 }
 .notes-log ul {
   margin: 0;
@@ -161,6 +194,24 @@
 }
 .notes-log .note[data-opens]:hover {
   background: var(--tint2);
+}
+.note-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ember);
+}
+.note-dot-read {
+  background: transparent;
+}
+.notes-log .note[data-unviewed] .line {
+  color: var(--ink);
+  font-weight: 600;
+}
+.notes-log .note[data-viewed] .line {
+  color: var(--mute);
+  font-weight: 400;
 }
 .notes-none {
   margin: 4px 6px;

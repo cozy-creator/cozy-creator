@@ -3,7 +3,25 @@ import { useConnection } from "../app/Connection"
 import { useAskedImage } from "../app/media"
 import { CopyError } from "./CopyError"
 import { Icon } from "./Icon"
-import { close, details, dismiss, hasMore, held, type Note, notes, openHistory, opened, openNote, past, unread } from "./notes"
+import {
+  clearHistory,
+  close,
+  details,
+  dismiss,
+  hasMore,
+  held,
+  markAllViewed,
+  markViewed,
+  type Note,
+  notes,
+  openHistory,
+  opened,
+  openNote,
+  past,
+  removePast,
+  unread,
+  unviewed,
+} from "./notes"
 import { pressBeganOutside } from "./press"
 import { useSignal } from "./signal"
 import "./NoteList.css"
@@ -24,9 +42,21 @@ const Glyph = ({ d }: { d: string }) => (
 const BELL = "M10 3.2a4.8 4.8 0 00-4.8 4.8v3.6L3.7 14h12.6l-1.5-2.4V8A4.8 4.8 0 0010 3.2zM8.2 16.4a1.9 1.9 0 003.6 0"
 const MORE = "M5.5 12.5L10 8l4.5 4.5"
 
-/** One note on one line (Paul, 11-16): its words cut short with an ellipsis, its buttons on the line. One with more to see than its line
- *  shows (words cut short, a remedy, an error's details, a picture) opens in full on a click or on its ⌃; any other doesn't. */
-function Line({ note, live, open }: { note: Note; live: boolean; open: () => void }) {
+/** One note on one line (Paul, 11-16): its words cut short with an ellipsis, its buttons on the line. History rows always expand on click
+ *  or ⌃ so every notification can be read and copied in full; live toasts expand when they have more to show than fits on the line. */
+function Line({
+  note,
+  live,
+  isUnviewed,
+  open,
+  onRemove,
+}: {
+  note: Note
+  live: boolean
+  isUnviewed?: boolean
+  open: () => void
+  onRemove?: () => void
+}) {
   const words = useRef<HTMLSpanElement>(null)
   const [cut, setCut] = useState(false)
   useLayoutEffect(() => {
@@ -38,22 +68,26 @@ function Line({ note, live, open }: { note: Note; live: boolean; open: () => voi
     sized.observe(line)
     return () => sized.disconnect()
   }, [note.message])
-  const opens = cut || hasMore(note)
+  const opens = !live || cut || hasMore(note)
   return (
     <div
       className="note"
       data-note={note.id}
       data-opens={opens || undefined}
+      data-unviewed={!live && isUnviewed ? "" : undefined}
+      data-viewed={!live && !isUnviewed ? "" : undefined}
       onPointerEnter={live ? () => held.add(note.id) : undefined}
       onPointerLeave={live ? () => held.delete(note.id) : undefined}
       onClick={(event) => {
-        if (!opens || (event.target instanceof Element && event.target.closest("button"))) return
+        if (event.target instanceof Element && event.target.closest("button")) return
         // Words selected to copy, not a click.
         const selected = window.getSelection()
         if (selected && !selected.isCollapsed && event.currentTarget.contains(selected.anchorNode)) return
-        open()
+        if (opens) open()
+        else if (!live && isUnviewed) markViewed(note.id)
       }}
     >
+      {!live && <span className={isUnviewed ? "note-dot" : "note-dot note-dot-read"} aria-label={isUnviewed ? "Unread" : undefined} aria-hidden={!isUnviewed || undefined} />}
       {note.picture && <NotePicture picture={note.picture} />}
       <span ref={words} className="line">
         {note.message}
@@ -63,21 +97,33 @@ function Line({ note, live, open }: { note: Note; live: boolean; open: () => voi
           <Glyph d={MORE} />
         </button>
       )}
-      {note.copy && <CopyError text={note.copy} />}
       {live && note.action && (
         <button
           type="button"
           className="tb note-act"
           onClick={() => {
-            dismiss(note.id)
+            dismiss(note.id, { viewed: true })
             note.action?.run()
           }}
         >
           {note.action.label}
         </button>
       )}
-      {live && (
-        <button type="button" className="iconb" aria-label="Dismiss" onClick={() => dismiss(note.id)}>
+      {live ? (
+        <button type="button" className="iconb" aria-label="Dismiss" title="Dismiss" onClick={() => dismiss(note.id, { viewed: true })}>
+          <Icon name="close" />
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="iconb note-remove"
+          aria-label="Remove notification"
+          title="Remove notification"
+          onClick={(event) => {
+            event.stopPropagation()
+            onRemove?.()
+          }}
+        >
           <Icon name="close" />
         </button>
       )}
@@ -94,7 +140,7 @@ function Opened({ note, live, back }: { note: Note; live: boolean; back: () => v
     <div ref={shell} className="note-open" role="dialog" aria-label="Notification" tabIndex={-1} onKeyDown={(event) => event.stopPropagation()}>
       <div className="note-open-head">
         <p className="note-open-message">{note.message}</p>
-        {note.copy && <CopyError text={note.copy} />}
+        <CopyError text={note.copy ?? note.message} />
         <button type="button" className="iconb" aria-label="Close" title="Close" onClick={back}>
           <Icon name="close" />
         </button>
@@ -113,7 +159,7 @@ function Opened({ note, live, back }: { note: Note; live: boolean; back: () => v
             className="tb"
             onClick={() => {
               close()
-              dismiss(note.id)
+              dismiss(note.id, { viewed: true })
               note.action?.run()
             }}
           >
@@ -126,19 +172,40 @@ function Opened({ note, live, back }: { note: Note; live: boolean; back: () => v
 }
 
 /** Every note this page has said, newest first, each on its line as it was said; one opens in full as a note does. */
-function History({ said }: { said: Note[] }) {
+function History({ said, unviewedIds, count }: { said: Note[]; unviewedIds: ReadonlySet<number>; count: number }) {
   const shell = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => shell.current?.focus({ preventScroll: true }), [])
   return (
     <div ref={shell} className="note-open notes-log" role="dialog" aria-label="Notifications" tabIndex={-1} onKeyDown={(event) => event.stopPropagation()}>
       {said.length ? (
-        <ul>
-          {[...said].reverse().map((note) => (
-            <li key={note.id}>
-              <Line note={note} live={false} open={() => openNote(note.id, true)} />
-            </li>
-          ))}
-        </ul>
+        <>
+          <div className="notes-log-head">
+            <span className="notes-log-title">Notifications</span>
+            <div className="notes-log-actions">
+              {count > 0 && (
+                <button type="button" className="notes-log-action" onClick={markAllViewed}>
+                  Mark all read
+                </button>
+              )}
+              <button type="button" className="notes-log-action" onClick={clearHistory}>
+                Clear all
+              </button>
+            </div>
+          </div>
+          <ul>
+            {[...said].reverse().map((note) => (
+              <li key={note.id}>
+                <Line
+                  note={note}
+                  live={false}
+                  isUnviewed={unviewedIds.has(note.id)}
+                  open={() => openNote(note.id, true)}
+                  onRemove={() => removePast(note.id)}
+                />
+              </li>
+            ))}
+          </ul>
+        </>
       ) : (
         <p className="notes-none">No notifications yet.</p>
       )}
@@ -152,6 +219,7 @@ export function Notes() {
   const lines = useSignal(notes)
   const said = useSignal(past)
   const open = useSignal(opened)
+  const unviewedIds = useSignal(unviewed)
   const count = useSignal(unread)
   const root = useRef<HTMLDivElement>(null)
   // Where the keys go once what's open closes: back where they came from.
@@ -164,6 +232,7 @@ export function Notes() {
   })
   const listing = Boolean(open && "history" in open)
   const shown = open && "note" in open ? (said.find((note) => note.id === open.note) ?? lines.find((note) => note.id === open.note)) : undefined
+  const bellLabel = count > 0 ? `Notifications (${count} unread)` : "Notifications"
   const back = () => {
     const now = opened.get()
     if (!now) return
@@ -200,7 +269,7 @@ export function Notes() {
   return (
     <div className="notes" ref={root}>
       {listing ? (
-        <History said={said} />
+        <History said={said} unviewedIds={unviewedIds} count={count} />
       ) : shown ? (
         <Opened note={shown} live={lines.some((note) => note.id === shown.id)} back={back} />
       ) : (
@@ -215,8 +284,8 @@ export function Notes() {
       <button
         type="button"
         className="notes-bell"
-        aria-label="Notifications"
-        title="Notifications"
+        aria-label={bellLabel}
+        title={bellLabel}
         aria-haspopup="dialog"
         aria-expanded={listing}
         onClick={() => (listing ? back() : openHistory())}
