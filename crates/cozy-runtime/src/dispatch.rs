@@ -104,6 +104,11 @@ fn try_resolve_dit_component(
             .map_err(|e| Error::Config(e.to_string()))?;
         return Ok(Some(Box::new(model)));
     }
+    if hidream_o1::looks_like_hidream_o1_component(comp) {
+        let model = hidream_o1::HiDreamO1Model::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
     if minimax_h3::looks_like_minimax_h3_component(comp) {
         // `p-h3-image` shares the 638-tensor `MiniMaxH3Transformer3DModel` (including
         // `audio_proj_in.weight` for 4 dummy audio rows). Disambiguate when the checkpoint carries
@@ -424,10 +429,13 @@ pub fn resolve_model(header: &Header) -> Result<ResolvedModel> {
         return Ok(ResolvedModel::Dit(arch));
     }
 
-    if let Some(comp) = header.component("model")
-        && let Some(model) = try_resolve_non_dit_component(comp)?
-    {
-        return Ok(model);
+    if let Some(comp) = header.component("model") {
+        if let Some(arch) = try_resolve_dit_component(comp, header)? {
+            return Ok(ResolvedModel::Dit(arch));
+        }
+        if let Some(model) = try_resolve_non_dit_component(comp)? {
+            return Ok(model);
+        }
     }
 
     for comp in header.components() {
@@ -473,6 +481,7 @@ pub const SUPPORTED_MODEL_FAMILIES: &[ModelFamily] = &[
     ModelFamily::RelayVsr,
     ModelFamily::Sdxl,
     ModelFamily::Anima,
+    ModelFamily::HiDreamO1,
     ModelFamily::UpscaleDat2,
     ModelFamily::BiRefNet,
 ];
@@ -733,6 +742,17 @@ mod tests {
             resolve_model_family(&biref_header).unwrap(),
             ModelFamily::BiRefNet
         );
-        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 16);
+        // HiDream-O1 pixel-space UiT (`component = "model"`, 758 loaded keys)
+        let hidream = hidream_o1::HiDreamO1Model::full();
+        let hidream_header = header_for_arch(&hidream);
+        let hidream_resolved = resolve_model(&hidream_header).unwrap();
+        assert_eq!(hidream_resolved.family(), ModelFamily::HiDreamO1);
+        assert!(hidream_resolved.as_dit().is_some());
+        assert_eq!(
+            resolve_architecture(&hidream_header).unwrap().family(),
+            ModelFamily::HiDreamO1
+        );
+
+        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 17);
     }
 }

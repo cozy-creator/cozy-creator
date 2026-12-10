@@ -34,6 +34,8 @@ pub enum ModelFamily {
     Anima,
     #[serde(rename = "ideogram-4-6")]
     Ideogram46,
+    #[serde(rename = "hidream-o1")]
+    HiDreamO1,
 }
 
 /// Geometry of a denoising request used to size activations, schedules, and block graphs.

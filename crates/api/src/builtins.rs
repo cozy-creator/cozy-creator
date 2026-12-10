@@ -149,6 +149,16 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         interface_json: include_str!("../builtins/flux.3-klein.json"),
     },
     BuiltinPackage {
+        package: "_/hidream-o1",
+        aliases: &["_/hidream_o1"],
+        release: "0.4.0",
+        application: "hidream_o1:app",
+        summary: "Cozy text-to-image and reference editing with HiDream-O1-Image, full and Dev",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("hidream-o1"),
+        interface_json: include_str!("../builtins/hidream-o1.json"),
+    },
+    BuiltinPackage {
         package: "_/ideogram-4-6",
         aliases: &["_/ideogram-4.6", "_/ideogram46"],
         release: "0.1.0",
@@ -377,7 +387,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 20);
+        assert_eq!(BUILTINS.len(), 21);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -450,7 +460,16 @@ mod tests {
             find_by_application("qwen_image_2:app").map(|b| b.package),
             Some("_/qwen-image-2")
         );
+        assert_eq!(
+            find("hidream-o1").map(|b| b.package),
+            Some("_/hidream-o1")
+        );
+        assert_eq!(
+            find_by_application("hidream_o1:app").map(|b| b.package),
+            Some("_/hidream-o1")
+        );
         assert!(tool_of("flux-2/image").is_some());
+        assert!(tool_of("hidream-o1/generate").is_some());
         assert!(tool_of("_/minimax-h3/generate").is_some());
         assert!(tool_of("orbit").is_some());
     }
@@ -458,8 +477,6 @@ mod tests {
     #[test]
     fn legacy_python_packages_are_not_builtins() {
         for legacy in [
-            "hidream-o1",
-            "_/hidream-o1",
             "hunyuan-image-3",
             "ideogram-4",
             "qwen-image",

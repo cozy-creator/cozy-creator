@@ -387,6 +387,7 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         "upscale-dat2",
         "birefnet",
         "anima",
+        "hidream-o1",
     ];
     if STRASSEN_PREFIXES
         .iter()
