@@ -733,13 +733,35 @@ fn invocables(
 ) -> (Vec<CallInterface>, Callables) {
     let mut rows = vec![];
     let mut callables: Callables = HashMap::new();
-    let apps = std::iter::once((application, own, false))
-        .chain(std::iter::once((generation.application.as_str(), &generation.interface, false)))
-        .chain(generation.callees.iter().map(|c| {
-            (c.application.as_str(), &c.interface, c.package == crate::catalog::BUILTIN_PACKAGE)
-        }));
+    let is_wasm = generation
+        .native_executor
+        .as_ref()
+        .is_some_and(crate::native_executor::NativeExecutor::is_wasm);
+    let wasm_builtins: Vec<(String, Value)> = if is_wasm {
+        api::builtins::all()
+            .iter()
+            .map(|b| (b.application.to_owned(), b.interface_value()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Sandboxed `.wasm` generations may ONLY call public built-in Strassen/LLM packages —
+    // never themselves or arbitrary sibling callees — preventing self-recursion / call bombs.
+    let apps: Vec<(&str, &Value, bool)> = if is_wasm {
+        wasm_builtins
+            .iter()
+            .map(|(app, iface)| (app.as_str(), iface, true))
+            .collect()
+    } else {
+        std::iter::once((application, own, false))
+            .chain(std::iter::once((generation.application.as_str(), &generation.interface, false)))
+            .chain(generation.callees.iter().map(|c| {
+                (c.application.as_str(), &c.interface, c.package == crate::catalog::BUILTIN_PACKAGE)
+            }))
+            .collect()
+    };
     for (owner, interface, builtin) in apps {
-        let own = owner == application;
+        let own = !is_wasm && owner == application;
         for entry in api::interface::entrypoints(interface) {
             let (Some((module, export)), Some(name)) =
                 (api::interface::callable(entry), api::interface::name(entry))
@@ -1126,4 +1148,59 @@ fn record_call(
 fn child_traceback(engine: &Engine, child: &str) -> String {
     let bundle = engine.triage(child).ok().flatten();
     bundle.and_then(|(_, bundle)| crate::triage::detail(&bundle)).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod wasm_invocable_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn wasm_generation_invocables_exclude_self_calls_and_expose_only_builtins() {
+        let own_iface = json!({
+            "format": "cozy.package.interface/1",
+            "application": "demo_wasm:app",
+            "entrypoints": [{
+                "name": "run",
+                "invocable": { "module": "demo_wasm", "export": "run" },
+                "request": { "fields": [] },
+                "result": { "fields": [] },
+                "models": []
+            }]
+        });
+        let gen = crate::catalog::Generation {
+            identity: "gen-wasm".into(),
+            package: "acme/demo-wasm".into(),
+            version: "0.1.0".into(),
+            application: "demo_wasm:app".into(),
+            python: PathBuf::new(),
+            native_executor: Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                binary: PathBuf::from("/usr/bin/cozy-runtime"),
+                wasm_module: PathBuf::from("/tmp/module.wasm"),
+                wasm_sha256: "a".repeat(64),
+            }),
+            dependencies: vec![],
+            interface: own_iface.clone(),
+            source_digest: String::new(),
+            callees: vec![],
+            closures: std::collections::BTreeMap::new(),
+            sdk_fallback: String::new(),
+            runtime_build: String::new(),
+            environment: String::new(),
+        };
+
+        let (rows, callables) = invocables(&gen, "demo_wasm:app", &own_iface);
+        assert!(
+            !callables.contains_key(&("demo_wasm".into(), "run".into())),
+            "wasm generation must not register self-call"
+        );
+        assert!(
+            rows.iter().all(|row| !row.self_call),
+            "wasm generation must never expose self_call rows"
+        );
+        assert!(
+            callables.contains_key(&("sdxl".into(), "generate".into())),
+            "wasm generation should expose built-in sdxl:generate"
+        );
+    }
 }

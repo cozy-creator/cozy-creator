@@ -103,6 +103,12 @@ pub(crate) enum NativeFamily {
 pub(crate) enum NativeExecutor {
     /// Native Strassen worker (`cozy-runtime`).
     Strassen(PathBuf),
+    /// Sandboxed `.wasm` package executed inside `cozy-runtime`'s `wasmtime` host.
+    StrassenWasm {
+        binary: PathBuf,
+        wasm_module: PathBuf,
+        wasm_sha256: String,
+    },
     /// Native libllama worker (`cozy-llm`).
     Llm(PathBuf),
 }
@@ -111,14 +117,34 @@ impl NativeExecutor {
     /// Path to the native executor binary.
     pub(crate) fn binary(&self) -> &Path {
         match self {
-            Self::Strassen(path) | Self::Llm(path) => path.as_path(),
+            Self::Strassen(path) | Self::Llm(path) | Self::StrassenWasm { binary: path, .. } => {
+                path.as_path()
+            }
         }
+    }
+
+    /// When this executor hosts a sandboxed `.wasm` module, returns `(wasm_module_path, sha256)`.
+    pub(crate) fn wasm_module(&self) -> Option<(&Path, &str)> {
+        match self {
+            Self::StrassenWasm {
+                wasm_module,
+                wasm_sha256,
+                ..
+            } => Some((wasm_module.as_path(), wasm_sha256.as_str())),
+            Self::Strassen(_) | Self::Llm(_) => None,
+        }
+    }
+
+    /// Whether this executor hosts a sandboxed `.wasm` plugin.
+    pub(crate) fn is_wasm(&self) -> bool {
+        matches!(self, Self::StrassenWasm { .. })
     }
 
     /// Stable machine-readable identifier for this executor kind.
     pub(crate) fn kind_str(&self) -> &'static str {
         match self {
             Self::Strassen(_) => "cozy-runtime",
+            Self::StrassenWasm { .. } => "cozy-runtime-wasm",
             Self::Llm(_) => "cozy-llm",
         }
     }
@@ -130,7 +156,7 @@ impl NativeExecutor {
     /// `follower_pids: []`, so multi-GPU group scheduling must cap it to `degree = 1`.
     pub(crate) fn supports_multi_gpu_group(&self) -> bool {
         match self {
-            Self::Strassen(_) => false,
+            Self::Strassen(_) | Self::StrassenWasm { .. } => false,
             Self::Llm(_) => true,
         }
     }
@@ -141,7 +167,9 @@ impl NativeExecutor {
     /// - `cozy-llm` dials with `--socket <endpoint> --root <root>`.
     pub(crate) fn spawn_args(&self, socket: &Path, root: &Path) -> Vec<OsString> {
         match self {
-            Self::Strassen(_) => vec![OsString::from("--connect"), socket.as_os_str().to_os_string()],
+            Self::Strassen(_) | Self::StrassenWasm { .. } => {
+                vec![OsString::from("--connect"), socket.as_os_str().to_os_string()]
+            }
             Self::Llm(_) => vec![
                 OsString::from("--socket"),
                 socket.as_os_str().to_os_string(),
@@ -206,6 +234,21 @@ impl NativeDiscovery {
             strassen_only,
             runtime_bin,
             llm_bin,
+        }
+    }
+
+    /// Select the `cozy-runtime` binary for hosting a sandboxed `.wasm` plugin package.
+    pub(crate) fn select_runtime_for_wasm(&self, package: &str) -> Result<PathBuf, NativeRefusal> {
+        let _backend = self.backend.clone()?;
+        self.strassen_only.clone()?;
+        match self.runtime_bin.clone()? {
+            Some(path) => Ok(path),
+            None => Err(missing_binary_refusal(
+                RUNTIME_BIN_NAME,
+                ENV_RUNTIME_BIN,
+                package,
+                "Wasm plugin execution",
+            )),
         }
     }
 
@@ -1318,6 +1361,8 @@ mod tests {
             display_limit: vec![],
             display_pace: None,
             dev: false,
+            wasm_module: None,
+            wasm_sha256: None,
         }));
         assert!(start.ok && start.quiescent);
 
@@ -1597,6 +1642,8 @@ mod tests {
                     display_limit: vec![],
                     display_pace: None,
                     dev: false,
+                    wasm_module: None,
+                    wasm_sha256: None,
                 }),
                 &mut Baseline,
             )

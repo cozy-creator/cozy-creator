@@ -1,0 +1,51 @@
+package cozy:%package@0.1.0;
+
+/// Host imports provided by `cozy-runtime` to sandboxed `.wasm` packages.
+///
+/// Sandboxed plugins run with zero WASI filesystem, network, process, or environment
+/// capabilities; every interaction with Cozy flows through these explicit, allowlisted
+/// host functions.
+interface host {
+    /// Stream a progress update to Engine / Calcifer (`Event::Progress`, `kind: "progress"`).
+    /// `fraction` is clamped to `0.0..=1.0` when finite.
+    report-progress: func(stage: string, fraction: option<f32>, detail: option<string>);
+
+    /// Emit a retained log line to Engine / Calcifer (`Event::Progress`, `kind: "log"`).
+    /// `level` is one of `"debug"`, `"info"`, `"warning"`, or `"error"`.
+    log: func(level: string, msg: string);
+
+    /// Delegate a sub-call to a built-in Strassen / LLM package (for example
+    /// `"sdxl/generate"`, `"flux-2/generate"`, or `"birefnet/remove_background"`),
+    /// passing a canonical JSON request string and returning the callee's JSON result.
+    call-builtin: func(target: string, request-json: string) -> result<string, string>;
+
+    /// Read raw bytes of an allowlisted input handle passed to this invocation
+    /// (by field path or digest). Unlisted handles and path traversals are refused.
+    read-input: func(handle: string) -> result<list<u8>, string>;
+
+    /// Write an output artifact into the invocation's spool directory, bounded by
+    /// `max_output_bytes`. Returns the Engine spool `asset_ref` (`attempt:<id>/<kind>/<idx>`).
+    write-output: func(name: string, mime: string, bytes: list<u8>) -> result<string, string>;
+}
+
+/// Core world implemented by every Cozy `.wasm` package component.
+world plugin {
+    import host;
+
+    /// Invoke a declared tool entrypoint with a JSON request object string, returning
+    /// a JSON result object string or an error message.
+    export invoke: func(entrypoint: string, request-json: string) -> result<string, string>;
+}
+
+/// Extended world for `.wasm` package components that also export self-describing
+/// `cozy.package.interface/1` JSON metadata via `describe()`.
+world describable-plugin {
+    import host;
+
+    /// Invoke a declared tool entrypoint with a JSON request object string, returning
+    /// a JSON result object string or an error message.
+    export invoke: func(entrypoint: string, request-json: string) -> result<string, string>;
+
+    /// Optional self-description returning a `cozy.package.interface/1` JSON document.
+    export describe: func() -> string;
+}

@@ -1529,6 +1529,8 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 display_limit: vec![],
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }))?;
             if !start.ok {
                 return Err(Error::TextEncoder(format_cozy_llama_refusal(

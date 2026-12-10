@@ -1687,6 +1687,7 @@ impl Runs {
         let asker = self.asker(id, spec);
         let mut request = self.request(id, None, Some((package.clone(), release.clone(), digest.clone(), card.clone())), hub.clone(), &asker, "", &[], "");
         request.card = self.sent_card(actor, card).ok()?;
+        request.wasm_object = self.sent_wasm(actor, request.card.as_deref()).ok().flatten();
         if self.publisher.held_installation(&self.service, actor, &request).ok()?.is_some() {
             return None;
         }
@@ -2045,7 +2046,22 @@ impl Runs {
         let card = release.as_ref().map(|(_, _, _, card)| card.clone()).unwrap_or_default();
         let mut request = self.request(id, held, release, hub, asker, entrypoint, choices, lane);
         request.card = self.sent_card(actor, &card)?;
+        request.wasm_object = self.sent_wasm(actor, request.card.as_deref())?;
         self.publisher.prepare_now(&self.service, actor, &request, observe, stop).map_err(|(code, message)| refused(code, message))
+    }
+
+    /// Resolve a `.wasm` object path referenced by a controller-pushed install card, if held.
+    fn sent_wasm(&self, actor: &str, card: Option<&[u8]>) -> Result<Option<PathBuf>, Refused> {
+        let Some(bytes) = card else {
+            return Ok(None);
+        };
+        let Some(sha) = crate::published::card_wasm_sha256(bytes) else {
+            return Ok(None);
+        };
+        Ok(self
+            .objects
+            .path(actor, &format!("sha256:{sha}"))?
+            .map(|(path, _)| path))
     }
 
     /// The install card `digest` names, as `actor` wrote it here (cl-1127); empty: none.
@@ -2065,6 +2081,7 @@ impl Runs {
         let (package, release, digest, _) = release.unwrap_or_default();
         Request {
             card: None,
+            wasm_object: None,
             run: id.into(),
             source: hub,
             package,
@@ -2110,6 +2127,23 @@ impl Runs {
         if self.contexts.lock().unwrap().get(&parent.id).is_some_and(|context| context.uncalled.contains(entrypoint)) {
             self.warn(&parent.id, "needs_rule_missed", &format!("{entrypoint} is called, though its caller's needs rule says this request doesn't call it, so its weights weren't fetched ahead. The rule is wrong for this request."));
         }
+        // Hard child-call nesting cap to prevent unbounded recursion / call bombs.
+        const MAX_CHILD_DEPTH: usize = 4;
+        let mut depth = 1usize;
+        let mut ancestor_id = parent.invocation.parent.clone();
+        while !ancestor_id.is_empty() && depth <= MAX_CHILD_DEPTH {
+            depth += 1;
+            match self.service.engine.get(&ancestor_id) {
+                Ok(ancestor) => ancestor_id = ancestor.invocation.parent,
+                Err(_) => break,
+            }
+        }
+        if depth > MAX_CHILD_DEPTH {
+            return Err(refused(
+                "child_depth_exceeded",
+                format!("child call nesting depth exceeds maximum of {MAX_CHILD_DEPTH}"),
+            ));
+        }
         let spec =
             self.child_spec(&actor, &parent.id, application, entrypoint, input, inputs, intent, &passed)?;
         self.submit(&actor, request, spec)
@@ -2151,10 +2185,43 @@ impl Runs {
         let context = self.contexts.lock().unwrap().get(parent).cloned().ok_or_else(|| {
             refused("child_call_refused", "the caller's preparation context is gone")
         })?;
-        let installed = self.service.engine.installation(actor, &context.installation)?
+        let installed_parent = self.service.engine.installation(actor, &context.installation)?
             .ok_or_else(|| refused("child_call_refused", "the caller's installation is gone"))?;
-        let caller = installed.package.clone();
-        let installed = self.callee_view(installed, application)?;
+        let caller = installed_parent.package.clone();
+        let parent_is_wasm = self
+            .service
+            .catalog
+            .record(&installed_parent.generation)
+            .ok()
+            .and_then(|rec| rec.native_executor)
+            .is_some_and(|native| native.is_wasm());
+        let (installed, child_source, child_application) = if parent_is_wasm {
+            // Sandboxed `.wasm` parents may ONLY invoke registered built-in Strassen/LLM packages,
+            // never themselves or arbitrary installations.
+            let builtin = api::builtins::find_by_application(application).ok_or_else(|| {
+                refused(
+                    "child_undeclared",
+                    format!("sandboxed wasm package may only call built-in packages, not {application}"),
+                )
+            })?;
+            let iface_bytes = serde_json::to_vec(&builtin.interface_value()).map_err(io::Error::other)?;
+            let view = Installation {
+                package: builtin.package.to_owned(),
+                release: String::new(),
+                interface: iface_bytes,
+                ..Default::default()
+            };
+            let src = Source::Release {
+                package: builtin.package.to_owned(),
+                release: String::new(),
+                digest: String::new(),
+                card: String::new(),
+            };
+            (view, src, String::new())
+        } else {
+            let view = self.callee_view(installed_parent, application)?;
+            (view, Source::Installation(context.installation.clone()), application.to_owned())
+        };
         let callee_interface: Value = serde_json::from_slice(&installed.interface)
             .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
         let prefix = format!("{entrypoint}.");
@@ -2164,7 +2231,7 @@ impl Runs {
             warm: false,
             set: None,
             parent: parent.into(),
-            source: Source::Installation(context.installation),
+            source: child_source,
             entrypoint: entrypoint.into(),
             input,
             inputs,
@@ -2196,7 +2263,7 @@ impl Runs {
             tensorfs: context.tensorfs,
             weights_destination: String::new(),
             owner: context.owner,
-            application: application.into(),
+            application: child_application,
             digest: digest.into(),
             journaled: vec![],
         };

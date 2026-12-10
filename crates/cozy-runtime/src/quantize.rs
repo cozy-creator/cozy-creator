@@ -992,6 +992,8 @@ mod tests {
                     display_limit: vec![],
                     display_pace: None,
                     dev: false,
+                    wasm_module: None,
+                    wasm_sha256: None,
                 }),
             )
             .unwrap();

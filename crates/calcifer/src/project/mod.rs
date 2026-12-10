@@ -6332,7 +6332,20 @@ impl Walk {
         // Local code is made ready on the machine the call goes to, its files and manifest sent
         // with every call: a machine that dropped them installs them in the call.
         let source = match &renderer.local {
-            None => v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: self.pinned(&hub, &renderer).map_err(named)?, ..Default::default() }),
+            None => {
+                if let Some(installed) = self.host.api().packages.resolve_installed(&renderer.package) {
+                    let (card_digest, wasm_inputs) = installed.stage_card().map_err(named)?;
+                    staged.extend(wasm_inputs);
+                    v1::Source::Release(v1::Release {
+                        package: renderer.package.clone(),
+                        release: installed.version,
+                        digest: format!("sha256:{}", installed.sha256),
+                        card: card_digest,
+                    })
+                } else {
+                    v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: self.pinned(&hub, &renderer).map_err(named)?, ..Default::default() })
+                }
+            }
             Some(path) => {
                 let began = std::time::Instant::now();
                 let prepared = self.again(|| async {

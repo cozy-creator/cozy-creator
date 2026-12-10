@@ -79,6 +79,36 @@ impl Card {
     pub fn has_wasm_artifact(&self) -> bool {
         self.wasm_artifact().is_some()
     }
+
+    /// Construct a synthetic release card for a locally installed or direct-file `.wasm` package.
+    pub fn from_wasm(
+        release: String,
+        summary: &str,
+        sha256: &str,
+        wit_version: &str,
+        size_bytes: u64,
+        interface_doc: Value,
+        interface: Interface,
+    ) -> Self {
+        let document = serde_json::json!({
+            "release": {
+                "release": release,
+                "digest": format!("sha256:{sha256}"),
+            },
+            "summary": summary,
+            "package_interface": interface_doc,
+            "wasm": {
+                "sha256": sha256,
+                "length": size_bytes,
+                "wit_version": wit_version,
+            },
+        });
+        Self {
+            release,
+            interface,
+            document,
+        }
+    }
 }
 
 /// Where `hub`'s cards live under `root`, the cozy home (`~/.cozy/cache/hub-cards/<host>/`,

@@ -70,6 +70,8 @@ pub(crate) struct Request {
     pub order: u64,
     /// The release's install card as its controller sent it (cl-1127): installed from in place of the Hub's plan.
     pub card: Option<Vec<u8>>,
+    /// Local path in Engine's object store to a `.wasm` module pushed alongside `card` (if any).
+    pub wasm_object: Option<PathBuf>,
 }
 
 impl Request {
@@ -850,6 +852,14 @@ impl Publisher {
     /// The installation the request's alias names for this signer, unless the run pinned a release digest other than the one its
     /// files were checked against (xs-196): then none, and the release is read again at its Hub, which must have the pinned files.
     fn held_by_alias(&self, service: &Service, actor: &str, request: &Request) -> io::Result<Option<Installation>> {
+        if request
+            .card
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<Card>(bytes).ok())
+            .is_some_and(|card| card.wasm.is_some())
+        {
+            return Ok(None);
+        }
         let Ok(expected_native) = crate::native_executor::NativeDiscovery::from_env().select(&request.package) else {
             return Ok(None);
         };
@@ -1081,16 +1091,228 @@ impl Publisher {
             "release_root_invalid",
             "package must be org/name".to_string(),
         ))?;
-        let native = crate::native_executor::NativeDiscovery::from_env()
-            .select(&request.package)
-            .map_err(|refusal| (refusal.code, refusal.detail))?;
-        let source = request.hub("a release")?;
-        let catalog = || Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0));
+        let sent_card = request
+            .card
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<Card>(bytes).ok());
+        let catalog = || -> Result<Catalog, Failure> {
+            let source = request.hub("a release")?;
+            Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0))
+        };
         let release = match request.release.is_empty() {
             true => newest_release(&catalog()?, org, name)?,
             false => request.release.clone(),
         };
-        self.install_native(service, actor, request, &release, source, &catalog, native, job)
+        if sent_card.as_ref().is_some_and(|card| card.wasm.is_some()) {
+            let card = self.card(service, actor, request, &release, &catalog)?;
+            return self.install_wasm(service, actor, request, &release, card, job);
+        }
+        // Built-in Strassen / LLM packages or Hub-published Wasm releases: read the card first
+        // when Hub-fetched so a Hub Wasm release routes to `install_wasm`.
+        let native = crate::native_executor::NativeDiscovery::from_env()
+            .select(&request.package)
+            .map_err(|refusal| (refusal.code, refusal.detail))?;
+        let card = self.card(service, actor, request, &release, &catalog)?;
+        if card.wasm.is_some() {
+            return self.install_wasm(service, actor, request, &release, card, job);
+        }
+        self.install_native(service, actor, request, &release, card, native, job)
+    }
+
+    /// Install a `.wasm` package generation from a controller-pushed object (`request.wasm_object`)
+    /// or Hub download URL, verifying `\0asm` magic, 32 MiB cap, and exact SHA-256 before binding
+    /// `NativeExecutor::StrassenWasm`.
+    fn install_wasm(
+        &self,
+        service: &Service,
+        actor: &str,
+        request: &Request,
+        release: &str,
+        card: Card,
+        job: &Job,
+    ) -> Result<Installation, Failure> {
+        const MAX_WASM_BYTES: usize = 32 * 1024 * 1024;
+        let wasm = card.wasm.as_ref().ok_or((
+            "wasm_artifact_required",
+            format!("{}@{release} carries no .wasm artifact", request.package),
+        ))?;
+        let expected_sha = wasm
+            .sha256
+            .trim()
+            .strip_prefix("sha256:")
+            .unwrap_or(wasm.sha256.trim())
+            .to_ascii_lowercase();
+        if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err((
+                "wasm_sha256_invalid",
+                format!("invalid .wasm sha256 digest: {:?}", wasm.sha256),
+            ));
+        }
+        let runtime_bin = crate::native_executor::NativeDiscovery::from_env()
+            .select_runtime_for_wasm(&request.package)
+            .map_err(|refusal| (refusal.code, refusal.detail))?;
+        let origin = request.origin();
+        let identity = sha256::hex_digest(
+            json!({
+                "native": "cozy-runtime-wasm",
+                "binary": runtime_bin,
+                "package": request.package,
+                "release": release,
+                "interface": card.interface,
+                "wasm_sha256": expected_sha,
+                "hub": origin,
+            })
+            .to_string()
+            .as_bytes(),
+        )[..32]
+            .to_string();
+        let gen_dir = service.catalog.root().join(&identity);
+        let wasm_dest = gen_dir.join("module.wasm");
+        let native = crate::native_executor::NativeExecutor::StrassenWasm {
+            binary: runtime_bin,
+            wasm_module: wasm_dest.clone(),
+            wasm_sha256: expected_sha.clone(),
+        };
+        let alias = self.native_release_alias(request, release, &native);
+        if let Some(held) = service.engine.installation(actor, &alias).map_err(io_failure)? {
+            if service.catalog.resolve(&held.generation).is_ok() {
+                return Ok(held);
+            }
+        }
+
+        let wasm_bytes = if let Some(path) = &request.wasm_object {
+            use std::io::Read as _;
+            let meta = fs::symlink_metadata(path).map_err(io_failure)?;
+            if !meta.file_type().is_file() {
+                return Err((
+                    "wasm_module_invalid",
+                    format!(
+                        "{}@{release} .wasm object must be a regular file",
+                        request.package
+                    ),
+                ));
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            let file = platform::durable::open_nofollow(path, &opts)
+                .map_err(|e| io_failure(io::Error::other(e)))?;
+            let mut buf = Vec::new();
+            file.take((MAX_WASM_BYTES as u64) + 1)
+                .read_to_end(&mut buf)
+                .map_err(io_failure)?;
+            buf
+        } else if !wasm.url.trim().is_empty() {
+            let mut buf = Vec::new();
+            let mut sink = |at: u64, chunk: &[u8]| -> Result<(), tensorfs::err::Refusal> {
+                if (at as usize).saturating_add(chunk.len()) > MAX_WASM_BYTES {
+                    return Err(tensorfs::err::Refusal {
+                        code: tensorfs::err::Code::SIZE_CAP,
+                        detail: "wasm artifact exceeds 32 MiB limit".into(),
+                    });
+                }
+                buf.truncate(at as usize);
+                buf.extend_from_slice(chunk);
+                Ok(())
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(io_failure)?;
+            rt.block_on(tensorfs::fetch::get_pinned_trusting(&wasm.url, None, &mut sink))
+                .map_err(|e| ("wasm_download_failed", format!("downloading {}: {e}", wasm.url)))?;
+            buf
+        } else {
+            return Err((
+                "wasm_object_missing",
+                format!(
+                    "{}@{release} .wasm object sha256:{expected_sha} was not pushed to this machine",
+                    request.package
+                ),
+            ));
+        };
+
+        if wasm_bytes.len() < 8 || wasm_bytes.len() > MAX_WASM_BYTES || &wasm_bytes[..4] != b"\0asm" {
+            return Err((
+                "wasm_module_invalid",
+                format!(
+                    "{}@{release} .wasm artifact failed WebAssembly magic/size validation ({} bytes)",
+                    request.package,
+                    wasm_bytes.len()
+                ),
+            ));
+        }
+        let actual_sha = sha256::hex_digest(&wasm_bytes);
+        if actual_sha != expected_sha {
+            return Err((
+                "wasm_sha256_mismatch",
+                format!(
+                    "{}@{release} .wasm digest mismatch: expected {expected_sha}, got {actual_sha}",
+                    request.package
+                ),
+            ));
+        }
+
+        let source_digest = if card.digest.is_empty() {
+            format!("sha256:{expected_sha}")
+        } else {
+            card.digest.clone()
+        };
+        job.stage(format!("preparing {} {release} (wasm)", request.package));
+        let locks = service.catalog.root().join(".locks");
+        fs::create_dir_all(&locks).map_err(io_failure)?;
+        let lock = File::create(locks.join(format!("{identity}.lock"))).map_err(io_failure)?;
+        lock.lock().map_err(io_failure)?;
+        if !gen_dir.join("generation.json").is_file() {
+            if gen_dir.exists() {
+                fs::remove_dir_all(&gen_dir).map_err(io_failure)?;
+            }
+            fs::create_dir_all(&gen_dir).map_err(io_failure)?;
+            hold_generation(&gen_dir)?;
+            fs::write(&wasm_dest, &wasm_bytes).map_err(io_failure)?;
+            let application = api::interface::application(&card.interface).ok_or((
+                "package_prepare_interface_invalid",
+                "the package interface names no application".to_string(),
+            ))?;
+            let record = json!({
+                "identity": identity,
+                "package": request.package,
+                "version": release,
+                "application": application,
+                "python": "",
+                "native_executor": native,
+                "dependencies": [
+                    {"name": native.kind_str(), "version": env!("CARGO_PKG_VERSION")},
+                    {"name": "tensorfs", "version": tensorfs::VERSION},
+                ],
+                "interface": card.interface,
+                "sdk": "wasm",
+                "sdk_fallback": "",
+                "runtime_build": "",
+                "environment": identity,
+                "source_digest": source_digest,
+                "callees": [],
+                "closures": {},
+            });
+            publish_generation(&gen_dir, &record)?;
+        }
+        keep_card(&gen_dir, &card);
+        let held = service.catalog.resolve(&identity).map_err(io_failure)?;
+        service.installed(&held);
+        let installed = service
+            .engine
+            .bind_installation(Installation {
+                actor: actor.into(),
+                alias,
+                generation: identity,
+                package: request.package.clone(),
+                release: release.to_owned(),
+                interface: serde_json::to_vec(&held.record.interface)
+                    .map_err(|e| io_failure(io::Error::other(e)))?,
+                hub: origin,
+                manifest: String::new(),
+            })
+            .map_err(io_failure)?;
+        Ok(installed)
     }
 
     /// Zero-`uv`, zero-Python installation fast path for packages served by native Rust executors
@@ -1103,8 +1325,7 @@ impl Publisher {
         actor: &str,
         request: &Request,
         release: &str,
-        source: &hub::Source,
-        catalog: &dyn Fn() -> Result<Catalog, Failure>,
+        card: Card,
         native: crate::native_executor::NativeExecutor,
         job: &Job,
     ) -> Result<Installation, Failure> {
@@ -1119,12 +1340,12 @@ impl Publisher {
                 return Ok(held);
             }
         }
-        let card = self.card(service, actor, request, release, catalog)?;
         let normalized_interface = match native {
             crate::native_executor::NativeExecutor::Strassen(_) => {
                 promote_native_parent_entrypoint_models(&request.package, &card.interface)
             }
-            crate::native_executor::NativeExecutor::Llm(_) => card.interface.clone(),
+            crate::native_executor::NativeExecutor::Llm(_)
+            | crate::native_executor::NativeExecutor::StrassenWasm { .. } => card.interface.clone(),
         };
         let identity = sha256::hex_digest(
             json!({
@@ -1134,7 +1355,7 @@ impl Publisher {
                 "release": release,
                 "interface": normalized_interface,
                 "digest": card.digest,
-                "hub": hub::origin_key(&source.origin),
+                "hub": request.origin(),
             })
             .to_string()
             .as_bytes(),
@@ -1271,18 +1492,24 @@ impl Publisher {
     /// reading, the interface its installation holds.
     pub(crate) fn reading(&self, service: &Service, actor: &str, request: &Request) -> Result<Installation, Failure> {
         let (org, name) = request.package.split_once('/').ok_or(("release_root_invalid", "package must be org/name".to_string()))?;
-        let source = request.hub("a release")?;
-        let catalog = || Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0));
+        let catalog = || -> Result<Catalog, Failure> {
+            let source = request.hub("a release")?;
+            Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0))
+        };
         let release = match request.release.is_empty() {
             true => newest_release(&catalog()?, org, name)?,
             false => request.release.clone(),
         };
         let card = self.card(service, actor, request, &release, &catalog)?;
-        let raw_interface = match crate::native_executor::NativeDiscovery::from_env().select(&request.package) {
-            Ok(crate::native_executor::NativeExecutor::Strassen(_)) => {
-                promote_native_parent_entrypoint_models(&request.package, &card.interface)
+        let raw_interface = if card.wasm.is_some() {
+            card.interface.clone()
+        } else {
+            match crate::native_executor::NativeDiscovery::from_env().select(&request.package) {
+                Ok(crate::native_executor::NativeExecutor::Strassen(_)) => {
+                    promote_native_parent_entrypoint_models(&request.package, &card.interface)
+                }
+                _ => card.interface.clone(),
             }
-            _ => card.interface.clone(),
         };
         let interface = serde_json::to_vec(&raw_interface).map_err(|e| io_failure(io::Error::other(e)))?;
         Ok(Installation { actor: actor.into(), package: request.package.clone(), release, interface, hub: request.origin(), ..Default::default() })
@@ -2116,7 +2343,8 @@ pub(crate) fn publish_native_generation(
         crate::native_executor::NativeExecutor::Strassen(_) => {
             promote_native_parent_entrypoint_models(package, interface)
         }
-        crate::native_executor::NativeExecutor::Llm(_) => interface.clone(),
+        crate::native_executor::NativeExecutor::Llm(_)
+        | crate::native_executor::NativeExecutor::StrassenWasm { .. } => interface.clone(),
     };
     let application = api::interface::application(&effective_interface).ok_or((
         "package_prepare_interface_invalid",
@@ -2321,11 +2549,28 @@ struct Card {
     /// xs-196.
     #[serde(default)]
     digest: String,
+    /// Optional `.wasm` package artifact descriptor (`{sha256, length, wit_version, url, signature}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wasm: Option<::api::hub::types::WasmArtifact>,
 }
 const CARD: &str = "release.json";
 
-/// The objects of the install card `digest` its controller wrote here (cl-1127), it and each wheel it names, which a run takes
-/// custody of: one not written is refused, as a local source's is.
+/// Extract the lowercase 64-hex `.wasm` SHA-256 declared inside an install card JSON document, if any.
+pub(crate) fn card_wasm_sha256(card_bytes: &[u8]) -> Option<String> {
+    let card: Card = serde_json::from_slice(card_bytes).ok()?;
+    let wasm = card.wasm?;
+    let hex = wasm
+        .sha256
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(wasm.sha256.trim())
+        .to_ascii_lowercase();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+/// The objects of the install card `digest` its controller wrote here (cl-1127), it and each wheel
+/// or `.wasm` artifact it names, which a run takes custody of: one not written is refused, as a
+/// local source's is.
 pub(crate) fn card_objects(objects: &crate::objects::Objects, actor: &str, digest: &str) -> Result<Vec<ObjectRef>, Refused> {
     let unwritten = |what: &str| Refused { code: "release_card_incomplete", message: format!("{what} of the release's install card was not written to this machine") };
     let (path, length) = objects.path(actor, digest)?.ok_or_else(|| unwritten("the card"))?;
@@ -2336,6 +2581,25 @@ pub(crate) fn card_objects(objects: &crate::objects::Objects, actor: &str, diges
         match objects.path(actor, &format!("sha256:{}", wheel.sha256))? {
             Some((_, length)) => held.push(ObjectRef { sha256: wheel.sha256.clone(), length }),
             None => return Err(unwritten(&wheel.name)),
+        }
+    }
+    if let Some(wasm) = &card.wasm {
+        let sha = wasm
+            .sha256
+            .trim()
+            .strip_prefix("sha256:")
+            .unwrap_or(wasm.sha256.trim())
+            .to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Refused {
+                code: "wasm_sha256_invalid",
+                message: format!("the release's install card carries an invalid wasm sha256: {:?}", wasm.sha256),
+            });
+        }
+        match objects.path(actor, &format!("sha256:{sha}"))? {
+            Some((_, length)) => held.push(ObjectRef { sha256: sha, length }),
+            None if wasm.url.trim().is_empty() => return Err(unwritten("module.wasm")),
+            None => {}
         }
     }
     Ok(held)
@@ -2370,13 +2634,37 @@ fn hub_card(catalog: &Catalog, package: &str, release: &str, pinned: &str) -> Re
         HubFile::new(&file.url, &file.digest, &file.path, file.length.try_into().unwrap_or(0))
             .ok_or(("package_prepare_plan_invalid", format!("the release's plan names an unusable file {}", file.path)))
     });
+    let wasm = plan.wasm.clone().or_else(|| {
+        plan.downloads
+            .iter()
+            .find(|f| f.path.ends_with(".wasm"))
+            .map(|f| ::api::hub::types::WasmArtifact {
+                sha256: f
+                    .digest
+                    .trim_start_matches("sha256:")
+                    .to_ascii_lowercase(),
+                length: f.length.try_into().unwrap_or(0),
+                wit_version: String::new(),
+                url: f.url.clone(),
+                signature: None,
+            })
+    });
     let card = Card {
         interface,
         python: plan.python_version.clone().unwrap_or_default(),
-        pyproject: text("pyproject.toml", &plan.pyproject)?,
-        lock: text("uv.lock", &plan.uv_lock)?,
+        pyproject: if plan.pyproject.canonical_bytes.is_empty() {
+            String::new()
+        } else {
+            text("pyproject.toml", &plan.pyproject)?
+        },
+        lock: if plan.uv_lock.canonical_bytes.is_empty() {
+            String::new()
+        } else {
+            text("uv.lock", &plan.uv_lock)?
+        },
         wheels: wheels.collect::<Result<_, _>>()?,
         digest: String::new(),
+        wasm,
     };
     Ok(Card { digest: release_files(&card, &plan.release_files, &format!("{package}@{release} at {}", catalog.origin()), pinned)?, ..card })
 }
@@ -2573,11 +2861,18 @@ fn native_release_alias_for(
     release: &str,
     native: &crate::native_executor::NativeExecutor,
 ) -> String {
-    let key = format!(
-        "{origin}\0{package}\0{release}\0native-v3:{}:{}",
-        native.kind_str(),
-        native.binary().display()
-    );
+    let key = match native.wasm_module() {
+        Some((_, sha)) => format!(
+            "{origin}\0{package}\0{release}\0native-v3:{}:{}:wasm:{sha}",
+            native.kind_str(),
+            native.binary().display()
+        ),
+        None => format!(
+            "{origin}\0{package}\0{release}\0native-v3:{}:{}",
+            native.kind_str(),
+            native.binary().display()
+        ),
+    };
     format!("hub-{}", &sha256::hex_digest(key.as_bytes())[..32])
 }
 
@@ -2697,5 +2992,97 @@ mod tests {
         .expect("current native-v3: installation must match unpinned lookup");
         assert_eq!(picked.alias, current_alias);
         assert_eq!(picked.generation, gen_v3);
+    }
+
+    #[test]
+    fn wasm_card_objects_and_strassen_wasm_generation_roundtrip() {
+        use crate::native_executor::NativeExecutor;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::storage::Store::open(&dir.path().join("store")).unwrap());
+        let engine = crate::execution::Engine::open(&dir.path().join("engine"), store).unwrap();
+        let objects = crate::objects::Objects::new(engine);
+
+        let wasm_bytes = b"\0asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00".to_vec();
+        let wasm_sha = sha256::hex_digest(&wasm_bytes);
+        let iface = json!({
+            "format": "cozy.package.interface/1",
+            "application": "acme_filter:app",
+            "entrypoints": [{
+                "name": "invert",
+                "tool": true,
+                "accelerator": false,
+                "callable": { "module": "acme_filter", "export": "invert" },
+                "request": { "type": "object", "properties": {} },
+                "result": { "type": "object", "properties": { "text": { "type": "string" } } },
+                "models": []
+            }]
+        });
+        let card_doc = json!({
+            "interface": iface,
+            "digest": format!("sha256:{wasm_sha}"),
+            "wasm": {
+                "sha256": wasm_sha,
+                "length": wasm_bytes.len(),
+                "wit_version": "cozy:package@0.1.0",
+                "url": "",
+            }
+        });
+        let card_bytes = serde_json::to_vec(&card_doc).unwrap();
+        let card_sha = sha256::hex_digest(&card_bytes);
+        let card_digest = format!("sha256:{card_sha}");
+
+        // Without module.wasm pushed, card_objects refuses with release_card_incomplete.
+        objects.carried("actor", &card_digest, &card_bytes).unwrap();
+        let err = card_objects(&objects, "actor", &card_digest).unwrap_err();
+        assert_eq!(err.code, "release_card_incomplete");
+
+        // Once module.wasm is pushed, card_objects retains both card and module.wasm.
+        objects
+            .carried("actor", &format!("sha256:{wasm_sha}"), &wasm_bytes)
+            .unwrap();
+        let retained = card_objects(&objects, "actor", &card_digest).unwrap();
+        assert_eq!(retained.len(), 2);
+        assert_eq!(card_wasm_sha256(&card_bytes).as_deref(), Some(wasm_sha.as_str()));
+
+        // StrassenWasm alias changes when wasm_sha256 changes, and Catalog::resolve verifies module.wasm.
+        let bin = dir.path().join("cozy-runtime");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let gen_root = dir.path().join("generations");
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let gen_dir = gen_root.join(id);
+        let wasm_file = gen_dir.join("module.wasm");
+        let native_a = NativeExecutor::StrassenWasm {
+            binary: bin.clone(),
+            wasm_module: wasm_file.clone(),
+            wasm_sha256: wasm_sha.clone(),
+        };
+        let native_b = NativeExecutor::StrassenWasm {
+            binary: bin,
+            wasm_module: wasm_file.clone(),
+            wasm_sha256: "b".repeat(64),
+        };
+        assert_ne!(
+            native_release_alias_for("", "acme/filter", "0.1.0", &native_a),
+            native_release_alias_for("", "acme/filter", "0.1.0", &native_b)
+        );
+        publish_native_generation(&gen_root, id, "acme/filter", "0.1.0", &iface, &format!("sha256:{wasm_sha}"), &native_a)
+            .unwrap();
+        let catalog = crate::catalog::Catalog::new(&gen_root).unwrap();
+        // Missing module.wasm must be rejected by Catalog::resolve.
+        assert!(catalog.resolve(id).is_err());
+        // Once module.wasm is written into the generation directory, Catalog::resolve succeeds.
+        fs::write(&wasm_file, &wasm_bytes).unwrap();
+        let held = catalog.resolve(id).expect("StrassenWasm generation must resolve");
+        assert!(held.record.native_executor.as_ref().unwrap().is_wasm());
+        assert_eq!(
+            held.record.native_executor.as_ref().unwrap().wasm_module().unwrap().1,
+            wasm_sha
+        );
     }
 }
