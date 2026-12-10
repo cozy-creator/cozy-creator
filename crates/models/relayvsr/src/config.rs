@@ -17,8 +17,8 @@ use crate::wan_vsr::WanVsr;
 /// Canonical architecture identifier (`config.json` `model.architecture`).
 pub const ARCHITECTURE_NAME: &str = "RelayVSR";
 
-/// Default RelayVSR model identifier (`kopper/relayvsr@0.2.0`).
-pub const DEFAULT_MODEL_ID: &str = "kopper/relayvsr@0.2.0";
+/// Default RelayVSR model identifier (`kopper/relayvsr@0.2.1`, carrying `bf16` + `int8` lanes).
+pub const DEFAULT_MODEL_ID: &str = "kopper/relayvsr@0.2.1";
 
 /// Checkpoint component name for the 5B keyframe denoiser (`WanVSR`, 834 tensors).
 pub const WAN_COMPONENT_NAME: &str = "wan";
