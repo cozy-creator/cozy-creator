@@ -561,10 +561,10 @@ impl StepCtx {
     }
 
     /// Re-materialize this context's Engine scratch slab if [`Engine::release_ephemeral_buffers`]
-    /// cleared it while the owning `WarmRunner` was demoted to host RAM. Single atomic load on the
-    /// hot path (zero lock overhead when epochs match).
+    /// unmapped or cleared it while the owning `WarmRunner` was demoted to host RAM. Single atomic
+    /// load on the hot path (zero lock overhead when epochs match).
     #[inline]
-    fn ensure_scratch_slab_materialized(&self) -> Result<()> {
+    pub(crate) fn ensure_scratch_slab_materialized(&self) -> Result<()> {
         let current_epoch = self.engine.scratch_slab_epoch();
         if self.last_slab_epoch.load(Ordering::Acquire) != current_epoch {
             let cap = self.scratch.capacity_bytes();

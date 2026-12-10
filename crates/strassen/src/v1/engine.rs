@@ -14,6 +14,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -32,8 +34,9 @@ use crate::{Error, Result};
 use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
-    CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver, DeviceBuf,
-    StrassenConvVaeOps, StrassenKernelOps, StreamHandle,
+    ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver,
+    CudaScratchSlab, DeviceBuf, StrassenConvVaeOps, StrassenKernelOps, StreamHandle,
+    VmmScratchSlab,
 };
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
@@ -47,6 +50,412 @@ pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Default maximum per-block/phase `CUgraphExec` slots managed by an [`Engine`].
 pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 256;
+
+/// Default virtual address reservation size per stable-VA CUDA VMM scratch slab (2 GiB).
+///
+/// Virtual address reservations via `cuMemAddressReserve` cost 0 bytes of physical VRAM;
+/// physical pages are mapped on demand in VMM granularity chunks (typically 2 MiB) and unmapped
+/// on `Map(Level::Ram)` while preserving the exact base virtual address.
+pub const DEFAULT_VMM_SCRATCH_RESERVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Checked round-up of `bytes` to a multiple of `granularity` (`granularity > 0`).
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn vmm_round_up(bytes: usize, granularity: usize) -> Option<usize> {
+    if granularity == 0 {
+        return None;
+    }
+    let rem = bytes % granularity;
+    if rem == 0 {
+        Some(bytes)
+    } else {
+        bytes.checked_add(granularity - rem)
+    }
+}
+
+/// Low-level VMM page operations shared between live CUDA (`cuda_ffi::VmmScratchSlab`) and
+/// deterministic CPU unit tests (`MockVmmOps`), keeping 100% of the state machine zero-`unsafe`.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) trait VmmPageOps {
+    fn granularity(&self) -> Result<usize>;
+    fn reserve(&self, size: usize) -> Result<u64>;
+    fn free_address(&self, ptr: u64, size: usize) -> Result<()>;
+    fn create(&self, size: usize) -> Result<u64>;
+    fn map(&self, ptr: u64, size: usize, handle: u64) -> Result<()>;
+    fn set_access_rw(&self, ptr: u64, size: usize) -> Result<()>;
+    fn unmap(&self, ptr: u64, size: usize) -> Result<()>;
+    fn release(&self, handle: u64) -> Result<()>;
+}
+
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct VmmChunk {
+    offset: usize,
+    bytes: usize,
+    handle: u64,
+}
+
+/// Pure-Rust, zero-`unsafe` stable-VA VMM scratch slab state machine.
+///
+/// Guarantees:
+/// - `base_ptr` is reserved once and remains bit-identical across growth and
+///   `unmap_physical()` -> `ensure_mapped()` / `remap_high_water()` cycles.
+/// - Partial `map` / `set_access_rw` errors roll back cleanly without leaking physical handles.
+/// - `Drop` unmaps & releases every mapped physical handle and frees the virtual reservation.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct VmmSlabMachine<O: VmmPageOps> {
+    ops: O,
+    base_ptr: u64,
+    reserved_bytes: usize,
+    granularity: usize,
+    mapped_bytes: usize,
+    high_water_mapped_bytes: usize,
+    chunks: Vec<VmmChunk>,
+}
+
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+impl<O: VmmPageOps> VmmSlabMachine<O> {
+    pub(crate) fn reserve(ops: O, reserve_bytes: usize) -> Result<Self> {
+        let granularity = ops.granularity()?;
+        if granularity == 0 {
+            return Err(Error::Unsupported(
+                "VMM allocation granularity must be non-zero".into(),
+            ));
+        }
+        let requested = reserve_bytes.max(granularity);
+        let reserved_bytes = vmm_round_up(requested, granularity).ok_or_else(|| {
+            Error::Config(format!(
+                "VMM scratch reservation {requested} B overflows granularity {granularity}"
+            ))
+        })?;
+        let base_ptr = ops.reserve(reserved_bytes)?;
+        if base_ptr == 0 {
+            return Err(Error::Kernel(
+                "VMM address reservation returned null virtual address".into(),
+            ));
+        }
+        Ok(Self {
+            ops,
+            base_ptr,
+            reserved_bytes,
+            granularity,
+            mapped_bytes: 0,
+            high_water_mapped_bytes: 0,
+            chunks: Vec::new(),
+        })
+    }
+
+    /// Ensure `[0 .. round_up(min_bytes, granularity))` has physical backing mapped at `base_ptr`.
+    ///
+    /// Returns `Ok(true)` when satisfied inside the existing VA reservation, or `Ok(false)` when
+    /// `min_bytes` exceeds `reserved_bytes` (signaling a safe raw-allocation fallback).
+    pub(crate) fn ensure_mapped(&mut self, min_bytes: usize) -> Result<bool> {
+        if min_bytes == 0 || min_bytes <= self.mapped_bytes {
+            return Ok(true);
+        }
+        let Some(target) = vmm_round_up(min_bytes, self.granularity) else {
+            return Ok(false);
+        };
+        if target > self.reserved_bytes {
+            return Ok(false);
+        }
+        let delta = target - self.mapped_bytes;
+        let chunk_offset = self.mapped_bytes;
+        let chunk_ptr = self.base_ptr.checked_add(chunk_offset as u64).ok_or_else(|| {
+            Error::Kernel("VMM chunk virtual address overflow".into())
+        })?;
+        let handle = self.ops.create(delta)?;
+        if let Err(err) = self.ops.map(chunk_ptr, delta, handle) {
+            let _ = self.ops.release(handle);
+            return Err(err);
+        }
+        if let Err(err) = self.ops.set_access_rw(chunk_ptr, delta) {
+            let _ = self.ops.unmap(chunk_ptr, delta);
+            let _ = self.ops.release(handle);
+            return Err(err);
+        }
+        self.chunks.push(VmmChunk {
+            offset: chunk_offset,
+            bytes: delta,
+            handle,
+        });
+        self.mapped_bytes = target;
+        if target > self.high_water_mapped_bytes {
+            self.high_water_mapped_bytes = target;
+        }
+        Ok(true)
+    }
+
+    /// Unmap and release all physical chunks while keeping `base_ptr`, `reserved_bytes`, and
+    /// `high_water_mapped_bytes` intact. Returns the physical bytes freed.
+    pub(crate) fn unmap_physical(&mut self) -> Result<usize> {
+        if self.chunks.is_empty() {
+            self.mapped_bytes = 0;
+            return Ok(0);
+        }
+        let freed = self.mapped_bytes;
+        let mut first_err: Option<Error> = None;
+        while let Some(chunk) = self.chunks.pop() {
+            let chunk_ptr = self.base_ptr + chunk.offset as u64;
+            if let Err(err) = self.ops.unmap(chunk_ptr, chunk.bytes)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Err(err) = self.ops.release(chunk.handle)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        self.mapped_bytes = 0;
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(freed)
+        }
+    }
+
+    /// Remap physical pages back up to `high_water_mapped_bytes` at the exact preserved VA.
+    pub(crate) fn remap_high_water(&mut self) -> Result<bool> {
+        self.ensure_mapped(self.high_water_mapped_bytes)
+    }
+
+    #[inline]
+    pub(crate) fn ptr(&self) -> u64 {
+        self.base_ptr
+    }
+
+    #[inline]
+    pub(crate) fn mapped_bytes(&self) -> usize {
+        self.mapped_bytes
+    }
+
+    #[inline]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+    }
+
+    #[inline]
+    pub(crate) fn high_water_mapped_bytes(&self) -> usize {
+        self.high_water_mapped_bytes
+    }
+
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn granularity(&self) -> usize {
+        self.granularity
+    }
+
+    #[inline]
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn ops(&self) -> &O {
+        &self.ops
+    }
+}
+
+impl<O: VmmPageOps> Drop for VmmSlabMachine<O> {
+    fn drop(&mut self) {
+        let _ = self.unmap_physical();
+        if self.base_ptr != 0 && self.reserved_bytes > 0 {
+            let _ = self.ops.free_address(self.base_ptr, self.reserved_bytes);
+            self.base_ptr = 0;
+            self.reserved_bytes = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MockVmmStats {
+    pub(crate) live_reservations: usize,
+    pub(crate) live_handles: usize,
+    pub(crate) live_mapped_ranges: usize,
+    pub(crate) live_physical_bytes: usize,
+    pub(crate) reserve_calls: u64,
+    pub(crate) free_address_calls: u64,
+    pub(crate) create_calls: u64,
+    pub(crate) map_calls: u64,
+    pub(crate) set_access_calls: u64,
+    pub(crate) unmap_calls: u64,
+    pub(crate) release_calls: u64,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct MockVmmInner {
+    granularity: usize,
+    next_va: u64,
+    next_handle: u64,
+    reservations: HashMap<u64, usize>,
+    handles: HashMap<u64, usize>,
+    mapped: HashMap<u64, (usize, u64)>,
+    access_granted: HashMap<u64, usize>,
+    fail_next_map: bool,
+    fail_next_set_access: bool,
+    stats: MockVmmStats,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct MockVmmOps {
+    inner: Arc<Mutex<MockVmmInner>>,
+}
+
+#[cfg(test)]
+impl MockVmmOps {
+    pub(crate) fn new(granularity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MockVmmInner {
+                granularity,
+                next_va: 0x7000_0000_0000,
+                next_handle: 1,
+                reservations: HashMap::new(),
+                handles: HashMap::new(),
+                mapped: HashMap::new(),
+                access_granted: HashMap::new(),
+                fail_next_map: false,
+                fail_next_set_access: false,
+                stats: MockVmmStats::default(),
+            })),
+        }
+    }
+
+    pub(crate) fn stats(&self) -> MockVmmStats {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        MockVmmStats {
+            live_reservations: g.reservations.len(),
+            live_handles: g.handles.len(),
+            live_mapped_ranges: g.mapped.len(),
+            live_physical_bytes: g.handles.values().sum(),
+            ..g.stats.clone()
+        }
+    }
+
+    pub(crate) fn set_fail_next_map(&self, fail: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_next_map = fail;
+    }
+
+    pub(crate) fn set_fail_next_set_access(&self, fail: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_next_set_access = fail;
+    }
+}
+
+#[cfg(test)]
+impl VmmPageOps for MockVmmOps {
+    fn granularity(&self) -> Result<usize> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .granularity)
+    }
+
+    fn reserve(&self, size: usize) -> Result<u64> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(size % g.granularity, 0, "reserve size must be granularity-aligned");
+        let ptr = g.next_va;
+        g.next_va = g
+            .next_va
+            .checked_add((size as u64).max(1 << 30))
+            .expect("mock VA space overflow");
+        g.reservations.insert(ptr, size);
+        g.stats.reserve_calls += 1;
+        Ok(ptr)
+    }
+
+    fn free_address(&self, ptr: u64, size: usize) -> Result<()> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let expected = g.reservations.remove(&ptr);
+        assert_eq!(expected, Some(size), "free_address mismatch for VA {ptr:#x}");
+        // Verify no sub-range remains mapped inside `[ptr .. ptr + size)`.
+        for &mapped_ptr in g.mapped.keys() {
+            assert!(
+                mapped_ptr < ptr || mapped_ptr >= ptr + size as u64,
+                "free_address called while sub-range {mapped_ptr:#x} is still mapped"
+            );
+        }
+        g.stats.free_address_calls += 1;
+        Ok(())
+    }
+
+    fn create(&self, size: usize) -> Result<u64> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(size % g.granularity, 0, "create size must be granularity-aligned");
+        let handle = g.next_handle;
+        g.next_handle += 1;
+        g.handles.insert(handle, size);
+        g.stats.create_calls += 1;
+        Ok(handle)
+    }
+
+    fn map(&self, ptr: u64, size: usize, handle: u64) -> Result<()> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.fail_next_map {
+            g.fail_next_map = false;
+            return Err(Error::Kernel("injected mock cuMemMap failure".into()));
+        }
+        assert_eq!(g.handles.get(&handle), Some(&size), "map handle size mismatch");
+        assert!(!g.mapped.contains_key(&ptr), "double map at VA {ptr:#x}");
+        let within_res = g
+            .reservations
+            .iter()
+            .any(|(&base, &len)| ptr >= base && ptr + size as u64 <= base + len as u64);
+        assert!(within_res, "map VA {ptr:#x}+{size} outside any reservation");
+        g.mapped.insert(ptr, (size, handle));
+        g.stats.map_calls += 1;
+        Ok(())
+    }
+
+    fn set_access_rw(&self, ptr: u64, size: usize) -> Result<()> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.fail_next_set_access {
+            g.fail_next_set_access = false;
+            return Err(Error::Kernel("injected mock cuMemSetAccess failure".into()));
+        }
+        assert_eq!(
+            g.mapped.get(&ptr).map(|(sz, _)| *sz),
+            Some(size),
+            "set_access_rw called on unmapped range {ptr:#x}"
+        );
+        g.access_granted.insert(ptr, size);
+        g.stats.set_access_calls += 1;
+        Ok(())
+    }
+
+    fn unmap(&self, ptr: u64, size: usize) -> Result<()> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = g.mapped.remove(&ptr);
+        assert_eq!(
+            removed.map(|(sz, _)| sz),
+            Some(size),
+            "unmap mismatch for VA {ptr:#x}"
+        );
+        g.access_granted.remove(&ptr);
+        g.stats.unmap_calls += 1;
+        Ok(())
+    }
+
+    fn release(&self, handle: u64) -> Result<()> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = g.handles.remove(&handle);
+        assert!(removed.is_some(), "release on unknown/already-released handle {handle}");
+        g.stats.release_calls += 1;
+        Ok(())
+    }
+}
 
 /// Vendor-neutral VMM streaming & DMA telemetry snapshot returned by [`Engine::vmm_telemetry`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +605,15 @@ impl GraphSlotTable {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct CpuVmmTestState {
+    ops: MockVmmOps,
+    reserve_bytes: usize,
+    slabs: Mutex<HashMap<u64, VmmSlabMachine<MockVmmOps>>>,
+    raw_fallback_arenas: Mutex<std::collections::HashSet<u64>>,
+}
+
 /// CPU in-memory slab & weight storage backing [`Engine::cpu`].
 #[derive(Debug, Default)]
 pub(crate) struct CpuEngineInner {
@@ -203,6 +621,8 @@ pub(crate) struct CpuEngineInner {
     weight_bufs: Mutex<CpuWeightMap>,
     weight_seeds: Mutex<CpuWeightSeedMap>,
     scratch_generation: AtomicU64,
+    #[cfg(test)]
+    vmm_test: Option<Box<CpuVmmTestState>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -220,11 +640,12 @@ type LoraBufCache = HashMap<String, (Arc<DeviceBuf>, Arc<DeviceBuf>)>;
 #[cfg(feature = "cuda")]
 pub(crate) struct CudaEngineInner {
     lora_cache: Mutex<LoraBufCache>,
-    conv_im2col_buf: Mutex<Option<DeviceBuf>>,
-    conv_out_buf: Mutex<Option<DeviceBuf>>,
+    conv_im2col_buf: Mutex<Option<CudaScratchSlab>>,
+    conv_out_buf: Mutex<Option<CudaScratchSlab>>,
+    conv_slabs_unmapped: AtomicBool,
     conv_scratch_generation: AtomicU64,
     cublas_workspace: DeviceBuf,
-    scratch_slabs: Mutex<HashMap<u64, DeviceBuf>>,
+    scratch_slabs: Mutex<HashMap<u64, CudaScratchSlab>>,
     weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
     graph_slots: Mutex<GraphSlotTable>,
     max_graph_slots: usize,
@@ -234,6 +655,8 @@ pub(crate) struct CudaEngineInner {
     varena_upload: Option<Arc<VarenaUploadContext>>,
     varena_device: Option<&'static varena::Device>,
     device: CuDevice,
+    context: ContextHandle,
+    vmm_scratch_supported: bool,
     compute_stream: StreamHandle,
     copy_stream: StreamHandle,
     driver: Arc<CudaDriver>,
@@ -322,6 +745,75 @@ impl Engine {
         })
     }
 
+    /// Test-only CPU engine backed by [`VmmSlabMachine<MockVmmOps>`] to deterministically verify
+    /// stable-VA scratch unmap/remap, zero CUDA-graph recapture, and raw-fallback invalidation.
+    #[cfg(test)]
+    pub(crate) fn cpu_with_stable_va_scratch(
+        arch: SmArch,
+        granularity: usize,
+        reserve_bytes: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            arch,
+            device_ordinal: -1,
+            sm_count: 1,
+            vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
+            next_weight_group_token: AtomicU64::new(1),
+            scratch_slab_epoch: AtomicU64::new(0),
+            weight_group_tokens: Mutex::new(HashMap::new()),
+            backend: EngineBackend::Cpu(CpuEngineInner {
+                vmm_test: Some(Box::new(CpuVmmTestState {
+                    ops: MockVmmOps::new(granularity),
+                    reserve_bytes,
+                    slabs: Mutex::new(HashMap::new()),
+                    raw_fallback_arenas: Mutex::new(std::collections::HashSet::new()),
+                })),
+                ..CpuEngineInner::default()
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_vmm_slab_va(&self, arena_id: u64) -> Option<u64> {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => cpu
+                .vmm_test
+                .as_ref()?
+                .slabs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&arena_id)
+                .map(VmmSlabMachine::ptr),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_vmm_slab_mapped_bytes(&self, arena_id: u64) -> Option<usize> {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => cpu
+                .vmm_test
+                .as_ref()?
+                .slabs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&arena_id)
+                .map(VmmSlabMachine::mapped_bytes),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_vmm_stats(&self) -> Option<MockVmmStats> {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => cpu.vmm_test.as_ref().map(|t| t.ops.stats()),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(_) => None,
+        }
+    }
+
     /// Initialize a live CUDA execution engine with primary context, `cuBLASLt`, precompiled
     /// per-SM kernel sidecars, and optional `varena` VMM residency management.
     #[cfg(feature = "cuda")]
@@ -358,9 +850,11 @@ impl Engine {
             CudaBlockGraphRuntime::new_on_device(config.device, config.max_graph_slots)?;
         let sm_count = runtime.sm_count()?;
         let device = runtime.device();
+        let context = runtime.context_handle();
         let compute_stream = runtime.compute_stream_handle();
         let copy_stream = runtime.copy_stream_handle();
         let driver = runtime.driver_arc();
+        let vmm_scratch_supported = driver.supports_vmm(device);
 
         let cublas = CublasLt::load()?;
         let ops = match &config.sidecar_path {
@@ -399,6 +893,7 @@ impl Engine {
                 lora_cache: Mutex::new(HashMap::new()),
                 conv_im2col_buf: Mutex::new(None),
                 conv_out_buf: Mutex::new(None),
+                conv_slabs_unmapped: AtomicBool::new(false),
                 conv_scratch_generation: AtomicU64::new(0),
                 cublas_workspace,
                 scratch_slabs: Mutex::new(HashMap::new()),
@@ -411,6 +906,8 @@ impl Engine {
                 varena_upload,
                 varena_device,
                 device,
+                context,
+                vmm_scratch_supported,
                 compute_stream,
                 copy_stream,
                 driver,
@@ -666,12 +1163,19 @@ impl Engine {
         }
     }
 
-    /// Release ephemeral GPU scratch buffers (`scratch_slabs`, `conv_im2col_buf`, `conv_out_buf`,
-    /// `lora_cache`) and captured CUDA graphs while keeping `weight_regions` (and their pre-packed
+    /// Release ephemeral GPU scratch physical backing (`scratch_slabs`, `conv_im2col_buf`,
+    /// `conv_out_buf`, `lora_cache`) while keeping `weight_regions` (and their pre-packed
     /// `CheckpointRegionSource` host-RAM buffers) intact for fast PCIe reload on `Map(Level::Gpu)`.
     ///
-    /// Bumps `graph_scratch_generation` so every live `StepGraph` safely detects invalidation and
-    /// recaptures cleanly on the next `Invoke` without dereferencing freed scratch buffers.
+    /// When every active scratch & conv buffer is backed by a stable-VA [`VmmScratchSlab`] (and
+    /// `lora_cache` is empty), physical VRAM pages are unmapped via `cuMemUnmap` + `cuMemRelease`
+    /// while preserving exact virtual address reservations — so captured `CUgraphExec` block graphs
+    /// survive `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with **zero graph recapture**!
+    ///
+    /// Always bumps `scratch_slab_epoch` so live [`crate::v1::ctx::StepCtx`] instances remap
+    /// physical pages back into the identical VAs before executing any kernel or `cuGraphLaunch`.
+    /// When any non-VMM (`cuMemAlloc`) buffer or `lora_cache` entry is freed, safely destroys
+    /// captured graphs and bumps `graph_scratch_generation` so `StepGraph` recaptures cleanly.
     pub fn release_ephemeral_buffers(&self) {
         match &self.backend {
             EngineBackend::Cpu(cpu) => {
@@ -679,41 +1183,148 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
+                #[cfg(test)]
+                if let Some(ref vmm_test) = cpu.vmm_test {
+                    let mut any_non_vmm_freed = !vmm_test
+                        .raw_fallback_arenas
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
+                    let mut vmm_slabs =
+                        vmm_test.slabs.lock().unwrap_or_else(|e| e.into_inner());
+                    vmm_slabs.retain(|_, slab| {
+                        if slab.unmap_physical().is_err() {
+                            any_non_vmm_freed = true;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if any_non_vmm_freed {
+                        cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
+                    }
+                } else {
+                    cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
+                }
+                #[cfg(not(test))]
                 cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
+                // Push this engine's retained CUDA primary context before syncing streams,
+                // unmapping VMM chunks, or dropping raw `DeviceBuf` / `lora_cache` entries —
+                // callers (e.g. RPC/demote threads) may have no active CUDA context bound.
+                let _ctx = cuda.driver.push_context(cuda.context).ok();
                 let _ = cuda.sync_compute_stream();
                 let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
                 if let Some(ref upload) = cuda.varena_upload {
                     let _ = upload.sync_copy_stream();
                 }
-                if let Ok(mut rt) = cuda.runtime.lock() {
-                    rt.destroy_block_graphs();
+
+                let mut any_non_vmm_freed = false;
+
+                // 1. Runtime LoRA cache still uses raw `DeviceBuf`; clearing non-empty entries
+                //    invalidates any captured graph that may have baked those LoRA pointers.
+                {
+                    let mut lora = cuda.lora_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if !lora.is_empty() {
+                        lora.clear();
+                        any_non_vmm_freed = true;
+                    }
                 }
-                cuda.graph_slots
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                cuda.scratch_slabs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                cuda.lora_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                let _ = cuda
-                    .conv_im2col_buf
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                let _ = cuda
-                    .conv_out_buf
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+
+                // 2. Unmap physical pages from VMM-backed scratch slabs while keeping their exact
+                //    VA reservations intact; drop any raw `DeviceBuf` fallback slabs.
+                {
+                    let mut slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
+                    slabs.retain(|_, slab| match slab {
+                        CudaScratchSlab::Vmm(vmm) => {
+                            if vmm.unmap_physical().is_err() {
+                                any_non_vmm_freed = true;
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        CudaScratchSlab::Raw(_) => {
+                            any_non_vmm_freed = true;
+                            false
+                        }
+                    });
+                }
+
+                // 3. Unmap physical pages from VMM-backed conv2d scratch buffers while keeping
+                //    their exact VA reservations intact; drop any raw `DeviceBuf` fallback.
+                let mut unmapped_conv_vmm = false;
+                {
+                    let mut im2col = cuda.conv_im2col_buf.lock().unwrap_or_else(|e| e.into_inner());
+                    let drop_im2col = match im2col.as_mut() {
+                        Some(CudaScratchSlab::Vmm(vmm)) => {
+                            if vmm.mapped_bytes() > 0 {
+                                if vmm.unmap_physical().is_err() {
+                                    any_non_vmm_freed = true;
+                                    true
+                                } else {
+                                    unmapped_conv_vmm = true;
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        Some(CudaScratchSlab::Raw(_)) => {
+                            any_non_vmm_freed = true;
+                            true
+                        }
+                        None => false,
+                    };
+                    if drop_im2col {
+                        let _ = im2col.take();
+                    }
+                }
+                {
+                    let mut out_b = cuda.conv_out_buf.lock().unwrap_or_else(|e| e.into_inner());
+                    let drop_out = match out_b.as_mut() {
+                        Some(CudaScratchSlab::Vmm(vmm)) => {
+                            if vmm.mapped_bytes() > 0 {
+                                if vmm.unmap_physical().is_err() {
+                                    any_non_vmm_freed = true;
+                                    true
+                                } else {
+                                    unmapped_conv_vmm = true;
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        Some(CudaScratchSlab::Raw(_)) => {
+                            any_non_vmm_freed = true;
+                            true
+                        }
+                        None => false,
+                    };
+                    if drop_out {
+                        let _ = out_b.take();
+                    }
+                }
+                if unmapped_conv_vmm {
+                    cuda.conv_slabs_unmapped.store(true, Ordering::Release);
+                }
+
+                // 4. Only destroy captured `CUgraphExec`s and bump `conv_scratch_generation` when
+                //    raw `cuMemAlloc` allocations were actually freed. When all scratch slabs &
+                //    conv buffers are VMM-backed, every baked VA remains bit-identical!
+                if any_non_vmm_freed {
+                    if let Ok(mut rt) = cuda.runtime.lock() {
+                        rt.destroy_block_graphs();
+                    }
+                    cuda.graph_slots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
         self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
@@ -742,6 +1353,7 @@ impl Engine {
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
+                let _ctx = cuda.driver.push_context(cuda.context).ok();
                 let _ = cuda.sync_compute_stream();
                 let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
                 if let Some(ref upload) = cuda.varena_upload {
@@ -776,6 +1388,7 @@ impl Engine {
                 {
                     cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                 }
+                cuda.conv_slabs_unmapped.store(false, Ordering::Release);
                 cuda.weight_regions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -896,6 +1509,19 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&arena_id);
+                #[cfg(test)]
+                if let Some(ref vmm_test) = cpu.vmm_test {
+                    vmm_test
+                        .slabs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&arena_id);
+                    vmm_test
+                        .raw_fallback_arenas
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&arena_id);
+                }
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
@@ -907,6 +1533,9 @@ impl Engine {
                     slabs.remove(&arena_id)
                 };
                 if let Some(buf) = removed {
+                    // Push primary context before stream sync and buffer drop (caller thread may
+                    // drop `StepCtx` without a CUDA context bound).
+                    let _ctx = cuda.driver.push_context(cuda.context).ok();
                     let _ = cuda.sync_compute_stream();
                     drop(buf);
                 }
@@ -951,9 +1580,12 @@ impl Engine {
 
     /// Ensure scratch slab `arena_id` has at least `capacity_bytes` of backing storage.
     ///
-    /// When growing an existing CUDA slab, copies the live prefix `[0..live_prefix_bytes)` into
-    /// the new `DeviceBuf` and synchronizes `compute_stream` strictly BEFORE dropping the old
-    /// `DeviceBuf` so in-flight kernels never observe a use-after-free.
+    /// On CUDA with VMM support, reserves a stable virtual address range once
+    /// (`DEFAULT_VMM_SCRATCH_RESERVE_BYTES`, 0 physical VRAM) and maps physical 2 MiB-granular
+    /// pages on demand — growing or remapping in place at the **exact same VA** with zero D2D
+    /// copy and zero graph invalidation. When VMM is unavailable or capacity exceeds the virtual
+    /// reservation, gracefully falls back to raw `DeviceBuf`, copying `[0..live_prefix_bytes)`
+    /// and synchronizing `compute_stream` strictly BEFORE dropping the old slab.
     pub(crate) fn ensure_scratch_capacity(
         &self,
         arena_id: u64,
@@ -962,6 +1594,39 @@ impl Engine {
     ) -> Result<()> {
         match &self.backend {
             EngineBackend::Cpu(cpu) => {
+                #[cfg(test)]
+                if let Some(ref vmm_test) = cpu.vmm_test {
+                    let is_raw = vmm_test
+                        .raw_fallback_arenas
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&arena_id);
+                    if !is_raw && capacity_bytes > 0 {
+                        let mut vmm_slabs =
+                            vmm_test.slabs.lock().unwrap_or_else(|e| e.into_inner());
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            vmm_slabs.entry(arena_id)
+                        {
+                            let slab = VmmSlabMachine::reserve(
+                                vmm_test.ops.clone(),
+                                vmm_test.reserve_bytes,
+                            )?;
+                            e.insert(slab);
+                        }
+                        let slab = vmm_slabs.get_mut(&arena_id).expect("just inserted");
+                        let target = capacity_bytes.max(slab.high_water_mapped_bytes());
+                        let fits = slab.ensure_mapped(target)?;
+                        if !fits {
+                            vmm_slabs.remove(&arena_id);
+                            vmm_test
+                                .raw_fallback_arenas
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(arena_id);
+                            cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
                 let mut slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
                 let buf = slabs.entry(arena_id).or_default();
                 if buf.len() < capacity_bytes {
@@ -972,21 +1637,66 @@ impl Engine {
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let mut slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                let prev_cap = slabs.get(&arena_id).map_or(0, |buf| buf.bytes());
-                if prev_cap < capacity_bytes {
+                if let Some(existing) = slabs.get_mut(&arena_id) {
+                    if existing.bytes() >= capacity_bytes {
+                        return Ok(());
+                    }
+                    if let CudaScratchSlab::Vmm(vmm) = existing {
+                        let target = capacity_bytes.max(vmm.high_water_mapped_bytes());
+                        if vmm.ensure_mapped(target)? {
+                            // Mapped or grew in-place at identical VA — zero D2D copy, zero sync!
+                            return Ok(());
+                        }
+                        // Exceeded virtual reservation: fall back safely to raw `DeviceBuf`.
+                        let alloc_len =
+                            next_cuda_scratch_capacity(vmm.mapped_bytes(), capacity_bytes);
+                        let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                        let copy_len =
+                            live_prefix_bytes.min(vmm.mapped_bytes()).min(new_buf.bytes());
+                        if copy_len > 0 {
+                            cuda.dtod_async(new_buf.ptr(), vmm.ptr(), copy_len)?;
+                        }
+                        if vmm.mapped_bytes() > 0 {
+                            cuda.sync_compute_stream()?;
+                        }
+                        slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
+                        cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+                        return Ok(());
+                    }
+                    // Existing raw fallback slab needs growth.
+                    let prev_cap = existing.bytes();
                     let alloc_len = next_cuda_scratch_capacity(prev_cap, capacity_bytes);
                     let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
-                    if let Some(old_buf) = slabs.get(&arena_id) {
-                        let copy_len = live_prefix_bytes.min(old_buf.bytes()).min(new_buf.bytes());
-                        if copy_len > 0 {
-                            cuda.dtod_async(new_buf.ptr(), old_buf.ptr(), copy_len)?;
-                        }
-                        // Drain compute_stream strictly BEFORE dropping `old_buf` so any prior
-                        // in-flight kernels reading/writing `old_buf` complete first!
-                        cuda.sync_compute_stream()?;
+                    let copy_len = live_prefix_bytes.min(prev_cap).min(new_buf.bytes());
+                    if copy_len > 0 {
+                        cuda.dtod_async(new_buf.ptr(), existing.ptr(), copy_len)?;
                     }
-                    slabs.insert(arena_id, new_buf);
+                    // Drain compute_stream strictly BEFORE dropping old raw `DeviceBuf` so any
+                    // prior in-flight kernels reading/writing it complete first!
+                    cuda.sync_compute_stream()?;
+                    slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
+                    cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+                    return Ok(());
                 }
+
+                // First allocation for `arena_id`: prefer stable-VA VMM slab when supported and
+                // within `DEFAULT_VMM_SCRATCH_RESERVE_BYTES`.
+                let alloc_len = next_cuda_scratch_capacity(0, capacity_bytes);
+                if cuda.vmm_scratch_supported
+                    && alloc_len <= DEFAULT_VMM_SCRATCH_RESERVE_BYTES
+                    && let Ok(mut vmm) = VmmScratchSlab::reserve(
+                        Arc::clone(&cuda.driver),
+                        cuda.device,
+                        cuda.context,
+                        DEFAULT_VMM_SCRATCH_RESERVE_BYTES,
+                    )
+                    && vmm.ensure_mapped(alloc_len)?
+                {
+                    slabs.insert(arena_id, CudaScratchSlab::Vmm(vmm));
+                    return Ok(());
+                }
+                let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
                 Ok(())
             }
         }
@@ -1524,45 +2234,110 @@ impl CudaEngineInner {
         Ok(part.shape.clone())
     }
 
+    fn ensure_conv_slab(
+        &self,
+        slot: &mut Option<CudaScratchSlab>,
+        min_bytes: usize,
+        is_capturing: bool,
+        name: &str,
+    ) -> Result<()> {
+        if slot.as_ref().is_some_and(|b| b.bytes() >= min_bytes) {
+            return Ok(());
+        }
+        if is_capturing {
+            return Err(Error::Schedule(format!(
+                "Conv2d {name} scratch growth ({min_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
+            )));
+        }
+        let cap = min_bytes.max(16 * 1024 * 1024);
+        match slot.as_mut() {
+            Some(CudaScratchSlab::Vmm(vmm)) => {
+                let target = cap.max(vmm.high_water_mapped_bytes());
+                if vmm.ensure_mapped(target)? {
+                    return Ok(());
+                }
+                // Exceeded virtual reservation: sync & fall back to raw `DeviceBuf`.
+                if vmm.mapped_bytes() > 0 {
+                    self.sync_compute_stream()?;
+                }
+                self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+                *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc(
+                    Arc::clone(&self.driver),
+                    cap,
+                )?));
+                Ok(())
+            }
+            Some(CudaScratchSlab::Raw(_)) => {
+                self.sync_compute_stream()?;
+                self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+                *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc(
+                    Arc::clone(&self.driver),
+                    cap,
+                )?));
+                Ok(())
+            }
+            None => {
+                if self.vmm_scratch_supported
+                    && cap <= DEFAULT_VMM_SCRATCH_RESERVE_BYTES
+                    && let Ok(mut vmm) = VmmScratchSlab::reserve(
+                        Arc::clone(&self.driver),
+                        self.device,
+                        self.context,
+                        DEFAULT_VMM_SCRATCH_RESERVE_BYTES,
+                    )
+                    && vmm.ensure_mapped(cap)?
+                {
+                    *slot = Some(CudaScratchSlab::Vmm(vmm));
+                    return Ok(());
+                }
+                *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc(
+                    Arc::clone(&self.driver),
+                    cap,
+                )?));
+                Ok(())
+            }
+        }
+    }
+
+    /// Remap any previously unmapped VMM conv scratch slabs (`conv_im2col_buf`, `conv_out_buf`)
+    /// back to their high-water physical size at their exact preserved VAs before replaying a
+    /// captured `CUgraphExec`. Single atomic load on the hot path when already mapped.
+    pub(crate) fn ensure_conv_scratch_rematerialized(&self) -> Result<()> {
+        if !self.conv_slabs_unmapped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        {
+            let mut im2col = self.conv_im2col_buf.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(CudaScratchSlab::Vmm(vmm)) = im2col.as_mut() {
+                let _ = vmm.remap_high_water()?;
+            }
+        }
+        {
+            let mut out_b = self.conv_out_buf.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(CudaScratchSlab::Vmm(vmm)) = out_b.as_mut() {
+                let _ = vmm.remap_high_water()?;
+            }
+        }
+        self.conv_slabs_unmapped.store(false, Ordering::Release);
+        Ok(())
+    }
+
     /// Ensure cached `im2col` & `conv_out` scratch buffers exist for `StrassenConvVaeOps::conv2d_bf16`.
     ///
-    /// Rejects buffer growth during CUDA graph capture and synchronizes `compute_stream` before
-    /// replacing any previously allocated buffer so in-flight kernels never observe a UAF.
+    /// Rejects buffer growth during CUDA graph capture and preserves exact VAs when backed by
+    /// [`VmmScratchSlab`]; falls back to synchronizing `compute_stream` + bumping
+    /// `conv_scratch_generation` before replacing any raw `DeviceBuf`.
     pub(crate) fn with_conv2d_scratch<R>(
         &self,
         min_im2col_bytes: usize,
         min_out_bytes: usize,
         is_capturing: bool,
-        f: impl FnOnce(&DeviceBuf, &DeviceBuf) -> Result<R>,
+        f: impl FnOnce(&CudaScratchSlab, &CudaScratchSlab) -> Result<R>,
     ) -> Result<R> {
         let mut im2col = self.conv_im2col_buf.lock().unwrap_or_else(|e| e.into_inner());
-        if im2col.as_ref().is_none_or(|b| b.bytes() < min_im2col_bytes) {
-            if is_capturing {
-                return Err(Error::Schedule(format!(
-                    "Conv2d im2col scratch growth ({min_im2col_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
-                )));
-            }
-            if im2col.is_some() {
-                self.sync_compute_stream()?;
-                self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-            }
-            let cap = min_im2col_bytes.max(16 * 1024 * 1024);
-            *im2col = Some(DeviceBuf::alloc(Arc::clone(&self.driver), cap)?);
-        }
+        self.ensure_conv_slab(&mut im2col, min_im2col_bytes, is_capturing, "im2col")?;
         let mut out_b = self.conv_out_buf.lock().unwrap_or_else(|e| e.into_inner());
-        if out_b.as_ref().is_none_or(|b| b.bytes() < min_out_bytes) {
-            if is_capturing {
-                return Err(Error::Schedule(format!(
-                    "Conv2d output scratch growth ({min_out_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
-                )));
-            }
-            if out_b.is_some() {
-                self.sync_compute_stream()?;
-                self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-            }
-            let cap = min_out_bytes.max(16 * 1024 * 1024);
-            *out_b = Some(DeviceBuf::alloc(Arc::clone(&self.driver), cap)?);
-        }
+        self.ensure_conv_slab(&mut out_b, min_out_bytes, is_capturing, "output")?;
         f(
             im2col.as_ref().expect("im2col just allocated"),
             out_b.as_ref().expect("conv_out just allocated"),
@@ -1621,6 +2396,9 @@ impl CudaEngineInner {
         &self,
         slot: usize,
     ) -> Result<Option<varena::GlobalCaptureGuard>> {
+        // Ensure any VMM conv scratch unmapped by `release_ephemeral_buffers()` between Warmup
+        // and Capture is remapped at its preserved VA BEFORE entering stream capture.
+        self.ensure_conv_scratch_rematerialized()?;
         let has_prior = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.block_graph(slot).is_some()
@@ -1679,6 +2457,7 @@ impl CudaEngineInner {
     /// Replay a previously captured `CUgraphExec` slot on the compute stream under
     /// `varena::enter_replay` so concurrent graph capture waits for replay to finish.
     pub(crate) fn launch_graph(&self, slot: usize) -> Result<()> {
+        self.ensure_conv_scratch_rematerialized()?;
         let _replay_guard = if self.varena_device.is_some() {
             Some(varena::enter_replay(self.device).map_err(map_varena_err)?)
         } else {
@@ -2651,5 +3430,120 @@ mod tests {
             validate_weight_region_span("w_bf16", "block_0", 256, 0, 2048, false, Some(1024), 4096)
                 .expect_err("unquantized span exceeding phys must be refused");
         assert!(matches!(err_u2, Error::Weights(_)), "got {err_u2:?}");
+    }
+
+    #[test]
+    fn vmm_slab_machine_preserves_va_across_growth_unmap_remap_and_drops_without_leaks() {
+        const GRAN: usize = 2 * 1024 * 1024;
+        const RESERVE: usize = 16 * 1024 * 1024;
+        let ops = MockVmmOps::new(GRAN);
+
+        {
+            let mut slab = VmmSlabMachine::reserve(ops.clone(), RESERVE).unwrap();
+            let base_va = slab.ptr();
+            assert_ne!(base_va, 0);
+            assert_eq!(slab.reserved_bytes(), RESERVE);
+            assert_eq!(slab.mapped_bytes(), 0);
+            assert_eq!(slab.high_water_mapped_bytes(), 0);
+            assert_eq!(slab.chunk_count(), 0);
+            let st = ops.stats();
+            assert_eq!(st.live_reservations, 1);
+            assert_eq!(st.live_handles, 0);
+            assert_eq!(st.live_physical_bytes, 0);
+
+            // Initial demand map: 1 MiB rounds up to 2 MiB granularity.
+            assert!(slab.ensure_mapped(1024 * 1024).unwrap());
+            assert_eq!(slab.ptr(), base_va);
+            assert_eq!(slab.mapped_bytes(), GRAN);
+            assert_eq!(slab.high_water_mapped_bytes(), GRAN);
+            assert_eq!(slab.chunk_count(), 1);
+            assert_eq!(ops.stats().live_physical_bytes, GRAN);
+
+            // Growth within reservation: 5 MiB -> maps only 4 MiB delta at base_va + 2 MiB,
+            // preserving the exact base VA!
+            assert!(slab.ensure_mapped(5 * 1024 * 1024).unwrap());
+            assert_eq!(slab.ptr(), base_va);
+            assert_eq!(slab.mapped_bytes(), 3 * GRAN);
+            assert_eq!(slab.high_water_mapped_bytes(), 3 * GRAN);
+            assert_eq!(slab.chunk_count(), 2);
+            assert_eq!(ops.stats().live_handles, 2);
+            assert_eq!(ops.stats().live_physical_bytes, 3 * GRAN);
+
+            // Simulate `Map(Level::Ram)` unmapping physical VRAM while preserving VA reservation.
+            let freed = slab.unmap_physical().unwrap();
+            assert_eq!(freed, 3 * GRAN);
+            assert_eq!(slab.ptr(), base_va);
+            assert_eq!(slab.mapped_bytes(), 0);
+            assert_eq!(slab.high_water_mapped_bytes(), 3 * GRAN);
+            assert_eq!(slab.chunk_count(), 0);
+            let st_unmapped = ops.stats();
+            assert_eq!(st_unmapped.live_reservations, 1);
+            assert_eq!(st_unmapped.live_handles, 0);
+            assert_eq!(st_unmapped.live_mapped_ranges, 0);
+            assert_eq!(st_unmapped.live_physical_bytes, 0);
+
+            // Second unmap is a clean no-op.
+            assert_eq!(slab.unmap_physical().unwrap(), 0);
+
+            // Simulate `Map(Level::Gpu)` remapping back up to high-water at identical VA.
+            assert!(slab.remap_high_water().unwrap());
+            assert_eq!(slab.ptr(), base_va);
+            assert_eq!(slab.mapped_bytes(), 3 * GRAN);
+            assert_eq!(slab.chunk_count(), 1);
+            assert_eq!(ops.stats().live_handles, 1);
+            assert_eq!(ops.stats().live_physical_bytes, 3 * GRAN);
+
+            // Request exceeding virtual reservation signals safe raw fallback without corrupting state.
+            assert!(!slab.ensure_mapped(RESERVE + GRAN).unwrap());
+            assert_eq!(slab.ptr(), base_va);
+            assert_eq!(slab.mapped_bytes(), 3 * GRAN);
+            assert_eq!(ops.stats().live_handles, 1);
+        }
+
+        // Drop must unmap, release every physical handle, and free the VA reservation (zero leaks).
+        let st_final = ops.stats();
+        assert_eq!(st_final.live_reservations, 0);
+        assert_eq!(st_final.live_handles, 0);
+        assert_eq!(st_final.live_mapped_ranges, 0);
+        assert_eq!(st_final.live_physical_bytes, 0);
+        assert_eq!(st_final.reserve_calls, 1);
+        assert_eq!(st_final.free_address_calls, 1);
+    }
+
+    #[test]
+    fn vmm_slab_machine_rolls_back_handles_and_mappings_on_partial_error() {
+        const GRAN: usize = 2 * 1024 * 1024;
+        let ops = MockVmmOps::new(GRAN);
+
+        {
+            let mut slab = VmmSlabMachine::reserve(ops.clone(), 8 * 1024 * 1024).unwrap();
+            let base_va = slab.ptr();
+
+            // Failure in `cuMemMap` must release the freshly created physical handle.
+            ops.set_fail_next_map(true);
+            assert!(slab.ensure_mapped(GRAN).is_err());
+            assert_eq!(slab.mapped_bytes(), 0);
+            assert_eq!(ops.stats().live_handles, 0);
+            assert_eq!(ops.stats().live_mapped_ranges, 0);
+
+            // Failure in `cuMemSetAccess` must unmap AND release the physical handle.
+            ops.set_fail_next_set_access(true);
+            assert!(slab.ensure_mapped(GRAN).is_err());
+            assert_eq!(slab.mapped_bytes(), 0);
+            assert_eq!(ops.stats().live_handles, 0);
+            assert_eq!(ops.stats().live_mapped_ranges, 0);
+
+            // Subsequent retry succeeds cleanly at the exact same VA.
+            assert!(slab.ensure_mapped(GRAN).unwrap());
+            assert_eq!(slab.ptr(), base_va);
+            assert_eq!(slab.mapped_bytes(), GRAN);
+            assert_eq!(ops.stats().live_handles, 1);
+        }
+
+        let st = ops.stats();
+        assert_eq!(st.live_reservations, 0);
+        assert_eq!(st.live_handles, 0);
+        assert_eq!(st.live_mapped_ranges, 0);
+        assert_eq!(st.live_physical_bytes, 0);
     }
 }
