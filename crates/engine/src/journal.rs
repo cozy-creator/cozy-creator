@@ -1333,7 +1333,25 @@ impl Journal {
         validate_scope(&record.actor,&record.id,&record.installation)?;
         if self.installation(&record.actor,&record.installation)?.is_none() { return Err(admission(AdmissionError::BindingConflict)); }
         if let Some(prior)=self.preparation(&record.actor,&record.id)? {
-            return if prior==record {Ok(prior)} else {Err(admission(AdmissionError::BindingConflict))};
+            if prior == record {
+                return Ok(prior);
+            }
+            if crate::gpu_service::Plan::same_authored_semantics(&prior, &record) {
+                let body = encoded_metadata(
+                    &record,
+                    crate::private_io::current().as_ref(),
+                    &format!("preparation:{}:{}", record.actor, record.id),
+                    serde_json::json!({"installation": record.installation}),
+                )?;
+                self.connection
+                    .execute(
+                        "UPDATE preparations SET record=?3 WHERE actor=?1 AND id=?2",
+                        params![metadata_actor(&record.actor), record.id, body],
+                    )
+                    .map_err(db_error)?;
+                return Ok(record);
+            }
+            return Err(admission(AdmissionError::BindingConflict));
         }
         let body=encoded_metadata(&record,crate::private_io::current().as_ref(),&format!("preparation:{}:{}",record.actor,record.id),serde_json::json!({"installation":record.installation}))?;
         self.connection.execute("INSERT INTO preparations(actor,id,record) VALUES(?1,?2,?3)",params![metadata_actor(&record.actor),record.id,body]).map_err(db_error)?;
@@ -2976,5 +2994,125 @@ mod synchronous_guard_tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(synchronous_level(&conn), 2, "Drop must restore PRAGMA synchronous = FULL after panic");
+    }
+
+    #[test]
+    fn bind_preparation_upgrades_legacy_executor_binary_without_binding_conflict() {
+        use crate::gpu_service::{Plan, PlanSlot};
+        use executor_api::Binding;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(&dir.path().join("executions.sqlite3")).unwrap();
+        let installation = Installation {
+            actor: "actor-1".into(),
+            alias: "birefnet".into(),
+            generation: "gen-birefnet-1".into(),
+            package: "birefnet".into(),
+            release: "0.1.0".into(),
+            interface: b"{}".to_vec(),
+            ..Installation::default()
+        };
+        journal.bind_installation(installation).unwrap();
+
+        let make_plan = |executor: &str, executor_binary: Option<&str>, entrypoint: &str| Plan {
+            id: "plan-birefnet-remove-bg".into(),
+            construction: "gpu-birefnet-c1".into(),
+            executor: executor.into(),
+            executor_binary: executor_binary.map(str::to_owned),
+            installation: "birefnet".into(),
+            generation: "gen-birefnet-1".into(),
+            entrypoint: entrypoint.into(),
+            slots: vec![PlanSlot {
+                binding: Binding {
+                    application: "birefnet:app".into(),
+                    snapshot: "sha256:birefnet-weights".into(),
+                    ..Binding::default()
+                },
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                selected_encoded_bytes: 2048,
+                on_demand: false,
+                placeable: vec![],
+                adapted: None,
+                view: None,
+            }],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+
+        // 1. Pre-#4307 legacy row in `preparations`: `executor_binary: None`, per-app `executor`.
+        let legacy_plan = make_plan("env-legacy-birefnet", None, "remove_background");
+        let legacy_prep = Preparation {
+            actor: "actor-1".into(),
+            id: legacy_plan.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&legacy_plan).unwrap(),
+        };
+        journal.bind_preparation(legacy_prep).unwrap();
+
+        // 2. Post-#4307 in-place upgrade: unified Strassen `executor` + `executor_binary: Some(...)`.
+        let upgraded_plan = make_plan(
+            "env-strassen-unified-1",
+            Some("/usr/local/bin/cozy-runtime"),
+            "remove_background",
+        );
+        let upgraded_prep = Preparation {
+            actor: "actor-1".into(),
+            id: upgraded_plan.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&upgraded_plan).unwrap(),
+        };
+        let bound = journal
+            .bind_preparation(upgraded_prep)
+            .expect("legacy executor_binary: None -> Some(...) must not trigger BindingConflict");
+        let restored = Plan::of(&bound).unwrap();
+        assert_eq!(
+            restored.executor_binary.as_deref(),
+            Some("/usr/local/bin/cozy-runtime")
+        );
+
+        // 3. Subsequent `cozy machine update --strassen` binary swap also succeeds cleanly.
+        let swapped_plan = make_plan(
+            "env-strassen-unified-2",
+            Some("/opt/cozy/bin/cozy-runtime"),
+            "remove_background",
+        );
+        let swapped_prep = Preparation {
+            actor: "actor-1".into(),
+            id: swapped_plan.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&swapped_plan).unwrap(),
+        };
+        let bound_swapped = journal
+            .bind_preparation(swapped_prep)
+            .expect("strassen binary path swap must not trigger BindingConflict");
+        let restored_swapped = Plan::of(&bound_swapped).unwrap();
+        assert_eq!(
+            restored_swapped.executor_binary.as_deref(),
+            Some("/opt/cozy/bin/cozy-runtime")
+        );
+
+        // 4. Genuine authored semantics divergence under the same `id` STILL fails with BindingConflict!
+        let conflicting_plan = make_plan(
+            "env-strassen-unified-2",
+            Some("/opt/cozy/bin/cozy-runtime"),
+            "different_entrypoint",
+        );
+        let conflicting_prep = Preparation {
+            actor: "actor-1".into(),
+            id: conflicting_plan.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&conflicting_plan).unwrap(),
+        };
+        let err = journal
+            .bind_preparation(conflicting_prep)
+            .expect_err("different authored semantics must still fail with BindingConflict");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            err.to_string().contains("different authored semantics"),
+            "unexpected error: {err}"
+        );
     }
 }

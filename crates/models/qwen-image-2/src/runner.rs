@@ -658,6 +658,7 @@ pub struct QwenImage2Pipeline {
     weights: QwenImage2Weights,
     vae: Option<Arc<QwenImage21Vae>>,
     adapters: Qwen2AdapterStack,
+    composed_loras: Arc<LoraSet>,
     variant_label: String,
     use_graphs: bool,
     scratch_bytes: usize,
@@ -672,6 +673,7 @@ impl QwenImage2Pipeline {
             weights,
             vae: None,
             adapters: Qwen2AdapterStack::empty(),
+            composed_loras: Arc::new(LoraSet::empty()),
             variant_label,
             use_graphs,
             scratch_bytes: 64 * 1024 * 1024,
@@ -705,13 +707,29 @@ impl QwenImage2Pipeline {
 
     /// Attach a stacked adapter configuration (`turbo_lora` + `restore_lora` + caller LoRAs).
     pub fn with_adapters(mut self, adapters: Qwen2AdapterStack) -> Self {
+        self.composed_loras = adapters.compose_lora_set();
         self.adapters = adapters;
         self
     }
 
     /// Hot-swap the active [`Qwen2AdapterStack`] in-place without reloading base DiT or VAE weights.
     pub fn set_adapters(&mut self, adapters: Qwen2AdapterStack) {
+        self.composed_loras = adapters.compose_lora_set();
         self.adapters = adapters;
+    }
+
+    /// Swap out the active `(Qwen2AdapterStack, Arc<LoraSet>)` in O(1) without cloning adapter
+    /// weights, leaving an empty adapter state installed.
+    pub fn take_adapter_state(&mut self) -> (Qwen2AdapterStack, Arc<LoraSet>) {
+        let adapters = std::mem::take(&mut self.adapters);
+        let composed = std::mem::replace(&mut self.composed_loras, Arc::new(LoraSet::empty()));
+        (adapters, composed)
+    }
+
+    /// Install a pre-parsed `(Qwen2AdapterStack, Arc<LoraSet>)` pair in O(1) (zero weight cloning).
+    pub fn set_adapter_state(&mut self, adapters: Qwen2AdapterStack, composed_loras: Arc<LoraSet>) {
+        self.adapters = adapters;
+        self.composed_loras = composed_loras;
     }
 
     pub fn vae(&self) -> Option<&Arc<QwenImage21Vae>> {
@@ -912,11 +930,11 @@ impl QwenImage2Pipeline {
                 (0, sigmas.to_vec(), latents_bf16.to_vec())
             };
 
-        // 2. Resolve active stacked LoraSet & optional PDD output heads.
+        // 2. Resolve active stacked LoraSet & optional PDD output heads (O(1) Arc clone).
         let active_loras = opts
             .loras
             .clone()
-            .unwrap_or_else(|| self.adapters.compose_lora_set());
+            .unwrap_or_else(|| Arc::clone(&self.composed_loras));
         let pdd_heads_opt = opts.pdd_heads.or_else(|| self.adapters.pdd_heads());
         let bound_pdd: Option<BoundPddOutputHeads> = match pdd_heads_opt {
             Some(h) => {

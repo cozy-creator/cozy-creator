@@ -321,6 +321,7 @@ impl Store {
             hash: Sha256::new(),
             length: 0,
             over: false,
+            synced: false,
             paced: durable::Paced::default(),
         })
     }
@@ -683,10 +684,25 @@ pub(crate) struct Admission {
     hash: Sha256,
     length: u64,
     over: bool,
+    synced: bool,
     paced: durable::Paced,
 }
 
 impl Admission {
+    /// Flush pending temp-file data to disk before entering a retention acquisition fence so
+    /// parallel admissions overlap `fdatasync` without holding the fence across disk I/O.
+    pub(crate) fn sync_data(&mut self) -> Result<()> {
+        if self.store.flushes() && !self.synced {
+            let file = self
+                .file
+                .as_ref()
+                .expect("an admission has its file until it finishes");
+            file.sync_data().map_err(fail("sync", &self.temp))?;
+            self.synced = true;
+        }
+        Ok(())
+    }
+
     /// Hashes, checks, flushes and names the bytes written. Whatever the end, they stay nowhere else.
     pub(crate) fn finish(mut self) -> Result<ObjectRef> {
         let got = ObjectRef {
@@ -705,7 +721,7 @@ impl Admission {
             .file
             .take()
             .expect("an admission has its file until it finishes");
-        if self.store.flushes() {
+        if self.store.flushes() && !self.synced {
             file.sync_data().map_err(fail("sync", &self.temp))?;
         }
         #[cfg(unix)]

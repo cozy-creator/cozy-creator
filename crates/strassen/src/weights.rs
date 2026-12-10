@@ -757,6 +757,10 @@ impl DirectChunkPlan {
     /// Fill `dst` representing `[window_start .. window_start + dst.len())` of this region by
     /// reading directly from TensorFS chunk files via `pread` (`read_exact_at` on Unix), zeroing
     /// inter-span alignment padding gaps.
+    ///
+    /// On Unix, windows reading `>= 8 MiB` fan out non-overlapping `2–4 MiB` `pread` slices across
+    /// up to 8 scoped worker threads (`std::thread::scope`, zero `unsafe`) so cold NVMe saturates
+    /// multi-queue bandwidth and warm OS page-cache reads keep pace with PCIe Gen5 H2D DMA.
     pub fn fill_window(
         &self,
         checkpoint: &tensorfs::store::Checkpoint,
@@ -766,6 +770,11 @@ impl DirectChunkPlan {
         window_start: usize,
         dst: &mut [u8],
     ) -> Result<()> {
+        const PARALLEL_READ_MIN_BYTES: usize = 8 * 1024 * 1024;
+        const PARALLEL_MAX_WORKERS: usize = 8;
+        const PARALLEL_MIN_SLICE_BYTES: usize = 2 * 1024 * 1024;
+        const PARALLEL_MAX_SLICE_BYTES: usize = 4 * 1024 * 1024;
+
         let window_end = window_start.checked_add(dst.len()).ok_or_else(|| {
             Error::Weights(format!("region {region_name:?}: window offset overflow"))
         })?;
@@ -773,7 +782,15 @@ impl DirectChunkPlan {
             .spans
             .partition_point(|s| s.region_offset + s.length <= window_start);
 
-        let mut written_cursor = 0usize;
+        // 1. Collect overlapping spans in this window and open any unseen chunk files up front.
+        struct WindowSeg {
+            chunk_index: usize,
+            src_offset: u64,
+            rel_start: usize,
+            rel_end: usize,
+        }
+        let mut segs: Vec<WindowSeg> = Vec::new();
+        let mut total_read_bytes = 0usize;
         for span in &self.spans[first_idx..] {
             if span.region_offset >= window_end {
                 break;
@@ -784,45 +801,178 @@ impl DirectChunkPlan {
             if ov_start >= ov_end {
                 continue;
             }
+            if let std::collections::btree_map::Entry::Vacant(e) = open_files.entry(span.chunk_index)
+            {
+                let opened = checkpoint.chunk(span.chunk_index).map_err(|err| {
+                    let (tk, pr) = self.owner_for_chunk(span.chunk_index);
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(region_name),
+                        tk,
+                        pr,
+                        err,
+                    )
+                })?;
+                e.insert(opened);
+            }
             let rel_start = ov_start - window_start;
             let rel_end = ov_end - window_start;
-            if rel_start > written_cursor {
-                dst[written_cursor..rel_start].fill(0);
-            }
-            let src_offset = span.file_offset + (ov_start - span.region_offset) as u64;
-            let file = match open_files.entry(span.chunk_index) {
-                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => {
-                    let opened = checkpoint.chunk(span.chunk_index).map_err(|err| {
-                        let (tk, pr) = self.owner_for_chunk(span.chunk_index);
-                        describe_checkpoint_read_error(
-                            checkpoint,
-                            component,
-                            Some(region_name),
-                            tk,
-                            pr,
-                            err,
-                        )
-                    })?;
-                    e.insert(opened)
+            total_read_bytes += rel_end - rel_start;
+            segs.push(WindowSeg {
+                chunk_index: span.chunk_index,
+                src_offset: span.file_offset + (ov_start - span.region_offset) as u64,
+                rel_start,
+                rel_end,
+            });
+        }
+
+        if segs.is_empty() {
+            dst.fill(0);
+            return Ok(());
+        }
+
+        #[cfg(unix)]
+        let max_workers = if total_read_bytes >= PARALLEL_READ_MIN_BYTES {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(PARALLEL_MAX_WORKERS)
+        } else {
+            1
+        };
+
+        #[cfg(unix)]
+        if max_workers > 1 {
+            let slice_bytes = (total_read_bytes / max_workers)
+                .clamp(PARALLEL_MIN_SLICE_BYTES, PARALLEL_MAX_SLICE_BYTES);
+            let mut jobs: Vec<(usize, u64, &mut [u8])> = Vec::new();
+            let mut rest = dst;
+            let mut cursor = 0usize;
+            for seg in &segs {
+                if seg.rel_start > cursor {
+                    let (gap, tail) = rest.split_at_mut(seg.rel_start - cursor);
+                    gap.fill(0);
+                    rest = tail;
                 }
-            };
-            read_exact_at_file(file, src_offset, &mut dst[rel_start..rel_end]).map_err(|io_err| {
-                let (tk, pr) = self.owner_for_chunk(span.chunk_index);
-                describe_checkpoint_read_error(
-                    checkpoint,
-                    component,
-                    Some(region_name),
-                    tk,
-                    pr,
-                    tensorfs::store::Error::Io {
-                        op: "read",
-                        path: checkpoint.chunk_path(span.chunk_index),
-                        source: io_err,
-                    },
-                )
-            })?;
-            written_cursor = rel_end;
+                let seg_len = seg.rel_end - seg.rel_start;
+                let (mut seg_dst, tail) = rest.split_at_mut(seg_len);
+                rest = tail;
+                cursor = seg.rel_end;
+                let mut src_off = seg.src_offset;
+                while !seg_dst.is_empty() {
+                    let take = seg_dst.len().min(slice_bytes);
+                    let (piece, rem) = seg_dst.split_at_mut(take);
+                    jobs.push((seg.chunk_index, src_off, piece));
+                    src_off += take as u64;
+                    seg_dst = rem;
+                }
+            }
+            if !rest.is_empty() {
+                rest.fill(0);
+            }
+
+            let workers = jobs.len().min(max_workers);
+            if workers > 1 {
+                let open_files_ref: &BTreeMap<usize, std::fs::File> = &*open_files;
+                let batch_size = jobs.len().div_ceil(workers);
+                let mut batches: Vec<Vec<(usize, u64, &mut [u8])>> = Vec::with_capacity(workers);
+                let mut remaining = jobs;
+                while !remaining.is_empty() {
+                    let split_at = remaining.len().saturating_sub(batch_size);
+                    let batch = remaining.split_off(split_at);
+                    batches.push(batch);
+                }
+
+                let run_batch = |batch: Vec<(usize, u64, &mut [u8])>| -> std::result::Result<(), (usize, std::io::Error)> {
+                    for (chunk_idx, src_off, slice) in batch {
+                        let file = &open_files_ref[&chunk_idx];
+                        read_exact_at_file_ref(file, src_off, slice)
+                            .map_err(|io_err| (chunk_idx, io_err))?;
+                    }
+                    Ok(())
+                };
+
+                let first_err: Option<(usize, std::io::Error)> = std::thread::scope(|s| {
+                    let mut iter = batches.into_iter();
+                    let first_batch = iter.next();
+                    let handles: Vec<_> = iter
+                        .map(|batch| s.spawn(move || run_batch(batch)))
+                        .collect();
+                    let mut err = first_batch.and_then(|b| run_batch(b).err());
+                    for handle in handles {
+                        if let Ok(Err(e)) = handle.join()
+                            && err.is_none()
+                        {
+                            err = Some(e);
+                        }
+                    }
+                    err
+                });
+                if let Some((chunk_index, io_err)) = first_err {
+                    let (tk, pr) = self.owner_for_chunk(chunk_index);
+                    return Err(describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(region_name),
+                        tk,
+                        pr,
+                        tensorfs::store::Error::Io {
+                            op: "read",
+                            path: checkpoint.chunk_path(chunk_index),
+                            source: io_err,
+                        },
+                    ));
+                }
+                return Ok(());
+            }
+
+            // Degenerate single-job case after splitting: execute directly on caller thread.
+            for (chunk_index, src_off, slice) in jobs {
+                let file = &open_files[&chunk_index];
+                read_exact_at_file_ref(file, src_off, slice).map_err(|io_err| {
+                    let (tk, pr) = self.owner_for_chunk(chunk_index);
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(region_name),
+                        tk,
+                        pr,
+                        tensorfs::store::Error::Io {
+                            op: "read",
+                            path: checkpoint.chunk_path(chunk_index),
+                            source: io_err,
+                        },
+                    )
+                })?;
+            }
+            return Ok(());
+        }
+
+        let mut written_cursor = 0usize;
+        for seg in &segs {
+            if seg.rel_start > written_cursor {
+                dst[written_cursor..seg.rel_start].fill(0);
+            }
+            let file = open_files
+                .get_mut(&seg.chunk_index)
+                .expect("chunk file opened above");
+            read_exact_at_file(file, seg.src_offset, &mut dst[seg.rel_start..seg.rel_end])
+                .map_err(|io_err| {
+                    let (tk, pr) = self.owner_for_chunk(seg.chunk_index);
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(region_name),
+                        tk,
+                        pr,
+                        tensorfs::store::Error::Io {
+                            op: "read",
+                            path: checkpoint.chunk_path(seg.chunk_index),
+                            source: io_err,
+                        },
+                    )
+                })?;
+            written_cursor = seg.rel_end;
         }
         if written_cursor < dst.len() {
             dst[written_cursor..].fill(0);
@@ -863,9 +1013,14 @@ fn validate_location_bounds(header: &Header, loc: &Location) -> bool {
 }
 
 #[cfg(unix)]
-fn read_exact_at_file(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+fn read_exact_at_file_ref(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)
+}
+
+#[cfg(unix)]
+fn read_exact_at_file(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    read_exact_at_file_ref(file, offset, buf)
 }
 
 #[cfg(not(unix))]
@@ -878,6 +1033,55 @@ fn read_exact_at_file(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> 
 #[inline]
 fn is_transformed_role(role: &str) -> bool {
     matches!(role, "decoded_bf16" | "convert_bf16" | "convert_f32")
+}
+
+/// Asset filename placed by Cozy's composed adapter view (`engine::adapter::compose`) on adapted
+/// checkpoint components where base `<path>.weight`/`.bias` tensors were renamed to
+/// `<path>.base_layer.weight`/`.bias`.
+pub const COMPOSED_ADAPTER_GRAPH_ASSET: &str = "model_adapters.json";
+
+/// Map a canonical base tensor key (`"<path>.weight"` / `"<path>.bias"`) to its composed PEFT
+/// adapter-view physical key (`"<path>.base_layer.weight"` / `"<path>.base_layer.bias"`).
+pub fn base_layer_alias_key(key: &str) -> Option<String> {
+    if let Some(stem) = key.strip_suffix(".weight") {
+        if !stem.ends_with(".base_layer") {
+            return Some(format!("{stem}.base_layer.weight"));
+        }
+    } else if let Some(stem) = key.strip_suffix(".bias")
+        && !stem.ends_with(".base_layer")
+    {
+        return Some(format!("{stem}.base_layer.bias"));
+    }
+    None
+}
+
+/// Strip the composed PEFT `.base_layer` infix (`"<path>.base_layer.weight"` -> `"<path>.weight"`,
+/// `"<path>.base_layer.bias"` -> `"<path>.bias"`).
+pub fn strip_base_layer_alias_key(key: &str) -> Option<String> {
+    if let Some(stem) = key.strip_suffix(".base_layer.weight") {
+        return Some(format!("{stem}.weight"));
+    }
+    if let Some(stem) = key.strip_suffix(".base_layer.bias") {
+        return Some(format!("{stem}.bias"));
+    }
+    None
+}
+
+/// Look up `key` inside `comp`, falling back to `<path>.base_layer.{weight,bias}` when `comp` is
+/// a composed Cozy adapter view (`model_adapters.json`).
+pub fn resolve_component_tensor<'a>(
+    comp: &'a tensorfs::format::Component,
+    key: &str,
+) -> Option<&'a tensorfs::format::Tensor> {
+    if let Some(t) = comp.tensors.iter().find(|t| t.key == key) {
+        return Some(t);
+    }
+    if comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
+        && let Some(alias) = base_layer_alias_key(key)
+    {
+        return comp.tensors.iter().find(|t| t.key == alias);
+    }
+    None
 }
 
 /// Compute a canonical immutable [`ChunkSha256`] identifying the exact packed byte image of
@@ -932,7 +1136,8 @@ pub fn compute_region_content_sha256(
 
         let has_transformed = tensor.parts.iter().any(|p| is_transformed_role(&p.role));
         if has_transformed {
-            let hdr_tensor = checkpoint.tensor(component, &tensor.key).ok()?;
+            let comp_hdr = checkpoint.header().component(component)?;
+            let hdr_tensor = resolve_component_tensor(comp_hdr, &tensor.key)?;
             hasher.update(b"transformed\0");
             let src_dtype = hdr_tensor.dtype.name();
             hasher.update(&(src_dtype.len() as u32).to_le_bytes());
@@ -2420,8 +2625,10 @@ fn pack_checkpoint_region_bytes_with_workers(
                     dst.len()
                 )));
             }
-            let hdr_tensor = comp_header
-                .and_then(|c| c.tensors.iter().find(|t| t.key == tensor.key));
+            let hdr_tensor = comp_header.and_then(|c| resolve_component_tensor(c, &tensor.key));
+            let physical_key = hdr_tensor
+                .map(|t| t.key.as_str())
+                .unwrap_or(tensor.key.as_str());
             let src_dtype = hdr_tensor.map(|t| t.dtype.name()).unwrap_or("BF16");
             let src_shape: &[u64] = hdr_tensor
                 .map(|t| t.shape.as_slice())
@@ -2430,7 +2637,7 @@ fn pack_checkpoint_region_bytes_with_workers(
                 off,
                 end,
                 expected_len,
-                key: tensor.key.as_str(),
+                key: physical_key,
                 role: single_role,
                 src_dtype,
                 src_shape,
@@ -4054,6 +4261,123 @@ mod tests {
                 "role {role:?} must fall back to PackedHostRegion"
             );
         }
+    }
+
+    #[test]
+    fn direct_chunk_plan_parallel_pread_large_window_matches_packed_bytes() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype as TfDtype, Location, Tensor as TfTensor};
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let mib = 1usize << 20;
+
+        // Build two large chunks (~10 MiB + ~8 MiB = 18 MiB) so `fill_window` exercises the
+        // parallel `pread` fan-out path (`>= 8 MiB`), including inter-span zero padding!
+        let mut c0 = vec![0u8; 10 * mib];
+        for (i, b) in c0.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 9)) & 0xff) as u8;
+        }
+        let mut c1 = vec![0u8; 8 * mib];
+        for (i, b) in c1.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(17).wrapping_add(0x5A) ^ (i >> 7)) & 0xff) as u8;
+        }
+        let obj0 = store.put_bytes(&c0).expect("put c0");
+        let obj1 = store.put_bytes(&c1).expect("put c1");
+
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::default(),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "blocks.0.w0".into(),
+                    dtype: TfDtype::U8,
+                    shape: vec![c0.len() as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: c0.len() as u64,
+                    }),
+                },
+                TfTensor {
+                    key: "blocks.0.w1".into(),
+                    dtype: TfDtype::U8,
+                    shape: vec![c1.len() as u64],
+                    body: Body::Data(Location {
+                        chunk: 1,
+                        offset: 0,
+                        length: c1.len() as u64,
+                    }),
+                },
+            ],
+            ..Component::default()
+        };
+        let hdr = Header::new(vec![obj0, obj1], None, vec![comp], Default::default()).unwrap();
+        let hdr_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&hdr_ref).unwrap();
+
+        // Place w0 at offset 0 and w1 after a 4 KiB alignment padding gap, plus a 1 KiB trailing gap.
+        let gap = 4096usize;
+        let w1_off = c0.len() + gap;
+        let alloc_len = w1_off + c1.len() + 1024;
+        let layout = BlockRegionLayout {
+            name: "blocks.0".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            logical_bytes: (c0.len() + c1.len()) as u64,
+            aligned_bytes: alloc_len as u64,
+            raw_stored_bytes: (c0.len() + c1.len()) as u64,
+            dominant_lane: QuantLane::Bf16,
+            tensors: vec![
+                BoundTensor {
+                    key: "blocks.0.w0".into(),
+                    logical_dtype: "u8".into(),
+                    logical_shape: vec![c0.len() as u64],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: c0.len() as u64,
+                    logical_bytes: c0.len() as u64,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "u8".into(),
+                        shape: vec![c0.len() as u64],
+                        region_offset: 0,
+                        length: c0.len() as u64,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    }],
+                },
+                BoundTensor {
+                    key: "blocks.0.w1".into(),
+                    logical_dtype: "u8".into(),
+                    logical_shape: vec![c1.len() as u64],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: c1.len() as u64,
+                    logical_bytes: c1.len() as u64,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "u8".into(),
+                        shape: vec![c1.len() as u64],
+                        region_offset: w1_off as u64,
+                        length: c1.len() as u64,
+                        chunk: 1,
+                        chunk_offset: 0,
+                    }],
+                },
+            ],
+        };
+
+        let plan = DirectChunkPlan::try_from_layout(ck.header(), &layout, alloc_len)
+            .unwrap()
+            .expect("must use direct chunk plan");
+
+        let mut dst = vec![0xEEu8; alloc_len];
+        let mut open_files = BTreeMap::new();
+        plan.fill_window(&ck, "transformer", "blocks.0", &mut open_files, 0, &mut dst)
+            .unwrap();
+        assert_eq!(&dst[..c0.len()], c0.as_slice());
+        assert!(dst[c0.len()..w1_off].iter().all(|&b| b == 0), "inter-span gap must be zeroed");
+        assert_eq!(&dst[w1_off..w1_off + c1.len()], c1.as_slice());
+        assert!(dst[w1_off + c1.len()..].iter().all(|&b| b == 0), "trailing gap must be zeroed");
     }
 
     #[test]
