@@ -1117,11 +1117,12 @@ impl DeviceExecutor {
 impl DeviceExecutor {
     /// Builds a minimal `DeviceExecutor` backed by a real child process and optional `retained`
     /// drop hooks, for unit tests that exercise `Zygote` lifecycle and teardown ordering.
-    pub(crate) fn stub_for_test(child: Child, retained: Vec<Box<dyn Send>>) -> io::Result<Self> {
+    pub(crate) fn stub_for_test(child: Child, mut retained: Vec<Box<dyn Send>>) -> io::Result<Self> {
         let birth = Birth::of(child.id())?;
         let exact = Exact::open(&birth)?
             .ok_or_else(|| io::Error::other("test child has no exact birth"))?;
-        let (stream, _peer) = platform::ipc::pair()?;
+        let (stream, peer) = platform::ipc::pair()?;
+        retained.push(Box::new(peer));
         let writer = Arc::new(Mutex::new(stream.try_clone()?));
         let cancellation = Cancellation {
             enabled: Arc::new(Mutex::new(true)),
