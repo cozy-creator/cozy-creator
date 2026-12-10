@@ -164,10 +164,15 @@ impl From<strassen::Error> for SdxlError {
         match err {
             strassen::Error::Config(msg)
             | strassen::Error::UnsupportedArchitecture(msg)
+            | strassen::Error::TextEncoder(msg)
+            | strassen::Error::Media(msg)
+            | strassen::Error::Runtime(msg)
             | strassen::Error::Unsupported(msg) => Self::Config(msg),
             strassen::Error::Weights(msg) => Self::Weights(msg),
             strassen::Error::Schedule(msg) => Self::Schedule(msg),
-            strassen::Error::Kernel(msg) | strassen::Error::CudaUnavailable(msg) => Self::Cuda(msg),
+            strassen::Error::Kernel(msg)
+            | strassen::Error::CudaUnavailable(msg)
+            | strassen::Error::OutOfMemory(msg) => Self::Cuda(msg),
             strassen::Error::Store(e) => Self::Store(e),
             strassen::Error::Format(e) => Self::Format(e),
             strassen::Error::Io(e) => Self::Io(e),

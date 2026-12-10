@@ -45,9 +45,13 @@ pub fn open_checkpoint_by_id(
             "checkpoint id `{header_id}` is not a 64-hex sha256 digest"
         ));
     }
-    store
-        .checkpoint_by_digest(hex)
-        .map_err(|e| format!("open checkpoint `{header_id}`: {e}"))
+    store.checkpoint_by_digest(hex).map_err(|e| match e {
+        tensorfs::store::Error::Absent(sha) => format!(
+            "checkpoint `{header_id}` is not downloaded locally \
+             (TensorFS object {sha} is absent — check that this model was fetched)"
+        ),
+        other => format!("open checkpoint `{header_id}`: {other}"),
+    })
 }
 
 /// Errors raised while building or reading a `cozytensors` → `libllama` load plan.
@@ -55,6 +59,8 @@ pub fn open_checkpoint_by_id(
 pub enum LoadError {
     #[error("tensorfs error: {0}")]
     TensorFs(#[from] tensorfs::store::Error),
+    #[error("{0}")]
+    MissingObject(String),
     #[error("invalid checkpoint metadata: {0}")]
     Metadata(String),
     #[error("unsupported tensor encoding for `{tensor}`: {detail}")]
@@ -77,6 +83,48 @@ pub enum LoadError {
 }
 
 pub type Result<T> = std::result::Result<T, LoadError>;
+
+pub(crate) fn wrap_checkpoint_tensor_err(
+    ck: &Checkpoint,
+    component: Option<&str>,
+    tensor_name: &str,
+    err: tensorfs::store::Error,
+) -> LoadError {
+    let ck_id = &ck.id().sha256;
+    let ck_short = &ck_id[..ck_id.len().min(12)];
+    let where_str = match component {
+        Some(comp) => format!("component {comp:?}, tensor {tensor_name:?}"),
+        None => format!("tensor {tensor_name:?}"),
+    };
+    match err {
+        tensorfs::store::Error::Absent(sha) => LoadError::MissingObject(format!(
+            "missing weight chunk for {where_str} in checkpoint {ck_short} \
+             (TensorFS object {sha} is not downloaded locally — check that this model slot/component was fetched)"
+        )),
+        other => LoadError::Metadata(format!(
+            "failed to read weight data for {where_str} in checkpoint {ck_short}: {other}"
+        )),
+    }
+}
+
+pub(crate) fn wrap_checkpoint_asset_err(
+    ck: &Checkpoint,
+    component: &str,
+    asset_name: &str,
+    err: tensorfs::store::Error,
+) -> LoadError {
+    let ck_id = &ck.id().sha256;
+    let ck_short = &ck_id[..ck_id.len().min(12)];
+    match err {
+        tensorfs::store::Error::Absent(sha) => LoadError::MissingObject(format!(
+            "missing companion asset {asset_name:?} in component {component:?} of checkpoint {ck_short} \
+             (TensorFS object {sha} is not downloaded locally — check that this model slot/component was fetched)"
+        )),
+        other => LoadError::Metadata(format!(
+            "failed to read companion asset {asset_name:?} in component {component:?} of checkpoint {ck_short}: {other}"
+        )),
+    }
+}
 
 /// Read multiple contiguous `Location`s into `dst` via one batched `Checkpoint::read_targets_host`
 /// call using disjoint `split_at_mut` slices.
@@ -118,7 +166,8 @@ fn read_locations_into(
             found: total,
         });
     }
-    ck.read_targets_host(&mut targets)?;
+    ck.read_targets_host(&mut targets)
+        .map_err(|e| wrap_checkpoint_tensor_err(ck, None, llama_name, e))?;
     Ok(())
 }
 
@@ -1029,7 +1078,9 @@ impl GgufMetadataPlan {
             .iter()
             .find(|(name, _)| name.to_ascii_lowercase().ends_with(".gguf.json"))
         {
-            let raw = ck.asset(&component.name, asset_name)?;
+            let raw = ck
+                .asset(&component.name, asset_name)
+                .map_err(|e| wrap_checkpoint_asset_err(ck, &component.name, asset_name, e))?;
             let meta: GgufImportMeta = serde_json::from_slice(&raw).map_err(|e| {
                 LoadError::Metadata(format!("failed to parse {asset_name}: {e}"))
             })?;
@@ -1733,7 +1784,9 @@ impl GgufMetadataPlan {
                 cozy_key,
                 logical_dtype,
             } => {
-                let mut decoded = ck.read(component, cozy_key)?;
+                let mut decoded = ck
+                    .read(component, cozy_key)
+                    .map_err(|e| wrap_checkpoint_tensor_err(ck, Some(component), cozy_key, e))?;
                 if decoded.len() as u64 != info.nbytes {
                     return Err(LoadError::ByteLengthMismatch {
                         tensor: llama_name.to_owned(),
@@ -1797,7 +1850,9 @@ impl GgufMetadataPlan {
                         return Ok(());
                     }
                 }
-                let mut decoded = ck.read(component, cozy_key)?;
+                let mut decoded = ck
+                    .read(component, cozy_key)
+                    .map_err(|e| wrap_checkpoint_tensor_err(ck, Some(component), cozy_key, e))?;
                 let elem_bytes = logical_dtype_byte_width(logical_dtype).ok_or_else(|| {
                     LoadError::UnsupportedEncoding {
                         tensor: llama_name.to_owned(),
@@ -1876,7 +1931,9 @@ impl GgufMetadataPlan {
                 cozy_key,
                 logical_dtype,
             } => {
-                let decoded = ck.read(component, cozy_key)?;
+                let decoded = ck
+                    .read(component, cozy_key)
+                    .map_err(|e| wrap_checkpoint_tensor_err(ck, Some(component), cozy_key, e))?;
                 promote_16bit_to_f32(logical_dtype, &decoded, dst, llama_name)?;
                 if let Some(reorder) = info.qwen35_v_reorder {
                     let reordered =
@@ -2145,7 +2202,8 @@ fn try_transcode_fp8_rowwise_to_q8_0(
     ck.read_targets_host(&mut [
         (&w_loc, weight_bytes.as_mut_slice()),
         (&s_loc, scale_bytes.as_mut_slice()),
-    ])?;
+    ])
+    .map_err(|e| wrap_checkpoint_tensor_err(ck, Some(component), cozy_key, e))?;
 
     let scales: Vec<f32> = match sp.dtype {
         Dtype::F32 => scale_bytes
@@ -2430,7 +2488,8 @@ fn try_transcode_int8_to_q8_0(
     ck.read_targets_host(&mut [
         (&w_loc, weight_bytes.as_mut_slice()),
         (&s_loc, scale_bytes.as_mut_slice()),
-    ])?;
+    ])
+    .map_err(|e| wrap_checkpoint_tensor_err(ck, Some(component), cozy_key, e))?;
 
     let Some(scales) = decode_scales_f32(&sp.dtype, &scale_bytes) else {
         return Ok(false);
@@ -5349,5 +5408,48 @@ mod tests {
             conv1_err < 0.03,
             "blk.1.ssm_conv1d.weight PromoteEncodedToF32 V-slice reorder diverged (max_err={conv1_err})"
         );
+    }
+
+    #[test]
+    fn missing_chunk_during_read_tensor_bytes_reports_tensor_and_object_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+
+        let missing_sha = "3764057e9d42925dcc58097f7e564fadc5fbb1c7123ad92d097a4e310092b93a";
+        let missing_obj = ObjectRef {
+            sha256: missing_sha.to_owned(),
+            length: 64,
+        };
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("llm", "1", "LlamaForCausalLM"),
+            config: serde_json::Map::new(),
+            tensors: vec![Tensor {
+                key: "blk.0.attn_q.weight".into(),
+                dtype: Dtype::F32,
+                shape: vec![4, 4],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 64,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let header = Header::new(vec![missing_obj], None, vec![comp], BTreeMap::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&header_ref).unwrap();
+
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).unwrap();
+        let mut dst = vec![0u8; 64];
+        let err = plan
+            .read_tensor_bytes(&ck, "blk.0.attn_q.weight", &mut dst)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("blk.0.attn_q.weight"), "{err}");
+        assert!(err.contains(missing_sha), "{err}");
+        assert!(err.contains("not downloaded locally"), "{err}");
+        assert!(err.contains(&header_ref.sha256[..12]), "{err}");
     }
 }

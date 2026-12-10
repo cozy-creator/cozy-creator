@@ -6713,9 +6713,38 @@ pub mod varena_bridge {
         }
     }
 
-    /// Map `varena::Error` into `strassen::Error`.
+    /// Map `varena::Error` into `strassen::Error` with translated CUDA error codes and human-readable VRAM sizes.
     pub fn map_varena_err(err: varena::Error) -> Error {
-        Error::Kernel(format!("varena VMM error: {err}"))
+        match err {
+            varena::Error::OutOfMemory { requested_bytes } => Error::OutOfMemory(format!(
+                "varena VMM could not allocate {} ({requested_bytes} B) of GPU VRAM",
+                crate::cuda_errors::format_bytes_human(requested_bytes as u64)
+            )),
+            varena::Error::Exhausted {
+                requested_bytes,
+                available_bytes,
+            } => Error::OutOfMemory(format!(
+                "varena VMM budget exhausted: requested {} ({requested_bytes} B), only {} ({available_bytes} B) available",
+                crate::cuda_errors::format_bytes_human(requested_bytes as u64),
+                crate::cuda_errors::format_bytes_human(available_bytes as u64)
+            )),
+            varena::Error::DeviceFault { operation, code } => Error::Kernel(format!(
+                "varena VMM GPU device fault: {}",
+                crate::cuda_errors::format_cu_error(operation, code)
+            )),
+            varena::Error::Cuda { operation, code } => {
+                let msg = format!(
+                    "varena VMM CUDA driver failure: {}",
+                    crate::cuda_errors::format_cu_error(operation, code)
+                );
+                if code == 2 {
+                    Error::OutOfMemory(msg)
+                } else {
+                    Error::Kernel(msg)
+                }
+            }
+            other => Error::Kernel(format!("varena VMM error: {other}")),
+        }
     }
 
     /// Ensure `region` is physically resident on `consumer_stream`, invoking its `Source` on
@@ -6744,19 +6773,11 @@ pub mod varena_bridge {
 }
 
 fn check_cu(op: &'static str, code: CuResult) -> Result<()> {
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(Error::Kernel(format!("{op} failed with CUresult {code}")))
-    }
+    crate::cuda_errors::check_cu(op, code)
 }
 
 fn check_cublas(op: &'static str, code: c_int) -> Result<()> {
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(Error::Kernel(format!("{op} failed with cublasStatus {code}")))
-    }
+    crate::cuda_errors::check_cublas(op, code)
 }
 
 // ============================================================================

@@ -958,12 +958,22 @@ impl ExecutorServer {
             );
         }
 
+        let model_label = describe_binding_label(binding);
+        let component = binding.components.first().map(String::as_str);
+        let comp_label = component.unwrap_or("default");
+
         #[cfg(all(feature = "cuda", feature = "llama"))]
         if !load.devices.is_empty() {
             let device = parse_first_device(&load.devices);
             let budget = self.allocator.snapshot().budget_bytes;
             if let Err(err) = self.ensure_varena_installed(device, budget) {
-                return refusal("load", "cuda_init_failed", err);
+                return refusal(
+                    "load",
+                    "cuda_init_failed",
+                    format!(
+                        "failed to initialize CUDA/varena allocator on device {device} for model {model_label}: {err}"
+                    ),
+                );
             }
         }
 
@@ -975,16 +985,28 @@ impl ExecutorServer {
         let store = match Store::open(&store_path) {
             Ok(s) => s,
             Err(err) => {
-                return refusal("load", "store_open_failed", format!("open store: {err}"));
+                return refusal(
+                    "load",
+                    "store_open_failed",
+                    format!(
+                        "failed to open TensorFS store {:?} for model {model_label}: {err}",
+                        store_path.display()
+                    ),
+                );
             }
         };
 
         let checkpoint = match open_binding_checkpoint(&store, binding) {
             Ok(ck) => ck,
-            Err(err) => return refusal("load", "checkpoint_open_failed", err),
+            Err(err) => {
+                return refusal(
+                    "load",
+                    "checkpoint_open_failed",
+                    format!("failed to open checkpoint for model {model_label}: {err}"),
+                );
+            }
         };
 
-        let component = binding.components.first().map(String::as_str);
         let plan_opts = LoadPlanOptions {
             max_layer: self.engine_config.max_layer,
             skip_lm_head: self.engine_config.skip_lm_head,
@@ -996,7 +1018,15 @@ impl ExecutorServer {
             &plan_opts,
         ) {
             Ok(p) => p,
-            Err(err) => return refusal("load", "metadata_plan_failed", err.to_string()),
+            Err(err) => {
+                return refusal(
+                    "load",
+                    "metadata_plan_failed",
+                    format!(
+                        "failed to build LLM metadata plan for model {model_label} (component {comp_label:?}): {err}"
+                    ),
+                );
+            }
         };
         let metadata_plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
 
@@ -1024,7 +1054,13 @@ impl ExecutorServer {
                     Some(res.path)
                 }
                 Err(err) => {
-                    return refusal("load", "mmproj_synthesis_failed", err.to_string());
+                    return refusal(
+                        "load",
+                        "mmproj_synthesis_failed",
+                        format!(
+                            "failed to prepare vision projector (mmproj) for model {model_label} (component {comp_label:?}): {err}"
+                        ),
+                    );
                 }
             }
         } else {
@@ -1056,7 +1092,15 @@ impl ExecutorServer {
                     eng.set_metadata_plan_ms(metadata_plan_ms);
                     eng
                 }
-                Err(err) => return refusal("load", "model_load_failed", err.to_string()),
+                Err(err) => {
+                    return refusal(
+                        "load",
+                        "model_load_failed",
+                        format!(
+                            "failed to load LLM weights for model {model_label} (component {comp_label:?}): {err}"
+                        ),
+                    );
+                }
             }
         };
 
@@ -1664,6 +1708,27 @@ pub fn write_result_document(spool: &Path, doc: &Value) -> io::Result<(String, u
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let digest = format!("sha256:{}", hex_digest(&bytes));
     Ok((digest, bytes.len() as u64))
+}
+
+fn describe_binding_label(binding: &executor_api::Binding) -> String {
+    if !binding.model.is_empty() {
+        format!("{:?}", binding.model)
+    } else if !binding.model_parameter_name.is_empty() {
+        format!("{:?}", binding.model_parameter_name)
+    } else if !binding.snapshot.is_empty() {
+        let hex = binding
+            .snapshot
+            .strip_prefix("sha256:")
+            .unwrap_or(&binding.snapshot);
+        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("checkpoint {}", &hex[..12])
+        } else {
+            let short: String = hex.chars().take(12).collect();
+            format!("checkpoint {short:?}")
+        }
+    } else {
+        "inline-view".to_owned()
+    }
 }
 
 fn open_binding_checkpoint(
@@ -3113,5 +3178,30 @@ mod tests {
         assert_eq!(&fs::read(mmproj_path).unwrap()[0..4], b"GGUF");
         // EngineConfig template must remain unmutated so subsequent text-only models stay clean.
         assert!(server.engine_config.mmproj_path.is_none());
+    }
+
+    #[test]
+    fn describe_binding_label_handles_valid_hex_and_multibyte_utf8_without_panicking() {
+        let hex_binding = executor_api::Binding {
+            snapshot: format!("sha256:{}", "a1b2c3d4e5f6".repeat(5) + "0123"),
+            ..Default::default()
+        };
+        assert_eq!(describe_binding_label(&hex_binding), "checkpoint a1b2c3d4e5f6");
+
+        // Multi-byte UTF-8 straddling byte index 12 must never panic.
+        let utf8_binding = executor_api::Binding {
+            snapshot: "sha256:éééééééééé".into(),
+            ..Default::default()
+        };
+        let label = describe_binding_label(&utf8_binding);
+        assert!(label.contains("éééééééééé"), "{label}");
+
+        let cjk_binding = executor_api::Binding {
+            snapshot: "モデルパス/日本語のチェックポイント".into(),
+            ..Default::default()
+        };
+        let cjk_label = describe_binding_label(&cjk_binding);
+        assert!(cjk_label.starts_with("checkpoint "), "{cjk_label}");
+        assert!(cjk_label.contains("モデルパス"), "{cjk_label}");
     }
 }

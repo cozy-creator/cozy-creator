@@ -69,6 +69,8 @@ static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub enum MmprojError {
     #[error("tensorfs error: {0}")]
     TensorFs(#[from] tensorfs::store::Error),
+    #[error("{0}")]
+    MissingObject(String),
     #[error("vision validation error: {0}")]
     Vision(#[from] VisionError),
     #[error("invalid vision metadata: {0}")]
@@ -445,6 +447,25 @@ fn resolve_component<'a>(ck: &'a Checkpoint, component_name: Option<&str>) -> Re
     }
 }
 
+fn wrap_mmproj_store_err(
+    ck: &Checkpoint,
+    component: &str,
+    tensor_key: &str,
+    err: tensorfs::store::Error,
+) -> MmprojError {
+    let ck_id = &ck.id().sha256;
+    let ck_short = &ck_id[..ck_id.len().min(12)];
+    match err {
+        tensorfs::store::Error::Absent(sha) => MmprojError::MissingObject(format!(
+            "missing vision projector weight chunk for component {component:?}, tensor {tensor_key:?} in checkpoint {ck_short} \
+             (TensorFS object {sha} is not downloaded locally — check that this multimodal vision model component was fetched)"
+        )),
+        other => MmprojError::Metadata(format!(
+            "failed to read vision projector tensor {tensor_key:?} from component {component:?} in checkpoint {ck_short}: {other}"
+        )),
+    }
+}
+
 fn load_preprocessor_config(ck: &Checkpoint, component: &Component) -> Option<serde_json::Map<String, Json>> {
     if let Some(obj) = component
         .config
@@ -454,21 +475,43 @@ fn load_preprocessor_config(ck: &Checkpoint, component: &Component) -> Option<se
         return Some(obj.clone());
     }
     for candidate in ["preprocessor_config.json", "processor_config.json"] {
-        if component.assets.contains_key(candidate)
-            && let Ok(bytes) = ck.asset(&component.name, candidate)
-            && let Ok(Json::Object(mut map)) = serde_json::from_slice::<Json>(&bytes)
-        {
-            if let Some(Json::Object(nested)) = map.remove("image_processor") {
-                for (k, v) in nested {
-                    map.entry(k).or_insert(v);
+        if component.assets.contains_key(candidate) {
+            match ck.asset(&component.name, candidate) {
+                Ok(bytes) => {
+                    if let Ok(Json::Object(mut map)) = serde_json::from_slice::<Json>(&bytes) {
+                        if let Some(Json::Object(nested)) = map.remove("image_processor") {
+                            for (k, v) in nested {
+                                map.entry(k).or_insert(v);
+                            }
+                        }
+                        if let Some(Json::Object(nested)) = map.remove("media_proc_cfg") {
+                            for (k, v) in nested {
+                                map.entry(k).or_insert(v);
+                            }
+                        }
+                        return Some(map);
+                    }
+                }
+                Err(tensorfs::store::Error::Absent(sha)) => {
+                    let ck_id = &ck.id().sha256;
+                    let ck_short = &ck_id[..ck_id.len().min(12)];
+                    tracing::warn!(
+                        component = %component.name,
+                        asset = candidate,
+                        checkpoint = ck_short,
+                        object_sha = %sha,
+                        "optional vision preprocessor asset is not downloaded locally; falling back to defaults"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        component = %component.name,
+                        asset = candidate,
+                        error = %err,
+                        "failed to read optional vision preprocessor asset; falling back to defaults"
+                    );
                 }
             }
-            if let Some(Json::Object(nested)) = map.remove("media_proc_cfg") {
-                for (k, v) in nested {
-                    map.entry(k).or_insert(v);
-                }
-            }
-            return Some(map);
         }
     }
     None
@@ -1642,7 +1685,9 @@ fn encode_tensor_into(
             return Ok(());
         }
         TensorTransform::TemporalSplit { temporal_index } => {
-            let raw = ck.read(component_name, &spec.source_key)?;
+            let raw = ck
+        .read(component_name, &spec.source_key)
+        .map_err(|e| wrap_mmproj_store_err(ck, component_name, &spec.source_key, e))?;
             let mut floats = decode_logical_bytes_to_f32(&tensor.dtype, &raw, &spec.source_key)?;
             apply_optional_scale(ck, component_name, spec, &tensor.shape, &mut floats)?;
             let [out_c, in_c, kt, kh, kw] = tensor.shape.as_slice() else {
@@ -1688,7 +1733,8 @@ fn encode_tensor_into(
             (Dtype::F32, MmprojTargetDtype::F32) | (Dtype::F16, MmprojTargetDtype::F16) => {
                 if let Body::Data(loc) = &tensor.body {
                     out.resize(loc.length as usize, 0);
-                    ck.bytes_into(loc, out)?;
+                    ck.bytes_into(loc, out)
+                        .map_err(|e| wrap_mmproj_store_err(ck, component_name, &spec.source_key, e))?;
                     return Ok(());
                 }
             }
@@ -1696,7 +1742,9 @@ fn encode_tensor_into(
         }
     }
 
-    let raw = ck.read(component_name, &spec.source_key)?;
+    let raw = ck
+        .read(component_name, &spec.source_key)
+        .map_err(|e| wrap_mmproj_store_err(ck, component_name, &spec.source_key, e))?;
     let mut floats = decode_logical_bytes_to_f32(&tensor.dtype, &raw, &spec.source_key)?;
     apply_optional_scale(ck, component_name, spec, &tensor.shape, &mut floats)?;
     write_f32_slice_as_target(&floats, spec.target_dtype, out);
@@ -1747,12 +1795,15 @@ fn read_embedding_row_f32(
             length: row_bytes,
         };
         let mut buf = vec![0u8; row_bytes as usize];
-        ck.bytes_into(&slice_loc, &mut buf)?;
+        ck.bytes_into(&slice_loc, &mut buf)
+            .map_err(|e| wrap_mmproj_store_err(ck, component_name, &tensor.key, e))?;
         return decode_logical_bytes_to_f32(&tensor.dtype, &buf, &tensor.key);
     }
 
     // Fallback for encoded embedding tables.
-    let raw = ck.read(component_name, &tensor.key)?;
+    let raw = ck
+        .read(component_name, &tensor.key)
+        .map_err(|e| wrap_mmproj_store_err(ck, component_name, &tensor.key, e))?;
     let all = decode_logical_bytes_to_f32(&tensor.dtype, &raw, &tensor.key)?;
     let start = (row_index as usize)
         .checked_mul(hidden as usize)
@@ -1840,7 +1891,9 @@ fn apply_optional_scale(
         return Ok(());
     };
     let scale_tensor = ck.tensor(component_name, scale_key)?;
-    let scale_raw = ck.read(component_name, scale_key)?;
+    let scale_raw = ck
+        .read(component_name, scale_key)
+        .map_err(|e| wrap_mmproj_store_err(ck, component_name, scale_key, e))?;
     let scales = decode_logical_bytes_to_f32(&scale_tensor.dtype, &scale_raw, scale_key)?;
     if scales.is_empty() {
         return Err(MmprojError::Metadata(format!(

@@ -501,7 +501,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         let (w, h, rgb) = src.decode_rgb()?;
         edit_images.push(
             RgbImage::new(w as usize, h as usize, rgb)
-                .map_err(|e| Error::Config(format!("edit image: {e}")))?,
+                .map_err(|e| Error::Media(format!("edit image: {e}")))?,
         );
     }
     let mask_image = match extras.mask {
@@ -509,7 +509,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
             let (w, h, rgb) = m.decode_rgb()?;
             Some(
                 RgbImage::new(w as usize, h as usize, rgb)
-                    .map_err(|e| Error::Config(format!("mask image: {e}")))?,
+                    .map_err(|e| Error::Media(format!("mask image: {e}")))?,
             )
         }
         None => None,

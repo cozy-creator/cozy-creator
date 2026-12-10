@@ -570,22 +570,22 @@ where
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(Error::Config(format!(
+                return Err(Error::Media(format!(
                     "failed to stage inline image buffer for decoding: {e}"
                 )));
             }
         }
     }
     let (guard, mut file) = created.ok_or_else(|| {
-        Error::Config("failed to allocate unique temp file for inline image decoding".into())
+        Error::Media("failed to allocate unique temp file for inline image decoding".into())
     })?;
     file.write_all(bytes).map_err(|e| {
-        Error::Config(format!(
+        Error::Media(format!(
             "failed to write inline image buffer for decoding: {e}"
         ))
     })?;
     file.flush().map_err(|e| {
-        Error::Config(format!(
+        Error::Media(format!(
             "failed to flush inline image buffer for decoding: {e}"
         ))
     })?;
@@ -643,22 +643,123 @@ fn parse_dim(
     Ok(v)
 }
 
+fn precheck_image_input_file(original: &Path, resolved: &Path, kind: &str) -> Result<()> {
+    match std::fs::symlink_metadata(resolved) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(Error::Media(format!(
+                    "refusing to read symlinked {kind} image input: {}",
+                    resolved.display()
+                )));
+            }
+            if meta.is_dir() {
+                return Err(Error::Media(format!(
+                    "input {kind} image path is a directory, not a file: {}",
+                    resolved.display()
+                )));
+            }
+            if meta.len() == 0 {
+                return Err(Error::Media(format!(
+                    "input {kind} image file is empty (0 bytes): {}",
+                    resolved.display()
+                )));
+            }
+            // Verify the file can actually be opened for reading before invoking ffmpeg so
+            // permission errors are never masked as format/ffmpeg failures.
+            if let Err(err) = std::fs::File::open(resolved) {
+                return Err(match err.kind() {
+                    std::io::ErrorKind::NotFound => Error::Media(format!(
+                        "input {kind} image file not found: {}",
+                        resolved.display()
+                    )),
+                    std::io::ErrorKind::PermissionDenied => Error::Media(format!(
+                        "input {kind} image file is not readable (permission denied): {}",
+                        resolved.display()
+                    )),
+                    _ => Error::Media(format!(
+                        "input {kind} image file {} is unreadable: {err}",
+                        resolved.display()
+                    )),
+                });
+            }
+            Ok(())
+        }
+        Err(err) => match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                let sha_hint = original
+                    .to_str()
+                    .and_then(parse_sha256_digest)
+                    .map(|hex| {
+                        format!(
+                            " (TensorFS input blob {hex} was not staged or downloaded locally)"
+                        )
+                    })
+                    .unwrap_or_default();
+                Err(Error::Media(format!(
+                    "input {kind} image file not found: {}{sha_hint}",
+                    resolved.display()
+                )))
+            }
+            std::io::ErrorKind::PermissionDenied => Err(Error::Media(format!(
+                "input {kind} image file is not readable (permission denied): {}",
+                resolved.display()
+            ))),
+            _ => Err(Error::Media(format!(
+                "cannot access input {kind} image file {}: {err}",
+                resolved.display()
+            ))),
+        },
+    }
+}
+
+fn classify_media_decode_error(resolved: &Path, kind: &str, err_text: &str) -> Error {
+    let lower = err_text.to_ascii_lowercase();
+    if lower.contains("failed to invoke ffmpeg")
+        && (lower.contains("no such file or directory")
+            || lower.contains("not found")
+            || lower.contains("cannot find the file"))
+    {
+        return Error::Media(format!(
+            "cannot decode {kind} image {}: `ffmpeg` executable was not found in PATH \
+             (install ffmpeg to decode PNG/JPEG/WebP inputs)",
+            resolved.display()
+        ));
+    }
+    if lower.contains("invalid data found")
+        || lower.contains("could not find codec")
+        || lower.contains("unknown format")
+        || lower.contains("invalid pam")
+        || lower.contains("decode failed")
+    {
+        return Error::Media(format!(
+            "unsupported or corrupted {kind} image format in {}: {err_text}",
+            resolved.display()
+        ));
+    }
+    Error::Media(format!(
+        "failed to decode {kind} image {}: {err_text}",
+        resolved.display()
+    ))
+}
+
 fn decode_file_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let resolved = resolve_media_input_path(path, None, None);
+    precheck_image_input_file(path, &resolved, "RGBA")?;
     strassen_media::image::decode_image_file_rgba(&resolved)
-        .map_err(|e| Error::Config(format!("failed to decode RGBA image {:?}: {e}", resolved)))
+        .map_err(|e| classify_media_decode_error(&resolved, "RGBA", &e.to_string()))
 }
 
 fn decode_file_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let resolved = resolve_media_input_path(path, None, None);
+    precheck_image_input_file(path, &resolved, "RGB")?;
     strassen_media::image::decode_image_file_rgb(&resolved)
-        .map_err(|e| Error::Config(format!("failed to decode RGB image {:?}: {e}", resolved)))
+        .map_err(|e| classify_media_decode_error(&resolved, "RGB", &e.to_string()))
 }
 
 /// Pure-Rust 8-bit RGBA PNG encoder (`color_type = 6`, zlib IDAT, IEEE-802.3 CRC32).
 pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     strassen_media::image::encode_png_rgba(rgba, width, height)
-        .map_err(|e| Error::Config(e.to_string()))
+        .map_err(|e| Error::Media(format!("PNG RGBA encode failed: {e}")))
 }
 
 /// Encode RGB8 pixels in the requested [`ImageFormat`] (`png` or lossless `webp`).
@@ -670,9 +771,9 @@ pub fn encode_rgb_with_format(
 ) -> Result<Vec<u8>> {
     match format {
         ImageFormat::Png => strassen_media::image::encode_png_rgb(rgb, width, height)
-            .map_err(|e| Error::Kernel(e.to_string())),
+            .map_err(|e| Error::Media(format!("PNG RGB encode failed: {e}"))),
         ImageFormat::Webp => strassen_media::image::encode_webp_rgb(rgb, width, height)
-            .map_err(|e| Error::Kernel(e.to_string())),
+            .map_err(|e| Error::Media(format!("WebP RGB encode failed: {e}"))),
     }
 }
 
@@ -686,7 +787,7 @@ pub fn encode_rgba_with_format(
     match format {
         ImageFormat::Png => encode_png_rgba(rgba, width, height),
         ImageFormat::Webp => strassen_media::image::encode_webp_rgba(rgba, width, height)
-            .map_err(|e| Error::Kernel(e.to_string())),
+            .map_err(|e| Error::Media(format!("WebP RGBA encode failed: {e}"))),
     }
 }
 
@@ -981,5 +1082,54 @@ mod tests {
                 "invalid prompt {bad} must fail"
             );
         }
+    }
+
+    #[test]
+    fn media_decode_errors_distinguish_missing_file_empty_dir_ffmpeg_and_format() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Missing file must report Error::Media (never Error::Config / "invalid configuration").
+        let missing = dir.path().join("does-not-exist.png");
+        let err = ImageInputSource::Path(missing.clone()).decode_rgb().unwrap_err();
+        assert!(matches!(err, Error::Media(_)), "expected Error::Media, got: {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("not found"), "{msg}");
+        assert!(!msg.contains("invalid configuration"), "{msg}");
+
+        // 2. Directory passed instead of file.
+        let dir_err = ImageInputSource::Path(dir.path().to_path_buf())
+            .decode_rgba()
+            .unwrap_err();
+        assert!(matches!(dir_err, Error::Media(_)), "{dir_err:?}");
+        assert!(dir_err.to_string().contains("directory"), "{dir_err}");
+
+        // 3. Empty (0-byte) file.
+        let empty = dir.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        let empty_err = ImageInputSource::Path(empty).decode_rgb().unwrap_err();
+        assert!(matches!(empty_err, Error::Media(_)), "{empty_err:?}");
+        assert!(empty_err.to_string().contains("empty"), "{empty_err}");
+
+        // 4. Missing ffmpeg vs unsupported format classification.
+        let sample = dir.path().join("photo.png");
+        let no_ffmpeg = classify_media_decode_error(
+            &sample,
+            "RGB",
+            "failed to invoke ffmpeg image decode: No such file or directory (os error 2)",
+        );
+        assert!(matches!(no_ffmpeg, Error::Media(_)), "{no_ffmpeg:?}");
+        assert!(no_ffmpeg.to_string().contains("ffmpeg"), "{no_ffmpeg}");
+        assert!(no_ffmpeg.to_string().contains("PATH"), "{no_ffmpeg}");
+
+        let bad_fmt = classify_media_decode_error(
+            &sample,
+            "RGB",
+            "ffmpeg rgb24 decode failed for photo.png: Invalid data found when processing input",
+        );
+        assert!(matches!(bad_fmt, Error::Media(_)), "{bad_fmt:?}");
+        assert!(
+            bad_fmt.to_string().contains("unsupported or corrupted"),
+            "{bad_fmt}"
+        );
     }
 }
