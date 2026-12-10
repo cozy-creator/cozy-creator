@@ -342,6 +342,81 @@ impl Client {
         Ok(uploaded.checkpoint)
     }
 
+    /// Losslessly repack `source` into this client's store using block-scoped 64 MiB aligned
+    /// slabs (pure CPU, zero GPU, zero decoding or re-quantization), verifying bit-exact
+    /// per-tensor and per-asset SHA-256 parity before committing the new header.
+    pub async fn repack(
+        &self,
+        source: &Checkpoint,
+        progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    ) -> Result<(Checkpoint, crate::repack::RepackReport)> {
+        source.download(&Download::default()).await?;
+        let raw_src = source.stored();
+        let report = match progress {
+            Some(cb) => crate::repack::repack_checkpoint_with_progress(&self.store, &raw_src, cb)?,
+            None => crate::repack::repack_checkpoint(&self.store, &raw_src)?,
+        };
+        let raw_dst = self.store.checkpoint(&report.header)?;
+        let ck = Checkpoint::managed(
+            raw_dst,
+            None,
+            None,
+            None,
+            Vec::new(),
+            self.store.clone(),
+        )?;
+        Ok((ck, report))
+    }
+
+    /// Publish an already-admitted checkpoint header in this store as a new commit of `reference`
+    /// on lane `lane` (works for both `local/<name>` and remote `<org>/<name>`).
+    pub async fn publish_checkpoint(
+        &self,
+        reference: &Ref,
+        header: &ObjectRef,
+        lane: &str,
+    ) -> Result<ObjectRef> {
+        if !crate::format::label(lane) {
+            return fail(
+                Kind::Invalid,
+                format!(
+                    "lane {lane:?}: start alphanumeric, then at most 63 of letters, digits, . _ + ! -"
+                ),
+            );
+        }
+        if reference.model_id.starts_with("sha256:") || reference.release.is_some() {
+            return fail(
+                Kind::Invalid,
+                format!(
+                    "{:?}: publish target must be local/<name> or <org>/<name> without @release",
+                    reference.model_id
+                ),
+            );
+        }
+        let tree_doc = crate::format::Tree::of(lane, header.clone(), &Default::default())?;
+        let tree = self.store.put_tree(&tree_doc)?;
+        let mut objects = vec![tree.clone(), header.clone()];
+        objects.extend(self.store.checkpoint(header)?.header().objects().cloned());
+        let _hold = self.store.hold(&objects)?;
+        let source = self.source(reference, false)?;
+        let control = crate::fetch::UploadControl {
+            cancelled: &|| false,
+            progress: &|_, _| {},
+            retrying: &|_| {},
+            commit: &|| true,
+        };
+        let uploaded = crate::fetch::upload_checkpoint(
+            &source.endpoint.inner,
+            &reference.model_id,
+            &tree,
+            &self.store,
+            &control,
+        )
+        .await
+        .map_err(provider::from_native)?;
+        Ok(uploaded.checkpoint)
+    }
+
     fn source(&self, reference: &Ref, offline: bool) -> Result<remote::Remote> {
         let url = if reference.model_id.starts_with("local/") {
             "local"

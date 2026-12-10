@@ -21,6 +21,8 @@ pub mod home;
 pub mod io;
 /// A header's precision family, by the lane rule's table (spec §7).
 pub mod precision;
+/// Pure-CPU lossless checkpoint repacking into block-scoped 64 MiB aligned slabs.
+pub mod repack;
 pub mod sha256;
 pub mod store;
 pub mod writer;
