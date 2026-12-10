@@ -98,9 +98,6 @@ pub struct CalciferConfig {
     pub undo_seconds: Option<u32>,
     /// Tests only: Calcifer's warnings and errors, project detail included, also in `calcifer/diagnostics.log`.
     pub diagnostics: bool,
-    /// A packages checkout whose first-party packages run from source instead of the Hub (xs-195). Read only with `dev = true` on
-    /// an RC build.
-    pub packages: Option<PathBuf>,
     /// Anonymous performance data (cl-1006): each run's function, package, versions, GPU, size and times go to the Hub, never
     /// its inputs or outputs and nothing naming who ran it. Absent: on. `false`: nothing is sent.
     pub send_performance_data: Option<bool>,
@@ -604,6 +601,20 @@ fn extract(table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(Conf
             )));
         }
     }
+    if table
+        .get("calcifer")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|calcifer| calcifer.contains_key("packages"))
+    {
+        return Err(Error::new(
+            Kind::Usage,
+            "config_retired",
+            format!(
+                "{file} `calcifer.packages`: legacy Python package checkouts (`pyproject.toml`/`uv.lock`) are retired; cozy-creator runs native Strassen runtimes and installed `.wasm` packages instead"
+            ),
+        )
+        .remedy(format!("remove `packages` from `[calcifer]` in {file}")));
+    }
     let mut warnings = vec![];
     let mut ignored = |path: serde_ignored::Path<'_>| {
         warnings.push(format!("{file}: `{path}` is not a setting this cozy reads; ignored"))
@@ -735,5 +746,14 @@ mod tests {
         // Innocent unrelated variables do not trigger the retired prefix check.
         let benign = BTreeMap::from([("MY_TENSORD_NOTE".into(), "keep".into())]);
         assert!(load_from(&benign, dir.path().to_path_buf()).is_ok());
+    }
+
+    #[test]
+    fn retired_calcifer_packages_key_fails_loudly() {
+        let err = Config::parse("[calcifer]\npackages = \"/tmp/packages\"\n", "config.toml").unwrap_err();
+        assert_eq!(err.kind, Kind::Usage);
+        assert_eq!(err.code, "config_retired");
+        assert!(err.message.contains("calcifer.packages"), "unexpected message: {}", err.message);
+        assert!(err.remedy.as_deref().is_some_and(|r| r.contains("[calcifer]")));
     }
 }

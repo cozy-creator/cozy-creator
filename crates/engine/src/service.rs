@@ -235,11 +235,8 @@ impl Service {
         if pool.width() > 0 {
             pool.watch_faults();
             pool.watch_stuck();
-            // Before this run's first GPU process (its kernel boot): what is in use now isn't its own.
+            // Before this run's first GPU process: what is in use now isn't its own.
             pool.foreign_at_start();
-            // The current image may prepare ahead. Historical environments stay cold;
-            // requested installs and executions use their existing kernel preparation paths.
-            pool.image_kernel_boot();
         }
         self.changed_environment()
     }
@@ -303,13 +300,8 @@ impl Service {
         self.engine.notify_activity();
         Ok(())
     }
-    /// A package installed, release or local: its environment's bytecode and kernels compile and
-    /// its import-only parent imports now, while its weights come, so its first call forks
-    /// (`Pool::installed`).
+    /// A package installed: updates reclaim accounting and notifies GPU service.
     pub(crate) fn installed(&self, held: &crate::catalog::HeldGeneration) {
-        if !held.record.is_native() && !crate::private_io::is_private_path(&held.record.python) {
-            crate::published::environment::compile_bytecode(&held.record.python);
-        }
         crate::reclaim::environments_changed();
         if let Some(gpu) = self.gpu() {
             gpu.installed(held.clone());
@@ -475,7 +467,7 @@ impl Service {
             let (idle, loaded) = self.letting();
             let released = crate::reclaim::every_idle(&loaded);
             let letting = crate::reclaim::Letting { ended: &idle, loaded: &loaded, released: &released };
-            crate::reclaim::measure_usage(publisher.store(), engine, Some(&publisher.uv_cache()), &letting);
+            crate::reclaim::measure_usage(publisher.store(), engine, &letting);
         }
     }
     /// Status's `reclaimable` alone, for `asks` asks (`reclaim::ask_reclaimable`); false when a whole measure must come first.
@@ -748,10 +740,6 @@ impl Service {
     }
     /// A sweep as though `incoming` more bytes were taken; `all` caches, or the garbage alone.
     fn sweep(&self, incoming: u64, all: bool) -> crate::reclaim::Swept {
-        let publisher = self.publisher.lock().unwrap().clone();
-        let uv_cache = publisher.as_ref().map(|publisher| publisher.uv_cache());
-        let generations = self.catalog.root();
-        let engine = generations.parent().unwrap_or(generations);
         if let (true, Some(calls)) = (all, self.calls()) {
             if let Err(error) = calls.sweep_objects() {
                 tracing::warn!("reclaim object roots: {error}");
@@ -761,7 +749,6 @@ impl Service {
             let pool = self.pool().filter(|_| all);
             let bound = self.engine.bound_generations()?;
             let kernels = self.gpu().filter(|_| all).map(|gpu| gpu.kernel_caches());
-            let environments = [generations.to_path_buf(), engine.join("editable"), crate::machine::toolchain::dir(engine)];
             let disk = || crate::reclaim::measure(&self.engine.root).map(|d| crate::reclaim::Disk { available: d.available.saturating_sub(incoming), ..d });
             let mut swept = crate::reclaim::sweep(&crate::reclaim::Caches {
                 engine: &self.engine,
@@ -769,9 +756,6 @@ impl Service {
                 bound: &bound,
                 kernels: kernels.as_ref(),
                 memo: pool.as_ref().map(|pool| pool.memo()),
-                uv_cache: uv_cache.as_deref(),
-                environments: &environments,
-                torch: publisher.as_ref().map(|publisher| &publisher.sdk.torch),
                 disk: &disk,
             })?;
             if let Some(calls) = self.calls().filter(|_| all) {

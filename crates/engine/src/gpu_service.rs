@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     sync::{
         atomic::Ordering,
@@ -113,16 +113,8 @@ pub(crate) struct GpuConfig {
     /// Explicitly configured locations; the executor seal is imposed on top of them.
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
-    /// The machine's build toolchain (fetched on a kernel's first need): once it holds nvcc,
-    /// executors started after find it through CUDA_HOME and PATH.
-    #[serde(default)]
-    pub toolchain: Option<PathBuf>,
     #[serde(default)]
     pub host: HostOptions,
-    /// The image's Runtime interpreter and the executors' Runtime wheel: the machine compiles
-    /// its kernels with them at start, before any package is installed (`image_kernel_boot`).
-    #[serde(default)]
-    pub image_kernels: Option<ImageKernels>,
     /// A dev machine (`dev = true` in its config.toml): sent in Start, its executors audit their CUDA
     /// graphs' replays.
     #[serde(default)]
@@ -138,11 +130,6 @@ pub(crate) struct GpuConfig {
     /// so teardown finishes strictly inside Calcifer's `STOP_WITHIN` 15 s deadline).
     #[serde(default)]
     pub exit_wait_s: Option<u64>,
-}
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct ImageKernels {
-    pub python: PathBuf,
-    pub runtime_wheel: PathBuf,
 }
 impl GpuConfig {
     /// The config, refused when its GPU scope repeats a device.
@@ -661,9 +648,8 @@ impl Default for Disposition {
 }
 
 /// Quiescent GPU work has handed these host bytes to the managed worker. No executor or
-/// GPU permit is retained here; the codec and generation outlive any idle-session teardown.
+/// GPU permit is retained here; the generation outlives any idle-session teardown.
 struct Postprocess {
-    codec: Arc<device_executor::Codec>,
     spool: crate::execution::Spool,
     reply: Frame,
     _generation: Arc<File>,
@@ -681,7 +667,7 @@ impl Postprocess {
         note("begin", None);
         // Its outputs encoded, then saved: the end of a run says what it does too (cl-921).
         say(engine, id, "encoding the outputs");
-        let encoded = device_executor::postprocess(&self.codec, &self.spool.0, &self.reply);
+        let encoded = device_executor::postprocess(&self.spool.0, &self.reply);
         note("end", Some(encoded.is_ok()));
         let outcome = if engine.get(id)?.cancel_actor.is_some() {
             Outcome::Canceled
@@ -1053,7 +1039,7 @@ pub(crate) struct Pool {
     /// `sessions`: executors end before the parent they were forked from.
     zygotes: Mutex<BTreeMap<(String, String), Arc<Zygote>>>,
     /// Each generation's kernel boot of this machine run: its process while it runs.
-    kernel_boots: Mutex<BTreeMap<String, Option<platform::process::Exact>>>,
+    /// Live zygotes (reserved for native executor reuse when applicable).
     /// Each caller's warm set, in the order it sent it.
     members: Mutex<BTreeMap<String, Vec<Arc<Member>>>>,
     /// One pass over the warm sets at a time.
@@ -1390,7 +1376,7 @@ impl Pool {
                 models: Arc::default(),
                 tenants,
                 zygotes: Mutex::new(BTreeMap::new()),
-                kernel_boots: Mutex::new(BTreeMap::new()),
+                // kernel_boots retired with legacy Python executor
                 members: Mutex::new(BTreeMap::new()),
                 keeping: Mutex::new(()),
                 levels: Mutex::new(BTreeMap::new()),
@@ -3745,10 +3731,6 @@ impl Pool {
         for zygote in std::mem::take(&mut *self.zygotes.lock().unwrap()).into_values() {
             record(zygote.terminate());
         }
-        let boots = std::mem::take(&mut *self.kernel_boots.lock().unwrap());
-        for boot in boots.into_values().flatten() {
-            record(boot.kill().map_err(io::Error::from));
-        }
         self.stop_watchers();
         match first_error {
             Some(error) => Err(error),
@@ -3756,166 +3738,9 @@ impl Pool {
         }
     }
 
-    /// Compile a generation's kernels for every card of the envelope in the background
-    /// (machine start, after an install, so beside the model download): the Runtime's
-    /// `machine_kernels` under the generation's own seal, so each key is its executors' and
-    /// a kernel already in the store is not built again. Once per environment and machine
-    /// run. It opens no device; its builds are niced and share the host. An executor that
-    /// needs a kernel still compiling waits for it.
-    pub(crate) fn kernel_boot(self: &Arc<Self>, held: HeldGeneration) {
-        if held.record.is_native() {
-            return;
-        }
-        if binds_models(&held.record.interface) {
-            // Once per environment: a local package's generations share theirs.
-            let environment = tensorfs::sha256::hex_digest(held.record.python.as_os_str().as_encoded_bytes());
-            self.boot_kernels(environment[..32].to_string(), held.record.python, None);
-        }
-    }
-
-    /// The same compile at machine start, before any install: the image's Runtime
-    /// interpreter (its torch and toolkit, which package environments install from the same
-    /// seed) running the executors' Runtime, unpacked from its wheel, so its keys are theirs.
-    pub(crate) fn image_kernel_boot(self: &Arc<Self>) {
-        let Some(image) = self.config.image_kernels.clone() else {
-            return;
-        };
-        match unpack_runtime(&image.runtime_wheel, &self.root.join("kernel-runtime")) {
-            Ok(runtime) => self.boot_kernels("image".into(), image.python, Some(runtime)),
-            Err(error) => tracing::warn!("kernel boot: image Runtime: {error}"),
-        }
-    }
-
-    fn boot_kernels(self: &Arc<Self>, generation: String, python: PathBuf, runtime: Option<PathBuf>) {
-        {
-            let mut boots = self.kernel_boots.lock().unwrap();
-            if boots.contains_key(&generation) {
-                return;
-            }
-            boots.insert(generation.clone(), None);
-        }
-        let pool = Arc::downgrade(self);
-        let started = std::thread::Builder::new()
-            .name("kernel-boot".into())
-            .spawn(move || {
-                let began = Instant::now();
-                let Some(launched) = pool
-                    .upgrade()
-                    .map(|pool| pool.launch_kernel_boot(&generation, &python, runtime.as_deref()))
-                else {
-                    return;
-                };
-                // Ended by its exit.
-                let ended = launched.and_then(|(child, boot, log)| Ok((crate::process::reap(&boot, Some(child), false)?, log)));
-                if let Some(pool) = pool.upgrade() {
-                    if let Some(boot) = pool.kernel_boots.lock().unwrap().get_mut(&generation) {
-                        *boot = None;
-                    }
-                    pool.note_kernel_boot(&generation, began.elapsed(), ended);
-                }
-            });
-        if let Err(error) = started {
-            tracing::warn!(target: crate::config::MACHINE, "kernel boot: {error}");
-        }
-    }
-
-    fn launch_kernel_boot(
-        &self,
-        generation: &str,
-        python: &Path,
-        runtime: Option<&Path>,
-    ) -> io::Result<(std::process::Child, platform::process::Exact, PathBuf)> {
-        let devices: Vec<_> = self.devices.iter().map(|d| d.entry.as_str()).collect();
-        let seal = Seal::prepare(
-            &self.root,
-            &self.incarnation,
-            generation,
-            &devices.join(","),
-        )?;
-        let log = self.root.join(format!("kernel-boot.{generation}.log"));
-        let output = File::create(&log)?;
-        let scope = Arc::new(platform::contain::Scope::create(&platform::contain::namespace(
-            self.root.parent().unwrap_or(&self.root),
-        ))?);
-        let launch = || {
-            let mut command =
-                crate::launch_identity::trampoline(python, Some(&scope))?;
-            match runtime {
-                None => command.args(["-I", "-m", "cozy_runtime.internal.machine_kernels"]),
-                Some(runtime) => command.args(["-I", "-c", RUNTIME_FIRST]).arg(runtime),
-            };
-            command
-                .env_clear()
-                .envs(seal.environment(&self.config.environment))
-                .envs(scope.environment())
-                .stdin(std::process::Stdio::null())
-                .stdout(output.try_clone()?)
-                .stderr(output.try_clone()?);
-            crate::launch_identity::inherit(&mut command, &[seal.kernel_hold.as_ref()]);
-            let child = self.launcher.spawn(command)?;
-            let birth = Birth::of(child.id())?;
-            let boot = platform::process::Exact::open(&birth)?
-                .ok_or_else(|| io::Error::other("launched kernel boot has no exact birth"))?;
-            io::Result::Ok((child, boot))
-        };
-        match launch() {
-            Ok((child, boot)) => {
-                let boot = boot.with_scope(Some(scope));
-                let mut boots = self.kernel_boots.lock().unwrap();
-                boots.insert(generation.to_string(), Some(boot.try_clone()?));
-                Ok((child, boot, log))
-            }
-            Err(error) => {
-                let _ = scope.end();
-                Err(error)
-            }
-        }
-    }
-
-    /// One line per kernel boot in `kernel-boot.jsonl`: how it ended and what each kernel
-    /// said last (`kernel-boot.<generation>.log` holds its progress too).
-    fn note_kernel_boot(
-        &self,
-        generation: &str,
-        took: std::time::Duration,
-        ended: io::Result<(crate::process::Reaped, PathBuf)>,
-    ) {
-        let mut line = serde_json::json!({
-            "generation": generation,
-            "took_ms": took.as_secs_f64() * 1e3,
-        });
-        match ended {
-            Ok((reaped, log)) => {
-                let kernels: Vec<serde_json::Value> = fs::read_to_string(log)
-                    .unwrap_or_default()
-                    .lines()
-                    .filter_map(|row| serde_json::from_str::<serde_json::Value>(row).ok())
-                    .filter(|row| row.is_object() && row["state"] != "compiling")
-                    .collect();
-                line["status"] = reaped.status.to_string().into();
-                line["stragglers"] = reaped.stragglers.into();
-                line["kernels"] = kernels.into();
-            }
-            Err(error) => line["failed"] = error.to_string().into(),
-        }
-        tracing::info!(target: crate::config::MACHINE, "kernel boot: {line}");
-        let written = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.root.join("kernel-boot.jsonl"))
-            .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
-        if let Err(error) = written {
-            tracing::warn!("kernel-boot.jsonl: {error}");
-        }
-    }
-
-    /// Start a generation's import-only executor in the background for a call being prepared, or
-    /// waiting behind others, so its imports overlap the preparation and the wait. One budget in
-    /// both modes: the host keeps half its memory free with it ([`room_for_parent`]), and a shared
-    /// machine holds at most one parent imported ahead of its request. Past it, only its import
-    /// pages are read ahead; its parent starts when its call does.
+    /// Start a generation's import-only executor in the background (no-op for native executors).
     pub(crate) fn prespawn(self: &Arc<Self>, held: HeldGeneration) {
-        if held.record.is_native() || crate::private_io::is_private_path(&held.record.python) { return; }
+        if held.record.is_native() { return; }
         {
             let zygotes = self.zygotes.lock().unwrap();
             if zygotes.contains_key(&parent_app(&held)) {
@@ -3949,8 +3774,7 @@ impl Pool {
     /// that never served one (Paul, 10-29: a laptop must not hold half its RAM for packages it
     /// is not using). A parent a request used stays until the machine's idle exit.
     pub(crate) fn installed(self: &Arc<Self>, held: HeldGeneration) {
-        if held.record.is_native() || crate::private_io::is_private_path(&held.record.python) { return; }
-        self.kernel_boot(held.clone());
+        if held.record.is_native() { return; }
         if self.config.host.mode == HostMode::Shared {
             let key = parent_app(&held);
             let idle: Vec<Box<DeviceExecutor>> = {
@@ -4047,7 +3871,7 @@ impl Pool {
     /// constructs no model.
     fn zygote(&self, held: &HeldGeneration) -> Option<(Arc<Zygote>, bool)> {
         let stopped = self.stopped.load(Ordering::Acquire);
-        if stopped || !FORKS || self.devices.is_empty() || held.record.is_native() || !binds_models(&held.record.interface) {
+        if stopped || !FORKS || self.devices.is_empty() || held.record.is_native() {
             return None;
         }
         let mut zygotes = self.zygotes.lock().unwrap();
@@ -4158,38 +3982,19 @@ impl Pool {
         start: usize,
         degree: u32,
     ) -> io::Result<ExecutorConfig> {
-        let area = if held.record.is_native() {
-            None
-        } else {
-            crate::private_io::area_of(&held.record.python)?
-        };
         let mut seal = Seal::prepare(&self.root, &self.incarnation, &held.record.identity, &self.lane_devices(start, degree)?)?;
-        if let Some(area) = &area {
-            seal.within(area, &self.incarnation)?;
-        }
         // A group's NCCL seal (NVLS off, peer memory only over NVLink).
         seal.group = degree > 1;
         seal.tensorfs_home = Some(self.store.root().to_path_buf());
-        let mut environment = match &self.config.toolchain {
-            Some(dir) => crate::machine::toolchain::environment(&self.config.environment, dir, ""),
-            None => self.config.environment.clone(),
-        };
-        if let Some(area) = &area {
-            let tmp = seal.imposed().get("TMPDIR").cloned().ok_or_else(|| io::Error::other("an executor has no temporary directory"))?;
-            fs::create_dir_all(&tmp)?;
-            environment.insert("TEMP".into(), tmp.clone());
-            environment.insert("TMP".into(), tmp);
-            for (name, relative) in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"),
-                ("XDG_CACHE_HOME", "cache"), ("MPLCONFIGDIR", "matplotlib")] {
-                let path = area.join(relative);
-                fs::create_dir_all(&path)?;
-                environment.insert(name.into(), path.to_string_lossy().into_owned());
-            }
-        }
+        let environment = self.config.environment.clone();
+        let native = held.record.native_executor.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
+            )
+        })?;
         Ok(ExecutorConfig {
-            within: area.is_some(),
-            python: held.record.python.clone(),
-            native: held.record.native_executor.clone(),
+            native,
             root,
             socket,
             environment,
@@ -4518,7 +4323,7 @@ impl Pool {
             Some(executor) => (executor, "fork"),
             None => {
                 let config = config.expect("a refused fork returns its config");
-                let mode = if config.native.is_some() { "native" } else { "spawn" };
+                let mode = "native";
                 (
                     DeviceExecutor::spawn_owned(
                         config,
@@ -4873,7 +4678,6 @@ impl Pool {
         if degree > 0 && !session.kernels_absent.is_empty() {
             crate::slowed::without_kernels(engine, id, &session.kernels_absent);
         }
-        session.executor.codec().prestart();
         let invoking = session.executor.lookahead().invoking(id);
         // A call alone in its process is asked to stop on a cancel, so its reply keeps what it measured
         // (cl-1154). A group's ranks are killed: its followers could wait on a collective rank 0 left.
@@ -4979,18 +4783,11 @@ impl Pool {
             .ok_or_else(|| io::Error::other("device outcome absent"))?;
         match outcome.terminal.as_str() {
             "succeeded" => {
-                let result = (|| {
-                    // The machine-owned spool outlives executor reuse through this owner.
-                    // Validation and durable custody belong to CPU postprocessing below.
-                    let codec = session.executor.codec();
-                    codec.retain_log()?;
-                    Ok::<_, io::Error>(Postprocess { codec, spool: spool_owner, reply, _generation: held.retention() })
-                })();
-                match result {
-                    Ok(post) => return Ok(Some(post)),
-                    Err(error) => defer_completion(engine, id, &session.executor.birth, &session.followers,
-                        Outcome::Failed(Failure::custody(&error.to_string())))?,
-                }
+                return Ok(Some(Postprocess {
+                    spool: spool_owner,
+                    reply,
+                    _generation: held.retention(),
+                }));
             }
             "canceled" if engine.get(id)?.cancel_actor.is_some() => {
                 defer_completion(engine, id, &session.executor.birth, &session.followers, Outcome::Canceled)?;
@@ -5034,48 +4831,6 @@ impl Pool {
             .collect::<Vec<_>>()
             .join(", ")
     }
-}
-
-/// `machine_kernels` from the Runtime tree named by the first argument, ahead of the
-/// interpreter's own Runtime; its builders inherit that path.
-const RUNTIME_FIRST: &str = "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); \
-    runpy.run_module('cozy_runtime.internal.machine_kernels', run_name='__main__')";
-
-/// A Runtime wheel's importable tree, unpacked once per wheel digest under `into`.
-fn unpack_runtime(wheel: &Path, into: &Path) -> io::Result<PathBuf> {
-    let bytes = fs::read(wheel)?;
-    let tree = into.join(&tensorfs::sha256::hex_digest(&bytes)[..32]);
-    if tree.is_dir() {
-        return Ok(tree);
-    }
-    let staging = into.join(format!(".{}", crate::uuid::simple()));
-    let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(io::Error::other)?;
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(io::Error::other)?;
-        // Scripts and data (the bundled machine) are not imported.
-        let Some(name) = entry.enclosed_name().filter(|name| {
-            !name.iter().next().is_some_and(|top| top.to_string_lossy().ends_with(".data"))
-        }) else {
-            continue;
-        };
-        let path = staging.join(name);
-        if entry.is_dir() {
-            fs::create_dir_all(&path)?;
-            continue;
-        }
-        fs::create_dir_all(path.parent().unwrap_or(&staging))?;
-        io::copy(&mut entry, &mut File::create(&path)?)?;
-    }
-    match fs::rename(&staging, &tree) {
-        Err(_) if tree.is_dir() => fs::remove_dir_all(&staging).map(|()| tree),
-        renamed => renamed.map(|()| tree),
-    }
-}
-
-/// Whether any entrypoint of an installed interface constructs a model.
-fn binds_models(interface: &serde_json::Value) -> bool {
-    api::interface::entrypoints(interface)
-        .any(|entry| api::interface::models(entry).iter().any(constructed))
 }
 
 /// No deadline authorizes release: exact kernel exits wake the existing activity loop.

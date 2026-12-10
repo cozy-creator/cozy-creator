@@ -8,7 +8,6 @@ use std::{
 use api::{
     calcifer::{self, Component, Ended, Keepalive, Machine, MachineKind, MachineList, MachineState, MachineStatus, MachineUpdate, Updating},
     error::{Error, Kind},
-    ids::Digest,
 };
 
 use super::{Following, clock, machine, now_ms, route, usd};
@@ -75,10 +74,6 @@ pub(crate) async fn end(ctx: &Context, name: &str, force: bool) -> Result<ExitCo
 
 /// How long an end waits for its Hub to affirm the pod gone once it releases it (not while it waits for outputs to land).
 const RELEASE_WAIT: Duration = Duration::from_secs(300);
-/// The longest `torch` waits for `local` to be ready, as Calcifer waits on a start that moves (`local::START`).
-const TORCH_WAIT: Duration = Duration::from_secs(300);
-/// The pause before a stream that closed or fell behind is subscribed again, so one that keeps closing is no tight loop.
-const RESUBSCRIBE: Duration = Duration::from_millis(250);
 
 /// The machine an end was asked of, once its Hub affirms it gone: followed while it ends, and an error naming why for an end
 /// that failed, or one its Hub has not affirmed within `RELEASE_WAIT`. A change seen in passing is never the answer: what is
@@ -237,12 +232,9 @@ pub(crate) async fn keepalive(ctx: &Context, name: &str) -> Result<ExitCode, Err
     Ok(ExitCode::SUCCESS)
 }
 
-/// Updates a machine's Runtime, TensorFS and Engine (its `cozy` binary) in one run and one
-/// restart (`POST /v1/machines/{name}/update`): each named as a release version, or a local path,
-/// a dev build sent from here (a wheel or a project to build here; a `cozy` binary or the
-/// cozy-creator checkout to build here). With none named, each moves to its Hub's target. The
-/// update is a job of the machine's (cl-1028), followed as it goes; Calcifer fails it unless the
-/// machine then runs what it asked for.
+/// Updates a machine's Engine (`cozy` binary) and/or Strassen runtime in one run
+/// (`POST /v1/machines/{name}/update`). Legacy `--runtime` / `--tensorfs` flags are retired and
+/// fail loudly with `legacy_python_update_retired`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn update(
     ctx: &Context,
@@ -256,20 +248,16 @@ pub(crate) async fn update(
 ) -> Result<ExitCode, Error> {
     api::calcifer::local_usable(name)?;
     if runtime.is_some() || tensorfs.is_some() {
-        let target = machine(ctx, name).await?;
-        if target.status.as_ref().is_some_and(super::is_strassen) {
-            return Err(strassen_python_update_refusal(
-                target.handle(),
-                runtime.is_some(),
-                tensorfs.is_some(),
-            ));
-        }
+        return Err(legacy_python_update_refusal(
+            name,
+            runtime.is_some(),
+            tensorfs.is_some(),
+        ));
     }
-    kernel_less(ctx, name, runtime.as_deref()).await?;
     let ask = MachineUpdate {
-        runtime: component(ctx, runtime, "cozy_runtime").await?,
-        tensorfs: component(ctx, tensorfs, "tensorfs").await?,
-        engine: component(ctx, engine, "").await?,
+        runtime: None,
+        tensorfs: None,
+        engine: engine_component(ctx, engine).await?,
         strassen: strassen_component(ctx, strassen).await?,
         gpu_memory_limit,
         mode,
@@ -328,21 +316,14 @@ fn activate_request(version: &str, status: Option<&MachineStatus>) -> Option<Mac
     if status.is_some_and(|s| s.version == version) {
         return None;
     }
-    let strassen = status.is_some_and(super::is_strassen);
     Some(MachineUpdate {
         engine: Some(Component::Version(version.into())),
-        torch: !strassen,
+        torch: false,
         ..Default::default()
     })
 }
 
-fn torch_skip_message(status: Option<&MachineStatus>) -> Option<&'static str> {
-    status
-        .is_some_and(super::is_strassen)
-        .then_some("executor: strassen (zero-Python)")
-}
-
-fn strassen_python_update_refusal(handle: &str, runtime: bool, tensorfs: bool) -> Error {
+fn legacy_python_update_refusal(handle: &str, runtime: bool, tensorfs: bool) -> Error {
     let flags = match (runtime, tensorfs) {
         (true, true) => "--runtime and --tensorfs",
         (true, false) => "--runtime",
@@ -351,82 +332,26 @@ fn strassen_python_update_refusal(handle: &str, runtime: bool, tensorfs: bool) -
     };
     Error::new(
         Kind::Usage,
-        "strassen_no_python",
-        format!("{handle} runs the zero-Python Strassen executor and does not use {flags}"),
+        "legacy_python_update_retired",
+        format!("{handle}: {flags} is retired; legacy Python Runtime/TensorFS updates are no longer supported"),
     )
-    .remedy("Update its Cozy binary with --engine or its Strassen runtime with --strassen instead")
+    .remedy("Update the machine's Cozy binary with --engine or its Strassen runtime with --strassen instead")
     .next(format!("cozy machine update {handle} --strassen <TAG|PATH>"))
     .next(format!("cozy machine update {handle} --engine <VERSION|PATH>"))
 }
 
-/// Asks `local` for its own PyTorch base at its Hub's version, installed now as an ordinary update run followed here rather
-/// than at its first run (`cozy doctor --fix`, which the installers run; cl-1030). What it says of it; a failure is said, never
-/// the command's: the first run installs it.
-pub(crate) async fn torch(ctx: &Context) -> String {
-    let asked = async {
-        // `machine show local` starts it, and answers once it serves or with Calcifer's own verdict (`machine_not_answering`). Its
-        // readiness then comes as `local`'s update on Calcifer's stream, subscribed before it's read; a stream that closed or fell
-        // behind is subscribed and read again, a moment later. Within `TORCH_WAIT`, as `local::START` waits on a start.
-        let calcifer = ctx.calcifer().await?;
-        let ready = async {
-            'ready: loop {
-                let mut changes = calcifer.changes().await?;
-                let mut local = machine(ctx, "local").await?;
-                loop {
-                    if local.status.as_ref().is_some_and(|status| status.phase == "ready") {
-                        break 'ready Ok(local);
-                    }
-                    if local.state == MachineState::Stopped {
-                        return Err(Error::new(Kind::Unavailable, "machine_unready", "local stopped before it was ready"));
-                    }
-                    match changes.change().await {
-                        Some(calcifer::StreamEvent::MachineUpdated { machine }) if machine.name == "local" => local = *machine,
-                        Some(_) => {}
-                        None => {
-                            tokio::time::sleep(RESUBSCRIBE).await;
-                            continue 'ready;
-                        }
-                    }
-                }
-            }
-        };
-        let local = tokio::time::timeout(TORCH_WAIT, ready).await
-            .map_err(|_| Error::new(Kind::Unavailable, "machine_unready", "local did not start within 5 minutes"))??;
-        if let Some(skipped) = torch_skip_message(local.status.as_ref()) {
-            return Ok::<_, Error>(skipped.to_owned());
-        }
-        let ask = MachineUpdate { torch: true, ..Default::default() };
-        let path = format!("{}/update", route("local")?);
-        let Updating { machine: m, run, .. } = ctx.calcifer().await?.post(&path, &ask, Some(&mint_key())).await?;
-        let Some(run) = run else {
-            return Ok::<_, Error>(match m.status.map(|status| status.torch).unwrap_or_default() {
-                held if held.is_empty() => "PyTorch: the first run installs it".to_owned(),
-                held => format!("PyTorch {held}: held"),
-            });
-        };
-        if ctx.json {
-            let handle = crate::run::handle(&run);
-            return Ok(format!("PyTorch: installing in run {handle} (`cozy run watch {handle}`)"));
-        }
-        crate::run::carry_out(ctx, run).await?;
-        let held = machine(ctx, "local").await?.status.map(|status| status.torch).unwrap_or_default();
-        Ok(format!("PyTorch {held}: installed"))
-    };
-    asked.await.unwrap_or_else(|e| format!("PyTorch: not installed now ({}); the first run installs it", e.message))
-}
-
-/// What `cozy machine update` installs of one component: a release version, or a file here, built
-/// here first when the path is a project to build, and sent by content. A `cozy` binary says its release.
-async fn component(ctx: &Context, value: Option<String>, distribution: &str) -> Result<Option<Component>, Error> {
+/// What `cozy machine update --engine` installs: a release version, a local `cozy` binary, or a
+/// cozy-creator checkout built here (`cargo build --release --bin cozy`) and sent by content.
+async fn engine_component(ctx: &Context, value: Option<String>) -> Result<Option<Component>, Error> {
     let Some(value) = value else { return Ok(None) };
     let path = Path::new(&value);
     let file = match () {
         _ if path.is_file() => path.to_path_buf(),
-        _ if path.is_dir() => build(path, distribution)?,
+        _ if path.is_dir() => build_engine(path)?,
         _ => return Ok(Some(Component::Version(value))),
     };
     let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let version = distribution.is_empty().then(|| says(&file)).flatten();
+    let version = says(&file);
     let sha256 = crate::send::Sender::new(ctx).await?.file(&file).await?;
     Ok(Some(Component::File(api::calcifer::DevBuild { sha256, name, version })))
 }
@@ -580,21 +505,6 @@ fn build_strassen_workspace(dir: &Path) -> Result<PathBuf, Error> {
     std::path::absolute(dir.join("target/release").join(bin)).map_err(|e| failed(e.to_string()))
 }
 
-/// A Runtime source checkout builds the pure wheel, which carries no kernels: a machine whose GPUs run them is refused it before
-/// anything builds, with the dev-build that makes its wheel with them (cl-913). Calcifer refuses a pure wheel file the same way.
-async fn kernel_less(ctx: &Context, name: &str, runtime: Option<&str>) -> Result<(), Error> {
-    let Some(dir) = runtime.map(Path::new).filter(|path| path.is_dir()) else { return Ok(()) };
-    let m = machine(ctx, name).await?;
-    if !m.status.as_ref().is_some_and(MachineStatus::takes_runtime_kernels) {
-        return Ok(());
-    }
-    let commit = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "HEAD"]).output().ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
-    let what = format!("{} is a source checkout: the pure cozy-runtime wheel it builds", dir.display());
-    Err(calcifer::kernel_less_runtime(&m.handle(), &what, commit.as_deref()))
-}
-
 /// The release a `cozy` binary says it is, when it runs here.
 fn says(binary: &Path) -> Option<String> {
     let out = std::process::Command::new(binary).arg("--version").stdin(std::process::Stdio::null()).output().ok()?;
@@ -609,146 +519,32 @@ fn mint_key() -> String {
     format!("update-{}", hex::encode(bytes))
 }
 
-/// Builds the project at `dir`: a Runtime or TensorFS wheel (`uv build`), else the `cozy` binary
-/// of a cozy-creator checkout (`cargo build --release`). The built file.
-fn build(dir: &Path, distribution: &str) -> Result<PathBuf, Error> {
+/// Builds the `cozy` binary of a cozy-creator checkout (`cargo build --release --bin cozy`).
+fn build_engine(dir: &Path) -> Result<PathBuf, Error> {
     let failed = |why: String| Error::new(Kind::Validation, "build_failed", format!("{}: {why}", dir.display()));
-    let out = dir.join("target").join("cozy-update");
-    let status = match distribution {
-        "" => std::process::Command::new("cargo")
-            .args(["build", "--release", "--bin", "cozy"])
-            .current_dir(dir)
-            .status(),
-        _ => std::process::Command::new("uv")
-            .args(["build", "--wheel", "--out-dir"])
-            .arg(&out)
-            .arg(dir)
-            .status(),
-    };
+    let status = std::process::Command::new("cargo")
+        .args(["build", "--release", "--bin", "cozy"])
+        .current_dir(dir)
+        .status();
     match status {
         Ok(status) if status.success() => {}
         Ok(status) => return Err(failed(format!("the build exited {status}"))),
         Err(e) => return Err(failed(e.to_string())),
     }
-    if distribution.is_empty() {
-        return std::path::absolute(dir.join("target/release").join(if cfg!(windows) { "cozy.exe" } else { "cozy" }))
-            .map_err(|e| failed(e.to_string()));
-    }
-    let newest = std::fs::read_dir(&out)
-        .map_err(|e| failed(e.to_string()))?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&format!("{distribution}-")) && n.ends_with(".whl")))
-        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
-    let built = newest.ok_or_else(|| failed(format!("the build left no {distribution} wheel in {}", out.display())))?;
-    stamp(&built, &local_version(dir, &built)).map_err(|e| failed(format!("stamping {}: {e}", built.display())))
-}
-
-/// A dev build's PEP 440 local version: `dev.g<commit>`, `.dirty` with uncommitted changes; a tree
-/// git does not know is named by the built wheel's digest.
-fn local_version(dir: &Path, wheel: &Path) -> String {
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-    match git(&["rev-parse", "--short=12", "HEAD"]) {
-        Some(commit) => {
-            let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
-            format!("dev.g{commit}{}", if dirty { ".dirty" } else { "" })
-        }
-        None => {
-            let digest = std::fs::read(wheel).map(|bytes| Digest::of(&bytes).to_string()).unwrap_or_default();
-            format!("dev.{}", digest.trim_start_matches("sha256:").get(..12).unwrap_or("0"))
-        }
-    }
-}
-
-/// `wheel` restamped with `local` as its version's local part (`0.31.0+dev.g<commit>`): its file
-/// name, `.dist-info` (and `.data`) folder, METADATA and RECORD, so the machine reports which
-/// build it runs. The original is removed.
-fn stamp(wheel: &Path, local: &str) -> std::io::Result<PathBuf> {
-    use base64::Engine as _;
-    use sha2::Digest as _;
-    use std::io::{Read as _, Write as _};
-    let invalid = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
-    let file = wheel.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let (distribution, rest) = file.strip_suffix(".whl").and_then(|s| s.split_once('-')).ok_or_else(|| invalid(format!("{file} is not a wheel name")))?;
-    let (version, tags) = rest.split_once('-').ok_or_else(|| invalid(format!("{file} is not a wheel name")))?;
-    let stamped = match version.contains('+') {
-        true => format!("{version}.{local}"),
-        false => format!("{version}+{local}"),
-    };
-    let (info, data) = (format!("{distribution}-{version}.dist-info/"), format!("{distribution}-{version}.data/"));
-    let new_info = format!("{distribution}-{stamped}.dist-info/");
-    let renamed = |name: &str| match (name.strip_prefix(&info), name.strip_prefix(&data)) {
-        (Some(rest), _) => format!("{new_info}{rest}"),
-        (_, Some(rest)) => format!("{distribution}-{stamped}.data/{rest}"),
-        _ => name.to_owned(),
-    };
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(wheel)?).map_err(std::io::Error::other)?;
-    let mut read = |name: &str| -> std::io::Result<String> {
-        let mut text = String::new();
-        archive.by_name(name).map_err(|_| invalid(format!("{file} has no {name}")))?.read_to_string(&mut text)?;
-        Ok(text)
-    };
-    let (metadata, record) = (read(&format!("{info}METADATA"))?, read(&format!("{info}RECORD"))?);
-    // The header's Version line only, never one in the description below it.
-    let mut replaced = false;
-    let metadata: String = metadata
-        .split_inclusive('\n')
-        .map(|line| match !replaced && line.starts_with("Version:") {
-            true => {
-                replaced = true;
-                format!("Version: {stamped}\n")
-            }
-            false => line.to_owned(),
-        })
-        .collect();
-    let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(metadata.as_bytes()));
-    let record: String = record
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let path = line.rsplitn(3, ',').nth(2).unwrap_or(line);
-            match path.strip_prefix(&info) {
-                Some("METADATA") => format!("{new_info}METADATA,sha256={hash},{}\n", metadata.len()),
-                Some("RECORD") => format!("{new_info}RECORD,,\n"),
-                _ => format!("{}{}\n", renamed(path), &line[path.len()..]),
-            }
-        })
-        .collect();
-    let out = wheel.with_file_name(format!("{distribution}-{stamped}-{tags}.whl"));
-    let mut writer = zip::ZipWriter::new(std::fs::File::create(&out)?);
-    for i in 0..archive.len() {
-        let entry = archive.by_index_raw(i).map_err(std::io::Error::other)?;
-        let name = entry.name().map_err(std::io::Error::other)?.into_owned();
-        if name != format!("{info}METADATA") && name != format!("{info}RECORD") {
-            writer.raw_copy_file_rename(entry, renamed(&name)).map_err(std::io::Error::other)?;
-        }
-    }
-    let options = zip::write::SimpleFileOptions::default();
-    writer.start_file(format!("{new_info}METADATA"), options).map_err(std::io::Error::other)?;
-    writer.write_all(metadata.as_bytes())?;
-    writer.start_file(format!("{new_info}RECORD"), options).map_err(std::io::Error::other)?;
-    writer.write_all(record.as_bytes())?;
-    writer.finish().map_err(std::io::Error::other)?;
-    std::fs::remove_file(wheel)?;
-    Ok(out)
+    std::path::absolute(dir.join("target/release").join(if cfg!(windows) { "cozy.exe" } else { "cozy" }))
+        .map_err(|e| failed(e.to_string()))
 }
 
 /// The machine's components after an update.
 fn updated(ctx: &Context, name: &str, s: &MachineStatus) {
+    let executor = if s.executor_backend.is_empty() { "strassen" } else { s.executor_backend.as_str() };
     if ctx.json {
         let mut doc = serde_json::json!({
             "machine": name,
             "engine": s.version,
-            "runtime": s.runtime,
-            "tensorfs": s.tensorfs,
+            "executor": executor,
             "mode": s.mode,
         });
-        if !s.executor_backend.is_empty() {
-            doc["executor"] = serde_json::Value::String(s.executor_backend.clone());
-        }
         if !s.strassen_sha256.is_empty() {
             doc["strassen_sha256"] = serde_json::Value::String(s.strassen_sha256.clone());
         }
@@ -756,45 +552,33 @@ fn updated(ctx: &Context, name: &str, s: &MachineStatus) {
     } else {
         let build = if s.dev { " (dev build)" } else { "" };
         let mode = if s.mode.is_empty() { "unknown" } else { &s.mode };
-        if super::is_strassen(s) {
-            let strassen = match s.strassen_sha256.get(..12) {
-                Some(short) => format!("{} ({short})", s.executor_backend),
-                None if !s.strassen_sha256.is_empty() => format!("{} ({})", s.executor_backend, s.strassen_sha256),
-                None => s.executor_backend.clone(),
-            };
-            output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, executor {strassen}, mode {mode}", s.version));
-        } else {
-            output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, Runtime {}, TensorFS {}, mode {mode}", s.version, s.runtime, s.tensorfs));
-        }
+        let strassen = match s.strassen_sha256.get(..12) {
+            Some(short) => format!("{executor} ({short})"),
+            None if !s.strassen_sha256.is_empty() => format!("{executor} ({})", s.strassen_sha256),
+            None => executor.to_owned(),
+        };
+        output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, executor {strassen}, mode {mode}", s.version));
     }
 }
 
 fn up_to_date(ctx: &Context, m: &Machine, s: &MachineStatus) -> Result<ExitCode, Error> {
+    let executor = if s.executor_backend.is_empty() { "strassen" } else { s.executor_backend.as_str() };
     if ctx.json {
         let mut doc = serde_json::json!({
             "machine": m.name,
             "changed": false,
             "engine": s.version,
-            "runtime": s.runtime,
-            "tensorfs": s.tensorfs,
+            "executor": executor,
             "mode": s.mode,
         });
-        if !s.executor_backend.is_empty() {
-            doc["executor"] = serde_json::Value::String(s.executor_backend.clone());
-        }
         if !s.strassen_sha256.is_empty() {
             doc["strassen_sha256"] = serde_json::Value::String(s.strassen_sha256.clone());
         }
         output::json(&doc);
-    } else if super::is_strassen(s) {
-        output::say(ctx, &format!(
-            "{} runs Engine (cozy) {}, executor {}: the Hub's target, nothing to update",
-            m.name, s.version, s.executor_backend
-        ));
     } else {
         output::say(ctx, &format!(
-            "{} runs Engine (cozy) {}, Runtime {}, TensorFS {}: the Hub's target, nothing to update",
-            m.name, s.version, s.runtime, s.tensorfs
+            "{} runs Engine (cozy) {}, executor {executor}: the Hub's target, nothing to update",
+            m.name, s.version
         ));
     }
     Ok(ExitCode::SUCCESS)
@@ -805,21 +589,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activate_request_omits_torch_on_strassen_machines() {
-        let strassen = MachineStatus {
-            version: "0.28.0".into(),
-            executor_backend: "strassen".into(),
-            ..Default::default()
-        };
-        let req = activate_request("0.29.0", Some(&strassen)).unwrap();
-        assert!(!req.torch, "Strassen machines must not receive torch: true");
-
-        let legacy = MachineStatus {
-            version: "0.28.0".into(),
-            ..Default::default()
-        };
-        let req = activate_request("0.29.0", Some(&legacy)).unwrap();
-        assert!(req.torch, "legacy Python machines keep torch: true");
+    fn activate_request_always_omits_torch() {
+        for status in [
+            MachineStatus {
+                version: "0.28.0".into(),
+                executor_backend: "strassen".into(),
+                ..Default::default()
+            },
+            MachineStatus {
+                version: "0.28.0".into(),
+                ..Default::default()
+            },
+        ] {
+            let req = activate_request("0.29.0", Some(&status)).unwrap();
+            assert!(!req.torch, "machines must never receive torch: true");
+        }
 
         let current = MachineStatus {
             version: "0.29.0".into(),
@@ -830,24 +614,19 @@ mod tests {
     }
 
     #[test]
-    fn torch_skip_message_skips_pytorch_on_strassen() {
-        let strassen = MachineStatus {
-            executor_backend: "strassen".into(),
-            ..Default::default()
-        };
-        let msg = torch_skip_message(Some(&strassen)).expect("Strassen skips PyTorch");
-        assert!(msg.contains("strassen (zero-Python)"));
-        assert!(torch_skip_message(Some(&MachineStatus::default())).is_none());
-    }
-
-    #[test]
-    fn strassen_refuses_runtime_and_tensorfs_flags_early() {
-        let err = strassen_python_update_refusal("pod-1", true, false);
+    fn retired_runtime_and_tensorfs_flags_fail_loudly() {
+        let err = legacy_python_update_refusal("pod-1", true, false);
         assert_eq!(err.kind, Kind::Usage);
-        assert_eq!(err.code, "strassen_no_python");
+        assert_eq!(err.code, "legacy_python_update_retired");
+        assert!(err.message.contains("pod-1"));
         assert!(err.message.contains("--runtime"));
         assert!(err.next.iter().any(|cmd| cmd.contains("--engine")));
         assert!(err.next.iter().any(|cmd| cmd.contains("--strassen")));
+
+        let both = legacy_python_update_refusal("amagi", true, true);
+        assert_eq!(both.code, "legacy_python_update_retired");
+        assert!(both.message.contains("amagi"));
+        assert!(both.message.contains("--runtime and --tensorfs"));
     }
 
     #[test]

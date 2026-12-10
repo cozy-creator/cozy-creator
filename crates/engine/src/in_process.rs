@@ -333,23 +333,10 @@ impl InProcessHost {
             service.hold_while(move || holding.holding());
             lifecycle.on_change(move || executions.notify_activity());
 
-            let image_torch = layout.root.join("opt/cozy/python");
-            let torch = match platform::paths::venv_python(&image_torch).is_file() {
-                true => crate::published::layer::Torch::Image(image_torch),
-                false => crate::published::layer::Torch::Own {
-                    engine: engine.clone(),
-                    wanted: Default::default(),
-                },
-            };
-            let sdk = crate::published::PackageSdk::selected(
-                &paths.sdk(),
-                crate::machine::uv::Uv::of(&layout.root, &engine, false),
-                torch.clone(),
-            );
+            crate::native_executor::validate_env()
+                .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidInput, refusal.to_string()))?;
             let updates = crate::machine::update::Updates::open(
                 paths.clone(),
-                sdk.uv.clone(),
-                sdk.python.clone(),
                 service.engine.clone(),
                 Some(lifecycle.clone()),
                 Some(origin.clone()),
@@ -433,10 +420,6 @@ impl InProcessHost {
                         "COZY_HOME": exec_home
                     },
                     "host": {"mode": mode.name()},
-                    "image_kernels": (!gpus.is_empty() && broken.is_none())
-                        .then(|| crate::serve::image_kernels(&layout.root, &paths.sdk()))
-                        .flatten(),
-                    "toolchain": crate::machine::toolchain::dir(&engine),
                     "gpu_samples": gpu_samples,
                     "dev": dev,
                     "broken": broken.as_ref().map(|b| format!("broken: {}", b.message)),
@@ -508,7 +491,6 @@ impl InProcessHost {
                 gpu_memory_limit,
                 gpu_samples,
                 mode: mode.name(),
-                torch,
                 // Pass `broken = false` so `Before::watch` never calls `supervise::leave` inside Calcifer.
                 stuck: crate::machine::stuck::Before::watch(stuck, paths, false),
                 broken,
@@ -524,12 +506,9 @@ impl InProcessHost {
             };
             identity.readiness.seal(measured.payload())?;
             let runs = crate::serve::wire_runs(
-                &engine,
                 &generations,
-                &identity,
                 &origin,
                 &service,
-                sdk,
                 None,
             )?;
             if let Err(error) = updates.commit() {
@@ -1600,7 +1579,7 @@ mod tests {
         api::auth::{Authority, Keys},
         machine::{lifecycle::Lifecycle, player::Reach, receipt::Readiness, stuck::Before, update},
         origin::Machine as OriginMachine,
-        published::{layer::Torch, PackageSdk, Publisher},
+        published::Publisher,
         service::Service,
     };
     use ed25519_dalek::SigningKey;
@@ -1620,16 +1599,11 @@ mod tests {
         let service = Service::open(&engine, &generations, 1, store.clone()).unwrap();
         let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
 
-        let torch = Torch::Own { engine: engine.clone(), wanted: Default::default() };
         let paths = update::Paths::new(&engine, &root);
-        let uv = crate::machine::uv::Uv::of(&root, &engine, false);
-        let sdk = PackageSdk::selected(&paths.sdk(), uv.clone(), torch.clone());
-        let publisher = Publisher::new(sdk, origin.clone(), &engine);
+        let publisher = Publisher::new(origin.clone());
         let lifecycle = Lifecycle::open(dir.join("idle.json"), false, true, 900_000).unwrap();
         let updates = update::Updates::open(
             paths.clone(),
-            uv,
-            "3.12".into(),
             service.engine.clone(),
             Some(lifecycle.clone()),
             Some(origin),
@@ -1664,7 +1638,6 @@ mod tests {
             gpu_memory_limit: None,
             gpu_samples: None,
             mode: "shared",
-            torch,
             stuck: Before::watch(Vec::new(), paths, false),
             broken: None,
         });

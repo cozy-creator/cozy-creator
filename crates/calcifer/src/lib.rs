@@ -21,7 +21,6 @@ mod eta;
 mod events;
 mod files;
 mod git_code;
-mod floor;
 mod hub;
 mod health;
 mod kept;
@@ -2370,7 +2369,7 @@ impl Calcifer {
                 }
             };
             if machine.state == ::api::calcifer::MachineState::Ended {
-                let reason = machine.reason.unwrap_or_else(|| "the machine ended".into());
+                let reason = machine.reason.unwrap_or_else(|| format!("{name} ended"));
                 let handled = match self.machine_ended(&name, &reason) {
                     Ok(requeued) => requeued.contains(id),
                     Err(e) => {
@@ -2460,12 +2459,7 @@ impl Calcifer {
                 && let Some(machines) = self.machines()
             {
                 let mut settled = self.machine_watch(&name);
-                // A move its package needs there that its request couldn't foresee (its machine booting then) goes first (cl-1201).
-                // Boxed: inline, the update's future grows every driver's.
-                let current = match machines.current(&name).await {
-                    Ok(None) => Ok(Box::pin(machines.floor_first(&run)).await),
-                    current => current,
-                };
+                let current = machines.current(&name).await;
                 match current {
                     Ok(None) => {}
                     Ok(Some(update)) => {
@@ -2933,7 +2927,7 @@ impl Calcifer {
             Ok((answers, events)) => {
                 let got = answers.len();
                 let answer = answers.into_iter().nth(at).ok_or_else(|| {
-                    Stop::Unanswered(format!("the machine answered {got} runs of {count} sent"))
+                    Stop::Unanswered(format!("{machine} answered {got} runs of {count} sent"))
                 })?;
                 self.sent(machine, answer).map(|state| Some((state, events)))
             }
@@ -2980,8 +2974,8 @@ impl Calcifer {
         // Why its machine says a finished run's outcome isn't sent, when it says (cl-806).
         let mut unsent = String::new();
         let unsent_said = |state_now: &str, unsent: &str| match unsent.is_empty() {
-            true => format!("the machine says the run {state_now} but hasn't sent its result"),
-            false => format!("the machine says the run {state_now} but hasn't sent its result: {unsent}"),
+            true => format!("{machine} says the run {state_now} but hasn't sent its result"),
+            false => format!("{machine} says the run {state_now} but hasn't sent its result: {unsent}"),
         };
         let mut ticks = tokio::time::interval(ETA_EVERY);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3044,7 +3038,7 @@ impl Calcifer {
                 None if frames > 0 => return self.record_batch(id, &mut batch),
                 None => {
                     return Err(Stop::Unanswered(
-                        "the machine closed its connection for this run".into(),
+                        format!("{machine} closed its connection for this run"),
                     ));
                 }
             };
@@ -3240,24 +3234,6 @@ impl Calcifer {
                         (Some(machines), Some(row)) => machines.verified(&row, outcome).await,
                         _ => outcome,
                     };
-                    // Refused for its machine's Runtime: the machine moves, and the run goes again instead of failing (cl-1069). Boxed:
-                    // inline, its update's future grew every driver's past a dev build's 16 MiB stack.
-                    if let Some(machines) = self.machines()
-                        && let Ok(Some(row)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))
-                        && let Some(refloor) = Box::pin(machines.refloored(&row, &outcome)).await
-                    {
-                        let on = row.machine.as_deref().unwrap_or_default();
-                        let (elsewhere, said) = match refloor {
-                            crate::floor::Refloor::Moved(note) => (false, format!("refused on {on} (runtime_floor_unmet): {note}; sent again there")),
-                            crate::floor::Refloor::Elsewhere(why) => (true, format!("refused on {on} (runtime_floor_unmet): {why}; placed again")),
-                        };
-                        let why = format!("{on} refused it for its Runtime (runtime_floor_unmet)");
-                        let events = self.with_run_store(id.as_str(), |store| store.resend(id.as_str(), elsewhere, &said, &why))?;
-                        if !events.is_empty() {
-                            self.publish(id, events);
-                            return Ok(());
-                        }
-                    }
                     // Far slower than its function is known to take: said before it settles, so what lands of it says so too.
                     self.slow_at_end(id, &outcome);
                     let prior_batch_ms = received.elapsed().as_secs_f64() * 1000.0;

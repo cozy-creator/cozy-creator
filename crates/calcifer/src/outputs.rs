@@ -421,7 +421,8 @@ impl Calcifer {
                 let (name, index, rev) = (&item.name, item.index, item.rev);
                 let exported = match exported {
                     Err(Failure::Refused(message)) if run.state == RunState::Settled => {
-                        Err(Failure::Lost { code: "output_refused", why: format!("the machine refused to send it ({message})") })
+                        let machine = run.machine.as_deref().unwrap_or("the machine");
+                        Err(Failure::Lost { code: "output_refused", why: format!("{machine} refused to send it ({message})") })
                     }
                     Err(Failure::Wrong(message)) => {
                         let reads = wrong.entry((name.clone(), index, rev)).or_default();

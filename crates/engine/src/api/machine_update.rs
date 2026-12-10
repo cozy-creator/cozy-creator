@@ -39,77 +39,25 @@ pub(crate) fn owns(
 /// file) a dev build the caller staged; a wheel also `{url, sha256}`, a file the machine fetches.
 #[derive(serde::Deserialize)]
 struct Cohort {
-    runtime: Option<Member>,
-    tensorfs: Option<Member>,
+    runtime: Option<serde_json::Value>,
+    tensorfs: Option<serde_json::Value>,
     /// The `cozy` binary, Engine: a release version, or the `engine` input's dev binary.
     engine: Option<String>,
     /// Zero-Python Strassen runtime binaries/bundle: a signed `strassen-v*`/`strassen-rc-*`
     /// release tag, or the `strassen` input's staged binary or `.tar.gz`/`.zip` bundle.
     strassen: Option<String>,
-    /// `"install"`: the build toolchain, alone (a kernel's first need, `Updates::kernels`).
-    toolchain: Option<String>,
+    /// Retired: legacy Python CUDA build toolchain.
+    toolchain: Option<serde_json::Value>,
     /// The `cozy` release the caller installed at the machine's launch path (`cozy update`).
     cozy: Option<String>,
     /// The most memory each GPU offers, in bytes; 0 lifts it (`--gpu-memory-limit`).
     gpu_memory_limit: Option<u64>,
     /// Categorical sharing policy, applied by the same drain/restart as other machine settings.
     mode: Option<api::config::MachineMode>,
-    /// The PyTorch its Hub names (`2.11.0`; empty: the newest held, else the newest for its accelerator): a machine with no
-    /// image holds its own base at it, installed now rather than at its first run (cl-1030).
-    torch: Option<String>,
+    /// Retired: legacy PyTorch base version.
+    torch: Option<serde_json::Value>,
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
-}
-
-/// A wheel as a CLI sends it: a version or a staged file's name, or `{url, sha256}`, a release
-/// candidate's wheel (not on PyPI) the machine fetches itself and holds to that digest.
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum Member {
-    Named(String),
-    Fetched {
-        url: String,
-        #[serde(default)]
-        sha256: String,
-    },
-    Other(serde_json::Value),
-}
-
-impl Member {
-    /// `field`'s choice: a name through `choose` (a staged input's file, else a release), or
-    /// `distribution`'s wheel at an https URL whose last segment is its file name.
-    fn choice(
-        member: Option<Self>,
-        field: &str,
-        distribution: &str,
-        choose: impl Fn(Option<String>) -> Result<Option<Choice>, Error>,
-    ) -> Result<Option<Choice>, Error> {
-        let refused = |why: String| Error::validation("update_url_refused", format!("the update's {field}: {why}"));
-        match member {
-            None => choose(None),
-            Some(Self::Named(named)) => choose(Some(named)),
-            Some(Self::Fetched { url, sha256 }) => {
-                let Some(path) = url.strip_prefix("https://").map(|rest| rest.split(['?', '#']).next().unwrap_or_default()) else {
-                    return Err(refused(format!("{url} is not an https URL")));
-                };
-                if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(refused(format!("{url} comes with no sha256 (64 hex digits) to hold its bytes to")));
-                }
-                let file = path.rsplit('/').next().unwrap_or_default().to_string();
-                let wheel = file.starts_with(&format!("{distribution}-"))
-                    && file.ends_with(".whl")
-                    && file.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-+".contains(&c));
-                if !wheel {
-                    return Err(refused(format!("{url} names no {distribution} wheel ({distribution}-<version>-….whl)")));
-                }
-                Ok(Some(Choice { file, sha256: sha256.to_ascii_lowercase(), url, ..Default::default() }))
-            }
-            Some(Self::Other(value)) => Err(Error::validation(
-                "invalid_payload",
-                format!("the update's {field} is a version, a file name or {{url, sha256}}, not {value}"),
-            )),
-        }
-    }
 }
 
 static SUBMITTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -218,13 +166,35 @@ fn stage(
             "cozy {version} cannot carry out an update's {name:?}: move this machine's cozy first (`cozy machine update <machine>`), then ask again"
         )));
     }
-    // A build no release vouches for, a staged file or a wheel by URL, only the machine's owner installs (xs-196): its own
+    // Legacy Python/PyTorch/toolchain fields are retired: fail loudly with `legacy_python_update_retired`.
+    let mut retired = Vec::new();
+    if cohort.runtime.is_some() {
+        retired.push("runtime");
+    }
+    if cohort.tensorfs.is_some() {
+        retired.push("tensorfs");
+    }
+    if cohort.torch.is_some() {
+        retired.push("torch");
+    }
+    if cohort.toolchain.is_some() {
+        retired.push("toolchain");
+    }
+    if !retired.is_empty() {
+        return Err(Error::conflict(
+            "legacy_python_update_retired",
+            format!(
+                "legacy Python wheel/PyTorch/toolchain updates ({}) are retired; use `engine` (`--engine`) or `strassen` (`--strassen`) instead",
+                retired.join(", ")
+            ),
+        ));
+    }
+    // A build no release vouches for (a staged file) only the machine's owner installs (xs-196): its own
     // Calcifer or a rental owner's devices, never a controller `cozy machine authorize` let in.
-    let by_url = |member: &Option<Member>| matches!(member, Some(Member::Fetched { .. }));
-    if !owns && (!spec.inputs.is_empty() || by_url(&cohort.runtime) || by_url(&cohort.tensorfs)) {
+    if !owns && !spec.inputs.is_empty() {
         return Err(Error::forbidden(
             "update_owner_only",
-            "only the machine owner's keys install a build no release vouches for (a staged file or a wheel by URL): name released versions",
+            "only the machine owner's keys install a build no release vouches for (a staged file): name released versions",
         ));
     }
     // The file an input binds to `member`, staged as `file` and held to its digest.
@@ -274,16 +244,6 @@ fn stage(
             ));
         }
     }
-    let toolchain = match cohort.toolchain.as_deref() {
-        None => false,
-        Some("install") => true,
-        Some(other) => {
-            return Err(Error::validation("toolchain_unknown", format!("the toolchain is installed, not {other:?}")));
-        }
-    };
-    if let Some(version) = cohort.torch.as_deref().filter(|v| !v.bytes().all(|c| c.is_ascii_alphanumeric() || b".+".contains(&c))) {
-        return Err(Error::validation("invalid_payload", format!("the update's torch is a version, not {version:?}")));
-    }
     // A limit stands a card in for a smaller one, never a larger: above a card, that card is as it was.
     let limit = cohort.gpu_memory_limit;
     let gib = |n: u64| format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64);
@@ -294,15 +254,15 @@ fn stage(
     let request = Request {
         operation: id.into(),
         pin: None,
-        runtime: Member::choice(cohort.runtime, "runtime", "cozy_runtime", |v| choose("runtime", "", v))?,
-        tensorfs: Member::choice(cohort.tensorfs, "tensorfs", "tensorfs", |v| choose("tensorfs", "", v))?,
+        runtime: None,
+        tensorfs: None,
         cozy: cohort.cozy,
         gpu_memory_limit: limit,
         mode: cohort.mode,
         binary,
         strassen,
-        toolchain,
-        torch: cohort.torch,
+        toolchain: false,
+        torch: None,
         notes,
     };
     updates
@@ -333,8 +293,8 @@ fn refusal(code: u16, message: String) -> Error {
     if code == 400 && message.starts_with("strassen_sidecar_protected:") {
         return Error::validation("strassen_sidecar_protected", message);
     }
-    if code == 409 && message.starts_with("strassen_only_python_update_refused:") {
-        return Error::conflict("strassen_only_python_update_refused", message);
+    if code == 409 && message.starts_with("legacy_python_update_retired:") {
+        return Error::conflict("legacy_python_update_retired", message);
     }
     match code {
         400 => Error::validation("invalid_update", message),
@@ -451,9 +411,9 @@ mod tests {
 
         let err_py = refusal(
             409,
-            "strassen_only_python_update_refused: COZY_STRASSEN_ONLY=1".into(),
+            "legacy_python_update_retired: retired".into(),
         );
-        assert_eq!(err_py.code, "strassen_only_python_update_refused");
+        assert_eq!(err_py.code, "legacy_python_update_retired");
         assert_eq!(err_py.kind, api::error::Kind::Conflict);
     }
 }

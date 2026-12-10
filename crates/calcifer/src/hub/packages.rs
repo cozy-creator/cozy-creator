@@ -230,13 +230,7 @@ pub(super) async fn install(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option
     if let Some(code) = &code {
         let source = crate::local_code::source(home, code, &api.machines.hubs, hub).await.map_err(Refusal)?;
         crate::maintenance_source::keep_derived(api,code,&source).map_err(Refusal)?;
-        // Its machine's Runtime moves first to one its requirement admits, as a release's below (cl-1069).
-        let mut notes: Vec<String> = fetched.iter().map(crate::git_code::Origin::said).collect();
-        if let Some(upgrade) = Box::pin(crate::runs::target::local_upgrade(api, hub.as_str(), &on, &source.package, source.needs.clone())).await.map_err(Refusal)?
-            && Box::pin(api.machines.upgrade(&upgrade)).await.map_err(Refusal)?.is_some()
-        {
-            notes.push(upgrade.note().message);
-        }
+        let notes: Vec<String> = fetched.iter().map(crate::git_code::Origin::said).collect();
         let mut submit = crate::local_code::install_run(home, hub.as_str(), on, &source);
         submit.agreed = agreed;
         return Ok(Planned::Run { submit: Box::new(submit), after: Some(After::Keep(source.filed())), notes, mirror: None });
@@ -251,16 +245,11 @@ pub(super) async fn install(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option
     let reader = reader(api, hub)?;
     let root = home.root().to_owned();
     // As a run's release: the one asked, else the newest its machine runs, its Runtime moved first (cl-952) or cozy updated first (cl-978).
-    let (chosen, moved, upgrade, cozy) = crate::runs::target::installed_release(api, hub.as_str(), &package, ask.release.as_deref(), &on).await.map_err(Refusal)?;
+    let (chosen, moved, cozy) = crate::runs::target::installed_release(api, hub.as_str(), &package, ask.release.as_deref(), &on).await.map_err(Refusal)?;
     if let Some(wanted) = cozy {
         return Ok(Planned::Cozy(Box::new(wanted)));
     }
-    let mut notes: Vec<String> = moved.into_iter().map(|note| note.message).collect();
-    if let Some(upgrade) = &upgrade
-        && api.machines.upgrade(upgrade).await.map_err(Refusal)?.is_some()
-    {
-        notes.push(upgrade.note().message);
-    }
+    let notes: Vec<String> = moved.into_iter().map(|note| note.message).collect();
     // The release's card, kept while its machine installs: the first run after an install
     // binds against it with no Hub read on its path (an RTX 4090's cold SDXL run waited 0.55 s
     // on it). A failed read is the run's to repeat.

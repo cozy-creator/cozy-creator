@@ -219,18 +219,11 @@ fn run_machine(
     let (holding, executions) = (lifecycle.clone(), service.engine.clone());
     service.hold_while(move || holding.holding());
     lifecycle.on_change(move || executions.notify_activity());
-    // An image's base interpreter holds this machine's PyTorch layer; elsewhere the machine owns one.
-    let image_torch = layout.root.join("opt/cozy/python");
-    let torch = match platform::paths::venv_python(&image_torch).is_file() {
-        true => crate::published::layer::Torch::Image(image_torch),
-        false => crate::published::layer::Torch::Own { engine: engine.clone(), wanted: Default::default() },
-    };
-    let sdk = crate::published::PackageSdk::selected(&paths.sdk(), crate::machine::uv::Uv::of(&layout.root, &engine, rental), torch.clone());
+    crate::native_executor::validate_env()
+        .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidInput, refusal.to_string()))?;
     boot.at("updates");
     let updates = crate::machine::update::Updates::open(
         paths.clone(),
-        sdk.uv.clone(),
-        sdk.python.clone(),
         service.engine.clone(),
         Some(lifecycle.clone()),
         Some(machine.clone()),
@@ -300,8 +293,6 @@ fn run_machine(
             "environment": {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": home, "COZY_HOME": home},
             // `machine.mode`, else a rented pod is the machine's alone and anywhere else it is a guest.
             "host": {"mode": mode.name()},
-            "image_kernels": (!gpus.is_empty() && broken.is_none()).then(|| image_kernels(&layout.root, &paths.sdk())).flatten(),
-            "toolchain": crate::machine::toolchain::dir(&engine),
             "gpu_samples": gpu_samples,
             "dev": dev,
             "broken": broken.as_ref().map(|broken| format!("broken: {}", broken.message)),
@@ -411,7 +402,6 @@ fn run_machine(
         gpu_memory_limit,
         gpu_samples,
         mode: mode.name(),
-        torch,
         stuck: crate::machine::stuck::Before::watch(stuck, paths.clone(), broken.is_some()),
         broken,
     };
@@ -425,7 +415,6 @@ fn run_machine(
         api,
         &machine,
         &service,
-        sdk,
         // A run naming no Hub reads this rental's own Hub's public content.
         own_hub,
         reach,
@@ -437,34 +426,16 @@ fn run_machine(
     }
 }
 
-/// The image's Runtime interpreter and the executors' Runtime wheel, when both are here: the
-/// machine compiles its kernels with them as it starts.
-pub(crate) fn image_kernels(root: &std::path::Path, sdk: &std::path::Path) -> Option<serde_json::Value> {
-    let python = root.join("opt/cozy/python/bin/python");
-    let wheel = std::fs::read_dir(sdk).ok()?.flatten().map(|entry| entry.path()).find(|path| {
-        path.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy();
-            name.starts_with("cozy_runtime-") && name.ends_with(".whl")
-        })
-    })?;
-    python.is_file().then(|| serde_json::json!({"python": python, "runtime_wheel": wheel}))
-}
-
-
 /// Wires the publisher, object store, runs table, call broker, warm sets and resumed runs
 /// shared by both standalone `cozy machine serve` and in-process local hosting.
 pub(crate) fn wire_runs(
-    root: &std::path::Path,
     generations: &std::path::Path,
-    identity: &crate::api::MachineIdentity,
     machine: &Arc<Machine>,
     service: &Arc<crate::service::Service>,
-    sdk: crate::published::PackageSdk,
     own_hub: Option<crate::machine::grant::HubGrant>,
 ) -> io::Result<Arc<crate::runs::Runs>> {
-    let publisher = crate::published::Publisher::new(sdk, machine.clone(), root);
+    let publisher = crate::published::Publisher::new(machine.clone());
     service.configure_publisher(publisher.clone());
-    identity.updates.installs_with(publisher.clone());
     let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
     service.engine.hold_memos(&objects);
     let runs = Arc::new(crate::runs::Runs {
@@ -501,12 +472,11 @@ fn start_api(
     listener: std::net::TcpListener,
     machine: &Arc<Machine>,
     service: &Arc<crate::service::Service>,
-    sdk: crate::published::PackageSdk,
     own_hub: Option<crate::machine::grant::HubGrant>,
     reach: Option<String>,
 ) -> io::Result<()> {
     use crate::api;
-    let runs = wire_runs(root, generations, &identity, machine, service, sdk, own_hub)?;
+    let runs = wire_runs(generations, machine, service, own_hub)?;
     listener.set_nonblocking(true)?;
     #[derive(serde::Serialize)]
     struct Ready<'a> {

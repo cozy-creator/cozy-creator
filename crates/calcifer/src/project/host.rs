@@ -363,7 +363,7 @@ impl Host {
         }
         // As `cozy run` resolves it.
         let hub = crate::runs::hub(&self.api, hub);
-        let Resolved::Release { package, function, card, mut moved, upgrade, cozy, .. } = crate::stages::stage("release", target::published(&self.api, &hub, with, on, true)).await? else {
+        let Resolved::Release { package, function, card, moved, cozy, .. } = crate::stages::stage("release", target::published(&self.api, &hub, with, on, true)).await? else {
             unreachable!("a published target resolves to a release");
         };
         // cozy updates itself first for a release only a newer cozy's line runs (cl-978): the render waits behind it, and Calcifer
@@ -381,12 +381,6 @@ impl Host {
             }
             // Its walk ends with this Calcifer, which restarts on the updated cozy; the next takes the render up where it stands.
             return std::future::pending().await;
-        }
-        // Its machine's Runtime moves first to one that runs the release (cl-952): the render waits behind that update.
-        if let Some(upgrade) = &upgrade
-            && crate::stages::stage("runtime move", self.api.machines.upgrade(upgrade)).await?.is_some()
-        {
-            moved = Some(upgrade.note());
         }
         let found = Package::of_card(package, function, &card);
         self.packages.lock().expect("packages lock").insert(at, found.clone());

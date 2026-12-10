@@ -9,7 +9,7 @@ use std::{
 };
 
 pub use api::tools::{Say, prefetch};
-pub(crate) use api::tools::{Ffmpeg, install_at_start, installing_ffmpeg, path, ready_ffmpeg, uv};
+pub(crate) use api::tools::{Ffmpeg, install_at_start, installing_ffmpeg, path, ready_ffmpeg};
 
 /// The demuxers a file is read with: pictures, videos and sounds, and none that reads what a file names (a playlist, a `concat` script).
 /// `image2` is a sequence reader: even a `%02d` in a parent directory can make it open another file. Images use their file demuxers.
