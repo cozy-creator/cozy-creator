@@ -24,7 +24,7 @@ macro_rules! family {
 }
 
 /// The built-in families.
-pub(crate) const FAMILIES: [&str; 18] = [
+pub(crate) const FAMILIES: [&str; 19] = [
     family!("minimax-h3"),
     family!("sdxl"),
     family!("anima"),
@@ -43,6 +43,7 @@ pub(crate) const FAMILIES: [&str; 18] = [
     family!("ltx-2-5"),
     family!("pan2"),
     family!("kandinsky-6"),
+    family!("steppe-h3-video"),
 ];
 
 /// The form a family's reference is in.
@@ -1136,5 +1137,78 @@ mod tests {
         // Same form applies to same_as variant transformer_ref.
         let curve_ref = h3.expected("transformer_ref", "curve").expect("curve form on variant");
         assert_eq!(curve_ref, curve);
+    }
+
+    #[test]
+    fn steppe_h3_video_4step_and_base_verify_exact_tensors() {
+        let fam = named("steppe-h3-video").expect("steppe-h3-video family");
+        let keys_4step = fam.components["upscaler"].keys.clone();
+        assert_eq!(keys_4step.len(), 377);
+        let optional: BTreeSet<&str> = fam.components["upscaler"]
+            .optional
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(optional.len(), 4);
+
+        let keys_base: Vec<(String, Vec<u64>)> = keys_4step
+            .iter()
+            .filter(|(k, _)| !optional.contains(k.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(keys_base.len(), 373);
+
+        // 4-step distilled student (377 tensors, guided=true)
+        let hdr_4step = make_header(
+            ("steppe", "1.4.0", "SteppeH3VideoTransformer"),
+            vec![make_component(
+                "upscaler",
+                ("steppe", "1.4.0", "H3VideoMultistepStudentTransformer"),
+                keys_4step.clone(),
+            )],
+        );
+        let facts_4step = Facts::of(&hdr_4step).expect("4step facts");
+        assert!(!facts_4step.lora);
+        assert_eq!(facts_4step.family.as_deref(), Some("steppe-h3-video"));
+        let rec_4step = Record::of(&hdr_4step).expect("4step record");
+        assert_eq!(rec_4step.name, "steppe-h3-video");
+        assert_eq!(rec_4step.form, CANONICAL);
+
+        // 30-step base flow model (373 tensors, optional guidance_projection absent)
+        let hdr_base = make_header(
+            ("steppe", "1.4.0", "SteppeH3VideoTransformer"),
+            vec![make_component(
+                "upscaler",
+                ("steppe", "1.4.0", "H3VideoUpscalerTransformer"),
+                keys_base.clone(),
+            )],
+        );
+        let facts_base = Facts::of(&hdr_base).expect("base facts");
+        assert!(!facts_base.lora);
+        assert_eq!(facts_base.family.as_deref(), Some("steppe-h3-video"));
+
+        // Alias component names (`transformer` / `latent_upscaler`) also match.
+        let hdr_alias = make_header(
+            ("steppe", "1.4.0", "SteppeH3VideoTransformer"),
+            vec![make_component(
+                "transformer",
+                ("steppe", "1.4.0", "H3VideoMultistepStudentTransformer"),
+                keys_4step.clone(),
+            )],
+        );
+        assert_eq!(Facts::of(&hdr_alias).and_then(|f| f.family).as_deref(), Some("steppe-h3-video"));
+
+        // Dropping a required tensor fails verification cleanly.
+        let mut broken = keys_base;
+        broken.retain(|(k, _)| k != "blocks.3.spatiotemporal.qkv.weight");
+        let hdr_broken = make_header(
+            ("steppe", "1.4.0", "SteppeH3VideoTransformer"),
+            vec![make_component(
+                "upscaler",
+                ("steppe", "1.4.0", "H3VideoUpscalerTransformer"),
+                broken,
+            )],
+        );
+        assert_eq!(Facts::of(&hdr_broken).and_then(|f| f.family), None);
     }
 }
