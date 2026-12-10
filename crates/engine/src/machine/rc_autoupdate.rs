@@ -1,0 +1,1960 @@
+//! Pod-startup RC auto-updater for both the `cozy` Engine binary (`rc-<x.y.z>` `SHA256SUMS`) and
+//! native Strassen runtime binaries (`strassen-rc-dev` `strassen-rc-dev-manifest.json`:
+//! `cozy-runtime`, `libvarena.so`, and `cozy-llama`).
+//!
+//! Runs on rented pods (`Lifetime::Rental`) booting on an RC channel before marking ready:
+//! - Checks the rolling release index with short bounded timeouts.
+//! - Verifies Sigstore build provenance on `strassen-rc-dev-manifest.json` (pinned to
+//!   `strassen-rc-dev.yaml` in `cozy-creator/cozy-creator` on `refs/heads/rc/*`).
+//! - Diffs per-binary SHA-256 digests against local `/usr/local/bin/{cozy-runtime,cozy-llama}`
+//!   and `/usr/local/lib[/cozy/strassen]/libvarena.so`, downloading **only** changed binaries.
+//! - Verifies every downloaded binary's SHA-256 and native header/`--version` before atomically
+//!   swapping in place with rollback on error.
+//! - Always fails open on offline / GitHub rate-limit / missing manifest / verification errors:
+//!   logs a clear warning and continues running the baked-in Docker image binaries.
+
+use std::{
+    collections::BTreeMap,
+    fmt,
+    fs::{self, File},
+    io::{self, Read as _, Write as _},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use futures_util::StreamExt as _;
+use platform::release::{self, StrassenFileKind};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use super::update::{
+    backup_strassen_targets, swap_strassen_items, Paths, StrassenSwapItem, Updates,
+};
+
+/// Explicit opt-in / opt-out for all pod boot RC auto-updates (`1`/`true` or `0`/`false`).
+pub(crate) const ENV_RC_AUTOUPDATE: &str = "COZY_RC_AUTOUPDATE";
+/// Explicit opt-in / opt-out for Strassen RC-dev auto-updates (`1`/`true` or `0`/`false`).
+pub(crate) const ENV_STRASSEN_AUTOUPDATE: &str = "COZY_STRASSEN_AUTOUPDATE";
+/// Optional override base URL for `strassen-rc-dev` assets (defaults to GitHub Releases).
+pub(crate) const ENV_STRASSEN_RC_DEV_URL: &str = "COZY_STRASSEN_RC_DEV_URL";
+/// Optional explicit RC minor version (e.g. `0.29.0`) for `cozy` boot auto-update.
+pub(crate) const ENV_RC_CHANNEL: &str = "COZY_RC_CHANNEL";
+
+/// All environment variables read by pod boot RC auto-update (registered in `config::known`).
+pub(crate) const KNOWN_ENV_NAMES: &[&str] = &[
+    ENV_RC_AUTOUPDATE,
+    ENV_STRASSEN_AUTOUPDATE,
+    ENV_STRASSEN_RC_DEV_URL,
+    ENV_RC_CHANNEL,
+];
+
+/// Manifest asset name on the `strassen-rc-dev` GitHub prerelease.
+pub(crate) const MANIFEST_ASSET: &str = "strassen-rc-dev-manifest.json";
+/// Fallback manifest asset name during atomic rename swap in `strassen-rc-dev.yaml`.
+pub(crate) const MANIFEST_ASSET_OLD: &str = "strassen-rc-dev-manifest.json.old";
+/// Sigstore attestation bundle asset name for `strassen-rc-dev-manifest.json`.
+pub(crate) const MANIFEST_BUNDLES_ASSET: &str = "strassen-rc-dev-manifest.json.sigstore.jsonl";
+/// Fallback attestation bundle asset name during atomic rename swap.
+pub(crate) const MANIFEST_BUNDLES_ASSET_OLD: &str =
+    "strassen-rc-dev-manifest.json.sigstore.jsonl.old";
+
+/// Short timeout for manifest / checksum index lookups so offline or rate-limited pods never stall.
+const INDEX_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded timeout for downloading a changed binary asset.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+/// Maximum size of a single Strassen binary download (2 GiB safety cap).
+const MAX_BINARY_BYTES: u64 = 2 << 30;
+/// Maximum size of a manifest or checksum index text file (4 MiB).
+const MAX_TEXT_BYTES: usize = 4 << 20;
+
+/// Strict allowlist of Strassen binaries managed by `strassen-rc-dev`.
+const ALLOWED_BINARIES: &[(&str, StrassenFileKind)] = &[
+    ("cozy-runtime", StrassenFileKind::Executable),
+    ("cozy-llama", StrassenFileKind::Executable),
+    ("libvarena.so", StrassenFileKind::Library),
+];
+
+/// Machine-readable error from RC boot auto-update (always handled fail-open at boot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AutoUpdateError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+impl AutoUpdateError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for AutoUpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for AutoUpdateError {}
+
+/// Moving `strassen-rc-dev-manifest.json` published by `.github/workflows/strassen-rc-dev.yaml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StrassenRcManifest {
+    pub(crate) schema_version: u32,
+    pub(crate) channel: String,
+    #[serde(default)]
+    pub(crate) rc_branch: String,
+    #[serde(default)]
+    pub(crate) commit: String,
+    pub(crate) target: String,
+    #[serde(default)]
+    pub(crate) published_at: String,
+    pub(crate) binaries: BTreeMap<String, StrassenRcBinary>,
+}
+
+/// One binary entry inside [`StrassenRcManifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StrassenRcBinary {
+    pub(crate) sha256: String,
+    pub(crate) url: String,
+    #[serde(default)]
+    pub(crate) size: Option<u64>,
+    #[serde(default)]
+    pub(crate) commit: Option<String>,
+    #[serde(default)]
+    pub(crate) kind: String,
+}
+
+/// One binary determined to differ from what is currently installed on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlannedBinary {
+    pub(crate) name: String,
+    pub(crate) kind: StrassenFileKind,
+    pub(crate) target: PathBuf,
+    pub(crate) url: String,
+    pub(crate) expected_sha256: String,
+    pub(crate) local_sha256: Option<String>,
+}
+
+/// Result of diffing a [`StrassenRcManifest`] against local installed binaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiffPlan {
+    pub(crate) changed: Vec<PlannedBinary>,
+    pub(crate) up_to_date: Vec<String>,
+}
+
+/// Summary returned by a successful Strassen RC-dev sync.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StrassenSyncReport {
+    pub(crate) commit: String,
+    pub(crate) updated: Vec<String>,
+    pub(crate) skipped: Vec<String>,
+}
+
+/// Abstraction over HTTP fetching for offline unit testing.
+pub(crate) trait Transport {
+    /// Fetches UTF-8 text from `url`. Returns `Ok(None)` on HTTP 404, `Err` on network/429/5xx.
+    fn get_text(&self, url: &str) -> Result<Option<String>, AutoUpdateError>;
+    /// Streams `url` into `dest`, returning the lowercase hex SHA-256 digest of the written bytes.
+    fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, AutoUpdateError>;
+}
+
+/// Production HTTP transport built on `tensorfs::fetch::http` and Engine's tokio runtime handle.
+struct HttpTransport {
+    runtime: tokio::runtime::Handle,
+}
+
+impl HttpTransport {
+    fn client(&self, timeout: Duration) -> Result<reqwest::Client, AutoUpdateError> {
+        let builder = tensorfs::fetch::http(&[])
+            .map_err(|e| AutoUpdateError::new("http_client_error", e.to_string()))?;
+        builder
+            .timeout(timeout)
+            .build()
+            .map_err(|e| AutoUpdateError::new("http_client_error", e.to_string()))
+    }
+}
+
+impl Transport for HttpTransport {
+    fn get_text(&self, url: &str) -> Result<Option<String>, AutoUpdateError> {
+        let client = self.client(INDEX_TIMEOUT)?;
+        let url_owned = url.to_owned();
+        self.runtime.block_on(async move {
+            let response = client
+                .get(&url_owned)
+                .send()
+                .await
+                .map_err(|e| AutoUpdateError::new("network_error", format!("{url_owned}: {e}")))?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || response.status() == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(AutoUpdateError::new(
+                    "rate_limited",
+                    format!("{url_owned}: HTTP {}", response.status().as_u16()),
+                ));
+            }
+            let response = response.error_for_status().map_err(|e| {
+                AutoUpdateError::new("http_error", format!("{url_owned}: {e}"))
+            })?;
+            let mut buf = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| {
+                    AutoUpdateError::new("network_error", format!("{url_owned}: {e}"))
+                })?;
+                if buf.len().saturating_add(chunk.len()) > MAX_TEXT_BYTES {
+                    return Err(AutoUpdateError::new(
+                        "response_too_large",
+                        format!("{url_owned}: exceeds {MAX_TEXT_BYTES} bytes"),
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8(buf).map_err(|e| {
+                AutoUpdateError::new("invalid_utf8", format!("{url_owned}: {e}"))
+            })?;
+            Ok(Some(text))
+        })
+    }
+
+    fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, AutoUpdateError> {
+        let client = self.client(DOWNLOAD_TIMEOUT)?;
+        let url_owned = url.to_owned();
+        let dest_owned = dest.to_path_buf();
+        self.runtime.block_on(async move {
+            let response = client
+                .get(&url_owned)
+                .send()
+                .await
+                .map_err(|e| AutoUpdateError::new("network_error", format!("{url_owned}: {e}")))?;
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || response.status() == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(AutoUpdateError::new(
+                    "rate_limited",
+                    format!("{url_owned}: HTTP {}", response.status().as_u16()),
+                ));
+            }
+            let response = response.error_for_status().map_err(|e| {
+                AutoUpdateError::new("http_error", format!("{url_owned}: {e}"))
+            })?;
+            let mut file = File::create(&dest_owned).map_err(|e| {
+                AutoUpdateError::new("io_error", format!("{}: {e}", dest_owned.display()))
+            })?;
+            let mut hash = Sha256::new();
+            let mut written = 0u64;
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| {
+                    AutoUpdateError::new("network_error", format!("{url_owned}: {e}"))
+                })?;
+                written = written.saturating_add(chunk.len() as u64);
+                if written > MAX_BINARY_BYTES {
+                    return Err(AutoUpdateError::new(
+                        "binary_too_large",
+                        format!("{url_owned}: exceeds {MAX_BINARY_BYTES} bytes"),
+                    ));
+                }
+                hash.update(&chunk);
+                file.write_all(&chunk).map_err(|e| {
+                    AutoUpdateError::new("io_error", format!("{}: {e}", dest_owned.display()))
+                })?;
+            }
+            file.sync_all().map_err(|e| {
+                AutoUpdateError::new("io_error", format!("{}: {e}", dest_owned.display()))
+            })?;
+            Ok(hex_lower(&hash.finalize()))
+        })
+    }
+}
+
+/// Whether `version` belongs to an RC/dev channel (`0.29.0-dev+g...`, `0.29.0+dev.g...`, `0.29.0-rc.1`).
+pub(crate) fn is_rc_version(version: &str) -> bool {
+    ::api::prerelease::dev(version) || version.contains("-rc")
+}
+
+/// Derives the `X.Y.0` minor channel from any `X.Y[.Z...]` version string (ignoring `v` prefix).
+fn minor_from_any_version(version: &str) -> Option<String> {
+    let clean = version.trim().trim_start_matches('v');
+    let mut parts = clean.split(['.', '-', '+']);
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    Some(format!("{major}.{minor}.0"))
+}
+
+/// Derives the `X.Y.0` RC minor channel from an RC/dev version string, or `None` for plain releases.
+pub(crate) fn rc_minor_from_version(version: &str) -> Option<String> {
+    if !is_rc_version(version) {
+        return None;
+    }
+    minor_from_any_version(version)
+}
+
+/// Strictly validates and normalizes `COZY_RC_CHANNEL` (strips optional `rc/` or `rc-` prefix and
+/// requires exact `X.Y.Z` ASCII-digit segments, rejecting traversal/separators).
+pub(crate) fn normalize_rc_channel(raw: &str) -> Result<String, AutoUpdateError> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("rc/")
+        .or_else(|| trimmed.strip_prefix("rc-"))
+        .unwrap_or(trimmed);
+    let mut parts = stripped.split('.');
+    let valid = matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && b.bytes().all(|x| x.is_ascii_digit())
+                && c.bytes().all(|x| x.is_ascii_digit())
+    );
+    if !valid {
+        return Err(AutoUpdateError::new(
+            "rc_channel_invalid",
+            format!("invalid RC channel {raw:?} (expected X.Y.Z, rc/X.Y.Z, or rc-X.Y.Z)"),
+        ));
+    }
+    Ok(stripped.to_owned())
+}
+
+/// Resolves the target RC minor (`X.Y.0`) for boot auto-update:
+/// 1. Explicit `COZY_RC_CHANNEL` (strictly validated/normalized).
+/// 2. RC/dev version string (`0.29.0-dev+...`, `0.29.0-rc.1`).
+/// 3. When explicitly opted in (`COZY_RC_AUTOUPDATE=1` or `dev=true`), derives `X.Y.0` from a
+///    plain release version (e.g. baked `0.29.0` -> `0.29.0`), returning an error if unparseable.
+pub(crate) fn resolve_rc_minor(
+    version: &str,
+    opt_in: bool,
+    env_channel: Option<&str>,
+) -> Result<Option<String>, AutoUpdateError> {
+    if let Some(raw) = env_channel.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_rc_channel(raw).map(Some);
+    }
+    if let Some(minor) = rc_minor_from_version(version) {
+        return Ok(Some(minor));
+    }
+    if opt_in {
+        return minor_from_any_version(version).map(Some).ok_or_else(|| {
+            AutoUpdateError::new(
+                "rc_channel_unparseable",
+                format!(
+                    "cannot derive RC minor channel from version {version:?}; set {ENV_RC_CHANNEL}=X.Y.0"
+                ),
+            )
+        });
+    }
+    Ok(None)
+}
+
+/// Validates that an asset filename from `SHA256SUMS` is a single safe path segment.
+pub(crate) fn validate_safe_filename(name: &str) -> Result<(), AutoUpdateError> {
+    if name.is_empty()
+        || name.contains(['/', '\\', '\0'])
+        || name.contains("..")
+        || name.starts_with('.')
+    {
+        return Err(AutoUpdateError::new(
+            "invalid_asset_name",
+            format!("refusing unsafe release asset filename {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Parses a boolean environment variable (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`).
+pub(crate) fn parse_bool_env(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether pod boot RC auto-update should run for this process.
+pub(crate) fn should_autoupdate_on_boot(
+    rental: bool,
+    version: &str,
+    dev: bool,
+    env_override: Option<bool>,
+) -> bool {
+    if !rental {
+        return false;
+    }
+    match env_override {
+        Some(explicit) => explicit,
+        None => dev || is_rc_version(version),
+    }
+}
+
+/// Parses and strictly validates `strassen-rc-dev-manifest.json`.
+///
+/// - `expected_target`: must match `manifest.target` (e.g. `x86_64-unknown-linux-gnu`).
+/// - `expected_rc_minor`: when `Some(minor)` and `manifest.rc_branch` is non-empty, requires
+///   `manifest.rc_branch == format!("rc/{minor}")` so cross-minor pods never pull mismatched ABI.
+/// - `expected_url_prefix`: when `Some(prefix)` (production default:
+///   `https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/`), every
+///   binary URL must start with that prefix.
+pub(crate) fn parse_manifest(
+    raw: &str,
+    expected_target: &str,
+    expected_rc_minor: Option<&str>,
+    expected_url_prefix: Option<&str>,
+    allow_http_loopback: bool,
+) -> Result<StrassenRcManifest, AutoUpdateError> {
+    let mut manifest: StrassenRcManifest = serde_json::from_str(raw).map_err(|e| {
+        AutoUpdateError::new("manifest_invalid", format!("invalid manifest JSON: {e}"))
+    })?;
+    if manifest.schema_version != 1 {
+        return Err(AutoUpdateError::new(
+            "manifest_unsupported_schema",
+            format!(
+                "unsupported strassen-rc-dev manifest schema_version {} (expected 1)",
+                manifest.schema_version
+            ),
+        ));
+    }
+    if manifest.target != expected_target {
+        return Err(AutoUpdateError::new(
+            "manifest_target_mismatch",
+            format!(
+                "manifest target {:?} does not match host target {expected_target:?}",
+                manifest.target
+            ),
+        ));
+    }
+    if let Some(minor) = expected_rc_minor {
+        let expected_branch = format!("rc/{minor}");
+        if !manifest.rc_branch.is_empty() && manifest.rc_branch != expected_branch {
+            return Err(AutoUpdateError::new(
+                "manifest_branch_mismatch",
+                format!(
+                    "manifest rc_branch {:?} does not match pod RC channel {expected_branch:?}",
+                    manifest.rc_branch
+                ),
+            ));
+        }
+    }
+    if manifest.binaries.is_empty() {
+        return Err(AutoUpdateError::new(
+            "manifest_empty",
+            "strassen-rc-dev manifest lists no binaries",
+        ));
+    }
+    let normalized_prefix = expected_url_prefix
+        .map(|p| format!("{}/", p.trim_end_matches('/')));
+    for (name, entry) in &mut manifest.binaries {
+        if release::is_strassen_sidecar_name(name)
+            || name.contains(['/', '\\', '\0'])
+            || name.contains("..")
+        {
+            return Err(AutoUpdateError::new(
+                "strassen_sidecar_protected",
+                format!("manifest attempts to target protected or unsafe path `{name}`"),
+            ));
+        }
+        let Some(&(_, expected_kind)) = ALLOWED_BINARIES.iter().find(|(n, _)| *n == name) else {
+            return Err(AutoUpdateError::new(
+                "manifest_binary_disallowed",
+                format!("manifest contains disallowed binary `{name}`"),
+            ));
+        };
+        if !entry.kind.is_empty() {
+            let kind_matches = match expected_kind {
+                StrassenFileKind::Executable => entry.kind == "executable",
+                StrassenFileKind::Library => entry.kind == "library",
+            };
+            if !kind_matches {
+                return Err(AutoUpdateError::new(
+                    "manifest_invalid",
+                    format!("manifest binary `{name}` has unexpected kind {:?}", entry.kind),
+                ));
+            }
+        }
+        let sha = entry.sha256.trim().to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(AutoUpdateError::new(
+                "manifest_invalid_sha256",
+                format!("manifest binary `{name}` has invalid sha256 {:?}", entry.sha256),
+            ));
+        }
+        entry.sha256 = sha;
+
+        let url = entry.url.trim().to_owned();
+        let loopback_ok = allow_http_loopback
+            && (url.starts_with("http://127.0.0.1:")
+                || url.starts_with("http://127.0.0.1/")
+                || url.starts_with("http://localhost:")
+                || url.starts_with("http://localhost/"));
+        let scheme_ok = url.starts_with("https://") || loopback_ok;
+        if !scheme_ok {
+            return Err(AutoUpdateError::new(
+                "manifest_invalid_url",
+                format!("manifest binary `{name}` URL must use https:// (got {url:?})"),
+            ));
+        }
+        if let Some(ref prefix) = normalized_prefix {
+            if !url.starts_with(prefix.as_str()) {
+                return Err(AutoUpdateError::new(
+                    "manifest_invalid_url",
+                    format!(
+                        "manifest binary `{name}` URL {url:?} is outside allowed prefix {prefix:?}"
+                    ),
+                ));
+            }
+        }
+        entry.url = url;
+    }
+    Ok(manifest)
+}
+
+/// Computes the streaming lowercase hex SHA-256 of `path`, or `Ok(None)` if the file does not exist.
+pub(crate) fn file_sha256(path: &Path) -> io::Result<Option<String>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(Some(hex_lower(&hash.finalize())))
+}
+
+/// Compares each binary in `manifest` against its installed local file under `paths`, returning
+/// only those whose local file is missing or has a different SHA-256 digest.
+pub(crate) fn diff_binaries(
+    manifest: &StrassenRcManifest,
+    paths: &Paths,
+) -> Result<DiffPlan, AutoUpdateError> {
+    let mut changed = Vec::new();
+    let mut up_to_date = Vec::new();
+    for (name, entry) in &manifest.binaries {
+        let &(_, kind) = ALLOWED_BINARIES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .ok_or_else(|| {
+                AutoUpdateError::new(
+                    "manifest_binary_disallowed",
+                    format!("disallowed binary `{name}`"),
+                )
+            })?;
+        let target = paths.strassen_target(name, kind).map_err(|e| {
+            AutoUpdateError::new(
+                "target_path_error",
+                format!("cannot resolve target path for `{name}`: {e}"),
+            )
+        })?;
+        let local_sha256 = file_sha256(&target).map_err(|e| {
+            AutoUpdateError::new(
+                "local_hash_error",
+                format!("cannot hash {}: {e}", target.display()),
+            )
+        })?;
+        if local_sha256.as_deref() == Some(entry.sha256.as_str()) {
+            up_to_date.push(name.clone());
+        } else {
+            changed.push(PlannedBinary {
+                name: name.clone(),
+                kind,
+                target,
+                url: entry.url.clone(),
+                expected_sha256: entry.sha256.clone(),
+                local_sha256,
+            });
+        }
+    }
+    Ok(DiffPlan {
+        changed,
+        up_to_date,
+    })
+}
+
+/// Fetches a text asset from `base_url` trying `primary` first, then `fallback` (atomic rename
+/// swap window on GitHub Releases).
+fn fetch_with_fallback(
+    transport: &dyn Transport,
+    base_url: &str,
+    primary: &str,
+    fallback: &str,
+) -> Result<(String, String), AutoUpdateError> {
+    let base = base_url.trim_end_matches('/');
+    for asset in [primary, fallback] {
+        let url = format!("{base}/{asset}");
+        if let Some(text) = transport.get_text(&url)? {
+            return Ok((url, text));
+        }
+    }
+    Err(AutoUpdateError::new(
+        "manifest_missing",
+        format!("{base}/{primary} (and {fallback}) returned 404"),
+    ))
+}
+
+/// Core testable Strassen RC-dev sync engine:
+/// 1. Fetches manifest + attestation bundles (`.old` fallback).
+/// 2. Verifies manifest signature via `verify_manifest`.
+/// 3. Parses & validates manifest against `expected_target` and strict binary allowlist.
+/// 4. Diffs per-binary SHA-256 against installed files on disk.
+/// 5. Downloads ONLY changed binaries into a temporary staging dir.
+/// 6. Verifies each downloaded binary's SHA-256 (refusing with `sha256_mismatch` before touching disk).
+/// 7. Validates each staged binary via `validate_binary`.
+/// 8. Atomically backs up and swaps all changed binaries with rollback on mid-batch error.
+#[allow(clippy::too_many_arguments)]
+fn sync_strassen_with<V, B>(
+    base_url: &str,
+    expected_target: &str,
+    expected_rc_minor: Option<&str>,
+    expected_url_prefix: Option<&str>,
+    allow_http_loopback: bool,
+    paths: &Paths,
+    transport: &dyn Transport,
+    verify_manifest: V,
+    validate_binary: B,
+) -> Result<StrassenSyncReport, AutoUpdateError>
+where
+    V: Fn(&str, &str, &str) -> Result<String, AutoUpdateError>,
+    B: Fn(&StrassenSwapItem, &[&Path]) -> Result<(), AutoUpdateError>,
+{
+    let (_manifest_url, manifest_text) =
+        fetch_with_fallback(transport, base_url, MANIFEST_ASSET, MANIFEST_ASSET_OLD)?;
+    let (bundles_url, bundles_text) = fetch_with_fallback(
+        transport,
+        base_url,
+        MANIFEST_BUNDLES_ASSET,
+        MANIFEST_BUNDLES_ASSET_OLD,
+    )?;
+    let signer = verify_manifest(&manifest_text, &bundles_url, &bundles_text)?;
+    tracing::debug!(signer = %signer, "verified strassen-rc-dev manifest signature");
+
+    let manifest = parse_manifest(
+        &manifest_text,
+        expected_target,
+        expected_rc_minor,
+        expected_url_prefix,
+        allow_http_loopback,
+    )?;
+    let plan = diff_binaries(&manifest, paths)?;
+    if plan.changed.is_empty() {
+        return Ok(StrassenSyncReport {
+            commit: manifest.commit,
+            updated: Vec::new(),
+            skipped: plan.up_to_date,
+        });
+    }
+
+    let rand_suffix = super::identity::random::<8>()
+        .map(|bytes| hex_lower(&bytes))
+        .unwrap_or_else(|_| format!("{}", std::process::id()));
+    let staging_dir = paths.update(&format!("strassen-rc-dev-staging-{rand_suffix}"));
+    fs::create_dir_all(&staging_dir).map_err(|e| {
+        AutoUpdateError::new(
+            "io_error",
+            format!("cannot create {}: {e}", staging_dir.display()),
+        )
+    })?;
+
+    struct StagingCleanup(PathBuf);
+    impl Drop for StagingCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = StagingCleanup(staging_dir.clone());
+
+    let mut swap_items = Vec::with_capacity(plan.changed.len());
+    for item in &plan.changed {
+        let staged = staging_dir.join(&item.name);
+        let actual_sha256 = transport.download_to_file(&item.url, &staged)?;
+        if actual_sha256 != item.expected_sha256 {
+            return Err(AutoUpdateError::new(
+                "sha256_mismatch",
+                format!(
+                    "{}: downloaded sha256 {actual_sha256} does not match manifest {}",
+                    item.name, item.expected_sha256
+                ),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| {
+                AutoUpdateError::new("io_error", format!("chmod {}: {e}", staged.display()))
+            })?;
+        }
+        swap_items.push(StrassenSwapItem {
+            name: item.name.clone(),
+            kind: item.kind,
+            staged,
+            symlink_target: None,
+            target: item.target.clone(),
+        });
+    }
+
+    let mut lib_dir_bufs = vec![staging_dir.clone()];
+    if let Some(lib_dir) = paths.strassen_lib_dir() {
+        lib_dir_bufs.push(lib_dir);
+    }
+    if let Some(bin_dir) = paths.strassen_bin_dir() {
+        if !lib_dir_bufs.contains(&bin_dir) {
+            lib_dir_bufs.push(bin_dir);
+        }
+    }
+    #[cfg(unix)]
+    for std_lib in ["/usr/local/lib/cozy/strassen", "/usr/local/lib"] {
+        let candidate = PathBuf::from(std_lib);
+        if candidate.is_dir() && !lib_dir_bufs.contains(&candidate) {
+            lib_dir_bufs.push(candidate);
+        }
+    }
+    let lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
+    for swap_item in &swap_items {
+        validate_binary(swap_item, &lib_dirs)?;
+    }
+
+    let backups = backup_strassen_targets(&swap_items).map_err(|e| {
+        AutoUpdateError::new("swap_backup_failed", format!("backup before swap failed: {e}"))
+    })?;
+    swap_strassen_items(&swap_items, &backups).map_err(|e| {
+        AutoUpdateError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
+    })?;
+
+    Ok(StrassenSyncReport {
+        commit: manifest.commit,
+        updated: swap_items.into_iter().map(|i| i.name).collect(),
+        skipped: plan.up_to_date,
+    })
+}
+
+/// Production binary validator for Strassen executables and shared libraries.
+fn validate_native_strassen_binary(
+    item: &StrassenSwapItem,
+    lib_dirs: &[&Path],
+) -> Result<(), AutoUpdateError> {
+    match item.kind {
+        StrassenFileKind::Executable => {
+            super::binary::check_strassen_executable(&item.staged, lib_dirs)
+                .map(drop)
+                .map_err(|why| {
+                    AutoUpdateError::new("binary_incompatible", format!("{}: {why}", item.name))
+                })
+        }
+        StrassenFileKind::Library => super::binary::check_native_header(&item.staged).map_err(
+            |why| AutoUpdateError::new("binary_incompatible", format!("{}: {why}", item.name)),
+        ),
+    }
+}
+
+/// Checks `rc-<x.y.z>` `SHA256SUMS` for a newer `cozy` Engine binary on boot.
+/// Returns `Ok(Some(version))` if a new `cozy` binary was staged & swapped (caller must exit
+/// `EXEC_EXIT` so the supervisor execs it), or `Ok(None)` if already current/skipped.
+fn sync_cozy_on_boot(
+    rc_minor: &str,
+    paths: &Paths,
+    updates: &Updates,
+    transport: &dyn Transport,
+) -> Result<Option<String>, AutoUpdateError> {
+    if updates.has_pending_activation() {
+        return Ok(None);
+    }
+    let Some(launch) = super::binary::launch() else {
+        return Ok(None);
+    };
+    let rc_minor = normalize_rc_channel(rc_minor)?;
+    let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    let base_url = ::api::prerelease::rc("cozy-creator", &rc_minor);
+    let (_sums_url, sums_text) =
+        fetch_with_fallback(transport, &base_url, "SHA256SUMS", "SHA256SUMS.old")?;
+    let Some(build) = ::api::prerelease::rc_build(&sums_text, "cozy", &platform) else {
+        return Ok(None);
+    };
+    validate_safe_filename(&build.file)?;
+    if build.version == ::api::VERSION {
+        return Ok(None);
+    }
+    if let Ok(Some(local_sha)) = file_sha256(&launch.path) {
+        if local_sha == build.sha256 {
+            return Ok(None);
+        }
+    }
+    let operation = format!("rc-boot-{}", &build.sha256[..12.min(build.sha256.len())]);
+    if updates.rc_boot_attempted_failed(&operation) {
+        tracing::warn!(
+            target: crate::config::MACHINE,
+            operation = %operation,
+            version = %build.version,
+            "skipping rc-dev cozy boot auto-update: candidate previously failed or rolled back"
+        );
+        return Ok(None);
+    }
+
+    let rand_suffix = super::identity::random::<8>()
+        .map(|bytes| hex_lower(&bytes))
+        .unwrap_or_else(|_| format!("{}", std::process::id()));
+    let staging_dir = paths.update(&format!("cozy-rc-boot-staging-{rand_suffix}"));
+    fs::create_dir_all(&staging_dir).map_err(|e| {
+        AutoUpdateError::new(
+            "io_error",
+            format!("cannot create {}: {e}", staging_dir.display()),
+        )
+    })?;
+    struct StagingCleanup(PathBuf);
+    impl Drop for StagingCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = StagingCleanup(staging_dir.clone());
+
+    let staged = staging_dir.join(super::update::BINARY);
+    let url = format!("{base_url}/{}", build.file);
+    let actual_sha = transport.download_to_file(&url, &staged)?;
+    if actual_sha != build.sha256 {
+        return Err(AutoUpdateError::new(
+            "sha256_mismatch",
+            format!(
+                "cozy {}: downloaded sha256 {actual_sha} does not match SHA256SUMS {}",
+                build.version, build.sha256
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| {
+            AutoUpdateError::new("io_error", format!("chmod {}: {e}", staged.display()))
+        })?;
+    }
+    let reported = super::binary::check(&staged).map_err(|why| {
+        AutoUpdateError::new("binary_incompatible", format!("cozy {}: {why}", build.version))
+    })?;
+    if reported != build.version {
+        return Err(AutoUpdateError::new(
+            "binary_mismatch",
+            format!("downloaded cozy reports {reported}, expected {}", build.version),
+        ));
+    }
+    updates
+        .begin_boot_cozy_swap(&operation, &launch.path, &staged, &build.version)
+        .map_err(|e| AutoUpdateError::new("swap_failed", format!("cozy boot swap failed: {e}")))?;
+    Ok(Some(build.version))
+}
+
+/// Entrypoint called during `cozy machine serve --rental` startup before marking the pod ready.
+///
+/// Always fails open: any network/rate-limit/signature/hash error logs a clear warning and allows
+/// the pod to continue booting with its baked-in Docker image binaries.
+pub(crate) fn sync_on_boot(
+    paths: &Paths,
+    updates: &Updates,
+    runtime: &tokio::runtime::Handle,
+    rental: bool,
+    dev: bool,
+) {
+    let rc_env = std::env::var(ENV_RC_AUTOUPDATE)
+        .ok()
+        .and_then(|v| parse_bool_env(&v));
+    let strassen_env = std::env::var(ENV_STRASSEN_AUTOUPDATE)
+        .ok()
+        .and_then(|v| parse_bool_env(&v));
+
+    let run_cozy = should_autoupdate_on_boot(rental, ::api::VERSION, dev, rc_env);
+    let run_strassen =
+        should_autoupdate_on_boot(rental, ::api::VERSION, dev, strassen_env.or(rc_env));
+    if !run_cozy && !run_strassen {
+        return;
+    }
+
+    let transport = HttpTransport {
+        runtime: runtime.clone(),
+    };
+
+    let env_channel = std::env::var(ENV_RC_CHANNEL).ok();
+    let opt_in = dev || rc_env == Some(true) || strassen_env == Some(true);
+    let resolved_minor = match resolve_rc_minor(::api::VERSION, opt_in, env_channel.as_deref()) {
+        Ok(minor) => minor,
+        Err(err) => {
+            tracing::warn!(
+                target: crate::config::MACHINE,
+                "rc-dev boot auto-update skipped, channel resolution failed: {err}"
+            );
+            return;
+        }
+    };
+
+    // 1. Check `cozy` Engine binary against `rc-<x.y.z>` first so an updated `cozy` immediately
+    //    re-execs and then runs Strassen auto-update with the newest manifest logic.
+    if run_cozy {
+        if updates.has_manual_engine_override() {
+            tracing::info!(
+                target: crate::config::MACHINE,
+                "rc-dev cozy boot auto-update skipped: manual --engine override is active"
+            );
+        } else if let Some(rc_minor) = resolved_minor.as_deref() {
+            match sync_cozy_on_boot(rc_minor, paths, updates, &transport) {
+                Ok(Some(version)) => {
+                    tracing::info!(
+                        target: crate::config::MACHINE,
+                        "rc-dev boot auto-update: swapped cozy to {version}; restarting service"
+                    );
+                    super::supervise::leave(super::binary::EXEC_EXIT);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        target: crate::config::MACHINE,
+                        "rc-dev cozy boot auto-update skipped, continuing with baked-in cozy {}: {err}",
+                        ::api::VERSION
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Check Strassen binaries (`cozy-runtime`, `libvarena.so`, `cozy-llama`) against
+    //    `strassen-rc-dev-manifest.json` unless a manual `--strassen` hot-swap override is active.
+    if run_strassen {
+        if updates.has_manual_strassen_override() {
+            tracing::info!(
+                target: crate::config::MACHINE,
+                "strassen-rc-dev boot auto-update skipped: manual --strassen override is active"
+            );
+            return;
+        }
+        let custom_base = std::env::var(ENV_STRASSEN_RC_DEV_URL)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let base_url = custom_base
+            .clone()
+            .unwrap_or_else(release::strassen_rc_dev_dir);
+        let pinned_prefix = if custom_base.is_some() {
+            base_url.clone()
+        } else {
+            release::strassen_rc_dev_dir()
+        };
+        let result = sync_strassen_with(
+            &base_url,
+            release::TARGET,
+            resolved_minor.as_deref(),
+            Some(&pinned_prefix),
+            false,
+            paths,
+            &transport,
+            |manifest, bundles_url, lines| {
+                release::strassen_rc_dev_manifest(manifest, bundles_url, lines)
+                    .map_err(|e| AutoUpdateError::new(e.code, e.message))
+            },
+            validate_native_strassen_binary,
+        );
+        match result {
+            Ok(report) if !report.updated.is_empty() => {
+                updates.invalidate_strassen_sha256();
+                let short_commit = &report.commit[..8.min(report.commit.len())];
+                tracing::info!(
+                    target: crate::config::MACHINE,
+                    "strassen-rc-dev boot auto-update: updated [{}] (unchanged: [{}]) from commit {short_commit}",
+                    report.updated.join(", "),
+                    report.skipped.join(", ")
+                );
+            }
+            Ok(report) => {
+                let short_commit = &report.commit[..8.min(report.commit.len())];
+                tracing::info!(
+                    target: crate::config::MACHINE,
+                    "strassen-rc-dev boot auto-update: all binaries up to date ([{}], commit {short_commit})",
+                    report.skipped.join(", ")
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: crate::config::MACHINE,
+                    "strassen-rc-dev boot auto-update skipped, continuing with baked-in Docker binaries: {err}"
+                );
+            }
+        }
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn sha256_bytes(data: &[u8]) -> String {
+        hex_lower(&Sha256::digest(data))
+    }
+
+    struct MockTransport {
+        texts: Mutex<BTreeMap<String, Result<Option<String>, AutoUpdateError>>>,
+        blobs: Mutex<BTreeMap<String, Result<Vec<u8>, AutoUpdateError>>>,
+        downloaded_urls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MockTransport {
+        fn new() -> Self {
+            Self {
+                texts: Mutex::new(BTreeMap::new()),
+                blobs: Mutex::new(BTreeMap::new()),
+                downloaded_urls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+        fn set_text(&self, url: impl Into<String>, value: Result<Option<String>, AutoUpdateError>) {
+            self.texts.lock().unwrap().insert(url.into(), value);
+        }
+        fn set_blob(&self, url: impl Into<String>, bytes: Vec<u8>) {
+            self.blobs.lock().unwrap().insert(url.into(), Ok(bytes));
+        }
+        fn downloads(&self) -> Vec<String> {
+            self.downloaded_urls.lock().unwrap().clone()
+        }
+    }
+
+    impl Transport for MockTransport {
+        fn get_text(&self, url: &str) -> Result<Option<String>, AutoUpdateError> {
+            match self.texts.lock().unwrap().get(url) {
+                Some(res) => res.clone(),
+                None => Ok(None),
+            }
+        }
+        fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, AutoUpdateError> {
+            self.downloaded_urls.lock().unwrap().push(url.to_owned());
+            let bytes = match self.blobs.lock().unwrap().get(url) {
+                Some(Ok(bytes)) => bytes.clone(),
+                Some(Err(err)) => return Err(err.clone()),
+                None => {
+                    return Err(AutoUpdateError::new(
+                        "http_error",
+                        format!("unexpected download URL: {url}"),
+                    ))
+                }
+            };
+            fs::write(dest, &bytes)
+                .map_err(|e| AutoUpdateError::new("io_error", e.to_string()))?;
+            Ok(sha256_bytes(&bytes))
+        }
+    }
+
+    fn make_manifest_json(
+        target: &str,
+        runtime_sha: &str,
+        varena_sha: &str,
+        llama_sha: &str,
+    ) -> String {
+        serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "rc_branch": "rc/0.29.0",
+            "commit": "abcdef1234567890abcdef1234567890abcdef12",
+            "target": target,
+            "published_at": "2026-12-10T09:00:00Z",
+            "binaries": {
+                "cozy-runtime": {
+                    "sha256": runtime_sha,
+                    "url": "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-runtime-abcdef12-linux-x86_64",
+                    "size": 100,
+                    "commit": "abcdef1234567890abcdef1234567890abcdef12",
+                    "kind": "executable"
+                },
+                "libvarena.so": {
+                    "sha256": varena_sha,
+                    "url": "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/libvarena-abcdef12-linux-x86_64.so",
+                    "size": 200,
+                    "commit": "1111111111111111111111111111111111111111",
+                    "kind": "library"
+                },
+                "cozy-llama": {
+                    "sha256": llama_sha,
+                    "url": "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-llama-abcdef12-linux-x86_64",
+                    "size": 300,
+                    "commit": "2222222222222222222222222222222222222222",
+                    "kind": "executable"
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn manifest_parsing_validates_schema_target_sha_url_and_sidecar_protection() {
+        let sha = "a".repeat(64);
+        let pinned_prefix = release::strassen_rc_dev_dir();
+        let valid = make_manifest_json("x86_64-unknown-linux-gnu", &sha, &sha, &sha);
+        let parsed = parse_manifest(
+            &valid,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap();
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.binaries.len(), 3);
+        assert_eq!(parsed.binaries["cozy-runtime"].sha256, sha);
+
+        // Cross-minor rc_branch rejected so pods never pull mismatched ABI.
+        let err = parse_manifest(
+            &valid,
+            "x86_64-unknown-linux-gnu",
+            Some("0.30.0"),
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "manifest_branch_mismatch");
+
+        // Wrong target rejected.
+        let err = parse_manifest(
+            &valid,
+            "aarch64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "manifest_target_mismatch");
+
+        // Unsupported schema version rejected.
+        let bad_schema = valid.replace("\"schema_version\":1", "\"schema_version\":2");
+        let err = parse_manifest(
+            &bad_schema,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "manifest_unsupported_schema");
+
+        // Protected per-SM CUDA sidecar explicitly refused.
+        let sidecar_manifest = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "libstrassen_kernels_sm89.so": {
+                    "sha256": sha,
+                    "url": format!("{pinned_prefix}/libstrassen_kernels_sm89.so"),
+                    "kind": "library"
+                }
+            }
+        })
+        .to_string();
+        let err = parse_manifest(
+            &sidecar_manifest,
+            "x86_64-unknown-linux-gnu",
+            None,
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "strassen_sidecar_protected");
+
+        // Path traversal explicitly refused.
+        let traversal = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "../cozy-runtime": {
+                    "sha256": sha,
+                    "url": format!("{pinned_prefix}/cozy-runtime"),
+                    "kind": "executable"
+                }
+            }
+        })
+        .to_string();
+        let err = parse_manifest(
+            &traversal,
+            "x86_64-unknown-linux-gnu",
+            None,
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "strassen_sidecar_protected");
+
+        // Invalid SHA-256 rejected.
+        let bad_sha = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "cozy-runtime": {
+                    "sha256": "not-a-real-sha",
+                    "url": format!("{pinned_prefix}/cozy-runtime"),
+                    "kind": "executable"
+                }
+            }
+        })
+        .to_string();
+        let err = parse_manifest(
+            &bad_sha,
+            "x86_64-unknown-linux-gnu",
+            None,
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "manifest_invalid_sha256");
+
+        // Plain http:// rejected in production mode.
+        let bad_url = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "cozy-runtime": {
+                    "sha256": sha,
+                    "url": "http://evil.example/cozy-runtime",
+                    "kind": "executable"
+                }
+            }
+        })
+        .to_string();
+        let err = parse_manifest(
+            &bad_url,
+            "x86_64-unknown-linux-gnu",
+            None,
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "manifest_invalid_url");
+
+        // Third-party https:// host outside pinned strassen-rc-dev prefix is rejected.
+        let third_party = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "cozy-runtime": {
+                    "sha256": sha,
+                    "url": "https://evil.example/cozy-runtime",
+                    "kind": "executable"
+                }
+            }
+        })
+        .to_string();
+        let err = parse_manifest(
+            &third_party,
+            "x86_64-unknown-linux-gnu",
+            None,
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "manifest_invalid_url");
+
+        // Loopback host-boundary bypass (`http://localhost.evil.com/...`) rejected even with loopback enabled.
+        let loopback_bypass = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "cozy-runtime": {
+                    "sha256": sha,
+                    "url": "http://localhost.evil.com/cozy-runtime",
+                    "kind": "executable"
+                }
+            }
+        })
+        .to_string();
+        let err = parse_manifest(
+            &loopback_bypass,
+            "x86_64-unknown-linux-gnu",
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "manifest_invalid_url");
+
+        // Leading/trailing whitespace in URL is trimmed back into `entry.url`.
+        let padded_url = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "cozy-runtime": {
+                    "sha256": sha,
+                    "url": format!("  {pinned_prefix}/cozy-runtime-12345678-linux-x86_64  "),
+                    "kind": "executable"
+                }
+            }
+        })
+        .to_string();
+        let trimmed = parse_manifest(
+            &padded_url,
+            "x86_64-unknown-linux-gnu",
+            None,
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            trimmed.binaries["cozy-runtime"].url,
+            format!("{pinned_prefix}/cozy-runtime-12345678-linux-x86_64")
+        );
+    }
+
+    #[test]
+    fn per_binary_diffing_downloads_and_swaps_only_changed_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        let lib_dir = dir.path().join("usr/local/lib");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let old_runtime = b"baked-cozy-runtime-v1";
+        let new_runtime = b"updated-cozy-runtime-v2";
+        let same_varena = b"baked-libvarena-unchanged";
+        let same_llama = b"baked-cozy-llama-unchanged";
+
+        fs::write(bin_dir.join("cozy-runtime"), old_runtime).unwrap();
+        fs::write(lib_dir.join("libvarena.so"), same_varena).unwrap();
+        fs::write(bin_dir.join("cozy-llama"), same_llama).unwrap();
+
+        let manifest_json = make_manifest_json(
+            "x86_64-unknown-linux-gnu",
+            &sha256_bytes(new_runtime),
+            &sha256_bytes(same_varena),
+            &sha256_bytes(same_llama),
+        );
+
+        let base = "https://example.invalid/strassen-rc-dev";
+        let transport = MockTransport::new();
+        transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
+        transport.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        transport.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-runtime-abcdef12-linux-x86_64",
+            new_runtime.to_vec(),
+        );
+
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
+        let pinned = release::strassen_rc_dev_dir();
+        let report = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &paths,
+            &transport,
+            |_m, _u, _l| Ok("mock-signer".into()),
+            |_item, _libs| Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(report.updated, vec!["cozy-runtime"]);
+        assert_eq!(report.skipped, vec!["cozy-llama", "libvarena.so"]);
+        // ONLY cozy-runtime was downloaded — libvarena.so and cozy-llama were never fetched!
+        assert_eq!(transport.downloads().len(), 1);
+        assert!(transport.downloads()[0].contains("cozy-runtime-abcdef12"));
+
+        // Verify atomic swap replaced cozy-runtime and preserved unchanged binaries.
+        assert_eq!(fs::read(bin_dir.join("cozy-runtime")).unwrap(), new_runtime);
+        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), same_varena);
+        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), same_llama);
+
+        // Second run with the same manifest downloads ZERO binaries!
+        let report2 = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &paths,
+            &transport,
+            |_m, _u, _l| Ok("mock-signer".into()),
+            |_item, _libs| Ok(()),
+        )
+        .unwrap();
+        assert!(report2.updated.is_empty());
+        assert_eq!(report2.skipped, vec!["cozy-llama", "cozy-runtime", "libvarena.so"]);
+        assert_eq!(transport.downloads().len(), 1, "second sync must download zero files");
+    }
+
+    #[test]
+    fn sha256_mismatch_refuses_swap_and_preserves_baked_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        let lib_dir = dir.path().join("usr/local/lib");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let baked_runtime = b"baked-cozy-runtime-safe";
+        let expected_new_runtime = b"legit-cozy-runtime-v2";
+        let tampered_runtime = b"TAMPERED-MALICIOUS-BYTES";
+        let same_varena = b"baked-libvarena";
+        let same_llama = b"baked-cozy-llama";
+
+        fs::write(bin_dir.join("cozy-runtime"), baked_runtime).unwrap();
+        fs::write(lib_dir.join("libvarena.so"), same_varena).unwrap();
+        fs::write(bin_dir.join("cozy-llama"), same_llama).unwrap();
+
+        let manifest_json = make_manifest_json(
+            "x86_64-unknown-linux-gnu",
+            &sha256_bytes(expected_new_runtime),
+            &sha256_bytes(same_varena),
+            &sha256_bytes(same_llama),
+        );
+
+        let base = "https://example.invalid/strassen-rc-dev";
+        let transport = MockTransport::new();
+        transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
+        transport.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        // Server returns tampered bytes whose SHA-256 does NOT match the manifest!
+        transport.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-runtime-abcdef12-linux-x86_64",
+            tampered_runtime.to_vec(),
+        );
+
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
+        let pinned = release::strassen_rc_dev_dir();
+        let err = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &paths,
+            &transport,
+            |_m, _u, _l| Ok("mock-signer".into()),
+            |_item, _libs| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "sha256_mismatch");
+        // Baked binary MUST remain completely untouched on disk!
+        assert_eq!(fs::read(bin_dir.join("cozy-runtime")).unwrap(), baked_runtime);
+    }
+
+    #[test]
+    fn fallback_manifest_old_and_offline_rate_limit_errors_preserve_baked_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        let lib_dir = dir.path().join("usr/local/lib");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let baked_runtime = b"baked-runtime";
+        let new_runtime = b"fresh-runtime";
+        let baked_varena = b"baked-varena";
+        let baked_llama = b"baked-llama";
+        fs::write(bin_dir.join("cozy-runtime"), baked_runtime).unwrap();
+        fs::write(lib_dir.join("libvarena.so"), baked_varena).unwrap();
+        fs::write(bin_dir.join("cozy-llama"), baked_llama).unwrap();
+
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
+        let pinned = release::strassen_rc_dev_dir();
+        let base = "https://example.invalid/strassen-rc-dev";
+
+        // 1. Rate-limited (429) fails cleanly without touching baked binaries.
+        let rate_limited = MockTransport::new();
+        rate_limited.set_text(
+            format!("{base}/{MANIFEST_ASSET}"),
+            Err(AutoUpdateError::new("rate_limited", "HTTP 429")),
+        );
+        let err = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &paths,
+            &rate_limited,
+            |_m, _u, _l| Ok("mock".into()),
+            |_item, _libs| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "rate_limited");
+        assert_eq!(fs::read(bin_dir.join("cozy-runtime")).unwrap(), baked_runtime);
+
+        // 2. Missing manifest (404 on both primary and .old) returns manifest_missing.
+        let missing = MockTransport::new();
+        let err = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &paths,
+            &missing,
+            |_m, _u, _l| Ok("mock".into()),
+            |_item, _libs| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "manifest_missing");
+
+        // 3. During atomic GitHub rename swap (primary 404, .old present), reads .old cleanly!
+        let swap_window = MockTransport::new();
+        let manifest_json = make_manifest_json(
+            "x86_64-unknown-linux-gnu",
+            &sha256_bytes(new_runtime),
+            &sha256_bytes(baked_varena),
+            &sha256_bytes(baked_llama),
+        );
+        swap_window.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(None));
+        swap_window.set_text(format!("{base}/{MANIFEST_ASSET_OLD}"), Ok(Some(manifest_json)));
+        swap_window.set_text(format!("{base}/{MANIFEST_BUNDLES_ASSET}"), Ok(None));
+        swap_window.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET_OLD}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        swap_window.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-runtime-abcdef12-linux-x86_64",
+            new_runtime.to_vec(),
+        );
+        let report = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &paths,
+            &swap_window,
+            |_m, _u, _l| Ok("mock".into()),
+            |_item, _libs| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.updated, vec!["cozy-runtime"]);
+        assert_eq!(fs::read(bin_dir.join("cozy-runtime")).unwrap(), new_runtime);
+    }
+
+    #[test]
+    fn signature_verification_failure_blocks_download_and_preserves_baked_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        let lib_dir = dir.path().join("usr/local/lib");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let baked = b"baked-runtime";
+        fs::write(bin_dir.join("cozy-runtime"), baked).unwrap();
+        let sha = "b".repeat(64);
+        let manifest_json = make_manifest_json("x86_64-unknown-linux-gnu", &sha, &sha, &sha);
+
+        let base = "https://example.invalid/strassen-rc-dev";
+        let transport = MockTransport::new();
+        transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
+        transport.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("not-a-valid-sigstore-bundle\n".into())),
+        );
+
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir);
+        let pinned = release::strassen_rc_dev_dir();
+        let err = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &paths,
+            &transport,
+            |manifest, bundles_url, lines| {
+                release::strassen_rc_dev_manifest(manifest, bundles_url, lines)
+                    .map_err(|e| AutoUpdateError::new(e.code, e.message))
+            },
+            |_item, _libs| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "unattested");
+        assert!(transport.downloads().is_empty(), "must never download unattested binaries");
+        assert_eq!(fs::read(bin_dir.join("cozy-runtime")).unwrap(), baked);
+    }
+
+    #[test]
+    fn rc_channel_gating_rules() {
+        // Never runs on local machines, even with dev=true or RC version or explicit env=true.
+        assert!(!should_autoupdate_on_boot(false, "0.29.0-dev+g12345678", true, Some(true)));
+
+        // Runs on rented pods on -dev or -rc versions automatically.
+        assert!(should_autoupdate_on_boot(true, "0.29.0-dev+g12345678", false, None));
+        assert!(should_autoupdate_on_boot(true, "0.29.0-rc.1", false, None));
+        assert!(should_autoupdate_on_boot(true, "0.29.0+dev.g12345678", false, None));
+
+        // Stable production release does NOT auto-update unless dev=true or explicit opt-in.
+        assert!(!should_autoupdate_on_boot(true, "0.29.0", false, None));
+        assert!(should_autoupdate_on_boot(true, "0.29.0", true, None));
+        assert!(should_autoupdate_on_boot(true, "0.29.0", false, Some(true)));
+
+        // Explicit opt-out disables even on RC dev version.
+        assert!(!should_autoupdate_on_boot(true, "0.29.0-dev+g12345678", true, Some(false)));
+
+        // Minor extraction for rc-<x.y.z>.
+        assert_eq!(rc_minor_from_version("0.29.0-dev+g12345678").as_deref(), Some("0.29.0"));
+        assert_eq!(rc_minor_from_version("0.29.3-rc.1").as_deref(), Some("0.29.0"));
+        assert_eq!(rc_minor_from_version("0.29.0"), None);
+    }
+
+    #[test]
+    fn atomic_swap_replaces_all_three_binaries_in_place_including_flat_usr_local_lib() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        let lib_dir = dir.path().join("usr/local/lib");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        fs::write(bin_dir.join("cozy-runtime"), b"old-rt").unwrap();
+        fs::write(lib_dir.join("libvarena.so"), b"old-var").unwrap();
+        fs::write(bin_dir.join("cozy-llama"), b"old-llm").unwrap();
+
+        let new_rt = b"new-rt-bytes";
+        let new_var = b"new-var-bytes";
+        let new_llm = b"new-llm-bytes";
+        let manifest_json = make_manifest_json(
+            "x86_64-unknown-linux-gnu",
+            &sha256_bytes(new_rt),
+            &sha256_bytes(new_var),
+            &sha256_bytes(new_llm),
+        );
+
+        let base = "https://example.invalid/strassen-rc-dev";
+        let transport = MockTransport::new();
+        transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
+        transport.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        transport.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-runtime-abcdef12-linux-x86_64",
+            new_rt.to_vec(),
+        );
+        transport.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/libvarena-abcdef12-linux-x86_64.so",
+            new_var.to_vec(),
+        );
+        transport.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-llama-abcdef12-linux-x86_64",
+            new_llm.to_vec(),
+        );
+
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
+        let pinned = release::strassen_rc_dev_dir();
+        let report = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &paths,
+            &transport,
+            |_m, _u, _l| Ok("mock".into()),
+            |_item, _libs| Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(report.updated, vec!["cozy-llama", "cozy-runtime", "libvarena.so"]);
+        assert!(report.skipped.is_empty());
+        assert_eq!(fs::read(bin_dir.join("cozy-runtime")).unwrap(), new_rt);
+        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), new_var);
+        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), new_llm);
+    }
+
+    #[test]
+    fn validator_refusal_blocks_swap_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        let lib_dir = dir.path().join("usr/local/lib");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let baked_rt = b"baked-rt-original";
+        let new_rt = b"broken-elf-rt";
+        let same_var = b"same-var";
+        let same_llm = b"same-llm";
+        fs::write(bin_dir.join("cozy-runtime"), baked_rt).unwrap();
+        fs::write(lib_dir.join("libvarena.so"), same_var).unwrap();
+        fs::write(bin_dir.join("cozy-llama"), same_llm).unwrap();
+
+        let manifest_json = make_manifest_json(
+            "x86_64-unknown-linux-gnu",
+            &sha256_bytes(new_rt),
+            &sha256_bytes(same_var),
+            &sha256_bytes(same_llm),
+        );
+        let base = "https://example.invalid/strassen-rc-dev";
+        let transport = MockTransport::new();
+        transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
+        transport.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        transport.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-runtime-abcdef12-linux-x86_64",
+            new_rt.to_vec(),
+        );
+
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir);
+        let pinned = release::strassen_rc_dev_dir();
+        let err = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &paths,
+            &transport,
+            |_m, _u, _l| Ok("mock".into()),
+            |item, _libs| {
+                Err(AutoUpdateError::new(
+                    "binary_incompatible",
+                    format!("{}: mock version probe failed", item.name),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "binary_incompatible");
+        assert_eq!(fs::read(bin_dir.join("cozy-runtime")).unwrap(), baked_rt);
+        // Staging directory must have been cleaned up on Drop.
+        let update_dir = paths.update("");
+        if update_dir.is_dir() {
+            let leftover = fs::read_dir(&update_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("strassen-rc-dev-staging-"))
+                .count();
+            assert_eq!(leftover, 0, "staging directory leaked after validator error");
+        }
+    }
+
+    #[test]
+    fn mid_batch_swap_error_rolls_back_already_swapped_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        let lib_dir = dir.path().join("usr/local/lib");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let baked_llama = b"baked-cozy-llama";
+        let baked_runtime = b"baked-cozy-runtime";
+        let same_varena = b"baked-libvarena";
+        fs::write(bin_dir.join("cozy-llama"), baked_llama).unwrap();
+        fs::write(bin_dir.join("cozy-runtime"), baked_runtime).unwrap();
+        fs::write(lib_dir.join("libvarena.so"), same_varena).unwrap();
+
+        let new_llama = b"new-cozy-llama";
+        let new_runtime = b"new-cozy-runtime";
+        let manifest_json = make_manifest_json(
+            "x86_64-unknown-linux-gnu",
+            &sha256_bytes(new_runtime),
+            &sha256_bytes(same_varena),
+            &sha256_bytes(new_llama),
+        );
+        let base = "https://example.invalid/strassen-rc-dev";
+        let transport = MockTransport::new();
+        transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
+        transport.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        transport.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-llama-abcdef12-linux-x86_64",
+            new_llama.to_vec(),
+        );
+        transport.set_blob(
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-runtime-abcdef12-linux-x86_64",
+            new_runtime.to_vec(),
+        );
+
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir);
+        let pinned = release::strassen_rc_dev_dir();
+        // Remove the staged `cozy-runtime` file right after validation so `cozy-llama` (sorted
+        // first) swaps on disk, `cozy-runtime` fails mid-batch, and rollback restores `cozy-llama`!
+        let err = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &paths,
+            &transport,
+            |_m, _u, _l| Ok("mock".into()),
+            |item, _libs| {
+                if item.name == "cozy-runtime" {
+                    fs::remove_file(&item.staged).unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "swap_failed");
+        // Both `cozy-llama` (already swapped before error) and `cozy-runtime` MUST hold original bytes!
+        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), baked_llama);
+        assert_eq!(fs::read(bin_dir.join("cozy-runtime")).unwrap(), baked_runtime);
+    }
+
+    #[test]
+    fn rc_channel_normalization_and_traversal_rejection() {
+        assert_eq!(normalize_rc_channel("0.29.0").unwrap(), "0.29.0");
+        assert_eq!(normalize_rc_channel("rc/0.29.0").unwrap(), "0.29.0");
+        assert_eq!(normalize_rc_channel("rc-0.29.0").unwrap(), "0.29.0");
+        assert_eq!(normalize_rc_channel("  rc/1.2.3  ").unwrap(), "1.2.3");
+
+        for bad in [
+            "",
+            "   ",
+            "../evil",
+            "0.29.0/../../evil",
+            "rc/0.29.0/extra",
+            "0.29",
+            "0.29.0.1",
+            "0.29.0-dev",
+            "0.29.0\\x",
+            "v0.29.0",
+            "foo.bar.baz",
+        ] {
+            let err = normalize_rc_channel(bad).unwrap_err();
+            assert_eq!(err.code, "rc_channel_invalid", "expected rejection for {bad:?}");
+        }
+
+        // `build.file` filename safety validation.
+        assert!(validate_safe_filename("cozy-0.29.0-dev+gdeadbeef-linux-x86_64").is_ok());
+        for bad_file in ["", "../cozy", "dir/cozy", "a\\b", ".hidden", "a\0b"] {
+            let err = validate_safe_filename(bad_file).unwrap_err();
+            assert_eq!(
+                err.code, "invalid_asset_name",
+                "expected rejection for asset filename {bad_file:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opt_in_baked_stable_version_derives_rc_minor_channel() {
+        // Plain stable baked image (`0.29.0`) without opt-in resolves to None.
+        assert_eq!(resolve_rc_minor("0.29.0", false, None).unwrap(), None);
+
+        // Plain stable baked image (`0.29.0`) WITH opt-in (`COZY_RC_AUTOUPDATE=1` or `dev=true`)
+        // derives `0.29.0` instead of silently skipping `sync_cozy_on_boot`.
+        assert_eq!(
+            resolve_rc_minor("0.29.0", true, None).unwrap().as_deref(),
+            Some("0.29.0")
+        );
+        assert_eq!(
+            resolve_rc_minor("0.29.4", true, None).unwrap().as_deref(),
+            Some("0.29.0")
+        );
+
+        // Unparseable version under opt-in fails loudly with `rc_channel_unparseable`.
+        let err = resolve_rc_minor("dev-custom", true, None).unwrap_err();
+        assert_eq!(err.code, "rc_channel_unparseable");
+
+        // Explicit `COZY_RC_CHANNEL` takes precedence and is normalized/validated.
+        assert_eq!(
+            resolve_rc_minor("0.28.0", true, Some("rc/0.29.0"))
+                .unwrap()
+                .as_deref(),
+            Some("0.29.0")
+        );
+        let err = resolve_rc_minor("0.29.0", true, Some("../evil")).unwrap_err();
+        assert_eq!(err.code, "rc_channel_invalid");
+    }
+
+    #[test]
+    fn manual_engine_override_marker_protects_custom_hotswap() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        fs::create_dir_all(&engine_dir).unwrap();
+        let paths = Paths::new(&engine_dir, dir.path());
+        let store = crate::storage::open(&dir.path().join("store")).expect("open store");
+        let exec = crate::execution::Engine::open(&engine_dir, store)
+            .expect("open execution engine");
+        let updates = Updates::open(paths.clone(), exec, None, None).unwrap();
+
+        assert!(!updates.has_manual_engine_override());
+
+        let fake_launch = dir.path().join("usr/local/bin/cozy");
+        fs::create_dir_all(fake_launch.parent().unwrap()).unwrap();
+        fs::write(&fake_launch, b"fake-cozy").unwrap();
+
+        // Committing a staged manual `--engine <local-path>` activation (`manual_engine: true`)
+        // writes the `manual-engine-override` marker via `Updates::commit()`.
+        let pending_manual = serde_json::json!({
+            "status": {
+                "operation": "op-manual-engine",
+                "state": "starting",
+                "from": { "runtime": "", "tensorfs": "" },
+                "to": { "runtime": "", "tensorfs": "" }
+            },
+            "sdk_before": null,
+            "binary": fake_launch,
+            "dev": true,
+            "manual_engine": true
+        });
+        fs::write(
+            paths.update("pending.json"),
+            serde_json::to_vec(&pending_manual).unwrap(),
+        )
+        .unwrap();
+        updates.commit().expect("commit manual engine activation");
+        assert!(
+            updates.has_manual_engine_override(),
+            "commit_pending must persist manual-engine-override when manual_engine=true"
+        );
+
+        // Committing a non-manual release/RC activation (`manual_engine: false`) clears the override.
+        let pending_release = serde_json::json!({
+            "status": {
+                "operation": "op-release-engine",
+                "state": "starting",
+                "from": { "runtime": "", "tensorfs": "" },
+                "to": { "runtime": "", "tensorfs": "" }
+            },
+            "sdk_before": null,
+            "binary": fake_launch,
+            "dev": false,
+            "manual_engine": false
+        });
+        fs::write(
+            paths.update("pending.json"),
+            serde_json::to_vec(&pending_release).unwrap(),
+        )
+        .unwrap();
+        updates.commit().expect("commit release engine activation");
+        assert!(
+            !updates.has_manual_engine_override(),
+            "commit_pending must clear manual-engine-override when manual_engine=false"
+        );
+    }
+}

@@ -1,0 +1,715 @@
+name: strassen-rc-dev
+# Moving Strassen RC-dev release bundle for rented pods on rc/<x.y.z> branches.
+# Publishes Linux x86_64 binaries (`cozy-runtime`, `libvarena.so`, `cozy-llama`) and an attested
+# `strassen-rc-dev-manifest.json` (per-binary SHA-256 + immutable asset URLs) on the moving GitHub
+# prerelease `strassen-rc-dev` (--prerelease --latest=false).
+#
+# Incremental speed: whenever `crates/varena` or `crates/llm` didn't change, `libvarena.so` and
+# `cozy-llama` are reused directly from the prior `strassen-rc-dev` manifest (or seeded from the
+# latest immutable `strassen-v*` release), so routine `cozy-runtime` / `crates/strassen` /
+# `crates/models` updates only compile `cozy-runtime` (~6-7 min with warm rust-cache).
+#
+# By hand:
+#   gh workflow run strassen-rc-dev.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0
+#   gh workflow run strassen-rc-dev.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0 -f force_rebuild=true
+on:
+  push:
+    branches: ['rc/*']
+    paths:
+      - 'crates/strassen/**'
+      - 'crates/strassen-components/**'
+      - 'crates/strassen-media/**'
+      - 'crates/cozy-runtime/**'
+      - 'crates/models/**'
+      - 'crates/varena/**'
+      - 'crates/varena-client/**'
+      - 'crates/llm/**'
+      - 'crates/tensorfs/**'
+      - 'crates/tensorfs-cuda/**'
+      - 'crates/executor-api/**'
+      - 'crates/api/**'
+      - 'crates/platform/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/strassen-rc-dev.yaml'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Rebuild all binaries (cozy-runtime, libvarena.so, cozy-llama) even if unchanged"
+        type: boolean
+        default: false
+      sm_arches:
+        description: "Comma-separated Linux CUDA SM architectures for llama.cpp if rebuilt"
+        type: string
+        default: '80,86,89,90,100,120'
+
+concurrency:
+  group: strassen-rc-dev
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+  SHA: ${{ github.sha }}
+  BRANCH: ${{ github.ref_name }}
+  RELEASE_TAG: strassen-rc-dev
+  TARGET: x86_64-unknown-linux-gnu
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      runtime_action: ${{ steps.plan.outputs.runtime_action }}
+      varena_action: ${{ steps.plan.outputs.varena_action }}
+      llama_action: ${{ steps.plan.outputs.llama_action }}
+      needs_publish: ${{ steps.plan.outputs.needs_publish }}
+      sm_arches: ${{ steps.plan.outputs.sm_arches }}
+      sm_arches_slug: ${{ steps.plan.outputs.sm_arches_slug }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: plan
+        name: Determine incremental per-binary build vs reuse plan
+        env:
+          FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
+          INPUT_SM_ARCHES: ${{ inputs.sm_arches }}
+        run: |
+          set -euo pipefail
+          case "$BRANCH" in
+            rc/*) ;;
+            *) echo "::error::$BRANCH is not an rc/* branch"; exit 1 ;;
+          esac
+
+          arches="${INPUT_SM_ARCHES:-80,86,89,90,100,120}"
+          for sm in ${arches//,/ }; do
+            case "$sm" in
+              80|86|89|90|100|103|120|121) ;;
+              *) echo "::error::unsupported SM architecture '$sm'"; exit 1 ;;
+            esac
+          done
+          sm_arches_slug="${arches//,/-}"
+
+          # Download prior moving manifest (or .old during a concurrent swap) and list existing assets.
+          prev_manifest=""
+          held_assets=""
+          if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+            held_assets=$(gh release view "$RELEASE_TAG" -R "$REPO" --json assets --jq '.assets[].name' || true)
+            prev_manifest=$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json -O - 2>/dev/null \
+              || gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null \
+              || true)
+          fi
+
+          # Find the latest immutable strassen-v* release (if any) to seed unchanged sidecar binaries.
+          latest_v_tag=$(gh release list -R "$REPO" --limit 50 --json tagName --jq '[.[] | select(.tagName | startswith("strassen-v"))][0].tagName // ""' || true)
+          if [ -n "$latest_v_tag" ]; then
+            git fetch --no-tags --depth=1 origin "+refs/tags/$latest_v_tag:refs/tags/$latest_v_tag" 2>/dev/null || latest_v_tag=""
+          fi
+
+          closure() {
+            cargo metadata --no-deps --format-version 1 | python3 -c '
+          import json, os, sys
+          packages = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
+          seen, todo = set(), [sys.argv[1]]
+          while todo:
+              name = todo.pop()
+              if name not in seen and name in packages:
+                  seen.add(name)
+                  todo += [d["name"] for d in packages[name]["dependencies"] if d.get("path") and d["name"] in packages]
+          print(" ".join(sorted(os.path.relpath(os.path.dirname(packages[n]["manifest_path"])) for n in seen)))' "$1"
+          }
+
+          prev_commit() {
+            local bin="$1"
+            [ -n "$prev_manifest" ] || return 0
+            python3 -c '
+          import json, os, sys
+          try:
+              m = json.loads(sys.argv[1])
+          except Exception:
+              sys.exit(0)
+          entry = m.get("binaries", {}).get(sys.argv[2])
+          if not isinstance(entry, dict):
+              sys.exit(0)
+          url = entry.get("url", "")
+          asset = url.rsplit("/", 1)[-1]
+          held = set(sys.argv[3].splitlines())
+          if asset and asset in held and entry.get("commit"):
+              print(entry["commit"])
+          ' "$prev_manifest" "$bin" "$held_assets"
+          }
+
+          decide() {
+            local bin="$1"
+            local crate="$2"
+            local allow_seed="$3"
+            if [ "$FORCE_REBUILD" = "true" ]; then
+              echo "build"
+              return 0
+            fi
+            local paths
+            paths=$(closure "$crate")
+            local from
+            from=$(prev_commit "$bin")
+            if [ -n "$from" ] && git rev-parse -q --verify "$from^{commit}" >/dev/null 2>&1; then
+              # shellcheck disable=SC2086
+              if git diff --quiet "$from" HEAD -- $paths Cargo.lock Cargo.toml rust-toolchain.toml; then
+                echo "reuse-rc-dev"
+                return 0
+              fi
+            fi
+            if [ "$allow_seed" = "true" ] && [ -n "$latest_v_tag" ] && git rev-parse -q --verify "$latest_v_tag^{commit}" >/dev/null 2>&1; then
+              # Verify the seed release actually has the Linux x86_64 runtime archive and checksums.
+              local seed_assets
+              seed_assets=$(gh release view "$latest_v_tag" -R "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)
+              if grep -qxF "strassen-runtime-$TARGET.tar.gz" <<< "$seed_assets" \
+                && grep -qxF "STRASSEN-SHA256SUMS" <<< "$seed_assets"; then
+                # shellcheck disable=SC2086
+                if git diff --quiet "$latest_v_tag" HEAD -- $paths Cargo.lock Cargo.toml rust-toolchain.toml; then
+                  echo "seed-release:$latest_v_tag"
+                  return 0
+                fi
+              fi
+            fi
+            echo "build"
+          }
+
+          runtime_action=$(decide "cozy-runtime" "cozy-runtime" "false")
+          varena_action=$(decide "libvarena.so" "varena" "true")
+          llama_action=$(decide "cozy-llama" "cozy-llm" "true")
+
+          needs_publish="false"
+          if [ "$runtime_action" != "reuse-rc-dev" ] || [ "$varena_action" != "reuse-rc-dev" ] || [ "$llama_action" != "reuse-rc-dev" ]; then
+            needs_publish="true"
+          fi
+
+          {
+            echo "runtime_action=$runtime_action"
+            echo "varena_action=$varena_action"
+            echo "llama_action=$llama_action"
+            echo "needs_publish=$needs_publish"
+            echo "sm_arches=$arches"
+            echo "sm_arches_slug=$sm_arches_slug"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### strassen-rc-dev plan (\`$BRANCH\` @ \`${SHA:0:8}\`)"
+            echo ""
+            echo "| Binary | Action |"
+            echo "|---|---|"
+            echo "| \`cozy-runtime\` | \`$runtime_action\` |"
+            echo "| \`libvarena.so\` | \`$varena_action\` |"
+            echo "| \`cozy-llama\` | \`$llama_action\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-native:
+    name: build-native (linux-x86_64)
+    needs: [plan]
+    if: ${{ needs.plan.outputs.runtime_action == 'build' || needs.plan.outputs.varena_action == 'build' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain inside manylinux container
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install "$toolchain" --profile minimal
+            rustup default "$toolchain"
+          fi
+          rustc --version
+          cargo --version
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: strassen-native-x86_64-unknown-linux-gnu
+          save-if: ${{ startsWith(github.ref, 'refs/heads/rc/') }}
+
+      - name: Build changed native Linux CUDA binaries
+        shell: bash
+        env:
+          RUNTIME_ACTION: ${{ needs.plan.outputs.runtime_action }}
+          VARENA_ACTION: ${{ needs.plan.outputs.varena_action }}
+        run: |
+          set -euo pipefail
+          stage="dist/native"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+
+          if [ "$RUNTIME_ACTION" = "build" ]; then
+            cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features cuda
+            cp "target/$TARGET/release/cozy-runtime" "$stage/cozy-runtime"
+            chmod 0755 "$stage/cozy-runtime"
+          fi
+
+          if [ "$VARENA_ACTION" = "build" ]; then
+            cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda --crate-type cdylib
+            cp "target/$TARGET/release/libvarena.so" "$stage/libvarena.so"
+            chmod 0755 "$stage/libvarena.so"
+          fi
+
+          for bin in "$stage"/*; do
+            [ -f "$bin" ] || continue
+            echo "=== ldd $bin ==="
+            bin_ldd="$(LD_LIBRARY_PATH="$stage" ldd "$bin")"
+            printf '%s\n' "$bin_ldd"
+            if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch'; then
+              echo "::error::$bin unexpectedly links Python or PyTorch"
+              exit 1
+            fi
+            if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
+              echo "::error::$bin has unresolved dynamic libraries"
+              exit 1
+            fi
+            if printf '%s\n' "$bin_ldd" | grep -E 'libstd-[0-9a-f]+\.so'; then
+              echo "::error::$bin unexpectedly links dynamic Rust libstd"
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-rc-dev-native-${{ github.sha }}
+          path: dist/native/
+          if-no-files-found: error
+          retention-days: 3
+
+  build-llama:
+    name: build-llama (linux-x86_64)
+    needs: [plan]
+    if: ${{ needs.plan.outputs.llama_action == 'build' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install build prerequisites (zero Python)
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBIAN_FRONTEND=noninteractive apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build ccache git curl ca-certificates pkg-config patchelf
+          rm -rf /var/lib/apt/lists/*
+          git config --global --add safe.directory "$PWD"
+
+      - name: Install Rust toolchain inside CUDA container
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install "$toolchain" --profile minimal
+            rustup default "$toolchain"
+          fi
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: strassen-llama-linux-x86_64
+          save-if: ${{ startsWith(github.ref, 'refs/heads/rc/') }}
+
+      - name: Restore/save prebuilt patched llama.cpp CUDA libraries
+        id: llama-prebuilt-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            build-llama/build/bin
+            build-llama/llama.cpp/include
+            build-llama/llama.cpp/src
+            build-llama/llama.cpp/ggml/include
+            build-llama/llama.cpp/tools/mtmd
+          key: llama-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
+
+      - name: Restore ccache for llama.cpp CUDA compilation
+        if: ${{ steps.llama-prebuilt-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build-llama-ccache
+          key: llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
+            llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-
+
+      - name: Build cozy-llama (Linux CUDA)
+        shell: bash
+        env:
+          SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
+          LLAMA_PREBUILT_HIT: ${{ steps.llama-prebuilt-cache.outputs.cache-hit }}
+          CCACHE_DIR: ${{ github.workspace }}/build-llama-ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPRESS: '1'
+          CCACHE_SLOPPINESS: time_macros
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
+        run: |
+          set -euo pipefail
+          IFS=',' read -r -a sm_list <<< "$SM_ARCHES"
+          cuda_arch_list=()
+          last_idx=$(( ${#sm_list[@]} - 1 ))
+          for i in "${!sm_list[@]}"; do
+            sm="${sm_list[$i]}"
+            if [ "$i" -lt "$last_idx" ]; then
+              cuda_arch_list+=("${sm}-real")
+            else
+              cuda_arch_list+=("${sm}")
+            fi
+          done
+          CUDA_ARCHES="$(IFS=';'; echo "${cuda_arch_list[*]}")"
+
+          skip_if_built="0"
+          if [ "${LLAMA_PREBUILT_HIT:-}" = "true" ]; then
+            skip_if_built="1"
+          else
+            mkdir -p "$CCACHE_DIR"
+            ccache --zero-stats
+          fi
+
+          SOURCE_DATE_EPOCH=0 \
+          BUILD_TOOLS=0 \
+          GGML_CUDA_FA_ALL_QUANTS=OFF \
+          USE_CCACHE=1 \
+          SKIP_IF_BUILT="$skip_if_built" \
+          CMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHES" \
+          LLAMA_BUILD_ROOT="$PWD/build-llama" \
+          JOBS=4 \
+          bash ./crates/llm/scripts/build_llama_cuda.sh
+
+          LIB_DIR="$PWD/build-llama/build/bin"
+          if [ ! -e "$LIB_DIR/libllama.so" ]; then
+            found_lib="$(find "$PWD/build-llama/build" -maxdepth 3 -name 'libllama.so' -print -quit || true)"
+            [ -n "$found_lib" ] || { echo "::error::libllama.so not found"; exit 1; }
+            LIB_DIR="$(dirname "$found_lib")"
+          fi
+
+          cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda --crate-type cdylib
+
+          cuda_stub_dir="$(mktemp -d)"
+          trap 'rm -rf "$cuda_stub_dir"' EXIT
+          if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && [ ! -e /usr/lib/x86_64-linux-gnu/libcuda.so.1 ]; then
+            ln -s /usr/local/cuda/lib64/stubs/libcuda.so "$cuda_stub_dir/libcuda.so.1"
+          fi
+
+          LLAMA_SRC_DIR="$PWD/build-llama/llama.cpp" \
+          LLAMA_LIB_DIR="$LIB_DIR" \
+          VARENA_LIB_DIR="$PWD/target/$TARGET/release" \
+          cargo rustc --release --locked --target "$TARGET" \
+            -p cozy-llm --bin cozy-llama --features cuda,llama -- \
+            -C 'link-arg=-Wl,--disable-new-dtags' \
+            -C 'link-arg=-Wl,-rpath,$ORIGIN' \
+            -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen' \
+            -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib' \
+            -C "link-arg=-Wl,-rpath-link,$LIB_DIR" \
+            -C "link-arg=-Wl,-rpath-link,$cuda_stub_dir"
+
+          stage="dist/llama"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "target/$TARGET/release/cozy-llama" "$stage/cozy-llama"
+          chmod 0755 "$stage/cozy-llama"
+
+          verify_ld_path="$LIB_DIR:$PWD/target/$TARGET/release:/usr/local/cuda/lib64:$cuda_stub_dir"
+          ldd_out="$(LD_LIBRARY_PATH="$verify_ld_path" ldd "$stage/cozy-llama")"
+          printf '%s\n' "$ldd_out"
+          if printf '%s\n' "$ldd_out" | grep -F 'not found'; then
+            echo "::error::cozy-llama has unresolved dynamic libraries"
+            exit 1
+          fi
+
+      - name: Save ccache for llama.cpp CUDA compilation
+        if: ${{ always() && !cancelled() && steps.llama-prebuilt-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build-llama-ccache
+          key: llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-rc-dev-llama-${{ github.sha }}
+          path: dist/llama/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: publish (strassen-rc-dev)
+    needs: [plan, build-native, build-llama]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.needs_publish == 'true' && (needs.build-native.result == 'success' || needs.build-native.result == 'skipped') && (needs.build-llama.result == 'success' || needs.build-llama.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: ${{ needs.build-native.result == 'success' }}
+        with:
+          name: strassen-rc-dev-native-${{ github.sha }}
+          path: built
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: ${{ needs.build-llama.result == 'success' }}
+        with:
+          name: strassen-rc-dev-llama-${{ github.sha }}
+          path: built
+
+      - id: prepare
+        name: Assemble binaries and emit strassen-rc-dev-manifest.json
+        env:
+          RUNTIME_ACTION: ${{ needs.plan.outputs.runtime_action }}
+          VARENA_ACTION: ${{ needs.plan.outputs.varena_action }}
+          LLAMA_ACTION: ${{ needs.plan.outputs.llama_action }}
+        run: |
+          set -euo pipefail
+          mkdir -p built up seed_cache
+          sha8="${SHA:0:8}"
+          base_url="https://github.com/$REPO/releases/download/$RELEASE_TAG"
+
+          if ! gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" -R "$REPO" --target "$SHA" --prerelease --latest=false \
+              --title "Strassen RC-dev builds" \
+              --notes "Moving Strassen RC-dev binaries (cozy-runtime, libvarena.so, cozy-llama) for rented pods."
+          fi
+          gh api -X PATCH "repos/$REPO/git/refs/tags/$RELEASE_TAG" -f sha="$SHA" -F force=true >/dev/null
+
+          prev_manifest=$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json -O - 2>/dev/null \
+            || gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null \
+            || echo '{}')
+
+          seed_binary() {
+            local seed_tag="$1"
+            local bin_name="$2"
+            local archive="strassen-runtime-$TARGET.tar.gz"
+            local dir="seed_cache/$seed_tag"
+            if [ ! -d "$dir/extracted" ]; then
+              mkdir -p "$dir/extracted"
+              gh release download "$seed_tag" -R "$REPO" -p "$archive" -p STRASSEN-SHA256SUMS -D "$dir" --clobber
+              local expected
+              expected=$(awk -v f="$archive" '{ gsub(/^\*/, "", $2); if ($2 == f) print $1 }' "$dir/STRASSEN-SHA256SUMS" | head -1)
+              [ -n "$expected" ] || { echo "::error::$seed_tag STRASSEN-SHA256SUMS missing $archive"; exit 1; }
+              local actual
+              actual=$(sha256sum "$dir/$archive" | awk '{print $1}')
+              [ "$actual" = "$expected" ] || { echo "::error::$seed_tag $archive sha256 mismatch: $actual != $expected"; exit 1; }
+              tar -xzf "$dir/$archive" --strip-components=1 -C "$dir/extracted"
+            fi
+            [ -f "$dir/extracted/$bin_name" ] || { echo "::error::$seed_tag archive missing $bin_name"; exit 1; }
+            cp "$dir/extracted/$bin_name" "built/$bin_name"
+            chmod 0755 "built/$bin_name"
+          }
+
+          case "$VARENA_ACTION" in seed-release:*) seed_binary "${VARENA_ACTION#seed-release:}" "libvarena.so" ;; esac
+          case "$LLAMA_ACTION" in seed-release:*) seed_binary "${LLAMA_ACTION#seed-release:}" "cozy-llama" ;; esac
+
+          # Stage immutable commit-stamped asset names for every binary being uploaded this run.
+          stage_upload() {
+            local bin_name="$1"
+            local action="$2"
+            local asset_name="$3"
+            if [ "$action" != "reuse-rc-dev" ]; then
+              [ -f "built/$bin_name" ] || { echo "::error::missing built/$bin_name for action=$action"; exit 1; }
+              cp "built/$bin_name" "up/$asset_name"
+            fi
+          }
+
+          runtime_asset="cozy-runtime-${sha8}-linux-x86_64"
+          varena_asset="libvarena-${sha8}-linux-x86_64.so"
+          llama_asset="cozy-llama-${sha8}-linux-x86_64"
+
+          stage_upload "cozy-runtime" "$RUNTIME_ACTION" "$runtime_asset"
+          stage_upload "libvarena.so" "$VARENA_ACTION" "$varena_asset"
+          stage_upload "cozy-llama" "$LLAMA_ACTION" "$llama_asset"
+
+          # Upload new immutable binary assets BEFORE swapping the manifest so every URL resolves immediately.
+          shopt -s nullglob
+          new_files=(up/*)
+          if [ "${#new_files[@]}" -gt 0 ]; then
+            gh release upload "$RELEASE_TAG" -R "$REPO" --clobber "${new_files[@]}"
+          fi
+
+          # Emit strassen-rc-dev-manifest.json combining newly uploaded binaries and reused entries.
+          PREV_MANIFEST="$prev_manifest" \
+          RUNTIME_ASSET="$runtime_asset" \
+          VARENA_ASSET="$varena_asset" \
+          LLAMA_ASSET="$llama_asset" \
+          BASE_URL="$base_url" \
+          python3 - <<'PY' > strassen-rc-dev-manifest.json
+          import datetime, hashlib, json, os, pathlib, sys
+
+          prev = json.loads(os.environ.get("PREV_MANIFEST") or "{}")
+          prev_bins = prev.get("binaries", {}) if isinstance(prev, dict) else {}
+          base_url = os.environ["BASE_URL"]
+          sha = os.environ["SHA"]
+
+          specs = [
+              ("cozy-runtime", os.environ["RUNTIME_ACTION"], os.environ["RUNTIME_ASSET"], "executable"),
+              ("libvarena.so", os.environ["VARENA_ACTION"], os.environ["VARENA_ASSET"], "library"),
+              ("cozy-llama", os.environ["LLAMA_ACTION"], os.environ["LLAMA_ASSET"], "executable"),
+          ]
+
+          binaries = {}
+          for name, action, asset_name, kind in specs:
+              if action == "reuse-rc-dev":
+                  entry = prev_bins.get(name)
+                  if not isinstance(entry, dict) or not entry.get("sha256") or not entry.get("url"):
+                      sys.exit(f"missing prior strassen-rc-dev entry to reuse for {name}")
+                  binaries[name] = entry
+              else:
+                  p = pathlib.Path("up") / asset_name
+                  data = p.read_bytes()
+                  digest = hashlib.sha256(data).hexdigest()
+                  binaries[name] = {
+                      "sha256": digest,
+                      "url": f"{base_url}/{asset_name}",
+                      "size": len(data),
+                      "commit": sha,
+                      "kind": kind,
+                  }
+
+          manifest = {
+              "schema_version": 1,
+              "channel": os.environ["RELEASE_TAG"],
+              "rc_branch": os.environ["BRANCH"],
+              "commit": sha,
+              "target": os.environ["TARGET"],
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "binaries": binaries,
+          }
+          print(json.dumps(manifest, indent=2, sort_keys=True))
+          PY
+          cat strassen-rc-dev-manifest.json
+
+      - id: attest-manifest
+        name: Attest strassen-rc-dev-manifest.json
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: strassen-rc-dev-manifest.json
+
+      - name: Atomically swap manifest attestation and manifest JSON
+        env:
+          BUNDLE: ${{ steps.attest-manifest.outputs.bundle-path }}
+          KEEP_BUNDLES: 5
+          KEEP_PER_BINARY: 10
+        run: |
+          set -euo pipefail
+          [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ] || { echo "::error::missing attestation bundle"; exit 1; }
+
+          # Prepend the new Sigstore bundle to prior bundles (newest first, up to KEEP_BUNDLES)
+          # so any pod reading either the previous or new manifest during swap verifies cleanly.
+          prev_bundles=$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.sigstore.jsonl -O - 2>/dev/null \
+            || gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.sigstore.jsonl.old -O - 2>/dev/null \
+            || true)
+          {
+            jq -c . "$BUNDLE"
+            if [ -n "$prev_bundles" ]; then
+              printf '%s\n' "$prev_bundles"
+            fi
+          } | awk 'NF' | head -n "$KEEP_BUNDLES" > strassen-rc-dev-manifest.json.sigstore.jsonl
+
+          asset_id() { gh api "repos/$REPO/releases/tags/$RELEASE_TAG" --jq ".assets[] | select(.name == \"$1\") | .id"; }
+          rename_asset() { gh api -X PATCH "repos/$REPO/releases/assets/$1" -f name="$2" >/dev/null; }
+          atomic_swap() {
+            local file="$1"
+            local gone
+            gone=$(asset_id "$file.new"); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
+            cp "$file" "$file.new"
+            gh release upload "$RELEASE_TAG" -R "$REPO" "$file.new"
+            gone=$(asset_id "$file.old"); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
+            local last
+            last=$(asset_id "$file")
+            [ -z "$last" ] || rename_asset "$last" "$file.old"
+            rename_asset "$(asset_id "$file.new")" "$file" || {
+              [ -z "$last" ] || rename_asset "$last" "$file"
+              exit 1
+            }
+          }
+
+          # Swap attestation bundles FIRST (holds both old+new), then manifest JSON SECOND.
+          atomic_swap strassen-rc-dev-manifest.json.sigstore.jsonl
+          atomic_swap strassen-rc-dev-manifest.json
+
+          # Prune old binary assets while preserving everything referenced by current & .old manifests
+          # plus the newest KEEP_PER_BINARY assets per prefix.
+          cur_m=$(cat strassen-rc-dev-manifest.json)
+          old_m=$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null || echo '{}')
+          all_assets=$(gh release view "$RELEASE_TAG" -R "$REPO" --json assets)
+          CUR_M="$cur_m" OLD_M="$old_m" ALL_ASSETS="$all_assets" KEEP="$KEEP_PER_BINARY" python3 - <<'PY' | while read -r stale; do
+          import json, os
+          keep_n = int(os.environ["KEEP"])
+          pinned = {
+              "strassen-rc-dev-manifest.json",
+              "strassen-rc-dev-manifest.json.old",
+              "strassen-rc-dev-manifest.json.new",
+              "strassen-rc-dev-manifest.json.sigstore.jsonl",
+              "strassen-rc-dev-manifest.json.sigstore.jsonl.old",
+              "strassen-rc-dev-manifest.json.sigstore.jsonl.new",
+          }
+          for raw in (os.environ["CUR_M"], os.environ["OLD_M"]):
+              try:
+                  m = json.loads(raw)
+              except Exception:
+                  continue
+              for entry in (m.get("binaries") or {}).values():
+                  if isinstance(entry, dict) and entry.get("url"):
+                      pinned.add(entry["url"].rsplit("/", 1)[-1])
+
+          assets = json.loads(os.environ["ALL_ASSETS"]).get("assets", [])
+          assets.sort(key=lambda a: a.get("createdAt", ""), reverse=True)
+          counts = {}
+          for a in assets:
+              name = a["name"]
+              if name in pinned:
+                  continue
+              prefix = name.split("-", 2)[0]
+              if name.startswith("cozy-runtime-"):
+                  prefix = "cozy-runtime"
+              elif name.startswith("cozy-llama-"):
+                  prefix = "cozy-llama"
+              elif name.startswith("libvarena-"):
+                  prefix = "libvarena"
+              counts[prefix] = counts.get(prefix, 0) + 1
+              if counts[prefix] > keep_n:
+                  print(name)
+          PY
+            [ -n "$stale" ] || continue
+            gh release delete-asset "$RELEASE_TAG" "$stale" -R "$REPO" -y || true
+          done
+
+          gh release edit "$RELEASE_TAG" -R "$REPO" \
+            --notes "Moving Strassen RC-dev builds for $BRANCH at $SHA (cozy-runtime: ${{ needs.plan.outputs.runtime_action }}, libvarena.so: ${{ needs.plan.outputs.varena_action }}, cozy-llama: ${{ needs.plan.outputs.llama_action }})."
+          echo "Published $RELEASE_TAG for $BRANCH @ ${SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"

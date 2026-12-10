@@ -202,7 +202,7 @@ struct Queued {
 
 /// One Strassen file backed up before an atomic swap, so rollback can restore or remove it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct StrassenBackup {
+pub(super) struct StrassenBackup {
     target: PathBuf,
     /// Backup path beside `target` (`.<name>-previous`) when `target` existed before;
     /// `None` when `target` was newly created (rollback deletes `target`).
@@ -229,6 +229,10 @@ struct Pending {
     /// The activated binary arrived by a dev update.
     #[serde(default)]
     dev: bool,
+    /// The activated binary arrived via an explicit staged `--engine` update (protects manual
+    /// developer hot-swaps from being overwritten by RC-dev boot auto-updates).
+    #[serde(default)]
+    manual_engine: bool,
     /// Strassen files swapped alongside a restarting update, restored on engine rollback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     strassen: Option<StrassenPending>,
@@ -298,7 +302,7 @@ impl Paths {
     pub(crate) fn update(&self, name: &str) -> PathBuf {
         self.engine.join("update").join(name)
     }
-    fn strassen_bin_dir(&self) -> Option<PathBuf> {
+    pub(super) fn strassen_bin_dir(&self) -> Option<PathBuf> {
         if let Some(dir) = &self.strassen_bin {
             return Some(dir.clone());
         }
@@ -306,7 +310,7 @@ impl Paths {
             .and_then(|l| l.path.parent().map(Path::to_path_buf))
             .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
     }
-    fn strassen_lib_dir(&self) -> Option<PathBuf> {
+    pub(super) fn strassen_lib_dir(&self) -> Option<PathBuf> {
         if let Some(dir) = &self.strassen_lib {
             return Some(dir.clone());
         }
@@ -314,13 +318,17 @@ impl Paths {
         #[cfg(unix)]
         {
             let split = bin_dir.join("../lib/cozy/strassen");
-            if split.is_dir() {
+            let flat = bin_dir.join("../lib");
+            if split.is_dir() && (split.join("libvarena.so").is_file() || !flat.join("libvarena.so").is_file()) {
                 return Some(fs::canonicalize(&split).unwrap_or(split));
+            }
+            if flat.join("libvarena.so").is_file() || (!split.is_dir() && flat.is_dir()) {
+                return Some(fs::canonicalize(&flat).unwrap_or(flat));
             }
         }
         Some(bin_dir)
     }
-    fn strassen_target(&self, name: &str, kind: platform::release::StrassenFileKind) -> io::Result<PathBuf> {
+    pub(super) fn strassen_target(&self, name: &str, kind: platform::release::StrassenFileKind) -> io::Result<PathBuf> {
         use platform::release::StrassenFileKind;
         if platform::release::is_strassen_sidecar_name(name) || name.contains(['/', '\\', '\0']) || name.contains("..") {
             return Err(io::Error::other(Coded {
@@ -511,6 +519,7 @@ pub(crate) fn service_error(paths: &Paths) -> Option<String> {
 
 const SERVICE_ERROR: &str = "service-error";
 const STRASSEN_SHA256: &str = "strassen-sha256";
+const MANUAL_ENGINE_OVERRIDE: &str = "manual-engine-override";
 
 /// The activation's status as last written (its later steps), else as it was when pending.
 /// A missing status has its pending fallback; an unreadable status must not commit by accident.
@@ -663,6 +672,87 @@ impl Updates {
         Ok(())
     }
 
+    /// Whether a manual `--strassen` hot-swap marker is persisted (protects developer hot-swaps
+    /// from being clobbered by RC-dev boot auto-updates).
+    pub(crate) fn has_manual_strassen_override(&self) -> bool {
+        self.paths.update(STRASSEN_SHA256).is_file()
+    }
+
+    /// Whether a manual staged `--engine` hot-swap marker is persisted (protects developer
+    /// hot-swaps from being downgraded by RC-dev boot auto-updates on restart).
+    pub(crate) fn has_manual_engine_override(&self) -> bool {
+        self.paths.update(MANUAL_ENGINE_OVERRIDE).is_file()
+    }
+
+    /// Clears the in-memory cached Strassen digest so the next status frame re-hashes disk.
+    pub(crate) fn invalidate_strassen_sha256(&self) {
+        *self.strassen_sha256.lock().unwrap() = None;
+    }
+
+    /// Whether an update activation (`pending.json`) is currently awaiting readiness commit.
+    pub(crate) fn has_pending_activation(&self) -> bool {
+        self.paths.update("pending.json").is_file()
+    }
+
+    /// Whether `operation` already ran and ended in `rolled_back` or `failed` (prevents boot
+    /// auto-update retry loops on a broken candidate binary).
+    pub(crate) fn rc_boot_attempted_failed(&self, operation: &str) -> bool {
+        let is_bad = |s: &Status| {
+            s.operation == operation && matches!(s.state.as_str(), "rolled_back" | "failed")
+        };
+        if self.status.lock().unwrap().as_ref().is_some_and(is_bad) {
+            return true;
+        }
+        self.ended.lock().unwrap().iter().any(is_bad)
+    }
+
+    /// Stages a rollback-protected `cozy` binary swap during pod boot (`pending.json` +
+    /// `status.json` in state `"starting"`, `.cozy-previous` backup, atomic replace at `launch`).
+    /// On failure, removes `pending.json` and leaves the running binary untouched.
+    pub(crate) fn begin_boot_cozy_swap(
+        &self,
+        operation: &str,
+        launch: &Path,
+        staged: &Path,
+        to_version: &str,
+    ) -> io::Result<()> {
+        if !swapped() {
+            super::binary::keep(launch, !self.dev())?;
+        }
+        let mut from = this_binary(Pair::default());
+        from.strassen_sha256 = self.strassen_sha256();
+        let mut to = from.clone();
+        to.cozy = to_version.to_owned();
+        let mut status = Status {
+            operation: operation.to_owned(),
+            from,
+            to,
+            ..Status::default()
+        };
+        status.enter("starting");
+        let pending = Pending {
+            status: status.clone(),
+            sdk_before: previous_link(&self.paths.current_sdk_link())?,
+            binary: Some(launch.to_path_buf()),
+            dev: false,
+            manual_engine: false,
+            strassen: None,
+        };
+        let previous_status = self.status.lock().unwrap().take();
+        self.end(previous_status);
+        self.record("pending.json", &pending)?;
+        if let Err(error) = (|| -> io::Result<()> {
+            super::binary::swap(launch, staged)?;
+            self.record("status.json", &status)?;
+            *self.status.lock().unwrap() = Some(status);
+            Ok(())
+        })() {
+            let _ = rollback_pending(&self.paths, &format!("rc boot binary swap failed: {error}"));
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn restart(&self, code: i32, exit: fn(i32)) {
         if let Some(hook) = self.on_restart.get() {
             hook(code);
@@ -709,6 +799,10 @@ impl Updates {
                         }
                     }
                 }
+            }
+            match pending.manual_engine {
+                true => write_marker(&self.paths, MANUAL_ENGINE_OVERRIDE, VERSION)?,
+                false => remove_marker(&self.paths, MANUAL_ENGINE_OVERRIDE)?,
             }
         }
         self.commit_status(status)
@@ -1124,6 +1218,7 @@ impl Updates {
             sdk_before: previous_link(&self.paths.current_sdk_link())?,
             binary: binary.as_ref().map(|b| b.launch.clone()),
             dev: binary.as_ref().is_some_and(|b| b.dev),
+            manual_engine: binary.as_ref().is_some_and(|b| b.dev),
             strassen: strassen_backups.clone(),
         };
         let publication = (|| {
@@ -1489,12 +1584,12 @@ impl Updates {
     }
 }
 
-struct StrassenSwapItem {
-    name: String,
-    kind: platform::release::StrassenFileKind,
-    staged: PathBuf,
-    symlink_target: Option<String>,
-    target: PathBuf,
+pub(super) struct StrassenSwapItem {
+    pub(super) name: String,
+    pub(super) kind: platform::release::StrassenFileKind,
+    pub(super) staged: PathBuf,
+    pub(super) symlink_target: Option<String>,
+    pub(super) target: PathBuf,
 }
 
 struct PreparedStrassen {
@@ -1512,7 +1607,7 @@ fn is_strassen_stage_file(file: &str) -> bool {
 }
 
 /// Keeps `.<name>-previous` backups beside each existing destination before any file is swapped.
-fn backup_strassen_targets(items: &[StrassenSwapItem]) -> io::Result<Vec<StrassenBackup>> {
+pub(super) fn backup_strassen_targets(items: &[StrassenSwapItem]) -> io::Result<Vec<StrassenBackup>> {
     let mut backups = Vec::with_capacity(items.len());
     for item in items {
         let Some(parent) = item.target.parent() else {
@@ -1552,7 +1647,7 @@ fn backup_strassen_targets(items: &[StrassenSwapItem]) -> io::Result<Vec<Strasse
 
 /// Atomically swaps every prepared Strassen item in order using `platform::durable::replace_program`
 /// (and atomic temp-symlink rename for symlinks). Rolls back all already-swapped files on error.
-fn swap_strassen_items(items: &[StrassenSwapItem], backups: &[StrassenBackup]) -> io::Result<()> {
+pub(super) fn swap_strassen_items(items: &[StrassenSwapItem], backups: &[StrassenBackup]) -> io::Result<()> {
     for (idx, item) in items.iter().enumerate() {
         let swapped = (|| -> io::Result<()> {
             if let Some(link_target) = &item.symlink_target {
@@ -2083,6 +2178,7 @@ mod tests {
             sdk_before: None,
             binary: None,
             dev: false,
+            manual_engine: false,
             strassen: Some(StrassenPending {
                 backups: vec![StrassenBackup {
                     target: target_existing.clone(),

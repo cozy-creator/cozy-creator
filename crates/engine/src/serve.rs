@@ -228,6 +228,10 @@ fn run_machine(
         Some(lifecycle.clone()),
         Some(machine.clone()),
     )?;
+    if rental {
+        boot.at("rc-autoupdate");
+        crate::machine::rc_autoupdate::sync_on_boot(&paths, &updates, runtime.handle(), rental, dev);
+    }
     let (readiness, committing) = (identity.readiness.clone(), updates.clone());
     std::thread::Builder::new()
         .name("readiness-report".into())
