@@ -348,3 +348,24 @@ test("P2: pause() cleans up its abort listener after normal completion", async (
   assert.equal(added, 1)
   assert.equal(removed, 1)
 })
+
+// Machine pill strip deterministic ordering across SSE/boot arrival permutations
+test("byRelation keeps deterministic alphabetical order regardless of SSE/boot arrival order", async () => {
+  const { byRelation } = await loadTs("panels/machines/activity.ts")
+  const mk = (name, kind = "rental", state = "booting") => ({ name, kind, state, status: { runs: [], activity: [] } })
+
+  assert.deepEqual(
+    [mk("ristarte"), mk("local", "local", "ready"), mk("ramiris")].sort(byRelation("proj-1", [])).map((m) => m.name),
+    ["local", "ramiris", "ristarte"],
+  )
+  assert.deepEqual(
+    [mk("ramiris"), mk("ristarte"), mk("local", "local", "ready")].sort(byRelation("proj-1", [])).map((m) => m.name),
+    ["local", "ramiris", "ristarte"],
+  )
+  assert.deepEqual(
+    [mk("zephyr"), mk("ristarte"), mk("ramiris"), mk("alpha"), mk("local", "local", "ready")]
+      .sort(byRelation("proj-1", ["ristarte", "alpha"]))
+      .map((m) => m.name),
+    ["local", "alpha", "ristarte", "ramiris", "zephyr"],
+  )
+})

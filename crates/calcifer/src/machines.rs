@@ -396,6 +396,7 @@ impl Machines {
         }
         let (hubs, unanswered, signed_out) = self.hubs.listing();
         machines.extend(self.orders()?);
+        machines.sort_by(|a, b| (a.kind != MachineKind::Local).cmp(&(b.kind != MachineKind::Local)).then_with(|| a.name.cmp(&b.name)));
         let live = machines.iter().filter(|m| m.state != MachineState::Ended);
         let rentals = wire::LiveRentals::of(live.filter_map(|m| m.rental.as_ref()));
         Ok(MachineList {

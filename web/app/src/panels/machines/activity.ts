@@ -138,10 +138,10 @@ export function forProject(machine: Machine, project: string | null, chosen: str
 }
 
 /** The machines in Paul's order (11-17): `local`, then those working for the open project, then every other one of the account (other
- *  projects' runs, other computers', idle), each group as listed. */
+ *  projects' runs, other computers', idle), with a deterministic name tie-breaker so machines never swap spots while booting or on SSE updates. */
 export function byRelation(project: string | null, chosen: string[]) {
   const rank = (machine: Machine) => (machine.kind === "local" ? 0 : forProject(machine, project, chosen) ? 1 : 2)
-  return (a: Machine, b: Machine) => rank(a) - rank(b)
+  return (a: Machine, b: Machine) => rank(a) - rank(b) || a.name.localeCompare(b.name)
 }
 
 /** Another computer's run by what it runs (cl-1193): its function, or that it's an encrypted project's, which says nothing more. */
