@@ -206,6 +206,11 @@ impl AnimaPipeline {
         self
     }
 
+    /// Hot-swap the active runtime [`LoraSet`] in-place without reloading base DiT/VAE weights.
+    pub fn set_loras(&mut self, loras: Arc<LoraSet>) {
+        self.loras = loras;
+    }
+
     pub fn with_graphs_enabled(mut self, enabled: bool) -> Self {
         self.graphs_enabled = enabled;
         self

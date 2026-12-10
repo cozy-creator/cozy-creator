@@ -16,11 +16,14 @@
 //! (`Command::Release`), demoting residency to host RAM (`Command::Map(Level::Ram)`), or dropping
 //! `LoadedConstruction` clears the slot deterministically with zero `unsafe` code.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
+
+pub use tensorfs::store::component_weights_fingerprint;
 
 static NEXT_WARM_USE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -78,7 +81,242 @@ pub fn local_file_fingerprint(path: &Path) -> String {
     }
 }
 
-/// Canonical fingerprint of one active adapter / LoRA entry in [`WarmRunnerKey`].
+/// Canonicalize an `f64` scalar into deterministic IEEE-754 bits (`-0.0` == `+0.0`, NaNs collapsed).
+#[inline]
+pub fn canonical_f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0.0_f64.to_bits()
+    } else if value.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// Compute a deterministic SHA-256 fingerprint over all structural and numerical scalar fields of
+/// a [`strassen_components::vae::VaeConfig`] (`scaling_factor`, `shift_factor`, `batch_norm_eps`,
+/// `norm_num_groups`, `norm_eps`, `patch_size`, channel widths, variant, and conv/BN flags) so
+/// shared VAE cache entries never alias checkpoints with identical weights but differing configs.
+pub fn vae_config_fingerprint(cfg: &strassen_components::vae::VaeConfig) -> String {
+    let mut h = tensorfs::sha256::Sha256::new();
+    h.update(b"cozy-vae-config-v1\0");
+    let variant_tag: u8 = match cfg.variant {
+        strassen_components::vae::VaeVariant::Sdxl => 1,
+        strassen_components::vae::VaeVariant::Flux2 => 2,
+    };
+    h.update(&[variant_tag]);
+    h.update(&cfg.in_channels.to_le_bytes());
+    h.update(&cfg.latent_channels.to_le_bytes());
+    h.update(&cfg.out_channels.to_le_bytes());
+    h.update(&(cfg.block_out_channels.len() as u64).to_le_bytes());
+    for &c in &cfg.block_out_channels {
+        h.update(&c.to_le_bytes());
+    }
+    match &cfg.decoder_block_out_channels {
+        Some(ch) => {
+            h.update(&[1u8]);
+            h.update(&(ch.len() as u64).to_le_bytes());
+            for &c in ch {
+                h.update(&c.to_le_bytes());
+            }
+        }
+        None => h.update(&[0u8]),
+    }
+    h.update(&(cfg.layers_per_block as u64).to_le_bytes());
+    h.update(&(cfg.norm_num_groups as u64).to_le_bytes());
+    h.update(&canonical_f32_bits(cfg.norm_eps).to_le_bytes());
+    h.update(&canonical_f64_bits(cfg.scaling_factor).to_le_bytes());
+    h.update(&canonical_f64_bits(cfg.shift_factor).to_le_bytes());
+    h.update(&[
+        u8::from(cfg.has_quant_conv),
+        u8::from(cfg.has_post_quant_conv),
+        u8::from(cfg.has_batch_norm),
+    ]);
+    h.update(&canonical_f32_bits(cfg.batch_norm_eps).to_le_bytes());
+    h.update(&(cfg.patch_size as u64).to_le_bytes());
+    tensorfs::sha256::hex(&h.finish())
+}
+
+/// Resolve a deterministic weight-only identity for `component` in `checkpoint` via
+/// [`component_weights_fingerprint`], falling back to `checkpoint.id().sha256` if the named
+/// component is absent or has no weight tensors.
+pub fn component_weights_fingerprint_or_sha(
+    checkpoint: &tensorfs::store::Checkpoint,
+    component: &str,
+) -> String {
+    component_weights_fingerprint(checkpoint, component)
+        .unwrap_or_else(|_| checkpoint.id().sha256.clone())
+}
+
+/// Key identifying a resident shared component (such as `Flux2Vae` across `flux-2`, `fibo-2`,
+/// and `flux-3-klein`) by `(device, weights_fingerprint, config_fingerprint)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SharedVaeKey {
+    pub device: i32,
+    pub weights_fingerprint: String,
+    pub config_fingerprint: String,
+}
+
+impl SharedVaeKey {
+    pub fn new(
+        device: i32,
+        weights_fingerprint: impl Into<String>,
+        config_fingerprint: impl Into<String>,
+    ) -> Self {
+        Self {
+            device,
+            weights_fingerprint: weights_fingerprint.into(),
+            config_fingerprint: config_fingerprint.into(),
+        }
+    }
+
+    /// Derive the exact `(device, weights_fingerprint, vae_config_fingerprint)` key for a
+    /// checkpoint's `"vae"` component (falling back cleanly to the checkpoint SHA when the
+    /// component or config cannot be parsed).
+    pub fn from_flux2_vae_checkpoint(
+        device: i32,
+        checkpoint: &tensorfs::store::Checkpoint,
+    ) -> Self {
+        let weights_fp = component_weights_fingerprint_or_sha(checkpoint, "vae");
+        let config_fp = checkpoint
+            .component("vae")
+            .ok()
+            .and_then(|comp| strassen_components::vae::VaeConfig::from_component(comp).ok())
+            .map(|cfg| vae_config_fingerprint(&cfg))
+            .unwrap_or_else(|| checkpoint.id().sha256.clone());
+        Self::new(device, weights_fp, config_fp)
+    }
+
+    /// Combined `weights_fingerprint:config_fingerprint` tag for [`WarmRunnerKey::vae_sha256`].
+    pub fn warm_key_tag(&self) -> String {
+        format!("{}:{}", self.weights_fingerprint, self.config_fingerprint)
+    }
+}
+
+/// Thread-safe, zero-`unsafe` shared component cache keyed by [`SharedVaeKey`]
+/// (`(device, component_weights_fingerprint)`).
+///
+/// Initialization closures run *outside* the mutex lock so multi-hundred-MiB GPU uploads never
+/// hold the cache lock, and [`Self::clear`] drops cached entries outside the lock before
+/// returning distinct GPU device ordinals for `varena::reclaim_idle`.
+pub struct SharedComponentCache<V> {
+    inner: Mutex<HashMap<SharedVaeKey, V>>,
+}
+
+impl<V> Default for SharedComponentCache<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> SharedComponentCache<V> {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn contains(&self, key: &SharedVaeKey) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
+
+    pub fn get(&self, key: &SharedVaeKey) -> Option<V>
+    where
+        V: Clone,
+    {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    /// Fetch the cached entry for `key`, or build it via `init()` outside the lock and insert it.
+    /// Returns `(value, cache_hit)`.
+    pub fn get_or_try_insert_with<E>(
+        &self,
+        key: SharedVaeKey,
+        init: impl FnOnce() -> std::result::Result<V, E>,
+    ) -> std::result::Result<(V, bool), E>
+    where
+        V: Clone,
+    {
+        if let Some(existing) = self.get(&key) {
+            return Ok((existing, true));
+        }
+        let built = init()?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            return Ok((existing.clone(), true));
+        }
+        guard.insert(key, built.clone());
+        Ok((built, false))
+    }
+
+    /// Run `f` on every currently cached entry (e.g. to release non-`varena` GPU scratch slabs
+    /// during `Map(Level::Ram)`), returning the distinct GPU device ordinals visited.
+    pub fn visit_all(&self, mut f: impl FnMut(&V)) -> Vec<i32> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut devices = Vec::new();
+        for (k, v) in guard.iter() {
+            f(v);
+            if !devices.contains(&k.device) {
+                devices.push(k.device);
+            }
+        }
+        devices
+    }
+
+    /// Evict and drop all cached entries outside the mutex lock, returning distinct GPU device
+    /// ordinals that held entries.
+    pub fn clear(&self) -> Vec<i32> {
+        let evicted = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let mut devices = Vec::new();
+        for k in evicted.keys() {
+            if !devices.contains(&k.device) {
+                devices.push(k.device);
+            }
+        }
+        drop(evicted);
+        devices
+    }
+}
+
+/// Resident shared `Flux2Vae` entry paired with its owning `Engine` (shared across `flux-2`,
+/// `fibo-2`, and `flux-3-klein` when their `"vae"` weight-tensor fingerprints match).
+///
+/// Field declaration order is safety-critical: `vae` drops BEFORE `engine`.
+#[cfg(feature = "cuda")]
+#[derive(Clone)]
+pub(crate) struct SharedFlux2VaeEntry {
+    pub(crate) vae: std::sync::Arc<flux_2::Flux2Vae>,
+    pub(crate) engine: std::sync::Arc<strassen::engine::Engine>,
+}
+
+/// Process-wide shared `Flux2Vae` cache keyed by `(device, vae_weights_fingerprint)`.
+#[cfg(feature = "cuda")]
+pub(crate) type SharedFlux2VaeCache = SharedComponentCache<SharedFlux2VaeEntry>;
+
+/// Canonical fingerprint of one active adapter / LoRA entry (used to track hot-swapped runtime
+/// `LoraSet` state on immutable-base warm runners, and in [`WarmRunnerKey::baked_adapters`] ONLY
+/// for runners that mutate base weights at construction time).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WarmAdapterKey {
     pub name: String,
@@ -107,6 +345,15 @@ impl WarmAdapterKey {
 }
 
 /// Exact cache key governing reuse of a warm GPU runner on `LoadedConstruction`.
+///
+/// Owner decision (2026-12-10, #4296): runtime-applied LoRAs (`LoraSet`) are intentionally
+/// **excluded** from `WarmRunnerKey` for all immutable-base pipelines (`flux-2`, `fibo-2`,
+/// `krea-2`, `flux-3-klein`, `qwen-image-2`, `moss-image`, `minimax-h3`, `minimax-h3-image`,
+/// `p-h3-image`, `ltx-2.5`, `anima`, etc.) so toggling/swapping LoRAs or changing strengths
+/// hits the resident base runner in VRAM and swaps ONLY `Arc<LoraSet>` (`<50 ms`).
+///
+/// [`Self::baked_adapters`] is reserved strictly for pipelines whose base weights are mutated
+/// in-place at construction time (e.g. non-reversible construction-time DoRA/LoKr bakes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarmRunnerKey {
     pub family: ModelFamily,
@@ -115,7 +362,7 @@ pub struct WarmRunnerKey {
     pub primary_sha256: String,
     pub vae_sha256: String,
     pub companion_digests: Vec<(String, String)>,
-    pub adapters: Vec<WarmAdapterKey>,
+    pub baked_adapters: Vec<WarmAdapterKey>,
     pub quant_policy: QuantPolicy,
     pub extra_flags: Vec<(String, String)>,
 }
@@ -136,7 +383,7 @@ impl WarmRunnerKey {
             primary_sha256: primary_sha256.into(),
             vae_sha256: vae_sha256.into(),
             companion_digests: Vec::new(),
-            adapters: Vec::new(),
+            baked_adapters: Vec::new(),
             quant_policy,
             extra_flags: Vec::new(),
         }
@@ -149,15 +396,21 @@ impl WarmRunnerKey {
         self
     }
 
-    /// Append an active adapter / LoRA entry in application order.
-    pub fn with_adapter(mut self, adapter: WarmAdapterKey) -> Self {
-        self.adapters.push(adapter);
+    /// Append a construction-time **baked** adapter entry in application order.
+    ///
+    /// Immutable-base pipelines that apply LoRAs via runtime `LoraSet` MUST NOT call this so
+    /// LoRA swaps hit the resident base runner instead of triggering a 10–30 GB weight reload.
+    pub fn with_baked_adapter(mut self, adapter: WarmAdapterKey) -> Self {
+        self.baked_adapters.push(adapter);
         self
     }
 
-    /// Append multiple active adapter / LoRA entries in application order.
-    pub fn with_adapters(mut self, adapters: impl IntoIterator<Item = WarmAdapterKey>) -> Self {
-        self.adapters.extend(adapters);
+    /// Append multiple construction-time **baked** adapter entries in application order.
+    pub fn with_baked_adapters(
+        mut self,
+        adapters: impl IntoIterator<Item = WarmAdapterKey>,
+    ) -> Self {
+        self.baked_adapters.extend(adapters);
         self
     }
 
@@ -402,13 +655,13 @@ mod tests {
             "sha-vae-a",
             QuantPolicy::auto(),
         )
-        .with_adapter(WarmAdapterKey::new(
-            "turbo_lora",
+        .with_baked_adapter(WarmAdapterKey::new(
+            "dora_baked",
             "sha-adapter-a",
-            "fun_acc_pdd",
+            "dora",
             1.0,
         ))
-        .with_flag("turbo", "true")
+        .with_flag("variant", "base")
     }
 
     #[test]
@@ -436,8 +689,8 @@ mod tests {
         diff_vae.vae_sha256 = "sha-vae-b".into();
         assert_ne!(k, diff_vae);
 
-        // 5. Turbo flag flip invalidates.
-        let diff_turbo = WarmRunnerKey::new(
+        // 5. Execution flag change invalidates.
+        let diff_flag = WarmRunnerKey::new(
             ModelFamily::QwenImage2,
             0,
             24 * 1024 * 1024 * 1024,
@@ -445,16 +698,16 @@ mod tests {
             "sha-vae-a",
             QuantPolicy::auto(),
         )
-        .with_adapter(WarmAdapterKey::new(
-            "turbo_lora",
+        .with_baked_adapter(WarmAdapterKey::new(
+            "dora_baked",
             "sha-adapter-a",
-            "fun_acc_pdd",
+            "dora",
             1.0,
         ))
-        .with_flag("turbo", "false");
-        assert_ne!(k, diff_turbo);
+        .with_flag("variant", "alt");
+        assert_ne!(k, diff_flag);
 
-        // 6. Adapter / LoRA strength tweak invalidates.
+        // 6. Baked adapter strength tweak invalidates.
         let diff_strength = WarmRunnerKey::new(
             ModelFamily::QwenImage2,
             0,
@@ -463,16 +716,16 @@ mod tests {
             "sha-vae-a",
             QuantPolicy::auto(),
         )
-        .with_adapter(WarmAdapterKey::new(
-            "turbo_lora",
+        .with_baked_adapter(WarmAdapterKey::new(
+            "dora_baked",
             "sha-adapter-a",
-            "fun_acc_pdd",
+            "dora",
             0.75,
         ))
-        .with_flag("turbo", "true");
+        .with_flag("variant", "base");
         assert_ne!(k, diff_strength);
 
-        // 7. Adapter SHA change invalidates.
+        // 7. Baked adapter SHA change invalidates.
         let diff_adapter_sha = WarmRunnerKey::new(
             ModelFamily::QwenImage2,
             0,
@@ -481,13 +734,13 @@ mod tests {
             "sha-vae-a",
             QuantPolicy::auto(),
         )
-        .with_adapter(WarmAdapterKey::new(
-            "turbo_lora",
+        .with_baked_adapter(WarmAdapterKey::new(
+            "dora_baked",
             "sha-adapter-b",
-            "fun_acc_pdd",
+            "dora",
             1.0,
         ))
-        .with_flag("turbo", "true");
+        .with_flag("variant", "base");
         assert_ne!(k, diff_adapter_sha);
 
         // 8. QuantPolicy change (preference or layer override) invalidates.
@@ -595,17 +848,22 @@ mod tests {
         use tensorfs::format::{ClassRef, Component, Config, Header, Metadata};
         use tensorfs::store::Store;
 
+        use crate::anima_app::{AnimaLoraSource, anima_adapter_keys, build_anima_warm_key};
         use crate::birefnet_app::build_birefnet_warm_key;
-        use crate::flux2_app::{Flux2LoraSlot, build_flux2_warm_key};
+        use crate::fibo2_app::{build_fibo2_warm_key, fibo2_adapter_keys};
+        use crate::flux2_app::{Flux2LoraSlot, build_flux2_warm_key, flux2_adapter_keys};
         use crate::flux3_klein_app::build_flux3_klein_warm_key;
         use crate::krea2_app::build_krea2_warm_key;
         use crate::ltx25_app::build_ltx25_warm_key;
-        use crate::minimax_h3_app::{H3LoraRequest, MinimaxH3Request, build_minimax_h3_warm_key};
+        use crate::minimax_h3_app::{
+            H3LoraRequest, MinimaxH3Request, build_minimax_h3_warm_key, minimax_h3_adapter_keys,
+        };
         use crate::minimax_h3_image_app::build_minimax_h3_image_warm_key;
         use crate::moss_image_app::build_moss_image_warm_key;
         use crate::p_h3_image_app::build_p_h3_image_warm_key;
         use crate::qwen_image_2_app::{
             QwenImage2AdapterKind, QwenImage2AdapterSlot, build_qwen_image_2_warm_key,
+            qwen_image_2_adapter_keys,
         };
         use crate::relayvsr_app::build_relayvsr_warm_key;
         use crate::sdxl_app::build_sdxl_warm_key;
@@ -630,7 +888,9 @@ mod tests {
         let ck_a = make_dummy_ck("adapter-a");
         let ck_b = make_dummy_ck("adapter-b");
 
-        // 1. FLUX.2: turbo flip, LoRA SHA change, resolution change, quant policy change.
+        // 1. FLUX.2: decoupled LoRAs & turbo hit the resident base WarmRunnerKey (0 base reload),
+        //    while `flux2_adapter_keys` strictly tracks LoRA SHA changes for <50 ms hot-swap,
+        //    and resolution/quant/base SHA changes still invalidate WarmRunnerKey!
         let lora_a = vec![Flux2LoraSlot {
             slot_name: "turbo_lora".into(),
             checkpoint: Arc::clone(&ck_a),
@@ -664,7 +924,7 @@ mod tests {
             1024,
             512,
             false,
-            &lora_a,
+            &[],
             QuantPolicy::auto(),
         );
         let f2_diff_lora = build_flux2_warm_key(
@@ -680,13 +940,37 @@ mod tests {
             &lora_b,
             QuantPolicy::auto(),
         );
-        assert_ne!(f2_turbo, f2_base, "FLUX.2 turbo toggle must invalidate key");
-        assert_ne!(
-            f2_turbo, f2_diff_lora,
-            "FLUX.2 adapter SHA change must invalidate key"
+        let f2_diff_res = build_flux2_warm_key(
+            0,
+            24 << 30,
+            "flux-2-dev",
+            "prim",
+            "vae",
+            768,
+            1024,
+            512,
+            true,
+            &lora_a,
+            QuantPolicy::auto(),
         );
+        assert_eq!(
+            f2_turbo, f2_base,
+            "FLUX.2 turbo/LoRA toggle must hit resident base WarmRunnerKey"
+        );
+        assert_eq!(
+            f2_turbo, f2_diff_lora,
+            "FLUX.2 LoRA swap must hit resident base WarmRunnerKey"
+        );
+        assert_ne!(f2_turbo, f2_diff_res, "FLUX.2 resolution change must invalidate key");
+        assert_ne!(
+            flux2_adapter_keys(&lora_a),
+            flux2_adapter_keys(&lora_b),
+            "FLUX.2 runtime adapter keys must distinguish swapped LoRA SHAs"
+        );
+        assert_ne!(flux2_adapter_keys(&lora_a), flux2_adapter_keys(&[]));
 
-        // 2. Qwen-Image 2.1: turbo toggles FunAccPdd inclusion while keeping StandardLora.
+        // 2. Qwen-Image 2.1: turbo & LoRA swaps hit resident base WarmRunnerKey while
+        //    `qwen_image_2_adapter_keys` strictly toggles FunAccPdd inclusion.
         let qwen_slots = vec![
             QwenImage2AdapterSlot {
                 slot_name: "restore_lora".into(),
@@ -719,11 +1003,20 @@ mod tests {
             false,
             QuantPolicy::auto(),
         );
-        assert_eq!(q_turbo.adapters.len(), 2);
-        assert_eq!(q_base.adapters.len(), 1);
-        assert_ne!(q_turbo, q_base, "Qwen-Image 2.1 turbo toggle must invalidate key");
+        assert!(q_turbo.baked_adapters.is_empty());
+        assert_eq!(
+            q_turbo, q_base,
+            "Qwen-Image 2.1 turbo toggle must hit resident base WarmRunnerKey"
+        );
+        let q_ad_turbo = qwen_image_2_adapter_keys(&qwen_slots, true);
+        let q_ad_base = qwen_image_2_adapter_keys(&qwen_slots, false);
+        assert_eq!(q_ad_turbo.len(), 2);
+        assert_eq!(q_ad_base.len(), 1);
+        assert_ne!(q_ad_turbo, q_ad_base);
 
-        // 3. MiniMax-H3 & Orbit: turbo, trunk switch, LoRA strength, adapter path, PDD-8 digest.
+        // 3. MiniMax-H3 & Orbit: LoRA swaps, strength tweaks, and turbo/PDD-8 toggles hit
+        //    resident base WarmRunnerKey while `minimax_h3_adapter_keys` detects every change;
+        //    trunk switches still invalidate WarmRunnerKey!
         let lora_path = dir.path().join("orb360.safetensors");
         fs::write(&lora_path, b"fake-orb360-weights").unwrap();
         let mut h3_req = MinimaxH3Request::from_payload(
@@ -754,7 +1047,6 @@ mod tests {
             None,
             QuantPolicy::auto(),
         );
-        // Same parameters produce identical key.
         let h3_k1_dup = build_minimax_h3_warm_key(
             0,
             48 << 30,
@@ -772,7 +1064,7 @@ mod tests {
         );
         assert_eq!(h3_k1, h3_k1_dup);
 
-        // Changing LoRA strength invalidates!
+        // Changing LoRA strength hits base WarmRunnerKey, but changes runtime adapter keys!
         let mut h3_req_strength = h3_req.clone();
         h3_req_strength.loras[0].strength = 0.65;
         let h3_k_strength = build_minimax_h3_warm_key(
@@ -790,12 +1082,22 @@ mod tests {
             None,
             QuantPolicy::auto(),
         );
-        assert_ne!(
+        assert_eq!(
             h3_k1, h3_k_strength,
-            "MiniMax-H3 LoRA strength change must invalidate key"
+            "MiniMax-H3 LoRA strength tweak must hit resident base WarmRunnerKey"
+        );
+        assert_ne!(
+            minimax_h3_adapter_keys(MinimaxH3Variant::Fl2va, Some("pdd8-sha-1"), None, &h3_req),
+            minimax_h3_adapter_keys(
+                MinimaxH3Variant::Fl2va,
+                Some("pdd8-sha-1"),
+                None,
+                &h3_req_strength
+            ),
+            "MiniMax-H3 runtime adapter keys must detect strength change"
         );
 
-        // Flipping turbo invalidates!
+        // Flipping turbo hits base WarmRunnerKey, but changes runtime adapter keys!
         let mut h3_req_base = h3_req.clone();
         h3_req_base.turbo = false;
         let h3_k_base = build_minimax_h3_warm_key(
@@ -813,9 +1115,16 @@ mod tests {
             None,
             QuantPolicy::auto(),
         );
-        assert_ne!(h3_k1, h3_k_base, "MiniMax-H3 turbo flip must invalidate key");
+        assert_eq!(
+            h3_k1, h3_k_base,
+            "MiniMax-H3 turbo toggle must hit resident base WarmRunnerKey"
+        );
+        assert_ne!(
+            minimax_h3_adapter_keys(MinimaxH3Variant::Fl2va, Some("pdd8-sha-1"), None, &h3_req),
+            minimax_h3_adapter_keys(MinimaxH3Variant::Fl2va, Some("pdd8-sha-1"), None, &h3_req_base),
+        );
 
-        // Changing PDD-8 checkpoint SHA invalidates!
+        // Changing PDD-8 checkpoint SHA hits base WarmRunnerKey, but changes runtime adapter keys!
         let h3_k_pdd8 = build_minimax_h3_warm_key(
             0,
             48 << 30,
@@ -831,12 +1140,16 @@ mod tests {
             None,
             QuantPolicy::auto(),
         );
-        assert_ne!(
+        assert_eq!(
             h3_k1, h3_k_pdd8,
-            "MiniMax-H3 PDD-8 SHA change must invalidate key"
+            "MiniMax-H3 PDD-8 SHA swap must hit resident base WarmRunnerKey"
+        );
+        assert_ne!(
+            minimax_h3_adapter_keys(MinimaxH3Variant::Fl2va, Some("pdd8-sha-1"), None, &h3_req),
+            minimax_h3_adapter_keys(MinimaxH3Variant::Fl2va, Some("pdd8-sha-2"), None, &h3_req),
         );
 
-        // Switching trunk (`fl2va` -> `ref2va`) invalidates!
+        // Switching trunk (`fl2va` -> `ref2va`) MUST still invalidate base WarmRunnerKey!
         let h3_k_ref = build_minimax_h3_warm_key(
             0,
             48 << 30,
@@ -854,7 +1167,7 @@ mod tests {
         );
         assert_ne!(h3_k1, h3_k_ref, "MiniMax-H3 trunk change must invalidate key");
 
-        // 4. Verify remaining app key builders enforce companion / quant / device isolation.
+        // 4. Verify Fibo 2.0 & Anima LoRA decoupling + remaining app key builders enforce base/companion/quant isolation.
         assert_ne!(
             build_p_h3_image_warm_key(0, 48 << 30, "p", "v", "vae", "c1", "text_connector", QuantPolicy::auto()),
             build_p_h3_image_warm_key(0, 48 << 30, "p", "v", "vae", "c2", "text_connector", QuantPolicy::auto()),
@@ -880,27 +1193,36 @@ mod tests {
             build_moss_image_warm_key(0, 24 << 30, "p2", "v", QuantPolicy::auto()),
         );
         assert_ne!(
-            crate::fibo2_app::build_fibo2_warm_key(0, 24 << 30, "dev-sha", "v", &[], QuantPolicy::auto()),
-            crate::fibo2_app::build_fibo2_warm_key(0, 24 << 30, "turbo-sha", "v", &[], QuantPolicy::auto()),
+            build_fibo2_warm_key(0, 24 << 30, "dev-sha", "v", &[], QuantPolicy::auto()),
+            build_fibo2_warm_key(0, 24 << 30, "turbo-sha", "v", &[], QuantPolicy::auto()),
         );
-        assert_ne!(
-            crate::fibo2_app::build_fibo2_warm_key(
-                0,
-                24 << 30,
-                "dev-sha",
-                "v",
-                &[("style".to_owned(), "lora-1".to_owned())],
-                QuantPolicy::auto(),
-            ),
-            crate::fibo2_app::build_fibo2_warm_key(
-                0,
-                24 << 30,
-                "dev-sha",
-                "v",
-                &[("style".to_owned(), "lora-2".to_owned())],
-                QuantPolicy::auto(),
-            ),
+        // Fibo 2.0 LoRA swap hits resident base WarmRunnerKey while adapter keys differ!
+        let fibo_l1 = [("style".to_owned(), "lora-1".to_owned())];
+        let fibo_l2 = [("style".to_owned(), "lora-2".to_owned())];
+        assert_eq!(
+            build_fibo2_warm_key(0, 24 << 30, "dev-sha", "v", &fibo_l1, QuantPolicy::auto()),
+            build_fibo2_warm_key(0, 24 << 30, "dev-sha", "v", &fibo_l2, QuantPolicy::auto()),
         );
+        assert_ne!(fibo2_adapter_keys(&fibo_l1), fibo2_adapter_keys(&fibo_l2));
+
+        // Anima LoRA swap & strength tweak hit resident base WarmRunnerKey while adapter keys differ!
+        let anima_l1 = vec![AnimaLoraSource::Checkpoint {
+            slot_name: "style".into(),
+            sha256: ck_a.id().sha256.clone(),
+            checkpoint: Arc::clone(&ck_a),
+            strength: 1.0,
+        }];
+        let anima_l2 = vec![AnimaLoraSource::Checkpoint {
+            slot_name: "style".into(),
+            sha256: ck_a.id().sha256.clone(),
+            checkpoint: Arc::clone(&ck_a),
+            strength: 0.5,
+        }];
+        assert_eq!(
+            build_anima_warm_key(0, 24 << 30, "p", "v", "c", &anima_l1, None, QuantPolicy::auto()),
+            build_anima_warm_key(0, 24 << 30, "p", "v", "c", &anima_l2, None, QuantPolicy::auto()),
+        );
+        assert_ne!(anima_adapter_keys(&anima_l1), anima_adapter_keys(&anima_l2));
         assert_ne!(
             build_sdxl_warm_key(0, 16 << 30, "p", "v", Some("te1-a"), Some("te2"), false, QuantPolicy::auto()),
             build_sdxl_warm_key(0, 16 << 30, "p", "v", Some("te1-b"), Some("te2"), false, QuantPolicy::auto()),
@@ -978,5 +1300,156 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         drop(tracker);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shared_component_cache_reuses_identical_vae_weight_hash_across_different_checkpoints() {
+        use std::collections::BTreeMap;
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let vae_chunk = store.put_bytes(&[7u8; 64]).unwrap();
+        let diff_vae_chunk = store.put_bytes(&[9u8; 64]).unwrap();
+        let meta_a = store.put_bytes(b"{\"source\":\"flux-2\"}").unwrap();
+        let meta_b = store.put_bytes(b"{\"source\":\"fibo-2-different\"}").unwrap();
+
+        let make_vae_ck = |chunk: tensorfs::format::ObjectRef,
+                           asset: tensorfs::format::ObjectRef,
+                           scaling_factor: f64| {
+            let mut assets = BTreeMap::new();
+            assets.insert("config_extra.json".into(), asset);
+            let mut config = Config::default();
+            config.insert("in_channels".into(), serde_json::json!(3));
+            config.insert("out_channels".into(), serde_json::json!(3));
+            config.insert("latent_channels".into(), serde_json::json!(32));
+            config.insert("block_out_channels".into(), serde_json::json!([128, 256, 512, 512]));
+            config.insert("layers_per_block".into(), serde_json::json!(2));
+            config.insert("norm_num_groups".into(), serde_json::json!(32));
+            config.insert("scaling_factor".into(), serde_json::json!(scaling_factor));
+            config.insert("shift_factor".into(), serde_json::json!(0.0));
+            config.insert("batch_norm_eps".into(), serde_json::json!(1e-4));
+            config.insert("patch_size".into(), serde_json::json!([2, 2]));
+            let comp = Component {
+                name: "vae".into(),
+                class: ClassRef::new("diffusers", "0.35", "AutoencoderKLFlux2"),
+                config,
+                tensors: vec![Tensor {
+                    key: "decoder.conv_in.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 8],
+                    body: Body::Data(Location { chunk: 0, offset: 0, length: 64 }),
+                }],
+                assets,
+                ..Default::default()
+            };
+            let hdr = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+            let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            store.checkpoint_by_digest(&href.sha256).unwrap()
+        };
+
+        let flux2_ck = make_vae_ck(vae_chunk.clone(), meta_a, 0.3611);
+        let fibo2_ck = make_vae_ck(vae_chunk.clone(), meta_b.clone(), 0.3611);
+        let diff_cfg_ck = make_vae_ck(vae_chunk, meta_b.clone(), 0.18215);
+        let other_ck = make_vae_ck(diff_vae_chunk, meta_b, 0.3611);
+        assert_ne!(flux2_ck.id().sha256, fibo2_ck.id().sha256);
+
+        let key_flux2 = SharedVaeKey::from_flux2_vae_checkpoint(0, &flux2_ck);
+        let key_fibo2 = SharedVaeKey::from_flux2_vae_checkpoint(0, &fibo2_ck);
+        let key_diff_cfg = SharedVaeKey::from_flux2_vae_checkpoint(0, &diff_cfg_ck);
+        let key_other = SharedVaeKey::from_flux2_vae_checkpoint(0, &other_ck);
+        assert_eq!(
+            key_flux2, key_fibo2,
+            "identical VAE weights + identical VaeConfig must share SharedVaeKey"
+        );
+        assert_eq!(
+            key_flux2.weights_fingerprint, key_diff_cfg.weights_fingerprint,
+            "same weights have same weights_fingerprint"
+        );
+        assert_ne!(
+            key_flux2, key_diff_cfg,
+            "differing VaeConfig scaling_factor must produce a distinct SharedVaeKey"
+        );
+        assert_ne!(
+            key_flux2, key_other,
+            "distinct VAE weights must produce a distinct SharedVaeKey"
+        );
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let cache: SharedComponentCache<Arc<DropTracker>> = SharedComponentCache::new();
+
+        // First access (flux-2) builds once.
+        let (v1, hit1) = cache
+            .get_or_try_insert_with(key_flux2.clone(), || -> Result<_, ()> {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(DropTracker {
+                    id: 1,
+                    drops: Arc::clone(&drops),
+                }))
+            })
+            .unwrap();
+        assert!(!hit1);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Second access (fibo-2 with different header SHA, same VAE weights + config) hits!
+        let (v2, hit2) = cache
+            .get_or_try_insert_with(key_fibo2, || -> Result<_, ()> {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(DropTracker {
+                    id: 2,
+                    drops: Arc::clone(&drops),
+                }))
+            })
+            .unwrap();
+        assert!(hit2);
+        assert!(Arc::ptr_eq(&v1, &v2));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Same weights with different VaeConfig scalar MUST miss!
+        let (_v_cfg, hit_cfg) = cache
+            .get_or_try_insert_with(key_diff_cfg, || -> Result<_, ()> {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(DropTracker {
+                    id: 5,
+                    drops: Arc::clone(&drops),
+                }))
+            })
+            .unwrap();
+        assert!(!hit_cfg);
+
+        // Different device or different weights misses and allocates separately.
+        let (_v3, hit3) = cache
+            .get_or_try_insert_with(
+                SharedVaeKey::from_flux2_vae_checkpoint(1, &flux2_ck),
+                || -> Result<_, ()> {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(DropTracker {
+                        id: 3,
+                        drops: Arc::clone(&drops),
+                    }))
+                },
+            )
+            .unwrap();
+        assert!(!hit3);
+        let (_v4, hit4) = cache
+            .get_or_try_insert_with(key_other, || -> Result<_, ()> {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(DropTracker {
+                    id: 4,
+                    drops: Arc::clone(&drops),
+                }))
+            })
+            .unwrap();
+        assert!(!hit4);
+        assert_eq!(cache.len(), 4);
+
+        drop((v1, v2, _v_cfg, _v3, _v4));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let devs = cache.clear();
+        assert!(devs.contains(&0) && devs.contains(&1));
+        assert!(cache.is_empty());
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
     }
 }

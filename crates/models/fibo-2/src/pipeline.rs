@@ -253,7 +253,8 @@ pub struct Fibo2Pipeline {
     warm_state: Option<Fibo2WarmGraphState>,
     engine: Arc<Engine>,
     transformer: BriaFibo2Transformer2DModel,
-    vae: Option<Flux2Vae>,
+    vae: Option<Arc<Flux2Vae>>,
+    vae_engine: Option<Arc<Engine>>,
     tile_config: VaeTileConfig,
     loras: Option<Arc<LoraSet>>,
     graphs_enabled: bool,
@@ -269,6 +270,7 @@ impl Fibo2Pipeline {
             engine,
             transformer,
             vae: None,
+            vae_engine: None,
             tile_config: VaeTileConfig::default(),
             loras: None,
             graphs_enabled: true,
@@ -279,7 +281,16 @@ impl Fibo2Pipeline {
     }
 
     pub fn with_vae(mut self, vae: Flux2Vae) -> Self {
+        self.vae = Some(Arc::new(vae));
+        self.vae_engine = None;
+        self
+    }
+
+    /// Attach a shared resident [`Flux2Vae`] backed by its own `vae_engine` (reused across
+    /// `flux-2`, `fibo-2`, and `flux-3-klein` via weight-tensor-hash keying).
+    pub fn with_shared_vae(mut self, vae: Arc<Flux2Vae>, vae_engine: Arc<Engine>) -> Self {
         self.vae = Some(vae);
+        self.vae_engine = Some(vae_engine);
         self
     }
 
@@ -289,9 +300,15 @@ impl Fibo2Pipeline {
     }
 
     pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
-        self.clear_graph_cache();
-        self.loras = Some(loras);
+        self.set_loras(Some(loras));
         self
+    }
+
+    /// Hot-swap or clear the active runtime [`LoraSet`] on a warm [`Fibo2Pipeline`] without
+    /// reloading base DiT or VAE weights.
+    pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
+        self.clear_graph_cache();
+        self.loras = loras;
     }
 
     /// Enable or disable per-block [`StepGraph`] capture/replay on CUDA.
@@ -331,7 +348,7 @@ impl Fibo2Pipeline {
     }
 
     pub fn vae(&self) -> Option<&Flux2Vae> {
-        self.vae.as_ref()
+        self.vae.as_deref()
     }
 
     /// Encode preprocessed edit crops through the shared `Flux2Vae` (BN-normalized packed BF16).
@@ -339,7 +356,8 @@ impl Fibo2Pipeline {
         let vae = self.vae.as_ref().ok_or_else(|| {
             Error::Unsupported("Fibo2Pipeline::encode_reference_crops requires a loaded Flux2Vae".into())
         })?;
-        let ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?;
+        let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
+        let ctx = StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?;
         let mut out = Vec::with_capacity(crops.len());
         for crop in crops {
             ctx.begin_step();
@@ -767,7 +785,8 @@ impl Fibo2Pipeline {
         for &v in latents_f32 {
             tokens_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
         }
-        let ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?;
+        let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
+        let ctx = StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?;
         let decoded = vae.decode_tokens_to_rgb8(
             &ctx,
             &tokens_bf16,

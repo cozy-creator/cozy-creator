@@ -244,6 +244,54 @@ impl AttentionPolicy {
     }
 }
 
+/// Runtime execution strategy for applying a [`LoraSet`] onto a linear weight matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LoraExecutionMode {
+    /// Keep base weights immutable and evaluate `base(x) + scale * (x @ A^T) @ B^T` at runtime.
+    /// Always selected for quantized lanes (`int8.convrot`, `fp8.rowwise`, `nvfp4`, `svdq.nvfp4`)
+    /// and rapid / short-step BF16/FP16 LoRA runs.
+    LiveLowRank,
+    /// Eagerly fold `W_baked = W_base + sum_k (alpha_k / r_k) * s_k * (B_k @ A_k)` (plus DoRA
+    /// per-row magnitude rescaling when present) into BF16/FP16 weights for zero per-step LoRA
+    /// overhead on long denoising runs or multi-run same-LoRA batches. Standard LoRAs can be
+    /// reversed in-place via [`LoraSet::unbake_bf16_weight`] / [`LoraSet::unbake_f32_weight`]
+    /// without reloading from disk.
+    EagerBake,
+}
+
+/// Select the adaptive [`LoraExecutionMode`] for a layer's execution [`QuantLane`] and workload:
+/// - Quantized lanes (`Int8ConvRot`, `Fp8Rowwise`, `Fp8Tensorwise`, `Nvfp4`, `SvdqNvfp4`,
+///   `W4A8ConvRot`): ALWAYS [`LoraExecutionMode::LiveLowRank`] (avoids dequant + Hadamard
+///   rotation + requantization and keeps quantized base weights immutable).
+/// - BF16/FP16 with DoRA (`has_dora == true`): ALWAYS [`LoraExecutionMode::EagerBake`] (required
+///   mathematically for per-row weight-norm rescaling).
+/// - BF16/FP16 standard LoRAs: [`LoraExecutionMode::EagerBake`] when `steps >= 20` or
+///   `queued_same_lora_runs >= 2`; otherwise [`LoraExecutionMode::LiveLowRank`].
+pub const fn choose_lora_execution_mode(
+    quant_lane: QuantLane,
+    has_dora: bool,
+    steps: usize,
+    queued_same_lora_runs: usize,
+) -> LoraExecutionMode {
+    match quant_lane {
+        QuantLane::Int8ConvRot
+        | QuantLane::Fp8Rowwise
+        | QuantLane::Fp8Tensorwise
+        | QuantLane::Nvfp4
+        | QuantLane::SvdqNvfp4
+        | QuantLane::W4A8ConvRot => LoraExecutionMode::LiveLowRank,
+        QuantLane::Bf16 | QuantLane::Fp16 => {
+            if has_dora || steps >= 20 || queued_same_lora_runs >= 2 {
+                LoraExecutionMode::EagerBake
+            } else {
+                LoraExecutionMode::LiveLowRank
+            }
+        }
+    }
+}
+
 /// Recognized LoRA / adapter checkpoint format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -941,6 +989,18 @@ impl LoraSet {
         &self.adapters
     }
 
+    /// Returns `true` if any active (non-zero strength) adapter in this set contains a DoRA
+    /// per-row magnitude vector requiring eager weight baking.
+    pub fn has_dora(&self) -> bool {
+        self.adapters.iter().any(|adapter| {
+            adapter.strength != 0.0
+                && adapter
+                    .layers
+                    .values()
+                    .any(|layer| layer.dora_magnitude.is_some())
+        })
+    }
+
     /// Return all active (non-zero strength) low-rank [`LoraDelta`] descriptors targeting
     /// `module_key` for runtime application inside `nn::Linear`.
     pub fn deltas_for<'a>(&'a self, module_key: &str) -> Vec<LoraDelta<'a>> {
@@ -995,8 +1055,42 @@ impl LoraSet {
             return Ok(base.to_vec());
         }
         let mut acc: Vec<f64> = base.iter().map(|&v| f64::from(v)).collect();
-        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas)?;
+        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas, 1.0)?;
         Ok(acc.into_iter().map(|v| v as f32).collect())
+    }
+
+    /// Reversibly un-bake all matching standard LoRA adapters in-place from an F32
+    /// `[out_features, in_features]` weight matrix by subtracting
+    /// `sum_k (alpha_k / r_k) * s_k * (B_k @ A_k)` in `f64` accumulation.
+    ///
+    /// Refuses adapters containing DoRA magnitude vectors (which are non-linear and must be
+    /// restored from a clean base buffer rather than algebraically subtracted).
+    pub fn unbake_f32_weight(
+        &self,
+        module_key: &str,
+        baked: &mut [f32],
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<()> {
+        let expected = out_features
+            .checked_mul(in_features)
+            .ok_or_else(|| Error::Weights("LoRA unbake weight size overflow".into()))?;
+        if baked.len() != expected {
+            return Err(Error::Weights(format!(
+                "LoRA unbake {module_key:?}: f32 length {} != [{out_features}, {in_features}] ({expected})",
+                baked.len()
+            )));
+        }
+        let deltas = self.deltas_for(module_key);
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let mut acc: Vec<f64> = baked.iter().map(|&v| f64::from(v)).collect();
+        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas, -1.0)?;
+        for (dst, v) in baked.iter_mut().zip(acc) {
+            *dst = v as f32;
+        }
+        Ok(())
     }
 
     /// Eagerly bake all matching adapters into a little-endian BF16 `[out_features, in_features]`
@@ -1029,12 +1123,51 @@ impl LoraSet {
         for &[lo, hi] in base_le_bytes.as_chunks::<2>().0 {
             acc.push(f64::from(bf16_bits_to_f32(u16::from_le_bytes([lo, hi]))));
         }
-        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas)?;
+        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas, 1.0)?;
         let mut out = Vec::with_capacity(expected_bytes);
         for v in acc {
             out.extend_from_slice(&f32_to_bf16_bits(v as f32).to_le_bytes());
         }
         Ok(out)
+    }
+
+    /// Reversibly un-bake all matching standard LoRA adapters in-place from a little-endian BF16
+    /// `[out_features, in_features]` weight buffer by subtracting
+    /// `sum_k (alpha_k / r_k) * s_k * (B_k @ A_k)` in `f64` accumulation.
+    ///
+    /// Refuses DoRA adapters (which require restoring from a clean base buffer).
+    pub fn unbake_bf16_weight(
+        &self,
+        module_key: &str,
+        baked_le_bytes: &mut [u8],
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<()> {
+        let expected_elems = out_features
+            .checked_mul(in_features)
+            .ok_or_else(|| Error::Weights("LoRA unbake weight size overflow".into()))?;
+        let expected_bytes = expected_elems
+            .checked_mul(2)
+            .ok_or_else(|| Error::Weights("LoRA unbake byte length overflow".into()))?;
+        if baked_le_bytes.len() != expected_bytes {
+            return Err(Error::Weights(format!(
+                "LoRA unbake {module_key:?}: bf16 byte length {} != [{out_features}, {in_features}] ({expected_bytes} B)",
+                baked_le_bytes.len()
+            )));
+        }
+        let deltas = self.deltas_for(module_key);
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let mut acc = Vec::with_capacity(expected_elems);
+        for &[lo, hi] in baked_le_bytes.as_chunks::<2>().0 {
+            acc.push(f64::from(bf16_bits_to_f32(u16::from_le_bytes([lo, hi]))));
+        }
+        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas, -1.0)?;
+        for (dst, v) in baked_le_bytes.as_chunks_mut::<2>().0.iter_mut().zip(acc) {
+            *dst = f32_to_bf16_bits(v as f32).to_le_bytes();
+        }
+        Ok(())
     }
 
     /// Eagerly bake all matching adapters into a little-endian FP16 `[out_features, in_features]`
@@ -1066,12 +1199,48 @@ impl LoraSet {
         for &[lo, hi] in base_le_bytes.as_chunks::<2>().0 {
             acc.push(f64::from(f16_bits_to_f32(u16::from_le_bytes([lo, hi]))));
         }
-        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas)?;
+        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas, 1.0)?;
         let mut out = Vec::with_capacity(expected_bytes);
         for v in acc {
             out.extend_from_slice(&f32_to_f16_bits(v as f32).to_le_bytes());
         }
         Ok(out)
+    }
+
+    /// Reversibly un-bake all matching standard LoRA adapters in-place from a little-endian FP16
+    /// `[out_features, in_features]` weight buffer. Refuses DoRA adapters.
+    pub fn unbake_fp16_weight(
+        &self,
+        module_key: &str,
+        baked_le_bytes: &mut [u8],
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<()> {
+        let expected_elems = out_features
+            .checked_mul(in_features)
+            .ok_or_else(|| Error::Weights("LoRA unbake weight size overflow".into()))?;
+        let expected_bytes = expected_elems
+            .checked_mul(2)
+            .ok_or_else(|| Error::Weights("LoRA unbake byte length overflow".into()))?;
+        if baked_le_bytes.len() != expected_bytes {
+            return Err(Error::Weights(format!(
+                "LoRA unbake {module_key:?}: fp16 byte length {} != [{out_features}, {in_features}] ({expected_bytes} B)",
+                baked_le_bytes.len()
+            )));
+        }
+        let deltas = self.deltas_for(module_key);
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let mut acc = Vec::with_capacity(expected_elems);
+        for &[lo, hi] in baked_le_bytes.as_chunks::<2>().0 {
+            acc.push(f64::from(f16_bits_to_f32(u16::from_le_bytes([lo, hi]))));
+        }
+        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas, -1.0)?;
+        for (dst, v) in baked_le_bytes.as_chunks_mut::<2>().0.iter_mut().zip(acc) {
+            *dst = f32_to_f16_bits(v as f32).to_le_bytes();
+        }
+        Ok(())
     }
 }
 
@@ -1081,6 +1250,7 @@ fn apply_deltas_f64(
     out_features: usize,
     in_features: usize,
     deltas: &[LoraDelta<'_>],
+    sign: f64,
 ) -> Result<()> {
     for delta in deltas {
         if delta.out_features != out_features || delta.in_features != in_features {
@@ -1097,6 +1267,12 @@ fn apply_deltas_f64(
         }
         let rank = delta.rank;
         if let Some(mag) = delta.dora_magnitude {
+            if sign < 0.0 {
+                return Err(Error::Unsupported(format!(
+                    "LoRA adapter {:?} layer {module_key:?} contains DoRA magnitude rescaling and cannot be algebraically un-baked in-place; restore from clean base weights",
+                    delta.adapter_name
+                )));
+            }
             let lora_scale = f64::from(delta.lora_scale);
             let strength = f64::from(delta.strength);
             let mut v_row = vec![0.0f64; in_features];
@@ -1126,7 +1302,7 @@ fn apply_deltas_f64(
                 }
             }
         } else {
-            let scale = f64::from(delta.effective_scale);
+            let scale = sign * f64::from(delta.effective_scale);
             for o in 0..out_features {
                 let row = &mut acc[o * in_features..(o + 1) * in_features];
                 let b_row = &delta.up[o * rank..(o + 1) * rank];
@@ -2008,5 +2184,326 @@ mod tests {
         assert_eq!(nan_bits & 0x7c00, 0x7c00);
         assert_ne!(nan_bits & 0x03ff, 0);
         assert!(f16_bits_to_f32(nan_bits).is_nan());
+    }
+
+    #[test]
+    fn adaptive_lora_execution_mode_policy_matrix() {
+        // 1. All quantized lanes ALWAYS use LiveLowRank regardless of step count or batch size.
+        for lane in [
+            QuantLane::Int8ConvRot,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Fp8Tensorwise,
+            QuantLane::Nvfp4,
+            QuantLane::SvdqNvfp4,
+            QuantLane::W4A8ConvRot,
+        ] {
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 4, 1),
+                LoraExecutionMode::LiveLowRank,
+                "quantized lane {lane:?} must use LiveLowRank"
+            );
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 50, 8),
+                LoraExecutionMode::LiveLowRank,
+                "quantized lane {lane:?} must always stay LiveLowRank even on long/batched runs"
+            );
+        }
+
+        // 2. BF16/FP16 with DoRA ALWAYS uses EagerBake (even for 1-step single-shot runs).
+        for lane in [QuantLane::Bf16, QuantLane::Fp16] {
+            assert_eq!(
+                choose_lora_execution_mode(lane, true, 1, 0),
+                LoraExecutionMode::EagerBake
+            );
+            assert_eq!(
+                choose_lora_execution_mode(lane, true, 4, 1),
+                LoraExecutionMode::EagerBake
+            );
+
+            // 3. BF16/FP16 standard LoRA: LiveLowRank for short single-shot runs (< 20 steps & < 2 queued).
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 4, 0),
+                LoraExecutionMode::LiveLowRank
+            );
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 19, 1),
+                LoraExecutionMode::LiveLowRank
+            );
+
+            // 4. BF16/FP16 standard LoRA: EagerBake when steps >= 20 OR queued_same_lora_runs >= 2.
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 20, 1),
+                LoraExecutionMode::EagerBake
+            );
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 4, 2),
+                LoraExecutionMode::EagerBake
+            );
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 30, 4),
+                LoraExecutionMode::EagerBake
+            );
+        }
+    }
+
+    #[test]
+    fn reversible_unbake_roundtrip_and_live_vs_baked_numerical_parity() {
+        let (out_f, in_f, rank, batch_m) = (16usize, 24usize, 4usize, 6usize);
+
+        let base_f32: Vec<f32> = (0..(out_f * in_f))
+            .map(|i| (((i * 37 + 5) % 101) as f32 - 50.0) * 0.004)
+            .collect();
+        let base_bf16: Vec<u8> = base_f32
+            .iter()
+            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        let base_bf16_f32: Vec<f32> = base_bf16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
+            .collect();
+        let base_fp16: Vec<u8> = base_f32
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let base_fp16_f32: Vec<f32> = base_fp16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f16_bits_to_f32(u16::from_le_bytes(b)))
+            .collect();
+
+        let a1: Vec<f32> = (0..(rank * in_f))
+            .map(|i| (((i * 13 + 7) % 41) as f32 - 20.0) * 0.005)
+            .collect();
+        let b1: Vec<f32> = (0..(out_f * rank))
+            .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.005)
+            .collect();
+        let a2: Vec<f32> = (0..(rank * in_f))
+            .map(|i| (((i * 23 + 11) % 29) as f32 - 14.0) * 0.006)
+            .collect();
+        let b2: Vec<f32> = (0..(out_f * rank))
+            .map(|i| (((i * 29 + 5) % 31) as f32 - 15.0) * 0.006)
+            .collect();
+
+        let ad1 = LoraAdapter::from_layers(
+            "lora_a:sha1",
+            LoraFormat::StandardLora,
+            0.75,
+            vec![
+                LoraLayerDelta::new(
+                    "blocks.0.attn.to_q",
+                    in_f,
+                    out_f,
+                    rank,
+                    8.0,
+                    a1,
+                    b1,
+                    None,
+                    LoraFormat::StandardLora,
+                )
+                .unwrap(),
+            ],
+        );
+        let ad2 = LoraAdapter::from_layers(
+            "lora_b:sha2",
+            LoraFormat::DiffusersLora,
+            0.5,
+            vec![
+                LoraLayerDelta::new(
+                    "blocks.0.attn.to_q",
+                    in_f,
+                    out_f,
+                    rank,
+                    4.0,
+                    a2,
+                    b2,
+                    None,
+                    LoraFormat::DiffusersLora,
+                )
+                .unwrap(),
+            ],
+        );
+        let set = LoraSet::empty().with_adapter(ad1).with_adapter(ad2);
+        assert!(!set.has_dora());
+
+        // 1. Reversible un-bake round-trip parity: F32, BF16, and FP16!
+        let mut baked_f32 = set
+            .bake_f32_weight("blocks.0.attn.to_q", &base_f32, out_f, in_f)
+            .unwrap();
+        set.unbake_f32_weight("blocks.0.attn.to_q", &mut baked_f32, out_f, in_f)
+            .unwrap();
+        let max_diff_f32 = base_f32
+            .iter()
+            .zip(baked_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_f32 < 1e-6,
+            "F32 bake->unbake round-trip max_diff {max_diff_f32} >= 1e-6"
+        );
+
+        let mut baked_bf16 = set
+            .bake_bf16_weight("blocks.0.attn.to_q", &base_bf16, out_f, in_f)
+            .unwrap();
+        set.unbake_bf16_weight("blocks.0.attn.to_q", &mut baked_bf16, out_f, in_f)
+            .unwrap();
+        let unbaked_bf16_f32: Vec<f32> = baked_bf16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
+            .collect();
+        let max_diff_bf16 = base_bf16_f32
+            .iter()
+            .zip(unbaked_bf16_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_bf16 < 1e-3,
+            "BF16 bake->unbake round-trip max_diff {max_diff_bf16} >= 1e-3"
+        );
+
+        let mut baked_fp16 = set
+            .bake_fp16_weight("blocks.0.attn.to_q", &base_fp16, out_f, in_f)
+            .unwrap();
+        set.unbake_fp16_weight("blocks.0.attn.to_q", &mut baked_fp16, out_f, in_f)
+            .unwrap();
+        let unbaked_fp16_f32: Vec<f32> = baked_fp16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f16_bits_to_f32(u16::from_le_bytes(b)))
+            .collect();
+        let max_diff_fp16 = base_fp16_f32
+            .iter()
+            .zip(unbaked_fp16_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_fp16 < 1e-3,
+            "FP16 bake->unbake round-trip max_diff {max_diff_fp16} >= 1e-3"
+        );
+
+        // 2. Live low-rank (`x @ W_base^T + sum_k eff_scale * (x @ A_k^T) @ B_k^T`) vs Eager-Baked
+        //    (`x @ W_baked^T`) numerical parity!
+        let x: Vec<f32> = (0..(batch_m * in_f))
+            .map(|i| (((i * 17 + 1) % 53) as f32 - 26.0) * 0.02)
+            .collect();
+
+        let matmul_nt = |x_in: &[f32], w: &[f32]| -> Vec<f32> {
+            let mut y = vec![0.0f32; batch_m * out_f];
+            for m in 0..batch_m {
+                for o in 0..out_f {
+                    let mut sum = 0.0f64;
+                    for i in 0..in_f {
+                        sum += f64::from(x_in[m * in_f + i]) * f64::from(w[o * in_f + i]);
+                    }
+                    y[m * out_f + o] = sum as f32;
+                }
+            }
+            y
+        };
+
+        let eval_live = |x_in: &[f32], w_base: &[f32]| -> Vec<f32> {
+            let mut y = matmul_nt(x_in, w_base);
+            for delta in set.deltas_for("blocks.0.attn.to_q") {
+                let mut h = vec![0.0f64; batch_m * delta.rank];
+                for m in 0..batch_m {
+                    for r in 0..delta.rank {
+                        let mut acc = 0.0f64;
+                        for i in 0..in_f {
+                            acc += f64::from(x_in[m * in_f + i])
+                                * f64::from(delta.down[r * in_f + i]);
+                        }
+                        h[m * delta.rank + r] = acc;
+                    }
+                }
+                for m in 0..batch_m {
+                    for o in 0..out_f {
+                        let mut acc = 0.0f64;
+                        for r in 0..delta.rank {
+                            acc += h[m * delta.rank + r] * f64::from(delta.up[o * delta.rank + r]);
+                        }
+                        y[m * out_f + o] += (f64::from(delta.effective_scale) * acc) as f32;
+                    }
+                }
+            }
+            y
+        };
+
+        // F32 live vs baked parity
+        let baked_f32_fresh = set
+            .bake_f32_weight("blocks.0.attn.to_q", &base_f32, out_f, in_f)
+            .unwrap();
+        let y_baked_f32 = matmul_nt(&x, &baked_f32_fresh);
+        let y_live_f32 = eval_live(&x, &base_f32);
+        let live_vs_baked_f32 = y_baked_f32
+            .iter()
+            .zip(y_live_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            live_vs_baked_f32 < 1e-5,
+            "F32 live vs baked max_diff {live_vs_baked_f32} >= 1e-5"
+        );
+
+        // BF16 live vs baked parity
+        let baked_bf16_fresh = set
+            .bake_bf16_weight("blocks.0.attn.to_q", &base_bf16, out_f, in_f)
+            .unwrap();
+        let baked_bf16_f32: Vec<f32> = baked_bf16_fresh
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
+            .collect();
+        let y_baked_bf16 = matmul_nt(&x, &baked_bf16_f32);
+        let y_live_bf16 = eval_live(&x, &base_bf16_f32);
+        let live_vs_baked_bf16 = y_baked_bf16
+            .iter()
+            .zip(y_live_bf16.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            live_vs_baked_bf16 < 1e-3,
+            "BF16 live vs baked max_diff {live_vs_baked_bf16} >= 1e-3"
+        );
+
+        // 3. DoRA un-bake must fail loudly with Unsupported rather than corrupting weights!
+        let dora_layer = LoraLayerDelta::new(
+            "blocks.0.attn.to_q",
+            in_f,
+            out_f,
+            rank,
+            4.0,
+            vec![0.01; rank * in_f],
+            vec![0.01; out_f * rank],
+            Some(vec![1.0; out_f]),
+            LoraFormat::Dora,
+        )
+        .unwrap();
+        let dora_set = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "dora",
+            LoraFormat::Dora,
+            1.0,
+            vec![dora_layer],
+        ));
+        assert!(dora_set.has_dora());
+        let mut dora_buf = base_f32.clone();
+        assert!(
+            dora_set
+                .unbake_f32_weight("blocks.0.attn.to_q", &mut dora_buf, out_f, in_f)
+                .is_err(),
+            "DoRA unbake must fail loudly"
+        );
+        let mut dora_bf16_buf = base_bf16.clone();
+        assert!(
+            dora_set
+                .unbake_bf16_weight("blocks.0.attn.to_q", &mut dora_bf16_buf, out_f, in_f)
+                .is_err(),
+            "DoRA BF16 unbake must fail loudly"
+        );
     }
 }

@@ -1170,7 +1170,7 @@ fn build_h3_adapter_stack_for_trunk(
                         .map_err(|e| Error::Config(e.to_string()))?
                 }
             };
-            let overlay = Pdd8TurboOverlay::from_safetensors_bytes(trunk, bytes, layout, 1.0)
+            let mut overlay = Pdd8TurboOverlay::from_safetensors_bytes(trunk, bytes, layout, 1.0)
                 .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo overlay: {e}")))?;
 
             let default_cfg = default_h3_config_for_trunk(trunk);
@@ -1182,10 +1182,14 @@ fn build_h3_adapter_stack_for_trunk(
                 cfg,
             )?;
 
+            let digest = hex_digest(bytes);
             applied_names.push(overlay.lora.name.clone());
+            // Content-address `overlay.lora.name` so `Engine::lora_cache` never collides across
+            // swapped PDD-8 overlays on the same warm base runner.
+            overlay.lora.name = format!("{}:{digest}", overlay.lora.name);
             pdd8_heads = Some(Arc::new(overlay.heads.clone()));
             resolved_adaln_layout = Some(overlay.adaln_layout.clone());
-            pdd8_manifest_sha256 = Some(format!("sha256:{}", hex_digest(bytes)));
+            pdd8_manifest_sha256 = Some(format!("sha256:{digest}"));
             stack = overlay.compose_with_stack(&stack);
         }
     }
@@ -1204,7 +1208,7 @@ fn build_h3_adapter_stack_for_trunk(
                 path.display()
             ))
         })?;
-        let loaded = load_h3_adapter_safetensors(&lora.name, lora.kind, &bytes, lora.strength)
+        let mut loaded = load_h3_adapter_safetensors(&lora.name, lora.kind, &bytes, lora.strength)
             .map_err(|e| Error::Config(format!("invalid H3 adapter {}: {e}", lora.name)))?;
         if !loaded.lokr_layers.is_empty() {
             return Err(Error::Unsupported(format!(
@@ -1221,6 +1225,11 @@ fn build_h3_adapter_stack_for_trunk(
             )));
         }
         applied_names.push(loaded.name.clone());
+        // Content-address the runtime `LoraAdapter.name` so `Engine::lora_cache` never collides
+        // when a local LoRA file is swapped/modified under the same logical name, while reusing
+        // cached `(A, B)` GPU tensors when only `strength` changes.
+        let lora_sha = hex_digest(&bytes);
+        loaded.adapter.name = format!("{}:{lora_sha}", loaded.name);
         stack.push(loaded);
     }
 
@@ -2122,8 +2131,59 @@ pub fn run_minimax_h3_synthetic_pipeline<W: Write + Send>(
     )
 }
 
-/// Build the exact [`WarmRunnerKey`] for MiniMax-H3 & Orbit (`MinimaxH3Pipeline` + Video VAE +
-/// Audio VAE + baked/runtime adapters & PDD-8 Turbo overlay).
+/// Build the deterministic runtime adapter fingerprint list (PDD-8 Turbo overlay + caller/plate/
+/// `orb360` LoRAs + canonical strength bits) for hot-swapping adapters on a warm
+/// [`WarmMinimaxH3Runner`] without reloading the 30 GB base DiT, Video VAE, or Audio VAE.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn minimax_h3_adapter_keys(
+    effective_trunk: MinimaxH3Variant,
+    pdd8_checkpoint_sha256: Option<&str>,
+    pdd8_overlay_bytes: Option<&[u8]>,
+    req: &MinimaxH3Request,
+) -> Vec<WarmAdapterKey> {
+    let mut out = Vec::new();
+    if req.turbo {
+        let pdd8_identity = if let Some(ref path) = req.pdd8_overlay_path {
+            Some(local_file_fingerprint(path))
+        } else if let Some(bytes) = pdd8_overlay_bytes {
+            Some(format!("bytes:{}", hex_digest(bytes)))
+        } else {
+            pdd8_checkpoint_sha256.map(|sha| format!("checkpoint:{sha}"))
+        };
+        if let Some(identity) = pdd8_identity {
+            out.push(WarmAdapterKey::new(
+                format!("pdd8:{effective_trunk:?}"),
+                identity,
+                "pdd8_overlay",
+                1.0,
+            ));
+        }
+    }
+    for lora in &req.loras {
+        let identity = if let Some(ref path) = lora.path {
+            local_file_fingerprint(path)
+        } else if let Some(ref mref) = lora.model_ref {
+            format!("ref:{mref}")
+        } else {
+            "unresolved".to_owned()
+        };
+        out.push(WarmAdapterKey::new(
+            lora.name.clone(),
+            identity,
+            format!("{:?}", lora.kind),
+            lora.strength,
+        ));
+    }
+    out
+}
+
+/// Build the base-only [`WarmRunnerKey`] for MiniMax-H3 & Orbit (`MinimaxH3Pipeline` + Video VAE +
+/// Audio VAE).
+///
+/// Owner decision (2026-12-10, #4296): runtime LoRAs (`req.loras`, strengths) and PDD-8 Turbo
+/// overlay (`req.turbo`) are intentionally decoupled from `WarmRunnerKey` because base DiT,
+/// Video VAE, and Audio VAE weights are immutable and adapters hot-swap in-place via
+/// `pipeline.set_loras` / `set_pdd8_heads` / `set_adaln_tables`.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_minimax_h3_warm_key(
@@ -2135,9 +2195,9 @@ pub(crate) fn build_minimax_h3_warm_key(
     video_vae_sha256: &str,
     video_vae_comp_name: &str,
     audio_vae_sha256: &str,
-    pdd8_checkpoint_sha256: Option<&str>,
-    pdd8_overlay_bytes: Option<&[u8]>,
-    req: &MinimaxH3Request,
+    _pdd8_checkpoint_sha256: Option<&str>,
+    _pdd8_overlay_bytes: Option<&[u8]>,
+    _req: &MinimaxH3Request,
     dist_tag: Option<(usize, usize)>,
     quant_policy: QuantPolicy,
 ) -> WarmRunnerKey {
@@ -2152,45 +2212,10 @@ pub(crate) fn build_minimax_h3_warm_key(
     .with_companion("video_vae_comp", video_vae_comp_name)
     .with_companion("audio_vae", audio_vae_sha256)
     .with_flag("trunk_name", trunk_name)
-    .with_flag("effective_trunk", format!("{effective_trunk:?}"))
-    .with_flag("turbo", req.turbo.to_string());
+    .with_flag("effective_trunk", format!("{effective_trunk:?}"));
 
     if let Some((rank, world_size)) = dist_tag {
         key = key.with_flag("dist", format!("{rank}/{world_size}"));
-    }
-
-    if req.turbo {
-        let pdd8_identity = if let Some(ref path) = req.pdd8_overlay_path {
-            Some(local_file_fingerprint(path))
-        } else if let Some(bytes) = pdd8_overlay_bytes {
-            Some(format!("bytes:{}", hex_digest(bytes)))
-        } else {
-            pdd8_checkpoint_sha256.map(|sha| format!("checkpoint:{sha}"))
-        };
-        if let Some(identity) = pdd8_identity {
-            key = key.with_adapter(WarmAdapterKey::new(
-                format!("pdd8:{effective_trunk:?}"),
-                identity,
-                "pdd8_overlay",
-                1.0,
-            ));
-        }
-    }
-
-    for lora in &req.loras {
-        let identity = if let Some(ref path) = lora.path {
-            local_file_fingerprint(path)
-        } else if let Some(ref mref) = lora.model_ref {
-            format!("ref:{mref}")
-        } else {
-            "unresolved".to_owned()
-        };
-        key = key.with_adapter(WarmAdapterKey::new(
-            lora.name.clone(),
-            identity,
-            format!("{:?}", lora.kind),
-            lora.strength,
-        ));
     }
 
     key
@@ -2237,11 +2262,14 @@ impl CachedH3Adapters {
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmMinimaxH3Runner {
     engine: Arc<Engine>,
+    model_cfg: MinimaxH3Config,
     pipeline: MinimaxH3Pipeline,
     video_encoder: Option<H3VaeEncoder>,
     video_decoder: H3ViTDecoder,
     audio_ctx: StepCtx,
     audio_vae: H3AudioVae,
+    active_turbo: bool,
+    active_adapters: Vec<WarmAdapterKey>,
     adapters: CachedH3Adapters,
 }
 
@@ -2361,6 +2389,16 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
 
     let quant_policy = QuantPolicy::auto();
     let dist_tag = dist.as_ref().map(|pg| (pg.rank(), pg.world_size()));
+    let pdd8_sha = checkpoints
+        .pdd8_checkpoint
+        .as_ref()
+        .map(|ck| ck.id().sha256.as_str());
+    let requested_adapters = minimax_h3_adapter_keys(
+        effective_trunk,
+        pdd8_sha,
+        checkpoints.pdd8_overlay_bytes.as_deref(),
+        req,
+    );
     let warm_key = build_minimax_h3_warm_key(
         device,
         vram_budget_bytes,
@@ -2370,15 +2408,50 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         &vae_ck.id().sha256,
         vae_comp_name,
         &audio_vae_ck.id().sha256,
-        checkpoints
-            .pdd8_checkpoint
-            .as_ref()
-            .map(|ck| ck.id().sha256.as_str()),
+        pdd8_sha,
         checkpoints.pdd8_overlay_bytes.as_deref(),
         req,
         dist_tag,
         quant_policy.clone(),
     );
+
+    let build_runtime_h3_adapters = |cfg: &MinimaxH3Config| -> Result<BuiltH3Adapters> {
+        let (extracted_pdd8_bytes, extracted_adaln_layout) = if req.turbo
+            && req.pdd8_overlay_path.is_none()
+            && checkpoints.pdd8_overlay_bytes.is_none()
+            && let Some(ref pdd8_ck) = checkpoints.pdd8_checkpoint
+        {
+            let (bytes, layout) = extract_pdd8_component_safetensors(pdd8_ck, effective_trunk)?;
+            (Some(bytes), layout)
+        } else {
+            (None, None)
+        };
+        let effective_pdd8_bytes = checkpoints
+            .pdd8_overlay_bytes
+            .as_deref()
+            .or(extracted_pdd8_bytes.as_deref());
+        let mut built = build_h3_adapter_stack_for_trunk(
+            req,
+            effective_trunk,
+            Some(cfg),
+            effective_pdd8_bytes,
+            None,
+            extracted_adaln_layout,
+        )?;
+        if !req.turbo && built.adaln_tables.is_none() {
+            built.adaln_tables =
+                load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, cfg)?;
+        }
+        if let Some(ref set) = built.lora_set
+            && set.has_dora()
+        {
+            return Err(Error::Unsupported(
+                "runtime MiniMax-H3 adapter contains DoRA magnitude requiring offline weight baking"
+                    .into(),
+            ));
+        }
+        Ok(built)
+    };
 
     let cached = if let Some(cache) = warm_cache {
         let (hit, evicted_device) = cache.take_matching_or_evict(&warm_key);
@@ -2391,7 +2464,22 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
     };
 
     let mut warm = match cached {
-        Some(WarmRunner::MinimaxH3(runner)) => *runner,
+        Some(WarmRunner::MinimaxH3(mut runner)) => {
+            if runner.active_turbo != req.turbo || runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let pre_adapters = build_runtime_h3_adapters(&runner.model_cfg)?;
+                runner.adapters = CachedH3Adapters::from_built(pre_adapters);
+                runner.active_turbo = req.turbo;
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    turbo = req.turbo,
+                    adapters = requested_adapters.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "MiniMax-H3 hot-swapped runtime adapters/PDD-8 on warm base runner (0 base weight reload)"
+                );
+            }
+            *runner
+        }
         _ => {
             let comp = primary_ck
                 .component(trunk_name)
@@ -2414,38 +2502,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
 
-            // Extract companion TensorFS PDD-8 Turbo checkpoint (`fl2va_turbo` / `ref2va_turbo`) once when
-            // `req.turbo == true` and no explicit file or byte override was provided, scoped to the
-            // resolved `effective_trunk` so single-trunk `transformer_ref` checkpoints load `ref2va_turbo`.
-            let (extracted_pdd8_bytes, extracted_adaln_layout) = if req.turbo
-                && req.pdd8_overlay_path.is_none()
-                && checkpoints.pdd8_overlay_bytes.is_none()
-                && let Some(ref pdd8_ck) = checkpoints.pdd8_checkpoint
-            {
-                let (bytes, layout) = extract_pdd8_component_safetensors(pdd8_ck, effective_trunk)?;
-                (Some(bytes), layout)
-            } else {
-                (None, None)
-            };
-            let effective_pdd8_bytes = checkpoints
-                .pdd8_overlay_bytes
-                .as_deref()
-                .or(extracted_pdd8_bytes.as_deref());
-
-            // Build and validate adapters once (preserving `AdalnTableLayout` from `timestep-plan.json`
-            // and passing post-bake `validated_loras` into `execute_minimax_h3_with_components_inner`).
-            let mut pre_adapters = build_h3_adapter_stack_for_trunk(
-                req,
-                effective_trunk,
-                Some(&cfg),
-                effective_pdd8_bytes,
-                None,
-                extracted_adaln_layout,
-            )?;
-            if !req.turbo && pre_adapters.adaln_tables.is_none() {
-                pre_adapters.adaln_tables =
-                    load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &cfg)?;
-            }
+            let mut pre_adapters = build_runtime_h3_adapters(&cfg)?;
             let (weights, validated_loras) =
                 MinimaxH3Weights::load_with_loras(&cfg, &loader, pre_adapters.lora_set.take())?;
             pre_adapters.lora_set = validated_loras;
@@ -2468,11 +2525,14 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
 
             WarmMinimaxH3Runner {
                 engine,
+                model_cfg: cfg,
                 pipeline,
                 video_encoder: None,
                 video_decoder,
                 audio_ctx,
                 audio_vae,
+                active_turbo: req.turbo,
+                active_adapters: requested_adapters.clone(),
                 adapters: CachedH3Adapters::from_built(pre_adapters),
             }
         }

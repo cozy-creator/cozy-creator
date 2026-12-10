@@ -1480,9 +1480,14 @@ impl MossImagePipeline {
 
     /// Attach a runtime [`LoraSet`] applied on every generation request.
     pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
+        self.set_loras(loras);
+        self
+    }
+
+    /// Hot-swap the active runtime [`LoraSet`] in-place without reloading base DiT/VAE weights.
+    pub fn set_loras(&mut self, loras: Arc<LoraSet>) {
         self.clear_graph_cache();
         self.loras = loras;
-        self
     }
 
     /// Override the `denoise` strength (`(0, 1]`) used for `image_to_image` / `upscale`.

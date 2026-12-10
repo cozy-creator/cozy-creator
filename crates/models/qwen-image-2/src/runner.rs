@@ -709,6 +709,11 @@ impl QwenImage2Pipeline {
         self
     }
 
+    /// Hot-swap the active [`Qwen2AdapterStack`] in-place without reloading base DiT or VAE weights.
+    pub fn set_adapters(&mut self, adapters: Qwen2AdapterStack) {
+        self.adapters = adapters;
+    }
+
     pub fn vae(&self) -> Option<&Arc<QwenImage21Vae>> {
         self.vae.as_ref()
     }

@@ -68,9 +68,9 @@ use crate::sdxl_app::SdxlRequestExtras;
 use crate::upscale_dat2_app::{
     UpscaleDat2Request, run_upscale_dat2_synthetic_pipeline, write_upscale_dat2_spool_outputs,
 };
-use crate::warm_cache::{ConstructionWarmCache, WarmResidency};
+use crate::warm_cache::{ConstructionWarmCache, WarmResidency, component_weights_fingerprint};
 #[cfg(feature = "cuda")]
-use crate::warm_cache::WarmRunner;
+use crate::warm_cache::{SharedFlux2VaeCache, WarmRunner};
 use crate::wasm_host::{
     BuiltinCaller, CompiledWasmPlugin, EventSink, WIT_CONTRACT_VERSION, WasmError, WasmHostEvent,
     WasmInvokeContext, WasmSandboxConfig,
@@ -267,6 +267,7 @@ struct LoadedConstruction {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     vocoder_checkpoint: Option<Arc<Checkpoint>>,
     text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)>,
+    text_encoder_weights_fingerprint: Option<String>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -848,6 +849,8 @@ pub struct ExecutorSession {
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     llm_client_cache: SharedLlmClientCache,
+    #[cfg(feature = "cuda")]
+    shared_flux2_vae: SharedFlux2VaeCache,
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     external_vram_donor: Option<(i32, varena::ExternalVramDonorGuard)>,
     answer_rx: Option<mpsc::Receiver<Answer>>,
@@ -865,6 +868,12 @@ impl Drop for ExecutorSession {
         }
         drop(self.llm_client_cache.take());
         self.constructions.clear();
+        #[cfg(feature = "cuda")]
+        {
+            for dev in self.shared_flux2_vae.clear() {
+                let _ = strassen::alloc::reclaim_idle(dev, true);
+            }
+        }
     }
 }
 
@@ -906,6 +915,8 @@ impl ExecutorSession {
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
             llm_client_cache: SharedLlmClientCache::new(),
+            #[cfg(feature = "cuda")]
+            shared_flux2_vae: SharedFlux2VaeCache::new(),
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             external_vram_donor: None,
             answer_rx: None,
@@ -1241,6 +1252,7 @@ impl ExecutorSession {
         let mut vocoder_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut vocoder_explicit = false;
         let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
+        let mut text_encoder_weights_fingerprint: Option<String> = None;
         let mut text_encoder_explicit = false;
         let mut upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
         let mut edit_upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
@@ -1410,6 +1422,11 @@ impl ExecutorSession {
                         !text_encoder_explicit && text_encoder_binding.is_none()
                     };
                     if should_assign {
+                        text_encoder_weights_fingerprint = ck
+                            .header()
+                            .component(&comp_name)
+                            .filter(|c| !c.tensors.is_empty())
+                            .and_then(|_| component_weights_fingerprint(&ck, &comp_name).ok());
                         text_encoder_binding = Some((
                             PathBuf::from(&binding.snapshot),
                             store_path.clone().or_else(|| self.config.root.clone()),
@@ -1627,6 +1644,7 @@ impl ExecutorSession {
                 latent_upsampler_checkpoint,
                 vocoder_checkpoint,
                 text_encoder_binding,
+                text_encoder_weights_fingerprint,
                 upsampler_binding,
                 edit_upsampler_binding,
                 tokenizer,
@@ -3353,6 +3371,12 @@ impl ExecutorSession {
             self.prepared_quantize.retain(|_, p| p.construction != *name);
             self.wasm_prepared.retain(|_, p| p.construction != *name);
         }
+        #[cfg(feature = "cuda")]
+        if self.constructions.is_empty() {
+            for dev in self.shared_flux2_vae.clear() {
+                let _ = strassen::alloc::reclaim_idle(dev, true);
+            }
+        }
         self.evict_idle_llm_client_if_quiescent();
     }
 
@@ -3389,6 +3413,15 @@ impl ExecutorSession {
         }
         loaded.warm_level = Some(map.level);
         if map.level == Level::Ram {
+            #[cfg(feature = "cuda")]
+            if !self.has_active_gpu_construction() {
+                for dev in self
+                    .shared_flux2_vae
+                    .visit_all(|entry| entry.engine.release_ephemeral_buffers())
+                {
+                    let _ = strassen::alloc::reclaim_idle(dev, true);
+                }
+            }
             self.enforce_host_ram_budget();
             self.evict_idle_llm_client_if_quiescent();
         }
@@ -3600,6 +3633,7 @@ impl ExecutorSession {
             &devices,
             family,
             loaded.text_encoder_binding.as_ref(),
+            loaded.text_encoder_weights_fingerprint.as_deref(),
         );
 
         let input_paths = crate::media_io::build_invoke_input_paths(
@@ -4390,6 +4424,8 @@ impl ExecutorSession {
         } else {
             run_gpu_pipeline(
                 loaded,
+                #[cfg(feature = "cuda")]
+                &self.shared_flux2_vae,
                 &invoke,
                 &devices,
                 vram_budget_bytes,
@@ -4568,8 +4604,16 @@ impl ExecutorSession {
     }
 }
 
-fn llm_construction_name(snapshot: &Path, component: Option<&str>) -> String {
-    crate::llm_client::llm_construction_key(snapshot, component)
+fn llm_construction_name(
+    snapshot: &Path,
+    component: Option<&str>,
+    weights_fingerprint: Option<&str>,
+) -> String {
+    if let Some(fp) = weights_fingerprint {
+        crate::llm_client::llm_construction_key_for_weights(fp, component)
+    } else {
+        crate::llm_client::llm_construction_key(snapshot, component)
+    }
 }
 
 fn resolve_llm_client_config(
@@ -4577,6 +4621,7 @@ fn resolve_llm_client_config(
     devices: &str,
     family: ModelFamily,
     text_encoder_binding: Option<&(PathBuf, Option<PathBuf>, String)>,
+    text_encoder_weights_fingerprint: Option<&str>,
 ) -> LlmClientConfig {
     let mut cfg = base.clone();
     if cfg.devices.is_empty() && !devices.trim().is_empty() {
@@ -4597,6 +4642,7 @@ fn resolve_llm_client_config(
             | ModelFamily::Ltx25
     ) && let Some((snapshot, store, component)) = text_encoder_binding
     {
+        let mut effective_fp: Option<&str> = None;
         if cfg.model_snapshot.is_none() {
             cfg.model_snapshot = Some(snapshot.clone());
             if cfg.model_store.is_none() {
@@ -4605,13 +4651,28 @@ fn resolve_llm_client_config(
             if cfg.model_component.is_none() {
                 cfg.model_component = Some(component.clone());
             }
-        } else if cfg.model_component.is_none() && cfg.model_snapshot.as_ref() == Some(snapshot) {
-            cfg.model_component = Some(component.clone());
+            if cfg.model_component.as_deref() == Some(component.as_str()) {
+                effective_fp = text_encoder_weights_fingerprint;
+            }
+        } else if cfg.model_snapshot.as_ref() == Some(snapshot) {
+            if cfg.model_component.is_none() {
+                cfg.model_component = Some(component.clone());
+            }
+            if cfg.model_component.as_deref() == Some(component.as_str()) {
+                effective_fp = text_encoder_weights_fingerprint;
+            }
+        }
+        if cfg.weights_fingerprint.is_none() {
+            cfg.weights_fingerprint = effective_fp.map(str::to_owned);
         }
         if (cfg.construction.is_empty() || cfg.construction == "default")
             && let Some(ref eff_snap) = cfg.model_snapshot
         {
-            cfg.construction = llm_construction_name(eff_snap, cfg.model_component.as_deref());
+            cfg.construction = llm_construction_name(
+                eff_snap,
+                cfg.model_component.as_deref(),
+                cfg.weights_fingerprint.as_deref(),
+            );
         }
     }
     cfg
@@ -5576,6 +5637,7 @@ fn run_gpu_pipeline<W: Write + Send>(
 #[allow(clippy::too_many_arguments)]
 fn run_gpu_pipeline<W: Write + Send>(
     loaded: &mut LoadedConstruction,
+    shared_flux2_vae: &SharedFlux2VaeCache,
     invoke: &executor_api::Invoke,
     devices: &str,
     vram_budget_bytes: u64,
@@ -5630,6 +5692,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 active_vae,
                 &lora_slots,
                 &loaded.warm_runner,
+                shared_flux2_vae,
                 device_ordinal,
                 vram_budget_bytes,
                 vram_cap_bytes,
@@ -5802,6 +5865,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     active_dit,
                     active_vae,
                     &loaded.warm_runner,
+                    shared_flux2_vae,
                     device_ordinal,
                     vram_budget_bytes,
                     vram_cap_bytes,
@@ -5908,6 +5972,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     active_vae,
                     &lora_slots,
                     &loaded.warm_runner,
+                    shared_flux2_vae,
                     device_ordinal,
                     vram_budget_bytes,
                     vram_cap_bytes,
@@ -8733,14 +8798,16 @@ mod tests {
             "cuda:0",
             ModelFamily::MinimaxH3,
             loaded.text_encoder_binding.as_ref(),
+            loaded.text_encoder_weights_fingerprint.as_deref(),
         );
         assert_eq!(resolved.devices, "cuda:0");
         assert_eq!(resolved.model_snapshot.as_deref(), Some(h3_path.as_path()));
         assert_eq!(resolved.model_component.as_deref(), Some("text_encoder"));
-        // Owner decision (2026-12-10): `cozy-llama` constructions are keyed by
-        // `(snapshot_sha, component)` (DiT-family-agnostic `llm-<sha12>-<component>`) so sibling
-        // diffusion packages share one resident text encoder in the shared GPU daemon.
-        assert!(resolved.construction.starts_with("llm-"));
+        // Owner decision (2026-12-10, #4297): `cozy-llama` constructions are keyed by
+        // `component_weights_fingerprint` (DiT-family-agnostic `llm-w-<fp16>-<component>`) so
+        // sibling checkpoints sharing identical weights with different tokenizer/chat-template
+        // metadata share one resident GPU model in the shared daemon.
+        assert!(resolved.construction.starts_with("llm-w-"));
         assert!(resolved.construction.ends_with("-text_encoder"));
 
         // Companion `text_encoder` binding on FLUX.2 with TensorFS store + sha256 snapshot digest.
@@ -8785,6 +8852,7 @@ mod tests {
             "cuda:0",
             ModelFamily::Flux2,
             loaded_flux.text_encoder_binding.as_ref(),
+            loaded_flux.text_encoder_weights_fingerprint.as_deref(),
         );
         assert_eq!(resolved_flux.devices, "cuda:0");
         assert_eq!(
@@ -8796,9 +8864,17 @@ mod tests {
             resolved_flux.model_component.as_deref(),
             Some("text_encoder")
         );
+        let expected_te_fp = loaded_flux
+            .text_encoder_weights_fingerprint
+            .as_deref()
+            .expect("text_encoder weights fingerprint computed on Load");
         assert_eq!(
             resolved_flux.construction,
-            format!("llm-{}-text_encoder", &te_obj.sha256[..12])
+            crate::llm_client::llm_construction_key_for_weights(expected_te_fp, Some("text_encoder"))
+        );
+        assert_eq!(
+            resolved_flux.weights_fingerprint.as_deref(),
+            Some(expected_te_fp)
         );
 
         // E2E check: invoking MiniMax-H3 forwards `components: ["text_encoder"]` + `devices: "cuda:0"`
@@ -9057,6 +9133,7 @@ mod tests {
             "cuda:0",
             ModelFamily::MinimaxH3,
             loaded.text_encoder_binding.as_ref(),
+            loaded.text_encoder_weights_fingerprint.as_deref(),
         );
         assert_eq!(resolved.model_store.as_deref(), Some(store_root.as_path()));
         assert_eq!(resolved.model_component.as_deref(), Some("text_encoder"));
@@ -9785,16 +9862,43 @@ mod tests {
                 "cuda:0",
                 fam,
                 Some(&binding),
+                None,
             );
             assert_eq!(cfg.model_snapshot.as_ref(), Some(&snap));
             assert_eq!(cfg.construction, "llm-abcdef012345-text_encoder");
             assert_eq!(cfg.devices, "cuda:0");
+            // With an explicit weights fingerprint, every family resolves to the same `llm-w-` key!
+            let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            let cfg_w = resolve_llm_client_config(
+                &LlmClientConfig::default(),
+                "cuda:0",
+                fam,
+                Some(&binding),
+                Some(fp),
+            );
+            assert_eq!(cfg_w.construction, "llm-w-0123456789abcdef-text_encoder");
+            assert_eq!(cfg_w.weights_fingerprint.as_deref(), Some(fp));
+
+            // If base overrides `model_component` to a DIFFERENT component, MUST NOT attach
+            // `text_encoder_weights_fingerprint`!
+            let mut override_base = LlmClientConfig::default();
+            override_base.model_component = Some("upsampler".into());
+            let cfg_diff_comp = resolve_llm_client_config(
+                &override_base,
+                "cuda:0",
+                fam,
+                Some(&binding),
+                Some(fp),
+            );
+            assert!(cfg_diff_comp.weights_fingerprint.is_none());
+            assert_eq!(cfg_diff_comp.construction, "llm-abcdef012345-upsampler");
         }
         let rvsr_cfg = resolve_llm_client_config(
             &LlmClientConfig::default(),
             "cuda:0",
             ModelFamily::RelayVsr,
             Some(&binding),
+            None,
         );
         assert!(rvsr_cfg.model_snapshot.is_none());
 
@@ -11437,6 +11541,7 @@ mod tests {
             latent_upsampler_checkpoint: None,
             vocoder_checkpoint: None,
             text_encoder_binding: None,
+            text_encoder_weights_fingerprint: None,
             upsampler_binding: None,
             edit_upsampler_binding: None,
             tokenizer: None,

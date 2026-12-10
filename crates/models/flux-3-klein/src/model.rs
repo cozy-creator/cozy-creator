@@ -1428,7 +1428,8 @@ impl Flux3Transformer2DModel {
 pub struct Flux3KleinPipeline {
     engine: Arc<Engine>,
     transformer: Flux3Transformer2DModel,
-    vae: Option<Flux2Vae>,
+    vae: Option<Arc<Flux2Vae>>,
+    vae_engine: Option<Arc<Engine>>,
     tile_config: VaeTileConfig,
     loras: Arc<LoraSet>,
     start_denoise_override: Option<f64>,
@@ -1450,6 +1451,7 @@ impl Flux3KleinPipeline {
             engine,
             transformer,
             vae: None,
+            vae_engine: None,
             tile_config: VaeTileConfig::default(),
             loras: LoraSet::empty_arc(),
             start_denoise_override: None,
@@ -1462,7 +1464,16 @@ impl Flux3KleinPipeline {
     /// Attach the shared `AutoencoderKLFlux2` ([`flux_2::Flux2Vae`]) for reference/start encoding
     /// and tiled decoding to verified RGB8/PNG pixels.
     pub fn with_vae(mut self, vae: Flux2Vae) -> Self {
+        self.vae = Some(Arc::new(vae));
+        self.vae_engine = None;
+        self
+    }
+
+    /// Attach a shared resident [`Flux2Vae`] backed by its own `vae_engine` (reused across
+    /// `flux-2`, `fibo-2`, and `flux-3-klein` via weight-tensor-hash keying).
+    pub fn with_shared_vae(mut self, vae: Arc<Flux2Vae>, vae_engine: Arc<Engine>) -> Self {
         self.vae = Some(vae);
+        self.vae_engine = Some(vae_engine);
         self
     }
 
@@ -1476,6 +1487,11 @@ impl Flux3KleinPipeline {
     pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
         self.loras = loras;
         self
+    }
+
+    /// Hot-swap the active runtime [`LoraSet`] in-place without reloading base DiT weights.
+    pub fn set_loras(&mut self, loras: Arc<LoraSet>) {
+        self.loras = loras;
     }
 
     /// Override the `denoise` level (`(0, 1]`) when a `StartFrame` is supplied.
@@ -1499,7 +1515,7 @@ impl Flux3KleinPipeline {
     }
 
     pub fn vae(&self) -> Option<&Flux2Vae> {
-        self.vae.as_ref()
+        self.vae.as_deref()
     }
 
     /// Execute [`Pipeline::generate`] and encode the decoded RGB8 image into PNG bytes.
@@ -1530,7 +1546,7 @@ impl Flux3KleinPipeline {
 
     fn effective_patch_px(&self) -> u32 {
         self.vae
-            .as_ref()
+            .as_deref()
             .map_or(FLUX3_PATCH_PX, Flux2Vae::patch_px)
     }
 
@@ -1795,15 +1811,22 @@ impl Pipeline for Flux3KleinPipeline {
             cond_refs.push(canvas_media);
         }
 
+        let vae_ctx_owned = self
+            .vae_engine
+            .as_ref()
+            .map(|e| StepCtx::with_engine(Arc::clone(e), 64 * 1024 * 1024))
+            .transpose()?;
+
         let mut ref_tokens_bf16 = Vec::new();
         let mut ref_grids: Vec<(u32, u32)> = Vec::new();
         let mut total_ref_tokens = 0usize;
         if !cond_refs.is_empty() {
-            ctx.begin_step();
+            let vae_ctx = vae_ctx_owned.as_ref().unwrap_or(&ctx);
+            vae_ctx.begin_step();
             let count = cond_refs.len();
             for media in &cond_refs {
                 let (tok_bytes, r, c) = self.encode_reference_media(
-                    &ctx,
+                    vae_ctx,
                     media,
                     count,
                     patch_px,
@@ -1841,7 +1864,8 @@ impl Pipeline for Flux3KleinPipeline {
                 )));
             }
             if denoise < 1.0 {
-                ctx.begin_step();
+                let vae_ctx = vae_ctx_owned.as_ref().unwrap_or(&ctx);
+                vae_ctx.begin_step();
                 let start_bf16 = if let Some(ref canvas_media) = upscale_canvas {
                     let vae = self.vae.as_ref().ok_or_else(|| {
                         strassen::Error::Unsupported(
@@ -1849,7 +1873,7 @@ impl Pipeline for Flux3KleinPipeline {
                         )
                     })?;
                     let (toks, _, _) = vae.encode_rgb8_to_tokens(
-                        &ctx,
+                        vae_ctx,
                         &canvas_media.bytes,
                         req.width,
                         req.height,
@@ -1857,7 +1881,7 @@ impl Pipeline for Flux3KleinPipeline {
                     toks
                 } else {
                     self.encode_start_frame(
-                        &ctx,
+                        vae_ctx,
                         sm,
                         req.width,
                         req.height,
@@ -1974,9 +1998,10 @@ impl Pipeline for Flux3KleinPipeline {
         if let Some(ref vae) = self.vae
             && vae.has_decoder()
         {
-            ctx.begin_step();
+            let vae_ctx = vae_ctx_owned.as_ref().unwrap_or(&ctx);
+            vae_ctx.begin_step();
             let decoded =
-                vae.decode_tokens_to_rgb8(&ctx, &lat_out, rows, cols, self.tile_config)?;
+                vae.decode_tokens_to_rgb8(vae_ctx, &lat_out, rows, cols, self.tile_config)?;
             let img_tensor = Tensor::from_host_bytes(
                 decoded.rgb8,
                 [decoded.height as usize, decoded.width as usize, 3],

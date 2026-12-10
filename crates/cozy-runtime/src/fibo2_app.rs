@@ -51,7 +51,9 @@ use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+use crate::warm_cache::{
+    ConstructionWarmCache, SharedFlux2VaeCache, SharedFlux2VaeEntry, SharedVaeKey, WarmRunner,
+};
 
 #[cfg(feature = "cuda")]
 use fibo_2::{BriaFibo2Transformer2DModel, Fibo2Config, Flux2Vae};
@@ -396,6 +398,9 @@ fn upsampler_llm_config(
     cfg.model_snapshot = Some(binding.0.clone());
     cfg.model_store = binding.1.clone();
     cfg.model_component = Some(binding.2.clone());
+    // Clear any inherited text-encoder `weights_fingerprint` so switching between the text
+    // encoder and an upsampler VLM never falsely treats them as sharing weights.
+    cfg.weights_fingerprint = None;
     cfg.construction = format!("fibo2-{tag}");
     cfg
 }
@@ -705,29 +710,38 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
     Ok((images, false, peak_vram_bytes))
 }
 
-/// Build the exact [`WarmRunnerKey`] for Bria Fibo 2.0 (`Fibo2Pipeline` + `Flux2Vae` + active
-/// caller PEFT LoRA slots + active DiT checkpoint, distinguishing Dev `full` vs Edit Turbo `model`).
+/// Build the deterministic runtime adapter fingerprint list for hot-swapping `Arc<LoraSet>` on a
+/// warm [`WarmFibo2Runner`] without invalidating base DiT weights.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn fibo2_adapter_keys(lora_digests: &[(String, String)]) -> Vec<WarmAdapterKey> {
+    lora_digests
+        .iter()
+        .map(|(name, sha)| WarmAdapterKey::new(name.clone(), sha.clone(), "lora", 1.0))
+        .collect()
+}
+
+/// Build the base-only [`WarmRunnerKey`] for Bria Fibo 2.0 (`Fibo2Pipeline` + shared `Flux2Vae`
+/// + active DiT checkpoint, distinguishing Dev `full` vs Edit Turbo `model`).
+///
+/// Owner decision (2026-12-10, #4296): caller PEFT LoRA slots are decoupled from `WarmRunnerKey`
+/// so swapping/toggling LoRAs reuses the resident base `Fibo2Pipeline` and swaps ONLY `Arc<LoraSet>`.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn build_fibo2_warm_key(
     device: i32,
     vram_budget_bytes: u64,
     primary_sha256: &str,
-    vae_sha256: &str,
-    lora_digests: &[(String, String)],
+    vae_weights_fp: &str,
+    _lora_digests: &[(String, String)],
     quant_policy: QuantPolicy,
 ) -> WarmRunnerKey {
-    let adapters = lora_digests
-        .iter()
-        .map(|(name, sha)| WarmAdapterKey::new(name.clone(), sha.clone(), "lora", 1.0));
     WarmRunnerKey::new(
         ModelFamily::Fibo2,
         device,
         vram_budget_bytes,
         primary_sha256,
-        vae_sha256,
+        vae_weights_fp,
         quant_policy,
     )
-    .with_adapters(adapters)
 }
 
 /// Resident GPU runner for `ModelFamily::Fibo2` cached across warm invokes on `LoadedConstruction`.
@@ -737,6 +751,7 @@ pub(crate) fn build_fibo2_warm_key(
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmFibo2Runner {
     pipeline: Fibo2Pipeline,
+    active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
 
@@ -756,6 +771,7 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
     vae_checkpoint: Option<Arc<Checkpoint>>,
     lora_slots: &[Fibo2LoraSlot],
     warm_cache: &ConstructionWarmCache,
+    shared_flux2_vae: &SharedFlux2VaeCache,
     device: i32,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
@@ -785,15 +801,18 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
         })?;
 
     let quant_policy = QuantPolicy::auto();
+    let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(device, &vae_source);
+    let vae_warm_tag = vae_key.warm_key_tag();
     let lora_digests: Vec<(String, String)> = lora_slots
         .iter()
         .map(|s| (s.slot_name.clone(), s.sha256.clone()))
         .collect();
+    let requested_adapters = fibo2_adapter_keys(&lora_digests);
     let warm_key = build_fibo2_warm_key(
         device,
         vram_budget_bytes,
         &dit_checkpoint.id().sha256,
-        &vae_source.id().sha256,
+        &vae_warm_tag,
         &lora_digests,
         quant_policy.clone(),
     );
@@ -803,7 +822,20 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
         let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
-        Some(WarmRunner::Fibo2(runner)) => *runner,
+        Some(WarmRunner::Fibo2(mut runner)) => {
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set = load_fibo2_lora_set(lora_slots)?;
+                runner.pipeline.set_loras(lora_set);
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "Fibo 2.0 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+            *runner
+        }
         _ => {
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -826,13 +858,42 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = BriaFibo2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
-            let vae = Flux2Vae::from_checkpoint(Arc::clone(&engine), vae_source)?;
 
-            let mut pipeline = Fibo2Pipeline::new(Arc::clone(&engine), transformer).with_vae(vae);
+            let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
+                vae_key.clone(),
+                || -> Result<SharedFlux2VaeEntry> {
+                    let vae_engine = Engine::cuda(
+                        EngineConfig::new()
+                            .with_device(device)
+                            .with_sidecar_path(sidecar_path)
+                            .with_vmm_streaming(false),
+                    )?;
+                    let vae =
+                        Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(&vae_source))?;
+                    Ok(SharedFlux2VaeEntry {
+                        vae: Arc::new(vae),
+                        engine: vae_engine,
+                    })
+                },
+            )?;
+            if vae_hit {
+                tracing::info!(
+                    vae_weights_fp = %vae_key.weights_fingerprint,
+                    vae_config_fp = %vae_key.config_fingerprint,
+                    "Fibo 2.0 reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+                );
+            }
+
+            let mut pipeline = Fibo2Pipeline::new(Arc::clone(&engine), transformer)
+                .with_shared_vae(shared_vae.vae, shared_vae.engine);
             if let Some(lora_set) = load_fibo2_lora_set(lora_slots)? {
                 pipeline = pipeline.with_loras(lora_set);
             }
-            WarmFibo2Runner { pipeline, engine }
+            WarmFibo2Runner {
+                pipeline,
+                active_adapters: requested_adapters.clone(),
+                engine,
+            }
         }
     };
 
@@ -1261,5 +1322,16 @@ mod tests {
         assert_eq!(images[0].width, 32);
         assert_eq!(images[0].height, 32);
         assert!(images[0].png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // `upsampler_llm_config` must clear any inherited text-encoder `weights_fingerprint` so
+        // switching between upsampler VLM and text_encoder always releases the prior model!
+        let mut te_cfg = LlmClientConfig::default();
+        te_cfg.weights_fingerprint = Some("text-encoder-weight-fp".into());
+        let up_cfg = upsampler_llm_config(&te_cfg, &upsampler_slot, "upsampler");
+        assert!(
+            up_cfg.weights_fingerprint.is_none(),
+            "upsampler_llm_config must not inherit text_encoder weights_fingerprint"
+        );
+        assert_eq!(up_cfg.construction, "fibo2-upsampler");
     }
 }
