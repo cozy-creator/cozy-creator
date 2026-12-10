@@ -758,6 +758,13 @@ pub(crate) struct WarmPH3ImageRunner {
     vae_bridge: PH3ImageVaeBridge,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmPH3ImageRunner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.pipeline.engine().release_ephemeral_buffers();
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::PH3Image`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]

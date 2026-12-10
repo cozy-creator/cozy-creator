@@ -1075,6 +1075,13 @@ pub(crate) struct WarmAnimaRunner {
     t5_tokenizer: Arc<Tokenizer>,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmAnimaRunner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.engine.release_ephemeral_buffers();
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Anima`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]

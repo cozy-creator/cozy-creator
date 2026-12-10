@@ -618,7 +618,15 @@ pub(crate) fn build_qwen_image_2_warm_key(
 /// Resident GPU runner for `ModelFamily::QwenImage2` cached across warm invokes.
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmQwenImage2Runner {
+    engine: Arc<Engine>,
     pipeline: QwenImage2Pipeline,
+}
+
+#[cfg(feature = "cuda")]
+impl WarmQwenImage2Runner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.engine.release_ephemeral_buffers();
+    }
 }
 
 /// Live CUDA GPU execution for `ModelFamily::QwenImage2` wired to real `cozy-llama` Qwen3-VL
@@ -715,10 +723,10 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
             );
 
             let adapters = load_qwen_image_2_adapter_stack(adapter_slots, params.turbo)?;
-            let pipeline = QwenImage2Pipeline::new(engine, weights, true)
+            let pipeline = QwenImage2Pipeline::new(Arc::clone(&engine), weights, true)
                 .with_vae(vae)
                 .with_adapters(adapters);
-            WarmQwenImage2Runner { pipeline }
+            WarmQwenImage2Runner { engine, pipeline }
         }
     };
 

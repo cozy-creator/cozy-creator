@@ -804,6 +804,13 @@ pub(crate) struct WarmLtx25Runner {
     vocoder: LTX2VocoderWithBWE,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmLtx25Runner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.pipeline.engine().release_ephemeral_buffers();
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Ltx25`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]

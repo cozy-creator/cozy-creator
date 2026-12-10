@@ -415,10 +415,16 @@ const FALLBACK_LLM_SIDECAR_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Thread-safe cache slot for the companion `cozy-llama` IPC client so `varena`'s cooperative
 /// donor thread can observe and evict an idle sidecar's VRAM under multi-model GPU pressure
 /// without ever contending with an in-flight `Invoke`.
+///
+/// For shared per-GPU daemons, remembers `(endpoint_path, daemon_pid)` even after closing the
+/// idle IPC connection (e.g. on `Map(Level::Ram)`) so `LlmSidecarVramDonor` remains armed and can
+/// reconnect on demand to unload LLM weights when a non-LLM peer (SDXL, BiRefNet, RelayVSR, etc.)
+/// needs VRAM.
 struct SharedLlmClientCache {
     slot: Arc<Mutex<Option<CozyLlamaClient>>>,
     in_flight: Arc<AtomicBool>,
     child_pid: Arc<AtomicU32>,
+    shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
 }
 
 impl SharedLlmClientCache {
@@ -427,6 +433,20 @@ impl SharedLlmClientCache {
             slot: Arc::new(Mutex::new(None)),
             in_flight: Arc::new(AtomicBool::new(false)),
             child_pid: Arc::new(AtomicU32::new(0)),
+            shared_daemon: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn record_shared_daemon(
+        shared_daemon: &Mutex<Option<(PathBuf, u32)>>,
+        client: Option<&CozyLlamaClient>,
+    ) {
+        if let Some(c) = client
+            && c.is_shared_daemon()
+            && let Some(ep) = c.endpoint_path()
+            && let Some(pid) = c.daemon_pid()
+        {
+            *shared_daemon.lock().unwrap_or_else(|e| e.into_inner()) = Some((ep.to_path_buf(), pid));
         }
     }
 
@@ -444,7 +464,16 @@ impl SharedLlmClientCache {
     }
 
     #[cfg(test)]
+    fn shared_daemon_target(&self) -> Option<(PathBuf, u32)> {
+        self.shared_daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
     fn set(&self, client: Option<CozyLlamaClient>) {
+        Self::record_shared_daemon(&self.shared_daemon, client.as_ref());
         let pid = client
             .as_ref()
             .and_then(CozyLlamaClient::daemon_pid)
@@ -456,11 +485,42 @@ impl SharedLlmClientCache {
         drop(old);
     }
 
+    /// Close and return the cached IPC client while keeping any remembered shared-daemon
+    /// `(endpoint, pid)` descriptor armed for `LlmSidecarVramDonor` so non-LLM peers can still
+    /// reclaim shared daemon VRAM on demand.
     fn take(&self) -> Option<CozyLlamaClient> {
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let taken = guard.take();
+        Self::record_shared_daemon(&self.shared_daemon, taken.as_ref());
         self.child_pid.store(0, Ordering::Release);
         taken
+    }
+
+    /// Reconnect to the remembered detached shared daemon (if any) and synchronously unload its
+    /// resident weights via `Map(Level::Ram)`. Returns `true` if unload succeeded.
+    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+    fn unload_detached_shared_daemon(
+        shared_daemon: &Mutex<Option<(PathBuf, u32)>>,
+        device_spec: &str,
+    ) -> bool {
+        let target = shared_daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some((endpoint, _pid)) = target else {
+            return false;
+        };
+        match CozyLlamaClient::unload_endpoint_to_ram(&endpoint, device_spec) {
+            Ok(()) => true,
+            Err(_) => {
+                // Shared daemon already exited on idle timeout or socket disappeared: disarm.
+                let mut guard = shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|(ep, _)| ep == &endpoint) {
+                    *guard = None;
+                }
+                false
+            }
+        }
     }
 
     fn checkout(&self) -> LlmClientCheckout {
@@ -474,6 +534,7 @@ impl SharedLlmClientCache {
             slot: Arc::clone(&self.slot),
             in_flight: Arc::clone(&self.in_flight),
             child_pid: Arc::clone(&self.child_pid),
+            shared_daemon: Arc::clone(&self.shared_daemon),
             client,
         }
     }
@@ -485,6 +546,7 @@ impl SharedLlmClientCache {
             slot: Arc::clone(&self.slot),
             in_flight: Arc::clone(&self.in_flight),
             child_pid: Arc::clone(&self.child_pid),
+            shared_daemon: Arc::clone(&self.shared_daemon),
         })
     }
 }
@@ -495,6 +557,7 @@ struct LlmClientCheckout {
     slot: Arc<Mutex<Option<CozyLlamaClient>>>,
     in_flight: Arc<AtomicBool>,
     child_pid: Arc<AtomicU32>,
+    shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
     client: Option<CozyLlamaClient>,
 }
 
@@ -507,6 +570,7 @@ impl LlmClientCheckout {
 impl Drop for LlmClientCheckout {
     fn drop(&mut self) {
         let client = self.client.take();
+        SharedLlmClientCache::record_shared_daemon(&self.shared_daemon, client.as_ref());
         let pid = client
             .as_ref()
             .and_then(CozyLlamaClient::daemon_pid)
@@ -526,17 +590,45 @@ struct LlmSidecarVramDonor {
     slot: Arc<Mutex<Option<CozyLlamaClient>>>,
     in_flight: Arc<AtomicBool>,
     child_pid: Arc<AtomicU32>,
+    shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 impl varena::ExternalVramDonor for LlmSidecarVramDonor {
     fn holdings(&self) -> (u64, u64) {
-        let pid = self.child_pid.load(Ordering::Acquire);
+        let active_pid = self.child_pid.load(Ordering::Acquire);
+        let (pid, detached_shared) = if active_pid != 0 {
+            (active_pid, false)
+        } else {
+            let shared_pid = self
+                .shared_daemon
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, |(_, pid)| *pid);
+            (shared_pid, shared_pid != 0)
+        };
         if pid == 0 {
             return (0, 0);
         }
-        let held = varena::nvml_process_used_bytes(self.device, pid)
-            .unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES);
+        let held = match varena::nvml_process_used_bytes(self.device, pid) {
+            Some(bytes) => bytes,
+            None if detached_shared => {
+                // Check if the detached shared daemon socket is gone (exited on idle timeout).
+                let exists = self
+                    .shared_daemon
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|(ep, _)| ep.exists());
+                if !exists {
+                    *self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return (0, 0);
+                }
+                FALLBACK_LLM_SIDECAR_VRAM_BYTES
+            }
+            None => FALLBACK_LLM_SIDECAR_VRAM_BYTES,
+        };
         let idle = if self.in_flight.load(Ordering::Acquire) {
             0
         } else {
@@ -553,10 +645,45 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         if self.in_flight.load(Ordering::Acquire) {
             return 0;
         }
-        let Some(mut client) = guard.take() else {
+        let taken = guard.take();
+        if taken.is_some() {
             self.child_pid.store(0, Ordering::Release);
+        }
+        drop(guard);
+
+        let Some(mut client) = taken else {
+            // No open local socket (e.g. closed by `Map(Level::Ram)`), but a detached shared
+            // daemon may still hold 8–24 GiB on this GPU: reconnect on demand and unload it so
+            // non-LLM peers (SDXL, BiRefNet, RelayVSR, etc.) never OOM.
+            let target = self
+                .shared_daemon
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let Some((endpoint, pid)) = target else {
+                return 0;
+            };
+            let before_bytes = varena::nvml_process_used_bytes(self.device, pid)
+                .unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES);
+            let dev_spec = format!("cuda:{}", self.device);
+            if SharedLlmClientCache::unload_detached_shared_daemon(&self.shared_daemon, &dev_spec) {
+                let after_bytes =
+                    varena::nvml_process_used_bytes(self.device, pid).unwrap_or(0);
+                let freed = before_bytes.saturating_sub(after_bytes);
+                tracing::info!(
+                    device = self.device,
+                    pid,
+                    endpoint = %endpoint.display(),
+                    freed_mib = freed / (1024 * 1024),
+                    after_mib = after_bytes / (1024 * 1024),
+                    wanted_mib = wanted_bytes / (1024 * 1024),
+                    "reconnected to detached shared cozy-llama daemon and unloaded weights on varena reclaim"
+                );
+                return freed;
+            }
             return 0;
         };
+
         let pid = client.daemon_pid().unwrap_or(0);
         let is_shared = client.is_shared_daemon();
         let before_bytes = if pid != 0 {
@@ -565,8 +692,6 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         } else {
             0
         };
-        self.child_pid.store(0, Ordering::Release);
-        drop(guard);
 
         // First attempt a fast synchronous in-process unload (`Map(Level::Ram)` on `"*"`)
         // outside the lock: frees 8–24 GiB of LLM weights while keeping the shared `cozy-llama`
@@ -10652,5 +10777,121 @@ mod tests {
         )
         .unwrap();
         assert_eq!(miss_frame.outcome.unwrap().code, "missing_weights");
+    }
+
+    #[test]
+    fn shared_llm_donor_remains_armed_across_map_ram_and_unloads_detached_daemon_on_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let sock = dir.path().join("shared-donor-reclaim.ipc");
+        let listener = platform::ipc::LocalListener::bind(&sock).unwrap();
+        let map_ram_seen = Arc::new(AtomicBool::new(false));
+        let map_ram_srv = Arc::clone(&map_ram_seen);
+
+        // Multi-connection mock shared `cozy-llama` server: serves initial client, then accepts
+        // the on-demand donor reconnect after `Map(Level::Ram)` dropped the first socket.
+        let srv = std::thread::spawn(move || {
+            let own = platform::process::Birth::own()
+                .and_then(|b| platform::process::Exact::open(&b))
+                .unwrap()
+                .unwrap();
+            for _ in 0..2 {
+                let mut stream = listener.accept_unless(&own).unwrap().unwrap();
+                while let Some(raw) = executor_api::read_frame(&mut stream).unwrap() {
+                    match Command::decode(&raw).unwrap() {
+                        Command::Hello => {
+                            executor_api::write_frame(
+                                &mut stream,
+                                &json!({"reply": "hello", "ok": true, "pid": std::process::id()}),
+                            )
+                            .unwrap();
+                        }
+                        Command::Start(_) => {
+                            executor_api::write_frame(
+                                &mut stream,
+                                &json!({"reply": "start", "ok": true}),
+                            )
+                            .unwrap();
+                        }
+                        Command::Map(map) => {
+                            if map.level == Level::Ram && map.construction == "*" {
+                                map_ram_srv.store(true, Ordering::Release);
+                            }
+                            executor_api::write_frame(
+                                &mut stream,
+                                &json!({"reply": "map", "ok": true, "unloaded": 1}),
+                            )
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        assert!(
+            session
+                .handle_command(sample_load_command(&header_path))
+                .unwrap()
+                .ok
+        );
+        assert!(
+            session
+                .handle_command(Command::Map(Map {
+                    construction: "c1".into(),
+                    level: Level::Gpu,
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+
+        let client = crate::llm_client::CozyLlamaClient::connect(&LlmClientConfig {
+            endpoint: Some(sock.clone()),
+            auto_spawn: false,
+            ..LlmClientConfig::default()
+        })
+        .unwrap();
+        assert!(client.is_shared_daemon());
+        assert_eq!(client.endpoint_path(), Some(sock.as_path()));
+        session.llm_client_cache.set(Some(client));
+
+        // Demote to host RAM: closes idle IPC socket, yet MUST keep shared-daemon descriptor armed!
+        assert!(
+            session
+                .handle_command(Command::Map(Map {
+                    construction: "c1".into(),
+                    level: Level::Ram,
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        assert!(session.llm_client_cache.is_none());
+        let (ep, pid) = session
+            .llm_client_cache
+            .shared_daemon_target()
+            .expect("shared-daemon donor descriptor must stay armed across Map(Level::Ram)");
+        assert_eq!(ep, sock);
+        assert_eq!(pid, std::process::id());
+
+        // Cooperative VRAM reclaim for a non-LLM peer (e.g. SDXL/BiRefNet) reconnects on demand
+        // and sends synchronous `Map(Level::Ram, "*")` to unload the shared daemon's LLM weights.
+        assert!(SharedLlmClientCache::unload_detached_shared_daemon(
+            &session.llm_client_cache.shared_daemon,
+            "cuda:0",
+        ));
+        assert!(
+            map_ram_seen.load(Ordering::Acquire),
+            "detached shared daemon must receive Map(Level::Ram, \"*\") on VRAM reclaim"
+        );
+        srv.join().unwrap();
     }
 }

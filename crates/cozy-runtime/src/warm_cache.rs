@@ -339,12 +339,27 @@ pub(crate) enum WarmRunner {
 
 #[cfg(feature = "cuda")]
 impl WarmRunner {
-    /// Release non-`varena` GPU ephemeral activation caches (such as SDXL's step scratch state)
-    /// when demoting a warm runner to host RAM, so `varena::reclaim_idle` returns 100% of GPU
-    /// physical pages while pre-packed weight regions remain resident in host RAM.
+    /// Release non-`varena` GPU ephemeral activation caches, scratch slabs (`cuMemAlloc`),
+    /// conv/LoRA scratch buffers, and captured `CUgraphExec`s across EVERY warm runner variant
+    /// when demoting to host RAM, so `varena::reclaim_idle` returns ~100% of GPU VRAM while
+    /// pre-packed weight regions (`CheckpointRegionSource`) remain resident in host RAM.
     pub(crate) fn release_gpu_ephemera(&mut self) {
-        if let Self::Sdxl(runner) = self {
-            runner.clear_step_cache();
+        match self {
+            Self::Flux2(r) => r.release_gpu_ephemera(),
+            Self::Sdxl(r) => r.release_gpu_ephemera(),
+            Self::PH3Image(r) => r.release_gpu_ephemera(),
+            Self::QwenImage2(r) => r.release_gpu_ephemera(),
+            Self::Flux3Klein(r) => r.release_gpu_ephemera(),
+            Self::Krea2(r) => r.release_gpu_ephemera(),
+            Self::MossImage(r) => r.release_gpu_ephemera(),
+            Self::Fibo2(r) => r.release_gpu_ephemera(),
+            Self::MinimaxH3Image(r) => r.release_gpu_ephemera(),
+            Self::MinimaxH3(r) => r.release_gpu_ephemera(),
+            Self::Ltx25(r) => r.release_gpu_ephemera(),
+            Self::RelayVsr(r) => r.release_gpu_ephemera(),
+            Self::BiRefNet(r) => r.release_gpu_ephemera(),
+            Self::UpscaleDat2(r) => r.release_gpu_ephemera(),
+            Self::Anima(r) => r.release_gpu_ephemera(),
         }
     }
 }

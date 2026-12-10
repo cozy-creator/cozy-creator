@@ -433,6 +433,13 @@ pub(crate) struct WarmMossImageRunner {
     engine: Arc<Engine>,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmMossImageRunner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.engine.release_ephemeral_buffers();
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::MossImage`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]

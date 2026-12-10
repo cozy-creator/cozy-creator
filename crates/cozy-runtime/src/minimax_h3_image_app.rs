@@ -601,6 +601,13 @@ pub(crate) struct WarmMinimaxH3ImageRunner {
     vae_bridge: H3ImageVaeBridge,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmMinimaxH3ImageRunner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.pipeline.engine().release_ephemeral_buffers();
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::MinimaxH3Image`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]

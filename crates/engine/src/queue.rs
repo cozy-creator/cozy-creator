@@ -34,6 +34,9 @@ pub(crate) fn job(record: &Execution) -> bool {
 
 pub(crate) struct Queue {
     turn: Option<Turn>,
+    /// Most recently started model and its consecutive served count (used so an unstarted cold
+    /// turn yields back to a staggered warm arrival ONLY while within `max_coalesce_batch`).
+    last_started: Option<(String, usize)>,
     /// Each ready job's `(root_seq, model)` from the most recent `order` pass.
     models: HashMap<String, (u64, String)>,
     /// How many times a younger job of another model started while this job was waiting.
@@ -49,6 +52,7 @@ impl Default for Queue {
     fn default() -> Self {
         Self {
             turn: None,
+            last_started: None,
             models: HashMap::new(),
             skips: HashMap::new(),
             waiting_since: HashMap::new(),
@@ -65,6 +69,9 @@ struct Turn {
     /// Number of jobs started in this turn.
     served: usize,
     started: bool,
+    /// Set when this turn was chosen because the previous model hit the batch or starvation cap,
+    /// so an unstarted cold turn will NOT yield back to the capped model.
+    cap_rotated_from: Option<String>,
 }
 
 impl Queue {
@@ -130,6 +137,19 @@ impl Queue {
             skips >= self.max_starve_skips || waited >= self.max_starve_age
         };
 
+        let warm_eligible = |m: &str| -> bool {
+            warm.contains(m)
+                && self
+                    .last_started
+                    .as_ref()
+                    .is_none_or(|(last_m, served)| last_m != m || *served < self.max_coalesce_batch)
+        };
+
+        let oldest_starved = roots
+            .first()
+            .is_some_and(|(oldest_id, _, _)| is_starved(oldest_id));
+
+        let mut cap_rotated = false;
         let keep_turn = self.turn.as_ref().is_some_and(|turn| {
             let has_same = roots.iter().any(|(_, _, m)| *m == &turn.model);
             if !has_same {
@@ -139,7 +159,23 @@ impl Queue {
             match oldest_other {
                 None => true,
                 Some((other_id, _, _)) => {
-                    turn.served < self.max_coalesce_batch && !is_starved(other_id)
+                    if turn.served >= self.max_coalesce_batch || is_starved(other_id) {
+                        cap_rotated = true;
+                        return false;
+                    }
+                    // If this turn has not started yet, is NOT warm on GPU, and was NOT forced by
+                    // a batch/starvation cap rotation, yield immediately if a staggered arrival
+                    // matches a warm GPU model (e.g. `A1` running, `B1` arrives at t=2.00s, `A2`
+                    // arrives at t=2.05s -> coalesce `A2` ahead of `B1`!).
+                    if !turn.started
+                        && turn.cap_rotated_from.is_none()
+                        && !warm.contains(turn.model.as_str())
+                        && !oldest_starved
+                        && roots.iter().any(|(_, _, m)| warm_eligible(m.as_str()))
+                    {
+                        return false;
+                    }
+                    true
                 }
             }
         });
@@ -150,19 +186,20 @@ impl Queue {
                 if is_starved(oldest_id) {
                     // Hard fairness floor: an overdue/starved oldest job always gets the next turn.
                     Some((*oldest_model).clone())
-                } else if previous.is_none() {
-                    // Idle/fresh turn: prefer a ready job whose model is already warm on GPU.
+                } else if cap_rotated {
+                    // Previous turn hit batch/starvation cap: MUST rotate to a different model.
                     roots
                         .iter()
-                        .find(|(_, _, m)| warm.contains(m.as_str()))
+                        .find(|(_, _, m)| Some(*m) != previous.as_ref() && warm_eligible(m.as_str()))
+                        .or_else(|| roots.iter().find(|(_, _, m)| Some(*m) != previous.as_ref()))
+                        .or(roots.first())
                         .map(|(_, _, m)| (*m).clone())
-                        .or_else(|| Some((*oldest_model).clone()))
                 } else {
-                    // Rotating after finishing or capping `previous`: pick another model (preferring
-                    // one already warm on GPU if multiple wait, else the oldest waiting non-previous).
+                    // Idle/fresh turn or staggered warm arrival: prefer an eligible warm GPU model
+                    // first; otherwise fall back to oldest non-previous (or oldest overall).
                     roots
                         .iter()
-                        .find(|(_, _, m)| Some(*m) != previous.as_ref() && warm.contains(m.as_str()))
+                        .find(|(_, _, m)| warm_eligible(m.as_str()))
                         .or_else(|| roots.iter().find(|(_, _, m)| Some(*m) != previous.as_ref()))
                         .or(roots.first())
                         .map(|(_, _, m)| (*m).clone())
@@ -170,10 +207,19 @@ impl Queue {
             } else {
                 None
             };
-            self.turn = next_model.map(|model| Turn {
-                model,
-                served: 0,
-                started: false,
+            self.turn = next_model.map(|model| {
+                // Resume consecutive `served` count when coalescing back onto the active warm
+                // model so staggered arrivals can never evade `max_coalesce_batch`.
+                let resumed_served = match &self.last_started {
+                    Some((last_m, count)) if last_m == &model => *count,
+                    _ => 0,
+                };
+                Turn {
+                    model,
+                    served: resumed_served,
+                    started: false,
+                    cap_rotated_from: cap_rotated.then(|| previous.unwrap_or_default()),
+                }
             });
         }
 
@@ -197,13 +243,21 @@ impl Queue {
             Some(turn) if turn.model == started_model => {
                 turn.started = true;
                 turn.served = turn.served.saturating_add(1);
+                turn.cap_rotated_from = None;
+                self.last_started = Some((started_model.clone(), turn.served));
             }
             _ => {
+                let next_count = match &self.last_started {
+                    Some((last_m, count)) if last_m == &started_model => count.saturating_add(1),
+                    _ => 1,
+                };
                 self.turn = Some(Turn {
                     model: started_model.clone(),
-                    served: 1,
+                    served: next_count,
                     started: true,
+                    cap_rotated_from: None,
                 });
+                self.last_started = Some((started_model.clone(), next_count));
             }
         }
         // Charge one skip to every older waiting job of another model that `run` overtook.
@@ -431,5 +485,62 @@ mod tests {
         assert_eq!(ordered[0].id, "child1");
         assert_eq!(ordered[1].id, "2");
         assert_eq!(ordered[2].id, "1");
+    }
+
+    #[test]
+    fn staggered_warm_arrival_preempts_unstarted_cold_turn_but_respects_batch_cap() {
+        let mut q = Queue::with_caps(4, 4, Duration::from_secs(60));
+        let t0 = Instant::now();
+        let warm_a = HashSet::from(["A".to_owned()]);
+
+        // t=0: A1 starts on GPU 0.
+        let r0 = q.order_at(vec![make_job(1, "A")], &HashSet::new(), t0, model_of);
+        assert_eq!(r0[0].id, "1");
+        q.started(&r0[0]);
+
+        // t=2.00s: B1 arrives first while A1 is still running -> `order` runs with only B1 ready.
+        let r1 = q.order_at(vec![make_job(2, "B")], &warm_a, t0 + Duration::from_millis(2000), model_of);
+        assert_eq!(r1[0].id, "2");
+        // Note: B1 did NOT start (GPU 0 still busy running A1).
+
+        // t=2.05s (50ms later): A2 arrives while A1 is still running -> unstarted cold turn B MUST
+        // yield to warm model A so A2 runs before B1!
+        let r2 = q.order_at(
+            vec![make_job(2, "B"), make_job(3, "A")],
+            &warm_a,
+            t0 + Duration::from_millis(2050),
+            model_of,
+        );
+        assert_eq!(
+            r2[0].id, "3",
+            "staggered warm arrival A2 (id=3) must coalesce ahead of unstarted cold B1 (id=2)"
+        );
+        q.started(&r2[0]);
+
+        // Now run A3 and A4 (total consecutive A served = 4 == max_coalesce_batch).
+        for seq in [4u64, 5] {
+            let r = q.order_at(
+                vec![make_job(2, "B"), make_job(seq, "A")],
+                &warm_a,
+                t0 + Duration::from_millis(2100 + seq * 10),
+                model_of,
+            );
+            assert_eq!(r[0].id, seq.to_string());
+            q.started(&r[0]);
+        }
+
+        // Next, B1 is alone for a dispatch tick, then A5 arrives 50ms later: because A already hit
+        // max_coalesce_batch (4), A5 MUST NOT preempt B1!
+        let _ = q.order_at(vec![make_job(2, "B")], &warm_a, t0 + Duration::from_millis(2300), model_of);
+        let r_capped = q.order_at(
+            vec![make_job(2, "B"), make_job(6, "A")],
+            &warm_a,
+            t0 + Duration::from_millis(2350),
+            model_of,
+        );
+        assert_eq!(
+            r_capped[0].id, "2",
+            "after max_coalesce_batch=4 consecutive A runs, staggered A5 must NOT preempt B1"
+        );
     }
 }

@@ -652,6 +652,58 @@ impl Engine {
         }
     }
 
+    /// Release ephemeral GPU scratch buffers (`scratch_slabs`, `conv_im2col_buf`, `conv_out_buf`,
+    /// `lora_cache`) and captured CUDA graphs while keeping `weight_regions` (and their pre-packed
+    /// `CheckpointRegionSource` host-RAM buffers) intact for fast PCIe reload on `Map(Level::Gpu)`.
+    ///
+    /// Bumps `graph_scratch_generation` so every live `StepGraph` safely detects invalidation and
+    /// recaptures cleanly on the next `Invoke` without dereferencing freed scratch buffers.
+    pub fn release_ephemeral_buffers(&self) {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                cpu.scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let _ = cuda.sync_compute_stream();
+                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+                if let Some(ref upload) = cuda.varena_upload {
+                    let _ = upload.sync_copy_stream();
+                }
+                if let Ok(mut rt) = cuda.runtime.lock() {
+                    rt.destroy_block_graphs();
+                }
+                cuda.graph_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                cuda.scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                cuda.lora_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                let _ = cuda
+                    .conv_im2col_buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let _ = cuda
+                    .conv_out_buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
     /// Release all registered weight regions, captured CUDA graphs, and cached conv/LoRA scratch
     /// buffers on this engine after draining GPU streams.
     ///

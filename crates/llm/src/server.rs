@@ -1118,13 +1118,16 @@ impl ExecutorServer {
 
     fn on_start(&mut self, start: Start) -> Value {
         let t0 = Instant::now();
-        if !start.devices.is_empty() {
-            self.devices = start.devices;
-            self.engine_config.main_gpu = parse_first_device(&self.devices);
-        } else if self.devices.is_empty() {
-            self.engine_config.n_gpu_layers = 0;
-        }
-        self.shared = start.shared;
+        let next_devices = if !start.devices.is_empty() {
+            start.devices
+        } else {
+            self.devices.clone()
+        };
+        let next_main_gpu = if !next_devices.is_empty() {
+            parse_first_device(&next_devices)
+        } else {
+            self.engine_config.main_gpu
+        };
 
         let display_min = start.display_limit.iter().copied().filter(|&n| n > 0).min();
         let start_budget = match (start.gpu_memory_limit, display_min) {
@@ -1133,10 +1136,12 @@ impl ExecutorServer {
         };
         let budget = start_budget.or_else(|| self.allocator.snapshot().budget_bytes);
 
+        // Validate and install `varena` BEFORE mutating `self.devices` / `self.engine_config` so
+        // a refused conflicting-device `Start` on a shared multi-client daemon never corrupts
+        // live server state.
         #[cfg(all(feature = "cuda", feature = "llama"))]
-        if !start.import_only && !self.devices.is_empty() {
-            let device = self.engine_config.main_gpu;
-            if let Err(err) = self.ensure_varena_installed(device, budget) {
+        if !start.import_only && !next_devices.is_empty() {
+            if let Err(err) = self.ensure_varena_installed(next_main_gpu, budget) {
                 return refusal("start", "cuda_init_failed", err);
             }
         } else {
@@ -1147,6 +1152,14 @@ impl ExecutorServer {
         {
             self.allocator.set_budget(budget);
         }
+
+        self.devices = next_devices;
+        if self.devices.is_empty() {
+            self.engine_config.n_gpu_layers = 0;
+        } else {
+            self.engine_config.main_gpu = next_main_gpu;
+        }
+        self.shared = start.shared;
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         json!({
@@ -3561,6 +3574,7 @@ mod tests {
         assert!(cjk_label.contains("モデルパス"), "{cjk_label}");
     }
 
+    #[cfg(not(feature = "llama"))]
     fn write_minimal_q8_checkpoint(store: &Store, seed_byte: u8) -> String {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor};
         let chunk_ref = store.put_bytes(&vec![seed_byte; 34]).expect("put chunk");
@@ -3609,6 +3623,7 @@ mod tests {
             .id()
     }
 
+    #[cfg(not(feature = "llama"))]
     #[test]
     fn lru_eviction_and_map_ram_unload_keep_shared_server_bounded() {
         use executor_api::Binding;
@@ -3680,6 +3695,7 @@ mod tests {
         assert_eq!(server.loaded_constructions_lru(), vec!["llm-a"]);
     }
 
+    #[cfg(not(feature = "llama"))]
     #[test]
     fn multi_client_shared_listener_reuses_loaded_model_across_clients_and_swaps_cleanly() {
         use executor_api::Binding;

@@ -463,6 +463,11 @@ pub mod gpu {
     }
 
     impl Flux2GpuRunner {
+        /// Underlying Strassen [`Engine`] hosting this runner's weight regions and scratch slabs.
+        pub fn engine(&self) -> &Arc<Engine> {
+            &self.engine
+        }
+
         pub fn build(config: &Flux2BenchConfig) -> Result<Self> {
             Self::build_with_checkpoint(None, config)
         }
