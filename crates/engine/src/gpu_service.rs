@@ -935,6 +935,92 @@ fn session_key(plan: &str, start: usize) -> String {
     }
 }
 
+/// Inverse of [`session_key`]: splits `"<plan>@<start>"` back into `(<plan>, <start>)`, defaulting
+/// to `start = 0` when no numeric `@<start>` suffix is present.
+fn parse_session_key(key: &str) -> (&str, usize) {
+    match key.rsplit_once('@') {
+        Some((plan, start)) => match start.parse::<usize>() {
+            Ok(start) => (plan, start),
+            Err(_) => (key, 0),
+        },
+        None => (key, 0),
+    }
+}
+
+/// Per-construction residency record kept in [`Pool::levels`], tracking which GPU lane width the
+/// owning executor holds so multi-GPU affinity can match exact lanes and avoid evicting other
+/// resident models.
+struct ResidentLevel {
+    app: App,
+    level: Level,
+    owner: Birth,
+    width: usize,
+}
+
+/// Build a [`crate::gpu_allocation::GpuAffinity`] hint for `target` from a snapshot of resident
+/// `(construction, lane, level)` entries across the machine's GPUs.
+fn affinity_from_levels<'a>(
+    target: &str,
+    entries: impl IntoIterator<Item = (&'a str, std::ops::Range<usize>, Level)>,
+) -> crate::gpu_allocation::GpuAffinity {
+    let mut affinity = crate::gpu_allocation::GpuAffinity::default();
+    for (construction, lane, level) in entries {
+        if lane.is_empty() {
+            continue;
+        }
+        if construction == target {
+            match level {
+                Level::Gpu => affinity.vram_lanes.push(lane),
+                Level::Host => affinity.ram_lanes.push(lane),
+                _ => {}
+            }
+        } else {
+            match level {
+                Level::Gpu => affinity.other_vram_lanes.push(lane),
+                Level::Host => affinity.other_ram_lanes.push(lane),
+                _ => {}
+            }
+        }
+    }
+    affinity
+}
+
+/// Rank candidate starting GPU indices for placing a `degree`-wide call:
+/// 1. Target construction warm in GPU VRAM (exact lane, then overlap count),
+/// 2. Target construction warm in host RAM (exact lane, then overlap count),
+/// 3. Cold / empty GPUs (fewest GPUs holding other models in VRAM, then host RAM),
+/// 4. Existing executor of the same environment, then most free VRAM room, then lowest GPU index.
+fn rank_placement_starts(
+    starts: std::ops::Range<usize>,
+    degree: usize,
+    affinity: &crate::gpu_allocation::GpuAffinity,
+    hosts: &[usize],
+    room: &BTreeMap<usize, u64>,
+) -> Vec<usize> {
+    let mut candidates: Vec<usize> = starts.collect();
+    candidates.sort_by(|&a, &b| {
+        let key = |start: usize| {
+            let (exact_vram, vram_hits, exact_ram, ram_hits, other_vram, other_ram, rev_start) =
+                affinity.score(start..start + degree);
+            let same_env = hosts.contains(&start);
+            let free_room = room.get(&start).copied().unwrap_or(0);
+            (
+                exact_vram,
+                vram_hits,
+                exact_ram,
+                ram_hits,
+                other_vram,
+                other_ram,
+                same_env,
+                free_room,
+                rev_start,
+            )
+        };
+        key(b).cmp(&key(a))
+    });
+    candidates
+}
+
 /// What is constructed, not which entrypoint names it, so entrypoints whose slots build the same
 /// models share one construction.
 fn construction(generation: &str, application: &str, slots: &[PlanSlot], degree: u32) -> io::Result<String> {
@@ -1045,8 +1131,8 @@ pub(crate) struct Pool {
     /// One pass over the warm sets at a time.
     keeping: Mutex<()>,
     /// Each construction a cached executor holds, by `session_key` of the construction and its
-    /// lane: its (App, level) and exact owner, retained during its call.
-    levels: Mutex<BTreeMap<String, (App, Level, Birth)>>,
+    /// lane: its App, residency level, exact owner, and lane width, retained during its call.
+    levels: Mutex<BTreeMap<String, ResidentLevel>>,
     /// Each envelope GPU and its measurement book, in envelope order.
     devices: Vec<Device>,
     /// Every pair of its GPUs reaches the other over NVLink (NVML): the link a group crosses.
@@ -1759,7 +1845,7 @@ impl Pool {
         if gone.is_empty() {
             return;
         }
-        self.levels.lock().unwrap().retain(|_, (_, _, owner)| !gone.contains(owner));
+        self.levels.lock().unwrap().retain(|_, entry| !gone.contains(&entry.owner));
         self.leaders.lock().unwrap().retain(|_, leader|
             !(leader.env == env && leader.start == start && gone.contains(&leader.birth)));
         self.tenants.lock().unwrap().retain(|_, t|
@@ -2257,17 +2343,28 @@ impl Pool {
     /// Tells executor `pid` its idle constructions `which` go, their models' holds with them (tfs-303): its next call on one
     /// loads it anew. False when it can't be told, or one is running a call now.
     pub(crate) fn release_constructions(&self, pid: u32, which: &[String]) -> bool {
-        let mut models = self.models.lock().unwrap();
-        let Some(entry) = models.get_mut(&pid) else { return false };
-        if which.iter().any(|c| entry.live.contains_key(c)) {
-            return false;
+        {
+            let mut models = self.models.lock().unwrap();
+            let Some(entry) = models.get_mut(&pid) else { return false };
+            if which.iter().any(|c| entry.live.contains_key(c)) {
+                return false;
+            }
+            let Some(line) = &entry.line else { return false };
+            if !line.send(&Command::Release(executor_api::Release { constructions: which.to_vec() })) {
+                return false;
+            }
+            for construction in which {
+                entry.constructions.remove(construction);
+            }
         }
-        let Some(line) = &entry.line else { return false };
-        if !line.send(&Command::Release(executor_api::Release { constructions: which.to_vec() })) {
-            return false;
-        }
-        for construction in which {
-            entry.constructions.remove(construction);
+        // Drop `self.models` before locking `self.levels` and `self.leaders` (preserves lock order).
+        self.levels.lock().unwrap().retain(|key, entry| {
+            !(entry.owner.pid == pid && which.iter().any(|c| c == parse_session_key(key).0))
+        });
+        if let Some(leader) = self.leaders.lock().unwrap().get_mut(&pid) {
+            for construction in which {
+                leader.constructions.remove(construction);
+            }
         }
         true
     }
@@ -2277,7 +2374,21 @@ impl Pool {
         let Some(kept) = self.models.lock().unwrap().get(&pid).filter(|entry| entry.line.is_some()).map(|entry| entry.constructions.clone()) else {
             return;
         };
+        let removed: Vec<String> = session
+            .loaded
+            .keys()
+            .filter(|construction| !kept.contains_key(*construction))
+            .map(|construction| session_key(construction, session.start))
+            .collect();
         session.loaded.retain(|construction, _| kept.contains_key(construction));
+        if !removed.is_empty() {
+            let mut levels = self.levels.lock().unwrap();
+            for key in &removed {
+                if levels.get(key).is_some_and(|entry| entry.owner == session.executor.birth) {
+                    levels.remove(key);
+                }
+            }
+        }
         if let Some(leader) = self.leaders.lock().unwrap().get_mut(&pid) {
             leader.constructions.retain(|construction| kept.contains_key(construction));
         }
@@ -2446,7 +2557,7 @@ impl Pool {
         preparation: Option<&Stoppable>, build: &[String], force: bool) -> io::Result<&'static str> {
         let level = member.level;
         let key = session_key(&plan.construction, start);
-        let holds = self.levels.lock().unwrap().get(&key).map(|(_, level, _)| *level);
+        let holds = self.levels.lock().unwrap().get(&key).map(|entry| entry.level);
         if !force && holds == Some(level) && member.payload.is_none() && build.is_empty() {
             return Ok("mapped");
         }
@@ -2554,8 +2665,8 @@ impl Pool {
     /// The highest level an executor of `plan` holds, on any GPU.
     fn level(&self, plan: &str) -> Option<Level> {
         let levels = self.levels.lock().unwrap();
-        let of_plan = levels.iter().filter(|(key, _)| key.split('@').next() == Some(plan));
-        of_plan.map(|(_, (_, level, _))| *level).max()
+        let of_plan = levels.iter().filter(|(key, _)| parse_session_key(key).0 == plan);
+        of_plan.map(|(_, entry)| entry.level).max()
     }
     fn warm_set(&self, actor: &str) -> Vec<Arc<Member>> {
         let sets = self.members.lock().unwrap();
@@ -2600,6 +2711,9 @@ impl Pool {
             return Ok(Disposition::ProvenEnded(births));
         }
         let mut session = session;
+        // Sync any constructions released mid-call before locking `self.sessions` so they are
+        // never resurrected into `self.levels`.
+        self.released(&mut session);
         loop {
             let mut sessions = self.sessions.lock().unwrap();
             if killed || self.stopped.load(Ordering::Acquire) {
@@ -2623,9 +2737,18 @@ impl Pool {
             }
             session.used = Instant::now();
             let app = (session.generation.clone(), session.application.clone());
+            let width = (session.degree as usize).max(1);
             let mut levels = self.levels.lock().unwrap();
             for (construction, level) in &session.loaded {
-                levels.insert(session_key(construction, session.start), (app.clone(), *level, session.executor.birth.clone()));
+                levels.insert(
+                    session_key(construction, session.start),
+                    ResidentLevel {
+                        app: app.clone(),
+                        level: *level,
+                        owner: session.executor.birth.clone(),
+                        width,
+                    },
+                );
             }
             drop(levels);
             sessions.insert(key, session);
@@ -2722,9 +2845,9 @@ impl Pool {
             .filter(|(_, parent)| parent.ready())
             .map(|(app, _)| (app, Level::Imported))
             .collect();
-        for (app, level, _) in self.levels.lock().unwrap().values() {
-            let held = highest.entry(app.clone()).or_insert(*level);
-            *held = (*held).max(*level);
+        for entry in self.levels.lock().unwrap().values() {
+            let held = highest.entry(entry.app.clone()).or_insert(entry.level);
+            *held = (*held).max(entry.level);
         }
         highest
     }
@@ -3135,8 +3258,14 @@ impl Pool {
     /// so it is waited for; a prefetch's prewarm is stopped with its owner instead. Each
     /// transition is logged on the root run as a `gpu` entry: a grant, a wait naming its current
     /// blocker, and a lane that ended for it as its younger holder's release behind it.
-    pub(crate) fn root_lane(&self, engine: &Engine, root: u64, claims: &mut Claims) -> Result<std::ops::Range<usize>, Option<String>> {
-        let (lane, yielded) = self.allocations.lane(root, claims);
+    pub(crate) fn root_lane(
+        &self,
+        engine: &Engine,
+        root: u64,
+        claims: &mut Claims,
+        affinity: &crate::gpu_allocation::GpuAffinity,
+    ) -> Result<std::ops::Range<usize>, Option<String>> {
+        let (lane, yielded) = self.allocations.lane_with_affinity(root, claims, affinity);
         for (holder, lane) in yielded {
             self.note_gpus(engine, holder, "release", lane, Some(root));
         }
@@ -3171,7 +3300,7 @@ impl Pool {
                             return Err(Some(format!("{name} ended but still holds the GPU this run needs, and nothing will \
                                 free it, so this run failed instead of waiting.")));
                         }
-                        return self.root_lane(engine, root, claims);
+                        return self.root_lane(engine, root, claims, affinity);
                     }
                 }
                 // A root not started yet just stays queued.
@@ -3224,9 +3353,23 @@ impl Pool {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, (_, level, _))| *level == Level::Gpu)
-            .filter_map(|(key, _)| key.split('@').next().map(str::to_owned))
+            .filter(|(_, entry)| entry.level == Level::Gpu)
+            .map(|(key, _)| parse_session_key(key).0.to_owned())
             .collect()
+    }
+
+    /// Per-GPU warm affinity hint for `construction`, distinguishing VRAM (`Level::Gpu`) and host
+    /// RAM (`Level::Host`) residency across all live GPU lanes.
+    pub(crate) fn gpu_affinity(&self, construction: &str) -> crate::gpu_allocation::GpuAffinity {
+        let levels = self.levels.lock().unwrap();
+        affinity_from_levels(
+            construction,
+            levels.iter().map(|(key, entry)| {
+                let (resident, start) = parse_session_key(key);
+                let lane = start..start + entry.width.max(1);
+                (resident, lane, entry.level)
+            }),
+        )
     }
 
     fn hosting(&self, plan: &Plan) -> Vec<(usize, bool)> {
@@ -3293,16 +3436,13 @@ impl Pool {
             self.permit(root, family, start..start + degree, claims).map(|permit| (start, permit))
         };
         let hosts: Vec<usize> = self.hosting(plan).into_iter().map(|(start, _)| start).filter(|s| starts.contains(s)).collect();
-        let mut others: Vec<usize> = starts.clone().filter(|start| !hosts.contains(start)).collect();
-        let room: BTreeMap<usize, u64> = match others.len() > 1 {
-            true => others.iter().map(|&start| (start, self.lane_room(start..start + degree))).collect(),
+        let affinity = self.gpu_affinity(&plan.construction);
+        let room: BTreeMap<usize, u64> = match starts.len() > 1 {
+            true => starts.clone().map(|start| (start, self.lane_room(start..start + degree))).collect(),
             false => BTreeMap::new(),
         };
-        others.sort_by_key(|start| (std::cmp::Reverse(room.get(start).copied().unwrap_or(0)), *start));
-        let placed = hosts
-            .iter()
-            .find_map(|start| take(*start, claims))
-            .or_else(|| others.iter().find_map(|start| take(*start, claims)));
+        let candidates = rank_placement_starts(starts, degree, &affinity, &hosts, &room);
+        let placed = candidates.iter().find_map(|start| take(*start, claims));
         match (&placed, root) {
             (None, Some(root)) if lane.is_none() && hosts.is_empty() => {
                 self.allocations.claim(root, degree, claims);
@@ -3369,17 +3509,6 @@ impl Pool {
                 result
             });
         }
-        let lane = match self.allocations.registered(root) {
-            true => match self.root_lane(engine, root, claims) {
-                Ok(lane) => Some(lane),
-                Err(None) => return Ok(false),
-                Err(Some(why)) => {
-                    engine.fail_unstarted(&record.id, "gpu_holder_ended", why)?;
-                    return Ok(false);
-                }
-            },
-            false => None,
-        };
         let width = width.or_else(|| record.invocation.widths.first().copied());
         let plan = match width.filter(|_| record.invocation.parent.is_empty() && record.invocation.gpus == 0) {
             Some(width) => plan.at(width)?,
@@ -3391,6 +3520,29 @@ impl Pool {
             plan.at(1)?
         } else {
             plan
+        };
+        let lane = match self.allocations.registered(root) {
+            true => {
+                // Resolve the effective construction for this root's width so the affinity hint
+                // matches the exact construction key stored in `self.levels`.
+                let root_width = self.allocations.width(root).min(self.devices.len());
+                let affinity_plan = if root_width > 0 && plan.degree as usize > root_width && !plan.slots.is_empty() {
+                    let entry = api::interface::entrypoint(&held.record.interface, &record.invocation.entrypoint);
+                    plan.clone().at(entry.map_or(1, |entry| self.degree_for(entry, Some(&held.record), root_width as u32)))?
+                } else {
+                    plan.clone()
+                };
+                let affinity = self.gpu_affinity(&affinity_plan.construction);
+                match self.root_lane(engine, root, claims, &affinity) {
+                    Ok(lane) => Some(lane),
+                    Err(None) => return Ok(false),
+                    Err(Some(why)) => {
+                        engine.fail_unstarted(&record.id, "gpu_holder_ended", why)?;
+                        return Ok(false);
+                    }
+                }
+            }
+            false => None,
         };
         // A call prepared before its root's lane was bound narrower (cl-1187) takes the widest group it declares there.
         let plan = match &lane {
@@ -3525,9 +3677,10 @@ impl Pool {
         fetch: Option<Arc<crate::access::Fetch>>,
         preparation: Option<&Stoppable>,
     ) -> io::Result<&'static str> {
-        let retained = self.sessions.lock().unwrap().remove(&session_key(&plan.executor, start));
-        if retained.is_some() {
+        let mut retained = self.sessions.lock().unwrap().remove(&session_key(&plan.executor, start));
+        if let Some(session) = retained.as_mut() {
             self.idle_changed();
+            self.released(session);
         }
         let cancellation = Mutex::new(None::<Cancellation>);
         let halt = Mutex::new(None);
@@ -5885,5 +6038,373 @@ mod zygote_tests {
         handle.join().unwrap().expect("terminate succeeds once Off");
         assert!(!zygote.ready());
         assert_eq!(zygote.birth(), None);
+    }
+}
+
+#[cfg(test)]
+mod gpu_affinity_tests {
+    use super::*;
+
+    fn fake_birth(pid: u32) -> Birth {
+        Birth { pid, boot_id: "test-boot".into(), start_ticks: 100 }
+    }
+
+    fn resident(level: Level, width: usize, pid: u32) -> ResidentLevel {
+        ResidentLevel {
+            app: ("gen-1".into(), "app:main".into()),
+            level,
+            owner: fake_birth(pid),
+            width,
+        }
+    }
+
+    fn make_pool(devices: &str) -> (tempfile::TempDir, Arc<Pool>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": devices }))
+            .expect("gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+        (dir, pool)
+    }
+
+    fn test_plan(construction: &str, executor: &str, degree: u32) -> Plan {
+        Plan {
+            id: format!("plan-{construction}"),
+            construction: construction.into(),
+            executor: executor.into(),
+            installation: "inst".into(),
+            generation: "gen-1".into(),
+            entrypoint: "run".into(),
+            slots: vec![],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree,
+        }
+    }
+
+    #[test]
+    fn parse_session_key_round_trips_start_indices() {
+        assert_eq!(parse_session_key(&session_key("gpu-abc", 0)), ("gpu-abc", 0));
+        assert_eq!(parse_session_key(&session_key("gpu-abc", 1)), ("gpu-abc", 1));
+        assert_eq!(parse_session_key(&session_key("gpu-abc", 3)), ("gpu-abc", 3));
+        assert_eq!(parse_session_key("org/model@v1"), ("org/model@v1", 0));
+        assert_eq!(parse_session_key(&session_key("org/model@v1", 2)), ("org/model@v1", 2));
+    }
+
+    #[test]
+    fn pool_gpu_affinity_and_place_prefer_vram_then_ram_then_cold() {
+        let (_dir, pool) = make_pool("0,1");
+
+        // GPU 0 holds Model A in VRAM, GPU 1 holds Model B in VRAM.
+        {
+            let mut levels = pool.levels.lock().unwrap();
+            levels.insert(session_key("model-a", 0), resident(Level::Gpu, 1, 1001));
+            levels.insert(session_key("model-b", 1), resident(Level::Gpu, 1, 1002));
+        }
+
+        // Model B affinity sees GPU 1 in VRAM and GPU 0 holding another model in VRAM.
+        let aff_b = pool.gpu_affinity("model-b");
+        assert_eq!(aff_b.vram_lanes, vec![1..2]);
+        assert!(aff_b.ram_lanes.is_empty());
+        assert_eq!(aff_b.other_vram_lanes, vec![0..1]);
+
+        // Both registered-root lane binding and standalone Pool::place land Model B on GPU 1.
+        let _hold_b = pool.allocations.register(10, 1);
+        let mut claims = vec![None; 2];
+        let (lane, _) = pool.allocations.lane_with_affinity(10, &mut claims, &aff_b);
+        assert_eq!(lane, crate::gpu_allocation::Lane::Held { lane: 1..2, new: true });
+        pool.allocations.release(10);
+
+        let plan_b = test_plan("model-b", "env-shared", 1);
+        let (start, permit) = pool
+            .place(&plan_b, (Some(11), None), None, &mut vec![None; 2])
+            .expect("place model-b");
+        assert_eq!(start, 1, "Model B must land on GPU 1 where it is warm in VRAM");
+        drop(permit);
+
+        // Work-conserving: while GPU 1 is busy with an active call, another Model B call
+        // starts immediately on free GPU 0 rather than blocking.
+        let busy_gpu1 = pool
+            .allocations
+            .call(Some(99), Some("fam-99"), 1..2, &vec![None; 2])
+            .expect("occupy gpu 1");
+        let (fallback_start, fallback_permit) = pool
+            .place(&plan_b, (Some(12), None), None, &mut vec![None; 2])
+            .expect("work-conserving fallback to gpu 0");
+        assert_eq!(fallback_start, 0);
+        drop((fallback_permit, busy_gpu1));
+
+        // Now GPU 0 holds Model A (VRAM) and GPU 1 is cold/empty.
+        // Even if GPU 0 hosts the same executor env, a new Model C lands on cold GPU 1.
+        {
+            let mut levels = pool.levels.lock().unwrap();
+            levels.clear();
+            levels.insert(session_key("model-a", 0), resident(Level::Gpu, 1, 1001));
+        }
+        {
+            pool.leaders.lock().unwrap().insert(
+                1001,
+                Leader {
+                    private_project: None,
+                    birth: fake_birth(1001),
+                    env: "env-shared".into(),
+                    constructions: std::collections::BTreeSet::from(["model-a".to_owned()]),
+                    start: 0,
+                    lookahead: None,
+                },
+            );
+        }
+        let plan_c = test_plan("model-c", "env-shared", 1);
+        let (start_c, permit_c) = pool
+            .place(&plan_c, (Some(13), None), None, &mut vec![None; 2])
+            .expect("place model-c");
+        assert_eq!(start_c, 1, "Model C must pick cold GPU 1 to preserve Model A on GPU 0");
+        drop(permit_c);
+
+        // GPU 0 holds Model B in Host RAM, GPU 1 holds Model A in VRAM -> Model B picks GPU 0.
+        {
+            let mut levels = pool.levels.lock().unwrap();
+            levels.clear();
+            levels.insert(session_key("model-b", 0), resident(Level::Host, 1, 2001));
+            levels.insert(session_key("model-a", 1), resident(Level::Gpu, 1, 2002));
+        }
+        let (start_b_ram, permit_b_ram) = pool
+            .place(&plan_b, (Some(14), None), None, &mut vec![None; 2])
+            .expect("place model-b from ram");
+        assert_eq!(start_b_ram, 0, "Model B must prefer host-RAM GPU 0 over evicting Model A on GPU 1");
+        drop(permit_b_ram);
+
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn four_gpu_width_two_pool_affinity_and_placement() {
+        let (_dir, pool) = make_pool("0,1,2,3");
+
+        // GPUs 0..2 hold Model A (VRAM, width=2), GPUs 2..4 hold Model B (VRAM, width=2).
+        {
+            let mut levels = pool.levels.lock().unwrap();
+            levels.insert(session_key("model-a-2x", 0), resident(Level::Gpu, 2, 3001));
+            levels.insert(session_key("model-b-2x", 2), resident(Level::Gpu, 2, 3002));
+        }
+
+        let aff_b = pool.gpu_affinity("model-b-2x");
+        assert_eq!(aff_b.vram_lanes, vec![2..4]);
+        assert_eq!(aff_b.other_vram_lanes, vec![0..2]);
+
+        let _hold_b = pool.allocations.register(20, 2);
+        let mut claims = vec![None; 4];
+        let (lane, _) = pool.allocations.lane_with_affinity(20, &mut claims, &aff_b);
+        assert_eq!(lane, crate::gpu_allocation::Lane::Held { lane: 2..4, new: true });
+        pool.allocations.release(20);
+
+        let plan_b = test_plan("model-b-2x", "env-2x", 2);
+        let (start, permit) = pool
+            .place(&plan_b, (Some(21), None), None, &mut vec![None; 4])
+            .expect("place width-2 model-b");
+        assert_eq!(start, 2, "width-2 Model B must land on warm contiguous lane 2..4");
+        drop(permit);
+
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn rank_placement_starts_preserves_env_and_room_tiebreakers_on_cold_gpus() {
+        let empty = crate::gpu_allocation::GpuAffinity::default();
+        // When both GPUs are equally cold, an idle executor of the same env wins.
+        assert_eq!(rank_placement_starts(0..2, 1, &empty, &[1], &BTreeMap::new()), vec![1, 0]);
+        // When neither hosts the env, the GPU with more free VRAM room wins (cl-1119).
+        let room = BTreeMap::from([(0, 10_000), (1, 80_000)]);
+        assert_eq!(rank_placement_starts(0..2, 1, &empty, &[], &room), vec![1, 0]);
+        // When all else is equal, lowest GPU index wins.
+        assert_eq!(rank_placement_starts(0..3, 1, &empty, &[], &BTreeMap::new()), vec![0, 1, 2]);
+    }
+
+    fn spawn_test_sleeper() -> std::process::Child {
+        #[cfg(unix)]
+        let mut command = {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("60");
+            cmd
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut cmd = std::process::Command::new("ping");
+            cmd.args(["-n", "60", "127.0.0.1"]);
+            cmd
+        };
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        platform::process::own_group(&mut command);
+        command.spawn().expect("spawn test sleeper")
+    }
+
+    fn make_stub_session(env: &str, start: usize, degree: u32, loaded: BTreeMap<String, Level>) -> Session {
+        let executor = DeviceExecutor::stub_for_test(spawn_test_sleeper(), vec![]).expect("stub executor");
+        Session {
+            private_project: None,
+            env: env.into(),
+            start,
+            generation: "gen-1".into(),
+            application: "app:main".into(),
+            degree,
+            followers: vec![],
+            started: true,
+            loaded,
+            executor,
+            used: Instant::now(),
+            launch: Launch { mode: "spawn", ms: 0.0, start_ms: 0.0, start: vec![] },
+            serving: 0,
+            kernels_absent: String::new(),
+            user: None,
+            built: Default::default(),
+        }
+    }
+
+    #[test]
+    fn release_constructions_and_keep_idle_prune_levels_without_resurrection() {
+        let (dir, pool) = make_pool("0,1");
+        let engine = Engine::open(&dir.path().join("exec"), pool.store.clone()).expect("engine");
+        let session = make_stub_session(
+            "env-shared",
+            0,
+            1,
+            BTreeMap::from([
+                ("model-a".to_owned(), Level::Gpu),
+                ("model-b".to_owned(), Level::Gpu),
+            ]),
+        );
+        let birth = session.executor.birth.clone();
+        let pid = birth.pid;
+
+        // Register executor in models, leaders, and levels (plus another executor on GPU 1).
+        pool.models.lock().unwrap().insert(
+            pid,
+            ExecutorModels {
+                line: Some(session.executor.line()),
+                constructions: BTreeMap::from([
+                    ("model-a".to_owned(), vec!["m-a".to_owned()]),
+                    ("model-b".to_owned(), vec!["m-b".to_owned()]),
+                ]),
+                live: BTreeMap::new(),
+            },
+        );
+        pool.leaders.lock().unwrap().insert(
+            pid,
+            Leader {
+                private_project: None,
+                birth: birth.clone(),
+                env: "env-shared".into(),
+                constructions: std::collections::BTreeSet::from([
+                    "model-a".to_owned(),
+                    "model-b".to_owned(),
+                ]),
+                start: 0,
+                lookahead: None,
+            },
+        );
+        {
+            let mut levels = pool.levels.lock().unwrap();
+            levels.insert(
+                session_key("model-a", 0),
+                ResidentLevel { app: ("gen-1".into(), "app:main".into()), level: Level::Gpu, owner: birth.clone(), width: 1 },
+            );
+            levels.insert(
+                session_key("model-b", 0),
+                ResidentLevel { app: ("gen-1".into(), "app:main".into()), level: Level::Gpu, owner: birth.clone(), width: 1 },
+            );
+            levels.insert(session_key("model-a", 1), resident(Level::Gpu, 1, pid + 999));
+        }
+
+        // Simulate an active call on model-b while model-a is idle.
+        let _live_b = pool.live(pid, "model-b");
+        assert!(
+            !pool.release_constructions(pid, &["model-b".to_owned()]),
+            "must refuse releasing a live construction"
+        );
+        assert!(pool.levels.lock().unwrap().contains_key(&session_key("model-b", 0)));
+
+        // Releasing idle model-a mid-call prunes levels & leaders for this pid immediately,
+        // without touching GPU 1's unrelated owner of model-a.
+        assert!(pool.release_constructions(pid, &["model-a".to_owned()]));
+        assert!(!pool.levels.lock().unwrap().contains_key(&session_key("model-a", 0)));
+        assert!(pool.levels.lock().unwrap().contains_key(&session_key("model-a", 1)));
+        assert!(pool.levels.lock().unwrap().contains_key(&session_key("model-b", 0)));
+        assert!(!pool.leaders.lock().unwrap()[&pid].constructions.contains("model-a"));
+        assert_eq!(pool.gpu_affinity("model-a").vram_lanes, vec![1..2]);
+
+        // When the busy session returns via keep_idle (with stale model-a still in its local
+        // `session.loaded`), keep_idle calls `released()` and must NOT resurrect model-a.
+        let disposition = pool.keep_idle(&engine, session).expect("keep_idle");
+        assert!(matches!(disposition, Disposition::Cached));
+        assert!(
+            !pool.levels.lock().unwrap().contains_key(&session_key("model-a", 0)),
+            "keep_idle must not resurrect released construction into levels"
+        );
+        assert!(pool.levels.lock().unwrap().contains_key(&session_key("model-b", 0)));
+        assert_eq!(pool.gpu_affinity("model-a").vram_lanes, vec![1..2]);
+        assert_eq!(pool.gpu_affinity("model-b").vram_lanes, vec![0..1]);
+
+        drop(_live_b);
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn released_and_retire_prune_levels_accurately() {
+        let (_dir, pool) = make_pool("0,1");
+
+        // 1. Direct Pool::released() prunes dropped constructions owned by session's birth only.
+        let mut session = make_stub_session(
+            "env-rel",
+            0,
+            1,
+            BTreeMap::from([
+                ("model-drop".to_owned(), Level::Gpu),
+                ("model-keep".to_owned(), Level::Host),
+            ]),
+        );
+        let birth = session.executor.birth.clone();
+        let pid = birth.pid;
+        pool.models.lock().unwrap().insert(
+            pid,
+            ExecutorModels {
+                line: Some(session.executor.line()),
+                constructions: BTreeMap::from([("model-keep".to_owned(), vec!["m-keep".to_owned()])]),
+                live: BTreeMap::new(),
+            },
+        );
+        {
+            let mut levels = pool.levels.lock().unwrap();
+            levels.insert(
+                session_key("model-drop", 0),
+                ResidentLevel { app: ("gen-1".into(), "app:main".into()), level: Level::Gpu, owner: birth.clone(), width: 1 },
+            );
+            levels.insert(
+                session_key("model-keep", 0),
+                ResidentLevel { app: ("gen-1".into(), "app:main".into()), level: Level::Host, owner: birth.clone(), width: 1 },
+            );
+            levels.insert(session_key("other-gpu", 1), resident(Level::Gpu, 1, pid + 500));
+        }
+
+        pool.released(&mut session);
+        assert!(!session.loaded.contains_key("model-drop"));
+        assert!(session.loaded.contains_key("model-keep"));
+        assert!(!pool.levels.lock().unwrap().contains_key(&session_key("model-drop", 0)));
+        assert!(pool.levels.lock().unwrap().contains_key(&session_key("model-keep", 0)));
+        assert!(pool.levels.lock().unwrap().contains_key(&session_key("other-gpu", 1)));
+        assert_eq!(pool.gpu_affinity("model-keep").ram_lanes, vec![0..1]);
+        assert!(pool.gpu_affinity("model-drop").vram_lanes.is_empty());
+
+        // 2. Pool::retire() removes levels owned by a proven-exited birth while keeping live ones.
+        session.executor.terminate().expect("terminate stub executor");
+        assert!(birth.ended().unwrap_or(false));
+        pool.retire("env-rel", 0, &[birth]);
+        assert!(!pool.levels.lock().unwrap().contains_key(&session_key("model-keep", 0)));
+        assert!(pool.levels.lock().unwrap().contains_key(&session_key("other-gpu", 1)));
+        assert!(pool.gpu_affinity("model-keep").ram_lanes.is_empty());
+
+        pool.stop().expect("stop pool");
     }
 }

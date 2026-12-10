@@ -59,8 +59,68 @@ struct Root {
     told: Option<(u64, Instant)>,
     holders: usize,
 }
+/// Per-GPU residency hint supplied by the executor pool when choosing among free contiguous lanes.
+///
+/// Only ranks *free* lanes; never blocks or delays a ready root when a non-preferred lane is free.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GpuAffinity {
+    /// Lanes that currently hold the target construction warm in GPU VRAM (`Level::Gpu`).
+    pub(crate) vram_lanes: Vec<Range<usize>>,
+    /// Lanes that currently hold the target construction warm in host RAM (`Level::Host`).
+    pub(crate) ram_lanes: Vec<Range<usize>>,
+    /// Lanes that currently hold *another* construction warm in GPU VRAM (`Level::Gpu`).
+    /// Used to prefer cold/empty GPUs over evicting another model's warm VRAM.
+    pub(crate) other_vram_lanes: Vec<Range<usize>>,
+    /// Lanes that currently hold *another* construction warm in host RAM (`Level::Host`).
+    pub(crate) other_ram_lanes: Vec<Range<usize>>,
+}
+
+impl GpuAffinity {
+    fn count_overlap(lanes: &[Range<usize>], candidate: &Range<usize>) -> usize {
+        candidate
+            .clone()
+            .filter(|d| lanes.iter().any(|lane| lane.contains(d)))
+            .count()
+    }
+
+    /// Higher score wins among free contiguous lanes:
+    /// 1. Target construction warm in GPU VRAM (exact lane match, then highest GPU overlap),
+    /// 2. Target construction warm in host RAM (exact lane match, then highest GPU overlap),
+    /// 3. Cold / empty lane (fewest GPUs holding another model's VRAM, then another model's RAM),
+    /// 4. Lowest starting GPU index (existing first-free fallback).
+    pub(crate) fn score(
+        &self,
+        lane: Range<usize>,
+    ) -> (
+        bool,
+        usize,
+        bool,
+        usize,
+        std::cmp::Reverse<usize>,
+        std::cmp::Reverse<usize>,
+        std::cmp::Reverse<usize>,
+    ) {
+        let exact_vram = self.vram_lanes.iter().any(|existing| *existing == lane);
+        let vram_hits = Self::count_overlap(&self.vram_lanes, &lane);
+        let exact_ram = self.ram_lanes.iter().any(|existing| *existing == lane);
+        let ram_hits = Self::count_overlap(&self.ram_lanes, &lane);
+        let other_vram = Self::count_overlap(&self.other_vram_lanes, &lane);
+        let other_ram = Self::count_overlap(&self.other_ram_lanes, &lane);
+        (
+            exact_vram,
+            vram_hits,
+            exact_ram,
+            ram_hits,
+            std::cmp::Reverse(other_vram),
+            std::cmp::Reverse(other_ram),
+            std::cmp::Reverse(lane.start),
+        )
+    }
+}
+
 /// A root's lane, or the request it waits behind and what holds it. `new`: the first answer
 /// since it changed.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     Held { lane: Range<usize>, new: bool },
     Waiting { behind: Option<u64>, blocker: Blocker, new: bool },
@@ -237,7 +297,20 @@ impl Allocations {
     /// older root holds: its younger holders yield at their next step boundary (those between
     /// steps now: returned with the lanes that ended). Otherwise it waits behind the oldest
     /// blocker, keeping only free GPUs from later requests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lane(&self, root: u64, claims: &mut Claims) -> (Lane, Vec<(u64, Range<usize>)>) {
+        self.lane_with_affinity(root, claims, &GpuAffinity::default())
+    }
+    /// Like [`Self::lane`], but when multiple contiguous lanes of `root`'s width are currently
+    /// free, prefers the highest-scoring lane according to `affinity` (target VRAM > target host
+    /// RAM > cold/empty > first free). Strictly work-conserving: never delays `root` for a busy
+    /// warm GPU while another lane of its width is immediately free.
+    pub(crate) fn lane_with_affinity(
+        &self,
+        root: u64,
+        claims: &mut Claims,
+        affinity: &GpuAffinity,
+    ) -> (Lane, Vec<(u64, Range<usize>)>) {
         let mut table = self.table.lock().unwrap();
         let Some(entry) = table.roots.get(&root) else {
             return (Lane::Waiting { behind: None, blocker: Blocker::Machine, new: false }, vec![]);
@@ -247,7 +320,11 @@ impl Allocations {
         }
         let (width, first) = (entry.width.min(table.gpus.len()), !entry.started);
         let starts = 0..=table.gpus.len() - width;
-        if let Some(start) = starts.clone().find(|start| (*start..start + width).all(|d| table.free(d, root, claims))) {
+        if let Some(start) = starts
+            .clone()
+            .filter(|start| (*start..start + width).all(|d| table.free(d, root, claims)))
+            .max_by_key(|start| affinity.score(*start..start + width))
+        {
             table.bind(root, start..start + width);
             return (Lane::Held { lane: start..start + width, new: true }, vec![]);
         }
@@ -416,5 +493,281 @@ impl Drop for Hold {
         }
         drop(table);
         self.table.freed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_vram_warm_gpu_over_first_free() {
+        // 2-GPU machine: GPU 0 holds Model A (VRAM), GPU 1 holds Model B (VRAM), both free.
+        // A new Model B root must land on GPU 1 rather than GPU 0.
+        let allocs = Allocations::new(2);
+        let _hold = allocs.register(10, 1);
+        let mut claims = vec![None; 2];
+        let affinity = GpuAffinity {
+            vram_lanes: vec![1..2],
+            other_vram_lanes: vec![0..1],
+            ..Default::default()
+        };
+
+        let (lane, yielded) = allocs.lane_with_affinity(10, &mut claims, &affinity);
+        assert!(yielded.is_empty());
+        assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
+    }
+
+    #[test]
+    fn prefers_cold_gpu_over_evicting_other_warm_vram() {
+        // 2-GPU machine: GPU 0 holds Model A (VRAM), GPU 1 is empty/cold, both free.
+        // A new Model C root must land on GPU 1, preserving Model A warm on GPU 0.
+        let allocs = Allocations::new(2);
+        let _hold = allocs.register(20, 1);
+        let mut claims = vec![None; 2];
+        let affinity = GpuAffinity {
+            other_vram_lanes: vec![0..1],
+            ..Default::default()
+        };
+
+        let (lane, yielded) = allocs.lane_with_affinity(20, &mut claims, &affinity);
+        assert!(yielded.is_empty());
+        assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
+    }
+
+    #[test]
+    fn prefers_host_ram_warm_gpu_over_other_vram_and_vram_over_ram() {
+        // 2-GPU machine: GPU 0 holds Model B (Host RAM), GPU 1 holds Model A (VRAM).
+        // Model B prefers GPU 0 over evicting GPU 1's VRAM.
+        let allocs = Allocations::new(2);
+        let _hold_b = allocs.register(30, 1);
+        let mut claims = vec![None; 2];
+        let ram_affinity = GpuAffinity {
+            ram_lanes: vec![0..1],
+            other_vram_lanes: vec![1..2],
+            ..Default::default()
+        };
+        let (lane, _) = allocs.lane_with_affinity(30, &mut claims, &ram_affinity);
+        assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
+
+        // Reversed indices: GPU 0 holds Model A (VRAM), GPU 1 holds Model B (Host RAM).
+        // Model B still prefers GPU 1.
+        let allocs = Allocations::new(2);
+        let _hold_b = allocs.register(31, 1);
+        let mut claims = vec![None; 2];
+        let ram_affinity_gpu1 = GpuAffinity {
+            ram_lanes: vec![1..2],
+            other_vram_lanes: vec![0..1],
+            ..Default::default()
+        };
+        let (lane, _) = allocs.lane_with_affinity(31, &mut claims, &ram_affinity_gpu1);
+        assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
+
+        // GPU 0 holds Model B (Host RAM), GPU 1 holds Model B (VRAM): VRAM beats Host RAM.
+        let allocs = Allocations::new(2);
+        let _hold_b = allocs.register(32, 1);
+        let mut claims = vec![None; 2];
+        let vram_vs_ram = GpuAffinity {
+            vram_lanes: vec![1..2],
+            ram_lanes: vec![0..1],
+            ..Default::default()
+        };
+        let (lane, _) = allocs.lane_with_affinity(32, &mut claims, &vram_vs_ram);
+        assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
+    }
+
+    #[test]
+    fn work_conserving_uses_free_gpu_when_warm_gpu_is_busy() {
+        // 2-GPU machine: GPU 1 (warm for Model B) is busy with root 1's active call,
+        // GPU 0 is free. Root 2 (Model B) must start immediately on GPU 0 rather than waiting.
+        let allocs = Allocations::new(2);
+        let _hold_1 = allocs.register(1, 1);
+        let _hold_2 = allocs.register(2, 1);
+        let mut claims = vec![None; 2];
+
+        // Bind root 1 onto GPU 1 and hold an active call permit there.
+        let gpu1_affinity = GpuAffinity { vram_lanes: vec![1..2], ..Default::default() };
+        let (lane1, _) = allocs.lane_with_affinity(1, &mut claims, &gpu1_affinity);
+        assert_eq!(lane1, Lane::Held { lane: 1..2, new: true });
+        let _active_call = allocs.call(Some(1), Some("fam-1"), 1..2, &claims).expect("call permit on gpu 1");
+
+        // Root 2 also wants Model B (warm on busy GPU 1), but GPU 0 is free -> binds GPU 0 immediately.
+        let (lane2, yielded) = allocs.lane_with_affinity(2, &mut claims, &gpu1_affinity);
+        assert!(yielded.is_empty());
+        assert_eq!(lane2, Lane::Held { lane: 0..1, new: true });
+    }
+
+    #[test]
+    fn four_gpu_width_two_prefers_warm_or_cold_contiguous_lane() {
+        // 4-GPU machine, width=2: 0..2 holds Model A (VRAM), 2..4 holds Model B (VRAM).
+        // Model B must bind 2..4 instead of 0..2.
+        let allocs = Allocations::new(4);
+        let _hold_b = allocs.register(40, 2);
+        let mut claims = vec![None; 4];
+        let affinity_b = GpuAffinity {
+            vram_lanes: vec![2..4],
+            other_vram_lanes: vec![0..2],
+            ..Default::default()
+        };
+        let (lane, _) = allocs.lane_with_affinity(40, &mut claims, &affinity_b);
+        assert_eq!(lane, Lane::Held { lane: 2..4, new: true });
+
+        // 4-GPU machine, width=2: 0..2 holds Model A (VRAM), 2..4 is cold/empty.
+        // Model C must bind 2..4 (0 overlap with Model A) instead of 0..2 or 1..3.
+        let allocs = Allocations::new(4);
+        let _hold_c = allocs.register(41, 2);
+        let mut claims = vec![None; 4];
+        let affinity_c = GpuAffinity {
+            other_vram_lanes: vec![0..2],
+            ..Default::default()
+        };
+        let (lane, _) = allocs.lane_with_affinity(41, &mut claims, &affinity_c);
+        assert_eq!(lane, Lane::Held { lane: 2..4, new: true });
+
+        // Exact width-2 VRAM match on 2..4 beats partial 1-GPU VRAM overlap on 0..1.
+        let allocs = Allocations::new(4);
+        let _hold_exact = allocs.register(42, 2);
+        let mut claims = vec![None; 4];
+        let partial_vs_exact = GpuAffinity {
+            vram_lanes: vec![0..1, 2..4],
+            ..Default::default()
+        };
+        let (lane, _) = allocs.lane_with_affinity(42, &mut claims, &partial_vs_exact);
+        assert_eq!(lane, Lane::Held { lane: 2..4, new: true });
+    }
+
+    #[test]
+    fn preserves_out_exclusion_claims_family_sharing_and_default_first_free() {
+        // Default lane() without affinity picks first free GPU (0..1).
+        let allocs = Allocations::new(2);
+        let _hold = allocs.register(50, 1);
+        let mut claims = vec![None; 2];
+        let (lane, _) = allocs.lane(50, &mut claims);
+        assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
+
+        // Out-of-service warm GPU 1 is never bound; falls back to healthy free GPU 0.
+        let allocs = Allocations::new(2);
+        allocs.set_out(&[1], true);
+        let _hold = allocs.register(51, 1);
+        let mut claims = vec![None; 2];
+        let gpu1_warm = GpuAffinity { vram_lanes: vec![1..2], ..Default::default() };
+        let (lane, _) = allocs.lane_with_affinity(51, &mut claims, &gpu1_warm);
+        assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
+
+        // Claims from an older root on GPU 1 prevent a younger root from taking GPU 1 even if warm.
+        let allocs = Allocations::new(2);
+        let _hold_younger = allocs.register(60, 1);
+        let mut claims = vec![None, Some(10)]; // older root 10 claimed GPU 1
+        let (lane, _) = allocs.lane_with_affinity(60, &mut claims, &gpu1_warm);
+        assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
+
+        // Family-child GPU sharing works inside an affinity-bound lane.
+        let allocs = Allocations::new(2);
+        let _hold_parent = allocs.register(70, 1);
+        let mut claims = vec![None; 2];
+        let (lane, _) = allocs.lane_with_affinity(70, &mut claims, &gpu1_warm);
+        assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
+        let parent_call = allocs.call(Some(70), Some("fam-70"), 1..2, &claims).expect("parent permit");
+        let child_call = allocs.call(Some(70), Some("fam-70"), 1..2, &claims).expect("family child shares GPU 1");
+        assert!(allocs.call(Some(70), Some("other-fam"), 1..2, &claims).is_none());
+        drop((child_call, parent_call));
+    }
+
+    #[test]
+    fn prefers_cold_gpu_over_other_ram_and_other_ram_over_other_vram() {
+        // GPU 0 holds another model in host RAM, GPU 1 is completely cold -> Model C picks GPU 1.
+        let allocs = Allocations::new(2);
+        let _hold = allocs.register(80, 1);
+        let mut claims = vec![None; 2];
+        let other_ram = GpuAffinity {
+            other_ram_lanes: vec![0..1],
+            ..Default::default()
+        };
+        let (lane, _) = allocs.lane_with_affinity(80, &mut claims, &other_ram);
+        assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
+
+        // GPU 0 holds another model in VRAM, GPU 1 holds another model in host RAM -> Model C picks GPU 1.
+        let allocs = Allocations::new(2);
+        let _hold = allocs.register(81, 1);
+        let mut claims = vec![None; 2];
+        let vram_vs_other_ram = GpuAffinity {
+            other_vram_lanes: vec![0..1],
+            other_ram_lanes: vec![1..2],
+            ..Default::default()
+        };
+        let (lane, _) = allocs.lane_with_affinity(81, &mut claims, &vram_vs_other_ram);
+        assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
+    }
+
+    #[test]
+    fn overlapping_affinity_ranges_deduplicate_per_gpu_and_clamp_width() {
+        // Duplicate/overlapping ranges on GPU 0 must count as 1 distinct GPU, not 3,
+        // so 2 distinct warm GPUs on 2..4 win over duplicated GPU 0 entries.
+        let allocs = Allocations::new(4);
+        let _hold = allocs.register(90, 2);
+        let mut claims = vec![None; 4];
+        let dup_vs_distinct = GpuAffinity {
+            vram_lanes: vec![0..1, 0..1, 0..1, 2..3, 3..4],
+            ..Default::default()
+        };
+        let (lane, _) = allocs.lane_with_affinity(90, &mut claims, &dup_vs_distinct);
+        assert_eq!(lane, Lane::Held { lane: 2..4, new: true });
+
+        // Requesting width > gpus.len() clamps safely to the machine width (0..2).
+        let allocs = Allocations::new(2);
+        let _hold_wide = allocs.register(91, 4);
+        let mut claims = vec![None; 2];
+        let affinity = GpuAffinity { vram_lanes: vec![1..2], ..Default::default() };
+        let (lane, _) = allocs.lane_with_affinity(91, &mut claims, &affinity);
+        assert_eq!(lane, Lane::Held { lane: 0..2, new: true });
+    }
+
+    #[test]
+    fn preserves_slurm_oldest_root_step_boundary_yielding_under_lane_with_affinity() {
+        // 1. Younger holders between steps yield immediately to an older root's first step.
+        let allocs = Allocations::new(2);
+        let _hold_young_a = allocs.register(20, 1);
+        let _hold_young_b = allocs.register(30, 1);
+        let mut claims = vec![None; 2];
+        assert_eq!(allocs.lane(20, &mut claims).0, Lane::Held { lane: 0..1, new: true });
+        assert_eq!(allocs.lane(30, &mut claims).0, Lane::Held { lane: 1..2, new: true });
+
+        let _hold_old = allocs.register(10, 1);
+        let affinity = GpuAffinity { vram_lanes: vec![1..2], ..Default::default() };
+        let (lane, yielded) = allocs.lane_with_affinity(10, &mut claims, &affinity);
+        assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
+        assert_eq!(yielded, vec![(20, 0..1)]);
+
+        // 2. When younger holders are actively calling, older root waits and claims the lane,
+        // blocking the younger holder from starting a new step while allowing its in-flight family.
+        let allocs = Allocations::new(2);
+        let _hold_20 = allocs.register(20, 1);
+        let _hold_30 = allocs.register(30, 1);
+        let mut claims = vec![None; 2];
+        assert_eq!(allocs.lane(20, &mut claims).0, Lane::Held { lane: 0..1, new: true });
+        assert_eq!(allocs.lane(30, &mut claims).0, Lane::Held { lane: 1..2, new: true });
+        let _call_20 = allocs.call(Some(20), Some("fam-20"), 0..1, &claims).expect("call 20");
+        let _call_30 = allocs.call(Some(30), Some("fam-30"), 1..2, &claims).expect("call 30");
+
+        let _hold_10 = allocs.register(10, 1);
+        let (lane, yielded) = allocs.lane_with_affinity(10, &mut claims, &affinity);
+        assert!(yielded.is_empty());
+        assert_eq!(
+            lane,
+            Lane::Waiting {
+                behind: Some(20),
+                blocker: Blocker::Request { seq: 20, hint: false },
+                new: true,
+            }
+        );
+        assert_eq!(claims[0], Some(10));
+        // Continuing family call on yielding root 20 still succeeds; a new non-continuing step is blocked.
+        let cont = allocs.call(Some(20), Some("fam-20"), 0..1, &claims);
+        assert!(cont.is_some(), "in-flight family call must continue");
+        drop((cont, _call_20));
+        assert!(
+            allocs.call(Some(20), Some("fam-20-next"), 0..1, &claims).is_none(),
+            "yielding younger holder must not start a new step while older root claims its GPU"
+        );
     }
 }

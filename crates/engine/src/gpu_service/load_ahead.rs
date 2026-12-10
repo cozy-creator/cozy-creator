@@ -251,8 +251,8 @@ impl Pool {
         let construction = &item.predicted.plan.construction;
         let (start, pid) = {
             let levels = self.levels.lock().unwrap();
-            let (key, (_, _, birth)) = levels.iter().find(|(key, (_, level, _))| key.split('@').next() == Some(construction.as_str()) && *level == Level::Gpu)?;
-            (key.split_once('@').and_then(|(_, start)| start.parse().ok()).unwrap_or(0usize), birth.pid)
+            let (key, entry) = levels.iter().find(|(key, entry)| parse_session_key(key).0 == construction.as_str() && entry.level == Level::Gpu)?;
+            (parse_session_key(key).1, entry.owner.pid)
         };
         // An idle executor holds it: its request's on-demand models are built there too, or it is to load (they are built then).
         let built = |session: &Session| item.predicted.build.iter().all(|parameter| session.built.contains(&format!("{construction}#{parameter}")));
@@ -273,7 +273,7 @@ impl Pool {
         let Some(pid) = item.state.lock().unwrap().in_ram else { return false };
         let construction = &item.predicted.plan.construction;
         self.levels.lock().unwrap().iter()
-            .any(|(key, (_, level, birth))| key.split('@').next() == Some(construction.as_str()) && *level == Level::Host && birth.pid == pid)
+            .any(|(key, entry)| parse_session_key(key).0 == construction.as_str() && entry.level == Level::Host && entry.owner.pid == pid)
     }
 
     /// What process `pid` holds on GPU `device`, and of it what is idle, as varena's ledger says.
