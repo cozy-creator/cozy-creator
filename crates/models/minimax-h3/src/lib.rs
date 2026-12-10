@@ -98,10 +98,10 @@ pub use ref2va::{
     pack_ref2va_noised_latents, validate_reference_policy,
 };
 pub use regenerate::{
-    H3_LATENT_UPSCALER_DEFAULT_REF, H3_REGENERATE_2K_DEFAULT_REF, H3_REGENERATE_OVERLAP,
-    H3_REGENERATE_WINDOW_ROWS, LatentResizer3D, LatentResizer3DConfig, Regenerate2kPlan,
-    RegeneratePreset, RegenerateResolution, ResBlockEmb3D, TemporalConv, TemporalWindow,
-    blend_temporal_windows,
+    H3_LATENT_UPSCALER_DEFAULT_REF, H3_LATENT_UPSCALER_MAX_SCALE, H3_REGENERATE_2K_DEFAULT_REF,
+    H3_REGENERATE_OVERLAP, H3_REGENERATE_WINDOW_ROWS, LatentResizer3D, LatentResizer3DConfig,
+    Regenerate2kPlan, RegeneratePreset, RegenerateResolution, ResBlockEmb3D, TemporalConv,
+    TemporalWindow, blend_temporal_windows,
 };
 
 use std::collections::BTreeMap;

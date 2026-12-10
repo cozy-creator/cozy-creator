@@ -366,6 +366,16 @@ pub struct ExecutorSession {
     llm_client_cache: Option<CozyLlamaClient>,
 }
 
+impl Drop for ExecutorSession {
+    fn drop(&mut self) {
+        // Drop the cached `cozy-llama` sidecar client first so its IPC stream closes cleanly
+        // (EOF) and `ManagedLlamaProcess::drop` terminates/reaps the child and frees its VRAM
+        // before session teardown finishes.
+        drop(self.llm_client_cache.take());
+        self.constructions.clear();
+    }
+}
+
 impl ExecutorSession {
     pub fn new(mut config: ServerConfig) -> Self {
         if config.llm_client.companion_root.is_none() {
@@ -2005,6 +2015,20 @@ impl ExecutorSession {
         );
     }
 
+    fn has_active_gpu_construction(&self) -> bool {
+        self.constructions
+            .values()
+            .any(|c| c.warm_level == Some(Level::Gpu) || c.warm_runner.is_occupied())
+    }
+
+    fn evict_idle_llm_client_if_quiescent(&mut self) {
+        if !self.has_active_gpu_construction()
+            && let Some(client) = self.llm_client_cache.take()
+        {
+            drop(client);
+        }
+    }
+
     fn on_release(&mut self, constructions: &[String]) {
         for name in constructions {
             if let Some(loaded) = self.constructions.remove(name) {
@@ -2013,6 +2037,7 @@ impl ExecutorSession {
             }
             self.prepared.retain(|_, p| p.construction != *name);
         }
+        self.evict_idle_llm_client_if_quiescent();
     }
 
     fn on_map(&mut self, map: executor_api::Map) -> Frame {
@@ -2027,6 +2052,9 @@ impl ExecutorSession {
             loaded.clear_warm_runner();
         }
         loaded.warm_level = Some(map.level);
+        if map.level == Level::Ram {
+            self.evict_idle_llm_client_if_quiescent();
+        }
         Frame {
             reply: "map".into(),
             ok: true,
@@ -2078,6 +2106,9 @@ impl ExecutorSession {
             .constructions
             .get_mut(&invoke.construction)
             .expect("construction presence checked above");
+        if !cpu_smoke_mode {
+            loaded.warm_level = Some(Level::Gpu);
+        }
 
         let family = loaded.family();
         let variant_name = loaded.variant_name();
@@ -8304,7 +8335,25 @@ mod tests {
                 .is_occupied()
         );
 
-        // Mapping to GPU preserves the warm runner cache.
+        // Mapping to GPU preserves both the warm runner cache and any cached `cozy-llama` client.
+        let sock_dir = tempfile::tempdir().unwrap();
+        let sock1 = sock_dir.path().join("llama-1.ipc");
+        let listener1 = platform::ipc::LocalListener::bind(&sock1).unwrap();
+        let srv1 = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            listener1,
+            8,
+            2,
+            vec![1; 2],
+            vec![0],
+        );
+        let client1 = crate::llm_client::CozyLlamaClient::connect(&LlmClientConfig {
+            endpoint: Some(sock1),
+            auto_spawn: false,
+            ..LlmClientConfig::default()
+        })
+        .unwrap();
+        session.llm_client_cache = Some(client1);
+
         let map_gpu = session
             .handle_command(Command::Map(Map {
                 construction: "c1".into(),
@@ -8322,8 +8371,13 @@ mod tests {
                 .is_occupied(),
             "Map(Level::Gpu) must preserve warm runner residency"
         );
+        assert!(
+            session.llm_client_cache.is_some(),
+            "Map(Level::Gpu) must preserve cached cozy-llama client"
+        );
 
-        // Demoting to host RAM clears the warm runner cache immediately.
+        // Demoting to host RAM clears both the warm runner cache and the cached `cozy-llama`
+        // sidecar immediately once zero constructions remain mapped on GPU.
         let map_ram = session
             .handle_command(Command::Map(Map {
                 construction: "c1".into(),
@@ -8341,8 +8395,30 @@ mod tests {
                 .is_occupied(),
             "Map(Level::Ram) must evict warm GPU runner immediately"
         );
+        assert!(
+            session.llm_client_cache.is_none(),
+            "Map(Level::Ram) must evict cached cozy-llama client when no GPU constructions remain"
+        );
+        srv1.join().unwrap();
 
-        // Re-populate and issue Command::Release (unload): construction is removed & cleared.
+        // Re-populate and issue Command::Release (unload): construction is removed & cleared,
+        // and the cached `cozy-llama` sidecar is dropped immediately.
+        let sock2 = sock_dir.path().join("llama-2.ipc");
+        let listener2 = platform::ipc::LocalListener::bind(&sock2).unwrap();
+        let srv2 = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            listener2,
+            8,
+            2,
+            vec![1; 2],
+            vec![0],
+        );
+        let client2 = crate::llm_client::CozyLlamaClient::connect(&LlmClientConfig {
+            endpoint: Some(sock2),
+            auto_spawn: false,
+            ..LlmClientConfig::default()
+        })
+        .unwrap();
+        session.llm_client_cache = Some(client2);
         session
             .constructions
             .get("c1")
@@ -8366,6 +8442,167 @@ mod tests {
         );
         assert_eq!(session.loaded_construction_count(), 0);
         assert!(!session.constructions.contains_key("c1"));
+        assert!(
+            session.llm_client_cache.is_none(),
+            "Release must evict cached cozy-llama client when no GPU constructions remain"
+        );
+        srv2.join().unwrap();
+    }
+
+    #[test]
+    fn llm_client_cache_evicts_only_when_no_gpu_construction_remains_and_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let load_cmd = |name: &str| {
+            Command::Load(Box::new(Load {
+                construction: name.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "Flux2Transformer2DModel".into(),
+                    snapshot: header_path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+        let connect_mock = |tag: &str| {
+            let sock = dir.path().join(format!("cozy-llama-{tag}.ipc"));
+            let listener = platform::ipc::LocalListener::bind(&sock).unwrap();
+            let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+                listener,
+                8,
+                2,
+                vec![1; 2],
+                vec![0],
+            );
+            let client = crate::llm_client::CozyLlamaClient::connect(&LlmClientConfig {
+                endpoint: Some(sock),
+                auto_spawn: false,
+                ..LlmClientConfig::default()
+            })
+            .unwrap();
+            (client, srv)
+        };
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        assert!(session.handle_command(load_cmd("c1")).unwrap().ok);
+        assert!(session.handle_command(load_cmd("c2")).unwrap().ok);
+
+        // Map both constructions to GPU and attach a live cached `cozy-llama` client.
+        for name in ["c1", "c2"] {
+            assert!(
+                session
+                    .handle_command(Command::Map(Map {
+                        construction: name.into(),
+                        level: Level::Gpu,
+                        ..Default::default()
+                    }))
+                    .unwrap()
+                    .ok
+            );
+        }
+        let (client1, srv1) = connect_mock("shared-gpu");
+        session.llm_client_cache = Some(client1);
+
+        // Demoting `c2` to RAM while `c1` stays mapped on GPU must preserve `llm_client_cache`.
+        assert!(
+            session
+                .handle_command(Command::Map(Map {
+                    construction: "c2".into(),
+                    level: Level::Ram,
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        assert!(
+            session.llm_client_cache.is_some(),
+            "Map(Level::Ram) on c2 must preserve llm_client_cache while c1 remains on GPU"
+        );
+
+        // Releasing `c2` while `c1` stays mapped on GPU must still preserve `llm_client_cache`.
+        assert!(
+            session
+                .handle_command(Command::Release(Release {
+                    constructions: vec!["c2".into()],
+                }))
+                .is_none()
+        );
+        assert!(
+            session.llm_client_cache.is_some(),
+            "Release(c2) must preserve llm_client_cache while c1 remains on GPU"
+        );
+
+        // Demoting the last GPU construction (`c1`) to RAM must evict `llm_client_cache`
+        // immediately and send EOF to the sidecar server.
+        assert!(
+            session
+                .handle_command(Command::Map(Map {
+                    construction: "c1".into(),
+                    level: Level::Ram,
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        assert!(
+            session.llm_client_cache.is_none(),
+            "Map(Level::Ram) on the last GPU construction must evict llm_client_cache"
+        );
+        srv1.join().unwrap();
+
+        // Re-map `c1` to GPU, attach a fresh client, and release `c1`: sidecar must close on EOF.
+        assert!(
+            session
+                .handle_command(Command::Map(Map {
+                    construction: "c1".into(),
+                    level: Level::Gpu,
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        let (client2, srv2) = connect_mock("release-last");
+        session.llm_client_cache = Some(client2);
+        assert!(
+            session
+                .handle_command(Command::Release(Release {
+                    constructions: vec!["c1".into()],
+                }))
+                .is_none()
+        );
+        assert!(
+            session.llm_client_cache.is_none(),
+            "Release on the last GPU construction must evict llm_client_cache"
+        );
+        srv2.join().unwrap();
+
+        // Dropping `ExecutorSession` while a GPU construction and sidecar are active must also
+        // close the sidecar cleanly (no leaked VRAM or zombie process on disconnect/shutdown).
+        assert!(session.handle_command(load_cmd("c3")).unwrap().ok);
+        assert!(
+            session
+                .handle_command(Command::Map(Map {
+                    construction: "c3".into(),
+                    level: Level::Gpu,
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        let (client3, srv3) = connect_mock("session-drop");
+        session.llm_client_cache = Some(client3);
+        drop(session);
+        srv3.join().unwrap();
     }
 
     #[test]

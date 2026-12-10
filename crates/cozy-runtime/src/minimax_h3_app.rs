@@ -3693,8 +3693,19 @@ fn target_short_edge_for_resolution(res: RegenerateResolution) -> u32 {
 }
 
 /// Resolve the 32px-aligned draft canvas `(draft_h, draft_w)` for `minimax-h3/upscale` from the
-/// input video's `(in_h, in_w)`.
-fn resolve_upscale_draft_hw(in_h: u32, in_w: u32) -> (u32, u32) {
+/// input video's `(in_h, in_w)` and requested target `resolution`.
+///
+/// Matches `packages/minimax-h3/h3.py::_read_draft`: when spatial latent upscaling will run
+/// (`R1080p | R1440p | R2160p`), inputs smaller than 768p are scaled **up** (and larger inputs
+/// scaled down) to H3's canonical `768 * 1344` draft pixel budget snapped to `32px` multiples so
+/// `LatentResizer3D` always operates near the center of its trained `[1.0, 4.0]` scale range
+/// (e.g. `1.875x` for 1440p) instead of an out-of-distribution `>= 5x` jump that produces severe
+/// latent-grid striping. Refine-only (`R768p`, zero resizer passes) preserves small aligned canvases.
+fn resolve_upscale_draft_hw(
+    in_h: u32,
+    in_w: u32,
+    resolution: RegenerateResolution,
+) -> (u32, u32) {
     if (720..=784).contains(&in_h) && (1280..=1376).contains(&in_w) {
         return (H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH);
     }
@@ -3702,17 +3713,24 @@ fn resolve_upscale_draft_hw(in_h: u32, in_w: u32) -> (u32, u32) {
         return (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT);
     }
     let grid = H3_CANVAS_MULTIPLE;
-    if in_h >= grid
-        && in_w >= grid
-        && in_h.is_multiple_of(grid)
-        && in_w.is_multiple_of(grid)
-        && u64::from(in_h) * u64::from(in_w) <= u64::from(H3_DEFAULT_HEIGHT) * u64::from(H3_DEFAULT_WIDTH)
-    {
-        return (in_h, in_w);
-    }
     let max_area = f64::from(H3_DEFAULT_HEIGHT) * f64::from(H3_DEFAULT_WIDTH);
     let area = (f64::from(in_h.max(1)) * f64::from(in_w.max(1))).max(1.0);
-    let scale = (max_area / area).sqrt().min(1.0);
+    if resolution == RegenerateResolution::R768p {
+        if in_h >= grid
+            && in_w >= grid
+            && in_h.is_multiple_of(grid)
+            && in_w.is_multiple_of(grid)
+            && u64::from(in_h) * u64::from(in_w)
+                <= u64::from(H3_DEFAULT_HEIGHT) * u64::from(H3_DEFAULT_WIDTH)
+        {
+            return (in_h, in_w);
+        }
+        let scale = (max_area / area).sqrt().min(1.0);
+        let dh = (((f64::from(in_h) * scale) / f64::from(grid)).round() as u32).max(1) * grid;
+        let dw = (((f64::from(in_w) * scale) / f64::from(grid)).round() as u32).max(1) * grid;
+        return (dh, dw);
+    }
+    let scale = (max_area / area).sqrt();
     let dh = (((f64::from(in_h) * scale) / f64::from(grid)).round() as u32).max(1) * grid;
     let dw = (((f64::from(in_w) * scale) / f64::from(grid)).round() as u32).max(1) * grid;
     (dh, dw)
@@ -4071,7 +4089,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     audio_vae: Option<&H3AudioVae>,
     audio_ctx: &StepCtx,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    mut llm_cache: Option<&mut Option<CozyLlamaClient>>,
     prebuilt_overlay: Option<LoadedRegenerate2kOverlay>,
     allow_synthetic_fallbacks: bool,
     work_dir: &Path,
@@ -4166,7 +4184,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         cfg.patch_size[1] as u32,
         cfg.patch_size[2] as u32,
     ];
-    let mut draft_hw = resolve_upscale_draft_hw(src.orig_height, src.orig_width);
+    let mut draft_hw = resolve_upscale_draft_hw(src.orig_height, src.orig_width, req.resolution);
 
     // 2. Obtain draft normalized latents `[1, C, T, H_lat, W_lat]` (preferring supplied latents,
     //    falling back cleanly to encoding the video's frames via `H3VaeEncoder`).
@@ -4289,15 +4307,19 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     let rows_per_frame = (target_lat_h / 2) * (target_lat_w / 2);
 
     // 5. Extract text-only Qwen3-VL conditioning (`[text | clean silent audio | video]`).
+    send_progress_frame(writer, request_id, "encoding prompt", 0, 1, 0.0, 0)?;
+    let prompt_t0 = Instant::now();
     let hs = resolve_minimax_h3_hidden_states_cached(
         llm_cfg,
-        llm_cache,
+        llm_cache.as_mut().map(|c| &mut **c),
         req.precomputed_hidden_states.as_deref(),
         &effective_prompt,
         Qwen3VlMode::Fl2va,
         Vec::new(),
         cfg.text_dim as usize,
     )?;
+    let prompt_ms = prompt_t0.elapsed().as_secs_f64() * 1000.0;
+    send_progress_frame(writer, request_id, "encoding prompt", 1, 1, prompt_ms, 1)?;
 
     // 6. Apply Regenerate-2K LoRA + baked AdaLN curve tables onto the FL2VA pipeline (clearing
     //    any stale PDD-8 heads, LoRAs, and AdaLN tables first so reused pipelines never leak).
@@ -4516,6 +4538,17 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     let target_frames = src.orig_frames.max(1);
     let mut delivered = 0usize;
     if let Some(ref mut vdec) = video_decoder {
+        // On tight-VRAM GPUs (< 12 GiB free before 1440p/2160p ViT decode), evict the cached
+        // `cozy-llama` sidecar so Qwen3-VL's ~30 GiB does not compete with H3ViTDecoder scratch.
+        // High-VRAM GPUs (e.g. 141 GiB H200) keep the sidecar warm across calls.
+        const MIN_DECODE_HEADROOM_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+        if engine.is_cuda()
+            && let Some((used, total)) = engine.mem_info()
+            && total.saturating_sub(used) < MIN_DECODE_HEADROOM_BYTES
+            && let Some(cache) = llm_cache
+        {
+            drop(cache.take());
+        }
         let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?;
         let z_tensor = if engine.is_cuda() {
             dec_ctx.from_host_f32_as_bf16(
@@ -6477,6 +6510,10 @@ mod tests {
             "upscale must emit encoding_draft progress telemetry; got stages={stages:?}"
         );
         assert!(
+            stages.iter().any(|s| s == "encoding prompt"),
+            "upscale must emit encoding prompt progress telemetry; got stages={stages:?}"
+        );
+        assert!(
             stages.iter().any(|s| s == "decoding"),
             "upscale must emit decoding progress telemetry; got stages={stages:?}"
         );
@@ -6675,6 +6712,62 @@ mod tests {
         assert!(
             diff_vs_no_scale > 1e-5,
             "passing Some(scale) must measurably shift scale embedding vs None (diff={diff_vs_no_scale})"
+        );
+    }
+
+    #[test]
+    fn minimax_h3_upscale_draft_hw_scales_small_videos_to_768p_for_upscaling() {
+        // Low-res 480x272 landscape input targeting 1440p must scale draft UP to canonical
+        // (768, 1344) so `LatentResizer3D` runs at ~1.875x (inside trained [1.0, 4.0]) rather
+        // than an OOD 5.0x pass that produces vertical/grid striping!
+        let draft_1440 = resolve_upscale_draft_hw(272, 480, RegenerateResolution::R1440p);
+        assert_eq!(draft_1440, (768, 1344));
+        let plan_1440 = Regenerate2kPlan::build(
+            7,
+            draft_1440,
+            RegenerateResolution::R1440p,
+            0.7,
+            RegeneratePreset::Standard,
+        )
+        .unwrap();
+        assert_eq!(plan_1440.computed_hw, (1440, 2560));
+        assert_eq!(plan_1440.upscale_passes_latent_hw, vec![(90, 160)]);
+
+        // Portrait 272x480 input targeting 1440p scales draft UP to (1344, 768).
+        let draft_portrait = resolve_upscale_draft_hw(480, 272, RegenerateResolution::R1440p);
+        assert_eq!(draft_portrait, (1344, 768));
+        let plan_portrait = Regenerate2kPlan::build(
+            7,
+            draft_portrait,
+            RegenerateResolution::R1440p,
+            0.7,
+            RegeneratePreset::Standard,
+        )
+        .unwrap();
+        assert_eq!(plan_portrait.computed_hw, (2560, 1440));
+        assert_eq!(plan_portrait.upscale_passes_latent_hw, vec![(160, 90)]);
+
+        // Square 512x512 input targeting 1440p scales draft UP to (1024, 1024) -> ~1.875x pass.
+        let draft_sq = resolve_upscale_draft_hw(512, 512, RegenerateResolution::R1440p);
+        assert_eq!(draft_sq, (1024, 1024));
+        let plan_sq = Regenerate2kPlan::build(
+            7,
+            draft_sq,
+            RegenerateResolution::R1440p,
+            0.7,
+            RegeneratePreset::Standard,
+        )
+        .unwrap();
+        let (dst_h, dst_w) = plan_sq.upscale_passes_latent_hw[0];
+        assert!(
+            dst_h <= (draft_sq.0 as usize / 16) * 4 && dst_w <= (draft_sq.1 as usize / 16) * 4,
+            "square 512x512 draft resizer hop must stay <= 4.0x"
+        );
+
+        // Refine-only `R768p` (zero resizer passes) preserves small aligned canvases.
+        assert_eq!(
+            resolve_upscale_draft_hw(64, 64, RegenerateResolution::R768p),
+            (64, 64)
         );
     }
 }

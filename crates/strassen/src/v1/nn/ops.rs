@@ -2566,25 +2566,35 @@ pub fn interpolate_2d_bicubic(
         let x_taps = build_taps(in_w, out_w);
 
         let mut res = vec![0.0f32; b * c * out_h * out_w];
+        // Separable 2-pass FP64 bicubic (horizontal `in_h x out_w`, then vertical `out_h x out_w`):
+        // mathematically identical to the 16-tap 2D loop while cutting horizontal work by `4 * out_h / in_h`
+        // (16x fewer horizontal 4-tap evaluations on 4x video upscaling such as RelayVSR 270p -> 1080p).
+        let mut tmp = vec![0.0f64; in_h * out_w];
         let in_hw = in_h * in_w;
         let out_hw = out_h * out_w;
         for bi in 0..b {
             for ci in 0..c {
                 let src_plane = &x_vals[(bi * c + ci) * in_hw..(bi * c + ci + 1) * in_hw];
                 let dst_plane = &mut res[(bi * c + ci) * out_hw..(bi * c + ci + 1) * out_hw];
+                for iy in 0..in_h {
+                    let src_row = &src_plane[iy * in_w..(iy + 1) * in_w];
+                    let tmp_row = &mut tmp[iy * out_w..(iy + 1) * out_w];
+                    for (ox, (xs, wx)) in x_taps.iter().enumerate() {
+                        tmp_row[ox] = wx[0] * f64::from(src_row[xs[0]])
+                            + wx[1] * f64::from(src_row[xs[1]])
+                            + wx[2] * f64::from(src_row[xs[2]])
+                            + wx[3] * f64::from(src_row[xs[3]]);
+                    }
+                }
                 for (oy, (ys, wy)) in y_taps.iter().enumerate() {
                     let dst_row = &mut dst_plane[oy * out_w..(oy + 1) * out_w];
-                    for (ox, (xs, wx)) in x_taps.iter().enumerate() {
-                        let mut acc = 0.0f64;
-                        for ky in 0..4 {
-                            let row_off = ys[ky] * in_w;
-                            let row_val = wx[0] * f64::from(src_plane[row_off + xs[0]])
-                                + wx[1] * f64::from(src_plane[row_off + xs[1]])
-                                + wx[2] * f64::from(src_plane[row_off + xs[2]])
-                                + wx[3] * f64::from(src_plane[row_off + xs[3]]);
-                            acc += wy[ky] * row_val;
-                        }
-                        dst_row[ox] = acc as f32;
+                    let r0 = &tmp[ys[0] * out_w..(ys[0] + 1) * out_w];
+                    let r1 = &tmp[ys[1] * out_w..(ys[1] + 1) * out_w];
+                    let r2 = &tmp[ys[2] * out_w..(ys[2] + 1) * out_w];
+                    let r3 = &tmp[ys[3] * out_w..(ys[3] + 1) * out_w];
+                    let (w0, w1, w2, w3) = (wy[0], wy[1], wy[2], wy[3]);
+                    for ox in 0..out_w {
+                        dst_row[ox] = (w0 * r0[ox] + w1 * r1[ox] + w2 * r2[ox] + w3 * r3[ox]) as f32;
                     }
                 }
             }
