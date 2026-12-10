@@ -727,6 +727,38 @@ impl State {
 }
 
 #[cfg(feature = "cuda")]
+#[cfg(target_os = "linux")]
+pub use cooperative::{ExternalVramDonor, ExternalVramDonorGuard};
+
+#[cfg(feature = "cuda")]
+#[cfg(target_os = "linux")]
+/// Register an external GPU memory donor (e.g. a child `cozy-llama` sidecar) on `device` so
+/// `varena`'s cooperative ledger accounts for its VRAM and reclaims it when peer processes need
+/// GPU memory.
+pub fn register_external_vram_donor(
+    device: i32,
+    donor: Arc<dyn ExternalVramDonor>,
+) -> ExternalVramDonorGuard {
+    cooperative::register_external_vram_donor(device, donor)
+}
+
+#[cfg(feature = "cuda")]
+#[cfg(target_os = "linux")]
+/// Query GPU memory currently used by OS process `pid` on `device` via NVML.
+pub fn nvml_process_used_bytes(device: i32, pid: u32) -> Option<u64> {
+    cooperative::nvml_process_used_bytes(device, pid)
+}
+
+#[cfg(feature = "cuda")]
+#[cfg(target_os = "linux")]
+/// Ask idle peer processes on `device` to release VRAM until at least `needed_bytes` are free
+/// (or no idle peers have reclaimable memory left). Used before spawning external CUDA children
+/// such as `cozy-llama` that allocate outside `varena`.
+pub fn ensure_free_from_idle_peers(device: i32, needed_bytes: u64) -> bool {
+    cooperative::ensure_free_from_idle_peers(device, needed_bytes)
+}
+
+#[cfg(feature = "cuda")]
 /// Make this GPU usable by this process: its context, and its row in the GPU's ledger.
 /// Idempotent; the first caller's `shared` holds (true: yield idle memory to foreign programs).
 pub fn activate(device: i32, shared: bool) -> Result<()> {
