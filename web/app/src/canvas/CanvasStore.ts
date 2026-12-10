@@ -35,7 +35,7 @@ import { dismiss, say } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
-import { Field, fit, type Give, GLIDE_MS, pushAside } from "./clear"
+import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, homesFor, readsOf, warningsOf } from "./graph"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import { angleOf, baseOf, FPS, framesIn, pickupAt } from "./ranges"
@@ -253,7 +253,8 @@ export interface Ghost {
 /** What moves the shape a box makes, or the one a mention of it sends. */
 const SHAPING = ["asset", "drafts", "sent", "aspect"] as const
 
-const samePlace = (a: { x: number; y: number }, b: { x: number; y: number }) => a.x === b.x && a.y === b.y
+const samePlace = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01
+const sameCard = (a: Card, b: Card) => samePlace(a, b) && (a.w == null || b.w == null || Math.abs(a.w - b.w) < 0.01)
 
 /** What an Undo or Redo brought back without its files, as Calcifer says it (cl-919). */
 const lostSaid = (lost: string[]) => lost.map((said) => `${said}.`).join(" ")
@@ -576,6 +577,7 @@ export class CanvasStore {
   // Reading, by name
 
   resolveName(name: string): string {
+    if (this.views.has(name)) return name
     return this.aliases.get(name) ?? name
   }
 
@@ -838,6 +840,11 @@ export class CanvasStore {
       const mine = this.rows?.get(name)
       if (at >= began && mine) rows.set(name, mine)
     }
+    for (const [name, mask] of this.masks) {
+      const incoming = rows.get(name)
+      if (incoming && sameCard(mask, incoming)) this.masks.delete(name)
+      else rows.set(name, mask)
+    }
     this.rows = rows
     if (first) {
       if (this.state && this.viewport) this.reconcile()
@@ -863,9 +870,18 @@ export class CanvasStore {
       const name = this.renames.get(served) ?? served
       if (becoming.has(served) && !this.renames.has(served)) continue
       if (row) {
+        const mask = this.masks.get(name)
+        if (mask) {
+          if (sameCard(mask, row)) {
+            this.masks.delete(name)
+            this.rows.set(name, row)
+          }
+          // Our own echo (mask cleared) or an older echo superseded by a newer local move: never re-settle.
+          continue
+        }
         this.rows.set(name, row)
         this.applyRow(name, row)
-        if (!this.masks.has(name)) this.unsettle(name, "placed")
+        this.unsettle(name, "placed")
       } else if (name === served) {
         this.rows.delete(name)
       }
@@ -876,7 +892,7 @@ export class CanvasStore {
     if (this.dragging.has(name)) return
     const mask = this.masks.get(name)
     if (mask) {
-      if (samePlace(mask, row)) this.masks.delete(name)
+      if (sameCard(mask, row)) this.masks.delete(name)
       return
     }
     this.rememberPose(name, row)
@@ -962,7 +978,10 @@ export class CanvasStore {
     for (const { name } of state.assets) {
       const row = rows.get(name)
       if (this.views.has(name) || !row) continue
-      const was = [...this.views.keys()].find((held) => !present.has(held) && !this.views.get(held)?.placing && !becoming.has(held) && samePlace(this.position(held) ?? { x: NaN, y: NaN }, row))
+      const was = [...this.views.keys()].find((held) => {
+        const view = this.views.get(held)
+        return !present.has(held) && !view?.placing && view?.pending !== NOT_YET && !becoming.has(held) && samePlace(this.position(held) ?? { x: NaN, y: NaN }, row)
+      })
       if (was) this.moveName(was, name)
     }
     if (!state.unsent?.length) this.unsentSaid.clear()
@@ -1230,7 +1249,7 @@ export class CanvasStore {
   }
 
   /** Its size, unmeasured, for a fit and for culling: the node hears only when it moved. */
-  private reshape(name: string) {
+  private reshape(name: string, quiet = false) {
     const key = this.resolveName(name)
     const id = this.ids.get(key)
     const view = this.views.get(key)
@@ -1243,6 +1262,7 @@ export class CanvasStore {
     if (before === shape) return
     this.shapes.set(key, shape)
     this.paintPose(key)
+    if (quiet) return
     // Looking at another version of a picture only widens it about its middle, its height being v1's: that moves nothing. A new height does,
     // as any box's: a picture placed before it was measured (16:9 until then) pushes aside what it now lies on (cl-885).
     const picture = view.asset?.kind === "image" && !view.hereWords && shownOf(view)
@@ -1321,7 +1341,10 @@ export class CanvasStore {
     const id = this.ids.get(name)
     if (!id) return
     const was = this.position(name)
-    this.rememberPose(name, { ...was, x: at.x, y: at.y, ...(at.w == null ? {} : { w: at.w }) })
+    const next: Card = { ...was, x: at.x, y: at.y, ...(at.w == null ? {} : { w: at.w }) }
+    const nodePos = this.viewport?.getNode(id)?.position
+    if (was && sameCard(was, next) && (!nodePos || samePlace(nodePos, next))) return
+    this.rememberPose(name, next)
     clearTimeout(this.gliding.get(id))
     this.viewport?.updateNode(id, { gliding: true })
     this.paintPose(name)
@@ -1337,16 +1360,20 @@ export class CanvasStore {
     const row = { x: Math.round(canonical.x), y: Math.round(canonical.y), w: Math.round(canonical.w) }
     const resized = this.poseOf(name)?.w !== row.w
     this.glide(name, resized ? row : { x: row.x, y: row.y })
-    if (resized) this.reshape(name)
+    if (resized) this.reshape(name, true)
     if (this.views.get(name)?.placing) this.rows?.set(name, row)
     else this.move(name, row, this.rows?.get(name) ?? null)
   }
 
   /** Each slides where it's pushed, its row the page's own doing, from where it was. */
-  private push(field: Field, pushed: Map<string, Box>) {
+  private push(field: Field, pushed: Map<string, Box>, bare?: Field) {
     for (const [name, to] of pushed) {
-      field.add(name, to)
       this.slide(name, to)
+      field.add(name, this.boxOf(name) ?? to)
+      if (bare) {
+        const itself = this.boxOf(name, true)
+        if (itself) bare.add(name, itself)
+      }
     }
   }
 
@@ -1357,10 +1384,10 @@ export class CanvasStore {
     const { pushed, beside, ...fitted } = fit(box, field, give)
     const itself = beside && bare ? this.boxOf(name, true) : null
     if (itself && !bare!.under(itself).size) return box
-    this.push(field, pushed)
+    this.push(field, pushed, bare)
     if (fitted.x === box.x && fitted.y === box.y && fitted.w === box.w) return box
     this.slide(name, fitted)
-    return fitted
+    return this.boxOf(name) ?? fitted
   }
 
   /** `name` to settle: `placed` by another writer (it wins its spot), or `grown` where it was. Placed and grown, it's placed. */
@@ -1407,12 +1434,12 @@ export class CanvasStore {
       const box = this.boxOf(name, true)
       if (!box) continue
       const view = this.get(name)
-      if (view?.asset?.kind === "image" && !view.hereWords && shownOf(view)) {
-        field.add(name, box)
-        continue
-      }
+      const pose = this.poseOf(name)
       field.remove(name)
-      if ([...field.under(box).keys()].some((other) => other < name)) field.add(name, this.giveWay(name, field, box, {}))
+      // Keep saved image anchors when reopening a wider selected version whose canonical v1 box is itself clear (fb38c79ff6).
+      const widerImage = Boolean(view?.asset?.kind === "image" && !view.hereWords && shownOf(view) && pose && box.w > pose.w + 0.5)
+      const probe = widerImage && pose ? pose : box
+      if ([...field.under(probe).keys()].some((other) => other < name)) field.add(name, this.giveWay(name, field, box, {}))
       else field.add(name, box)
     }
   }
@@ -2189,6 +2216,7 @@ export class CanvasStore {
     }
     this.masks.delete(name)
     this.shapes.delete(name)
+    for (const [alias, target] of [...this.aliases]) if (target === name) this.aliases.delete(alias)
     clearTimeout(this.pauses.get(name))
     this.pauses.delete(name)
     this.playbacks.get(name)?.attach(null)
@@ -2199,6 +2227,7 @@ export class CanvasStore {
 
   /** The same node and view under a new name. `ours`: Calcifer doesn't know yet. */
   private moveName(from: string, to: string, ours = false) {
+    if (from === to) return
     const view = this.views.get(from)
     const id = this.ids.get(from)
     if (!view || !id) return
@@ -2206,6 +2235,11 @@ export class CanvasStore {
     this.views.delete(from)
     this.ids.delete(from)
     if (this.dragging.delete(from)) this.dragging.add(to)
+    const unsettled = this.unsettled.get(from)
+    if (unsettled) {
+      this.unsettled.delete(from)
+      this.unsettled.set(to, unsettled)
+    }
     this.views.set(to, { ...view, name: to })
     this.ids.set(to, id)
     this.namesById.set(id, to)
@@ -2215,6 +2249,11 @@ export class CanvasStore {
     const mask = this.masks.get(from)
     this.masks.delete(from)
     if (mask) this.masks.set(to, mask)
+    for (const [alias, target] of [...this.aliases]) {
+      if (target !== from) continue
+      if (alias === to) this.aliases.delete(alias)
+      else this.aliases.set(alias, to)
+    }
     this.aliases.set(from, to)
     this.aliases.delete(to)
     const shape = this.shapes.get(from)
@@ -2797,6 +2836,7 @@ export class CanvasStore {
   /** A box again, as it was, where it was. */
   private bringBack(box: Gone, pending?: number) {
     const { view, name, row } = box
+    this.aliases.delete(name)
     this.deleting.delete(name)
     this.deletingFrom.delete(name)
     this.heldBack.delete(name)
@@ -2983,7 +3023,7 @@ export class CanvasStore {
         overlays.push(this.overlay(snap.name, rowOf(snap.view.asset)))
         this.reshape(snap.name)
       }
-      if (snap.row && !samePlace(snap.row, this.rows?.get(snap.name) ?? snap.row)) {
+      if (snap.row && !sameCard(snap.row, this.rows?.get(snap.name) ?? snap.row)) {
         this.masks.set(snap.name, snap.row)
         this.rows?.set(snap.name, snap.row)
         this.glide(snap.name, snap.row)
@@ -3042,6 +3082,7 @@ export class CanvasStore {
 
   /** A file being placed has a row of its own, under its key, until it lands: its canvas drawn again finds it there. What it pushes aside is part of `edit`. */
   addPlacing(key: string, name: string, placing: Placing, at: Card, opts: { naming: boolean; preview?: string; aspect?: number }, edit: string) {
+    this.aliases.delete(key)
     this.views.set(key, { name, placing, draft: opts.naming ? name : undefined, preview: opts.preview ? { url: opts.preview } : undefined, aspect: opts.aspect })
     const row = this.clearOf(key, at, edit)
     this.rows?.set(key, row)
@@ -3060,7 +3101,7 @@ export class CanvasStore {
     this.push(field, pushed)
     this.gesture = null
     const canonical = canvasBox(view, fitted)
-    return { x: canonical.x, y: canonical.y, w: canonical.w }
+    return { x: Math.round(canonical.x), y: Math.round(canonical.y), w: Math.round(canonical.w) }
   }
 
   /** The name it will get, as far as this page can tell: placing elements take theirs in the order they were dropped. */
@@ -3126,7 +3167,7 @@ export class CanvasStore {
     this.rows?.set(answer.name, at)
     const now = this.position(answer.name)
     // What it pushed aside goes with its own row, in one write: one entry of the history.
-    if (now && (!samePlace(now, at) || this.pushedFor(edit))) this.move(answer.name, now, undefined, edit)
+    if (now && (!sameCard(now, at) || this.pushedFor(edit))) this.move(answer.name, now, undefined, edit)
   }
 
   /** Gone before it landed: unless another box of its drop is still there, what it pushed aside goes back. `edit`: its drop's, once its step is made. */
@@ -3172,23 +3213,54 @@ export class CanvasStore {
 
   /** Let go: each lands where it was let go, a little smaller at most, and what it lies on is pushed aside, in the same step. Only with something that can't be pushed in the way does it move off. */
   dragStopped(nodes: ElementNode[]) {
-    const names = nodes.map((node) => node.data.name)
+    const ordered = [...nodes].sort((a, b) => (a.data.name < b.data.name ? -1 : 1))
+    const names = ordered.map((node) => node.data.name)
     const held = new Set(names)
     const field = this.field(held)
-    const moved = new Map(nodes.map((node) => [node.data.name, this.draggedRow(node)]))
+    const moved = new Map(ordered.map((node) => [node.data.name, this.draggedRow(node)]))
     const boxes = names.filter((name) => this.views.get(name) && !this.views.get(name)?.placing && !samePlace(moved.get(name)!, this.rows?.get(name) ?? moved.get(name)!))
     this.gesture = boxes.length ? this.step(`Moved ${boxes.length > 3 ? `${boxes.length} boxes` : boxes.join(", ")}`, boxes) : null
-    for (const node of [...nodes].sort((a, b) => (a.data.name < b.data.name ? -1 : 1))) {
-      const name = node.data.name
+    for (const name of names) {
       this.dragging.delete(name)
       this.dragFrom.delete(name)
+    }
+    if (ordered.length === 1) {
+      const name = ordered[0].data.name
       const view = this.views.get(name)
-      if (!view) continue
-      const row = this.draggedRow(node)
-      const box = this.laid(name, { x: row.x, y: row.y, w: row.w ?? CARD_WIDTH, h: heightFor(view, row.w ?? CARD_WIDTH) })
-      if (view.placing) this.rows?.set(name, row)
-      else this.move(name, row)
-      field.add(name, this.giveWay(name, field, box, { tall: this.tallOf(name), pushes: this.pushable(held) }))
+      if (view) {
+        const row = moved.get(name)!
+        const box = this.laid(name, { x: row.x, y: row.y, w: row.w ?? CARD_WIDTH, h: heightFor(view, row.w ?? CARD_WIDTH) })
+        this.rememberPose(name, row)
+        this.paintPose(name)
+        if (view.placing) this.rows?.set(name, row)
+        else this.move(name, row)
+        field.add(name, this.giveWay(name, field, box, { tall: this.tallOf(name), pushes: this.pushable(held) }))
+      }
+    } else if (ordered.length > 1) {
+      const anchors = new Map<string, Box>()
+      for (const name of names) {
+        const view = this.views.get(name)
+        if (!view) continue
+        const row = moved.get(name)!
+        anchors.set(name, this.laid(name, { x: row.x, y: row.y, w: row.w ?? CARD_WIDTH, h: heightFor(view, row.w ?? CARD_WIDTH) }))
+      }
+      const fitted = fitGroup(anchors, field, this.pushable(held))
+      this.push(field, fitted.pushed)
+      for (const [name, box] of fitted.anchors) {
+        const view = this.views.get(name)
+        if (!view) continue
+        const orig = anchors.get(name)!
+        const row = moved.get(name)!
+        if (box.x === orig.x && box.y === orig.y && box.w === orig.w) {
+          this.rememberPose(name, row)
+          this.paintPose(name)
+          if (view.placing) this.rows?.set(name, row)
+          else this.move(name, row)
+        } else {
+          this.slide(name, box)
+        }
+        field.add(name, this.boxOf(name) ?? box)
+      }
     }
     this.gesture = null
   }
@@ -3227,7 +3299,11 @@ export class CanvasStore {
       pulling.field ??= this.field(new Set([key]))
       const pushed = box ? pushAside(box, pulling.field, may, pulling.was) : new Map<string, Box>()
       this.letBack(pushed)
-      for (const [other, to] of pushed) this.glide(other, to)
+      for (const [other, to] of pushed) {
+        const otherView = this.get(other)
+        const canonical = otherView ? canvasBox(otherView, to) : to
+        this.glide(other, { x: Math.round(canonical.x), y: Math.round(canonical.y) })
+      }
       pulling.shown = new Set(pushed.keys())
       return
     }
@@ -3246,8 +3322,7 @@ export class CanvasStore {
       if (fitted.x !== box.x || fitted.y !== box.y || fitted.w !== box.w) this.slide(key, fitted)
     }
     this.gesture = null
-    this.reshape(key)
-    this.unsettle(key, "grown")
+    this.reshape(key, true)
   }
 
   /** A pull let go of with Escape: its width and shape as they were, what it pushed aside back where it is, and nothing kept. */
@@ -3359,7 +3434,10 @@ export class CanvasStore {
 
   /** The name a new box takes now, as Calcifer would give it: what's on the canvas and what's being placed is taken. A deleted box's name is free (cl-919). */
   private nameFor(wanted: string): string {
-    return freeName(wanted, [...this.views].map(([key, view]) => (view.placing ? view.name : key)))
+    return freeName(wanted, [
+      ...[...this.views].map(([key, view]) => (view.placing ? view.name : key)),
+      ...this.renames.values(),
+    ])
   }
 
   /** Whether `mention` names a box deleted from the project that Undo can still bring back: it resolves to nothing, and says so (cl-919). */
@@ -3402,9 +3480,13 @@ export class CanvasStore {
     const placed = boxes.map(({ wanted, view, dropped }) => {
       const name = this.nameFor(wanted)
       const asset = view.asset && { ...view.asset, name }
+      // Clear any stale rename alias that previously pointed away from `name` (e.g. `image_1` -> `fibo2`),
+      // so the new box owns `name` instead of resolving to the previously renamed box.
+      this.aliases.delete(name)
       this.views.set(name, { ...view, name, asset, pending: NOT_YET, landing: true })
       this.reauto(name, this.views.get(name)!)
       const at = this.clearOf(name, dropped, by)
+      this.masks.set(name, at)
       this.rows?.set(name, at)
       const node = this.node(name, at)
       this.viewport?.upsertNodes(node)
@@ -3477,7 +3559,6 @@ export class CanvasStore {
     }
     if (from === undefined) {
       this.movingFrom.delete(id)
-      this.movingSince.delete(id)
       this.movingSince.delete(id)
     } else if (!this.moving.has(id)) {
       this.movingFrom.set(id, from)
@@ -3594,9 +3675,7 @@ export class CanvasStore {
           if (this.moving.get(id) === row) {
             this.moving.delete(id)
             this.movingFrom.delete(id)
-          this.movingSince.delete(id)
             this.movingSince.delete(id)
-      this.movingSince.delete(id)
             this.movingEdits.delete(id)
             if (!((this.served.get(id) ?? name) in kept)) this.movedAt.set(name, at)
           } else for (const edit of edits.get(id) ?? []) this.movingEdits.get(id)?.delete(edit)
@@ -3617,7 +3696,6 @@ export class CanvasStore {
           this.moving.delete(id)
           this.movingFrom.delete(id)
           this.movingSince.delete(id)
-      this.movingSince.delete(id)
           this.movingEdits.delete(id)
           this.masks.delete(this.namesById.get(id) ?? "")
           this.movedAt.delete(this.namesById.get(id) ?? "")

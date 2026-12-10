@@ -12,52 +12,54 @@ const STEP = 0.05
 const SMALLEST = 0.5
 /** A smaller size is looked for no further off than this: past it, only its own size. */
 const SHRUNK_NEAR = 1.5
-/** Placed, it shrinks this far at most to push less, and shrinking at all costs this, in its size, then the fraction it shrinks by: a pixel pushed costs about 1. */
+/** Placed in a tight gap, it may shrink down to this fraction of its width to fit cleanly without shoving neighbors. */
 const PUSHED_SMALLEST = 0.8
-const SHRINK_TO_PUSH_LESS = 0.25
-/** A box pushed costs how far it goes, more the further (twice as much a pixel this far), and this many pixels besides: many short pushes
- *  down a line beat one long one, and fewer boxes moved beats as many moved less. */
-const PUSHED_FAR = 100
-const PUSHED_EACH = 4
-/** A box goes the way it's least in the way of, out of where it lies, unless another way moves everything this many times less: a row
- *  stays a row, and only a long line pushed sends the first of it off the line instead. */
-const ASIDE = 3
-/** Past this many boxes, or this many looks, the push goes too far: it can't stay there. */
-const PUSH_MOST = 60
-const PUSH_LOOKS = 2000
-/** Past this many places looked at, nowhere near will do: it goes beside everything. */
+/** Past this many places looked at in nearest-clear search, nowhere near will do: it goes beside everything. */
 const LOOKS = 5000
+/** Maximum directional-wave steps per anchor hit. */
+const MAX_WAVE = 64
+/** Maximum iterative relaxation passes before deterministic escape placement guarantees zero overlaps. */
+const MAX_RELAX_ITERS = 64
 
+const finiteBox = (b: Box) =>
+  Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.w) && Number.isFinite(b.h) && b.w > 0 && b.h > 0
 const overlap = (a: Box, b: Box) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
-const around = (box: Box, by: number) => ({ x: box.x - by, y: box.y - by, w: box.w + 2 * by, h: box.h + 2 * by })
+const around = (box: Box, by: number): Box => ({ x: box.x - by, y: box.y - by, w: box.w + 2 * by, h: box.h + 2 * by })
 
 /** Boxes by where they are, so what's under one costs what's near it, however many there are. */
 export class Field {
   private cells = new Map<string, Map<string, Box>>()
   private boxes = new Map<string, Box>()
-  /** Everything lies inside this. */
-  private edges = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }
 
   private *cellsOf(box: Box) {
-    for (let x = Math.floor(box.x / CELL); x <= Math.floor((box.x + box.w) / CELL); x++) {
-      for (let y = Math.floor(box.y / CELL); y <= Math.floor((box.y + box.h) / CELL); y++) yield `${x}:${y}`
+    if (!finiteBox(box)) return
+    const x0 = Math.floor(box.x / CELL)
+    const x1 = Math.floor((box.x + box.w) / CELL)
+    const y0 = Math.floor(box.y / CELL)
+    const y1 = Math.floor((box.y + box.h) / CELL)
+    for (let x = x0; x <= x1; x++) {
+      for (let y = y0; y <= y1; y++) yield `${x}:${y}`
     }
+  }
+
+  get size(): number {
+    return this.boxes.size
+  }
+
+  entries(): IterableIterator<[string, Box]> {
+    return this.boxes.entries()
   }
 
   /** It's here now, wherever it was. */
   add(name: string, box: Box) {
     this.remove(name)
+    if (!finiteBox(box)) return
     this.boxes.set(name, box)
     for (const key of this.cellsOf(box)) {
       let cell = this.cells.get(key)
       if (!cell) this.cells.set(key, (cell = new Map()))
       cell.set(name, box)
     }
-    const { edges } = this
-    edges.left = Math.min(edges.left, box.x)
-    edges.top = Math.min(edges.top, box.y)
-    edges.right = Math.max(edges.right, box.x + box.w)
-    edges.bottom = Math.max(edges.bottom, box.y + box.h)
   }
 
   /** Where it is. */
@@ -83,12 +85,22 @@ export class Field {
 
   /** The nearest place outside everything, which is always clear. */
   beside(box: Box): Box {
-    const { left, top, right, bottom } = this.edges
-    const ways = [
-      { ...box, x: right + GAP },
-      { ...box, x: left - box.w - GAP },
-      { ...box, y: bottom + GAP },
-      { ...box, y: top - box.h - GAP },
+    if (!this.boxes.size) return { ...box }
+    let left = Infinity
+    let top = Infinity
+    let right = -Infinity
+    let bottom = -Infinity
+    for (const held of this.boxes.values()) {
+      if (held.x < left) left = held.x
+      if (held.y < top) top = held.y
+      if (held.x + held.w > right) right = held.x + held.w
+      if (held.y + held.h > bottom) bottom = held.y + held.h
+    }
+    const ways: Box[] = [
+      { ...box, x: Math.ceil(right + GAP) },
+      { ...box, x: Math.floor(left - box.w - GAP) },
+      { ...box, y: Math.ceil(bottom + GAP) },
+      { ...box, y: Math.floor(top - box.h - GAP) },
     ]
     return ways.reduce((best, way) => (Math.hypot(way.x - box.x, way.y - box.y) < Math.hypot(best.x - box.x, best.y - box.y) ? way : best))
   }
@@ -111,6 +123,12 @@ export interface Fitted extends Box {
   beside?: true
 }
 
+/** Result of resolving a multi-node selection anchored together. */
+export interface GroupFitted {
+  anchors: Map<string, Box>
+  pushed: Map<string, Box>
+}
+
 interface Size {
   w: number
   h: number
@@ -125,30 +143,440 @@ interface Look {
   size: number
 }
 
+// Cardinal directions: right, left, down, up.
+const WAYS = [0, 1, 2, 3] as const
+type Way = (typeof WAYS)[number]
+const OPPOSITE: readonly Way[] = [1, 0, 3, 2]
+
+/** How far `b` must go `way` to be `sep` clear of `a` that way; 0 or less means already clear. */
+function short(a: Box, b: Box, way: Way, sep: number): number {
+  if (way === 0) return a.x + a.w + sep - b.x
+  if (way === 1) return b.x + b.w + sep - a.x
+  if (way === 2) return a.y + a.h + sep - b.y
+  return b.y + b.h + sep - a.y
+}
+
+/** What's left between `a` and `b` going `way`, kept as it is if it's under a gap. */
+const sepOf = (a: Box, b: Box, way: Way) => Math.min(GAP, Math.max(0, -short(a, b, way, 0)))
+
+/** Move `b` along `way` to an exact integer coordinate at least `sep` clear of `a`. */
+function placeClear(a: Box, b: Box, way: Way, sep: number): Box {
+  if (way === 0) return { ...b, x: Math.max(b.x, Math.ceil(a.x + a.w + sep)) }
+  if (way === 1) return { ...b, x: Math.min(b.x, Math.floor(a.x - sep - b.w)) }
+  if (way === 2) return { ...b, y: Math.max(b.y, Math.ceil(a.y + a.h + sep)) }
+  return { ...b, y: Math.min(b.y, Math.floor(a.y - sep - b.h)) }
+}
+
+/** Center of `box` projected onto the axis of `way`, positive along `way`. */
+function centerAlong(box: Box, way: Way): number {
+  if (way === 0) return box.x + box.w / 2
+  if (way === 1) return -(box.x + box.w / 2)
+  if (way === 2) return box.y + box.h / 2
+  return -(box.y + box.h / 2)
+}
+
 /**
- * Where `box` goes to lie on nothing. Pushing, it stays (a little smaller if that pushes much less) and what it lies on goes aside, the least
- * that clears it: see `shove`. Otherwise, or with something in the way that can't be pushed, the cheapest mix of moving it (by its centre)
- * and shrinking it, a gap clear of the rest. Places are tried cheapest first, from where it is and beside whatever each came near, the
- * same every time, so two tabs settle a box the same way.
+ * Where `box` goes to lie on nothing.
+ *
+ * When `pushes` is given (anchored placement):
+ * 1. If `box` is squeezed in a tight gap between 2+ neighbors and a gentle shrink (down to 80%, >= NARROWEST) fits cleanly with zero pushes,
+ *    it gently shrinks around its center to fit without shoving neighbors.
+ * 2. Otherwise, `box` stays strictly where the user put it (`x, y` unchanged) and surrounding pushable boxes move cleanly around it with
+ *    guaranteed finite convergence and zero overlaps.
+ * 3. Only if an immovable (`!pushes`) box directly overlaps `box` does it try gentle shrinking first, then nearest-clear placement.
  */
 export function fit(box: Box, field: Field, { tall, pushes, was }: Give = {}): Fitted {
-  // Growing, what it comes within a gap of goes as it comes, not once it's on it.
+  if (!finiteBox(box)) return { ...box, pushed: new Map() }
+  // Growing (`was`), what it comes within a gap of goes as it comes, not once it's on it.
   if (!was && !field.under(box).size) return { ...box, pushed: new Map() }
-  const stays = pushes && stay(box, field, pushes, tall, was)
-  if (stays) return stays
-  const scale = (box.w + box.h) / 2
+  if (pushes) {
+    const stayed = stay(box, field, pushes, tall, was)
+    if (stayed) return stayed
+  }
+  return findNearestClear(box, field, tall)
+}
+
+/**
+ * Resolve a multi-node selection dragged/placed together: keeps all selected nodes intact relative to each other
+ * and pushes non-selected pushable boxes cleanly around the entire group.
+ */
+export function fitGroup(anchors: Map<string, Box>, field: Field, may: (name: string) => boolean): GroupFitted {
+  if (!anchors.size) return { anchors: new Map(), pushed: new Map() }
+  const direct = resolveAnchored(anchors, field, may)
+  if (direct !== null) return { anchors: new Map(anchors), pushed: direct }
+
+  // Some anchor strictly overlaps an immovable (`!may`) box: translate the whole group minimally as a rigid unit to clear all immovable boxes.
+  const immovable = new Field()
+  for (const [name, box] of field.entries()) {
+    if (!may(name)) immovable.add(name, box)
+  }
+  const shift = findGroupClearShift(anchors, immovable)
+  const movedAnchors = new Map<string, Box>()
+  for (const [name, box] of anchors) {
+    movedAnchors.set(name, { ...box, x: box.x + shift.dx, y: box.y + shift.dy })
+  }
+  const pushed = resolveAnchored(movedAnchors, field, may) ?? new Map()
+  return { anchors: movedAnchors, pushed }
+}
+
+/** What `box`, growing from `was` where it is, pushes aside: none if something immovable is strictly overlapped. */
+export function pushAside(box: Box, field: Field, may: (name: string) => boolean, was?: Box): Map<string, Box> {
+  if (!finiteBox(box)) return new Map()
+  return resolveAnchored(new Map([["__anchor__", box]]), field, may, was) ?? new Map()
+}
+
+/** Anchored placement: keep `box` where the user put it, gently shrinking only to fit a tight multi-box gap with zero pushes or clear an immovable box. */
+function stay(box: Box, field: Field, may: (name: string) => boolean, tall?: (w: number) => number, was?: Box): Fitted | null {
+  const [cx, cy] = [box.x + box.w / 2, box.y + box.h / 2]
+
+  // Tight-gap gentle shrink: if squeezed between 2+ boxes and shrinking gently (<= 20%, >= NARROWEST) fits with zero pushes, fit cleanly without shoving!
+  if (tall && !was && field.under(around(box, GAP)).size >= 2) {
+    for (const [idx, { w, h }] of sizesOf(box, tall, PUSHED_SMALLEST, 0).entries()) {
+      if (idx === 0) continue
+      const here: Box = { x: Math.round(cx - w / 2), y: Math.round(cy - h / 2), w, h }
+      if (!field.under(around(here, GAP)).size) {
+        return { ...grown(here, box.w, field, tall), pushed: new Map() }
+      }
+    }
+  }
+
+  // Primary rule: keep `box` strictly at its exact target `(x, y, w, h)` and move pushable neighbors around it.
+  const direct = resolveAnchored(new Map([["__anchor__", box]]), field, may, was)
+  if (direct !== null) return { ...box, pushed: direct }
+
+  // Blocked by an immovable box: try gentle shrink around center before falling back to moving `box`.
+  if (tall && !was) {
+    for (const [idx, { w, h }] of sizesOf(box, tall, PUSHED_SMALLEST, 0).entries()) {
+      if (idx === 0) continue
+      const here: Box = { x: Math.round(cx - w / 2), y: Math.round(cy - h / 2), w, h }
+      const pushed = resolveAnchored(new Map([["__anchor__", here]]), field, may, was)
+      if (pushed !== null) {
+        return { ...(pushed.size ? here : grown(here, box.w, field, tall)), pushed }
+      }
+    }
+  }
+
+  return null
+}
+
+/**
+ * Simple, deterministic, guaranteed-convergent anchored collision resolver.
+ *
+ * All boxes in `anchors` stay strictly pinned. Any immovable (`!may`) box in `field` also stays pinned.
+ * Returns `null` only if an anchor strictly overlaps an immovable box.
+ * Otherwise returns the map of displaced pushable boxes, guaranteed to have:
+ * - Zero pairwise overlaps involving any anchor or moved box
+ * - Clean `GAP` separation on every resolved pair
+ * - Strict finite convergence and exact idempotency (`resolve(resolve(x))` moves nothing)
+ */
+function resolveAnchored(anchors: Map<string, Box>, field: Field, may: (name: string) => boolean, was?: Box): Map<string, Box> | null {
+  // 1. Refuse anchoring if any anchor strictly overlaps an immovable box.
+  for (const aBox of anchors.values()) {
+    for (const [other] of field.under(aBox)) {
+      if (!may(other)) return null
+    }
+  }
+
+  const anchorList = [...anchors.entries()].sort(([a], [b]) => (a < b ? -1 : 1))
+  let acx = 0
+  let acy = 0
+  for (const [, aBox] of anchorList) {
+    acx += aBox.x + aBox.w / 2
+    acy += aBox.y + aBox.h / 2
+  }
+  acx /= anchorList.length
+  acy /= anchorList.length
+
+  const moved = new Map<string, Box>()
+  const posOf = (name: string): Box => moved.get(name) ?? field.get(name)!
+
+  const anchorSep = (_anchor: Box, orig: Box, way: Way): number => {
+    if (!was || anchors.size !== 1) return GAP
+    if (overlap(was, orig)) return GAP
+    return sepOf(was, orig, way)
+  }
+
+  const hitsFixed = (candidate: Box): boolean => {
+    for (const [, aBox] of anchorList) if (overlap(candidate, aBox)) return true
+    for (const [other] of field.under(candidate)) if (!may(other)) return true
+    return false
+  }
+
+  const nearMovable = (region: Box, skip?: string): [string, Box][] => {
+    const found = new Map<string, Box>()
+    for (const [name, box] of field.under(region)) {
+      if (name === skip || moved.has(name) || !may(name)) continue
+      found.set(name, box)
+    }
+    for (const [name, box] of moved) {
+      if (name === skip) continue
+      if (overlap(region, box)) found.set(name, box)
+    }
+    return [...found.entries()].sort(([a], [b]) => (a < b ? -1 : 1))
+  }
+
+  /** Best cardinal placement of `box` to clear `blocker` by `sepFor(way)`, avoiding fixed obstacles. */
+  const bestAwayFrom = (blocker: Box, box: Box, orig: Box, sepFor: (w: Way) => number, fromWas?: Box): { box: Box; way: Way } | null => {
+    const needs = WAYS.map((w) => short(blocker, box, w, sepFor(w)))
+    if (Math.min(...needs) <= 0) return null
+    let best: { box: Box; way: Way; score: number } | null = null
+    const obx = box.x + box.w / 2 - acx
+    const oby = box.y + box.h / 2 - acy
+    const oldR2 = obx * obx + oby * oby
+    // During live resize (`fromWas`), prefer keeping a box on the side of the growing box it started on so it glides smoothly instead of flipping axes mid-pull.
+    const startedClear = fromWas ? WAYS.map((w) => short(fromWas, orig, w, 0) <= 0) : null
+    const hasStartedSide = Boolean(startedClear?.some(Boolean))
+    for (const way of WAYS) {
+      if (needs[way] <= 0) continue
+      const cand = placeClear(blocker, box, way, sepFor(way))
+      const dist = Math.abs(cand.x - box.x) + Math.abs(cand.y - box.y)
+      const origDist = Math.abs(cand.x - orig.x) + Math.abs(cand.y - orig.y)
+      const fixedPenalty = hitsFixed(cand) ? 1e9 : 0
+      const sidePenalty = hasStartedSide && !startedClear![way] ? 1e6 : 0
+      const nbx = cand.x + cand.w / 2 - acx
+      const nby = cand.y + cand.h / 2 - acy
+      const outward = nbx * nbx + nby * nby >= oldR2 ? 0 : 0.01
+      const score = fixedPenalty + sidePenalty + dist + 0.05 * origDist + outward + way * 1e-4
+      if (!best || score < best.score) best = { box: cand, way, score }
+    }
+    return best ? { box: best.box, way: best.way } : null
+  }
+
+  // 2. Stage A: Initial directional wave outward from each anchor (preserves clean rows & columns!).
+  const initialHits = new Map<string, Box>()
+  for (const [, aBox] of anchorList) {
+    for (const [name, hit] of field.under(around(aBox, GAP))) {
+      if (!may(name)) continue
+      const needs = WAYS.map((w) => short(aBox, hit, w, anchorSep(aBox, hit, w)))
+      if (Math.min(...needs) > 0) initialHits.set(name, hit)
+    }
+  }
+  if (!initialHits.size) return moved
+
+  const hitOrder = [...initialHits.keys()].sort((a, b) => {
+    const ba = initialHits.get(a)!
+    const bb = initialHits.get(b)!
+    const da = Math.hypot(ba.x + ba.w / 2 - acx, ba.y + ba.h / 2 - acy)
+    const db = Math.hypot(bb.x + bb.w / 2 - acx, bb.y + bb.h / 2 - acy)
+    return da - db || (a < b ? -1 : 1)
+  })
+
+  for (const name of hitOrder) {
+    const orig = field.get(name)!
+    let cur = posOf(name)
+    for (const [, aBox] of anchorList) {
+      const pick = bestAwayFrom(aBox, cur, orig, (w) => anchorSep(aBox, orig, w), anchors.size === 1 ? was : undefined)
+      if (!pick) continue
+      moved.set(name, pick.box)
+      cur = pick.box
+      // Propagate directional wave along `pick.way` using current positions.
+      const queue: string[] = [name]
+      for (let steps = 0; queue.length && steps < MAX_WAVE; steps++) {
+        const u = queue.shift()!
+        const uBox = posOf(u)
+        const uOrig = field.get(u)!
+        for (const [v, vBox] of nearMovable(around(uBox, GAP), u)) {
+          const vOrig = field.get(v)!
+          const sep = overlap(uBox, vBox) || overlap(uOrig, vOrig) ? GAP : sepOf(uOrig, vOrig, pick.way)
+          const need = short(uBox, vBox, pick.way, sep)
+          if (need <= 0) continue
+          if (centerAlong(vBox, pick.way) < centerAlong(uBox, pick.way) && centerAlong(vOrig, pick.way) < centerAlong(uOrig, pick.way)) continue
+          const nextV = placeClear(uBox, vBox, pick.way, sep)
+          if (hitsFixed(nextV)) continue
+          moved.set(v, nextV)
+          queue.push(v)
+        }
+      }
+    }
+  }
+
+  // 3. Stage B: Bounded deterministic relaxation loop (resolves clusters, cross-waves, and multi-anchor pinches).
+  for (let iter = 0; iter < MAX_RELAX_ITERS; iter++) {
+    let changed = false
+
+    // B1: Enforce anchor separation on every nearby movable box.
+    for (const [, aBox] of anchorList) {
+      for (const [mName, mBox] of nearMovable(around(aBox, GAP))) {
+        const orig = field.get(mName)!
+        const pick = bestAwayFrom(aBox, mBox, orig, (w) => anchorSep(aBox, orig, w), anchors.size === 1 ? was : undefined)
+        if (pick) {
+          moved.set(mName, pick.box)
+          changed = true
+        }
+      }
+    }
+
+    // B2: Enforce immovable (`!may`) separation on moved boxes.
+    for (const mName of [...moved.keys()].sort()) {
+      let mBox = moved.get(mName)!
+      const mOrig = field.get(mName)!
+      for (const [fName, fBox] of [...field.under(around(mBox, GAP))].sort(([a], [b]) => (a < b ? -1 : 1))) {
+        if (may(fName)) continue
+        const pick = bestAwayFrom(fBox, mBox, mOrig, (w) => (overlap(mBox, fBox) || overlap(mOrig, fBox) ? GAP : sepOf(mOrig, fBox, w)))
+        if (pick) {
+          moved.set(mName, pick.box)
+          mBox = pick.box
+          changed = true
+        }
+      }
+    }
+
+    // B3: Enforce movable-vs-movable separation (directed outward from anchor centroid so boxes never ping-pong).
+    for (const aName of [...moved.keys()].sort()) {
+      let aBox = moved.get(aName)!
+      const aOrig = field.get(aName)!
+      for (const [bName, bBox] of nearMovable(around(aBox, GAP), aName)) {
+        const bOrig = field.get(bName)!
+        const sepFor = (w: Way) => (overlap(aBox, bBox) || overlap(aOrig, bOrig) ? GAP : sepOf(aOrig, bOrig, w))
+        const needs = WAYS.map((w) => short(aBox, bBox, w, sepFor(w)))
+        if (Math.min(...needs) <= 0) continue
+
+        const bMoved = moved.has(bName)
+        const distA = Math.hypot(aBox.x + aBox.w / 2 - acx, aBox.y + aBox.h / 2 - acy)
+        const distB = Math.hypot(bBox.x + bBox.w / 2 - acx, bBox.y + bBox.h / 2 - acy)
+        // Prefer pushing unmoved neighbor `b`, else push whichever box is further from the anchor centroid (tie-break: later name).
+        const pushBFirst = !bMoved || distB > distA + 1 || (Math.abs(distB - distA) <= 1 && aName < bName)
+
+        let best: { target: "a" | "b"; box: Box; score: number } | null = null
+        for (const way of WAYS) {
+          if (needs[way] <= 0) continue
+          const candB = placeClear(aBox, bBox, way, sepFor(way))
+          const scoreB =
+            (hitsFixed(candB) ? 1e9 : 0) +
+            (Math.abs(candB.x - bBox.x) + Math.abs(candB.y - bBox.y)) +
+            (pushBFirst ? 0 : 0.5) +
+            way * 1e-4
+          if (!best || scoreB < best.score) best = { target: "b", box: candB, score: scoreB }
+
+          const opp = OPPOSITE[way]
+          const candA = placeClear(bBox, aBox, opp, sepFor(way))
+          const scoreA =
+            (hitsFixed(candA) ? 1e9 : 0) +
+            (Math.abs(candA.x - aBox.x) + Math.abs(candA.y - aBox.y)) +
+            (pushBFirst ? 0.5 : 0) +
+            opp * 1e-4
+          if (!best || scoreA < best.score) best = { target: "a", box: candA, score: scoreA }
+        }
+        if (best) {
+          if (best.target === "b") {
+            moved.set(bName, best.box)
+          } else {
+            moved.set(aName, best.box)
+            aBox = best.box
+          }
+          changed = true
+        }
+      }
+    }
+
+    if (!changed) break
+  }
+
+  // 4. Stage C: Deterministic escape safety net — guarantees 0 residual overlaps even in pathological box canyons.
+  const remaining = new Set<string>()
+  for (const [, aBox] of anchorList) {
+    for (const [name, box] of nearMovable(around(aBox, GAP))) {
+      const orig = field.get(name)!
+      const needs = WAYS.map((w) => short(aBox, box, w, anchorSep(aBox, orig, w)))
+      if (Math.min(...needs) > 0) remaining.add(name)
+    }
+  }
+  for (const [mName, mBox] of moved) {
+    if (hitsFixed(mBox)) {
+      remaining.add(mName)
+      continue
+    }
+    for (const [other, otherBox] of nearMovable(mBox, mName)) {
+      if (overlap(mBox, otherBox)) {
+        remaining.add(mName)
+        if (moved.has(other)) remaining.add(other)
+      }
+    }
+  }
+  if (remaining.size) {
+    const temp = new Field()
+    for (const [aName, aBox] of anchorList) temp.add(`__a:${aName}`, aBox)
+    for (const [name, box] of field.entries()) {
+      if (remaining.has(name)) continue
+      temp.add(name, moved.get(name) ?? box)
+    }
+    for (const name of [...remaining].sort()) {
+      const orig = field.get(name)!
+      const placed = findNearestClear(orig, temp)
+      const clean: Box = { x: Math.round(placed.x), y: Math.round(placed.y), w: orig.w, h: orig.h }
+      moved.set(name, clean)
+      temp.add(name, clean)
+    }
+  }
+
+  // 5. Prune entries that ended up back at their original coordinates.
+  for (const [name, at] of [...moved]) {
+    const orig = field.get(name)
+    if (orig && at.x === orig.x && at.y === orig.y && at.w === orig.w && at.h === orig.h) moved.delete(name)
+  }
+
+  return moved
+}
+
+/** Find the minimal integer translation `(dx, dy)` moving all `anchors` clear of every box in `obstacles`. */
+function findGroupClearShift(anchors: Map<string, Box>, obstacles: Field): { dx: number; dy: number } {
+  const list = [...anchors.values()]
+  const hitsAt = (dx: number, dy: number): { a: Box; hit: Box }[] => {
+    const out: { a: Box; hit: Box }[] = []
+    for (const a of list) {
+      const shifted: Box = { x: a.x + dx, y: a.y + dy, w: a.w, h: a.h }
+      for (const hit of obstacles.under(around(shifted, GAP)).values()) out.push({ a: shifted, hit })
+    }
+    return out
+  }
+  const heap = new Heap()
+  const seen = new Set<string>()
+  const push = (dx: number, dy: number) => {
+    const key = `${dx}:${dy}`
+    if (seen.has(key)) return
+    seen.add(key)
+    heap.push({ cost: Math.hypot(dx, dy), x: dx, y: dy, size: 0 })
+  }
+  push(0, 0)
+  for (let looks = 0; looks < LOOKS; looks++) {
+    const at = heap.pop()
+    if (!at) break
+    const hits = hitsAt(at.x, at.y)
+    if (!hits.length) return { dx: at.x, dy: at.y }
+    for (const { a, hit } of hits) {
+      push(at.x + Math.floor(hit.x - a.w - GAP - a.x), at.y)
+      push(at.x + Math.ceil(hit.x + hit.w + GAP - a.x), at.y)
+      push(at.x, at.y + Math.floor(hit.y - a.h - GAP - a.y))
+      push(at.x, at.y + Math.ceil(hit.y + hit.h + GAP - a.y))
+    }
+  }
+  // Fallback: shift entire group bounding box outside `obstacles`.
+  const left = Math.min(...list.map((b) => b.x))
+  const top = Math.min(...list.map((b) => b.y))
+  const right = Math.max(...list.map((b) => b.x + b.w))
+  const bottom = Math.max(...list.map((b) => b.y + b.h))
+  const bound: Box = { x: left, y: top, w: right - left, h: bottom - top }
+  const out = obstacles.beside(bound)
+  return { dx: Math.round(out.x - bound.x), dy: Math.round(out.y - bound.y) }
+}
+
+/** Cheapest mix of moving (by center) and optionally shrinking `box` to sit GAP clear of `field`. */
+function findNearestClear(box: Box, field: Field, tall?: (w: number) => number): Fitted {
+  const scale = (box.w + box.h) / 2 || 1
   const [cx, cy] = [box.x + box.w / 2, box.y + box.h / 2]
   const sizes = sizesOf(box, tall, SMALLEST, SHRINK_AT_ALL)
   const heap = new Heap()
   const seen = new Set<string>()
   const look = (x: number, y: number, size: number) => {
-    const key = `${size}:${x}:${y}`
+    const rx = Math.round(x)
+    const ry = Math.round(y)
+    const key = `${size}:${rx}:${ry}`
     if (seen.has(key)) return
     seen.add(key)
     const { w, h, cost } = sizes[size]
-    heap.push({ cost: Math.hypot(x + w / 2 - cx, y + h / 2 - cy) / scale + cost, x, y, size })
+    heap.push({ cost: Math.hypot(rx + w / 2 - cx, ry + h / 2 - cy) / scale + cost, x: rx, y: ry, size })
   }
-  sizes.forEach(({ w, h }, size) => look(Math.round(cx - w / 2), Math.round(cy - h / 2), size))
+  sizes.forEach(({ w, h }, size) => look(cx - w / 2, cy - h / 2, size))
   for (let looks = 0; looks < LOOKS; looks++) {
     const at = heap.pop()
     if (!at) break
@@ -158,43 +586,26 @@ export function fit(box: Box, field: Field, { tall, pushes, was }: Give = {}): F
     if (!hits.size) return { ...grown(here, box.w, field, tall), pushed: new Map() }
     if (at.size && at.cost - cost > SHRUNK_NEAR) continue
     for (const hit of hits.values()) {
-      look(hit.x - w - GAP, at.y, at.size)
-      look(hit.x + hit.w + GAP, at.y, at.size)
-      look(at.x, hit.y - h - GAP, at.size)
-      look(at.x, hit.y + hit.h + GAP, at.size)
+      look(Math.floor(hit.x - w - GAP), at.y, at.size)
+      look(Math.ceil(hit.x + hit.w + GAP), at.y, at.size)
+      look(at.x, Math.floor(hit.y - h - GAP), at.size)
+      look(at.x, Math.ceil(hit.y + hit.h + GAP), at.size)
     }
   }
   return { ...field.beside(box), pushed: new Map(), beside: true }
-}
-
-/** What `box`, growing from `was` where it is, pushes aside, as `fit` would: none if something that can't be pushed is in the way. */
-export function pushAside(box: Box, field: Field, may: (name: string) => boolean, was?: Box): Map<string, Box> {
-  return shove(box, field, may, was)?.moved ?? new Map()
-}
-
-/** Where it was put, at its own size or a little smaller about its centre, with what that pushes aside: whichever moves least, a shrink costed as pixels. */
-function stay(box: Box, field: Field, may: (name: string) => boolean, tall?: (w: number) => number, was?: Box): Fitted | null {
-  const scale = (box.w + box.h) / 2
-  const [cx, cy] = [box.x + box.w / 2, box.y + box.h / 2]
-  let best: { fitted: Fitted; cost: number } | null = null
-  for (const [size, { w, h, cost }] of sizesOf(box, tall, PUSHED_SMALLEST, SHRINK_TO_PUSH_LESS).entries()) {
-    const here = size ? { x: Math.round(cx - w / 2), y: Math.round(cy - h / 2), w, h } : box
-    const pushed = shove(here, field, may, was)
-    if (!pushed) continue
-    const total = pushed.cost + cost * scale
-    if (!best || total < best.cost) best = { fitted: { ...(pushed.moved.size ? here : grown(here, box.w, field, tall)), pushed: pushed.moved }, cost: total }
-  }
-  return best?.fitted ?? null
 }
 
 /** Its own size, then each step smaller it may take down to `smallest` of it, with what that costs. */
 function sizesOf(box: Box, tall: ((w: number) => number) | undefined, smallest: number, atAll: number): Size[] {
   const sizes = [{ w: box.w, h: box.h, cost: 0 }]
   const least = Math.max(box.w * smallest, NARROWEST)
-  if (!tall || tall(least) >= box.h) return sizes
+  if (!tall || least >= box.w || tall(least) >= box.h) return sizes
   for (let step = 1; box.w * (1 - step * STEP) >= least - 0.5; step++) {
-    const w = Math.round(box.w * (1 - step * STEP))
-    sizes.push({ w, h: tall(w), cost: atAll + 1 - w / box.w })
+    const w = Math.max(NARROWEST, Math.round(box.w * (1 - step * STEP)))
+    if (w >= sizes[sizes.length - 1].w) continue
+    const h = tall(w)
+    if (!Number.isFinite(h) || h <= 0) continue
+    sizes.push({ w, h, cost: atAll + 1 - w / box.w })
   }
   return sizes
 }
@@ -203,7 +614,7 @@ function sizesOf(box: Box, tall: ((w: number) => number) | undefined, smallest: 
 function grown(box: Box, most: number, field: Field, tall?: (w: number) => number): Box {
   if (!tall || box.w >= most) return box
   const [cx, cy] = [box.x + box.w / 2, box.y + box.h / 2]
-  const at = (w: number) => {
+  const at = (w: number): Box => {
     const h = tall(w)
     return { x: Math.round(cx - w / 2), y: Math.round(cy - h / 2), w, h }
   }
@@ -215,123 +626,6 @@ function grown(box: Box, most: number, field: Field, tall?: (w: number) => numbe
     else not = mid
   }
   return at(fits)
-}
-
-// Pushing aside: right, left, down, up.
-const WAYS = [0, 1, 2, 3] as const
-type Way = (typeof WAYS)[number]
-
-/** How far `b` must go `way` to be `sep` clear of `a` that way; none or less, it's clear. */
-function short(a: Box, b: Box, way: Way, sep: number): number {
-  if (way === 0) return a.x + a.w + sep - b.x
-  if (way === 1) return b.x + b.w + sep - a.x
-  if (way === 2) return a.y + a.h + sep - b.y
-  return b.y + b.h + sep - a.y
-}
-
-/** What's left between `a` and `b` going `way`, kept as it is if it's under a gap. */
-const sepOf = (a: Box, b: Box, way: Way) => Math.min(GAP, Math.max(0, -short(a, b, way, 0)))
-const shifted = (box: Box, way: Way, by: number): Box =>
-  way < 2 ? { ...box, x: box.x + (way === 0 ? by : -by) } : { ...box, y: box.y + (way === 2 ? by : -by) }
-/** Further along `way` than `b`, by their middles. */
-const ahead = (a: Box, b: Box, way: Way) =>
-  way < 2 ? (a.x + a.w / 2 - b.x - b.w / 2) * (way === 0 ? 1 : -1) > 0 : (a.y + a.h / 2 - b.y - b.h / 2) * (way === 2 ? 1 : -1) > 0
-/** The room a box going `way` comes into, a gap ahead of it. */
-const reach = (box: Box, way: Way): Box =>
-  way === 0 ? { ...box, w: box.w + GAP } : way === 1 ? { ...box, x: box.x - GAP, w: box.w + GAP } : way === 2 ? { ...box, h: box.h + GAP } : { ...box, y: box.y - GAP, h: box.h + GAP }
-
-/** What a push moves, by name, and what that costs. */
-interface Shoved {
-  moved: Map<string, Box>
-  cost: number
-}
-
-/**
- * Push and shove, as a router shoves a track: `box` stays, and each box it lies on, or comes within a gap of, goes the way it's least in
- * the way of, or another if that moves everything much less (`ASIDE`). A box that goes one way pushes what's then in its way that way too, as little as clears it, and so on down the line. A
- * box only goes further the way it went, so nothing swings back and forth, and only what the push reaches is looked at. What was closer
- * than a gap, to `was` or to a box pushed, stays that close. Null if it reaches a box that can't be pushed and lies on it, or goes too far.
- */
-function shove(box: Box, field: Field, may: (name: string) => boolean, was?: Box): Shoved | null {
-  let plan: Shoved = { moved: new Map(), cost: 0 }
-  for (const [name, hit] of [...field.under(around(box, GAP))].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    // Lying on it before it grew, it lies on it as it did.
-    if (was && overlap(was, hit)) continue
-    const now = plan.moved.get(name) ?? hit
-    const needs = WAYS.map((way) => Math.ceil(short(box, now, way, was ? sepOf(was, hit, way) : GAP)))
-    if (Math.min(...needs) <= 0) continue
-    if (!may(name)) {
-      if (overlap(box, now)) return null
-      continue
-    }
-    const least = needs.indexOf(Math.min(...needs))
-    let best: { plan: Shoved; cost: number } | null = null
-    for (const way of WAYS) {
-      const tried = push(plan, name, way, needs[way], field, may)
-      if (!tried) continue
-      const cost = (tried.cost - plan.cost) * (way === least ? 1 : ASIDE)
-      if (!best || cost < best.cost) best = { plan: tried, cost }
-    }
-    if (!best) return null
-    plan = best.plan
-  }
-  return clearOfAll(plan.moved, box, field, was) ? plan : null
-}
-
-/** `plan`, and `first` pushed `by` going `way`, with all that pushes in turn. */
-function push(plan: Shoved, first: string, way: Way, by: number, field: Field, may: (name: string) => boolean): Shoved | null {
-  const moved = new Map(plan.moved)
-  const queue: string[] = []
-  const go = (name: string, by: number) => {
-    const from = field.get(name)!
-    const now = moved.get(name) ?? from
-    // Only ever further the way it went: never back.
-    if (way === 0 ? now.x < from.x : way === 1 ? now.x > from.x : way === 2 ? now.y < from.y : now.y > from.y) return false
-    moved.set(name, shifted(now, way, by))
-    queue.push(name)
-    return true
-  }
-  if (!go(first, by)) return null
-  for (let looks = 0; queue.length; looks++) {
-    if (looks > PUSH_LOOKS || moved.size > PUSH_MOST) return null
-    const name = queue.shift()!
-    const now = moved.get(name)!
-    const from = field.get(name)!
-    const room = reach(now, way)
-    const near = new Map([...field.under(room)].filter(([other]) => !moved.has(other)))
-    for (const [other, at] of moved) if (overlap(room, at)) near.set(other, at)
-    for (const [other, at] of near) {
-      const start = field.get(other)!
-      if (other === name || !ahead(start, from, way)) continue
-      // Two that lay on each other still do, as much.
-      const need = Math.ceil(short(now, at, way, sepOf(from, start, way)) - (overlap(from, start) ? Math.max(0, short(from, start, way, 0)) : 0))
-      if (need <= 0) continue
-      if (!may(other)) {
-        if (overlap(now, at)) return null
-        continue
-      }
-      if (!go(other, need)) return null
-    }
-  }
-  let cost = 0
-  for (const [name, at] of moved) {
-    const from = field.get(name)!
-    const far = Math.abs(at.x - from.x) + Math.abs(at.y - from.y)
-    cost += far + far ** 2 / PUSHED_FAR + PUSHED_EACH
-  }
-  return { moved, cost }
-}
-
-/** Nothing moved lies on `box`, on another moved, or on anything left where it was, unless it lay on that before. */
-function clearOfAll(moved: Map<string, Box>, box: Box, field: Field, was?: Box): boolean {
-  const all = [...moved]
-  const before = (name: string, other: string) => overlap(field.get(name)!, field.get(other)!)
-  return all.every(
-    ([name, at], i) =>
-      (!overlap(at, box) || Boolean(was && overlap(was, field.get(name)!))) &&
-      all.slice(i + 1).every(([other, there]) => !overlap(at, there) || before(name, other)) &&
-      [...field.under(at).keys()].every((other) => other === name || moved.has(other) || before(name, other)),
-  )
 }
 
 /** The cheapest look first; ties go to the larger size, then the same place every time. */
