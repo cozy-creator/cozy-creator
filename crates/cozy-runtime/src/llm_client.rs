@@ -866,6 +866,40 @@ impl LlmHiddenStateQuery {
         }
     }
 
+    /// Build a Kandinsky 6.0 Qwen2.5-VL-7B `FinalNorm` (`hidden_states[-1]`, `[S, 3584]`)
+    /// hidden-state request using Kandinsky 6.0's exact prompt template
+    /// (`kandinsky_6::format_kandinsky6_qwen_prompt`, cropping the first `129` system/header tokens,
+    /// `max_length = 1024 + 129`, `parse_special = true`, `add_special_tokens = false`).
+    pub fn kandinsky6_qwen25vl(
+        prompt: impl Into<String>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let formatted = kandinsky_6::format_kandinsky6_qwen_prompt(&prompt.into());
+        Self {
+            prompt: formatted,
+            layers: Vec::new(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(
+                kandinsky_6::KANDINSKY6_TEXT_MAX_LEN + kandinsky_6::KANDINSKY6_QWEN_CROP_START,
+            ),
+            drop_idx: kandinsky_6::KANDINSKY6_QWEN_CROP_START,
+            return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
+            expected_hidden_dim,
+        }
+    }
+
     /// Build a `moss-image` Qwen3.5-9B `FinalNorm` (`layers = []`) hidden-state request using
     /// MOSS-Image's chat template `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n`
     /// (`add_special_tokens = false`, `parse_special = true`, `max_length = Some(4096)`).
@@ -2759,6 +2793,48 @@ pub fn resolve_qwen_image_2_hidden_states(
         drop_idx,
         expected_hidden_dim,
     )
+}
+
+/// Resolve Kandinsky 6.0 Qwen2.5-VL-7B `FinalNorm` (`hidden_states[-1]`, `[S, 3584]` BF16,
+/// cropped after `129` prefix tokens) via:
+/// 1. Explicit `precomputed_override` or `config.precomputed_safetensors`.
+/// 2. Live `cozy-llama` IPC endpoint (`config.endpoint` / `COZY_LLAMA_SOCKET` or auto-spawned
+///    shared daemon), reusing a persistent [`CozyLlamaClient`] in `client_cache`.
+/// 3. Refuses silent fallback to synthetic embeddings unless `config.allow_synthetic_fallback` is set.
+pub fn resolve_kandinsky6_qwen25vl_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::kandinsky6_qwen25vl(prompt, Some(expected_hidden_dim));
+        return match client_cache {
+            Some(slot) => {
+                slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query))
+            }
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &["result_norm"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "Kandinsky 6.0 Qwen2.5-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
 }
 
 /// Resolve LTX-2.5 Gemma-3/4 all-layer packed hidden states (`[S, 49 * caption_dim]` BF16) via:

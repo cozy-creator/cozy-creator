@@ -2400,6 +2400,7 @@ fn xs238_t2_model_family_variants_and_v1_reexports() {
         (ModelFamily::BiRefNet, "\"bi-ref-net\""),
         (ModelFamily::UpscaleDat2, "\"upscale-dat2\""),
         (ModelFamily::HiDreamO1, "\"hidream-o1\""),
+        (ModelFamily::Kandinsky6, "\"kandinsky-6\""),
     ] {
         let encoded = serde_json::to_string(&variant).unwrap();
         assert_eq!(encoded, expected_json);

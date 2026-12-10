@@ -785,6 +785,18 @@ pub fn map_hf_tensor_to_gguf(arch: &str, hf_key: &str) -> Option<UpstreamToGguf>
             return Some(mapped);
         }
     }
+    if arch == "qwen2" {
+        if let Some(rest) = hf_key
+            .strip_prefix("model.language_model.")
+            .or_else(|| hf_key.strip_prefix("language_model.model."))
+            .or_else(|| hf_key.strip_prefix("language_model."))
+        {
+            let prefixed = format!("model.{rest}");
+            if let Some(mapped) = gguf_names::map_upstream_to_gguf(arch, &prefixed) {
+                return Some(mapped);
+            }
+        }
+    }
     None
 }
 

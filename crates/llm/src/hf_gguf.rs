@@ -5,6 +5,11 @@
 //! `component.config["gguf"]` metadata or external Python conversion scripts).
 //!
 //! Supported HuggingFace architectures:
+//! - **Qwen2.5-VL (`qwen2`)**: `Qwen2_5_VLForConditionalGeneration` / `Qwen2_5_VLTextModel` /
+//!   `model_type ∈ {"qwen2_5_vl", "qwen2_5_vl_text"}`, mapped onto `llama.cpp`'s native `"qwen2"`
+//!   text architecture (preserving QKV biases, `rope_theta = 1_000_000.0`, `rms_norm_eps = 1e-6`,
+//!   and `mrope_section`), supporting both Kandinsky 6.0 (`hidden_states[-1]` / `FinalNorm`) and
+//!   Hy-Nomas (`hidden_states[-3]` / `l_out-25`).
 //! - **Qwen3-VL (`qwen3vl`)**: `Qwen3VLForConditionalGeneration` / `model_type == "qwen3_vl"`,
 //!   including MiniMax-H3 pruned pre-norm checkpoints (`cozy_h3.retained_decoder_layers`,
 //!   `output == "pre_norm"`, `language_model_head == false`), M-RoPE `dimension_sections`, and
@@ -48,6 +53,8 @@ const LLAMA_TOKEN_TYPE_USER_DEFINED: i32 = 4;
 /// `LLAMA_TOKEN_TYPE_UNUSED` (`include/llama.h`).
 const LLAMA_TOKEN_TYPE_UNUSED: i32 = 5;
 
+/// Default Qwen2.5-VL M-RoPE section widths padded to 4 axes (`[T, H, W, 0]`).
+const QWEN25VL_DEFAULT_MROPE_SECTIONS: [i32; 4] = [16, 24, 24, 0];
 /// Default Qwen3-VL M-RoPE section widths padded to 4 axes (`[T, H, W, 0]`).
 const QWEN3VL_DEFAULT_MROPE_SECTIONS: [i32; 4] = [24, 20, 20, 0];
 /// Default Qwen3.5 M-RoPE section widths padded to 4 axes (`conversion/qwen.py`).
@@ -63,6 +70,7 @@ pub const LLAMA_MAX_LAYERS: usize = 512;
 /// HuggingFace LLM architectures supported by the zero-Python GGUF KV synthesizer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HfArch {
+    Qwen25Vl,
     Qwen3Vl,
     Qwen35,
     Qwen3,
@@ -74,6 +82,7 @@ impl HfArch {
     /// Canonical `general.architecture` string expected by `llama.cpp` `b12466`.
     pub const fn gguf_arch(self) -> &'static str {
         match self {
+            Self::Qwen25Vl => "qwen2",
             Self::Qwen3Vl => "qwen3vl",
             Self::Qwen35 => "qwen35",
             Self::Qwen3 => "qwen3",
@@ -85,7 +94,7 @@ impl HfArch {
     /// Default `tokenizer.ggml.model` string expected by `llama.cpp` `b12466`.
     pub const fn default_tokenizer_model(self) -> &'static str {
         match self {
-            Self::Qwen3Vl | Self::Qwen35 | Self::Qwen3 | Self::Mistral3 => "gpt2",
+            Self::Qwen25Vl | Self::Qwen3Vl | Self::Qwen35 | Self::Qwen3 | Self::Mistral3 => "gpt2",
             Self::Gemma4 => "gemma4",
         }
     }
@@ -93,7 +102,7 @@ impl HfArch {
     /// Default `tokenizer.ggml.pre` pre-tokenizer identifier expected by `llama.cpp` `b12466`.
     pub const fn default_tokenizer_pre(self) -> &'static str {
         match self {
-            Self::Qwen3Vl | Self::Qwen35 | Self::Qwen3 => "qwen2",
+            Self::Qwen25Vl | Self::Qwen3Vl | Self::Qwen35 | Self::Qwen3 => "qwen2",
             Self::Mistral3 => "tekken",
             Self::Gemma4 => "gemma4",
         }
@@ -102,7 +111,7 @@ impl HfArch {
     /// Default `tokenizer.ggml.add_bos_token` when omitted from `tokenizer_config.json`.
     pub const fn default_add_bos_token(self) -> bool {
         match self {
-            Self::Qwen3Vl | Self::Qwen35 | Self::Qwen3 => false,
+            Self::Qwen25Vl | Self::Qwen3Vl | Self::Qwen35 | Self::Qwen3 => false,
             Self::Mistral3 | Self::Gemma4 => true,
         }
     }
@@ -122,6 +131,12 @@ pub struct SynthesizedHfMetadata {
 
 fn match_arch_tag(tag: &str) -> Option<HfArch> {
     match tag {
+        "Qwen2_5_VLForConditionalGeneration"
+        | "Qwen2_5_VLModel"
+        | "Qwen2_5_VLTextModel"
+        | "qwen2_5_vl"
+        | "qwen2_5_vl_text"
+        | "qwen25vl" => Some(HfArch::Qwen25Vl),
         "Qwen3VLForConditionalGeneration"
         | "Qwen3VLModel"
         | "Qwen3VLTextModel"
@@ -1437,6 +1452,59 @@ pub fn synthesize_hf_gguf_metadata(
     }
 
     match hf_arch {
+        HfArch::Qwen25Vl => {
+            push_kv(
+                &mut kv,
+                format!("{arch}.feed_forward_length"),
+                GgufValue::Uint32(feed_forward_length),
+            );
+            push_kv(
+                &mut kv,
+                format!("{arch}.attention.head_count_kv"),
+                GgufValue::Uint32(head_count_kv),
+            );
+            push_kv(
+                &mut kv,
+                format!("{arch}.attention.key_length"),
+                GgufValue::Uint32(head_dim),
+            );
+            push_kv(
+                &mut kv,
+                format!("{arch}.attention.value_length"),
+                GgufValue::Uint32(head_dim),
+            );
+            let rope_theta = extract_rope_theta(&text_cfg, 1_000_000.0);
+            push_kv(
+                &mut kv,
+                format!("{arch}.rope.freq_base"),
+                GgufValue::Float32(rope_theta),
+            );
+            push_kv(
+                &mut kv,
+                format!("{arch}.rope.dimension_count"),
+                GgufValue::Uint32(head_dim),
+            );
+            let sections =
+                parse_mrope_sections(&text_cfg)?.unwrap_or(QWEN25VL_DEFAULT_MROPE_SECTIONS);
+            push_kv(
+                &mut kv,
+                format!("{arch}.rope.dimension_sections"),
+                GgufValue::Array {
+                    elem_type: GgufScalarType::Int32,
+                    values: sections.into_iter().map(GgufValue::Int32).collect(),
+                },
+            );
+            if text_cfg.get_bool("use_sliding_window") == Some(true)
+                && let Some(sw) = text_cfg.get_u32_any(&["sliding_window"])?
+            {
+                push_kv(
+                    &mut kv,
+                    format!("{arch}.attention.sliding_window"),
+                    GgufValue::Uint32(sw),
+                );
+            }
+            push_rope_scaling_kvs(&mut kv, arch, &text_cfg)?;
+        }
         HfArch::Qwen3Vl => {
             push_kv(
                 &mut kv,
@@ -3380,6 +3448,243 @@ mod tests {
             err.contains("missing HuggingFace tokenizer assets") && err.contains("absent blob"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn synthesizes_qwen25vl_kandinsky6_and_hynomas_text_plans_with_qkv_bias_and_hidden_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+
+        // 1. Kandinsky 6.0 layout: `Qwen2_5_VLForConditionalGeneration` (`model_type = "qwen2_5_vl"`),
+        //    `model.embed_tokens.weight`, `model.layers.{i}.self_attn.{q,k,v}_proj.{weight,bias}`,
+        //    `model.norm.weight`, `lm_head.weight`, plus `visual.*` tensors to exclude.
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+        push_plain_bf16(&mut chunk, &mut tensors, "model.embed_tokens.weight", vec![16, 64], 0.25);
+        for i in 0..4 {
+            let p = format!("model.layers.{i}");
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.input_layernorm.weight"), vec![64], 1.0);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.self_attn.q_proj.weight"), vec![64, 64], 0.1);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.self_attn.q_proj.bias"), vec![64], 0.01);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.self_attn.k_proj.weight"), vec![16, 64], 0.1);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.self_attn.k_proj.bias"), vec![16], 0.02);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.self_attn.v_proj.weight"), vec![16, 64], 0.1);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.self_attn.v_proj.bias"), vec![16], 0.03);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.self_attn.o_proj.weight"), vec![64, 64], 0.1);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.post_attention_layernorm.weight"), vec![64], 1.0);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.mlp.gate_proj.weight"), vec![128, 64], 0.1);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.mlp.up_proj.weight"), vec![128, 64], 0.1);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.mlp.down_proj.weight"), vec![64, 128], 0.1);
+        }
+        push_plain_bf16(&mut chunk, &mut tensors, "model.norm.weight", vec![64], 1.0);
+        push_plain_bf16(&mut chunk, &mut tensors, "lm_head.weight", vec![16, 64], 0.1);
+        // Vision tensors that must be excluded from text-only GGUF plan.
+        push_plain_bf16(&mut chunk, &mut tensors, "visual.patch_embed.proj.weight", vec![8, 3, 2, 2, 2], 0.1);
+        push_plain_bf16(&mut chunk, &mut tensors, "visual.merger.ln_q.weight", vec![8], 1.0);
+
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+        let vocab_bytes = serde_json::to_vec(&json!({
+            "!": 0, "a": 1, "b": 2, "ab": 3, "Ġhello": 4
+        }))
+        .unwrap();
+        let merges_bytes = "#version: 0.2\na b\n".as_bytes().to_vec();
+        let tok_cfg_bytes = serde_json::to_vec(&json!({
+            "add_bos_token": false,
+            "eos_token": "<|im_end|>",
+            "pad_token": "<|endoftext|>",
+            "added_tokens_decoder": {
+                "5": {"content": "<|endoftext|>", "special": true},
+                "6": {"content": "<|im_start|>", "special": true},
+                "7": {"content": "<|im_end|>", "special": true}
+            }
+        }))
+        .unwrap();
+
+        let mut tok_assets = BTreeMap::new();
+        tok_assets.insert("vocab.json".into(), store.put_bytes(&vocab_bytes).unwrap());
+        tok_assets.insert("merges.txt".into(), store.put_bytes(&merges_bytes).unwrap());
+        tok_assets.insert("tokenizer_config.json".into(), store.put_bytes(&tok_cfg_bytes).unwrap());
+
+        let mut k6_config = Config::new();
+        k6_config.insert("architectures".into(), json!(["Qwen2_5_VLForConditionalGeneration"]));
+        k6_config.insert("model_type".into(), json!("qwen2_5_vl"));
+        k6_config.insert("hidden_size".into(), json!(64));
+        k6_config.insert("intermediate_size".into(), json!(128));
+        k6_config.insert("max_position_embeddings".into(), json!(128000));
+        k6_config.insert("num_attention_heads".into(), json!(4));
+        k6_config.insert("num_key_value_heads".into(), json!(1));
+        k6_config.insert("num_hidden_layers".into(), json!(4));
+        k6_config.insert("rms_norm_eps".into(), json!(1e-6));
+        k6_config.insert("rope_theta".into(), json!(1000000.0));
+        k6_config.insert("sliding_window".into(), json!(32768));
+        k6_config.insert("use_sliding_window".into(), json!(false));
+        k6_config.insert("vocab_size".into(), json!(16));
+        k6_config.insert("bos_token_id".into(), json!(5));
+        k6_config.insert("eos_token_id".into(), json!(7));
+        k6_config.insert(
+            "rope_scaling".into(),
+            json!({"type": "mrope", "mrope_section": [16, 24, 24]}),
+        );
+
+        let k6_header = Header::new(
+            vec![chunk_ref.clone()],
+            None,
+            vec![
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "4", "Qwen2_5_VLForConditionalGeneration"),
+                    config: k6_config.clone(),
+                    tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "tokenizer".into(),
+                    class: ClassRef::new("transformers", "4", "Qwen2_5_VLProcessor"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: tok_assets.clone(),
+                    config_file: None,
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let k6_ck = store
+            .checkpoint(&store.put_bytes(&k6_header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+
+        let k6_plan = GgufMetadataPlan::from_checkpoint_with_options(
+            &k6_ck,
+            Some("text_encoder"),
+            &LoadPlanOptions {
+                max_layer: None,
+                skip_lm_head: true,
+            },
+        )
+        .expect("build qwen2_5_vl plan for Kandinsky 6.0");
+
+        assert_eq!(k6_plan.architecture(), Some("qwen2"));
+        assert_eq!(k6_plan.block_count(), Some(4));
+        assert_eq!(kv_get(&k6_plan, "qwen2.context_length"), &GgufValue::Uint32(128_000));
+        assert_eq!(kv_get(&k6_plan, "qwen2.embedding_length"), &GgufValue::Uint32(64));
+        assert_eq!(kv_get(&k6_plan, "qwen2.feed_forward_length"), &GgufValue::Uint32(128));
+        assert_eq!(kv_get(&k6_plan, "qwen2.attention.head_count"), &GgufValue::Uint32(4));
+        assert_eq!(kv_get(&k6_plan, "qwen2.attention.head_count_kv"), &GgufValue::Uint32(1));
+        assert_eq!(kv_get(&k6_plan, "qwen2.attention.key_length"), &GgufValue::Uint32(16));
+        assert_eq!(kv_get(&k6_plan, "qwen2.attention.value_length"), &GgufValue::Uint32(16));
+        assert_eq!(kv_get(&k6_plan, "qwen2.attention.layer_norm_rms_epsilon"), &GgufValue::Float32(1e-6));
+        assert_eq!(kv_get(&k6_plan, "qwen2.rope.freq_base"), &GgufValue::Float32(1_000_000.0));
+        assert_eq!(kv_get(&k6_plan, "qwen2.rope.dimension_count"), &GgufValue::Uint32(16));
+        assert_eq!(
+            kv_get(&k6_plan, "qwen2.rope.dimension_sections"),
+            &GgufValue::Array {
+                elem_type: GgufScalarType::Int32,
+                values: vec![
+                    GgufValue::Int32(16),
+                    GgufValue::Int32(24),
+                    GgufValue::Int32(24),
+                    GgufValue::Int32(0),
+                ],
+            }
+        );
+        // `use_sliding_window: false` must NOT emit sliding_window KV.
+        assert!(k6_plan.kv.iter().all(|(k, _)| k != "qwen2.attention.sliding_window"));
+
+        // QKV biases and norms promoted to F32; lm_head skipped; vision excluded.
+        assert!(k6_plan.tensor("output.weight").is_none());
+        assert_eq!(k6_plan.tensor("output_norm.weight").unwrap().ggml_type_name, "f32");
+        assert_eq!(k6_plan.tensor("token_embd.weight").unwrap().ggml_type_name, "bf16");
+        assert_eq!(k6_plan.tensor("blk.0.attn_q.bias").unwrap().ggml_type_name, "f32");
+        assert_eq!(k6_plan.tensor("blk.0.attn_k.bias").unwrap().ggml_type_name, "f32");
+        assert_eq!(k6_plan.tensor("blk.0.attn_v.bias").unwrap().ggml_type_name, "f32");
+        assert_eq!(k6_plan.tensor("blk.0.attn_output.weight").unwrap().ggml_type_name, "bf16");
+        assert!(k6_plan.tensors.iter().all(|t| !is_vision_only_tensor_key(&t.llama_name)));
+
+        // Verify hidden-state extraction targets for Kandinsky 6.0 (`hidden_states[-1]` -> FinalNorm)
+        // and Hy-Nomas (`hidden_states[-3]` on 28-layer model = index 26 -> `l_out-25`).
+        assert_eq!(crate::engine::HiddenStateTarget::FinalNorm.tensor_name(), "result_norm");
+        assert_eq!(
+            crate::engine::HiddenStateTarget::from_hf_hidden_state(26),
+            crate::engine::HiddenStateTarget::LayerOut(25)
+        );
+
+        // 2. Hy-Nomas layout: `Qwen2_5_VLTextModel` (`model_type = "qwen2_5_vl_text"`) with bare
+        //    `embed_tokens.weight`, `layers.{i}.*`, `norm.weight`, plus early-exit `max_layer = 2`.
+        let mut bare_chunk = Vec::new();
+        let mut bare_tensors = Vec::new();
+        push_plain_bf16(&mut bare_chunk, &mut bare_tensors, "embed_tokens.weight", vec![16, 64], 0.25);
+        for i in 0..4 {
+            let p = format!("layers.{i}");
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.input_layernorm.weight"), vec![64], 1.0);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.self_attn.q_proj.weight"), vec![64, 64], 0.1);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.self_attn.q_proj.bias"), vec![64], 0.01);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.self_attn.k_proj.weight"), vec![16, 64], 0.1);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.self_attn.k_proj.bias"), vec![16], 0.02);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.self_attn.v_proj.weight"), vec![16, 64], 0.1);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.self_attn.v_proj.bias"), vec![16], 0.03);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.self_attn.o_proj.weight"), vec![64, 64], 0.1);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.post_attention_layernorm.weight"), vec![64], 1.0);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.mlp.gate_proj.weight"), vec![128, 64], 0.1);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.mlp.up_proj.weight"), vec![128, 64], 0.1);
+            push_plain_bf16(&mut bare_chunk, &mut bare_tensors, &format!("{p}.mlp.down_proj.weight"), vec![64, 128], 0.1);
+        }
+        push_plain_bf16(&mut bare_chunk, &mut bare_tensors, "norm.weight", vec![64], 1.0);
+        let bare_ref = store.put_bytes(&bare_chunk).unwrap();
+
+        let mut bare_cfg = k6_config.clone();
+        bare_cfg.insert("architectures".into(), json!(["Qwen2_5_VLTextModel"]));
+        bare_cfg.insert("model_type".into(), json!("qwen2_5_vl_text"));
+
+        let bare_header = Header::new(
+            vec![bare_ref],
+            None,
+            vec![
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "4", "Qwen2_5_VLTextModel"),
+                    config: bare_cfg,
+                    tensors: bare_tensors,
+                    assets: tok_assets.clone(),
+                    config_file: None,
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let bare_ck = store
+            .checkpoint(&store.put_bytes(&bare_header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+        let bare_plan = GgufMetadataPlan::from_checkpoint_with_options(
+            &bare_ck,
+            Some("text_encoder"),
+            &LoadPlanOptions {
+                max_layer: Some(2),
+                skip_lm_head: true,
+            },
+        )
+        .expect("build qwen2_5_vl_text plan for Hy-Nomas");
+        assert_eq!(bare_plan.architecture(), Some("qwen2"));
+        assert_eq!(bare_plan.block_count(), Some(2));
+        assert!(bare_plan.tensor("token_embd.weight").is_some());
+        assert!(bare_plan.tensor("blk.0.attn_q.bias").is_some());
+        assert!(bare_plan.tensor("blk.1.ffn_down.weight").is_some());
+        assert!(bare_plan.tensor("blk.2.attn_q.weight").is_none());
+        assert!(bare_plan.tensor("output_norm.weight").is_some());
+
+        // 3. `model.language_model.*` prefix layout also maps cleanly onto `"qwen2"`.
+        let lm_mapped = crate::loader::map_hf_tensor_to_gguf(
+            "qwen2",
+            "model.language_model.layers.3.self_attn.q_proj.bias",
+        )
+        .expect("map model.language_model prefix for qwen2");
+        assert_eq!(lm_mapped.gguf_name, "blk.3.attn_q.bias");
+        let lm_emb = crate::loader::map_hf_tensor_to_gguf(
+            "qwen2",
+            "model.language_model.embed_tokens.weight",
+        )
+        .expect("map model.language_model.embed_tokens.weight for qwen2");
+        assert_eq!(lm_emb.gguf_name, "token_embd.weight");
     }
 }
 

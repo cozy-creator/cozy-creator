@@ -19,6 +19,7 @@ members = [
     "crates/models/flux-3-klein",
     "crates/models/hidream-o1",
     "crates/models/ideogram-4-6",
+    "crates/models/kandinsky-6",
     "crates/models/krea-2",
     "crates/models/ltx-2.5",
     "crates/models/minimax-h3",

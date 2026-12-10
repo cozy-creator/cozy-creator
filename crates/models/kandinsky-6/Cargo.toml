@@ -1,0 +1,28 @@
+[package]
+name = "kandinsky-6"
+description = "Kandinsky 6.0 (Lite 3B & Pro 29B) dual-stream CrossDiT audio+video + lip-sync pipeline (HunyuanVideo 3D VAE, MMAudio 1D Mel-VAE, BigVGAN v2 44.1 kHz, CLIP ViT-L/14, PiFlow & FlowMatch Euler)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "kandinsky_6"
+path = "src/lib.rs"
+
+[features]
+default = []
+cuda = ["strassen/cuda", "strassen-components/cuda"]
+
+[dependencies]
+strassen = { path = "../../strassen" }
+strassen-components.workspace = true
+strassen-media.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -388,6 +388,8 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         "birefnet",
         "anima",
         "hidream-o1",
+        "kandinsky-6",
+        "kandinsky6",
     ];
     if STRASSEN_PREFIXES
         .iter()
@@ -671,6 +673,10 @@ mod tests {
             "cozy-creator/upscale_dat2",
             "cozy-creator/birefnet",
             "cozy/birefnet-hr",
+            "_/kandinsky-6",
+            "cozy-creator/kandinsky-6",
+            "cozy/kandinsky6",
+            "kandinsky-6.0@0.1.0",
         ] {
             assert_eq!(
                 classify_package(pkg),
