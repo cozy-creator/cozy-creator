@@ -860,7 +860,8 @@ impl Service {
             }),
             false => Default::default(),
         };
-        let ready = self.queue.lock().unwrap().order(source_ready, model);
+        let warm_models = pool.warm_gpu_constructions();
+        let ready = self.queue.lock().unwrap().order(source_ready, &warm_models, model);
         let (mut place, held) = (0, self.held.get().is_some_and(|held| held()));
         let mut next_gpu = None;
         let mut next_gpu_seen = false;

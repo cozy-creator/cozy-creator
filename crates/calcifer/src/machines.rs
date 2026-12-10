@@ -2730,6 +2730,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         toolchain: Some(frame.toolchain.clone()).filter(|t| !t.state.is_empty()),
         kernels: frame.kernels.clone(),
         stuck: frame.stuck.clone(),
+        resident: frame.resident.clone(),
         heat: frame.heat.clone(),
         runtime_kernels: frame.runtime_kernels.clone(),
         busy_until_ms: None,

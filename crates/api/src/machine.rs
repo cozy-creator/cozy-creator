@@ -1613,6 +1613,7 @@ pub struct TimedRun {
 
 /// An idle executor's loaded models (`StatusFrame::resident`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(default)]
 pub struct Resident {
     /// Their headers, `sha256:<hex>`.

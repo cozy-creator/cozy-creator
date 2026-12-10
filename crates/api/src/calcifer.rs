@@ -1602,6 +1602,9 @@ pub struct MachineStatus {
     pub environments: Vec<Environment>,
     #[serde(default)]
     pub warm: Vec<WarmItem>,
+    /// Opportunistically warm idle executors currently holding checkpoints in GPU VRAM or host RAM.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resident: Vec<crate::machine::Resident>,
     /// `shared` or `dedicated` (`machine.mode`); empty from an older machine.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mode: String,
