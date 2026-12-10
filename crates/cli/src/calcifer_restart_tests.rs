@@ -65,8 +65,29 @@ struct Fixture {
     _home: tempfile::TempDir,
 }
 
+fn fixture_status(os_user: String) -> serde_json::Value {
+    serde_json::to_value(api::calcifer::CalciferStatus {
+        version: ::api::VERSION.into(),
+        os: std::env::consts::OS.into(),
+        local_usable: false,
+        signed_in: false,
+        heap_bytes: 0,
+        home: PathBuf::new(),
+        os_user,
+    })
+    .unwrap()
+}
+
 impl Fixture {
-    fn new(mut answer: impl FnMut(&Request, &platform::lock::Held, &Holder) -> Option<Reply> + Send + 'static) -> Self {
+    fn new(answer: impl FnMut(&Request, &platform::lock::Held, &Holder) -> Option<Reply> + Send + 'static) -> Self {
+        let os_user = platform::net::User::current().map(|user| user.to_string()).unwrap_or_default();
+        Self::with_status(fixture_status(os_user), answer)
+    }
+
+    fn with_status(
+        status: serde_json::Value,
+        mut answer: impl FnMut(&Request, &platform::lock::Held, &Holder) -> Option<Reply> + Send + 'static,
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let paths = Home::under(home.path());
         paths.open().unwrap();
@@ -96,7 +117,7 @@ impl Fixture {
                 socket.set_nonblocking(false).unwrap();
                 let request = read(&mut socket);
                 let reply = if request.path == "/v1/status" {
-                    Some(Reply::json(serde_json::json!({})))
+                    Some(Reply::json(status.clone()))
                 } else { answer(&request, &claimed, &holder) };
                 recorded.lock().unwrap().push(request);
                 if let Some(reply) = reply {
@@ -314,7 +335,7 @@ async fn vault_stream_keeps_progress_separate_from_the_final_secret() {
     let requests = fixture.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "PUT");
-    assert!(requests[0].path.starts_with("/v1/projects/project/vault/operations/cli-"));
+    assert!(requests[0].path.starts_with("/v1/projects/project/vault/operations/p3_cli-"));
     assert_eq!(requests[0].headers["authorization"], "Bearer first-token");
     assert_eq!(requests[0].headers["accept"], "text/event-stream");
     assert!(!requests[0].headers.contains_key("idempotency-key"));
@@ -391,8 +412,10 @@ async fn vault_failed_event_preserves_the_typed_refusal_without_retry() {
     assert_eq!(fixture.requests().len(), 1);
 }
 
+// Legacy `POST /v1/projects/{id}/vault` fallback (`legacy_vault`) was removed in commit
+// `bcd620f773`; `Client::vault` now refuses `unknown_route` directly instead of falling back.
 #[tokio::test]
-async fn vault_old_backend_json_is_read_once_without_progress() {
+async fn vault_unknown_route_refuses_without_legacy_post_fallback() {
     let fixture = Fixture::new(|request, _, _| Some(if request.path.contains("/operations/") {
         Reply {
             status: "404 Not Found", content_type: "application/json", headers: vec![],
@@ -400,29 +423,29 @@ async fn vault_old_backend_json_is_read_once_without_progress() {
         }
     } else { Reply::json(vault_changed()) }));
     let mut progress = 0;
-    let changed = fixture.client.vault("/v1/projects/project/vault", &vault_ask(), |_| progress += 1).await.unwrap();
-    assert_eq!(changed.recovery_secret.as_deref(), Some("terminal-secret"));
+    let error = fixture.client.vault("/v1/projects/project/vault", &vault_ask(), |_| progress += 1).await.err().unwrap();
+    assert_eq!(error.code, "unknown_route");
     assert_eq!(progress, 0);
     let requests = fixture.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "PUT");
-    assert_eq!(requests[1].method, "POST");
-    assert_eq!(requests[1].path, "/v1/projects/project/vault");
-    assert!(!requests[1].headers.contains_key("idempotency-key"));
+    assert!(requests[0].path.starts_with("/v1/projects/project/vault/operations/p3_cli-"));
 }
 
+// cl-1066 (commit `6587f51158`): passphrases and recovery secrets never leave for another OS
+// account's Calcifer; `own_account()` refuses before the vault PUT is sent.
 #[tokio::test]
-async fn vault_legacy_disconnect_does_not_resend_the_post() {
-    let fixture = Fixture::new(|request, _, _| {
-        request.path.contains("/operations/").then(|| Reply {
-            status: "404 Not Found", content_type: "application/json", headers: vec![],
-            body: serde_json::json!({"error":Error::not_found("unknown_route", "old controller")}).to_string(),
-        })
+async fn vault_refuses_secret_to_other_account_without_sending_put() {
+    let other_user = format!(
+        "other-{}",
+        platform::net::User::current().map(|user| user.to_string()).unwrap_or_default()
+    );
+    let fixture = Fixture::with_status(fixture_status(other_user), |_, _, _| {
+        panic!("vault PUT must not be sent when /v1/status reports another OS account")
     });
-    assert!(fixture.client.vault("/v1/projects/project/vault", &vault_ask(), |_| {}).await.is_err());
-    let requests = fixture.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].method, "POST");
+    let error = fixture.client.vault("/v1/projects/project/vault", &vault_ask(), |_| {}).await.err().unwrap();
+    assert_eq!(error.code, "secret_other_account");
+    assert!(fixture.requests().is_empty());
 }
 
 #[tokio::test]
