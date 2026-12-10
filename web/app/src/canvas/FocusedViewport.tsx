@@ -6,6 +6,7 @@ import { LET_GO, type LetGo } from "./carry"
 import type { CarriedFile } from "./CanvasStore"
 import { caretToEnd } from "./MentionText"
 import { NameField } from "./NameField"
+import { shouldCloseFocusOnBackdropClick } from "./focusedRename"
 import { makingRun, shownOf, watched } from "./shown"
 import { RunDone, RunFace, useArriving } from "./RunFace"
 import { StateDot, viewState } from "./StateDot"
@@ -23,6 +24,8 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   const store = useCanvasStore()
   const view = useElement(name)
   const element = useRef<HTMLElement>(null)
+  const nameButton = useRef<HTMLButtonElement>(null)
+  const editingOnPress = useRef(false)
   const entering = useSignal(store.focusEntering)
   // Drawn once it has something to show: a box on its way in has nothing yet.
   const shown = Boolean(view?.asset || view?.entity)
@@ -92,11 +95,20 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   const onItsWay = view.asset?.standing === "making" || Boolean(view.queued) || view.asked !== undefined
   // What its runs said (a slow run, a hot GPU: cl-913), as an open box's head says it: a ! that shows the lines.
   const warnings = view.warnings ?? []
+  const cancelRename = () => {
+    store.patch(name, { draft: undefined })
+    requestAnimationFrame(() => nameButton.current?.focus({ preventScroll: true }))
+  }
   return (
     <section ref={element} className="focus-viewport" aria-label="Focused asset" data-focused-asset={name} data-entering={entering || undefined}
+      onPointerDownCapture={() => {
+        editingOnPress.current = view.draft !== undefined
+      }}
       onClick={(event) => {
-        // Its background closes it: pressed and let go there, never a selection or a drag from what's on it.
-        if (!own(event.target as Element) && pressBeganOutside(own)) onClose()
+        const wasEditing = editingOnPress.current
+        editingOnPress.current = false
+        // Its background closes it: pressed and let go there, never a selection, a drag from what's on it, or a click-away confirming a rename.
+        if (shouldCloseFocusOnBackdropClick(wasEditing, own(event.target as Element), pressBeganOutside(own))) onClose()
       }}
       onContextMenu={(event) => {
         if ((event.target as Element).closest("input, textarea, [contenteditable]")) return
@@ -107,7 +119,14 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
         <button type="button" className="tb" aria-label="Back to canvas" onClick={onClose}><Icon name="back" />Back to canvas</button>
         <div className="focus-title">
           {view.draft === undefined && <StateDot state={viewState(view)} unseen={view.asset?.unseen?.length ?? 0} noun={view.asset?.noun ?? "take"} />}
-          {view.draft !== undefined ? <NameField name={name} draft={view.draft} onCancel={() => store.patch(name, { draft: undefined })} /> : <button type="button" className="focus-name" aria-label="Rename box" title="Rename" onClick={() => store.openName(name)}>{view.name}</button>}
+          {view.draft !== undefined ? (
+            <NameField name={name} draft={view.draft} onCancel={cancelRename} />
+          ) : (
+            <button ref={nameButton} type="button" className="focus-name" aria-label="Rename box" title="Rename (F2)" onClick={() => store.openName(name)}>
+              <span className="focus-name-text">{view.name}</span>
+              <Icon name="edit" />
+            </button>
+          )}
           {/* Which take it is, a picture's or a video's: being written, "New take", unmistakably; none with no takes (cl-925). */}
           {(view.asset?.kind === "image" || view.asset?.kind === "video") && (version !== undefined || Boolean(view.asset.prefixes?.length) || Boolean(view.asset.sha256) || Boolean(view.asset.making?.length)) && <span className={`focus-version-label ${writing ? "writing" : ""}`} aria-label="Take">{writing ? "New take" : version === undefined ? "Rendering" : `v${version}`}</span>}
           {warnings.length > 0 && (

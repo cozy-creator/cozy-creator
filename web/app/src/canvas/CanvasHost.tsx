@@ -24,6 +24,7 @@ import { boxAt, carriedOver, letGo } from "./checkpoints"
 import { TEXT_TOOL } from "./controls"
 import { copyBoxes, copyOf, middleOf, ownCopy } from "./copy"
 import { FocusedViewport } from "./FocusedViewport"
+import { focusedAssetPath, isFocusedRenameShortcut } from "./focusedRename"
 import { HistoryControls } from "./HistoryControls"
 import type { Box } from "./graph"
 import { Placer } from "./place"
@@ -446,7 +447,7 @@ function Canvas({
   useEffect(() => {
     if (store.focusedName.get() === null && toolsBeforeFocus.current !== null) stopWriting()
   }, [store, focusedName, stopWriting])
-  store.hereRenamed = (name) => navigate(to(`assets/${encodeURIComponent(name)}`), { replace: true })
+  store.hereRenamed = (name) => navigate(to(focusedAssetPath(name)), { replace: true })
   const enterAddressed = useCallback((name: string) => {
     const current = openedNow.current
     const resolved = store.resolveName(name)
@@ -803,6 +804,11 @@ function Canvas({
         return
       }
       if (typing(event.target)) return
+      if (here && isFocusedRenameShortcut(event)) {
+        event.preventDefault()
+        store.openName(here)
+        return
+      }
       if (here && stepTakes(here, event)) return
       const command = event.metaKey || event.ctrlKey
       if (event.key === "Escape") {
