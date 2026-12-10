@@ -1720,8 +1720,12 @@ fn describe_binding_label(binding: &executor_api::Binding) -> String {
             .snapshot
             .strip_prefix("sha256:")
             .unwrap_or(&binding.snapshot);
-        let short = &hex[..hex.len().min(12)];
-        format!("checkpoint {short}")
+        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("checkpoint {}", &hex[..12])
+        } else {
+            let short: String = hex.chars().take(12).collect();
+            format!("checkpoint {short:?}")
+        }
     } else {
         "inline-view".to_owned()
     }
@@ -3174,5 +3178,30 @@ mod tests {
         assert_eq!(&fs::read(mmproj_path).unwrap()[0..4], b"GGUF");
         // EngineConfig template must remain unmutated so subsequent text-only models stay clean.
         assert!(server.engine_config.mmproj_path.is_none());
+    }
+
+    #[test]
+    fn describe_binding_label_handles_valid_hex_and_multibyte_utf8_without_panicking() {
+        let hex_binding = executor_api::Binding {
+            snapshot: format!("sha256:{}", "a1b2c3d4e5f6".repeat(5) + "0123"),
+            ..Default::default()
+        };
+        assert_eq!(describe_binding_label(&hex_binding), "checkpoint a1b2c3d4e5f6");
+
+        // Multi-byte UTF-8 straddling byte index 12 must never panic.
+        let utf8_binding = executor_api::Binding {
+            snapshot: "sha256:éééééééééé".into(),
+            ..Default::default()
+        };
+        let label = describe_binding_label(&utf8_binding);
+        assert!(label.contains("éééééééééé"), "{label}");
+
+        let cjk_binding = executor_api::Binding {
+            snapshot: "モデルパス/日本語のチェックポイント".into(),
+            ..Default::default()
+        };
+        let cjk_label = describe_binding_label(&cjk_binding);
+        assert!(cjk_label.starts_with("checkpoint "), "{cjk_label}");
+        assert!(cjk_label.contains("モデルパス"), "{cjk_label}");
     }
 }

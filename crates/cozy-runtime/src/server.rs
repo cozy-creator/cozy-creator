@@ -3430,7 +3430,7 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
     // receive an explicit error frame instead of raw EOF when an internal call hits an I/O error.
     match err {
         Error::OutOfMemory(_) => InvokeError::Categorized {
-            code: "out_of_memory",
+            code: "device_out_of_memory",
             message: err.to_string(),
         },
         Error::TextEncoder(_) => InvokeError::Categorized {
@@ -3438,7 +3438,7 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
             message: err.to_string(),
         },
         Error::Media(_) => InvokeError::Categorized {
-            code: "media_decode_failed",
+            code: "media_failed",
             message: err.to_string(),
         },
         Error::Store(tensorfs::store::Error::Absent(_)) => InvokeError::Categorized {
@@ -5780,23 +5780,17 @@ fn load_tokenizer_from_checkpoint(
                             return Some(tok);
                         }
                     }
-                    Err(tensorfs::store::Error::Absent(sha)) => {
-                        let ck_id = &checkpoint.id().sha256;
-                        let ck_short = &ck_id[..ck_id.len().min(12)];
-                        tracing::warn!(
-                            component = %comp.name,
-                            asset = %asset_name,
-                            checkpoint = ck_short,
-                            object_sha = %sha,
-                            "companion tokenizer asset is not downloaded locally"
-                        );
-                    }
                     Err(err) => {
+                        let detail = strassen::weights::describe_checkpoint_asset_error(
+                            checkpoint,
+                            &comp.name,
+                            asset_name,
+                            err,
+                        );
                         tracing::warn!(
                             component = %comp.name,
                             asset = %asset_name,
-                            error = %err,
-                            "failed to read companion tokenizer asset"
+                            "{detail}"
                         );
                     }
                 }
@@ -5837,23 +5831,17 @@ fn load_second_tokenizer_from_checkpoint(
                                 return Some(tok);
                             }
                         }
-                        Err(tensorfs::store::Error::Absent(sha)) => {
-                            let ck_id = &checkpoint.id().sha256;
-                            let ck_short = &ck_id[..ck_id.len().min(12)];
-                            tracing::warn!(
-                                component = %comp.name,
-                                asset = %asset_name,
-                                checkpoint = ck_short,
-                                object_sha = %sha,
-                                "companion secondary tokenizer asset is not downloaded locally"
-                            );
-                        }
                         Err(err) => {
+                            let detail = strassen::weights::describe_checkpoint_asset_error(
+                                checkpoint,
+                                &comp.name,
+                                asset_name,
+                                err,
+                            );
                             tracing::warn!(
                                 component = %comp.name,
                                 asset = %asset_name,
-                                error = %err,
-                                "failed to read companion secondary tokenizer asset"
+                                "{detail}"
                             );
                         }
                     }
@@ -9965,7 +9953,7 @@ mod tests {
         )
         .unwrap();
         let oom_out = oom_frame.outcome.unwrap();
-        assert_eq!(oom_out.code, "out_of_memory");
+        assert_eq!(oom_out.code, "device_out_of_memory");
         assert!(oom_out.message.contains("GPU out of memory"), "{}", oom_out.message);
         assert!(!oom_out.message.contains("invalid configuration"), "{}", oom_out.message);
 
@@ -9989,7 +9977,7 @@ mod tests {
             t0,
         )
         .unwrap();
-        assert_eq!(media_frame.outcome.unwrap().code, "media_decode_failed");
+        assert_eq!(media_frame.outcome.unwrap().code, "media_failed");
 
         let miss_frame = invoke_error_to_frame(
             map_strassen_invoke_err(Error::Weights("missing weight chunk for component \"transformer\" (not downloaded locally)".into())),
