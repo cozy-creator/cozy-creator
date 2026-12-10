@@ -74,6 +74,24 @@ impl StreamHandle {
     }
 }
 
+/// Type-safe wrapper around a retained primary `CUcontext` owned by a [`CudaBlockGraphRuntime`].
+#[derive(Debug, Clone, Copy)]
+pub struct ContextHandle(CuContext);
+
+// SAFETY: A retained primary CUDA `CUcontext` is an opaque driver handle valid to push/pop on any
+// host thread for the lifetime of the owning `CudaBlockGraphRuntime`.
+unsafe impl Send for ContextHandle {}
+// SAFETY: `ContextHandle` is a Copy opaque handle with no interior mutability in Rust.
+unsafe impl Sync for ContextHandle {}
+
+impl ContextHandle {
+    /// Raw opaque `CUcontext` pointer.
+    #[inline]
+    pub fn raw(self) -> CuContext {
+        self.0
+    }
+}
+
 /// `CU_STREAM_NON_BLOCKING`.
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x1;
 /// `CU_EVENT_DEFAULT` (timing enabled).
@@ -92,8 +110,48 @@ const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+/// `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED`.
+const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
 /// `CU_MEMORYTYPE_DEVICE` for `CUDA_MEMCPY2D`.
 const CU_MEMORYTYPE_DEVICE: c_int = 0x02;
+/// `CU_MEM_ALLOCATION_TYPE_PINNED`.
+const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
+/// `CU_MEM_HANDLE_TYPE_NONE`.
+const CU_MEM_HANDLE_TYPE_NONE: c_int = 0;
+/// `CU_MEM_LOCATION_TYPE_DEVICE`.
+const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
+/// `CU_MEM_ALLOC_GRANULARITY_MINIMUM`.
+const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
+/// `CU_MEM_ACCESS_FLAGS_PROT_READWRITE`.
+const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
+
+/// Opaque CUDA VMM physical allocation handle (`CUmemGenericAllocationHandle`).
+pub type CuMemGenericAllocationHandle = u64;
+
+/// Exact C-ABI layout of `CUmemLocation` from NVIDIA `cuda.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuMemLocation {
+    kind: c_int,
+    id: c_int,
+}
+
+/// Exact C-ABI layout of `CUmemAllocationProp` from NVIDIA `cuda.h`.
+#[repr(C)]
+struct CuMemAllocationProp {
+    kind: c_int,
+    handles: c_int,
+    location: CuMemLocation,
+    win32_handle_meta_data: *mut c_void,
+    alloc_flags: [u8; 8],
+}
+
+/// Exact C-ABI layout of `CUmemAccessDesc` from NVIDIA `cuda.h`.
+#[repr(C)]
+struct CuMemAccessDesc {
+    location: CuMemLocation,
+    flags: c_int,
+}
 
 /// Exact C-ABI layout of `CUDA_MEMCPY2D_v2` from NVIDIA `cuda.h`.
 #[repr(C)]
@@ -175,6 +233,41 @@ type FnCuGraphLaunch = unsafe extern "system" fn(CuGraphExec, CuStream) -> CuRes
 type FnCuGraphExecDestroy = unsafe extern "system" fn(CuGraphExec) -> CuResult;
 type FnCuGraphDestroy = unsafe extern "system" fn(CuGraph) -> CuResult;
 type FnCuDeviceTotalMem = unsafe extern "system" fn(*mut usize, CuDevice) -> CuResult;
+type FnCuMemGetAllocationGranularity =
+    unsafe extern "system" fn(*mut usize, *const CuMemAllocationProp, c_int) -> CuResult;
+type FnCuMemAddressReserve =
+    unsafe extern "system" fn(*mut CuDevicePtr, usize, usize, CuDevicePtr, u64) -> CuResult;
+type FnCuMemAddressFree = unsafe extern "system" fn(CuDevicePtr, usize) -> CuResult;
+type FnCuMemCreate = unsafe extern "system" fn(
+    *mut CuMemGenericAllocationHandle,
+    usize,
+    *const CuMemAllocationProp,
+    u64,
+) -> CuResult;
+type FnCuMemMap = unsafe extern "system" fn(
+    CuDevicePtr,
+    usize,
+    usize,
+    CuMemGenericAllocationHandle,
+    u64,
+) -> CuResult;
+type FnCuMemSetAccess =
+    unsafe extern "system" fn(CuDevicePtr, usize, *const CuMemAccessDesc, usize) -> CuResult;
+type FnCuMemUnmap = unsafe extern "system" fn(CuDevicePtr, usize) -> CuResult;
+type FnCuMemRelease = unsafe extern "system" fn(CuMemGenericAllocationHandle) -> CuResult;
+
+/// Optional CUDA 10.2+ Virtual Memory Management (`cuMemAddressReserve` / `cuMemCreate` /
+/// `cuMemMap` / `cuMemUnmap`) dispatch table loaded dynamically from `libcuda`.
+struct CudaVmmFns {
+    cu_mem_get_allocation_granularity: FnCuMemGetAllocationGranularity,
+    cu_mem_address_reserve: FnCuMemAddressReserve,
+    cu_mem_address_free: FnCuMemAddressFree,
+    cu_mem_create: FnCuMemCreate,
+    cu_mem_map: FnCuMemMap,
+    cu_mem_set_access: FnCuMemSetAccess,
+    cu_mem_unmap: FnCuMemUnmap,
+    cu_mem_release: FnCuMemRelease,
+}
 
 /// Dynamically loaded CUDA Driver API table for explicit per-block `cuGraphLaunch` execution.
 pub struct CudaDriver {
@@ -220,6 +313,7 @@ pub struct CudaDriver {
     cu_graph_launch: FnCuGraphLaunch,
     cu_graph_exec_destroy: FnCuGraphExecDestroy,
     cu_graph_destroy: FnCuGraphDestroy,
+    vmm: Option<CudaVmmFns>,
 }
 
 // SAFETY: CUDA Driver API function pointers are process-global and thread-safe to invoke once
@@ -278,6 +372,30 @@ impl CudaDriver {
                 *s
             }};
         }
+        macro_rules! opt_sym {
+            ($name:literal, $ty:ty) => {{
+                // SAFETY: Symbol names and signatures match the NVIDIA CUDA Driver ABI.
+                unsafe { lib.get::<$ty>($name) }.ok().map(|s| *s)
+            }};
+        }
+        let vmm = (|| -> Option<CudaVmmFns> {
+            Some(CudaVmmFns {
+                cu_mem_get_allocation_granularity: opt_sym!(
+                    b"cuMemGetAllocationGranularity\0",
+                    FnCuMemGetAllocationGranularity
+                )?,
+                cu_mem_address_reserve: opt_sym!(
+                    b"cuMemAddressReserve\0",
+                    FnCuMemAddressReserve
+                )?,
+                cu_mem_address_free: opt_sym!(b"cuMemAddressFree\0", FnCuMemAddressFree)?,
+                cu_mem_create: opt_sym!(b"cuMemCreate\0", FnCuMemCreate)?,
+                cu_mem_map: opt_sym!(b"cuMemMap\0", FnCuMemMap)?,
+                cu_mem_set_access: opt_sym!(b"cuMemSetAccess\0", FnCuMemSetAccess)?,
+                cu_mem_unmap: opt_sym!(b"cuMemUnmap\0", FnCuMemUnmap)?,
+                cu_mem_release: opt_sym!(b"cuMemRelease\0", FnCuMemRelease)?,
+            })
+        })();
         let driver = Self {
             cu_init: sym!(b"cuInit\0", FnCuInit),
             cu_device_get_count: sym!(b"cuDeviceGetCount\0", FnCuDeviceGetCount),
@@ -329,6 +447,7 @@ impl CudaDriver {
             cu_graph_launch: sym!(b"cuGraphLaunch\0", FnCuGraphLaunch),
             cu_graph_exec_destroy: sym!(b"cuGraphExecDestroy\0", FnCuGraphExecDestroy),
             cu_graph_destroy: sym!(b"cuGraphDestroy\0", FnCuGraphDestroy),
+            vmm,
             _lib: lib,
         };
         // SAFETY: `cuInit(0)` initializes the CUDA driver once per process.
@@ -449,6 +568,17 @@ impl CudaDriver {
             driver: self,
             _not_send: std::marker::PhantomData,
         })
+    }
+
+    /// Safe wrapper around [`Self::ctx_push_current`] for a retained [`ContextHandle`] owned by
+    /// a live [`CudaBlockGraphRuntime`]. Returns `Ok(None)` if `ctx` is null.
+    pub fn push_context(&self, ctx: ContextHandle) -> Result<Option<CtxPushGuard<'_>>> {
+        if ctx.raw().is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `ContextHandle` wraps a retained primary CUDA context whose owning
+        // `CudaBlockGraphRuntime` outlives the returned `CtxPushGuard`.
+        unsafe { self.ctx_push_current(ctx.raw()) }.map(Some)
     }
 
     /// Allocate `bytes` of device memory on the current CUDA context (`cuMemAlloc_v2`).
@@ -956,6 +1086,470 @@ impl CudaDriver {
         // SAFETY: Caller guarantees graph handle validity.
         check_cu("cuGraphDestroy", unsafe { (self.cu_graph_destroy)(graph) })
     }
+
+    fn vmm_fns(&self) -> Result<&CudaVmmFns> {
+        self.vmm.as_ref().ok_or_else(|| {
+            Error::Unsupported("CUDA driver does not expose Virtual Memory Management APIs".into())
+        })
+    }
+
+    #[inline]
+    fn vmm_device_prop(device: CuDevice) -> CuMemAllocationProp {
+        CuMemAllocationProp {
+            kind: CU_MEM_ALLOCATION_TYPE_PINNED,
+            handles: CU_MEM_HANDLE_TYPE_NONE,
+            location: CuMemLocation {
+                kind: CU_MEM_LOCATION_TYPE_DEVICE,
+                id: device,
+            },
+            win32_handle_meta_data: std::ptr::null_mut(),
+            alloc_flags: [0; 8],
+        }
+    }
+
+    /// Returns `true` if both the loaded CUDA driver and `device` support CUDA VMM
+    /// (`cuMemAddressReserve` / `cuMemCreate` / `cuMemMap`) with a non-zero granularity.
+    pub fn supports_vmm(&self, device: CuDevice) -> bool {
+        if self.vmm.is_none() {
+            return false;
+        }
+        let mut supported: c_int = 0;
+        // SAFETY: `supported` is a valid out-pointer and driver is initialized.
+        let attr_ok = unsafe {
+            (self.cu_device_get_attribute)(
+                &mut supported,
+                CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+                device,
+            )
+        } == 0;
+        if !attr_ok || supported == 0 {
+            return false;
+        }
+        self.vmm_allocation_granularity(device)
+            .is_ok_and(|g| g > 0)
+    }
+
+    /// Query minimum CUDA VMM physical allocation granularity for `device` (typically 2 MiB).
+    pub fn vmm_allocation_granularity(&self, device: CuDevice) -> Result<usize> {
+        let vmm = self.vmm_fns()?;
+        let prop = Self::vmm_device_prop(device);
+        let mut granularity: usize = 0;
+        // SAFETY: `granularity` and `prop` are valid stack pointers matching NVIDIA CUDA VMM ABI.
+        check_cu("cuMemGetAllocationGranularity", unsafe {
+            (vmm.cu_mem_get_allocation_granularity)(
+                &mut granularity,
+                &prop,
+                CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+            )
+        })?;
+        if granularity == 0 {
+            return Err(Error::Unsupported(
+                "cuMemGetAllocationGranularity returned zero".into(),
+            ));
+        }
+        Ok(granularity)
+    }
+
+    /// Reserve `size` bytes of contiguous GPU virtual address space (`cuMemAddressReserve`).
+    /// Costs 0 bytes of physical VRAM until physical handles are mapped into the range.
+    pub fn vmm_address_reserve(&self, size: usize) -> Result<CuDevicePtr> {
+        let vmm = self.vmm_fns()?;
+        let mut ptr: CuDevicePtr = 0;
+        // SAFETY: `ptr` is a valid out-pointer; `size` is a multiple of VMM granularity.
+        check_cu("cuMemAddressReserve", unsafe {
+            (vmm.cu_mem_address_reserve)(&mut ptr, size, 0, 0, 0)
+        })?;
+        Ok(ptr)
+    }
+
+    /// Free a previously unmapped GPU virtual address reservation (`cuMemAddressFree`).
+    ///
+    /// # Safety
+    /// `[ptr, ptr + size)` must be an owned reservation from [`Self::vmm_address_reserve`] with
+    /// all physical mappings already unmapped.
+    pub unsafe fn vmm_address_free(&self, ptr: CuDevicePtr, size: usize) -> Result<()> {
+        let vmm = self.vmm_fns()?;
+        // SAFETY: Caller guarantees owned, completely unmapped virtual reservation.
+        check_cu("cuMemAddressFree", unsafe {
+            (vmm.cu_mem_address_free)(ptr, size)
+        })
+    }
+
+    /// Allocate `size` bytes of physical device memory (`cuMemCreate`) on `device`.
+    pub fn vmm_create(&self, device: CuDevice, size: usize) -> Result<CuMemGenericAllocationHandle> {
+        let vmm = self.vmm_fns()?;
+        let prop = Self::vmm_device_prop(device);
+        let mut handle: CuMemGenericAllocationHandle = 0;
+        // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
+        check_cu("cuMemCreate", unsafe {
+            (vmm.cu_mem_create)(&mut handle, size, &prop, 0)
+        })?;
+        Ok(handle)
+    }
+
+    /// Map physical allocation `handle` into `[ptr, ptr + size)` (`cuMemMap`).
+    ///
+    /// # Safety
+    /// `[ptr, ptr + size)` must be an unmapped sub-range of an owned virtual reservation and
+    /// `handle` must be a live physical allocation of at least `size` bytes.
+    pub unsafe fn vmm_map(
+        &self,
+        ptr: CuDevicePtr,
+        size: usize,
+        handle: CuMemGenericAllocationHandle,
+    ) -> Result<()> {
+        let vmm = self.vmm_fns()?;
+        // SAFETY: Caller guarantees valid unmapped reservation slice and owned physical handle.
+        check_cu("cuMemMap", unsafe { (vmm.cu_mem_map)(ptr, size, 0, handle, 0) })
+    }
+
+    /// Grant read/write access on `device` to mapped VMM range `[ptr, ptr + size)` (`cuMemSetAccess`).
+    ///
+    /// # Safety
+    /// `[ptr, ptr + size)` must be currently mapped via [`Self::vmm_map`].
+    pub unsafe fn vmm_set_access_rw(
+        &self,
+        device: CuDevice,
+        ptr: CuDevicePtr,
+        size: usize,
+    ) -> Result<()> {
+        let vmm = self.vmm_fns()?;
+        let access = CuMemAccessDesc {
+            location: CuMemLocation {
+                kind: CU_MEM_LOCATION_TYPE_DEVICE,
+                id: device,
+            },
+            flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+        };
+        // SAFETY: Caller guarantees mapped range; single local RW access descriptor is valid.
+        check_cu("cuMemSetAccess", unsafe {
+            (vmm.cu_mem_set_access)(ptr, size, &access, 1)
+        })
+    }
+
+    /// Unmap `[ptr, ptr + size)` (`cuMemUnmap`), preserving the underlying virtual reservation.
+    ///
+    /// # Safety
+    /// `[ptr, ptr + size)` must be an owned mapped range with no in-flight GPU accesses.
+    pub unsafe fn vmm_unmap(&self, ptr: CuDevicePtr, size: usize) -> Result<()> {
+        let vmm = self.vmm_fns()?;
+        // SAFETY: Caller guarantees owned mapped range and stream quiescence.
+        check_cu("cuMemUnmap", unsafe { (vmm.cu_mem_unmap)(ptr, size) })
+    }
+
+    /// Release a physical VMM allocation handle (`cuMemRelease`).
+    ///
+    /// # Safety
+    /// `handle` must be an owned handle from [`Self::vmm_create`] and must not be used afterward.
+    pub unsafe fn vmm_release(&self, handle: CuMemGenericAllocationHandle) -> Result<()> {
+        let vmm = self.vmm_fns()?;
+        // SAFETY: Caller guarantees exclusive handle ownership.
+        check_cu("cuMemRelease", unsafe { (vmm.cu_mem_release)(handle) })
+    }
+}
+
+/// Uniform read-only view of a live CUDA device buffer ([`DeviceBuf`], [`VmmScratchSlab`], or
+/// [`CudaScratchSlab`]) for kernel dispatchers such as `StrassenConvVaeOps`.
+pub trait DeviceMemView {
+    /// Base 64-bit CUDA device virtual address (`CUdeviceptr`).
+    fn ptr(&self) -> CuDevicePtr;
+    /// Currently mapped / allocated accessible capacity in bytes.
+    fn bytes(&self) -> usize;
+}
+
+impl DeviceMemView for DeviceBuf {
+    #[inline]
+    fn ptr(&self) -> CuDevicePtr {
+        self.ptr
+    }
+
+    #[inline]
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+struct CudaVmmPageOps {
+    driver: Arc<CudaDriver>,
+    device: CuDevice,
+    context: ContextHandle,
+}
+
+impl CudaVmmPageOps {
+    fn push_ctx(&self) -> Option<CtxPushGuard<'_>> {
+        if self.context.raw().is_null() {
+            return None;
+        }
+        // SAFETY: `self.context` is retained by `CudaBlockGraphRuntime`, which outlives every
+        // `VmmScratchSlab` owned by `CudaEngineInner`.
+        unsafe { self.driver.ctx_push_current(self.context.raw()) }.ok()
+    }
+}
+
+impl crate::v1::engine::VmmPageOps for CudaVmmPageOps {
+    fn granularity(&self) -> Result<usize> {
+        let _ctx = self.push_ctx();
+        self.driver.vmm_allocation_granularity(self.device)
+    }
+
+    fn reserve(&self, size: usize) -> Result<u64> {
+        let _ctx = self.push_ctx();
+        self.driver.vmm_address_reserve(size)
+    }
+
+    fn free_address(&self, ptr: u64, size: usize) -> Result<()> {
+        let _ctx = self.push_ctx();
+        // SAFETY: `VmmSlabMachine` only calls `free_address` after unmapping all chunks.
+        unsafe { self.driver.vmm_address_free(ptr, size) }
+    }
+
+    fn create(&self, size: usize) -> Result<u64> {
+        let _ctx = self.push_ctx();
+        self.driver.vmm_create(self.device, size)
+    }
+
+    fn map(&self, ptr: u64, size: usize, handle: u64) -> Result<()> {
+        let _ctx = self.push_ctx();
+        // SAFETY: `VmmSlabMachine` maps each fresh handle into an unoccupied sub-range of its VA reservation.
+        unsafe { self.driver.vmm_map(ptr, size, handle) }
+    }
+
+    fn set_access_rw(&self, ptr: u64, size: usize) -> Result<()> {
+        let _ctx = self.push_ctx();
+        // SAFETY: `VmmSlabMachine` grants RW access strictly after `map` succeeds for `[ptr..ptr+size)`.
+        unsafe { self.driver.vmm_set_access_rw(self.device, ptr, size) }
+    }
+
+    fn unmap(&self, ptr: u64, size: usize) -> Result<()> {
+        let _ctx = self.push_ctx();
+        // SAFETY: Callers synchronize all GPU streams before calling `unmap_physical` or dropping the slab.
+        unsafe { self.driver.vmm_unmap(ptr, size) }
+    }
+
+    fn release(&self, handle: u64) -> Result<()> {
+        let _ctx = self.push_ctx();
+        // SAFETY: `VmmSlabMachine` owns each handle exclusively and never reuses it after release.
+        unsafe { self.driver.vmm_release(handle) }
+    }
+}
+
+/// Stable-VA CUDA VMM scratch slab (`cuMemAddressReserve` + demand-mapped 2 MiB physical chunks).
+///
+/// Reserves a contiguous GPU virtual address range once (0 bytes of physical VRAM) and maps
+/// physical pages on demand via `cuMemCreate` + `cuMemMap` + `cuMemSetAccess`. Calling
+/// [`Self::unmap_physical`] returns 100% of physical VRAM to the CUDA driver while preserving the
+/// exact virtual address reservation so captured `CUgraphExec` graphs survive
+/// `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with zero recapture.
+pub struct VmmScratchSlab {
+    inner: crate::v1::engine::VmmSlabMachine<CudaVmmPageOps>,
+}
+
+impl VmmScratchSlab {
+    /// Reserve a stable virtual address range of `reserve_bytes` (rounded up to VMM granularity)
+    /// with 0 bytes of physical VRAM mapped initially.
+    pub fn reserve(
+        driver: Arc<CudaDriver>,
+        device: CuDevice,
+        context: ContextHandle,
+        reserve_bytes: usize,
+    ) -> Result<Self> {
+        if !driver.supports_vmm(device) {
+            return Err(Error::Unsupported(format!(
+                "CUDA device {device} does not support Virtual Memory Management"
+            )));
+        }
+        let ops = CudaVmmPageOps {
+            driver,
+            device,
+            context,
+        };
+        let inner = crate::v1::engine::VmmSlabMachine::reserve(ops, reserve_bytes)?;
+        Ok(Self { inner })
+    }
+
+    /// Ensure at least `min_bytes` of physical VRAM are mapped starting at [`Self::ptr`], preserving
+    /// the exact base VA.
+    ///
+    /// Returns `Ok(true)` if mapped, or `Ok(false)` if `min_bytes` exceeds [`Self::reserved_bytes`]
+    /// (signaling the caller to fall back cleanly to raw `DeviceBuf`).
+    pub fn ensure_mapped(&mut self, min_bytes: usize) -> Result<bool> {
+        self.inner.ensure_mapped(min_bytes)
+    }
+
+    /// Unmap and release all physical VRAM chunks while preserving the exact VA reservation and
+    /// [`Self::high_water_mapped_bytes`]. Returns the physical bytes freed.
+    ///
+    /// Callers must synchronize all GPU streams that may touch this slab before calling.
+    pub fn unmap_physical(&mut self) -> Result<usize> {
+        self.inner.unmap_physical()
+    }
+
+    /// Remap physical pages back up to [`Self::high_water_mapped_bytes`] at the identical VA.
+    pub fn remap_high_water(&mut self) -> Result<bool> {
+        self.inner.remap_high_water()
+    }
+
+    /// Base 64-bit CUDA device virtual address (`CUdeviceptr`) — invariant for the slab's lifetime.
+    #[inline]
+    pub fn ptr(&self) -> CuDevicePtr {
+        self.inner.ptr()
+    }
+
+    /// Checked pointer at `byte_offset` within currently mapped physical capacity.
+    #[inline]
+    pub fn ptr_at(&self, byte_offset: usize) -> Result<CuDevicePtr> {
+        let mapped = self.inner.mapped_bytes();
+        if byte_offset > mapped {
+            return Err(Error::Kernel(format!(
+                "VmmScratchSlab offset {byte_offset} exceeds mapped size {mapped}"
+            )));
+        }
+        Ok(self.inner.ptr() + byte_offset as u64)
+    }
+
+    /// Currently mapped physical capacity in bytes (`0` while unmapped during `Map(Level::Ram)`).
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.inner.mapped_bytes()
+    }
+
+    /// Currently mapped physical capacity in bytes.
+    #[inline]
+    pub fn mapped_bytes(&self) -> usize {
+        self.inner.mapped_bytes()
+    }
+
+    /// Total reserved virtual address span in bytes.
+    #[inline]
+    pub fn reserved_bytes(&self) -> usize {
+        self.inner.reserved_bytes()
+    }
+
+    /// Peak mapped physical capacity remembered across [`Self::unmap_physical`].
+    #[inline]
+    pub fn high_water_mapped_bytes(&self) -> usize {
+        self.inner.high_water_mapped_bytes()
+    }
+
+    /// VMM physical allocation granularity in bytes (typically 2 MiB).
+    #[inline]
+    pub fn granularity(&self) -> usize {
+        self.inner.granularity()
+    }
+
+    /// Number of currently mapped physical chunks (`0` while unmapped).
+    #[inline]
+    pub fn chunk_count(&self) -> usize {
+        self.inner.chunk_count()
+    }
+
+    /// Synchronously upload `data` into `self` at `byte_offset` on `stream`.
+    pub fn upload_at_sync(
+        &self,
+        byte_offset: usize,
+        data: &[u8],
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let end = byte_offset
+            .checked_add(data.len())
+            .ok_or_else(|| Error::Kernel("VmmScratchSlab upload offset overflow".into()))?;
+        let mapped = self.inner.mapped_bytes();
+        if end > mapped {
+            return Err(Error::Kernel(format!(
+                "VmmScratchSlab upload [{byte_offset}..{end}] exceeds mapped size {mapped}"
+            )));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let driver = &self.inner.ops().driver;
+        // SAFETY: Bounds verified against `mapped_bytes` above; `stream` is a live runtime-owned
+        // `StreamHandle`; `stream_synchronize` ensures `data` stays valid until DMA completes.
+        unsafe {
+            driver.memcpy_htod_async(
+                self.inner.ptr() + byte_offset as u64,
+                data.as_ptr().cast(),
+                data.len(),
+                stream.raw(),
+            )?;
+            driver.stream_synchronize(stream.raw())?;
+        }
+        Ok(())
+    }
+}
+
+impl DeviceMemView for VmmScratchSlab {
+    #[inline]
+    fn ptr(&self) -> CuDevicePtr {
+        self.ptr()
+    }
+
+    #[inline]
+    fn bytes(&self) -> usize {
+        self.bytes()
+    }
+}
+
+/// CUDA scratch slab backed either by a stable-VA [`VmmScratchSlab`] (preferred) or a fallback
+/// raw [`DeviceBuf`] (`cuMemAlloc_v2`) on non-VMM drivers or allocations exceeding the VA cap.
+pub enum CudaScratchSlab {
+    Vmm(VmmScratchSlab),
+    Raw(DeviceBuf),
+}
+
+impl CudaScratchSlab {
+    #[inline]
+    pub fn ptr(&self) -> CuDevicePtr {
+        match self {
+            Self::Vmm(v) => v.ptr(),
+            Self::Raw(b) => b.ptr(),
+        }
+    }
+
+    #[inline]
+    pub fn ptr_at(&self, byte_offset: usize) -> Result<CuDevicePtr> {
+        match self {
+            Self::Vmm(v) => v.ptr_at(byte_offset),
+            Self::Raw(b) => b.ptr_at(byte_offset),
+        }
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Vmm(v) => v.bytes(),
+            Self::Raw(b) => b.bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn is_vmm(&self) -> bool {
+        matches!(self, Self::Vmm(_))
+    }
+
+    pub fn upload_at_sync(
+        &self,
+        byte_offset: usize,
+        data: &[u8],
+        stream: StreamHandle,
+    ) -> Result<()> {
+        match self {
+            Self::Vmm(v) => v.upload_at_sync(byte_offset, data, stream),
+            Self::Raw(b) => b.upload_at_sync(byte_offset, data, stream),
+        }
+    }
+}
+
+impl DeviceMemView for CudaScratchSlab {
+    #[inline]
+    fn ptr(&self) -> CuDevicePtr {
+        self.ptr()
+    }
+
+    #[inline]
+    fn bytes(&self) -> usize {
+        self.bytes()
+    }
 }
 
 /// RAII CUDA device buffer (`cuMemAlloc_v2` / `cuMemFree_v2`) guaranteeing zero leaks.
@@ -1261,6 +1855,10 @@ impl CudaBlockGraphRuntime {
 
     pub fn context(&self) -> CuContext {
         self.context
+    }
+
+    pub fn context_handle(&self) -> ContextHandle {
+        ContextHandle(self.context)
     }
 
     pub fn compute_stream(&self) -> CuStream {
@@ -7169,8 +7767,8 @@ impl StrassenConvVaeOps {
         k_w: usize,
         pad: usize,
         stride: usize,
-        im2col_buf: &DeviceBuf,
-        conv_out_buf: &DeviceBuf,
+        im2col_buf: &impl DeviceMemView,
+        conv_out_buf: &impl DeviceMemView,
         cublas_ws: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<()> {
@@ -7225,7 +7823,7 @@ impl StrassenConvVaeOps {
             im2col_buf.bytes(),
             conv_out_buf.bytes(),
         )?;
-        let driver = im2col_buf.driver();
+        let driver = cublas_ws.driver();
         let needs_weight_pad = plan.k_pad != plan.k_dim || plan.n_pad != c_out;
         let w_in_ptr = if needs_weight_pad {
             let w_pad_ptr = im2col_buf.ptr();
@@ -7908,8 +8506,8 @@ impl StrassenConvVaeOps {
         stride_w: usize,
         dil_h: usize,
         dil_w: usize,
-        im2col_buf: &DeviceBuf,
-        conv_out_buf: &DeviceBuf,
+        im2col_buf: &impl DeviceMemView,
+        conv_out_buf: &impl DeviceMemView,
         cublas_ws: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<()> {
@@ -8095,8 +8693,8 @@ impl StrassenConvVaeOps {
         offset_groups: usize,
         h_out: usize,
         w_out: usize,
-        im2col_buf: &DeviceBuf,
-        conv_out_buf: &DeviceBuf,
+        im2col_buf: &impl DeviceMemView,
+        conv_out_buf: &impl DeviceMemView,
         cublas_ws: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<()> {
@@ -8119,7 +8717,7 @@ impl StrassenConvVaeOps {
                     im2col_buf.bytes(),
                     conv_out_buf.bytes(),
                 )?;
-                let driver = im2col_buf.driver();
+                let driver = cublas_ws.driver();
                 let needs_weight_pad = plan.k_pad != plan.k_dim || plan.n_pad != c_out;
                 let w_in_ptr = if needs_weight_pad {
                     let w_pad_ptr = im2col_buf.ptr();

@@ -500,6 +500,7 @@ impl StepGraph {
         record: impl FnOnce(&mut StepCtx) -> Result<()>,
     ) -> Result<GraphRunOutcome> {
         ctx.check_cancelled()?;
+        ctx.ensure_scratch_slab_materialized()?;
         if !self.enabled {
             record(ctx)?;
             self.stats.eager_runs += 1;
@@ -1356,5 +1357,242 @@ mod tests {
         assert_eq!(engine.scratch_slab_epoch(), 2);
         let direct_y = norm.forward(&ctx, &input).unwrap();
         assert_eq!(ctx.to_host_f32(&direct_y).unwrap(), out_initial);
+    }
+
+    #[test]
+    fn vmm_stable_va_scratch_preserves_captured_step_graph_across_release_ephemeral_buffers() {
+        use crate::kernels::SmArch;
+        use crate::v1::engine::Engine;
+        use crate::v1::nn::norm::RMSNorm;
+
+        const GRAN: usize = 2 * 1024 * 1024;
+        const RESERVE: usize = 16 * 1024 * 1024;
+        let engine = Engine::cpu_with_stable_va_scratch(SmArch::Sm89, GRAN, RESERVE);
+        let norm = RMSNorm::no_affine(4, 1e-6);
+
+        {
+            let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+            let arena_id = ctx.scratch().arena_id();
+            let va_initial = engine
+                .cpu_vmm_slab_va(arena_id)
+                .expect("VMM slab should be reserved on StepCtx creation");
+            assert_eq!(engine.cpu_vmm_slab_mapped_bytes(arena_id), Some(GRAN));
+
+            let mut graph = StepGraph::new(true);
+            let key = GraphKey::new(0, 0, geometry_hash(&[1, 4]));
+            let input = ctx.from_host_f32(&[3.0, 4.0, 0.0, 0.0], [1, 4]).unwrap();
+
+            for expected in [
+                GraphRunOutcome::Warmup,
+                GraphRunOutcome::Captured,
+                GraphRunOutcome::Replayed,
+            ] {
+                ctx.begin_step();
+                let outcome = graph
+                    .run(&mut ctx, key, |c| {
+                        c.scope(|s| {
+                            let _ = norm.forward(s, &input)?;
+                            Ok(())
+                        })
+                    })
+                    .unwrap();
+                assert_eq!(outcome, expected);
+            }
+            let out_initial = ctx
+                .scope(|s| s.to_host_f32(&norm.forward(s, &input)?))
+                .unwrap();
+
+            // Simulate `Map(Level::Ram)`: unmap physical pages while preserving exact VA!
+            assert_eq!(engine.scratch_slab_epoch(), 0);
+            assert_eq!(engine.graph_scratch_generation(), 0);
+            engine.release_ephemeral_buffers();
+            assert_eq!(engine.scratch_slab_epoch(), 1);
+            assert_eq!(
+                engine.graph_scratch_generation(),
+                0,
+                "VMM-backed release_ephemeral_buffers must NOT bump graph_scratch_generation"
+            );
+            assert_eq!(engine.cpu_vmm_slab_va(arena_id), Some(va_initial));
+            assert_eq!(engine.cpu_vmm_slab_mapped_bytes(arena_id), Some(0));
+            let st_unmapped = engine.cpu_vmm_stats().unwrap();
+            assert_eq!(st_unmapped.live_handles, 0);
+            assert_eq!(st_unmapped.live_physical_bytes, 0);
+            assert_eq!(st_unmapped.live_reservations, 1);
+
+            // Re-invoke path 1 (`begin_step` -> `StepGraph::run`): physical pages remap back into
+            // the identical VA and `StepGraph::run` immediately returns `Replayed` (zero recapture!).
+            ctx.begin_step();
+            assert_eq!(engine.cpu_vmm_slab_va(arena_id), Some(va_initial));
+            assert_eq!(engine.cpu_vmm_slab_mapped_bytes(arena_id), Some(GRAN));
+            let outcome_after_swap = graph
+                .run(&mut ctx, key, |_| {
+                    panic!("captured graph must replay directly without re-recording")
+                })
+                .unwrap();
+            assert_eq!(outcome_after_swap, GraphRunOutcome::Replayed);
+            assert_eq!(graph.state_of(0, 0), Some(GraphState::Captured));
+            assert_eq!(graph.stats().invalidations, 0);
+            assert_eq!(graph.stats().captures, 1);
+            assert_eq!(graph.stats().replays, 2);
+            let out_after = ctx
+                .scope(|s| s.to_host_f32(&norm.forward(s, &input)?))
+                .unwrap();
+            assert_eq!(out_after, out_initial);
+
+            // Re-invoke path 2: direct `StepGraph::run` WITHOUT `begin_step` after a second
+            // `release_ephemeral_buffers()` must still remap physical backing before replay!
+            engine.release_ephemeral_buffers();
+            assert_eq!(engine.scratch_slab_epoch(), 2);
+            assert_eq!(engine.graph_scratch_generation(), 0);
+            assert_eq!(engine.cpu_vmm_slab_mapped_bytes(arena_id), Some(0));
+            let outcome_direct = graph
+                .run(&mut ctx, key, |_| {
+                    panic!("captured graph must replay directly without re-recording")
+                })
+                .unwrap();
+            assert_eq!(outcome_direct, GraphRunOutcome::Replayed);
+            assert_eq!(engine.cpu_vmm_slab_va(arena_id), Some(va_initial));
+            assert_eq!(engine.cpu_vmm_slab_mapped_bytes(arena_id), Some(GRAN));
+            assert_eq!(graph.stats().invalidations, 0);
+            assert_eq!(graph.stats().replays, 3);
+        }
+
+        // Dropping `StepCtx` releases the VMM slab completely (zero leaked reservations/handles).
+        let st_final = engine.cpu_vmm_stats().unwrap();
+        assert_eq!(st_final.live_reservations, 0);
+        assert_eq!(st_final.live_handles, 0);
+        assert_eq!(st_final.live_physical_bytes, 0);
+    }
+
+    #[test]
+    fn vmm_scratch_overflow_raw_fallback_invalidates_captured_step_graph() {
+        use crate::kernels::SmArch;
+        use crate::v1::engine::Engine;
+        use crate::v1::tensor::DType;
+
+        const GRAN: usize = 2 * 1024 * 1024;
+        const RESERVE: usize = 4 * 1024 * 1024;
+        let engine = Engine::cpu_with_stable_va_scratch(SmArch::Sm89, GRAN, RESERVE);
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+        let arena_id = ctx.scratch().arena_id();
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(1, 0, geometry_hash(&[1, 16]));
+
+        for expected in [
+            GraphRunOutcome::Warmup,
+            GraphRunOutcome::Captured,
+            GraphRunOutcome::Replayed,
+        ] {
+            ctx.begin_step();
+            let outcome = graph
+                .run(&mut ctx, key, |c| {
+                    c.scope(|s| {
+                        let _ = s.alloc([1, 16], DType::F32)?;
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            assert_eq!(outcome, expected);
+        }
+        assert!(engine.cpu_vmm_slab_va(arena_id).is_some());
+        assert_eq!(engine.graph_scratch_generation(), 0);
+
+        // Allocate > RESERVE (5 MiB) outside capture -> triggers safe fallback to non-VMM raw slab.
+        ctx.begin_step();
+        let _big = ctx.alloc([5 * 1024 * 1024], DType::U8).unwrap();
+        assert!(
+            engine.cpu_vmm_slab_va(arena_id).is_none(),
+            "overflowing reservation must drop VMM slab and fall back to raw backing"
+        );
+        assert_eq!(engine.graph_scratch_generation(), 1);
+        assert_eq!(engine.cpu_vmm_stats().unwrap().live_reservations, 0);
+
+        // Now `release_ephemeral_buffers()` sees a raw fallback slab and bumps generation cleanly.
+        engine.release_ephemeral_buffers();
+        assert_eq!(engine.graph_scratch_generation(), 2);
+
+        // Next `StepGraph::run` MUST detect invalidation and recapture cleanly (`Warmup`).
+        ctx.begin_step();
+        let outcome = graph
+            .run(&mut ctx, key, |c| {
+                c.scope(|s| {
+                    let _ = s.alloc([1, 16], DType::F32)?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(outcome, GraphRunOutcome::Warmup);
+        assert_eq!(graph.stats().invalidations, 1);
+    }
+
+    #[test]
+    fn vmm_stable_va_scratch_survives_release_ephemeral_buffers_between_warmup_and_capture() {
+        use crate::kernels::SmArch;
+        use crate::v1::engine::Engine;
+        use crate::v1::nn::norm::RMSNorm;
+
+        const GRAN: usize = 2 * 1024 * 1024;
+        const RESERVE: usize = 16 * 1024 * 1024;
+        let engine = Engine::cpu_with_stable_va_scratch(SmArch::Sm89, GRAN, RESERVE);
+        let norm = RMSNorm::no_affine(4, 1e-6);
+
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+        let arena_id = ctx.scratch().arena_id();
+        let va_initial = engine
+            .cpu_vmm_slab_va(arena_id)
+            .expect("VMM slab should be reserved");
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(2, 0, geometry_hash(&[1, 4]));
+        let input = ctx.from_host_f32(&[3.0, 4.0, 0.0, 0.0], [1, 4]).unwrap();
+
+        // Step 0: Warmup.
+        ctx.begin_step();
+        let out_warm = graph
+            .run(&mut ctx, key, |c| {
+                c.scope(|s| {
+                    let _ = norm.forward(s, &input)?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(out_warm, GraphRunOutcome::Warmup);
+        assert_eq!(graph.state_of(2, 0), Some(GraphState::WarmedUp));
+
+        // Demote to host RAM right between Warmup and Capture!
+        engine.release_ephemeral_buffers();
+        assert_eq!(engine.scratch_slab_epoch(), 1);
+        assert_eq!(engine.graph_scratch_generation(), 0);
+        assert_eq!(engine.cpu_vmm_slab_va(arena_id), Some(va_initial));
+        assert_eq!(engine.cpu_vmm_slab_mapped_bytes(arena_id), Some(0));
+
+        // Step 1: Promote back and capture directly (physical pages remap at identical VA BEFORE
+        // capture starts; zero invalidation or extra warmup step!).
+        ctx.begin_step();
+        assert_eq!(engine.cpu_vmm_slab_mapped_bytes(arena_id), Some(GRAN));
+        assert_eq!(engine.cpu_vmm_slab_va(arena_id), Some(va_initial));
+        let out_cap = graph
+            .run(&mut ctx, key, |c| {
+                c.scope(|s| {
+                    let _ = norm.forward(s, &input)?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(out_cap, GraphRunOutcome::Captured);
+        assert_eq!(graph.state_of(2, 0), Some(GraphState::Captured));
+        assert_eq!(graph.stats().invalidations, 0);
+        assert_eq!(graph.stats().warmups, 1);
+        assert_eq!(graph.stats().captures, 1);
+
+        // Step 2: Replay directly.
+        ctx.begin_step();
+        let out_replay = graph
+            .run(&mut ctx, key, |_| {
+                panic!("captured graph must replay without re-recording")
+            })
+            .unwrap();
+        assert_eq!(out_replay, GraphRunOutcome::Replayed);
+        assert_eq!(graph.stats().invalidations, 0);
+        assert_eq!(graph.stats().replays, 1);
     }
 }
