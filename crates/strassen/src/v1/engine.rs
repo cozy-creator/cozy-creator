@@ -631,20 +631,24 @@ type LoraBufCache = HashMap<String, (Arc<DeviceBuf>, Arc<DeviceBuf>)>;
 #[cfg(feature = "cuda")]
 type ConvOhwiCache = HashMap<(u64, usize, usize, usize, usize), Arc<DeviceBuf>>;
 
+#[cfg(feature = "cuda")]
+type BicubicWeightCache = HashMap<(usize, usize, bool), Arc<DeviceBuf>>;
+
 /// Live CUDA backend owned by [`Engine`] under `--features cuda`.
 ///
 /// Field declaration order enforces exact safe Rust teardown order:
 /// 1. `Drop::drop` explicitly destroys all `CUgraphExec` handles on `runtime` FIRST while
 ///    sidecar fatbins (`ops`, `conv_vae_ops`) and `cublas` are still loaded.
-/// 2. GPU buffers (`lora_cache`, `conv_ohwi_cache`, `conv_im2col_buf`, `conv_out_buf`,
-///    `cublas_workspace`, `scratch_slabs`) and `weight_regions` (`varena::Region` / standalone
-///    `DeviceBuf`) drop.
+/// 2. GPU buffers (`lora_cache`, `conv_ohwi_cache`, `bicubic_weights_cache`, `conv_im2col_buf`,
+///    `conv_out_buf`, `cublas_workspace`, `scratch_slabs`) and `weight_regions` (`varena::Region` /
+///    standalone `DeviceBuf`) drop.
 /// 3. `cublas`, `ops`, `conv_vae_ops`, `varena_upload` drop.
 /// 4. `runtime` (retaining the CUDA primary context) drops LAST.
 #[cfg(feature = "cuda")]
 pub(crate) struct CudaEngineInner {
     lora_cache: Mutex<LoraBufCache>,
     conv_ohwi_cache: Mutex<ConvOhwiCache>,
+    bicubic_weights_cache: Mutex<BicubicWeightCache>,
     conv_im2col_buf: Mutex<Option<CudaScratchSlab>>,
     conv_out_buf: Mutex<Option<CudaScratchSlab>>,
     conv_slabs_unmapped: AtomicBool,
@@ -898,6 +902,7 @@ impl Engine {
             backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                 lora_cache: Mutex::new(HashMap::new()),
                 conv_ohwi_cache: Mutex::new(HashMap::new()),
+                bicubic_weights_cache: Mutex::new(HashMap::new()),
                 conv_im2col_buf: Mutex::new(None),
                 conv_out_buf: Mutex::new(None),
                 conv_slabs_unmapped: AtomicBool::new(false),
@@ -1329,6 +1334,16 @@ impl Engine {
                         any_non_vmm_freed = true;
                     }
                 }
+                {
+                    let mut bicubic = cuda
+                        .bicubic_weights_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !bicubic.is_empty() {
+                        bicubic.clear();
+                        any_non_vmm_freed = true;
+                    }
+                }
 
                 // 4. Only destroy captured `CUgraphExec`s and bump `conv_scratch_generation` when
                 //    raw `cuMemAlloc` allocations were actually freed. When all scratch slabs &
@@ -1392,24 +1407,21 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
-                if cuda
+                cuda.bicubic_weights_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                let _ = cuda
                     .conv_im2col_buf
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .is_some()
-                {
-                    cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                }
-                if cuda
+                    .take();
+                let _ = cuda
                     .conv_out_buf
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .is_some()
-                {
-                    cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                }
+                    .take();
+                cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                 cuda.conv_slabs_unmapped.store(false, Ordering::Release);
                 cuda.weight_regions
                     .lock()
@@ -2432,6 +2444,45 @@ impl CudaEngineInner {
         )?;
         let mut map = self
             .conv_ohwi_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(key, Arc::clone(&buf));
+        Ok(Some(buf))
+    }
+
+    /// Fetch or lazily upload a cached FP32 `[out_len, in_len]` 1D Keys bicubic weight matrix
+    /// for GPU separable `interpolate_2d_bicubic` (`cuBLASLt` `linear_f32`).
+    /// Returns `Ok(None)` if `is_capturing` and not yet warmed up.
+    pub(crate) fn get_or_upload_bicubic_weights_f32(
+        &self,
+        in_len: usize,
+        out_len: usize,
+        align_corners: bool,
+        is_capturing: bool,
+        build_weights: impl FnOnce() -> Vec<f32>,
+    ) -> Result<Option<Arc<DeviceBuf>>> {
+        let key = (in_len, out_len, align_corners);
+        {
+            let map = self
+                .bicubic_weights_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(buf) = map.get(&key) {
+                return Ok(Some(Arc::clone(buf)));
+            }
+        }
+        if is_capturing {
+            return Ok(None);
+        }
+        let weights = build_weights();
+        let bytes = encode_f32_to_bytes(&weights, DType::F32)?;
+        let buf = Arc::new(DeviceBuf::alloc(
+            Arc::clone(&self.driver),
+            bytes.len().max(256),
+        )?);
+        buf.upload_sync(&bytes, self.compute_stream)?;
+        let mut map = self
+            .bicubic_weights_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         map.insert(key, Arc::clone(&buf));

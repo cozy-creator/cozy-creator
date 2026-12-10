@@ -512,12 +512,17 @@ impl Flux2DoubleBlock {
             // Image QKV + fused QK-RMSNorm + 4D RoPE
             s.scope(|in_s| {
                 let x = ln.forward_adaln(in_s, &img, &im[0], &im[1])?;
+                let x_prep = Linear::prepare_int8_input(
+                    in_s,
+                    &x,
+                    &[&self.to_q, &self.to_k, &self.to_v],
+                )?;
                 let mut iq = q_j.narrow(0, txt_tokens, img_tokens)?;
                 let mut ik = k_j.narrow(0, txt_tokens, img_tokens)?;
                 let mut iv = v_j.narrow(0, txt_tokens, img_tokens)?;
-                self.to_q.forward_into(in_s, &x, &mut iq)?;
-                self.to_k.forward_into(in_s, &x, &mut ik)?;
-                self.to_v.forward_into(in_s, &x, &mut iv)?;
+                self.to_q.forward_prepared_into(in_s, &x_prep, &mut iq)?;
+                self.to_k.forward_prepared_into(in_s, &x_prep, &mut ik)?;
+                self.to_v.forward_prepared_into(in_s, &x_prep, &mut iv)?;
                 let mut iq4 = iq.view([1, img_tokens, h, hd])?;
                 let mut ik4 = ik.view([1, img_tokens, h, hd])?;
                 rope_img.apply_qk_in_place(in_s, &mut iq4, &mut ik4, Some(&self.norm_q), Some(&self.norm_k))
@@ -526,12 +531,17 @@ impl Flux2DoubleBlock {
             // Text QKV + fused QK-RMSNorm + 4D RoPE
             s.scope(|in_s| {
                 let x = ln.forward_adaln(in_s, &txt, &tm[0], &tm[1])?;
+                let x_prep = Linear::prepare_int8_input(
+                    in_s,
+                    &x,
+                    &[&self.add_q, &self.add_k, &self.add_v],
+                )?;
                 let mut tq = q_j.narrow(0, 0, txt_tokens)?;
                 let mut tk = k_j.narrow(0, 0, txt_tokens)?;
                 let mut tv = v_j.narrow(0, 0, txt_tokens)?;
-                self.add_q.forward_into(in_s, &x, &mut tq)?;
-                self.add_k.forward_into(in_s, &x, &mut tk)?;
-                self.add_v.forward_into(in_s, &x, &mut tv)?;
+                self.add_q.forward_prepared_into(in_s, &x_prep, &mut tq)?;
+                self.add_k.forward_prepared_into(in_s, &x_prep, &mut tk)?;
+                self.add_v.forward_prepared_into(in_s, &x_prep, &mut tv)?;
                 let mut tq4 = tq.view([1, txt_tokens, h, hd])?;
                 let mut tk4 = tk.view([1, txt_tokens, h, hd])?;
                 rope_txt.apply_qk_in_place(
@@ -659,7 +669,12 @@ impl Flux2SingleBlock {
                     eps: NORM_EPS,
                 },
             )?;
-            let attn_out = s.scoped_out([seq, d], DType::Bf16, |in_s, out| {
+            // Allocate `[seq, d + ff]` once and write both `attn` (strided 2D copy) and
+            // `swiglu(qkv_mlp[:, 3*d..], gate_first=true)` (zero-copy strided `silu_mul_bf16`)
+            // directly into their output halves, avoiding both the 340 MB `qkv_mlp` slice copy
+            // and the 226 MB `Tensor::cat` copy across all 48 single-stream blocks.
+            let concat = s.alloc([seq, d + ff], joint_hidden.dtype())?;
+            s.scope(|in_s| {
                 let mut q = qkv_mlp.narrow(1, 0, d)?.contiguous(in_s)?.view([1, seq, h, hd])?;
                 let mut k = qkv_mlp.narrow(1, d, d)?.contiguous(in_s)?.view([1, seq, h, hd])?;
                 let v = qkv_mlp.narrow(1, 2 * d, d)?.contiguous(in_s)?.view([1, seq, h, hd])?;
@@ -683,10 +698,11 @@ impl Flux2SingleBlock {
                             .with_total_steps(total_steps),
                     )?
                     .view([seq, d])?;
-                nn::copy_into(in_s, &attn, out)
+                let mut attn_dst = concat.narrow(1, 0, d)?;
+                nn::copy_into(in_s, &attn, &mut attn_dst)
             })?;
-            let mlp_act = nn::swiglu(s, &qkv_mlp.narrow(1, 3 * d, 2 * ff)?, true)?;
-            let concat = Tensor::cat(s, &[&attn_out, &mlp_act], 1)?;
+            let mut mlp_dst = concat.narrow(1, d, ff)?;
+            nn::swiglu_into(s, &qkv_mlp.narrow(1, 3 * d, 2 * ff)?, true, &mut mlp_dst)?;
             let out = self.to_out.forward(s, &concat)?;
             nn::gate_residual_in_place(s, joint_hidden, &out, Some(&sm[2]))
         })

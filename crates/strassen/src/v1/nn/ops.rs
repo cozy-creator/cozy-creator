@@ -25,7 +25,7 @@ pub enum GateMode {
 pub fn silu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     x.validate_live()?;
     let x_c = contiguous(ctx, x)?;
-    let out = ctx.alloc_like(&x_c)?;
+    let out = ctx.alloc_like(&x_c)?.with_layout(x_c.layout());
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -124,10 +124,13 @@ pub(crate) fn gelu_erf_scalar(x: f32) -> f32 {
     (0.5 * xf * (1.0 + erf_f64(xf * std::f64::consts::FRAC_1_SQRT_2))) as f32
 }
 
-/// Fused SwiGLU activation over `[..., 2 * inner_dim] -> [..., inner_dim]`.
+/// Fused SwiGLU activation along the last dimension (`2 * inner -> inner`).
 ///
 /// - When `gate_first == true`: `silu(x[..., :inner]) * x[..., inner:]`.
 /// - When `gate_first == false`: `x[..., :inner] * silu(x[..., inner:])`.
+///
+/// Supports zero-copy 2D row-strided inputs (e.g. `qkv_mlp.narrow(1, 3*d, 2*ff)` in FLUX.2
+/// single-stream blocks).
 pub fn swiglu(ctx: &StepCtx, x: &Tensor, gate_first: bool) -> Result<Tensor> {
     x.validate_live()?;
     if x.ndim() == 0 {
@@ -141,38 +144,92 @@ pub fn swiglu(ctx: &StepCtx, x: &Tensor, gate_first: bool) -> Result<Tensor> {
         )));
     }
     let inner = last / 2;
-    let x_c = contiguous(ctx, x)?;
-    let mut out_shape = x_c.dim_vec();
-    out_shape.as_mut_slice()[x_c.ndim() - 1] = inner;
-    let out = ctx.alloc(out_shape, x_c.dtype())?;
-    let rows = x_c.numel() / last;
+    let mut out_shape = x.dim_vec();
+    out_shape.as_mut_slice()[x.ndim() - 1] = inner;
+    let mut out = ctx.alloc(out_shape, x.dtype())?;
+    swiglu_into(ctx, x, gate_first, &mut out)?;
+    Ok(out)
+}
+
+/// Fused SwiGLU activation writing directly into caller-provided `out` (`[..., inner]`).
+///
+/// On CUDA (`DType::Bf16`), accepts both contiguous and 2D row-strided `x` (`strides()[1] == 1`)
+/// and `out` (`strides()[1] == 1`) with zero intermediate copies (enabling zero-copy FLUX.2
+/// single-stream `[S, 3*D + 2*FF] -> [S, D + FF]` fusion).
+pub fn swiglu_into(ctx: &StepCtx, x: &Tensor, gate_first: bool, out: &mut Tensor) -> Result<()> {
+    x.validate_live()?;
+    out.validate_live()?;
+    if x.ndim() == 0 {
+        return Err(Error::Config("nn::swiglu_into requires rank >= 1".into()));
+    }
+    let last = x.dim(-1)?;
+    if last == 0 || !last.is_multiple_of(2) {
+        return Err(Error::Config(format!(
+            "nn::swiglu_into requires even positive last dim, got {last} in shape {:?}",
+            x.shape()
+        )));
+    }
+    let inner = last / 2;
+    let mut expected_out = x.dim_vec();
+    expected_out.as_mut_slice()[x.ndim() - 1] = inner;
+    if out.shape() != expected_out.as_slice() || out.dtype() != x.dtype() {
+        return Err(Error::Config(format!(
+            "nn::swiglu_into output mismatch: expected {:?} ({}), got {:?} ({})",
+            expected_out.as_slice(),
+            x.dtype(),
+            out.shape(),
+            out.dtype()
+        )));
+    }
+    let rows = x.numel() / last;
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if x_c.dtype() != DType::Bf16 {
+        if x.dtype() != DType::Bf16 {
             return Err(Error::Unsupported(format!(
                 "CUDA nn::swiglu currently requires BF16 (got {})",
-                x_c.dtype()
+                x.dtype()
             )));
         }
+        let x_row_strided = x.ndim() == 2 && x.strides()[1] == 1 && x.strides()[0] >= last;
+        let out_row_strided =
+            out.ndim() == 2 && out.strides()[1] == 1 && out.strides()[0] >= inner;
+        if !out.is_contiguous() && !out_row_strided {
+            return Err(Error::Config(format!(
+                "CUDA nn::swiglu_into requires contiguous or 2D row-strided output, got shape {:?} strides {:?}",
+                out.shape(),
+                out.strides()
+            )));
+        }
+        let out_row_stride = if out.is_contiguous() {
+            inner as i64
+        } else {
+            out.strides()[0] as i64
+        };
+        let (x_src, in_row_stride) = if x.is_contiguous() {
+            (x.clone(), last as i64)
+        } else if x_row_strided {
+            (x.clone(), x.strides()[0] as i64)
+        } else {
+            (contiguous(ctx, x)?, last as i64)
+        };
         let cuda = ctx.engine().cuda_inner()?;
-        let x_va = cuda.resolve_va(&x_c)?;
-        let out_va = cuda.resolve_va(&out)?;
-        cuda.ops().silu_mul_bf16(
+        let x_va = cuda.resolve_va(&x_src)?;
+        let out_va = cuda.resolve_va(out)?;
+        return cuda.ops().silu_mul_bf16(
             x_va,
             None,
             out_va,
             rows as i64,
             inner as i32,
-            last as i64,
-            inner as i64,
+            in_row_stride,
+            out_row_stride,
             gate_first,
             cuda.compute_stream(),
-        )?;
-        return Ok(out);
+        );
     }
 
-    let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let vals = ctx.engine().read_tensor_f32_cpu(x)?;
     let mut res = Vec::with_capacity(rows * inner);
     for r in 0..rows {
         let row = &vals[r * last..(r + 1) * last];
@@ -185,8 +242,7 @@ pub fn swiglu(ctx: &StepCtx, x: &Tensor, gate_first: bool) -> Result<Tensor> {
             res.push((g / (1.0 + (-g).exp())) * u);
         }
     }
-    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
-    Ok(out)
+    ctx.engine().write_tensor_f32_cpu(out, &res)
 }
 
 /// Fused SwiGLU activation over separate `gate` and `up` tensors of identical shape and dtype:
@@ -1996,10 +2052,49 @@ pub fn copy_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()> {
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
+        let dst_row_strided = dst.ndim() == 2
+            && dst.strides()[1] == 1
+            && dst.strides()[0] >= dst.dim(1)?;
         if !dst.is_contiguous() {
-            return Err(Error::Config(
-                "CUDA nn::copy_into requires contiguous destination tensor".into(),
-            ));
+            if !dst_row_strided {
+                return Err(Error::Config(
+                    "CUDA nn::copy_into requires contiguous or 2D row-strided destination tensor"
+                        .into(),
+                ));
+            }
+            let eb = dst.dtype().byte_size();
+            let width_bytes = dst.shape()[1] * eb;
+            let height = dst.shape()[0];
+            let dst_pitch = dst.strides()[0] * eb;
+            let src_row_strided = src.ndim() == 2
+                && !matches!(src.storage(), StorageRef::Host(_))
+                && src.strides()[1] == 1
+                && src.strides()[0] >= src.dim(1)?;
+            let (src_dev, src_pitch) = if let Some(host_bytes) = extract_host_contiguous_bytes(src)? {
+                let mut tmp = ctx.alloc(src.dim_vec(), src.dtype())?;
+                ctx.upload_bytes_into(&mut tmp, &host_bytes)?;
+                (tmp, width_bytes)
+            } else if src_row_strided {
+                (src.clone(), src.strides()[0] * eb)
+            } else {
+                (contiguous(ctx, src)?, width_bytes)
+            };
+            let cuda = ctx.engine().cuda_inner()?;
+            let src_va = cuda.resolve_va(&src_dev)?;
+            let dst_va = cuda.resolve_va(dst)?;
+            if src_va == dst_va && src_pitch == dst_pitch {
+                return Ok(());
+            }
+            return cuda.memcpy_2d_dtod_async(
+                dst_va,
+                dst_pitch,
+                0,
+                src_va,
+                src_pitch,
+                0,
+                width_bytes,
+                height,
+            );
         }
         if let Some(host_bytes) = extract_host_contiguous_bytes(src)? {
             return ctx.upload_bytes_into(dst, &host_bytes);
@@ -2033,20 +2128,27 @@ pub fn copy_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()> {
     ctx.engine().write_tensor_f32_cpu(dst, &vals)
 }
 
-/// Broadcast-add per-channel `[B, C]` (or `[B, C, 1, 1]`) `bias` into 4D NCHW `[B, C, H, W]`
-/// tensor `x` in-place (used by SDXL / UNet ResNet `time_emb_proj` addition).
+/// Broadcast-add per-channel `[B, C]` (or `[B, C, 1, 1]` / `[B, 1, 1, C]`) `bias` into 4D NCHW
+/// `[B, C, H, W]` or NHWC `[B, H, W, C]` tensor `x` in-place (used by SDXL / UNet ResNet
+/// `time_emb_proj` addition).
 pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tensor) -> Result<()> {
     x.validate_live()?;
     bias.validate_live()?;
     if x.ndim() != 4 {
         return Err(Error::Config(format!(
-            "nn::broadcast_channel_add_in_place expects 4D [B, C, H, W], got {:?}",
+            "nn::broadcast_channel_add_in_place expects 4D [B, C, H, W] or NHWC [B, H, W, C], got {:?}",
             x.shape()
         )));
     }
-    let (batch, channels, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
-    let valid_bias_shape =
-        bias.shape() == [batch, channels] || bias.shape() == [batch, channels, 1, 1];
+    let is_nhwc = x.layout() == Layout::Nhwc;
+    let (batch, channels, h, w) = if is_nhwc {
+        (x.dim(0)?, x.dim(3)?, x.dim(1)?, x.dim(2)?)
+    } else {
+        (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?)
+    };
+    let valid_bias_shape = bias.shape() == [batch, channels]
+        || bias.shape() == [batch, channels, 1, 1]
+        || (is_nhwc && bias.shape() == [batch, 1, 1, channels]);
     if !valid_bias_shape || x.dtype() != bias.dtype() {
         return Err(Error::Config(format!(
             "nn::broadcast_channel_add_in_place mismatch: x={:?} ({}), bias={:?} ({}); expected bias shape [{batch}, {channels}] or [{batch}, {channels}, 1, 1]",
@@ -2066,6 +2168,23 @@ pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tens
         }
         let bias_c = contiguous(ctx, bias)?;
         let cuda = ctx.engine().cuda_inner()?;
+        if is_nhwc {
+            let x_va = cuda.resolve_va(x)?;
+            let bias_va = cuda.resolve_va(&bias_c)?;
+            let hw = h * w;
+            let batch_x_bytes = (hw * channels * 2) as u64;
+            let batch_b_bytes = (channels * 2) as u64;
+            for bi in 0..batch {
+                cuda.ops().add_bias_bf16(
+                    x_va + (bi as u64) * batch_x_bytes,
+                    bias_va + (bi as u64) * batch_b_bytes,
+                    hw as i64,
+                    channels as i32,
+                    cuda.compute_stream(),
+                )?;
+            }
+            return Ok(());
+        }
         let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
             Error::Kernel(
                 "CUDA sidecar missing strassen_conv_vae bundle for broadcast_channel_add_in_place"
@@ -2085,12 +2204,24 @@ pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tens
     let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
     let b_vals = ctx.engine().read_tensor_f32_cpu(bias)?;
     let hw = h * w;
-    for b in 0..batch {
-        for c in 0..channels {
-            let add = b_vals[b * channels + c];
-            let base = (b * channels + c) * hw;
+    if is_nhwc {
+        for b in 0..batch {
+            let b_off = b * channels;
             for i in 0..hw {
-                x_vals[base + i] += add;
+                let px = (b * hw + i) * channels;
+                for c in 0..channels {
+                    x_vals[px + c] += b_vals[b_off + c];
+                }
+            }
+        }
+    } else {
+        for b in 0..batch {
+            for c in 0..channels {
+                let add = b_vals[b * channels + c];
+                let base = (b * channels + c) * hw;
+                for i in 0..hw {
+                    x_vals[base + i] += add;
+                }
             }
         }
     }
@@ -2502,14 +2633,145 @@ pub fn interpolate_2d_bicubic(
             "nn::interpolate_2d_bicubic requires positive input spatial dims, got ({in_h}, {in_w})"
         )));
     }
-    if ctx.is_capturing() {
-        return Err(Error::Schedule(
-            "nn::interpolate_2d_bicubic cannot execute inside a CUDA graph capture segment; wrap it in ctx.no_graph(...)"
-                .into(),
-        ));
-    }
     if out_h == in_h && out_w == in_w {
         return Ok(contiguous(ctx, x)?.with_layout(Layout::Nchw));
+    }
+
+    // Fast GPU path: exact FP32 separable bicubic via cached 1D Keys weight matrices + cuBLASLt
+    // `linear_f32` (zero D2H sync, zero single-threaded CPU bicubic, zero per-frame H2D upload,
+    // and StepGraph-capture safe once warmed up!).
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda()
+        && b > 0
+        && c > 0
+        && matches!(x.dtype(), DType::Bf16 | DType::F32)
+        && in_w.saturating_mul(out_w) <= 16_000_000
+        && in_h.saturating_mul(out_h) <= 16_000_000
+    {
+        let cuda = ctx.engine().cuda_inner()?;
+        let build_1d_matrix = |in_len: usize, out_len: usize| -> Vec<f32> {
+            let max_i = (in_len - 1) as isize;
+            let mut mat = vec![0.0f32; out_len * in_len];
+            for o in 0..out_len {
+                let src = if align_corners {
+                    if out_len > 1 {
+                        (o as f64) * ((in_len - 1) as f64) / ((out_len - 1) as f64)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    ((o as f64) + 0.5) * (in_len as f64) / (out_len as f64) - 0.5
+                };
+                let base = src.floor() as isize;
+                let t = src - (base as f64);
+                let idx = [
+                    (base - 1).clamp(0, max_i) as usize,
+                    base.clamp(0, max_i) as usize,
+                    (base + 1).clamp(0, max_i) as usize,
+                    (base + 2).clamp(0, max_i) as usize,
+                ];
+                let w = [
+                    bicubic_keys_weight(t + 1.0),
+                    bicubic_keys_weight(t),
+                    bicubic_keys_weight(1.0 - t),
+                    bicubic_keys_weight(2.0 - t),
+                ];
+                let row = &mut mat[o * in_len..(o + 1) * in_len];
+                for k in 0..4 {
+                    row[idx[k]] = (f64::from(row[idx[k]]) + w[k]) as f32;
+                }
+            }
+            mat
+        };
+        let wx_opt = cuda.get_or_upload_bicubic_weights_f32(
+            in_w,
+            out_w,
+            align_corners,
+            ctx.is_capturing(),
+            || build_1d_matrix(in_w, out_w),
+        )?;
+        let wy_opt = cuda.get_or_upload_bicubic_weights_f32(
+            in_h,
+            out_h,
+            align_corners,
+            ctx.is_capturing(),
+            || build_1d_matrix(in_h, out_h),
+        )?;
+        if let (Some(wx_buf), Some(wy_buf)) = (wx_opt, wy_opt) {
+            return ctx
+                .scoped_out([b, c, out_h, out_w], x.dtype(), |s, out| {
+                    let bc = b * c;
+                    let x_c = contiguous(s, x)?;
+                    let x_f32 = to_dtype(s, &x_c, DType::F32)?;
+                    let tmp = s.alloc([bc * in_h, out_w], DType::F32)?;
+                    // Resolve VAs strictly AFTER scratch allocations.
+                    let x_view = crate::tensor::TensorView::new(
+                        cuda.resolve_va(&x_f32)?,
+                        DType::F32,
+                        vec![bc * in_h, in_w],
+                    )?;
+                    let wx_view = crate::tensor::TensorView::new(
+                        wx_buf.ptr(),
+                        DType::F32,
+                        vec![out_w, in_w],
+                    )?;
+                    let tmp_view = crate::tensor::TensorView::new(
+                        cuda.resolve_va(&tmp)?,
+                        DType::F32,
+                        vec![bc * in_h, out_w],
+                    )?;
+                    crate::ops::gpu::linear_f32(
+                        cuda.cublas(),
+                        cuda.conv_vae_ops(),
+                        &x_view,
+                        &wx_view,
+                        None,
+                        &tmp_view,
+                        cuda.cublas_workspace(),
+                        cuda.compute_stream(),
+                    )?;
+                    let tmp_t = contiguous(s, &tmp.view([bc, in_h, out_w])?.transpose(1, 2)?)?;
+                    let out_t = s.alloc([bc * out_w, out_h], DType::F32)?;
+                    let tmp_t_view = crate::tensor::TensorView::new(
+                        cuda.resolve_va(&tmp_t)?,
+                        DType::F32,
+                        vec![bc * out_w, in_h],
+                    )?;
+                    let wy_view = crate::tensor::TensorView::new(
+                        wy_buf.ptr(),
+                        DType::F32,
+                        vec![out_h, in_h],
+                    )?;
+                    let out_t_view = crate::tensor::TensorView::new(
+                        cuda.resolve_va(&out_t)?,
+                        DType::F32,
+                        vec![bc * out_w, out_h],
+                    )?;
+                    crate::ops::gpu::linear_f32(
+                        cuda.cublas(),
+                        cuda.conv_vae_ops(),
+                        &tmp_t_view,
+                        &wy_view,
+                        None,
+                        &out_t_view,
+                        cuda.cublas_workspace(),
+                        cuda.compute_stream(),
+                    )?;
+                    let out_f32 =
+                        contiguous(s, &out_t.view([bc, out_w, out_h])?.transpose(1, 2)?)?
+                            .view([b, c, out_h, out_w])?;
+                    let out_cast = to_dtype(s, &out_f32, out.dtype())?;
+                    copy_into(s, &out_cast, out)
+                })
+                .map(|t| t.with_layout(Layout::Nchw));
+        }
+    }
+
+    if ctx.is_capturing() {
+        return Err(Error::Schedule(
+            "nn::interpolate_2d_bicubic cannot execute host fallback inside a CUDA graph capture segment; warm up before capture or wrap in ctx.no_graph(...)"
+                .into(),
+        ));
     }
 
     ctx.scoped_out([b, c, out_h, out_w], x.dtype(), |s, out| {

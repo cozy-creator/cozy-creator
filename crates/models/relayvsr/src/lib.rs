@@ -26,8 +26,9 @@ pub use config::{
     looks_like_wan_vsr_component,
 };
 pub use flash_vsr::{
-    FlashAttention, FlashBlock, FlashCondition, FlashConditionEncoder, FlashHistory,
-    FlashLrEncoder, FlashShared, FlashSwiGlu, FlashVsr, build_flash_rope_table,
+    FlashAttention, FlashBlock, FlashCondition, FlashConditionEncoder, FlashDecodeCache,
+    FlashDecodeKey, FlashHistory, FlashLrEncoder, FlashShared, FlashSwiGlu, FlashVsr,
+    build_flash_rope_table,
 };
 pub use pipeline::{
     AspectRatio, DEFAULT_WINDOW_SIZE, DeterministicNoiseRng, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE,

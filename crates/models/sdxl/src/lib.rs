@@ -102,6 +102,7 @@ use strassen::models::{
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, GroupNorm, LayerNorm, Linear, LinearPrologue,
 };
+use strassen::nn::linear::PreparedInt8Input;
 use strassen::v1::graph::{StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
@@ -444,9 +445,20 @@ impl ResnetBlock2D {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor, emb_silu: &Tensor) -> strassen::Result<Tensor> {
-        let (b, h, w) = (x.dim(0)?, x.dim(2)?, x.dim(3)?);
+        let is_nhwc = x.layout() == Layout::Nhwc;
+        let (b, h, w) = if is_nhwc {
+            (x.dim(0)?, x.dim(1)?, x.dim(2)?)
+        } else {
+            (x.dim(0)?, x.dim(2)?, x.dim(3)?)
+        };
         let out_c = self.conv2.config.out_channels;
-        ctx.scoped_out([b, out_c, h, w], x.dtype(), |s, out| {
+        let out_shape = if is_nhwc {
+            [b, h, w, out_c]
+        } else {
+            [b, out_c, h, w]
+        };
+        let out_layout = if is_nhwc { Layout::Nhwc } else { Layout::Nchw };
+        ctx.scoped_out(out_shape, x.dtype(), |s, out| {
             let mut h1 = self.conv1.forward(s, &self.norm1.forward_silu(s, x)?)?;
             let t = self.time_emb_proj.forward(s, emb_silu)?;
             nn::broadcast_channel_add_in_place(s, &mut h1, &t)?;
@@ -459,7 +471,7 @@ impl ResnetBlock2D {
             }
             nn::copy_into(s, &h2, out)
         })
-        .map(|t| t.with_layout(Layout::Nchw))
+        .map(|t| t.with_layout(out_layout))
     }
 }
 
@@ -538,15 +550,41 @@ impl BasicTransformerBlock {
         text_tokens: usize,
         ip_site: Option<(&IpAdapterAttnSite, &Tensor, usize, f32)>,
     ) -> strassen::Result<()> {
+        self.forward_in_place_inner(
+            ctx,
+            x,
+            prompt_embeds,
+            None,
+            batch,
+            hw,
+            text_tokens,
+            ip_site,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_in_place_inner(
+        &self,
+        ctx: &StepCtx,
+        x: &mut Tensor,
+        prompt_embeds: &Tensor,
+        prompt_prep: Option<&PreparedInt8Input>,
+        batch: usize,
+        hw: usize,
+        text_tokens: usize,
+        ip_site: Option<(&IpAdapterAttnSite, &Tensor, usize, f32)>,
+    ) -> strassen::Result<()> {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
         let c = h * hd;
         let rows = batch * hw;
-        // Self-attention
+        // Self-attention (shared ConvRot-256 INT8 pre-quantization across Q/K/V)
         ctx.scope(|s| {
             let n = self.norm1.forward(s, x)?;
-            let q = self.attn1_q.forward(s, &n)?.view([batch, hw, h, hd])?;
-            let k = self.attn1_k.forward(s, &n)?.view([batch, hw, h, hd])?;
-            let v = self.attn1_v.forward(s, &n)?.view([batch, hw, h, hd])?;
+            let n_prep =
+                Linear::prepare_int8_input(s, &n, &[&self.attn1_q, &self.attn1_k, &self.attn1_v])?;
+            let q = self.attn1_q.forward_prepared(s, &n_prep)?.view([batch, hw, h, hd])?;
+            let k = self.attn1_k.forward_prepared(s, &n_prep)?.view([batch, hw, h, hd])?;
+            let v = self.attn1_v.forward_prepared(s, &n_prep)?.view([batch, hw, h, hd])?;
             let ao = self.attn.forward(s, &q, &k, &v, AttnSpec::new())?.view([rows, c])?;
             let proj = self.attn1_out.forward(s, &ao)?;
             nn::add_in_place(s, x, &proj)
@@ -555,14 +593,40 @@ impl BasicTransformerBlock {
         ctx.scope(|s| {
             let n = self.norm2.forward(s, x)?;
             let q = self.attn2_q.forward(s, &n)?.view([batch, hw, h, hd])?;
-            let k = self.attn2_k.forward(s, prompt_embeds)?.view([batch, text_tokens, h, hd])?;
-            let v = self.attn2_v.forward(s, prompt_embeds)?.view([batch, text_tokens, h, hd])?;
+            let owned_prep;
+            let kv_prep = match prompt_prep {
+                Some(p) => p,
+                None => {
+                    owned_prep = Linear::prepare_int8_input(
+                        s,
+                        prompt_embeds,
+                        &[&self.attn2_k, &self.attn2_v],
+                    )?;
+                    &owned_prep
+                }
+            };
+            let k = self
+                .attn2_k
+                .forward_prepared(s, kv_prep)?
+                .view([batch, text_tokens, h, hd])?;
+            let v = self
+                .attn2_v
+                .forward_prepared(s, kv_prep)?
+                .view([batch, text_tokens, h, hd])?;
             let mut ao = self.attn.forward(s, &q, &k, &v, AttnSpec::new())?.view([rows, c])?;
             if let Some((site, ip_tokens, ip_len, ip_scale)) = ip_site
                 && ip_scale != 0.0
             {
-                let k_ip = site.to_k_ip.forward(s, ip_tokens)?.view([batch, ip_len, h, hd])?;
-                let v_ip = site.to_v_ip.forward(s, ip_tokens)?.view([batch, ip_len, h, hd])?;
+                let ip_prep =
+                    Linear::prepare_int8_input(s, ip_tokens, &[&site.to_k_ip, &site.to_v_ip])?;
+                let k_ip = site
+                    .to_k_ip
+                    .forward_prepared(s, &ip_prep)?
+                    .view([batch, ip_len, h, hd])?;
+                let v_ip = site
+                    .to_v_ip
+                    .forward_prepared(s, &ip_prep)?
+                    .view([batch, ip_len, h, hd])?;
                 let mut ip_ao = self
                     .attn
                     .forward(s, &q, &k_ip, &v_ip, AttnSpec::new())?
@@ -644,7 +708,12 @@ impl Transformer2DModel {
         text_tokens: usize,
         ip: Option<(SdxlStageKind, &[IpAdapterAttnSite], &Tensor, usize, &IpAdapterScale)>,
     ) -> strassen::Result<Tensor> {
-        let (b, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+        let is_nhwc = x.layout() == Layout::Nhwc;
+        let (b, c, h, w) = if is_nhwc {
+            (x.dim(0)?, x.dim(3)?, x.dim(1)?, x.dim(2)?)
+        } else {
+            (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?)
+        };
         let hw = h * w;
         if let Some((_, sites, _, _, _)) = ip
             && sites.len() != self.blocks.len()
@@ -655,9 +724,23 @@ impl Transformer2DModel {
                 self.blocks.len()
             )));
         }
-        ctx.scoped_out([b, c, h, w], x.dtype(), |s, out| {
-            let normed = self.norm.forward(s, x)?.with_layout(Layout::Nchw);
-            let flat = normed.to_layout(s, Layout::Nhwc)?.view([b * hw, c])?;
+        let out_shape = if is_nhwc { [b, h, w, c] } else { [b, c, h, w] };
+        let out_layout = if is_nhwc { Layout::Nhwc } else { Layout::Nchw };
+        ctx.scoped_out(out_shape, x.dtype(), |s, out| {
+            let flat = if is_nhwc {
+                // Zero-copy flatten in NHWC: `[B, H, W, C] -> [B*H*W, C]`.
+                self.norm.forward(s, x)?.view([b * hw, c])?
+            } else {
+                let normed = self.norm.forward(s, x)?.with_layout(Layout::Nchw);
+                normed.to_layout(s, Layout::Nhwc)?.view([b * hw, c])?
+            };
+            // Pre-quantize shared `prompt_embeds` ONCE across all 2–10 blocks' cross-attention K/V.
+            let mut kv_siblings: Vec<&Linear> = Vec::with_capacity(self.blocks.len() * 2);
+            for tb in &self.blocks {
+                kv_siblings.push(&tb.attn2_k);
+                kv_siblings.push(&tb.attn2_v);
+            }
+            let prompt_prep = Linear::prepare_int8_input(s, prompt_embeds, &kv_siblings)?;
             let mut hidden = self.proj_in.forward(s, &flat)?;
             for (blk_idx, tb) in self.blocks.iter().enumerate() {
                 let ip_site = ip.map(|(stage_kind, sites, ip_tokens, ip_len, scale)| {
@@ -669,26 +752,33 @@ impl Transformer2DModel {
                         scale.scale_for(stage_kind, site.site_ordinal),
                     )
                 });
-                tb.forward_in_place_with_ip_adapter(
+                tb.forward_in_place_inner(
                     s,
                     &mut hidden,
                     prompt_embeds,
+                    Some(&prompt_prep),
                     b,
                     hw,
                     text_tokens,
                     ip_site,
                 )?;
             }
-            let mut proj = self
-                .proj_out
-                .forward(s, &hidden)?
-                .view([b, h, w, c])?
-                .with_layout(Layout::Nhwc)
-                .to_layout(s, Layout::Nchw)?;
+            let mut proj = if is_nhwc {
+                self.proj_out
+                    .forward(s, &hidden)?
+                    .view([b, h, w, c])?
+                    .with_layout(Layout::Nhwc)
+            } else {
+                self.proj_out
+                    .forward(s, &hidden)?
+                    .view([b, h, w, c])?
+                    .with_layout(Layout::Nhwc)
+                    .to_layout(s, Layout::Nchw)?
+            };
             nn::add_in_place(s, &mut proj, x)?;
             nn::copy_into(s, &proj, out)
         })
-        .map(|t| t.with_layout(Layout::Nchw))
+        .map(|t| t.with_layout(out_layout))
     }
 }
 
@@ -930,19 +1020,19 @@ impl SdxlStepState {
             .max(c1 * h0 * w0)
             .max(c2 * h1 * w1);
         let skip_shapes = [
-            [batch, c0, h0, w0],
-            [batch, c0, h0, w0],
-            [batch, c0, h0, w0],
-            [batch, c0, h1, w1],
-            [batch, c1, h1, w1],
-            [batch, c1, h1, w1],
-            [batch, c1, h2, w2],
-            [batch, c2, h2, w2],
-            [batch, c2, h2, w2],
+            [batch, h0, w0, c0],
+            [batch, h0, w0, c0],
+            [batch, h0, w0, c0],
+            [batch, h1, w1, c0],
+            [batch, h1, w1, c1],
+            [batch, h1, w1, c1],
+            [batch, h2, w2, c1],
+            [batch, h2, w2, c2],
+            [batch, h2, w2, c2],
         ];
         let mut skips = Vec::with_capacity(9);
         for sh in skip_shapes {
-            skips.push(ctx.alloc_persistent(sh, DType::Bf16)?.with_layout(Layout::Nchw));
+            skips.push(ctx.alloc_persistent(sh, DType::Bf16)?.with_layout(Layout::Nhwc));
         }
         Ok(Self {
             latent_x: ctx
@@ -965,11 +1055,17 @@ impl SdxlStepState {
         })
     }
 
-    fn view_flat(buf: &Tensor, b: usize, c: usize, h: usize, w: usize) -> strassen::Result<Tensor> {
+    fn view_flat_nhwc(
+        buf: &Tensor,
+        b: usize,
+        h: usize,
+        w: usize,
+        c: usize,
+    ) -> strassen::Result<Tensor> {
         Ok(buf
-            .narrow(0, 0, b * c * h * w)?
-            .view([b, c, h, w])?
-            .with_layout(Layout::Nchw))
+            .narrow(0, 0, b * h * w * c)?
+            .view([b, h, w, c])?
+            .with_layout(Layout::Nhwc))
     }
 }
 
@@ -1093,11 +1189,12 @@ impl SdxlUnet {
 
         let c0 = self.config.block_out_channels[0] as usize;
         let out_c = self.config.out_channels as usize;
-        let final_cur = SdxlStepState::view_flat(&state.cur_b, b, c0, h0, w0)?;
+        let final_cur = SdxlStepState::view_flat_nhwc(&state.cur_b, b, h0, w0, c0)?;
         self.pinned.with_pinned(ctx, |p| {
             ctx.scoped_out([b, out_c, h0, w0], DType::Bf16, |s, out| {
-                let noise_out =
+                let noise_nhwc =
                     p.conv_out.forward(s, &p.conv_norm_out.forward_silu(s, &final_cur)?)?;
+                let noise_out = noise_nhwc.to_layout(s, Layout::Nchw)?;
                 nn::copy_into(s, &noise_out, out)
             })
             .map(|t| t.with_layout(Layout::Nchw))
@@ -1243,12 +1340,13 @@ impl SdxlUnet {
 
         let c0 = self.config.block_out_channels[0] as usize;
         let (b, h0, w0) = (state.batch, state.h0, state.w0);
-        // 3. Pinned suffix (`conv_norm_out` + `conv_out` + CFG blend + Euler step).
-        let final_cur = SdxlStepState::view_flat(&state.cur_b, b, c0, h0, w0)?;
+        // 3. Pinned suffix (`conv_norm_out` + `conv_out` + NHWC->NCHW + CFG blend + Euler step).
+        let final_cur = SdxlStepState::view_flat_nhwc(&state.cur_b, b, h0, w0, c0)?;
         self.pinned.with_pinned(ctx, |p| {
             ctx.scope(|s| {
-                let noise_out =
+                let noise_nhwc =
                     p.conv_out.forward(s, &p.conv_norm_out.forward_silu(s, &final_cur)?)?;
+                let noise_out = noise_nhwc.to_layout(s, Layout::Nchw)?;
                 let pred = if b == 2 {
                     let uncond = noise_out.narrow(0, 0, 1)?;
                     let cond = noise_out.narrow(0, 1, 1)?;
@@ -1339,7 +1437,8 @@ impl SdxlUnet {
                 nn::copy_into(s, &emb_s, &mut state.emb_silu)?;
 
                 let conv0 = if let Some(sample_in) = explicit_sample {
-                    p.conv_in.forward(s, sample_in)?
+                    let sample_nhwc = sample_in.to_layout(s, Layout::Nhwc)?;
+                    p.conv_in.forward(s, &sample_nhwc)?
                 } else {
                     let sigma = sigma_for_latent.unwrap_or(0.0);
                     let mut scaled = s.alloc_like(&state.latent_x)?;
@@ -1350,9 +1449,10 @@ impl SdxlUnet {
                     } else {
                         scaled.with_layout(Layout::Nchw)
                     };
-                    p.conv_in.forward(s, &sample_in)?
+                    let sample_nhwc = sample_in.to_layout(s, Layout::Nhwc)?;
+                    p.conv_in.forward(s, &sample_nhwc)?
                 };
-                let mut cur0 = SdxlStepState::view_flat(&state.cur_a, b, c0, h0, w0)?;
+                let mut cur0 = SdxlStepState::view_flat_nhwc(&state.cur_a, b, h0, w0, c0)?;
                 nn::copy_into(s, &conv0, &mut cur0)?;
                 nn::copy_into(s, &conv0, &mut state.skips[0])
             })
@@ -1396,8 +1496,8 @@ impl SdxlUnet {
             } else {
                 (&*cur_b, &mut *cur_a)
             };
-            let src = SdxlStepState::view_flat(src_flat, b, ci, hi, wi)?;
-            let mut dst = SdxlStepState::view_flat(dst_flat, b, co, ho, wo)?;
+            let src = SdxlStepState::view_flat_nhwc(src_flat, b, hi, wi, ci)?;
+            let mut dst = SdxlStepState::view_flat_nhwc(dst_flat, b, ho, wo, co)?;
             let stage_kind = SdxlStageKind::ALL[idx];
             let ip_stage = ip_ctx_info.map(|(mods, ip_tokens, ip_len, scale)| {
                 (stage_kind, mods.stage_sites(idx), ip_tokens, ip_len, scale)
@@ -1435,18 +1535,20 @@ impl SdxlUnet {
                                 .forward_with_ip_adapter(s, &h, prompt_embeds, tt, ip_stage)?;
                         let mut h = blk.res1.forward(s, &h, emb_silu)?;
                         if let Some(res) = residuals {
-                            nn::add_in_place(s, &mut h, &res.mid_block_res_sample)?;
+                            let mid_nhwc = res.mid_block_res_sample.to_layout(s, Layout::Nhwc)?;
+                            nn::add_in_place(s, &mut h, &mid_nhwc)?;
                             for (skip, delta) in
                                 skips.iter_mut().zip(res.down_block_res_samples.iter())
                             {
-                                nn::add_in_place(s, skip, delta)?;
+                                let delta_nhwc = delta.to_layout(s, Layout::Nhwc)?;
+                                nn::add_in_place(s, skip, &delta_nhwc)?;
                             }
                         }
                         h
                     }
                     SdxlStage::CrossUp(blk) => {
-                        let cat = Tensor::cat(s, &[&src, &skips[blk.skip_in]], 1)?
-                            .with_layout(Layout::Nchw);
+                        let cat = Tensor::cat(s, &[&src, &skips[blk.skip_in]], 3)?
+                            .with_layout(Layout::Nhwc);
                         let h = blk.resnet.forward(s, &cat, emb_silu)?;
                         let h =
                             blk.attn
@@ -1461,17 +1563,17 @@ impl SdxlUnet {
                     SdxlStage::Up2(blk) => {
                         let h = blk.res0.forward(
                             s,
-                            &Tensor::cat(s, &[&src, &skips[2]], 1)?.with_layout(Layout::Nchw),
+                            &Tensor::cat(s, &[&src, &skips[2]], 3)?.with_layout(Layout::Nhwc),
                             emb_silu,
                         )?;
                         let h = blk.res1.forward(
                             s,
-                            &Tensor::cat(s, &[&h, &skips[1]], 1)?.with_layout(Layout::Nchw),
+                            &Tensor::cat(s, &[&h, &skips[1]], 3)?.with_layout(Layout::Nhwc),
                             emb_silu,
                         )?;
                         blk.res2.forward(
                             s,
-                            &Tensor::cat(s, &[&h, &skips[0]], 1)?.with_layout(Layout::Nchw),
+                            &Tensor::cat(s, &[&h, &skips[0]], 3)?.with_layout(Layout::Nhwc),
                             emb_silu,
                         )?
                     }
@@ -2267,5 +2369,58 @@ mod tests {
         )
         .unwrap();
         assert!(clip_enc.manifest.weights.iter().all(|w| w.lane == QuantLane::Bf16));
+    }
+
+    #[test]
+    fn resnet_and_transformer2d_nhwc_match_nchw_bit_for_bit() {
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 1234);
+        let resnet = ResnetBlock2D::load(&loader.pp("res"), 8, 16, 16, 4).unwrap();
+        let trans = Transformer2DModel::load(&loader.pp("attn"), 16, 16, 2, 4, 8).unwrap();
+
+        let ctx = StepCtx::new(4 * 1024 * 1024);
+        ctx.begin_step();
+
+        let x_data = deterministic_f32_vec(7, 2 * 8 * 4 * 4, 0.3);
+        let emb_data = deterministic_f32_vec(8, 2 * 16, 0.3);
+        let prompt_data = deterministic_f32_vec(9, 2 * 5 * 16, 0.3);
+
+        let x_nchw = ctx
+            .from_host_f32(&x_data, [2, 8, 4, 4])
+            .unwrap()
+            .with_layout(Layout::Nchw);
+        let x_nhwc = x_nchw.to_layout(&ctx, Layout::Nhwc).unwrap();
+        let emb = ctx.from_host_f32(&emb_data, [2, 16]).unwrap();
+        let prompt = ctx.from_host_f32(&prompt_data, [2 * 5, 16]).unwrap();
+
+        let r_nchw = resnet.forward(&ctx, &x_nchw, &emb).unwrap();
+        let r_nhwc = resnet.forward(&ctx, &x_nhwc, &emb).unwrap();
+        assert_eq!(r_nchw.layout(), Layout::Nchw);
+        assert_eq!(r_nhwc.layout(), Layout::Nhwc);
+        let r_nhwc_back = r_nhwc.to_layout(&ctx, Layout::Nchw).unwrap();
+        let a = ctx.to_host_f32(&r_nchw).unwrap();
+        let b = ctx.to_host_f32(&r_nhwc_back).unwrap();
+        let max_res_diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_res_diff < 1e-5, "ResnetBlock2D NCHW vs NHWC diff={max_res_diff}");
+
+        let t_nchw = trans.forward(&ctx, &r_nchw, &prompt, 5).unwrap();
+        let t_nhwc = trans.forward(&ctx, &r_nhwc, &prompt, 5).unwrap();
+        assert_eq!(t_nchw.layout(), Layout::Nchw);
+        assert_eq!(t_nhwc.layout(), Layout::Nhwc);
+        let t_nhwc_back = t_nhwc.to_layout(&ctx, Layout::Nchw).unwrap();
+        let ta = ctx.to_host_f32(&t_nchw).unwrap();
+        let tb = ctx.to_host_f32(&t_nhwc_back).unwrap();
+        let max_tr_diff = ta
+            .iter()
+            .zip(tb.iter())
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_tr_diff < 1e-5,
+            "Transformer2DModel NCHW vs NHWC diff={max_tr_diff}"
+        );
     }
 }

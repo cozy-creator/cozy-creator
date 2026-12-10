@@ -15,6 +15,8 @@
 //! both functions run cleanly on CPU and CUDA (`BF16` and `F32`) with bounded scratch via
 //! `StepCtx::scoped_out` and `StepCtx::scope`.
 
+use std::collections::BTreeMap;
+
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn::{self, AttnSpec, Attention, UlyssesMode};
 use strassen::v1::tensor::{DType, Layout, Tensor};
@@ -63,16 +65,9 @@ pub(crate) fn add_broadcast_token_bias(
     ctx.scoped_out(x.dim_vec(), x.dtype(), |s, out| {
         let bias_cast = nn::to_dtype(s, bias, x.dtype())?;
         let bias_2d = nn::contiguous(s, &bias_cast)?.view([1, dim])?;
-        let zero_host = vec![0.0f32; dim];
-        let zero_2d = match x.dtype() {
-            DType::Bf16 => s.from_host_f32_as_bf16(&zero_host, [1, dim])?,
-            DType::F32 => s.from_host_f32(&zero_host, [1, dim])?,
-            dt => {
-                return Err(Error::Unsupported(format!(
-                    "add_broadcast_token_bias supports F32/BF16, got {dt}"
-                )));
-            }
-        };
+        let mut zero_2d = s.alloc([1, dim], x.dtype())?;
+        nn::copy_into(s, &bias_2d, &mut zero_2d)?;
+        nn::scale_in_place(s, &mut zero_2d, 0.0)?;
         let modulated = nn::affine_modulate(s, x, &bias_2d, &zero_2d)?;
         nn::copy_into(s, &modulated, out)
     })
@@ -267,60 +262,94 @@ pub fn window_attention(
         let q_5d = q_c.view([batch, height, width, heads, head_dim])?;
         let k_6d = k_c.view([batch, frames, height, width, heads, head_dim])?;
         let v_6d = v_c.view([batch, frames, height, width, heads, head_dim])?;
-        let out_5d = out.view([batch, height, width, heads, head_dim])?;
+        let out_3d = out.view([batch, height, width * heads * head_dim])?;
+        let hd_all = heads * head_dim;
 
-        for yg in &y_groups {
-            let k_y = k_6d.narrow(2, yg.k_start, yg.k_len)?;
-            let v_y = v_6d.narrow(2, yg.k_start, yg.k_len)?;
-            let q_y = q_5d.narrow(1, yg.q_start, yg.q_len)?;
+        // Bucket all `(yg, xg)` tile pairs by exact `(q_tokens, k_box_tokens)` so every uniform
+        // tile group executes in ONE saturated batched `Attention::forward` launch (`batch = T * B`)
+        // with 100% mathematical exactness and zero per-row `nn::cat` copies.
+        let mut buckets: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+        for (yi, yg) in y_groups.iter().enumerate() {
+            for (xi, xg) in x_groups.iter().enumerate() {
+                let q_tokens = yg
+                    .q_len
+                    .checked_mul(xg.q_len)
+                    .ok_or_else(|| Error::Config("window_attention q tile overflow".into()))?;
+                let k_box_tokens = frames
+                    .checked_mul(yg.k_len)
+                    .and_then(|n| n.checked_mul(xg.k_len))
+                    .ok_or_else(|| {
+                        Error::Config("window_attention key window token count overflow".into())
+                    })?;
+                buckets
+                    .entry((q_tokens, k_box_tokens))
+                    .or_default()
+                    .push((yi, xi));
+            }
+        }
 
-            s.scope(|row_scope| {
-                let mut x_outputs: Vec<Tensor> = Vec::with_capacity(x_groups.len());
-                for xg in &x_groups {
-                    let q_tokens = yg
-                        .q_len
-                        .checked_mul(xg.q_len)
-                        .ok_or_else(|| Error::Config("window_attention q tile overflow".into()))?;
-                    let k_box_tokens = frames
-                        .checked_mul(yg.k_len)
-                        .and_then(|n| n.checked_mul(xg.k_len))
-                        .ok_or_else(|| {
-                            Error::Config("window_attention key window token count overflow".into())
-                        })?;
-                    let y_tile = row_scope.scoped_out(
-                        [batch, yg.q_len, xg.q_len, heads, head_dim],
-                        q.dtype(),
-                        |tile_scope, tile_out| {
-                            let q_box = nn::contiguous(tile_scope, &q_y.narrow(2, xg.q_start, xg.q_len)?)?
-                                .view([batch, q_tokens, heads, head_dim])?;
-                            let k_box = nn::contiguous(tile_scope, &k_y.narrow(3, xg.k_start, xg.k_len)?)?
-                                .view([batch, k_box_tokens, heads, head_dim])?;
-                            let v_box = nn::contiguous(tile_scope, &v_y.narrow(3, xg.k_start, xg.k_len)?)?
-                                .view([batch, k_box_tokens, heads, head_dim])?;
-                            let y_flat = attn.forward(
-                                tile_scope,
-                                &q_box,
-                                &k_box,
-                                &v_box,
-                                AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-                            )?;
-                            let y_5d = y_flat.view([batch, yg.q_len, xg.q_len, heads, head_dim])?;
-                            nn::copy_into(tile_scope, &y_5d, tile_out)
-                        },
-                    )?;
-                    x_outputs.push(y_tile);
+        for ((q_tokens, k_box_tokens), tile_coords) in buckets {
+            let num_tiles = tile_coords.len();
+            let total_batch = num_tiles
+                .checked_mul(batch)
+                .ok_or_else(|| Error::Config("window_attention batched tile count overflow".into()))?;
+            s.scope(|bs| {
+                let q_batch = bs.alloc([total_batch, q_tokens, heads, head_dim], q.dtype())?;
+                let k_batch = bs.alloc([total_batch, k_box_tokens, heads, head_dim], q.dtype())?;
+                let v_batch = bs.alloc([total_batch, k_box_tokens, heads, head_dim], q.dtype())?;
+
+                for (t_idx, &(yi, xi)) in tile_coords.iter().enumerate() {
+                    let yg = &y_groups[yi];
+                    let xg = &x_groups[xi];
+                    bs.scope(|ts| {
+                        let q_tile = q_5d
+                            .narrow(1, yg.q_start, yg.q_len)?
+                            .narrow(2, xg.q_start, xg.q_len)?;
+                        let k_tile = k_6d
+                            .narrow(2, yg.k_start, yg.k_len)?
+                            .narrow(3, xg.k_start, xg.k_len)?;
+                        let v_tile = v_6d
+                            .narrow(2, yg.k_start, yg.k_len)?
+                            .narrow(3, xg.k_start, xg.k_len)?;
+                        let q_flat = nn::contiguous(ts, &q_tile)?
+                            .view([batch, q_tokens, heads, head_dim])?;
+                        let k_flat = nn::contiguous(ts, &k_tile)?
+                            .view([batch, k_box_tokens, heads, head_dim])?;
+                        let v_flat = nn::contiguous(ts, &v_tile)?
+                            .view([batch, k_box_tokens, heads, head_dim])?;
+                        let mut q_dst = q_batch.narrow(0, t_idx * batch, batch)?;
+                        let mut k_dst = k_batch.narrow(0, t_idx * batch, batch)?;
+                        let mut v_dst = v_batch.narrow(0, t_idx * batch, batch)?;
+                        nn::copy_into(ts, &q_flat, &mut q_dst)?;
+                        nn::copy_into(ts, &k_flat, &mut k_dst)?;
+                        nn::copy_into(ts, &v_flat, &mut v_dst)
+                    })?;
                 }
 
-                let row_band = if x_outputs.len() == 1 {
-                    x_outputs.pop().expect("single x_group")
-                } else {
-                    let refs: Vec<&Tensor> = x_outputs.iter().collect();
-                    nn::cat(row_scope, &refs, 2)?
-                };
-                for b in 0..batch {
-                    let src_b = row_band.narrow(0, b, 1)?;
-                    let mut dst_b = out_5d.narrow(0, b, 1)?.narrow(1, yg.q_start, yg.q_len)?;
-                    nn::copy_into(row_scope, &src_b, &mut dst_b)?;
+                let y_batch = attn.forward(
+                    bs,
+                    &q_batch,
+                    &k_batch,
+                    &v_batch,
+                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                )?;
+
+                for (t_idx, &(yi, xi)) in tile_coords.iter().enumerate() {
+                    let yg = &y_groups[yi];
+                    let xg = &x_groups[xi];
+                    let col_off = xg.q_start * hd_all;
+                    let col_len = xg.q_len * hd_all;
+                    for b in 0..batch {
+                        let y_src = y_batch
+                            .narrow(0, t_idx * batch + b, 1)?
+                            .view([yg.q_len, col_len])?;
+                        let mut y_dst = out_3d
+                            .narrow(0, b, 1)?
+                            .view([height, width * hd_all])?
+                            .narrow(0, yg.q_start, yg.q_len)?
+                            .narrow(1, col_off, col_len)?;
+                        nn::copy_into(bs, &y_src, &mut y_dst)?;
+                    }
                 }
                 Ok(())
             })?;
@@ -430,19 +459,6 @@ pub(crate) fn coalesce_truncated_axis_groups(
     groups
 }
 
-/// Expand grouped-query K/V heads `[B, S, hk, D]` -> `[B, S, hq, D]` using pure
-/// `strassen::v1::nn` device ops so CPU and CUDA execute identical unmasked MHA SDPA.
-fn expand_gqa_kv(ctx: &StepCtx, kv: &Tensor, hq: usize, hk: usize) -> Result<Tensor> {
-    if hq == hk {
-        return Ok(kv.clone());
-    }
-    let group = hq / hk;
-    let (b, seq, d) = (kv.dim(0)?, kv.dim(1)?, kv.dim(3)?);
-    let kv_5d = nn::contiguous(ctx, kv)?.view([b, seq, hk, 1, d])?;
-    let reps: Vec<&Tensor> = vec![&kv_5d; group];
-    nn::cat(ctx, &reps, 3)?.view([b, seq, hq, d])
-}
-
 /// Exact half-open truncated 2D grouped-query local attention (`FlashVSR`).
 ///
 /// - `q`: `[B, height * width, hq, head_dim]`
@@ -535,34 +551,18 @@ pub fn local_attention(
         )));
     }
 
-    let attn = Attention::new(hq, head_dim);
+    let attn = Attention::gqa(hq, hk, head_dim)?;
     let runs = coalesce_plane_runs(windows);
 
-    // Fast path: every query sees the full spatial extent of every plane.
+    // Fast path: every query sees the full spatial extent of every plane (native GQA SDPA).
     if runs.iter().all(|r| r.wh / 2 >= height && r.ww / 2 >= width) {
-        if hq == hk {
-            return attn.forward(
-                ctx,
-                q,
-                k,
-                v,
-                AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-            );
-        }
-        return ctx
-            .scoped_out([batch, hw, hq, head_dim], q.dtype(), |s, out| {
-                let k_exp = expand_gqa_kv(s, k, hq, hk)?;
-                let v_exp = expand_gqa_kv(s, v, hq, hk)?;
-                attn.forward_into(
-                    s,
-                    q,
-                    &k_exp,
-                    &v_exp,
-                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-                    out,
-                )
-            })
-            .map(|t| t.with_layout(Layout::Bshd));
+        return attn.forward(
+            ctx,
+            q,
+            k,
+            v,
+            AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+        );
     }
 
     let run_wh: Vec<usize> = runs.iter().map(|r| r.wh).collect();
@@ -576,14 +576,15 @@ pub fn local_attention(
 
     ctx.scoped_out([batch, hw, hq, head_dim], q.dtype(), |s, out| {
         let q_c = nn::contiguous(s, q)?;
-        // Hoist GQA K/V head expansion ONCE outside the spatial loop (eliminates 2 * tiles
-        // redundant `cat` + `contiguous` launches per layer!).
-        let k_c = expand_gqa_kv(s, &nn::contiguous(s, k)?, hq, hk)?;
-        let v_c = expand_gqa_kv(s, &nn::contiguous(s, v)?, hq, hk)?;
+        // Keep compact native GQA K/V (`hk` heads, e.g. 2 instead of 8 — 4x less gather traffic
+        // and native cuDNN 9 GQA SDPA inside `Attention::gqa`).
+        let k_c = nn::contiguous(s, k)?;
+        let v_c = nn::contiguous(s, v)?;
         let q_5d = q_c.view([batch, height, width, hq, head_dim])?;
-        let k_6d = k_c.view([batch, planes, height, width, hq, head_dim])?;
-        let v_6d = v_c.view([batch, planes, height, width, hq, head_dim])?;
-        let out_5d = out.view([batch, height, width, hq, head_dim])?;
+        let k_6d = k_c.view([batch, planes, height, width, hk, head_dim])?;
+        let v_6d = v_c.view([batch, planes, height, width, hk, head_dim])?;
+        let out_3d = out.view([batch, height, width * hq * head_dim])?;
+        let hd_all = hq * head_dim;
 
         // Pre-narrow per-run plane slices (zero-copy).
         let run_kv: Vec<(Tensor, Tensor)> = runs
@@ -596,92 +597,123 @@ pub fn local_attention(
             })
             .collect::<Result<Vec<_>>>()?;
 
-        for yg in &y_groups {
-            let q_y = q_5d.narrow(1, yg.q_start, yg.q_len)?;
-            let run_kv_y: Vec<(Tensor, Tensor)> = run_kv
-                .iter()
-                .zip(yg.run_ranges.iter())
-                .map(|((kr, vr), &(y_start, y_len))| {
-                    Ok((kr.narrow(2, y_start, y_len)?, vr.narrow(2, y_start, y_len)?))
-                })
-                .collect::<Result<Vec<_>>>()?;
+        // Bucket all `(yg, xg)` tiles by `(q_tokens, total_k_tokens)` so uniform tiles execute in
+        // a single batched `Attention::gqa` call (`batch = T * B`) instead of 135+ tiny launches.
+        let mut buckets: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+        for (yi, yg) in y_groups.iter().enumerate() {
+            for (xi, xg) in x_groups.iter().enumerate() {
+                let q_tokens = yg
+                    .q_len
+                    .checked_mul(xg.q_len)
+                    .ok_or_else(|| Error::Config("local_attention q tile overflow".into()))?;
+                let mut total_k = 0usize;
+                for (run_idx, r) in runs.iter().enumerate() {
+                    let (_, y_len) = yg.run_ranges[run_idx];
+                    let (_, x_len) = xg.run_ranges[run_idx];
+                    let run_tokens = r
+                        .plane_count
+                        .checked_mul(y_len)
+                        .and_then(|n| n.checked_mul(x_len))
+                        .ok_or_else(|| Error::Config("local_attention key tile overflow".into()))?;
+                    total_k = total_k
+                        .checked_add(run_tokens)
+                        .ok_or_else(|| Error::Config("local_attention key tile sum overflow".into()))?;
+                }
+                buckets
+                    .entry((q_tokens, total_k))
+                    .or_default()
+                    .push((yi, xi));
+            }
+        }
 
-            s.scope(|row_scope| {
-                let mut x_outputs: Vec<Tensor> = Vec::with_capacity(x_groups.len());
-                for xg in &x_groups {
-                    let q_tokens = yg
-                        .q_len
-                        .checked_mul(xg.q_len)
-                        .ok_or_else(|| Error::Config("local_attention q tile overflow".into()))?;
-                    let y_tile = row_scope.scoped_out(
-                        [batch, yg.q_len, xg.q_len, hq, head_dim],
-                        q.dtype(),
-                        |tile_scope, tile_out| {
-                            let q_box = nn::contiguous(
-                                tile_scope,
-                                &q_y.narrow(2, xg.q_start, xg.q_len)?,
-                            )?
+        for ((q_tokens, total_k), tile_coords) in buckets {
+            let num_tiles = tile_coords.len();
+            let total_batch = num_tiles
+                .checked_mul(batch)
+                .ok_or_else(|| Error::Config("local_attention batched tile count overflow".into()))?;
+            s.scope(|bs| {
+                let q_batch = bs.alloc([total_batch, q_tokens, hq, head_dim], q.dtype())?;
+                let k_batch = bs.alloc([total_batch, total_k, hk, head_dim], q.dtype())?;
+                let v_batch = bs.alloc([total_batch, total_k, hk, head_dim], q.dtype())?;
+
+                for (t_idx, &(yi, xi)) in tile_coords.iter().enumerate() {
+                    let yg = &y_groups[yi];
+                    let xg = &x_groups[xi];
+                    bs.scope(|ts| {
+                        let q_tile = q_5d
+                            .narrow(1, yg.q_start, yg.q_len)?
+                            .narrow(2, xg.q_start, xg.q_len)?;
+                        let q_flat = nn::contiguous(ts, &q_tile)?
                             .view([batch, q_tokens, hq, head_dim])?;
+                        let mut q_dst = q_batch.narrow(0, t_idx * batch, batch)?;
+                        nn::copy_into(ts, &q_flat, &mut q_dst)?;
 
-                            let mut k_parts: Vec<Tensor> = Vec::with_capacity(runs.len());
-                            let mut v_parts: Vec<Tensor> = Vec::with_capacity(runs.len());
-                            for (run_idx, r) in runs.iter().enumerate() {
-                                let (_, y_len) = yg.run_ranges[run_idx];
-                                let (x_start, x_len) = xg.run_ranges[run_idx];
-                                let run_tokens = r
-                                    .plane_count
-                                    .checked_mul(y_len)
-                                    .and_then(|n| n.checked_mul(x_len))
-                                    .ok_or_else(|| {
-                                        Error::Config("local_attention key tile overflow".into())
-                                    })?;
-                                let (ref ky, ref vy) = run_kv_y[run_idx];
-                                let kb = nn::contiguous(tile_scope, &ky.narrow(3, x_start, x_len)?)?
-                                    .view([batch, run_tokens, hq, head_dim])?;
-                                let vb = nn::contiguous(tile_scope, &vy.narrow(3, x_start, x_len)?)?
-                                    .view([batch, run_tokens, hq, head_dim])?;
-                                k_parts.push(kb);
-                                v_parts.push(vb);
-                            }
+                        let mut k_offset = 0usize;
+                        for (run_idx, r) in runs.iter().enumerate() {
+                            let (y_start, y_len) = yg.run_ranges[run_idx];
+                            let (x_start, x_len) = xg.run_ranges[run_idx];
+                            let run_tokens = r.plane_count * y_len * x_len;
+                            let (ref kr, ref vr) = run_kv[run_idx];
+                            let kb = nn::contiguous(
+                                ts,
+                                &kr.narrow(2, y_start, y_len)?.narrow(3, x_start, x_len)?,
+                            )?
+                            .view([batch, run_tokens, hk, head_dim])?;
+                            let vb = nn::contiguous(
+                                ts,
+                                &vr.narrow(2, y_start, y_len)?.narrow(3, x_start, x_len)?,
+                            )?
+                            .view([batch, run_tokens, hk, head_dim])?;
 
-                            let (k_box, v_box) = if k_parts.len() == 1 {
-                                (
-                                    k_parts.pop().expect("single run k"),
-                                    v_parts.pop().expect("single run v"),
-                                )
+                            if runs.len() == 1 {
+                                let mut k_dst = k_batch.narrow(0, t_idx * batch, batch)?;
+                                let mut v_dst = v_batch.narrow(0, t_idx * batch, batch)?;
+                                nn::copy_into(ts, &kb, &mut k_dst)?;
+                                nn::copy_into(ts, &vb, &mut v_dst)?;
                             } else {
-                                let k_refs: Vec<&Tensor> = k_parts.iter().collect();
-                                let v_refs: Vec<&Tensor> = v_parts.iter().collect();
-                                (
-                                    nn::cat(tile_scope, &k_refs, 1)?,
-                                    nn::cat(tile_scope, &v_refs, 1)?,
-                                )
-                            };
-
-                            let y_flat = attn.forward(
-                                tile_scope,
-                                &q_box,
-                                &k_box,
-                                &v_box,
-                                AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-                            )?;
-                            let y_5d = y_flat.view([batch, yg.q_len, xg.q_len, hq, head_dim])?;
-                            nn::copy_into(tile_scope, &y_5d, tile_out)
-                        },
-                    )?;
-                    x_outputs.push(y_tile);
+                                for b in 0..batch {
+                                    let kb_b = kb.narrow(0, b, 1)?;
+                                    let vb_b = vb.narrow(0, b, 1)?;
+                                    let mut k_dst = k_batch
+                                        .narrow(0, t_idx * batch + b, 1)?
+                                        .narrow(1, k_offset, run_tokens)?;
+                                    let mut v_dst = v_batch
+                                        .narrow(0, t_idx * batch + b, 1)?
+                                        .narrow(1, k_offset, run_tokens)?;
+                                    nn::copy_into(ts, &kb_b, &mut k_dst)?;
+                                    nn::copy_into(ts, &vb_b, &mut v_dst)?;
+                                }
+                            }
+                            k_offset += run_tokens;
+                        }
+                        Ok(())
+                    })?;
                 }
 
-                let row_band = if x_outputs.len() == 1 {
-                    x_outputs.pop().expect("single x_group")
-                } else {
-                    let refs: Vec<&Tensor> = x_outputs.iter().collect();
-                    nn::cat(row_scope, &refs, 2)?
-                };
-                for b in 0..batch {
-                    let src_b = row_band.narrow(0, b, 1)?;
-                    let mut dst_b = out_5d.narrow(0, b, 1)?.narrow(1, yg.q_start, yg.q_len)?;
-                    nn::copy_into(row_scope, &src_b, &mut dst_b)?;
+                let y_batch = attn.forward(
+                    bs,
+                    &q_batch,
+                    &k_batch,
+                    &v_batch,
+                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                )?;
+
+                for (t_idx, &(yi, xi)) in tile_coords.iter().enumerate() {
+                    let yg = &y_groups[yi];
+                    let xg = &x_groups[xi];
+                    let col_off = xg.q_start * hd_all;
+                    let col_len = xg.q_len * hd_all;
+                    for b in 0..batch {
+                        let y_src = y_batch
+                            .narrow(0, t_idx * batch + b, 1)?
+                            .view([yg.q_len, col_len])?;
+                        let mut y_dst = out_3d
+                            .narrow(0, b, 1)?
+                            .view([height, width * hd_all])?
+                            .narrow(0, yg.q_start, yg.q_len)?
+                            .narrow(1, col_off, col_len)?;
+                        nn::copy_into(bs, &y_src, &mut y_dst)?;
+                    }
                 }
                 Ok(())
             })?;

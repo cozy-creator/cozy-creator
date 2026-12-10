@@ -21,7 +21,7 @@ use strassen::{Error, Result};
 
 use crate::attention::{persist_tensor, upload_f32_in_dtype};
 use crate::config::{FRAME_STRIDE, RelayVsrConfig};
-use crate::flash_vsr::{FlashCondition, FlashHistory, FlashVsr};
+use crate::flash_vsr::{FlashCondition, FlashDecodeCache, FlashVsr};
 use crate::wan_vsr::{KvRingCache, WanVsr};
 
 /// Minimum allowed streaming window size (`window_size >= 2`).
@@ -642,6 +642,7 @@ impl RelayVsrPipeline {
 
         let mut rng = DeterministicNoiseRng::new(options.seed);
         let mut ring = self.wan.new_ring()?;
+        let mut decode_cache = FlashDecodeCache::new(ctx.engine().is_cuda());
         let mut keyframes_generated = 0usize;
 
         ctx.check_cancelled()?;
@@ -671,6 +672,7 @@ impl RelayVsrPipeline {
                     &start_cond,
                     &end_cond,
                     is_first_window,
+                    &mut decode_cache,
                     &mut emit,
                 )?;
                 is_first_window = false;
@@ -694,6 +696,7 @@ impl RelayVsrPipeline {
                 &start_cond,
                 &end_cond,
                 is_first_window,
+                &mut decode_cache,
                 &mut emit,
             )?;
         }
@@ -710,12 +713,14 @@ impl RelayVsrPipeline {
         start_cond: &FlashCondition,
         end_cond: &FlashCondition,
         is_first_window: bool,
+        decode_cache: &mut FlashDecodeCache,
         emit: &mut EmitFn,
     ) -> Result<()>
     where
         EmitFn: FnMut(&StepCtx, &Tensor) -> Result<()>,
     {
-        let mut history = FlashHistory::empty();
+        let mut hist_frames = 0usize;
+        let mut prev_key = None;
         let total_in_window = 1 + pending.len();
         for offset in 0..total_in_window {
             ctx.check_cancelled()?;
@@ -724,14 +729,23 @@ impl RelayVsrPipeline {
             } else {
                 &pending[offset - 1]
             };
-            let next_history = ctx.scope_mut(|s| {
-                let (up, hist) = self.flash.decode(s, frame, start_cond, end_cond, &history)?;
+            let (next_hist, next_key) = ctx.scope_mut(|s| {
+                let (up, nh, key) = self.flash.decode_cached(
+                    s,
+                    frame,
+                    start_cond,
+                    end_cond,
+                    hist_frames,
+                    prev_key,
+                    decode_cache,
+                )?;
                 if !(offset == 0 && !is_first_window) {
                     emit(s, &up)?;
                 }
-                Ok(hist)
+                Ok((nh, key))
             })?;
-            history = next_history;
+            hist_frames = next_hist;
+            prev_key = Some(next_key);
         }
         Ok(())
     }
