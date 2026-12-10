@@ -19,7 +19,7 @@ use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, T
 use strassen::models::ModelFamily;
 use strassen::nn::{
     AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, add_in_place, cat,
-    copy_into, euler_step_in_place, gate_residual_in_place, silu,
+    copy_into, euler_step_in_place, gate_residual_in_place, silu, to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::v1::graph::{StepGraph, geometry_hash};
@@ -28,7 +28,7 @@ use strassen::v1::weights::{PhasedWeight, PinnedModule, StreamedBlocks, WeightLo
 use strassen_components::fixture::{bf16_bytes_to_f32, convert_bytes_to_bf16};
 pub use strassen_components::fixture::deterministic_bf16_vec;
 
-use crate::pdd::{AdalnPrunedHostTables, H3_PDD8_HEAD_ROW_CHUNK, PddOutputHeads};
+use crate::pdd::{AdalnPrunedHostTables, PddOutputHeads};
 use crate::ref2va::{ClipRows, Ref2VaPackedPlan, StepTimestepPlan, f32_slice_to_bf16_bytes};
 use crate::{
     H3_AUDIO_TAG, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_KEYFRAME_NOISE_AUG, H3_TEXT_TAG,
@@ -627,7 +627,10 @@ impl MinimaxH3Block {
             })?;
 
             // Phase 3 (`ffn`): chunked norm2 + SwiGLU (value-first `[up | gate]`, gate_first=false) + residual.
-            s.chunked(s_r, eff_chunk, |cs, range| {
+            // Cap FFN chunking at `8192` tokens (matching `MinimaxH3Model::estimate_activation_bytes_chunked`)
+            // so `ff_in` (`[chunk, 2*ffn_dim]`) never spikes 4-8 GiB of transient VRAM on long sequences!
+            let ffn_chunk = eff_chunk.min(8192);
+            s.chunked(s_r, ffn_chunk, |cs, range| {
                 let n2 = norm_adaln_chunk(
                     cs,
                     packed_hidden,
@@ -830,6 +833,7 @@ impl MinimaxH3Weights {
 /// End-to-end MiniMax-H3 joint Audio+Video pipeline on `strassen::v1` (supports unchunked,
 /// tight-VRAM chunked via `StepCtx::chunked()`, and 1x-8x Ulysses SP via `ProcessGroup`).
 pub struct MinimaxH3Pipeline {
+    cached_ctx: Option<StepCtx>,
     engine: Arc<Engine>,
     weights: MinimaxH3Weights,
     dist: Option<Arc<ProcessGroup>>,
@@ -846,6 +850,7 @@ impl MinimaxH3Pipeline {
     pub fn new(engine: Arc<Engine>, weights: MinimaxH3Weights, use_graphs: bool) -> Self {
         let variant_label = MinimaxH3Model::new(weights.config.clone()).variant_name();
         Self {
+            cached_ctx: None,
             engine,
             weights,
             dist: None,
@@ -857,6 +862,11 @@ impl MinimaxH3Pipeline {
             chunk_tokens: None,
             scratch_bytes: 128 * 1024 * 1024,
         }
+    }
+
+    /// Release any cached ephemeral `StepCtx` scratch slab (e.g. when offloading to host RAM).
+    pub fn clear_cached_ctx(&mut self) {
+        self.cached_ctx = None;
     }
 
     pub fn synthetic(
@@ -885,6 +895,7 @@ impl MinimaxH3Pipeline {
 
     /// Replace or clear the active runtime [`LoraSet`] on this pipeline.
     pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
+        self.cached_ctx = None;
         self.loras = loras;
     }
 
@@ -952,16 +963,18 @@ impl MinimaxH3Pipeline {
         let te_dim = cfg.time_embed_dim as usize;
         let rotary_dim = cfg.rotary_dim();
 
-        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?
-            .with_quant_policy(quant_policy)
-            .with_attn_policy(attn_policy)
-            .with_cancel(cb.cancel_token());
+        let mut ctx = match self.cached_ctx.take() {
+            Some(c) => c,
+            None => StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?,
+        }
+        .with_quant_policy(quant_policy)
+        .with_attn_policy(attn_policy)
+        .with_loras(self.loras.clone().unwrap_or_else(LoraSet::empty_arc))
+        .with_cancel(cb.cancel_token());
         if let Some(ref pg) = self.dist {
             ctx = ctx.with_dist(Arc::clone(pg));
         }
-        if let Some(ref loras) = self.loras {
-            ctx = ctx.with_loras(Arc::clone(loras));
-        }
+        ctx.begin_step();
 
         let world_size = ctx.world_size();
         let rank = ctx.rank();
@@ -1361,16 +1374,33 @@ impl MinimaxH3Pipeline {
             )));
         }
 
-        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?
-            .with_quant_policy(quant_policy)
-            .with_attn_policy(attn_policy)
-            .with_cancel(cb.cancel_token());
+        // Pre-upload PDD-8 Turbo FP32 output heads onto CUDA once so Steps 0..N execute via
+        // `cuBLASLt` `CUBLAS_COMPUTE_32F` (`~1.5 ms/step`) instead of 1-core CPU f32 FMAs!
+        if self.engine.is_cuda()
+            && let Some(ref heads) = self.pdd8_heads
+        {
+            heads
+                .video
+                .preupload_on_engine(Arc::clone(&self.engine))
+                .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+            heads
+                .audio
+                .preupload_on_engine(Arc::clone(&self.engine))
+                .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+        }
+
+        let mut ctx = match self.cached_ctx.take() {
+            Some(c) => c,
+            None => StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?,
+        }
+        .with_quant_policy(quant_policy)
+        .with_attn_policy(attn_policy)
+        .with_loras(self.loras.clone().unwrap_or_else(LoraSet::empty_arc))
+        .with_cancel(cb.cancel_token());
         if let Some(ref pg) = self.dist {
             ctx = ctx.with_dist(Arc::clone(pg));
         }
-        if let Some(ref loras) = self.loras {
-            ctx = ctx.with_loras(Arc::clone(loras));
-        }
+        ctx.begin_step();
 
         let world_size = ctx.world_size();
         let rank = ctx.rank();
@@ -1578,21 +1608,26 @@ impl MinimaxH3Pipeline {
                 stage.s_start,
                 stage.s_len,
             );
+            // Keep fixed 4-slot AdaLN/timestep tensor shapes across all steps (`temb_silu [4, te_dim]`
+            // and `adaln_row [12, 6, h]`) so CUDA Graph geometry only varies if segment boundaries
+            // actually shift, enabling StepGraph replay cleanly across Steps 1..N!
+            const FIXED_TIMESTEP_SLOTS: usize = 4;
             let gh = ref2va_step_geometry_hash(
                 plan.total_tokens(),
                 stage.s_len,
                 h,
                 stage.eff_chunk,
                 world_size,
-                num_slots,
+                FIXED_TIMESTEP_SLOTS,
                 &segments,
             );
 
-            let mut temb_silu = temb_silu_backing.narrow(0, 0, num_slots)?;
-            let mut norm_out_mod = norm_out_mod_backing.narrow(0, 0, num_slots)?;
+            let mut temb_silu = temb_silu_backing.clone();
+            let mut norm_out_mod = norm_out_mod_backing.clone();
 
-            // 1-2. Timestep MLP (`silu(time_embedder(t))` over sorted unique timesteps) +
-            //      pack text, locked cond video/audio, and live target video/audio into `packed_hidden`.
+            // 1-2. Timestep MLP (`silu(time_embedder(t))` over sorted unique timesteps, padded to
+            //      4 fixed slots) + pack text, locked cond video/audio, and live target video/audio
+            //      into `packed_hidden`.
             {
                 #[cfg(feature = "cuda")]
                 let _pin = self.weights.pinned.acquire_pin(&ctx)?;
@@ -1601,13 +1636,18 @@ impl MinimaxH3Pipeline {
                     &self.weights.pinned.time_linear_1,
                     &self.weights.pinned.time_linear_2,
                 ) {
-                    let mut sin_bf16 = Vec::with_capacity(num_slots * f_dim * 2);
-                    for &tv in &step_plan.unique_timesteps {
+                    let mut sin_bf16 = Vec::with_capacity(FIXED_TIMESTEP_SLOTS * f_dim * 2);
+                    for slot in 0..FIXED_TIMESTEP_SLOTS {
+                        let tv = step_plan
+                            .unique_timesteps
+                            .get(slot)
+                            .copied()
+                            .unwrap_or(0.0);
                         for v in timestep_sinusoidal_f32(tv, f_dim) {
                             sin_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
                         }
                     }
-                    let t_sin = ctx.from_host_bf16(&sin_bf16, [num_slots, f_dim])?;
+                    let t_sin = ctx.from_host_bf16(&sin_bf16, [FIXED_TIMESTEP_SLOTS, f_dim])?;
                     ctx.scope(|s| {
                         let h1 = silu(s, &tl1.forward(s, &t_sin)?)?;
                         let act = silu(s, &tl2.forward(s, &h1)?)?;
@@ -1620,6 +1660,7 @@ impl MinimaxH3Pipeline {
                     &mut adaln_block_backing,
                     &mut adaln_host_bf16,
                 ) {
+                    let mut norm_out_active = norm_out_mod.narrow(0, 0, num_slots)?;
                     populate_adaln_tables_for_step(
                         &ctx,
                         tbls,
@@ -1628,7 +1669,7 @@ impl MinimaxH3Pipeline {
                         12,
                         cfg.num_layers,
                         h,
-                        &mut norm_out_mod,
+                        &mut norm_out_active,
                         backing,
                         host_bf16,
                     )?;
@@ -1696,12 +1737,7 @@ impl MinimaxH3Pipeline {
                 Some(&mut step_graph),
                 |c, idx, blk| {
                     let adaln_row = match &adaln_block_backing {
-                        Some(backing) => Some(
-                            backing
-                                .narrow(0, idx, 1)?
-                                .squeeze(0)?
-                                .narrow(0, 0, num_slots * 3)?,
-                        ),
+                        Some(backing) => Some(backing.narrow(0, idx, 1)?.squeeze(0)?),
                         None => None,
                     };
                     blk.forward(
@@ -1775,18 +1811,10 @@ impl MinimaxH3Pipeline {
                                 self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
                             };
                             let pred = if let Some(ref heads) = self.pdd8_heads {
-                                let norm_c = normed.contiguous(cs)?;
-                                let host_in = cs.to_host_f32(&norm_c)?;
-                                let host_out = heads
-                                    .video
-                                    .forward_f32_chunked(
-                                        step_idx,
-                                        &host_in,
-                                        len,
-                                        H3_PDD8_HEAD_ROW_CHUNK,
-                                    )
+                                let pred_f32 = heads
+                                    .forward_video(cs, step_idx, &normed)
                                     .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-                                cs.from_host_f32_as_bf16(&host_out, [len, v_dim])?
+                                to_dtype(cs, &pred_f32, DType::Bf16)?
                             } else {
                                 self.weights.pinned.proj_out.forward(cs, &normed)?
                             };
@@ -1817,18 +1845,10 @@ impl MinimaxH3Pipeline {
                                 self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
                             };
                             let pred = if let Some(ref heads) = self.pdd8_heads {
-                                let norm_c = normed.contiguous(cs)?;
-                                let host_in = cs.to_host_f32(&norm_c)?;
-                                let host_out = heads
-                                    .audio
-                                    .forward_f32_chunked(
-                                        step_idx,
-                                        &host_in,
-                                        len,
-                                        H3_PDD8_HEAD_ROW_CHUNK,
-                                    )
+                                let pred_f32 = heads
+                                    .forward_audio(cs, step_idx, &normed)
                                     .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-                                cs.from_host_f32_as_bf16(&host_out, [len, a_dim])?
+                                to_dtype(cs, &pred_f32, DType::Bf16)?
                             } else {
                                 self.weights.pinned.audio_proj_out.forward(cs, &normed)?
                             };
@@ -1850,28 +1870,34 @@ impl MinimaxH3Pipeline {
             cb.on_progress(step_idx, num_steps, f64::from(schedule.video.sigmas[step_idx]));
         }
 
-        let empty_v = || ctx.from_host_bf16(&[], [0, v_dim]);
-        let empty_a = || ctx.from_host_bf16(&[], [0, a_dim]);
+        let out_v = match target_video {
+            Some(t) => t,
+            None => ctx.from_host_bf16(&[], [0, v_dim])?,
+        };
+        let out_a = match target_audio {
+            Some(t) => t,
+            None => ctx.from_host_bf16(&[], [0, a_dim])?,
+        };
+        let out_cv = match cond_video {
+            Some(t) => t,
+            None => ctx.from_host_bf16(&[], [0, v_dim])?,
+        };
+        let out_ca = match cond_audio {
+            Some(t) => t,
+            None => ctx.from_host_bf16(&[], [0, a_dim])?,
+        };
+        let telemetry = ctx.telemetry();
+        // Drop StepGraph before caching `ctx` so no graph handles outlive step-local persistent buffers.
+        drop(step_graph);
+        self.cached_ctx = Some(ctx);
 
         Ok(Ref2VaDenoiseOutput {
-            target_video: match target_video {
-                Some(t) => t,
-                None => empty_v()?,
-            },
-            target_audio: match target_audio {
-                Some(t) => t,
-                None => empty_a()?,
-            },
-            condition_video: match cond_video {
-                Some(t) => t,
-                None => empty_v()?,
-            },
-            condition_audio: match cond_audio {
-                Some(t) => t,
-                None => empty_a()?,
-            },
+            target_video: out_v,
+            target_audio: out_a,
+            condition_video: out_cv,
+            condition_audio: out_ca,
             per_step_ms,
-            telemetry: ctx.telemetry(),
+            telemetry,
             eff_chunk: stage.eff_chunk,
             seq_len_per_step,
             unique_slots_per_step,

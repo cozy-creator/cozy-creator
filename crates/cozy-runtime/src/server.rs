@@ -7272,6 +7272,7 @@ fn parse_generation_params(
         ModelFamily::MossImage => MossImageRequestExtras::default_guidance(),
         ModelFamily::Fibo2 => Fibo2RequestExtras::default_guidance(variant, turbo),
         ModelFamily::Anima => AnimaRequestExtras::default_guidance(),
+        ModelFamily::QwenImage2 if turbo => 1.0,
         ModelFamily::PH3Image => 1.0,
         _ => 4.0,
     };

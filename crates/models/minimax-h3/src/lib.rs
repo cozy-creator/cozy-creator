@@ -77,6 +77,7 @@ pub use p_h3_image::{
     looks_like_ph3_text_connector_component, pack_ph3_image_latents, ph3_image_adaln_table_layout,
     ph3_image_euler_step_f32, ph3_image_sigmas_f32, ph3_image_step_timesteps, ph3_image_timesteps,
     ph3_upscale_first_step, ph3_upscale_noise_start, size_at_area, size_in_range,
+    unpatchify_h3_image_rows_tensor,
 };
 pub use pdd::{
     AdalnPrunedHostTables, AdalnPrunedTables, AdalnTableLayout, BoundPddOutputHeadBank,

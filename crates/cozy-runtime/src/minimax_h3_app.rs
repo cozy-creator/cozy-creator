@@ -1794,6 +1794,20 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     pipeline.set_adaln_tables(built_adapters.adaln_tables);
 
     // 6. Execute `MinimaxH3Pipeline::denoise_ref2va` (single-GPU or Ulysses SP).
+    // Emit `"denoising"` 0/N immediately before Step 1 so phase telemetry separates preparation
+    // from Step 1 denoising cleanly.
+    let total_denoise_steps = schedule.num_evaluations().max(1) as u64;
+    if !cancel_flag.load(Ordering::Acquire) {
+        let _ = send_progress_frame(
+            writer,
+            request_id,
+            "denoising",
+            0,
+            total_denoise_steps,
+            0.0,
+            0,
+        );
+    }
     let mut cb = IpcStepCallbacks::new(request_id, Arc::clone(&cancel_flag), writer);
     let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
     let denoise_res = pipeline.denoise_ref2va(
@@ -1829,13 +1843,21 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         unpatchify_video_latents(&target_video_packed_f32, v_channels, f_lat, h_lat, w_lat)
             .map_err(|e| Error::Config(format!("unpatchify_video_latents failed: {e}")))?;
     let target_audio_packed_f32 = device_ctx.to_host_f32(&denoise.target_audio)?;
+    let target_audio_rows = denoise.target_audio.dim(0)?;
+    let target_audio_cols = denoise.target_audio.dim(1)?;
+    // Release DiT scratch & persistent step slab before allocating Video VAE decode scratch
+    // so peak VRAM stays bounded below the 56 GiB budget on 80–96 GiB GPUs.
+    drop(denoise);
+    drop(device_ctx);
+    pipeline.clear_cached_ctx();
+    engine.release_ephemeral_buffers();
 
     // 7. Decode 32 kHz stereo audio (`H3AudioVae::decode_stereo` strict FP32 on `audio_ctx`),
     //    rewinding scratch cleanly before and after so guide-encode intermediates never linger.
     let decode_t0 = Instant::now();
     let (audio_left, audio_right) = if let Some(avae) = audio_vae {
-        let rows = denoise.target_audio.dim(0)?;
-        let cols = denoise.target_audio.dim(1)?;
+        let rows = target_audio_rows;
+        let cols = target_audio_cols;
         audio_ctx.begin_step();
         let decoded_stereo = audio_ctx.scope(|s| {
             let aud_f32 = s.from_host_f32(&target_audio_packed_f32, [rows, cols])?;
@@ -2276,6 +2298,7 @@ pub(crate) struct WarmMinimaxH3Runner {
 #[cfg(feature = "cuda")]
 impl WarmMinimaxH3Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.pipeline.clear_cached_ctx();
         self.engine.release_ephemeral_buffers();
     }
 }

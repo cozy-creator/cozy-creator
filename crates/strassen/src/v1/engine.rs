@@ -628,22 +628,28 @@ pub(crate) struct CpuEngineInner {
 #[cfg(feature = "cuda")]
 type LoraBufCache = HashMap<String, (Arc<DeviceBuf>, Arc<DeviceBuf>)>;
 
+#[cfg(feature = "cuda")]
+type ConvOhwiCache = HashMap<(u64, usize, usize, usize, usize), Arc<DeviceBuf>>;
+
 /// Live CUDA backend owned by [`Engine`] under `--features cuda`.
 ///
 /// Field declaration order enforces exact safe Rust teardown order:
 /// 1. `Drop::drop` explicitly destroys all `CUgraphExec` handles on `runtime` FIRST while
 ///    sidecar fatbins (`ops`, `conv_vae_ops`) and `cublas` are still loaded.
-/// 2. GPU buffers (`lora_cache`, `conv_im2col_buf`, `conv_out_buf`, `cublas_workspace`,
-///    `scratch_slabs`) and `weight_regions` (`varena::Region` / standalone `DeviceBuf`) drop.
+/// 2. GPU buffers (`lora_cache`, `conv_ohwi_cache`, `conv_im2col_buf`, `conv_out_buf`,
+///    `cublas_workspace`, `scratch_slabs`) and `weight_regions` (`varena::Region` / standalone
+///    `DeviceBuf`) drop.
 /// 3. `cublas`, `ops`, `conv_vae_ops`, `varena_upload` drop.
 /// 4. `runtime` (retaining the CUDA primary context) drops LAST.
 #[cfg(feature = "cuda")]
 pub(crate) struct CudaEngineInner {
     lora_cache: Mutex<LoraBufCache>,
+    conv_ohwi_cache: Mutex<ConvOhwiCache>,
     conv_im2col_buf: Mutex<Option<CudaScratchSlab>>,
     conv_out_buf: Mutex<Option<CudaScratchSlab>>,
     conv_slabs_unmapped: AtomicBool,
     conv_scratch_generation: AtomicU64,
+    vram_budget_bytes: u64,
     cublas_workspace: DeviceBuf,
     scratch_slabs: Mutex<HashMap<u64, CudaScratchSlab>>,
     weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
@@ -891,10 +897,12 @@ impl Engine {
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                 lora_cache: Mutex::new(HashMap::new()),
+                conv_ohwi_cache: Mutex::new(HashMap::new()),
                 conv_im2col_buf: Mutex::new(None),
                 conv_out_buf: Mutex::new(None),
                 conv_slabs_unmapped: AtomicBool::new(false),
                 conv_scratch_generation: AtomicU64::new(0),
+                vram_budget_bytes,
                 cublas_workspace,
                 scratch_slabs: Mutex::new(HashMap::new()),
                 weight_regions: Mutex::new(HashMap::new()),
@@ -1311,6 +1319,16 @@ impl Engine {
                 if unmapped_conv_vmm {
                     cuda.conv_slabs_unmapped.store(true, Ordering::Release);
                 }
+                {
+                    let mut ohwi = cuda
+                        .conv_ohwi_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !ohwi.is_empty() {
+                        ohwi.clear();
+                        any_non_vmm_freed = true;
+                    }
+                }
 
                 // 4. Only destroy captured `CUgraphExec`s and bump `conv_scratch_generation` when
                 //    raw `cuMemAlloc` allocations were actually freed. When all scratch slabs &
@@ -1367,6 +1385,10 @@ impl Engine {
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
                 cuda.lora_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                cuda.conv_ohwi_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
@@ -1472,6 +1494,22 @@ impl Engine {
                     if let Some(ref upload) = cuda.varena_upload {
                         let _ = upload.sync_copy_stream();
                     }
+                    let mut ohwi = cuda
+                        .conv_ohwi_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !ohwi.is_empty() {
+                        if let Ok(mut rt) = cuda.runtime.lock() {
+                            rt.destroy_block_graphs();
+                        }
+                        cuda.graph_slots
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
+                        ohwi.clear();
+                        cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+                    }
+                    drop(ohwi);
                     drop(region);
                     true
                 } else {
@@ -2249,7 +2287,12 @@ impl CudaEngineInner {
                 "Conv2d {name} scratch growth ({min_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
             )));
         }
-        let cap = min_bytes.max(16 * 1024 * 1024);
+        let floor = if self.vram_budget_bytes >= 16 * 1024 * 1024 * 1024 {
+            64 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
+        let cap = min_bytes.max(floor);
         match slot.as_mut() {
             Some(CudaScratchSlab::Vmm(vmm)) => {
                 let target = cap.max(vmm.high_water_mapped_bytes());
@@ -2342,6 +2385,57 @@ impl CudaEngineInner {
             im2col.as_ref().expect("im2col just allocated"),
             out_b.as_ref().expect("conv_out just allocated"),
         )
+    }
+
+    /// Fetch or lazily cache a pre-transposed BF16 `OHWI` (`[C_out, kH, kW, C_in]`) copy of an
+    /// `OIHW` Conv2d weight so repeated cuDNN 9 NHWC convolutions avoid per-call weight transposes
+    /// and scratch allocations. Returns `Ok(None)` when `is_capturing` and not yet warmed up.
+    pub(crate) fn get_or_transpose_conv2d_ohwi_bf16(
+        &self,
+        w_va: CuDevicePtr,
+        c_out: usize,
+        c_in: usize,
+        kh: usize,
+        kw: usize,
+        is_capturing: bool,
+    ) -> Result<Option<Arc<DeviceBuf>>> {
+        let key = (w_va, c_out, c_in, kh, kw);
+        {
+            let map = self
+                .conv_ohwi_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(buf) = map.get(&key) {
+                return Ok(Some(Arc::clone(buf)));
+            }
+        }
+        if is_capturing {
+            return Ok(None);
+        }
+        let Some(conv_ops) = self.conv_vae_ops() else {
+            return Ok(None);
+        };
+        let bytes = c_out
+            .checked_mul(c_in)
+            .and_then(|v| v.checked_mul(kh))
+            .and_then(|v| v.checked_mul(kw))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| Error::Config("Conv2d OHWI weight cache size overflow".into()))?;
+        let buf = Arc::new(DeviceBuf::alloc(Arc::clone(&self.driver), bytes.max(256))?);
+        conv_ops.nchw_to_nhwc_bf16(
+            w_va,
+            buf.ptr(),
+            c_out,
+            c_in,
+            kh * kw,
+            self.compute_stream,
+        )?;
+        let mut map = self
+            .conv_ohwi_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(key, Arc::clone(&buf));
+        Ok(Some(buf))
     }
 
     /// Fetch or upload BF16 GPU `(down_A, up_B)` buffers for a runtime LoRA delta.

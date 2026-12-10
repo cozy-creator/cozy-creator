@@ -1390,6 +1390,7 @@ struct MossWarmGraphState {
 pub struct MossImagePipeline {
     /// Dropped FIRST so cached `StepGraph` destroys `CUgraphExec` before transformer/engine teardown.
     warm_state: Option<MossWarmGraphState>,
+    vae_ctx: Option<StepCtx>,
     engine: Arc<Engine>,
     transformer: MOSSImageTransformer,
     vae: Option<MossVae>,
@@ -1409,12 +1410,14 @@ impl MossImagePipeline {
         let variant_label = MossImageModel::new(transformer.config.clone())
             .map(|m| strassen::models::DitArchitecture::variant_name(&m))
             .unwrap_or_else(|_| "moss-image-sft".to_owned());
+        let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
         Self {
             warm_state: None,
+            vae_ctx: None,
             engine,
             transformer,
             vae: None,
-            tile_config: VaeTileConfig::default(),
+            tile_config,
             schedule: MossSnappedSchedule::default(),
             loras: LoraSet::empty_arc(),
             start_denoise_override: None,
@@ -1432,6 +1435,7 @@ impl MossImagePipeline {
             let _ = self.engine.sync_compute();
         }
         self.warm_state = None;
+        self.vae_ctx = None;
     }
 
     /// [`StepGraph`] statistics from the most recent [`Pipeline::generate`] call.
@@ -1798,12 +1802,17 @@ impl Pipeline for MossImagePipeline {
         let lora_count = effective_loras.len();
         let lora_fingerprint = lora_set_fingerprint(&effective_loras);
 
-        // Keep VAE encode/decode strictly on a dedicated `vae_ctx` so VAE scratch growth never
-        // reallocates the warm denoising `StepCtx` scratch slab (preserving captured graphs!).
-        let vae_ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?
-            .with_quant_policy(req.quant_policy.clone())
-            .with_attn_policy(req.attn_policy.clone())
-            .with_cancel(cb.cancel_token());
+        // Keep VAE encode/decode strictly on a dedicated persistent `vae_ctx` so VAE scratch
+        // growth never reallocates the warm denoising `StepCtx` scratch slab (preserving captured
+        // graphs!) and warm invokes don't recreate a GPU slab per call.
+        let vae_ctx = match self.vae_ctx.take() {
+            Some(c) => c,
+            None => StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?,
+        }
+        .with_quant_policy(req.quant_policy.clone())
+        .with_attn_policy(req.attn_policy.clone())
+        .with_cancel(cb.cancel_token());
+        vae_ctx.begin_step();
 
         // Partition StartFrame (img2img / upscale) vs reference conditioning images (edit / control).
         let mut start_media: Option<&ReferenceMedia> = None;
@@ -2146,6 +2155,7 @@ impl Pipeline for MossImagePipeline {
             )?;
             out = out.with_image(img_tensor);
         }
+        self.vae_ctx = Some(vae_ctx);
         Ok(out)
     }
 }

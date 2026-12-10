@@ -1159,10 +1159,20 @@ impl PrefixKvCacheSpec {
             * cfg.attention_head_dim
             * (elem_bytes as u64);
         let total_bytes = per_layer_bytes * (cfg.num_layers as u64);
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
         let placement = match vram_limit_bytes {
-            Some(cap) if cap <= 10 * 1024 * 1024 * 1024 => PrefixKvPlacement::HostOffloaded,
-            _ if total_bytes > 512 * 1024 * 1024 => PrefixKvPlacement::HostOffloaded,
-            _ => PrefixKvPlacement::GpuResident,
+            Some(cap) if cap <= 10 * GIB => PrefixKvPlacement::HostOffloaded,
+            Some(cap) if cap >= 24 * GIB => {
+                let kv_budget = (cap / 5).max(512 * MIB);
+                if total_bytes > kv_budget {
+                    PrefixKvPlacement::HostOffloaded
+                } else {
+                    PrefixKvPlacement::GpuResident
+                }
+            }
+            Some(_) | None if total_bytes > 512 * MIB => PrefixKvPlacement::HostOffloaded,
+            Some(_) | None => PrefixKvPlacement::GpuResident,
         };
         Self {
             num_layers: cfg.num_layers,

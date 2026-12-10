@@ -251,6 +251,7 @@ fn allocate_staged_text(
 pub struct Fibo2Pipeline {
     /// Dropped before `transformer`/`engine` so cached `StepGraph` and persistent buffers release cleanly.
     warm_state: Option<Fibo2WarmGraphState>,
+    vae_ctx: std::sync::Mutex<Option<StepCtx>>,
     engine: Arc<Engine>,
     transformer: BriaFibo2Transformer2DModel,
     vae: Option<Arc<Flux2Vae>>,
@@ -265,13 +266,15 @@ pub struct Fibo2Pipeline {
 
 impl Fibo2Pipeline {
     pub fn new(engine: Arc<Engine>, transformer: BriaFibo2Transformer2DModel) -> Self {
+        let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
         Self {
             warm_state: None,
+            vae_ctx: std::sync::Mutex::new(None),
             engine,
             transformer,
             vae: None,
             vae_engine: None,
-            tile_config: VaeTileConfig::default(),
+            tile_config,
             loras: None,
             graphs_enabled: true,
             last_graph_stats: GraphStats::default(),
@@ -283,6 +286,9 @@ impl Fibo2Pipeline {
     pub fn with_vae(mut self, vae: Flux2Vae) -> Self {
         self.vae = Some(Arc::new(vae));
         self.vae_engine = None;
+        if let Ok(mut guard) = self.vae_ctx.lock() {
+            *guard = None;
+        }
         self
     }
 
@@ -291,6 +297,9 @@ impl Fibo2Pipeline {
     pub fn with_shared_vae(mut self, vae: Arc<Flux2Vae>, vae_engine: Arc<Engine>) -> Self {
         self.vae = Some(vae);
         self.vae_engine = Some(vae_engine);
+        if let Ok(mut guard) = self.vae_ctx.lock() {
+            *guard = None;
+        }
         self
     }
 
@@ -326,6 +335,9 @@ impl Fibo2Pipeline {
             let _ = self.engine.sync_compute();
         }
         self.warm_state = None;
+        if let Ok(mut guard) = self.vae_ctx.lock() {
+            *guard = None;
+        }
     }
 
     /// [`StepGraph`] statistics from the most recent [`Self::denoise`] call.
@@ -357,12 +369,16 @@ impl Fibo2Pipeline {
             Error::Unsupported("Fibo2Pipeline::encode_reference_crops requires a loaded Flux2Vae".into())
         })?;
         let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
-        let ctx = StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?;
+        let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?);
+        }
+        let ctx = guard.as_ref().expect("Fibo2 vae_ctx initialized");
         let mut out = Vec::with_capacity(crops.len());
         for crop in crops {
             ctx.begin_step();
             let (tokens_bf16, rows, cols) = vae.encode_rgb8_to_tokens(
-                &ctx,
+                ctx,
                 &crop.data,
                 crop.width as u32,
                 crop.height as u32,
@@ -786,9 +802,14 @@ impl Fibo2Pipeline {
             tokens_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
         }
         let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
-        let ctx = StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?;
+        let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?);
+        }
+        let ctx = guard.as_ref().expect("Fibo2 vae_ctx initialized");
+        ctx.begin_step();
         let decoded = vae.decode_tokens_to_rgb8(
-            &ctx,
+            ctx,
             &tokens_bf16,
             rows as u32,
             cols as u32,

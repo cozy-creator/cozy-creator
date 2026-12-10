@@ -1434,11 +1434,12 @@ impl Flux2Pipeline {
             let rem = hd.saturating_sub(per * 3);
             vec![per, per, per, rem]
         };
+        let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
         Self {
             engine,
             transformer,
             vae: None,
-            tile_config: VaeTileConfig::default(),
+            tile_config,
             loras: LoraSet::empty_arc(),
             turbo_lora: None,
             start_denoise_override: None,

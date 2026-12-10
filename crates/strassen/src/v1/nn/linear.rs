@@ -1036,12 +1036,10 @@ impl Linear {
             )?;
             let r = delta.rank;
             let tmp_h = s.alloc([m, r], DType::Bf16)?;
-            let tmp_out = s.alloc([m, n], DType::Bf16)?;
-            // Resolve `xl_va` and `out_va` strictly AFTER `tmp_h`/`tmp_out` allocations!
+            // Resolve `xl_va` and `out_va` strictly AFTER `tmp_h` allocation!
             let xl_va = cuda.resolve_va(x_lora)?;
             let out_va = cuda.resolve_va(out)?;
             let th_va = cuda.resolve_va(&tmp_h)?;
-            let to_va = cuda.resolve_va(&tmp_out)?;
             cuda.cublas().linear_bf16(
                 xl_va,
                 a_buf.ptr(),
@@ -1052,38 +1050,18 @@ impl Linear {
                 cuda.cublas_workspace(),
                 cuda.compute_stream(),
             )?;
-            if (delta.effective_scale - 1.0).abs() > f32::EPSILON {
-                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-                    Error::Kernel(
-                        "CUDA runtime LoRA scaling requires strassen_conv_vae bundle".into(),
-                    )
-                })?;
-                conv_ops.scale_bf16(
-                    th_va,
-                    th_va,
-                    delta.effective_scale,
-                    m * r,
-                    cuda.compute_stream(),
-                )?;
-            }
-            cuda.cublas().linear_bf16(
+            // Accumulate `out += effective_scale * (tmp_h @ B^T)` directly in-place via
+            // cuBLASLt `beta = 1.0`, avoiding both the `[m, n]` `tmp_out` allocation and the
+            // separate scale/residual kernels!
+            cuda.cublas().linear_bf16_accum(
                 th_va,
                 b_buf.ptr(),
-                to_va,
+                out_va,
                 m,
                 n,
                 r,
+                delta.effective_scale,
                 cuda.cublas_workspace(),
-                cuda.compute_stream(),
-            )?;
-            cuda.ops().fused_gate_residual_bf16(
-                out_va,
-                out_va,
-                to_va,
-                None,
-                m as i64,
-                n as i32,
-                m.max(1) as i64,
                 cuda.compute_stream(),
             )?;
         }

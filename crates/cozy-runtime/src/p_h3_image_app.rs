@@ -28,10 +28,11 @@ use minimax_h3::p_h3_image::{
     PH3ImageConfig, PH3ImageVaeBridge, TextConnector, build_ph3_image_packed_layout,
     draw_ph3_image_rng, pack_ph3_image_latents, ph3_image_sigmas_f32, ph3_image_step_timesteps,
     ph3_image_timesteps, ph3_upscale_first_step, size_at_area, size_in_range,
+    unpatchify_h3_image_rows_tensor,
 };
 use minimax_h3::ref2va::{DeterministicNormalRng, Ref2VaPackedPlan};
 use minimax_h3::runner::MinimaxH3Pipeline;
-use minimax_h3::{H3DualSchedule, MinimaxH3Scheduler, unpatchify_h3_image_rows};
+use minimax_h3::{H3DualSchedule, MinimaxH3Scheduler};
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
@@ -336,13 +337,15 @@ impl PH3ImageRequest {
 }
 
 /// Fetch Qwen3-VL-4B layers `[12, 18, 24, 30, 35]` via `cozy-llama` IPC (or precomputed
-/// `.safetensors` override) and project through strict-FP32 [`TextConnector`] with token-0
-/// `sink_embedding` replacement. Refuses silent fallback!
+/// `.safetensors` override) and project through strict-FP32 [`TextConnector`] (using GPU
+/// `cuBLASLt` FP32 `Linear` when `ctx` is backed by a CUDA engine) with token-0 `sink_embedding`
+/// replacement. Refuses silent fallback!
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_p_h3_image_conditioning_cached(
+fn prepare_p_h3_image_conditioning_inner(
     prompt: &str,
     ref_images_rgb: &[(u32, u32, Vec<u8>)],
     connector: &TextConnector,
+    gpu_ctx: Option<&StepCtx>,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
@@ -379,8 +382,6 @@ pub fn prepare_p_h3_image_conditioning_cached(
         )));
     }
 
-    let n_layers = connector.config.text_layers.len();
-    let h_dim = connector.config.text_hidden_size;
     let seq_len = hs.seq_len;
     let expected_bytes = seq_len * expected_in_dim * 2;
     if hs.hidden_states_bf16.len() != expected_bytes {
@@ -390,29 +391,59 @@ pub fn prepare_p_h3_image_conditioning_cached(
         )));
     }
 
-    // De-interleave `[seq_len, n_layers * h_dim]` BF16 -> `n_layers` FP32 slices of `[seq_len, h_dim]`.
-    let mut per_layer: Vec<Vec<f32>> = vec![vec![0.0f32; seq_len * h_dim]; n_layers];
-    let chunks = hs.hidden_states_bf16.as_chunks::<2>().0;
-    for tok in 0..seq_len {
-        let row_base = tok * expected_in_dim;
-        for (l_idx, layer_buf) in per_layer.iter_mut().enumerate() {
-            let src_base = row_base + l_idx * h_dim;
-            let dst = &mut layer_buf[tok * h_dim..(tok + 1) * h_dim];
-            for (c, slot) in dst.iter_mut().enumerate() {
-                *slot = bf16_bits_to_f32(u16::from_le_bytes(chunks[src_base + c]));
+    let projected_f32 = if let Some(ctx) = gpu_ctx {
+        connector
+            .forward_concat_bf16_on_ctx(ctx, &hs.hidden_states_bf16, seq_len)
+            .map_err(|e| Error::Kernel(format!("p-h3-image TextConnector forward: {e}")))?
+    } else {
+        let n_layers = connector.config.text_layers.len();
+        let h_dim = connector.config.text_hidden_size;
+        let mut per_layer: Vec<Vec<f32>> = vec![vec![0.0f32; seq_len * h_dim]; n_layers];
+        let chunks = hs.hidden_states_bf16.as_chunks::<2>().0;
+        for tok in 0..seq_len {
+            let row_base = tok * expected_in_dim;
+            for (l_idx, layer_buf) in per_layer.iter_mut().enumerate() {
+                let src_base = row_base + l_idx * h_dim;
+                let dst = &mut layer_buf[tok * h_dim..(tok + 1) * h_dim];
+                for (c, slot) in dst.iter_mut().enumerate() {
+                    *slot = bf16_bits_to_f32(u16::from_le_bytes(chunks[src_base + c]));
+                }
             }
         }
-    }
-    let layer_refs: Vec<&[f32]> = per_layer.iter().map(Vec::as_slice).collect();
-    let projected_f32 = connector
-        .forward_selected_layers_f32(&layer_refs, seq_len)
-        .map_err(|e| Error::Kernel(format!("p-h3-image TextConnector forward: {e}")))?;
+        let layer_refs: Vec<&[f32]> = per_layer.iter().map(Vec::as_slice).collect();
+        connector
+            .forward_selected_layers_f32(&layer_refs, seq_len)
+            .map_err(|e| Error::Kernel(format!("p-h3-image TextConnector forward: {e}")))?
+    };
 
     let mut projected_bf16 = Vec::with_capacity(projected_f32.len() * 2);
     for &v in &projected_f32 {
         projected_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
     }
     Ok((projected_bf16, hs.token_tags, seq_len))
+}
+
+/// Fetch Qwen3-VL-4B layers `[12, 18, 24, 30, 35]` via `cozy-llama` IPC (or precomputed
+/// `.safetensors` override) and project through strict-FP32 [`TextConnector`] with token-0
+/// `sink_embedding` replacement. Refuses silent fallback!
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_p_h3_image_conditioning_cached(
+    prompt: &str,
+    ref_images_rgb: &[(u32, u32, Vec<u8>)],
+    connector: &TextConnector,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+) -> Result<(Vec<u8>, Vec<u8>, usize)> {
+    prepare_p_h3_image_conditioning_inner(
+        prompt,
+        ref_images_rgb,
+        connector,
+        None,
+        llm_cfg,
+        llm_cache,
+        precomputed_override,
+    )
 }
 
 /// Compute the VAE input `(width, height)` for reference picture `ref_idx`.
@@ -517,19 +548,20 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         ref_decoded.push((w, h, rgb));
     }
 
+    let engine = Arc::clone(pipeline.engine());
+    let mut vae_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+
     // 2. Extract Qwen3-VL-4B decoder layers [12, 18, 24, 30] + post-final-norm layer 35 and
-    //    project through strict-FP32 TextConnector.
-    let (projected_prompt_bf16, text_tags, _seq_len) = prepare_p_h3_image_conditioning_cached(
+    //    project through strict-FP32 TextConnector (GPU cuBLASLt FP32 on CUDA!).
+    let (projected_prompt_bf16, text_tags, _seq_len) = prepare_p_h3_image_conditioning_inner(
         &req.prompt,
         &ref_decoded,
         connector,
+        Some(&vae_ctx),
         llm_cfg,
         llm_cache,
         req.hidden_states_path.as_deref(),
     )?;
-
-    let engine = Arc::clone(pipeline.engine());
-    let mut vae_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
 
     // 3. Encode reference pictures via shared `H3VaeEncoder` (`ENCODE_SEED = 42`, FP16 round-trip).
     //    For `upscale`, Picture 1 was already resized to `(req.width, req.height)` above, so it
@@ -683,16 +715,16 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         }
 
         // 7. Discard the 4 dummy stereo audio rows (`denoise_out.target_audio`), unpatchify target
-        //    image rows -> shared `H3ViTDecoder(PH3Image3d)` -> PNG/WebP encode.
+        //    image rows directly on GPU -> shared `H3ViTDecoder(PH3Image3d)` -> PNG/WebP encode.
         let decode_t0 = Instant::now();
-        let denoised_rows = vae_ctx.to_host_f32(&denoise_out.target_video.contiguous(&vae_ctx)?)?;
-        let latent_4d = unpatchify_h3_image_rows(&denoised_rows, target_lat_h, target_lat_w)
-            .map_err(|e| Error::Kernel(e.to_string()))?;
-        let lc = dit_cfg.in_channels as usize;
-        let z_5d = vae_ctx.from_host_f32(
-            &latent_4d,
-            [1, lc, 1, target_lat_h as usize, target_lat_w as usize],
-        )?;
+        vae_ctx.begin_step();
+        let z_5d = unpatchify_h3_image_rows_tensor(
+            &vae_ctx,
+            &denoise_out.target_video,
+            target_lat_h,
+            target_lat_w,
+        )
+        .map_err(|e| Error::Kernel(e.to_string()))?;
         let chunk = vae_bridge
             .decode_image_rgb8(&mut vae_ctx, &z_5d, true)
             .map_err(|e| Error::Kernel(format!("p-h3-image VAE decode: {e}")))?;
@@ -761,6 +793,7 @@ pub(crate) struct WarmPH3ImageRunner {
 #[cfg(feature = "cuda")]
 impl WarmPH3ImageRunner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.pipeline.clear_cached_ctx();
         self.pipeline.engine().release_ephemeral_buffers();
     }
 }
@@ -860,6 +893,9 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
                     .with_vmm_streaming(true)
                     .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
+            let _ = connector.preupload_on_engine(Arc::clone(&engine)).map_err(|e| {
+                Error::Weights(format!("p-h3-image TextConnector GPU upload failed: {e}"))
+            })?;
 
             let dit_comp = primary_checkpoint
                 .component("transformer")

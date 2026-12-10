@@ -772,16 +772,13 @@ impl QwenImage2Pipeline {
         Ok(bytes)
     }
 
-    /// Decode packed DiT latents (`[tokens, z_dim]` or `[1, tokens, z_dim]`, BF16 or F32) via the
-    /// wired [`QwenImage21Vae`], returning the raw `[out_c, H, W]` F32 canvas and post-processed
-    /// [`DecodedImage`] (with NaN integrity gate & RGBA alpha snap).
-    pub fn decode_latents(
+    fn decode_latents_raw_f32(
         &self,
         latents: &Tensor,
         width: u32,
         height: u32,
         strip_cfg: Option<&RowStripConfig>,
-    ) -> Result<(DecodedImage, Vec<f32>)> {
+    ) -> Result<(Vec<f32>, usize)> {
         let vae = self.vae.as_ref().ok_or_else(|| {
             QwenImage2Error::Config("QwenImage2Pipeline has no wired QwenImage21Vae".into())
         })?;
@@ -795,6 +792,20 @@ impl QwenImage2Pipeline {
         let lat_bf16 = to_dtype(&ctx, &lat_3d, DType::Bf16)?;
         let decoded = vae.unpack_and_decode(&ctx, &lat_bf16, width, height, strip_cfg)?;
         let raw_f32 = decoded.to_host_f32(&ctx)?;
+        Ok((raw_f32, out_c))
+    }
+
+    /// Decode packed DiT latents (`[tokens, z_dim]` or `[1, tokens, z_dim]`, BF16 or F32) via the
+    /// wired [`QwenImage21Vae`], returning the raw `[out_c, H, W]` F32 canvas and post-processed
+    /// [`DecodedImage`] (with NaN integrity gate & RGBA alpha snap).
+    pub fn decode_latents(
+        &self,
+        latents: &Tensor,
+        width: u32,
+        height: u32,
+        strip_cfg: Option<&RowStripConfig>,
+    ) -> Result<(DecodedImage, Vec<f32>)> {
+        let (raw_f32, out_c) = self.decode_latents_raw_f32(latents, width, height, strip_cfg)?;
         let image = postprocess_decoded_nchw_f32(&raw_f32, out_c, height as usize, width as usize)?;
         Ok((image, raw_f32))
     }
@@ -810,12 +821,10 @@ impl QwenImage2Pipeline {
         keep_cfg: Option<&KeepUnchangedConfig>,
         strip_cfg: Option<&RowStripConfig>,
     ) -> Result<(DecodedImage, Option<Kept>)> {
-        let vae = self.vae.as_ref().ok_or_else(|| {
-            QwenImage2Error::Config("QwenImage2Pipeline has no wired QwenImage21Vae".into())
-        })?;
-        let out_c = vae.config.out_channels;
-        let (decoded_img, raw_f32) = self.decode_latents(latents, width, height, strip_cfg)?;
+        let (raw_f32, out_c) = self.decode_latents_raw_f32(latents, width, height, strip_cfg)?;
         let Some(src) = source_picture else {
+            let decoded_img =
+                postprocess_decoded_nchw_f32(&raw_f32, out_c, height as usize, width as usize)?;
             return Ok((decoded_img, None));
         };
         let default_cfg = KeepUnchangedConfig::default();
@@ -1062,11 +1071,17 @@ impl QwenImage2Pipeline {
         let mut mod_buf = ctx.alloc_persistent([2, 4 * d], DType::Bf16)?;
         let mut norm_out_all = ctx.alloc_persistent([2, d], DType::Bf16)?;
 
+        const GIB: u64 = 1024 * 1024 * 1024;
         let mut kv_spec =
             PrefixKvCacheSpec::for_config(&cfg, prefix_len, Some(self.engine.vram_budget_bytes()));
+        let live_free_insufficient = self.engine.is_cuda()
+            && self.engine.mem_info().is_some_and(|(used, total)| {
+                let free_vram = total.saturating_sub(used);
+                free_vram < kv_spec.total_bytes.saturating_add(4 * GIB)
+            });
         let use_host_offload = opts.force_host_kv_offload
             || (self.engine.is_cuda()
-                && kv_spec.placement == PrefixKvPlacement::HostOffloaded
+                && (live_free_insufficient || kv_spec.placement == PrefixKvPlacement::HostOffloaded)
                 && kv_spec.total_bytes > 64 * 1024 * 1024);
         kv_spec.placement = if use_host_offload {
             PrefixKvPlacement::HostOffloaded

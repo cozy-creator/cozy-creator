@@ -553,6 +553,38 @@ impl Conv2d {
                         cuda.cublas_workspace(),
                         cuda.compute_stream(),
                     )
+                } else if let Some(cached_ohwi) = cuda.get_or_transpose_conv2d_ohwi_bf16(
+                    cuda.resolve_va(self.weight.as_tensor())?,
+                    cfg.out_channels,
+                    c_in,
+                    cfg.kernel.0,
+                    cfg.kernel.1,
+                    ctx.is_capturing(),
+                )? {
+                    let x_cur_va = cuda.resolve_va(x)?;
+                    let out_cur_va = cuda.resolve_va(out)?;
+                    let x_view = TensorView::new(x_cur_va, DType::Bf16, vec![n, h_in, w_in, c_in])?;
+                    let w_view = TensorView::new(
+                        cached_ohwi.ptr(),
+                        DType::Bf16,
+                        vec![cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                    )?;
+                    let y_view = TensorView::new(
+                        out_cur_va,
+                        DType::Bf16,
+                        vec![n, h_out, w_out, cfg.out_channels],
+                    )?;
+                    gpu_ops::conv2d_cudnn_nhwc_bf16(
+                        cuda.ops(),
+                        &x_view,
+                        &w_view,
+                        &y_view,
+                        (cfg.stride.0 as i32, cfg.stride.1 as i32),
+                        (cfg.padding.0 as i32, cfg.padding.1 as i32),
+                        (cfg.dilation.0 as i32, cfg.dilation.1 as i32),
+                        cuda.cublas_workspace(),
+                        cuda.compute_stream(),
+                    )
                 } else if let Some(conv_ops) = cuda.conv_vae_ops() {
                     ctx.scope(|s| {
                         let w_ohwi = s

@@ -196,7 +196,7 @@ pub fn execute_birefnet_with_model<W: Write>(
     let rgb_img = RgbImage::new(iw as usize, ih as usize, irgb)?;
 
     let t0 = Instant::now();
-    let res = model.remove_background(ctx, &rgb_img)?;
+    let alpha = model.predict_alpha(ctx, &rgb_img)?;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     if cancel_flag.load(Ordering::Acquire) {
@@ -214,16 +214,22 @@ pub fn execute_birefnet_with_model<W: Write>(
     send_progress_frame(writer, request_id, "segmenting", 1, 1, ms, 1)?;
 
     let (bytes, has_alpha) = match req.output_mode {
-        BiRefNetOutputMode::RgbaCutout => (
-            encode_rgba_with_format(&res.rgba_cutout.data, iw, ih, req.output_format)?,
-            true,
-        ),
-        BiRefNetOutputMode::WhiteBackground => (
-            encode_rgb_with_format(&res.white_composite.data, iw, ih, req.output_format)?,
-            false,
-        ),
+        BiRefNetOutputMode::RgbaCutout => {
+            let cutout = birefnet::composite_rgba_cutout(&rgb_img, &alpha)?;
+            (
+                encode_rgba_with_format(&cutout.data, iw, ih, req.output_format)?,
+                true,
+            )
+        }
+        BiRefNetOutputMode::WhiteBackground => {
+            let white = birefnet::composite_on_white(&rgb_img, &alpha)?;
+            (
+                encode_rgb_with_format(&white.data, iw, ih, req.output_format)?,
+                false,
+            )
+        }
         BiRefNetOutputMode::CustomRgb(bg) => {
-            let comp = composite_on_rgb(&rgb_img, &res.alpha, bg)?;
+            let comp = composite_on_rgb(&rgb_img, &alpha, bg)?;
             (
                 encode_rgb_with_format(&comp.data, iw, ih, req.output_format)?,
                 false,
@@ -231,7 +237,7 @@ pub fn execute_birefnet_with_model<W: Write>(
         }
         BiRefNetOutputMode::AlphaMask => {
             let mut mask_rgb = Vec::with_capacity((iw as usize) * (ih as usize) * 3);
-            for &a in &res.alpha.alpha_u8 {
+            for &a in &alpha.alpha_u8 {
                 mask_rgb.extend_from_slice(&[a, a, a]);
             }
             (

@@ -731,12 +731,22 @@ fn rgb_pixel_to_lab(rgb: [f32; 3]) -> [f32; 3] {
 fn rgb_to_lab_chw(rgb: &[f32], h: usize, w: usize) -> Vec<f32> {
     let hw = h * w;
     let mut lab = vec![0.0_f32; 3 * hw];
-    for i in 0..hw {
-        let p = rgb_pixel_to_lab([rgb[i], rgb[hw + i], rgb[2 * hw + i]]);
-        lab[i] = p[0];
-        lab[hw + i] = p[1];
-        lab[2 * hw + i] = p[2];
-    }
+    let (l_plane, ab) = lab.split_at_mut(hw);
+    let (a_plane, b_plane) = ab.split_at_mut(hw);
+    let r_plane = &rgb[0..hw];
+    let g_plane = &rgb[hw..2 * hw];
+    let b_src = &rgb[2 * hw..3 * hw];
+    l_plane
+        .par_iter_mut()
+        .zip(a_plane.par_iter_mut())
+        .zip(b_plane.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, ((l, a), b))| {
+            let p = rgb_pixel_to_lab([r_plane[i], g_plane[i], b_src[i]]);
+            *l = p[0];
+            *a = p[1];
+            *b = p[2];
+        });
     lab
 }
 

@@ -17,7 +17,7 @@ default = ["ffmpeg"]
 ffmpeg = ["dep:serde_json"]
 
 [dependencies]
-flate2.workspace = true
+flate2 = { workspace = true, default-features = false, features = ["zlib-rs"] }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
