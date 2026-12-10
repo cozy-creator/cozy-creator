@@ -42,7 +42,9 @@ use std::time::Instant;
 #[cfg(feature = "cuda")]
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+use crate::warm_cache::{
+    ConstructionWarmCache, SharedFlux2VaeCache, SharedFlux2VaeEntry, SharedVaeKey, WarmRunner,
+};
 
 /// Fetch and validate real FLUX.2 prompt embeddings (`[512, 15360|12288|7680]` BF16) via
 /// `cozy-llama` IPC (reusing `llm_cache` when provided) or precomputed `.safetensors` override.
@@ -235,8 +237,22 @@ pub(crate) fn flux2_lora_cache_key(loras: &[Flux2LoraSlot]) -> Vec<(String, Stri
         .collect()
 }
 
-/// Build the exact [`WarmRunnerKey`] for FLUX.2 (`Flux2GpuRunner` + co-resident `Flux2Vae` /
-/// `AutoencoderKlGpuDecoder` + active PEFT `LoraSet`).
+/// Build the deterministic runtime adapter fingerprint list for hot-swapping `Arc<LoraSet>` on a
+/// warm [`WarmFlux2Runner`] without invalidating base DiT weights.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn flux2_adapter_keys(loras: &[Flux2LoraSlot]) -> Vec<WarmAdapterKey> {
+    loras
+        .iter()
+        .map(|s| WarmAdapterKey::new(s.slot_name.clone(), s.sha256.clone(), "lora", 1.0))
+        .collect()
+}
+
+/// Build the base-only [`WarmRunnerKey`] for FLUX.2 (`Flux2GpuRunner` + co-resident `Flux2Vae` /
+/// `AutoencoderKlGpuDecoder`).
+///
+/// Owner decision (2026-12-10, #4296): `loras` and `turbo` are intentionally excluded because
+/// `Flux2GpuRunner` keeps base DiT weights immutable and hot-swaps runtime `Arc<LoraSet>` in place
+/// (`<50 ms`, zero 10–30 GB base reload).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_flux2_warm_key(
@@ -244,42 +260,38 @@ pub(crate) fn build_flux2_warm_key(
     vram_budget_bytes: u64,
     variant_name: &str,
     primary_sha256: &str,
-    vae_sha256: &str,
+    vae_weights_fp: &str,
     width: u32,
     height: u32,
     txt_tokens: usize,
-    turbo: bool,
-    loras: &[Flux2LoraSlot],
+    _turbo: bool,
+    _loras: &[Flux2LoraSlot],
     quant_policy: QuantPolicy,
 ) -> WarmRunnerKey {
-    let adapters = loras
-        .iter()
-        .map(|s| WarmAdapterKey::new(s.slot_name.clone(), s.sha256.clone(), "lora", 1.0));
     WarmRunnerKey::new(
         ModelFamily::Flux2,
         device,
         vram_budget_bytes,
         primary_sha256,
-        vae_sha256,
+        vae_weights_fp,
         quant_policy,
     )
-    .with_adapters(adapters)
     .with_flag("variant", variant_name)
     .with_flag("width", width.to_string())
     .with_flag("height", height.to_string())
     .with_flag("txt_tokens", txt_tokens.to_string())
-    .with_flag("turbo", turbo.to_string())
 }
 
 /// Resident GPU runner for `ModelFamily::Flux2` cached across warm invokes, holding the
-/// `Flux2GpuRunner` (DiT + captured `StepGraph` + attached `LoraSet`) and, when VRAM >= 24 GiB,
-/// co-resident VAE decoder & lazy reference VAE encoder so warm invokes skip VAE reloads too.
+/// `Flux2GpuRunner` (DiT + captured `StepGraph` + hot-swappable `LoraSet`) and, when VRAM >= 24 GiB,
+/// co-resident VAE decoder & shared reference `Flux2Vae` encoder so warm invokes skip VAE reloads too.
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmFlux2Runner {
     pub(crate) runner: flux_2::runner::gpu::Flux2GpuRunner,
+    pub(crate) active_adapters: Vec<WarmAdapterKey>,
     pub(crate) vae_engine: Option<Arc<strassen::engine::Engine>>,
     pub(crate) vae_decoder: Option<sdxl::vae::gpu::AutoencoderKlGpuDecoder>,
-    pub(crate) vae_encoder: Option<flux_2::Flux2Vae>,
+    pub(crate) shared_vae: Option<SharedFlux2VaeEntry>,
 }
 
 #[cfg(feature = "cuda")]
@@ -288,6 +300,9 @@ impl WarmFlux2Runner {
         self.runner.engine().release_ephemeral_buffers();
         if let Some(vae_engine) = &self.vae_engine {
             vae_engine.release_ephemeral_buffers();
+        }
+        if let Some(shared) = &self.shared_vae {
+            shared.engine.release_ephemeral_buffers();
         }
     }
 }
@@ -377,6 +392,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     vae_checkpoint: Option<Arc<Checkpoint>>,
     lora_slots: &[Flux2LoraSlot],
     warm_cache: &ConstructionWarmCache,
+    shared_flux2_vae: &SharedFlux2VaeCache,
     device: i32,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
@@ -630,13 +646,17 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         Ok((images, false))
     };
 
+    let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(device, &vae_source_ck);
+    let vae_warm_tag = vae_key.warm_key_tag();
+    let requested_adapters = flux2_adapter_keys(lora_slots);
+
     if coresident_vae {
         let warm_key = build_flux2_warm_key(
             device,
             vram_budget_bytes,
             variant_name,
             &primary_checkpoint.id().sha256,
-            &vae_source_ck.id().sha256,
+            &vae_warm_tag,
             params.width,
             params.height,
             txt_tokens as usize,
@@ -649,53 +669,75 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             let _ = strassen::alloc::reclaim_idle(ev_dev, true);
         }
         let mut warm = match cached {
-            Some(WarmRunner::Flux2(runner)) => *runner,
+            Some(WarmRunner::Flux2(mut runner)) => {
+                if runner.active_adapters != requested_adapters {
+                    let t_swap = Instant::now();
+                    let lora_set = load_flux2_lora_set(lora_slots)?;
+                    runner.runner.set_loras(lora_set);
+                    runner.active_adapters = requested_adapters.clone();
+                    tracing::info!(
+                        lora_slots = lora_slots.len(),
+                        swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                        "FLUX.2 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                    );
+                }
+                *runner
+            }
             _ => WarmFlux2Runner {
                 runner: build_flux2_runner()?,
+                active_adapters: requested_adapters.clone(),
                 vae_engine: None,
                 vae_decoder: None,
-                vae_encoder: None,
+                shared_vae: None,
             },
         };
 
         let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
-            // Phase 0b (flux2_edit): Lazily initialize & reuse co-resident `Flux2Vae` encoder.
+            // Phase 0b (flux2_edit): Reuse weight-hash-keyed shared `Flux2Vae` across
+            // `flux-2`, `fibo-2`, and `flux-3-klein` (0s VAE reload when weights match).
             let encoded_refs = if !extras.references.is_empty() {
                 let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> =
                     Vec::with_capacity(extras.references.len());
                 for src in &extras.references {
                     decoded_refs.push(src.decode_rgb()?);
                 }
-                if warm.vae_engine.is_none() {
-                    warm.vae_engine = Some(Engine::cuda(
-                        EngineConfig::new()
-                            .with_device(device)
-                            .with_sidecar_path(sidecar_path)
-                            .with_vmm_streaming(false),
-                    )?);
+                if warm.shared_vae.is_none() {
+                    let (entry, cache_hit) = shared_flux2_vae.get_or_try_insert_with(
+                        vae_key.clone(),
+                        || -> Result<SharedFlux2VaeEntry> {
+                            let engine = Engine::cuda(
+                                EngineConfig::new()
+                                    .with_device(device)
+                                    .with_sidecar_path(sidecar_path)
+                                    .with_vmm_streaming(false),
+                            )?;
+                            let vae = flux_2::Flux2Vae::from_checkpoint(
+                                Arc::clone(&engine),
+                                Arc::clone(&vae_source_ck),
+                            )
+                            .map_err(|e| Error::Config(format!("FLUX.2 shared VAE init: {e}")))?;
+                            Ok(SharedFlux2VaeEntry {
+                                vae: Arc::new(vae),
+                                engine,
+                            })
+                        },
+                    )?;
+                    if cache_hit {
+                        tracing::info!(
+                            vae_weights_fp = %vae_key.weights_fingerprint,
+                            vae_config_fp = %vae_key.config_fingerprint,
+                            "FLUX.2 reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+                        );
+                    }
+                    warm.shared_vae = Some(entry);
                 }
-                let vae_engine = warm
-                    .vae_engine
+                let shared = warm
+                    .shared_vae
                     .as_ref()
-                    .expect("FLUX.2 vae_engine initialized above");
-                if warm.vae_encoder.is_none() {
-                    warm.vae_encoder = Some(
-                        flux_2::Flux2Vae::encoder_from_checkpoint(
-                            Arc::clone(vae_engine),
-                            Arc::clone(&vae_source_ck),
-                        )
-                        .map_err(|e| {
-                            Error::Config(format!("FLUX.2 reference VAE encoder init: {e}"))
-                        })?,
-                    );
-                }
-                let flux2_vae = warm
-                    .vae_encoder
-                    .as_ref()
-                    .expect("FLUX.2 vae_encoder initialized above");
+                    .expect("FLUX.2 shared_vae initialized above");
                 Some(encode_refs_with(
-                    vae_engine,
-                    flux2_vae,
+                    &shared.engine,
+                    &shared.vae,
                     &decoded_refs,
                     &mut peak_vram_bytes,
                 )?)

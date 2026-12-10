@@ -14,9 +14,10 @@ use super::retention::{self, Hold};
 use super::{fail, invalid, BorrowedObjects, Error, Result, Store};
 use crate::format::{
     self, decode, is_header, Body, Component, Header, Location, ObjectRef,
-    PartBytes, Pipeline, Tensor, Tree, CHUNKS_DIR,
+    PartBytes, Pipeline, Tensor, Tree, Value as FormatValue, CHUNKS_DIR,
 };
 use crate::io::{Copy, Dst, ReadOpts, Src};
+use crate::sha256::{hex as sha256_hex, Sha256};
 
 type ChunkIndex = Arc<BTreeMap<String, (u64, usize)>>;
 
@@ -300,6 +301,18 @@ impl Checkpoint {
             let has: Vec<&str> = self.components().iter().map(|c| c.name.as_str()).collect();
             format::Error::Invalid(format!("no component {name:?} (has {has:?})")).into()
         })
+    }
+
+    /// Deterministic SHA-256 fingerprint over the sorted weighted tensors of `component` ONLY,
+    /// strictly excluding tokenizer/processor/chat-template assets, `component.config`,
+    /// `component.class`, and checkpoint header metadata (`Header::metadata`, `Header::pipeline`).
+    ///
+    /// Two checkpoints sharing identical weight tensors (e.g. `Qwen3-VL-4B` packaged with
+    /// different `tokenizer_config.json` / `chat_template.jinja` / `processor/*` assets, or
+    /// `Flux2Vae` packaged across `flux-2`, `fibo-2`, and `flux-3-klein`) produce the exact same
+    /// 64-character lowercase hex digest with zero disk reads.
+    pub fn component_weights_fingerprint(&self, component: &str) -> Result<String> {
+        component_weights_fingerprint(self, component)
     }
 
     /// Chunk `i`'s file (`i` indexes `Header::chunks`).
@@ -590,6 +603,125 @@ fn folder_file(dir: &Path, object: &ObjectRef) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
+/// Compute a deterministic SHA-256 fingerprint over the sorted weighted tensors of `component`
+/// in `checkpoint` ONLY — strictly excluding tokenizer/processor/chat-template assets,
+/// `component.config`, `component.class`, and checkpoint header metadata.
+///
+/// Hashes each sorted tensor's `(tensor_key, dtype, shape, encoding_if_any, spans)` where every
+/// span identifies `(chunk_sha256, span_start, span_length)` rather than numeric chunk index so
+/// two checkpoints with identical weights and different companion components or metadata assets
+/// always map to the same 64-char hex digest.
+pub fn component_weights_fingerprint(checkpoint: &Checkpoint, component: &str) -> Result<String> {
+    fn feed_str(h: &mut Sha256, s: &str) {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+
+    fn feed_shape(h: &mut Sha256, shape: &[u64]) {
+        h.update(&(shape.len() as u64).to_le_bytes());
+        for &d in shape {
+            h.update(&d.to_le_bytes());
+        }
+    }
+
+    fn feed_value(h: &mut Sha256, val: &FormatValue) {
+        match val {
+            FormatValue::Bool(b) => {
+                h.update(b"B");
+                h.update(&[u8::from(*b)]);
+            }
+            FormatValue::Int(i) => {
+                h.update(b"I");
+                h.update(&i.to_le_bytes());
+            }
+            FormatValue::Str(s) => {
+                h.update(b"S");
+                feed_str(h, s);
+            }
+            FormatValue::List(items) => {
+                h.update(b"L");
+                h.update(&(items.len() as u64).to_le_bytes());
+                for item in items {
+                    feed_value(h, item);
+                }
+            }
+            FormatValue::Map(map) => {
+                h.update(b"M");
+                h.update(&(map.len() as u64).to_le_bytes());
+                for (k, v) in map {
+                    feed_str(h, k);
+                    feed_value(h, v);
+                }
+            }
+        }
+    }
+
+    fn feed_location(h: &mut Sha256, header: &Header, loc: &Location) -> Result<()> {
+        let spans = header.spans(loc);
+        h.update(&(spans.len() as u64).to_le_bytes());
+        for span in spans {
+            let chunk = header.chunks.get(span.chunk).ok_or_else(|| {
+                format::Error::Invalid(format!(
+                    "tensor span references out-of-range chunk {}",
+                    span.chunk
+                ))
+            })?;
+            feed_str(h, &chunk.sha256);
+            h.update(&span.start.to_le_bytes());
+            h.update(&span.length.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    let comp = checkpoint.component(component)?;
+    if comp.tensors.is_empty() {
+        return Err(format::Error::Invalid(format!(
+            "component {component:?} has no weight tensors"
+        ))
+        .into());
+    }
+    let header = checkpoint.header();
+
+    let mut sorted_tensors: Vec<&Tensor> = comp.tensors.iter().collect();
+    sorted_tensors.sort_by(|a, b| a.key.cmp(&b.key));
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"tensorfs-component-weights-v1\0");
+    hasher.update(&(sorted_tensors.len() as u64).to_le_bytes());
+
+    for tensor in sorted_tensors {
+        feed_str(&mut hasher, &tensor.key);
+        feed_str(&mut hasher, tensor.dtype.name());
+        feed_shape(&mut hasher, &tensor.shape);
+        match &tensor.body {
+            Body::Data(loc) => {
+                hasher.update(b"D");
+                feed_location(&mut hasher, header, loc)?;
+            }
+            Body::Encoded { encoding, parts } => {
+                hasher.update(b"E");
+                feed_str(&mut hasher, &encoding.scheme);
+                hasher.update(&(encoding.params.len() as u64).to_le_bytes());
+                for (k, v) in &encoding.params {
+                    feed_str(&mut hasher, k);
+                    feed_value(&mut hasher, v);
+                }
+                let mut sorted_parts: Vec<&_> = parts.iter().collect();
+                sorted_parts.sort_by(|a, b| a.role.cmp(&b.role));
+                hasher.update(&(sorted_parts.len() as u64).to_le_bytes());
+                for part in sorted_parts {
+                    feed_str(&mut hasher, &part.role);
+                    feed_str(&mut hasher, part.dtype.name());
+                    feed_shape(&mut hasher, &part.shape);
+                    feed_location(&mut hasher, header, &part.at())?;
+                }
+            }
+        }
+    }
+
+    Ok(sha256_hex(&hasher.finish()))
+}
+
 /// The chunks the tensors of `components` (every component when `None`) live in, then their
 /// assets; each once.
 pub fn wanted(header: &Header, components: Option<&[String]>) -> Result<Vec<ObjectRef>> {
@@ -772,5 +904,184 @@ mod tests {
         let oob = Location { chunk: 99, offset: 0, length: 16 };
         let mut oob_buf = vec![0u8; 16];
         assert!(ck.read_targets_host(&mut [(&oob, &mut oob_buf)]).is_err());
+    }
+
+    #[test]
+    fn component_weights_fingerprint_ignores_metadata_and_assets_and_detects_weight_changes() {
+        use crate::format::{Encoding, Metadata, Part};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let w0 = store.put_bytes(&[1u8; 64]).unwrap();
+        let w1 = store.put_bytes(&[2u8; 64]).unwrap();
+        let w_extra = store.put_bytes(&[9u8; 32]).unwrap();
+        let tok_a = store.put_bytes(b"{\"chat_template\": \"template-a\"}").unwrap();
+        let tok_b = store.put_bytes(b"{\"chat_template\": \"template-b-different\"}").unwrap();
+        let jinja_b = store.put_bytes(b"{% for m in messages %}{{ m }}{% endfor %}").unwrap();
+
+        // Checkpoint A: tensors in order [a, b], tokenizer_config A, header metadata A, chunks [w0, w1].
+        let mut assets_a = BTreeMap::new();
+        assets_a.insert("tokenizer_config.json".into(), tok_a);
+        let mut meta_a: Metadata = BTreeMap::new();
+        meta_a.insert("source".into(), FormatValue::Str("dreamfast/qwen3-vl-4b-heretic".into()));
+        let comp_a = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("transformers", "4.50.0", "Qwen3VLModel"),
+            config: [("chat_template".into(), serde_json::json!("a"))].into_iter().collect(),
+            tensors: vec![
+                Tensor {
+                    key: "layers.0.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 8],
+                    body: Body::Data(Location { chunk: 0, offset: 0, length: 64 }),
+                },
+                Tensor {
+                    key: "layers.1.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 8],
+                    body: Body::Data(Location { chunk: 1, offset: 0, length: 64 }),
+                },
+            ],
+            assets: assets_a,
+            config_file: None,
+        };
+        let hdr_a = Header::new(vec![w0.clone(), w1.clone()], None, vec![comp_a], meta_a).unwrap();
+        let ck_a = store.checkpoint(&store.put_bytes(&hdr_a.to_cbor().unwrap()).unwrap()).unwrap();
+
+        // Checkpoint B: IDENTICAL weights, but:
+        // - tensors listed in reverse order [b, a]
+        // - extra unrelated chunk prepended so chunk indices shifted (0->1, 1->2)!
+        // - completely different tokenizer/chat_template assets, processor sibling component,
+        //   component.config, component.class, and Header::metadata!
+        let mut assets_b = BTreeMap::new();
+        assets_b.insert("tokenizer_config.json".into(), tok_b);
+        assets_b.insert("chat_template.jinja".into(), jinja_b);
+        let mut meta_b: Metadata = BTreeMap::new();
+        meta_b.insert("source".into(), FormatValue::Str("bria/qwen3-vl-4b-fibo".into()));
+        let comp_b = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("transformers", "4.51.0", "Qwen3VLForConditionalGeneration"),
+            config: [("chat_template".into(), serde_json::json!("b"))].into_iter().collect(),
+            tensors: vec![
+                Tensor {
+                    key: "layers.1.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 8],
+                    body: Body::Data(Location { chunk: 2, offset: 0, length: 64 }),
+                },
+                Tensor {
+                    key: "layers.0.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 8],
+                    body: Body::Data(Location { chunk: 1, offset: 0, length: 64 }),
+                },
+            ],
+            assets: assets_b,
+            config_file: Some("alt_config.json".into()),
+        };
+        let proc_comp = Component {
+            name: "processor".into(),
+            class: ClassRef::new("transformers", "4.51.0", "Qwen3VLProcessor"),
+            ..Default::default()
+        };
+        let hdr_b = Header::new(
+            vec![w_extra.clone(), w0.clone(), w1.clone()],
+            None,
+            vec![comp_b, proc_comp],
+            meta_b,
+        )
+        .unwrap();
+        let ck_b = store.checkpoint(&store.put_bytes(&hdr_b.to_cbor().unwrap()).unwrap()).unwrap();
+
+        assert_ne!(
+            ck_a.id().sha256,
+            ck_b.id().sha256,
+            "checkpoint header digests must differ"
+        );
+        let fp_a = component_weights_fingerprint(&ck_a, "text_encoder").unwrap();
+        let fp_b = component_weights_fingerprint(&ck_b, "text_encoder").unwrap();
+        assert_eq!(fp_a.len(), 64);
+        assert_eq!(
+            fp_a, fp_b,
+            "identical weight tensors with different tokenizer/chat-template metadata & chunk indices must share the exact same weights fingerprint"
+        );
+
+        // Checkpoint C: different weight bytes -> MUST produce a distinct fingerprint!
+        let w1_diff = store.put_bytes(&[3u8; 64]).unwrap();
+        let comp_c = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("transformers", "4.50.0", "Qwen3VLModel"),
+            tensors: vec![
+                Tensor {
+                    key: "layers.0.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 8],
+                    body: Body::Data(Location { chunk: 0, offset: 0, length: 64 }),
+                },
+                Tensor {
+                    key: "layers.1.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 8],
+                    body: Body::Data(Location { chunk: 1, offset: 0, length: 64 }),
+                },
+            ],
+            ..Default::default()
+        };
+        let hdr_c = Header::new(vec![w0.clone(), w1_diff], None, vec![comp_c], BTreeMap::new()).unwrap();
+        let ck_c = store.checkpoint(&store.put_bytes(&hdr_c.to_cbor().unwrap()).unwrap()).unwrap();
+        let fp_c = component_weights_fingerprint(&ck_c, "text_encoder").unwrap();
+        assert_ne!(fp_a, fp_c, "distinct weight bytes must produce distinct fingerprint");
+
+        // Checkpoint D: encoded tensor scheme/parts are included in the fingerprint!
+        let w_enc = store.put_bytes(&[1u8; 8192]).unwrap();
+        let enc_comp = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("test", "1", "Enc"),
+            tensors: vec![Tensor {
+                key: "layers.0.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![4, 8],
+                body: Body::Encoded {
+                    encoding: Encoding {
+                        scheme: "int8.convrot".into(),
+                        params: [("block_size".into(), FormatValue::Int(32))].into_iter().collect(),
+                    },
+                    parts: vec![
+                        Part {
+                            role: "data".into(),
+                            dtype: Dtype::I8,
+                            shape: vec![4, 8],
+                            chunk: 0,
+                            offset: 0,
+                            length: 32,
+                        },
+                        Part {
+                            role: "scale".into(),
+                            dtype: Dtype::F32,
+                            shape: vec![4],
+                            chunk: 0,
+                            offset: 4096,
+                            length: 16,
+                        },
+                    ],
+                },
+            }],
+            ..Default::default()
+        };
+        let hdr_d = Header::new(vec![w_enc], None, vec![enc_comp], BTreeMap::new()).unwrap();
+        let ck_d = store.checkpoint(&store.put_bytes(&hdr_d.to_cbor().unwrap()).unwrap()).unwrap();
+        let fp_d = component_weights_fingerprint(&ck_d, "text_encoder").unwrap();
+        assert_ne!(fp_a, fp_d);
+
+        // Missing component returns Err.
+        assert!(component_weights_fingerprint(&ck_a, "nonexistent").is_err());
+
+        // Empty-tensor component (e.g. processor / metadata-only stub) MUST return Err rather
+        // than a constant colliding hash!
+        assert!(
+            component_weights_fingerprint(&ck_b, "processor").is_err(),
+            "empty-tensor component must be rejected to prevent hash collisions"
+        );
     }
 }

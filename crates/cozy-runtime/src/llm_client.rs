@@ -96,6 +96,11 @@ pub struct LlmClientConfig {
     /// Optional component name inside `model_snapshot` (e.g. `"text_encoder"`) sent in
     /// `Binding.components` during `Command::Load`.
     pub model_component: Option<String>,
+    /// Optional content-addressed weight-tensor SHA-256 fingerprint (`component_weights_fingerprint`)
+    /// identifying the LLM's weight tensors strictly excluding tokenizer/chat-template/header
+    /// metadata. When two checkpoints share identical weights, `cozy-llama` reuses the resident
+    /// GPU model with 0s reload while refreshing lightweight tokenizer/chat-template assets.
+    pub weights_fingerprint: Option<String>,
     /// Optional precomputed `.safetensors` hidden-state override (deterministic parity / offline
     /// GPU benchmarks without running `cozy-llama` twice).
     pub precomputed_safetensors: Option<PathBuf>,
@@ -136,6 +141,7 @@ impl Default for LlmClientConfig {
             model_snapshot: None,
             model_store: None,
             model_component: None,
+            weights_fingerprint: None,
             precomputed_safetensors: None,
             allow_synthetic_fallback: false,
             auto_spawn: false,
@@ -201,6 +207,7 @@ impl LlmClientConfig {
             model_snapshot: self.model_snapshot.clone().or(env_cfg.model_snapshot),
             model_store: self.model_store.clone().or(env_cfg.model_store),
             model_component: self.model_component.clone().or(env_cfg.model_component),
+            weights_fingerprint: self.weights_fingerprint.clone(),
             precomputed_safetensors: self
                 .precomputed_safetensors
                 .clone()
@@ -217,19 +224,8 @@ impl LlmClientConfig {
     }
 }
 
-/// Canonical DiT-family-agnostic `cozy-llama` construction key derived solely from
-/// `(snapshot_sha, component)` so sibling diffusion packages sharing the same text encoder
-/// (e.g. `fibo-2`, `krea-2`, `p-h3-image`, `flux-3-klein` sharing Qwen3-4B) reuse one resident
-/// model in the shared GPU `cozy-llama` daemon with zero reload and zero duplicate VRAM.
-pub fn llm_construction_key(snapshot: &Path, component: Option<&str>) -> String {
-    let raw = snapshot.to_string_lossy();
-    let trimmed = raw.strip_prefix("sha256:").unwrap_or(&raw);
-    let tag: String = if trimmed.len() >= 12 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        trimmed[..12].to_ascii_lowercase()
-    } else {
-        tensorfs::sha256::hex_digest(raw.as_bytes())[..12].to_owned()
-    };
-    let comp = component
+fn normalize_llm_component_tag(component: Option<&str>) -> Option<String> {
+    component
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .map(|c| {
@@ -243,10 +239,75 @@ pub fn llm_construction_key(snapshot: &Path, component: Option<&str>) -> String 
                 })
                 .take(32)
                 .collect::<String>()
+        })
+        .filter(|c| !c.is_empty())
+}
+
+/// Canonical DiT-family-agnostic `cozy-llama` construction key derived from a component's
+/// weight-tensor SHA-256 fingerprint (`tensorfs::store::component_weights_fingerprint`).
+///
+/// Owner decision (2026-12-10, #4297): Two checkpoints sharing identical GPU weights with
+/// different tokenizer/chat-template/processor metadata (e.g. `dreamfast/qwen3-vl-4b-heretic`
+/// vs `-fibo` vs `-klein`) derive the exact same `cozy-llama` GPU weight key and share one
+/// resident GPU model with 0s reload.
+pub fn llm_construction_key_for_weights(
+    weights_fingerprint: &str,
+    component: Option<&str>,
+) -> String {
+    let trimmed = weights_fingerprint
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or_else(|| weights_fingerprint.trim());
+    let tag: String = if trimmed.len() >= 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        trimmed[..16].to_ascii_lowercase()
+    } else {
+        tensorfs::sha256::hex_digest(trimmed.as_bytes())[..16].to_owned()
+    };
+    match normalize_llm_component_tag(component) {
+        Some(c) => format!("llm-w-{tag}-{c}"),
+        None => format!("llm-w-{tag}"),
+    }
+}
+
+/// Derive the canonical weight-hash-keyed `cozy-llama` construction key from an opened TensorFS
+/// [`tensorfs::store::Checkpoint`], falling back to [`llm_construction_key`] if the component
+/// cannot be fingerprinted.
+pub fn llm_construction_key_for_checkpoint(
+    checkpoint: &tensorfs::store::Checkpoint,
+    snapshot: &Path,
+    component: Option<&str>,
+) -> (String, Option<String>) {
+    let comp_name = component
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .or_else(|| {
+            checkpoint
+                .components()
+                .iter()
+                .find(|c| !c.tensors.is_empty())
+                .map(|c| c.name.as_str())
         });
-    match comp {
-        Some(c) if !c.is_empty() => format!("llm-{tag}-{c}"),
-        _ => format!("llm-{tag}"),
+    if let Some(name) = comp_name
+        && let Ok(fp) = tensorfs::store::component_weights_fingerprint(checkpoint, name)
+    {
+        return (llm_construction_key_for_weights(&fp, component), Some(fp));
+    }
+    (llm_construction_key(snapshot, component), None)
+}
+
+/// Canonical DiT-family-agnostic `cozy-llama` construction key derived from `(snapshot_sha,
+/// component)` (fallback when no opened `Checkpoint` is available for weight-tensor hashing).
+pub fn llm_construction_key(snapshot: &Path, component: Option<&str>) -> String {
+    let raw = snapshot.to_string_lossy();
+    let trimmed = raw.strip_prefix("sha256:").unwrap_or(&raw);
+    let tag: String = if trimmed.len() >= 12 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        trimmed[..12].to_ascii_lowercase()
+    } else {
+        tensorfs::sha256::hex_digest(raw.as_bytes())[..12].to_owned()
+    };
+    match normalize_llm_component_tag(component) {
+        Some(c) => format!("llm-{tag}-{c}"),
+        None => format!("llm-{tag}"),
     }
 }
 
@@ -1158,6 +1219,7 @@ pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
     loaded_snapshot: Option<PathBuf>,
     loaded_store: Option<PathBuf>,
     loaded_component: Option<String>,
+    loaded_weights_fingerprint: Option<String>,
 }
 
 impl<S: Read + Write> CozyLlamaClient<S> {
@@ -1216,6 +1278,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         self.loaded_snapshot = None;
         self.loaded_store = None;
         self.loaded_component = None;
+        self.loaded_weights_fingerprint = None;
         Ok(())
     }
 }
@@ -1263,6 +1326,7 @@ impl CozyLlamaClient<LocalStream> {
                 config.model_snapshot.as_deref(),
                 config.model_store.as_deref(),
                 config.model_component.as_deref(),
+                config.weights_fingerprint.as_deref(),
             ) {
                 Ok(()) => return Ok(client),
                 Err(Error::Io(_)) if attempt + 1 < max_attempts => {
@@ -1294,7 +1358,7 @@ impl CozyLlamaClient<LocalStream> {
             None,
         );
         client.endpoint_path = Some(endpoint.to_path_buf());
-        client.handshake_inner(None, None, None)?;
+        client.handshake_inner(None, None, None, None)?;
         client.unload_to_ram()
     }
 
@@ -1338,15 +1402,22 @@ impl CozyLlamaClient<LocalStream> {
                 || (!client.loaded && config.model_snapshot.is_some())
                 || binding_changed;
             if needs_load {
-                // Release the previous loaded construction (e.g. 4B VLM upsampler <-> text_encoder)
-                // BEFORE loading the replacement so `cozy-llama` drops the old 8-16 GiB model from
-                // VRAM cleanly (`Command::Release` is fire-and-forget and produces no reply frame).
                 let old_construction = client.construction.clone();
-                let release_res = if client.loaded && !old_construction.is_empty() {
+                let same_weights = client.loaded
+                    && client.loaded_weights_fingerprint.is_some()
+                    && client.loaded_weights_fingerprint == config.weights_fingerprint;
+                // When switching to a genuinely different LLM model (different or unknown weight
+                // fingerprint), release the previous construction BEFORE loading the replacement
+                // so `cozy-llama` never holds two 8–24 GiB models co-resident in VRAM.
+                // When weight-tensor fingerprints match (e.g. identical Qwen3-VL-4B weights with
+                // different tokenizer/chat-template metadata), skip pre-release so `cozy-llama`
+                // reuses the resident GPU weights with 0s reload!
+                let release_res = if !same_weights && client.loaded && !old_construction.is_empty()
+                {
                     write_frame(
                         &mut client.stream,
                         &Command::Release(Release {
-                            constructions: vec![old_construction],
+                            constructions: vec![old_construction.clone()],
                         }),
                     )
                     .map_err(Error::Io)
@@ -1360,14 +1431,45 @@ impl CozyLlamaClient<LocalStream> {
                         config.model_snapshot.as_deref(),
                         config.model_store.as_deref(),
                         config.model_component.as_deref(),
+                        config.weights_fingerprint.as_deref(),
                     )
                 }) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if same_weights
+                            && !old_construction.is_empty()
+                            && old_construction != client.construction
+                        {
+                            let _ = write_frame(
+                                &mut client.stream,
+                                &Command::Release(Release {
+                                    constructions: vec![old_construction],
+                                }),
+                            );
+                        }
+                    }
                     Err(Error::Io(_)) => {
                         *cache = None;
                         *cache = Some(Self::connect(config)?);
                     }
-                    Err(other) => return Err(other),
+                    Err(other) => {
+                        // If we skipped pre-releasing `old_construction` because weights matched
+                        // and the replacement `Load` failed, release `old_construction` when it
+                        // differs from the target construction (or clear loaded state cleanly) so
+                        // `cozy-llama` never leaks an orphaned construction handle.
+                        if same_weights && !old_construction.is_empty() {
+                            let _ = write_frame(
+                                &mut client.stream,
+                                &Command::Release(Release {
+                                    constructions: vec![old_construction],
+                                }),
+                            );
+                        }
+                        client.loaded_snapshot = None;
+                        client.loaded_store = None;
+                        client.loaded_component = None;
+                        client.loaded_weights_fingerprint = None;
+                        return Err(other);
+                    }
                 }
             }
         } else {
@@ -1464,6 +1566,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             loaded_snapshot: None,
             loaded_store: None,
             loaded_component: None,
+            loaded_weights_fingerprint: None,
         }
     }
 
@@ -1490,7 +1593,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         model_store: Option<&Path>,
         model_component: Option<&str>,
     ) -> Result<()> {
-        self.handshake_inner(model_snapshot, model_store, model_component)
+        self.handshake_inner(model_snapshot, model_store, model_component, None)
             .map_err(|e| self.enrich_io_error("handshake", e))
     }
 
@@ -1499,6 +1602,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         model_snapshot: Option<&Path>,
         model_store: Option<&Path>,
         model_component: Option<&str>,
+        weights_fingerprint: Option<&str>,
     ) -> Result<()> {
         if !self.started {
             let hello = self.send_and_recv(&Command::Hello)?;
@@ -1583,6 +1687,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             self.loaded_component = model_component
                 .filter(|c| !c.is_empty())
                 .map(str::to_owned);
+            self.loaded_weights_fingerprint = weights_fingerprint.map(str::to_owned);
         }
         Ok(())
     }
@@ -1602,7 +1707,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         query: &LlmHiddenStateQuery,
     ) -> Result<ExtractedHiddenStates> {
         if !self.started {
-            self.handshake_inner(None, None, None)?;
+            self.handshake_inner(None, None, None, None)?;
         }
 
         let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1797,7 +1902,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         query: &LlmHiddenStateQuery,
     ) -> Result<(Value, Vec<u8>)> {
         if !self.started {
-            self.handshake_inner(None, None, None)?;
+            self.handshake_inner(None, None, None, None)?;
         }
 
         let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1931,7 +2036,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
 
     fn generate_caption_inner(&mut self, query: &LlmGenerateQuery) -> Result<String> {
         if !self.started {
-            self.handshake_inner(None, None, None)?;
+            self.handshake_inner(None, None, None, None)?;
         }
 
         let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -5767,5 +5872,260 @@ pub(crate) mod tests {
         assert!(acquired.is_ok(), "stale dead-PID lock must be reclaimed: {acquired:?}");
         drop(acquired);
         assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn llm_construction_key_for_checkpoint_shares_identical_weights_across_different_tokenizer_assets() {
+        use std::collections::BTreeMap;
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let w_shared = store.put_bytes(&[42u8; 64]).unwrap();
+        let w_other = store.put_bytes(&[99u8; 64]).unwrap();
+        let tok_heretic = store.put_bytes(b"{\"chat_template\":\"heretic\"}").unwrap();
+        let tok_fibo = store.put_bytes(b"{\"chat_template\":\"fibo\"}").unwrap();
+        let tok_klein = store.put_bytes(b"{\"chat_template\":\"klein\"}").unwrap();
+
+        let make_te_ck = |chunk: tensorfs::format::ObjectRef, tok: tensorfs::format::ObjectRef| {
+            let mut assets = BTreeMap::new();
+            assets.insert("tokenizer_config.json".into(), tok);
+            let comp = Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("transformers", "4.50", "Qwen3VLModel"),
+                config: Config::default(),
+                tensors: vec![Tensor {
+                    key: "model.layers.0.self_attn.q_proj.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 8],
+                    body: Body::Data(Location { chunk: 0, offset: 0, length: 64 }),
+                }],
+                assets,
+                ..Default::default()
+            };
+            let hdr = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+            let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            store.checkpoint_by_digest(&href.sha256).unwrap()
+        };
+
+        let ck_heretic = make_te_ck(w_shared.clone(), tok_heretic);
+        let ck_fibo = make_te_ck(w_shared.clone(), tok_fibo);
+        let ck_klein = make_te_ck(w_shared, tok_klein.clone());
+        let ck_distinct = make_te_ck(w_other, tok_klein);
+
+        // Header digests are all distinct because tokenizer_config.json differs.
+        assert_ne!(ck_heretic.id().sha256, ck_fibo.id().sha256);
+        assert_ne!(ck_fibo.id().sha256, ck_klein.id().sha256);
+
+        let (key_h, fp_h) = llm_construction_key_for_checkpoint(
+            &ck_heretic,
+            Path::new(&ck_heretic.id().sha256),
+            Some("text_encoder"),
+        );
+        let (key_f, fp_f) = llm_construction_key_for_checkpoint(
+            &ck_fibo,
+            Path::new(&ck_fibo.id().sha256),
+            Some("text_encoder"),
+        );
+        let (key_k, fp_k) = llm_construction_key_for_checkpoint(
+            &ck_klein,
+            Path::new(&ck_klein.id().sha256),
+            Some("text_encoder"),
+        );
+        let (key_d, fp_d) = llm_construction_key_for_checkpoint(
+            &ck_distinct,
+            Path::new(&ck_distinct.id().sha256),
+            Some("text_encoder"),
+        );
+
+        assert!(key_h.starts_with("llm-w-"));
+        assert_eq!(fp_h, fp_f);
+        assert_eq!(fp_f, fp_k);
+        assert_eq!(key_h, key_f);
+        assert_eq!(key_f, key_k);
+        assert_ne!(fp_h, fp_d);
+        assert_ne!(key_h, key_d);
+
+        // Empty-tensor component first, weighted component second -> `component = None` skips
+        // the empty-tensor component and still fingerprints the weighted component!
+        let proc_empty = Component {
+            name: "processor".into(),
+            class: ClassRef::new("transformers", "4.50", "Qwen3VLProcessor"),
+            ..Default::default()
+        };
+        let weighted = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("transformers", "4.50", "Qwen3VLModel"),
+            tensors: vec![Tensor {
+                key: "model.layers.0.self_attn.q_proj.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![4, 8],
+                body: Body::Data(Location { chunk: 0, offset: 0, length: 64 }),
+            }],
+            ..Default::default()
+        };
+        let hdr_mixed = Header::new(
+            vec![store.put_bytes(&[42u8; 64]).unwrap()],
+            None,
+            vec![proc_empty.clone(), weighted],
+            Metadata::new(),
+        )
+        .unwrap();
+        let ck_mixed = store
+            .checkpoint_by_digest(&store.put_bytes(&hdr_mixed.to_cbor().unwrap()).unwrap().sha256)
+            .unwrap();
+        let (key_none_comp, fp_none_comp) = llm_construction_key_for_checkpoint(
+            &ck_mixed,
+            Path::new(&ck_mixed.id().sha256),
+            None,
+        );
+        assert_eq!(fp_none_comp, fp_h);
+        assert!(key_none_comp.starts_with("llm-w-"));
+
+        // Explicitly targeting an empty-tensor component falls back cleanly to snapshot key!
+        let (key_empty_comp, fp_empty_comp) = llm_construction_key_for_checkpoint(
+            &ck_mixed,
+            Path::new(&ck_mixed.id().sha256),
+            Some("processor"),
+        );
+        assert!(fp_empty_comp.is_none());
+        assert_eq!(
+            key_empty_comp,
+            llm_construction_key(Path::new(&ck_mixed.id().sha256), Some("processor"))
+        );
+    }
+
+    #[test]
+    fn extract_reusing_skips_pre_release_when_weights_fingerprint_matches_across_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("weight-reuse.ipc");
+        let listener = platform::ipc::LocalListener::bind(&sock).unwrap();
+
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let events_srv = std::sync::Arc::clone(&events);
+        let srv = std::thread::spawn(move || {
+            let own = platform::process::Birth::own()
+                .and_then(|b| platform::process::Exact::open(&b))
+                .unwrap()
+                .unwrap();
+            let mut stream = listener.accept_unless(&own).unwrap().unwrap();
+            let mut prepared_req: Option<String> = None;
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                match Command::decode(&raw).unwrap() {
+                    Command::Hello => {
+                        write_frame(
+                            &mut stream,
+                            &json!({"reply": "hello", "ok": true, "pid": std::process::id()}),
+                        )
+                        .unwrap();
+                    }
+                    Command::Start(_) => {
+                        write_frame(&mut stream, &json!({"reply": "start", "ok": true})).unwrap();
+                    }
+                    Command::Load(load) => {
+                        let snap = load.models.first().map(|m| m.snapshot.as_str()).unwrap_or("");
+                        events_srv
+                            .lock()
+                            .unwrap()
+                            .push(format!("load:{}:{snap}", load.construction));
+                        write_frame(&mut stream, &json!({"reply": "load", "ok": true, "reused": true}))
+                            .unwrap();
+                    }
+                    Command::Release(rel) => {
+                        for c in &rel.constructions {
+                            events_srv.lock().unwrap().push(format!("release:{c}"));
+                        }
+                    }
+                    Command::PrepareRequest(prep) => {
+                        prepared_req = Some(prep.request_id.clone());
+                        write_frame(
+                            &mut stream,
+                            &json!({"reply": "prepare_request", "ok": true, "request_id": prep.request_id}),
+                        )
+                        .unwrap();
+                    }
+                    Command::Invoke(inv) => {
+                        let _ = prepared_req.take();
+                        let hs = synthetic_hidden_states("ok", 2, 4, &["l_out-49"]);
+                        let st = encode_hidden_states_safetensors(&hs).unwrap();
+                        fs::write(inv.spool.join("tensor-hidden_states.safetensors"), &st).unwrap();
+                        fs::write(
+                            inv.spool.join(RESULT_DOCUMENT),
+                            serde_json::to_vec(&json!({
+                                "artifact": {"filename": "tensor-hidden_states.safetensors"}
+                            }))
+                            .unwrap(),
+                        )
+                        .unwrap();
+                        write_frame(
+                            &mut stream,
+                            &json!({
+                                "reply": "invoke",
+                                "ok": true,
+                                "request_id": inv.request_id,
+                                "outcome": {"terminal": "succeeded", "code": "", "message": ""}
+                            }),
+                        )
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let query = LlmHiddenStateQuery::minimax_h3_qwen3_vl("hello", Qwen3VlMode::T2va, vec![], Some(4));
+        let shared_fp = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let shared_construction = llm_construction_key_for_weights(shared_fp, Some("text_encoder"));
+
+        let mut cache: Option<CozyLlamaClient> = None;
+        let cfg_heretic = LlmClientConfig {
+            endpoint: Some(sock.clone()),
+            construction: shared_construction.clone(),
+            model_snapshot: Some(PathBuf::from("sha256:aaaa")),
+            model_component: Some("text_encoder".into()),
+            weights_fingerprint: Some(shared_fp.into()),
+            ..LlmClientConfig::default()
+        };
+        let _ = CozyLlamaClient::extract_reusing(&mut cache, &cfg_heretic, &query).unwrap();
+
+        // Switch to a different snapshot (`sha256:bbbb`) that has the SAME weights_fingerprint:
+        // MUST NOT emit `Command::Release` before `Command::Load`!
+        let cfg_fibo = LlmClientConfig {
+            endpoint: Some(sock.clone()),
+            construction: shared_construction.clone(),
+            model_snapshot: Some(PathBuf::from("sha256:bbbb")),
+            model_component: Some("text_encoder".into()),
+            weights_fingerprint: Some(shared_fp.into()),
+            ..LlmClientConfig::default()
+        };
+        let _ = CozyLlamaClient::extract_reusing(&mut cache, &cfg_fibo, &query).unwrap();
+
+        // Now switch to genuinely different weights: MUST release first!
+        let other_fp = "ffffffffffffffff0000000000000000ffffffffffffffff0000000000000000";
+        let other_construction = llm_construction_key_for_weights(other_fp, Some("text_encoder"));
+        let cfg_mistral = LlmClientConfig {
+            endpoint: Some(sock),
+            construction: other_construction.clone(),
+            model_snapshot: Some(PathBuf::from("sha256:cccc")),
+            model_component: Some("text_encoder".into()),
+            weights_fingerprint: Some(other_fp.into()),
+            ..LlmClientConfig::default()
+        };
+        let _ = CozyLlamaClient::extract_reusing(&mut cache, &cfg_mistral, &query).unwrap();
+
+        drop(cache);
+        srv.join().unwrap();
+
+        let trace = events.lock().unwrap().clone();
+        assert_eq!(
+            trace,
+            vec![
+                format!("load:{shared_construction}:sha256:aaaa"),
+                format!("load:{shared_construction}:sha256:bbbb"),
+                format!("release:{shared_construction}"),
+                format!("load:{other_construction}:sha256:cccc"),
+            ]
+        );
     }
 }

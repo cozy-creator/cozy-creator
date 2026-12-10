@@ -639,9 +639,17 @@ pub mod gpu {
         /// Attach a runtime [`LoraSet`] (e.g. `[dev]` Turbo rank-256 LoRA) to this runner,
         /// invalidating any previously captured per-block CUDA graphs.
         pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
-            self.ctx = self.ctx.with_loras(loras);
-            self.graph = StepGraph::new(self.use_graphs);
+            self.set_loras(Some(loras));
             self
+        }
+
+        /// Hot-swap or clear the active runtime [`LoraSet`] on a warm `Flux2GpuRunner` without
+        /// reloading base DiT weights (`<50 ms` swap; reuses cached `(A, B)` GPU buffers in
+        /// `Engine::lora_cache` whenever adapter names match).
+        pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
+            let _ = self.engine.sync_compute();
+            self.ctx.set_loras(loras.unwrap_or_else(LoraSet::empty_arc));
+            self.graph = StepGraph::new(self.use_graphs);
         }
 
         /// Upload fresh BF16 latent noise and text embeddings onto a warm `Flux2GpuRunner`.

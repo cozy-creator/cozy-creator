@@ -39,7 +39,9 @@ use crate::media_io::{
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+use crate::warm_cache::{
+    ConstructionWarmCache, SharedFlux2VaeCache, SharedFlux2VaeEntry, SharedVaeKey, WarmRunner,
+};
 
 #[cfg(feature = "cuda")]
 use flux_3_klein::{Flux2Vae, Flux3KleinConfig, Flux3Transformer2DModel};
@@ -452,6 +454,7 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
     warm_cache: &ConstructionWarmCache,
+    shared_flux2_vae: &SharedFlux2VaeCache,
     device: i32,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
@@ -479,11 +482,13 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
         })?;
 
     let quant_policy = QuantPolicy::auto();
+    let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(device, &vae_source);
+    let vae_warm_tag = vae_key.warm_key_tag();
     let warm_key = build_flux3_klein_warm_key(
         device,
         vram_budget_bytes,
         &primary_checkpoint.id().sha256,
-        &vae_source.id().sha256,
+        &vae_warm_tag,
         quant_policy.clone(),
     );
 
@@ -515,11 +520,36 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = Flux3Transformer2DModel::load(dit_cfg, &dit_loader)?;
-            let vae = Flux2Vae::from_checkpoint(Arc::clone(&engine), vae_source)?;
+
+            let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
+                vae_key.clone(),
+                || -> Result<SharedFlux2VaeEntry> {
+                    let vae_engine = Engine::cuda(
+                        EngineConfig::new()
+                            .with_device(device)
+                            .with_sidecar_path(sidecar_path)
+                            .with_vmm_streaming(false),
+                    )?;
+                    let vae =
+                        Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(&vae_source))?;
+                    Ok(SharedFlux2VaeEntry {
+                        vae: Arc::new(vae),
+                        engine: vae_engine,
+                    })
+                },
+            )?;
+            if vae_hit {
+                tracing::info!(
+                    vae_weights_fp = %vae_key.weights_fingerprint,
+                    vae_config_fp = %vae_key.config_fingerprint,
+                    "FLUX.3 Klein reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+                );
+            }
 
             // Leave `start_denoise_override` unset so each request's `StartFrame` `ReferenceMedia.weight`
             // supplies its exact `extras.denoise` without leaking across cached invocations.
-            let pipeline = Flux3KleinPipeline::new(Arc::clone(&engine), transformer, true).with_vae(vae);
+            let pipeline = Flux3KleinPipeline::new(Arc::clone(&engine), transformer, true)
+                .with_shared_vae(shared_vae.vae, shared_vae.engine);
             WarmFlux3KleinRunner { engine, pipeline }
         }
     };

@@ -576,33 +576,47 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     Ok((images, false, peak_vram_bytes))
 }
 
-/// Build the exact [`WarmRunnerKey`] for Qwen-Image 2.1 (`QwenImage2Pipeline` + `QwenImage21Vae`
-/// + active `Qwen2AdapterStack`).
+/// Build the deterministic runtime adapter fingerprint list for hot-swapping
+/// [`Qwen2AdapterStack`] on a warm [`WarmQwenImage2Runner`] without invalidating base DiT weights.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn qwen_image_2_adapter_keys(
+    adapter_slots: &[QwenImage2AdapterSlot],
+    turbo: bool,
+) -> Vec<WarmAdapterKey> {
+    adapter_slots
+        .iter()
+        .filter_map(|slot| match slot.kind {
+            QwenImage2AdapterKind::FunAccPdd if !turbo => None,
+            QwenImage2AdapterKind::FunAccPdd => Some(WarmAdapterKey::new(
+                slot.slot_name.clone(),
+                slot.sha256.clone(),
+                "fun_acc_pdd",
+                1.0,
+            )),
+            QwenImage2AdapterKind::StandardLora => Some(WarmAdapterKey::new(
+                slot.slot_name.clone(),
+                slot.sha256.clone(),
+                "standard_lora",
+                1.0,
+            )),
+        })
+        .collect()
+}
+
+/// Build the base-only [`WarmRunnerKey`] for Qwen-Image 2.1 (`QwenImage2Pipeline` + `QwenImage21Vae`).
+///
+/// Owner decision (2026-12-10, #4296): `adapter_slots` and `turbo` are intentionally excluded
+/// because Qwen-Image 2.1 base weights are immutable and `Qwen2AdapterStack` hot-swaps in place.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn build_qwen_image_2_warm_key(
     device: i32,
     vram_budget_bytes: u64,
     primary_sha256: &str,
     vae_sha256: &str,
-    adapter_slots: &[QwenImage2AdapterSlot],
-    turbo: bool,
+    _adapter_slots: &[QwenImage2AdapterSlot],
+    _turbo: bool,
     quant_policy: QuantPolicy,
 ) -> WarmRunnerKey {
-    let active_adapters = adapter_slots.iter().filter_map(|slot| match slot.kind {
-        QwenImage2AdapterKind::FunAccPdd if !turbo => None,
-        QwenImage2AdapterKind::FunAccPdd => Some(WarmAdapterKey::new(
-            slot.slot_name.clone(),
-            slot.sha256.clone(),
-            "fun_acc_pdd",
-            1.0,
-        )),
-        QwenImage2AdapterKind::StandardLora => Some(WarmAdapterKey::new(
-            slot.slot_name.clone(),
-            slot.sha256.clone(),
-            "standard_lora",
-            1.0,
-        )),
-    });
     WarmRunnerKey::new(
         ModelFamily::QwenImage2,
         device,
@@ -611,8 +625,6 @@ pub(crate) fn build_qwen_image_2_warm_key(
         vae_sha256,
         quant_policy,
     )
-    .with_adapters(active_adapters)
-    .with_flag("turbo", turbo.to_string())
 }
 
 /// Resident GPU runner for `ModelFamily::QwenImage2` cached across warm invokes.
@@ -620,6 +632,7 @@ pub(crate) fn build_qwen_image_2_warm_key(
 pub(crate) struct WarmQwenImage2Runner {
     engine: Arc<Engine>,
     pipeline: QwenImage2Pipeline,
+    active_adapters: Vec<WarmAdapterKey>,
 }
 
 #[cfg(feature = "cuda")]
@@ -666,6 +679,7 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
         })?;
 
     let quant_policy = QuantPolicy::auto();
+    let requested_adapters = qwen_image_2_adapter_keys(adapter_slots, params.turbo);
     let warm_key = build_qwen_image_2_warm_key(
         device,
         vram_budget_bytes,
@@ -681,7 +695,21 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
         let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
-        Some(WarmRunner::QwenImage2(runner)) => *runner,
+        Some(WarmRunner::QwenImage2(mut runner)) => {
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let adapters = load_qwen_image_2_adapter_stack(adapter_slots, params.turbo)?;
+                runner.pipeline.set_adapters(adapters);
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    adapters = requested_adapters.len(),
+                    turbo = params.turbo,
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "Qwen-Image 2.1 hot-swapped runtime adapter stack on warm base runner (0 base weight reload)"
+                );
+            }
+            *runner
+        }
         _ => {
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -726,7 +754,11 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
             let pipeline = QwenImage2Pipeline::new(Arc::clone(&engine), weights, true)
                 .with_vae(vae)
                 .with_adapters(adapters);
-            WarmQwenImage2Runner { engine, pipeline }
+            WarmQwenImage2Runner {
+                engine,
+                pipeline,
+                active_adapters: requested_adapters.clone(),
+            }
         }
     };
 

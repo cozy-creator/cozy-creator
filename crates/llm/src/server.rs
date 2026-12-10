@@ -25,7 +25,7 @@ use platform::process::{Birth, Exact};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tensorfs::sha256::hex_digest;
-use tensorfs::store::{Checkpoint, Store};
+use tensorfs::store::{component_weights_fingerprint, Checkpoint, Store};
 
 use crate::allocator::{AccountingBackend, AllocError, AllocatorBridge};
 #[cfg(feature = "cuda")]
@@ -495,17 +495,124 @@ fn format_chat_messages(messages: &[Value]) -> Result<String, String> {
     Ok(out)
 }
 
+/// Lightweight host-RAM tokenizer & chat-template metadata loaded per checkpoint (~2–10 ms) so
+/// two checkpoints sharing identical GPU weights with different tokenizer/chat-template assets
+/// (e.g. `qwen3-vl-4b-heretic` vs `-fibo` vs `-klein`) share one resident `LlamaEngine` in VRAM
+/// with 0s weight reload while keeping per-checkpoint metadata accurate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenizerAssets {
+    pub snapshot: String,
+    pub chat_template: Option<String>,
+    pub tokenizer_config: Option<Value>,
+    pub special_tokens_map: Option<Value>,
+}
+
+impl TokenizerAssets {
+    /// Load tiny tokenizer/chat-template metadata assets from `checkpoint` in host RAM without
+    /// touching any weight tensor chunks. Missing or absent optional assets are ignored cleanly.
+    pub fn from_checkpoint(snapshot: &str, ck: &Checkpoint, component: Option<&str>) -> Self {
+        const FALLBACK_COMPONENTS: &[&str] = &["tokenizer", "processor", "tokenizer_config"];
+
+        let primary_comp = component
+            .and_then(|name| ck.component(name).ok())
+            .or_else(|| ck.components().first());
+
+        let mut search_comps: Vec<&str> = Vec::new();
+        if let Some(comp) = primary_comp {
+            search_comps.push(&comp.name);
+        }
+        for &fb in FALLBACK_COMPONENTS {
+            if ck.component(fb).is_ok() && !search_comps.contains(&fb) {
+                search_comps.push(fb);
+            }
+        }
+
+        let read_optional_asset = |asset_name: &str| -> Option<Vec<u8>> {
+            for &comp_name in &search_comps {
+                if let Ok(comp) = ck.component(comp_name)
+                    && comp.assets.contains_key(asset_name)
+                    && let Ok(bytes) = ck.asset(comp_name, asset_name)
+                {
+                    return Some(bytes);
+                }
+            }
+            None
+        };
+
+        let tokenizer_config = read_optional_asset("tokenizer_config.json")
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let special_tokens_map = read_optional_asset("special_tokens_map.json")
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let chat_template = read_optional_asset("chat_template.jinja")
+            .and_then(|b| String::from_utf8(b).ok())
+            .or_else(|| {
+                tokenizer_config
+                    .as_ref()
+                    .and_then(|v| v.get("chat_template"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                primary_comp
+                    .and_then(|c| c.config.get("chat_template"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+
+        Self {
+            snapshot: snapshot.to_owned(),
+            chat_template,
+            tokenizer_config,
+            special_tokens_map,
+        }
+    }
+}
+
+fn compute_llm_weights_fingerprint(checkpoint: &Checkpoint, component: Option<&str>) -> String {
+    let target = component
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .or_else(|| {
+            checkpoint
+                .components()
+                .iter()
+                .find(|c| !c.tensors.is_empty())
+                .map(|c| c.name.as_str())
+        })
+        .or_else(|| checkpoint.components().first().map(|c| c.name.as_str()));
+
+    if let Some(comp_name) = target
+        && let Ok(comp) = checkpoint.component(comp_name)
+        && !comp.tensors.is_empty()
+        && let Ok(fp) = component_weights_fingerprint(checkpoint, comp_name)
+    {
+        return fp;
+    }
+    checkpoint.id().sha256.clone()
+}
+
+/// Shared resident GPU LLM weight slot keyed by `component_weights_fingerprint` so multiple
+/// checkpoints with identical weight tensors share one GPU model with 0s reload.
+struct ResidentWeightSlot {
+    weight_bytes: u64,
+    mmproj_path: Option<PathBuf>,
+    #[cfg(feature = "llama")]
+    engine: Arc<Mutex<LlamaEngine>>,
+}
+
 /// Loaded construction held in memory across requests until `Release` or process exit.
 pub struct LoadedConstruction {
     pub snapshot: String,
+    pub weights_fingerprint: String,
     pub checkpoint: Checkpoint,
     pub plan: GgufMetadataPlan,
+    pub tokenizer_assets: TokenizerAssets,
     pub weight_bytes: u64,
     /// Trusted `mmproj` GGUF path (explicit CLI `--mmproj` or auto-synthesized under
     /// `<root>/mmproj-cache/` from the checkpoint's vision encoder).
     pub mmproj_path: Option<PathBuf>,
     #[cfg(feature = "llama")]
-    pub engine: LlamaEngine,
+    pub engine: Arc<Mutex<LlamaEngine>>,
 }
 
 #[cfg(test)]
@@ -540,8 +647,14 @@ pub struct ExecutorServer {
     constructions: HashMap<String, LoadedConstruction>,
     /// LRU order of loaded construction keys (front = least recently used, back = most recently used).
     lru_order: VecDeque<String>,
-    /// Optional cap on simultaneously resident constructions in VRAM (`Some(1)` in shared multi-client
-    /// daemon mode so switching text encoders cleanly evicts the previous LLM before loading the next).
+    /// Resident GPU LLM weight pool keyed by `component_weights_fingerprint` so checkpoints with
+    /// identical weights and differing tokenizer/chat-template metadata share one GPU engine.
+    resident_weights: HashMap<String, ResidentWeightSlot>,
+    /// LRU order of resident weight fingerprints (front = least recently used, back = most recently used).
+    weight_lru_order: VecDeque<String>,
+    /// Optional cap on simultaneously resident unique GPU weight sets in VRAM (`Some(1)` in shared
+    /// multi-client daemon mode so switching distinct text encoders cleanly evicts the previous LLM
+    /// before loading the next, while checkpoints sharing identical weights reuse the resident slot).
     max_loaded_constructions: Option<usize>,
     prepared: HashMap<String, (String, PreparedRequest)>,
     canceled: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -575,6 +688,8 @@ impl ExecutorServer {
             shared: false,
             constructions: HashMap::new(),
             lru_order: VecDeque::new(),
+            resident_weights: HashMap::new(),
+            weight_lru_order: VecDeque::new(),
             max_loaded_constructions: None,
             prepared: HashMap::new(),
             canceled: Arc::new(Mutex::new(HashMap::new())),
@@ -619,9 +734,22 @@ impl ExecutorServer {
         self.constructions.len()
     }
 
+    /// Number of distinct resident GPU weight sets currently loaded (keyed by
+    /// `component_weights_fingerprint`).
+    pub fn resident_weight_count(&self) -> usize {
+        self.resident_weights.len()
+    }
+
     /// Snapshot of currently loaded construction keys in LRU order (oldest first).
     pub fn loaded_constructions_lru(&self) -> Vec<String> {
         self.lru_order.iter().cloned().collect()
+    }
+
+    fn touch_weight_lru(&mut self, weights_fp: &str) {
+        if let Some(pos) = self.weight_lru_order.iter().position(|k| k == weights_fp) {
+            self.weight_lru_order.remove(pos);
+        }
+        self.weight_lru_order.push_back(weights_fp.to_owned());
     }
 
     fn touch_lru(&mut self, id: &str) {
@@ -629,33 +757,75 @@ impl ExecutorServer {
             self.lru_order.remove(pos);
         }
         self.lru_order.push_back(id.to_owned());
+        if let Some(fp) = self
+            .constructions
+            .get(id)
+            .map(|c| c.weights_fingerprint.clone())
+        {
+            self.touch_weight_lru(&fp);
+        }
+    }
+
+    fn prune_unreferenced_weight(&mut self, weights_fp: &str) {
+        let still_used = self
+            .constructions
+            .values()
+            .any(|c| c.weights_fingerprint == weights_fp);
+        if !still_used {
+            self.resident_weights.remove(weights_fp);
+            if let Some(pos) = self.weight_lru_order.iter().position(|k| k == weights_fp) {
+                self.weight_lru_order.remove(pos);
+            }
+        }
     }
 
     fn unload_construction(&mut self, id: &str) -> bool {
-        let removed = self.constructions.remove(id).is_some();
+        let removed = self.constructions.remove(id);
         if let Some(pos) = self.lru_order.iter().position(|k| k == id) {
             self.lru_order.remove(pos);
         }
-        removed
+        if let Some(loaded) = removed {
+            let fp = loaded.weights_fingerprint.clone();
+            drop(loaded);
+            self.prune_unreferenced_weight(&fp);
+            true
+        } else {
+            false
+        }
     }
 
     fn unload_all_constructions(&mut self) -> usize {
         let count = self.constructions.len();
         self.constructions.clear();
         self.lru_order.clear();
+        self.resident_weights.clear();
+        self.weight_lru_order.clear();
         count
     }
 
     fn evict_lru_to_capacity(&mut self, target_len: usize) {
-        while self.constructions.len() > target_len {
-            let Some(victim) = self.lru_order.pop_front() else {
+        while self.resident_weights.len() > target_len {
+            let Some(victim_fp) = self.weight_lru_order.pop_front() else {
                 break;
             };
-            if self.constructions.remove(&victim).is_some() {
+            let victim_constructions: Vec<String> = self
+                .constructions
+                .iter()
+                .filter(|(_, c)| c.weights_fingerprint == victim_fp)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for name in &victim_constructions {
+                self.constructions.remove(name);
+                if let Some(pos) = self.lru_order.iter().position(|k| k == name) {
+                    self.lru_order.remove(pos);
+                }
+            }
+            if self.resident_weights.remove(&victim_fp).is_some() {
                 tracing::info!(
-                    construction = %victim,
-                    remaining = self.constructions.len(),
-                    "evicted LRU construction in-process before loading replacement LLM"
+                    weights_fingerprint = %victim_fp,
+                    evicted_constructions = ?victim_constructions,
+                    remaining_weights = self.resident_weights.len(),
+                    "evicted LRU resident LLM weight set in-process before loading replacement LLM"
                 );
             }
         }
@@ -1170,21 +1340,26 @@ impl ExecutorServer {
     }
 
     fn on_load(&mut self, load: Load) -> Value {
-        if self.constructions.contains_key(&load.construction) {
+        let incoming_snapshot = load
+            .models
+            .first()
+            .map(|b| b.snapshot.as_str())
+            .unwrap_or("");
+        if let Some(existing) = self.constructions.get(&load.construction)
+            && (incoming_snapshot.is_empty() || existing.snapshot == incoming_snapshot)
+        {
+            let fp = existing.weights_fingerprint.clone();
             self.touch_lru(&load.construction);
             return json!({
                 "reply": "load",
                 "ok": true,
                 "reused": true,
+                "weights_reused": true,
+                "weights_fingerprint": fp,
                 "facts": LoadFacts::default(),
             });
         }
-        // Evict least-recently-used construction(s) BEFORE allocating the replacement model so
-        // switching text encoders inside a shared `cozy-llama` daemon never holds two 8-24 GiB
-        // LLMs co-resident in VRAM.
-        if let Some(cap) = self.max_loaded_constructions {
-            self.evict_lru_to_capacity(cap.saturating_sub(1));
-        }
+
         let t0 = Instant::now();
         let Some(binding) = load.models.first() else {
             return refusal("load", "invalid_load", "load command contained no model bindings");
@@ -1200,21 +1375,6 @@ impl ExecutorServer {
         let model_label = describe_binding_label(binding);
         let component = binding.components.first().map(String::as_str);
         let comp_label = component.unwrap_or("default");
-
-        #[cfg(all(feature = "cuda", feature = "llama"))]
-        if !load.devices.is_empty() {
-            let device = parse_first_device(&load.devices);
-            let budget = self.allocator.snapshot().budget_bytes;
-            if let Err(err) = self.ensure_varena_installed(device, budget) {
-                return refusal(
-                    "load",
-                    "cuda_init_failed",
-                    format!(
-                        "failed to initialize CUDA/varena allocator on device {device} for model {model_label}: {err}"
-                    ),
-                );
-            }
-        }
 
         let store_path = if binding.store.is_empty() {
             self.root.clone()
@@ -1246,10 +1406,141 @@ impl ExecutorServer {
             }
         };
 
+        // Owner decision (2026-12-10, #4297): key resident GPU LLM weights strictly by
+        // `component_weights_fingerprint` so checkpoints sharing identical weights with different
+        // tokenizer/chat-template/processor metadata reuse the resident GPU engine with 0s reload!
+        // Vision-encoder compatibility guard: a non-vision resident slot (`mmproj_path == None`)
+        // MUST NOT be reused when the incoming checkpoint or engine config requires `mmproj`.
+        let weights_fingerprint = compute_llm_weights_fingerprint(&checkpoint, component);
+        let needs_mmproj = self.engine_config.mmproj_path.is_some()
+            || checkpoint_has_vision_encoder(&checkpoint, component);
         let plan_opts = LoadPlanOptions {
             max_layer: self.engine_config.max_layer,
             skip_lm_head: self.engine_config.skip_lm_head,
         };
+
+        if let Some(slot) = self.resident_weights.get(&weights_fingerprint)
+            && (!needs_mmproj || slot.mmproj_path.is_some())
+        {
+            let t_reuse = Instant::now();
+            let weight_bytes = slot.weight_bytes;
+            let resolved_mmproj = slot.mmproj_path.clone();
+            #[cfg(feature = "llama")]
+            let shared_engine = Arc::clone(&slot.engine);
+
+            let plan = match GgufMetadataPlan::from_checkpoint_with_options(
+                &checkpoint,
+                component,
+                &plan_opts,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    return refusal(
+                        "load",
+                        "metadata_plan_failed",
+                        format!(
+                            "failed to build LLM metadata plan for model {model_label} (component {comp_label:?}): {err}"
+                        ),
+                    );
+                }
+            };
+            let tokenizer_assets =
+                TokenizerAssets::from_checkpoint(&binding.snapshot, &checkpoint, component);
+            let construction_name = load.construction;
+            let prev_fp = self.constructions.insert(
+                construction_name.clone(),
+                LoadedConstruction {
+                    snapshot: binding.snapshot.clone(),
+                    weights_fingerprint: weights_fingerprint.clone(),
+                    checkpoint,
+                    plan,
+                    tokenizer_assets,
+                    weight_bytes,
+                    mmproj_path: resolved_mmproj,
+                    #[cfg(feature = "llama")]
+                    engine: shared_engine,
+                },
+            )
+            .map(|prev| prev.weights_fingerprint);
+            if let Some(old_fp) = prev_fp
+                && old_fp != weights_fingerprint
+            {
+                self.prune_unreferenced_weight(&old_fp);
+            }
+            self.touch_lru(&construction_name);
+
+            let reuse_ms = t_reuse.elapsed().as_secs_f64() * 1000.0;
+            tracing::info!(
+                construction = %construction_name,
+                weights_fingerprint = %weights_fingerprint,
+                reuse_ms,
+                "reused resident GPU LLM weights via component_weights_fingerprint (0s weight reload)"
+            );
+            let facts = LoadFacts {
+                prepare_ms: Some(reuse_ms),
+                stages: vec![("weight_hash_reuse_ms".to_owned(), reuse_ms)],
+                ..LoadFacts::default()
+            };
+            return json!({
+                "reply": "load",
+                "ok": true,
+                "reused": true,
+                "weights_reused": true,
+                "weights_fingerprint": weights_fingerprint,
+                "facts": facts,
+            });
+        }
+
+        // If `load.construction` is being rebound to different weights, drop the old binding first.
+        if self.constructions.contains_key(&load.construction) {
+            self.unload_construction(&load.construction);
+        }
+
+        // If a non-vision resident slot exists for the SAME `weights_fingerprint` and we are
+        // upgrading to a vision-capable (`mmproj`) engine, evict the old non-vision slot and its
+        // referencing constructions BEFORE allocating the replacement so two copies never overlap.
+        if self.resident_weights.contains_key(&weights_fingerprint) {
+            let stale_constructions: Vec<String> = self
+                .constructions
+                .iter()
+                .filter(|(_, c)| c.weights_fingerprint == weights_fingerprint)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for name in stale_constructions {
+                self.unload_construction(&name);
+            }
+            self.resident_weights.remove(&weights_fingerprint);
+            if let Some(pos) = self
+                .weight_lru_order
+                .iter()
+                .position(|k| k == &weights_fingerprint)
+            {
+                self.weight_lru_order.remove(pos);
+            }
+        }
+
+        // Evict least-recently-used weight set(s) BEFORE allocating the replacement model so
+        // switching distinct text encoders inside a shared `cozy-llama` daemon never holds two
+        // 8–24 GiB LLMs co-resident in VRAM.
+        if let Some(cap) = self.max_loaded_constructions {
+            self.evict_lru_to_capacity(cap.saturating_sub(1));
+        }
+
+        #[cfg(all(feature = "cuda", feature = "llama"))]
+        if !load.devices.is_empty() {
+            let device = parse_first_device(&load.devices);
+            let budget = self.allocator.snapshot().budget_bytes;
+            if let Err(err) = self.ensure_varena_installed(device, budget) {
+                return refusal(
+                    "load",
+                    "cuda_init_failed",
+                    format!(
+                        "failed to initialize CUDA/varena allocator on device {device} for model {model_label}: {err}"
+                    ),
+                );
+            }
+        }
+
         let t_plan = Instant::now();
         let plan = match GgufMetadataPlan::from_checkpoint_with_options(
             &checkpoint,
@@ -1268,6 +1559,8 @@ impl ExecutorServer {
             }
         };
         let metadata_plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+        let tokenizer_assets =
+            TokenizerAssets::from_checkpoint(&binding.snapshot, &checkpoint, component);
 
         let weight_bytes = plan.total_weight_bytes();
 
@@ -1395,16 +1688,29 @@ impl ExecutorServer {
         };
 
         let construction_name = load.construction;
+        #[cfg(feature = "llama")]
+        let shared_engine = Arc::new(Mutex::new(engine));
+        self.resident_weights.insert(
+            weights_fingerprint.clone(),
+            ResidentWeightSlot {
+                weight_bytes,
+                mmproj_path: resolved_mmproj.clone(),
+                #[cfg(feature = "llama")]
+                engine: Arc::clone(&shared_engine),
+            },
+        );
         self.constructions.insert(
             construction_name.clone(),
             LoadedConstruction {
                 snapshot: binding.snapshot.clone(),
+                weights_fingerprint: weights_fingerprint.clone(),
                 checkpoint,
                 plan,
+                tokenizer_assets,
                 weight_bytes,
                 mmproj_path: resolved_mmproj,
                 #[cfg(feature = "llama")]
-                engine,
+                engine: shared_engine,
             },
         );
         self.touch_lru(&construction_name);
@@ -1413,6 +1719,8 @@ impl ExecutorServer {
             "reply": "load",
             "ok": true,
             "reused": false,
+            "weights_reused": false,
+            "weights_fingerprint": weights_fingerprint,
             "facts": facts,
         })
     }
@@ -1607,16 +1915,20 @@ impl ExecutorServer {
                 {
                     let alloc_at_start = self.allocator.snapshot().live_bytes;
                     let request_id = invoke.request_id.clone();
-                    let loaded = self
-                        .constructions
-                        .get_mut(&invoke.construction)
-                        .expect("construction presence verified above");
-                    let gen_result =
-                        loaded
-                            .engine
-                            .generate(&gen_req, Some(&cancel_flag), |delta| {
-                                send_text_delta(writer, &request_id, "text", 0, delta)
-                            });
+                    let engine_handle = Arc::clone(
+                        &self
+                            .constructions
+                            .get(&invoke.construction)
+                            .expect("construction presence verified above")
+                            .engine,
+                    );
+                    let gen_result = {
+                        let mut engine =
+                            engine_handle.lock().unwrap_or_else(|e| e.into_inner());
+                        engine.generate(&gen_req, Some(&cancel_flag), |delta| {
+                            send_text_delta(writer, &request_id, "text", 0, delta)
+                        })
+                    };
                     clear_cancel_flag(&self.canceled, &invoke.request_id);
 
                     let output = match gen_result {
@@ -1679,16 +1991,23 @@ impl ExecutorServer {
                 #[cfg(feature = "llama")]
                 {
                     let alloc_at_start = self.allocator.snapshot().live_bytes;
-                    let loaded = self
-                        .constructions
-                        .get_mut(&invoke.construction)
-                        .expect("construction presence verified above");
-                    let hs_result = loaded.engine.extract_hidden_states(
-                        &hs_req.prompt,
-                        &hs_req.spec,
-                        hs_req.multimodal.as_ref(),
-                        Some(&cancel_flag),
+                    let engine_handle = Arc::clone(
+                        &self
+                            .constructions
+                            .get(&invoke.construction)
+                            .expect("construction presence verified above")
+                            .engine,
                     );
+                    let hs_result = {
+                        let mut engine =
+                            engine_handle.lock().unwrap_or_else(|e| e.into_inner());
+                        engine.extract_hidden_states(
+                            &hs_req.prompt,
+                            &hs_req.spec,
+                            hs_req.multimodal.as_ref(),
+                            Some(&cancel_flag),
+                        )
+                    };
                     clear_cancel_flag(&self.canceled, &invoke.request_id);
 
                     let output = match hs_result {
@@ -3835,5 +4154,336 @@ mod tests {
             vec!["llm-mistral"]
         );
         srv_thread.join().expect("join multi server").expect("clean idle exit");
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn weight_hash_keying_reuses_resident_weights_across_differing_tokenizer_metadata() {
+        use executor_api::Binding;
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+
+        let write_variant = |seed_byte: u8, chat_tpl: &str, tok_cfg_tag: &str| -> String {
+            let chunk_ref = store.put_bytes(&vec![seed_byte; 34]).expect("put chunk");
+            let tpl_ref = store.put_bytes(chat_tpl.as_bytes()).expect("put tpl");
+            let tok_cfg_ref = store
+                .put_bytes(
+                    serde_json::to_vec(&json!({
+                        "tokenizer_class": "Qwen2TokenizerFast",
+                        "variant": tok_cfg_tag,
+                    }))
+                    .unwrap()
+                    .as_slice(),
+                )
+                .expect("put tok_cfg");
+            let mut gguf_kv = serde_json::Map::new();
+            gguf_kv.insert(
+                "general.architecture".into(),
+                json!({"type": "STRING", "value": "qwen35"}),
+            );
+            let mut config = Config::new();
+            config.insert("gguf".into(), Value::Object(gguf_kv));
+            let mut assets = BTreeMap::new();
+            assets.insert("chat_template.jinja".into(), tpl_ref);
+            assets.insert("tokenizer_config.json".into(), tok_cfg_ref);
+            let header = Header::new(
+                vec![chunk_ref],
+                None,
+                vec![Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("cozy", "0", "ggml"),
+                    config,
+                    tensors: vec![Tensor {
+                        key: "blk.0.attn_q.weight".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![1, 32],
+                        body: Body::Encoded {
+                            encoding: Encoding {
+                                scheme: "ggml.q8_0".into(),
+                                params: BTreeMap::from([("block_size".into(), 32u64.into())]),
+                            },
+                            parts: vec![Part {
+                                role: "blocks".into(),
+                                dtype: Dtype::U8,
+                                shape: vec![1, 1, 34],
+                                chunk: 0,
+                                offset: 0,
+                                length: 34,
+                            }],
+                        },
+                    }],
+                    assets,
+                    config_file: None,
+                }],
+                BTreeMap::new(),
+            )
+            .expect("header");
+            store
+                .put_bytes(&header.to_cbor().expect("cbor"))
+                .expect("put header")
+                .id()
+        };
+
+        // Three checkpoints: heretic & fibo share IDENTICAL weights (0x55) with different
+        // tokenizer_config.json + chat_template.jinja; mistral has distinct weights (0x99).
+        let snap_heretic = write_variant(0x55, "heretic-template", "heretic");
+        let snap_fibo = write_variant(0x55, "fibo-template", "fibo");
+        let snap_mistral = write_variant(0x99, "mistral-template", "mistral");
+        assert_ne!(snap_heretic, snap_fibo, "header digests must differ");
+
+        let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        server.set_max_loaded_constructions(Some(1));
+        let mut sink = Vec::new();
+
+        let make_load = |construction: &str, snap: &str| {
+            Command::Load(Box::new(Load {
+                construction: construction.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    store: dir.path().to_string_lossy().into_owned(),
+                    snapshot: snap.into(),
+                    components: vec!["text_encoder".into()],
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+
+        // 1. Cold load `heretic`: loads weights once (`reused: false`, `weights_reused: false`).
+        let rep_h = server
+            .handle(make_load("llm-heretic", &snap_heretic), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_h["ok"], true);
+        assert_eq!(rep_h["reused"], false);
+        assert_eq!(rep_h["weights_reused"], false);
+        assert_eq!(server.resident_weight_count(), 1);
+        assert_eq!(
+            server.constructions["llm-heretic"]
+                .tokenizer_assets
+                .chat_template
+                .as_deref(),
+            Some("heretic-template")
+        );
+
+        // 2. Load `fibo` (different header SHA, different chat_template/tokenizer_config, SAME
+        //    weights!) under a distinct construction name: MUST hit resident weight pool with
+        //    0s weight reload (`reused: true`, `weights_reused: true`, `resident_weight_count == 1`)
+        //    while loading `fibo`'s own lightweight `TokenizerAssets`!
+        let rep_f = server
+            .handle(make_load("llm-fibo", &snap_fibo), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_f["ok"], true);
+        assert_eq!(rep_f["reused"], true);
+        assert_eq!(rep_f["weights_reused"], true);
+        assert_eq!(rep_f["weights_fingerprint"], rep_h["weights_fingerprint"]);
+        assert_eq!(server.resident_weight_count(), 1);
+        assert_eq!(
+            server.constructions["llm-fibo"]
+                .tokenizer_assets
+                .chat_template
+                .as_deref(),
+            Some("fibo-template")
+        );
+
+        // 3. Releasing `llm-heretic` keeps the shared GPU weights alive for `llm-fibo`.
+        server
+            .handle(
+                Command::Release(Release {
+                    constructions: vec!["llm-heretic".into()],
+                }),
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(server.resident_weight_count(), 1);
+        assert!(server.constructions.contains_key("llm-fibo"));
+
+        // 4. Loading `fibo` again under the same weight-keyed name with `heretic`'s snapshot
+        //    refreshes `TokenizerAssets` in-place while reusing the resident weights (`0s`).
+        let rep_refresh = server
+            .handle(make_load("llm-fibo", &snap_heretic), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_refresh["ok"], true);
+        assert_eq!(rep_refresh["reused"], true);
+        assert_eq!(rep_refresh["weights_reused"], true);
+        assert_eq!(
+            server.constructions["llm-fibo"]
+                .tokenizer_assets
+                .chat_template
+                .as_deref(),
+            Some("heretic-template")
+        );
+
+        // 5. Loading `mistral` (distinct weight bytes) evicts the old weight set cleanly under
+        //    `max_loaded_constructions = Some(1)` and loads the replacement (`reused: false`).
+        let rep_m = server
+            .handle(make_load("llm-mistral", &snap_mistral), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep_m["ok"], true);
+        assert_eq!(rep_m["reused"], false);
+        assert_eq!(rep_m["weights_reused"], false);
+        assert_ne!(rep_m["weights_fingerprint"], rep_h["weights_fingerprint"]);
+        assert_eq!(server.resident_weight_count(), 1);
+        assert_eq!(server.loaded_constructions_lru(), vec!["llm-mistral"]);
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn weight_hash_keying_does_not_reuse_non_vision_slot_when_vision_mmproj_is_required() {
+        use executor_api::Binding;
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
+
+        let store_dir = tempfile::tempdir().expect("store dir");
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let store = Store::open(store_dir.path()).expect("open store");
+
+        let mut buf = Vec::new();
+        let mut tensors = Vec::new();
+        let mut push_f32 = |key: &str, shape: Vec<u64>, vals: &[f32]| {
+            let aligned = buf.len().next_multiple_of(4096);
+            buf.resize(aligned, 0);
+            let offset = buf.len() as u64;
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::F32,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length: (vals.len() * 4) as u64,
+                }),
+            });
+        };
+
+        push_f32("model.language_model.embed_tokens.weight", vec![8, 6], &[0.1; 48]);
+        push_f32("model.visual.patch_embed.proj.weight", vec![4, 3, 2, 2, 2], &[0.5; 96]);
+        push_f32("model.visual.patch_embed.proj.bias", vec![4], &[0.0; 4]);
+        push_f32("model.visual.pos_embed.weight", vec![16, 4], &[0.25; 64]);
+        push_f32("model.visual.merger.norm.weight", vec![4], &[1.0; 4]);
+        push_f32("model.visual.merger.norm.bias", vec![4], &[0.0; 4]);
+        push_f32("model.visual.merger.linear_fc1.weight", vec![16, 16], &[0.25; 256]);
+        push_f32("model.visual.merger.linear_fc1.bias", vec![16], &[0.0; 16]);
+        push_f32("model.visual.merger.linear_fc2.weight", vec![6, 16], &[0.25; 96]);
+        push_f32("model.visual.merger.linear_fc2.bias", vec![6], &[0.0; 6]);
+
+        let chunk_ref = store.put_bytes(&buf).expect("put chunk");
+
+        let make_header = |with_vision_config: bool| -> String {
+            let mut gguf_kv = serde_json::Map::new();
+            gguf_kv.insert(
+                "general.architecture".into(),
+                json!({"type": "STRING", "value": "qwen3vl"}),
+            );
+            let mut config = Config::new();
+            config.insert("gguf".into(), Value::Object(gguf_kv));
+            if with_vision_config {
+                config.insert(
+                    "architectures".into(),
+                    json!(["Qwen3VLForConditionalGeneration"]),
+                );
+                config.insert(
+                    "vision_config".into(),
+                    json!({
+                        "depth": 1,
+                        "hidden_size": 4,
+                        "intermediate_size": 8,
+                        "num_heads": 2,
+                        "out_hidden_size": 6,
+                        "patch_size": 2,
+                        "spatial_merge_size": 2,
+                        "num_position_embeddings": 16,
+                    }),
+                );
+            }
+            let header = Header::new(
+                vec![chunk_ref.clone()],
+                None,
+                vec![Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("cozy", "0", "ggml"),
+                    config,
+                    tensors: tensors.clone(),
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                }],
+                BTreeMap::new(),
+            )
+            .expect("header");
+            store.put_bytes(&header.to_cbor().unwrap()).unwrap().id()
+        };
+
+        // Identical weight tensors: `snap_text_only` has no vision_config (`mmproj_path == None`),
+        // while `snap_vision` declares Qwen3-VL vision_config (`needs_mmproj == true`).
+        let snap_text_only = make_header(false);
+        let snap_vision = make_header(true);
+        assert_ne!(snap_text_only, snap_vision);
+
+        let mut server = ExecutorServer::with_default_allocator(root_dir.path().to_path_buf());
+        server.set_max_loaded_constructions(Some(1));
+        let mut sink = Vec::new();
+
+        let make_load = |construction: &str, snap: &str| {
+            Command::Load(Box::new(Load {
+                construction: construction.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    store: store_dir.path().to_string_lossy().into_owned(),
+                    snapshot: snap.into(),
+                    components: vec!["text_encoder".into()],
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+
+        // 1. Load non-vision checkpoint first -> resident slot has `mmproj_path == None`.
+        let rep1 = server
+            .handle(make_load("llm-text", &snap_text_only), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep1["ok"], true);
+        assert_eq!(rep1["reused"], false);
+        assert!(server.constructions["llm-text"].mmproj_path.is_none());
+        assert_eq!(server.resident_weight_count(), 1);
+
+        // 2. Load vision checkpoint with IDENTICAL weight tensors -> MUST NOT reuse non-vision
+        //    slot! Must upgrade cleanly to a vision-capable slot with synthesized `mmproj_path`.
+        let rep2 = server
+            .handle(make_load("llm-vision", &snap_vision), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep2["ok"], true);
+        assert_eq!(
+            rep2["reused"], false,
+            "non-vision resident slot must NOT be reused when incoming checkpoint needs mmproj"
+        );
+        assert_eq!(rep2["weights_reused"], false);
+        assert_eq!(rep2["weights_fingerprint"], rep1["weights_fingerprint"]);
+        assert!(server.constructions["llm-vision"].mmproj_path.is_some());
+        assert_eq!(server.resident_weight_count(), 1);
+
+        // 3. Subsequent text-only load with the same weights CAN reuse the vision-capable slot!
+        let rep3 = server
+            .handle(make_load("llm-text-2", &snap_text_only), &mut sink)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep3["ok"], true);
+        assert_eq!(rep3["reused"], true);
+        assert_eq!(rep3["weights_reused"], true);
+        assert_eq!(server.resident_weight_count(), 1);
     }
 }

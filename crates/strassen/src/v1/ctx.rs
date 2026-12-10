@@ -510,6 +510,12 @@ impl StepCtx {
         self
     }
 
+    /// Replace the active runtime [`LoraSet`] in-place on this [`StepCtx`] without reallocating
+    /// scratch slabs or reloading base model weights.
+    pub fn set_loras(&mut self, loras: Arc<LoraSet>) {
+        self.loras = loras;
+    }
+
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = cancel;
         self

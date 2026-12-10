@@ -1027,30 +1027,45 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
 /// VAE + `AnimaTextConditioner` + active caller LoRAs).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
+/// Build the deterministic runtime adapter fingerprint list for hot-swapping `Arc<LoraSet>` on a
+/// warm [`WarmAnimaRunner`] without invalidating base DiT weights.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn anima_adapter_keys(lora_sources: &[AnimaLoraSource]) -> Vec<WarmAdapterKey> {
+    lora_sources
+        .iter()
+        .map(|s| match s {
+            AnimaLoraSource::Checkpoint {
+                slot_name,
+                sha256,
+                strength,
+                ..
+            } => WarmAdapterKey::new(slot_name.clone(), sha256.clone(), "anima_lora", *strength),
+            AnimaLoraSource::LocalFile {
+                name,
+                fingerprint,
+                strength,
+                ..
+            } => WarmAdapterKey::new(name.clone(), fingerprint.clone(), "anima_lora", *strength),
+        })
+        .collect()
+}
+
+/// Build the base-only [`WarmRunnerKey`] for Anima (`AnimaPipeline` + `AnimaTextConditioner` +
+/// `AnimaVae`).
+///
+/// Owner decision (2026-12-10, #4296): `lora_sources` are intentionally decoupled from
+/// `WarmRunnerKey` so LoRA swaps/toggles/strength tweaks reuse the resident base runner and swap
+/// ONLY `Arc<LoraSet>`.
 pub(crate) fn build_anima_warm_key(
     device: i32,
     vram_budget_bytes: u64,
     primary_sha256: &str,
     vae_sha256: &str,
     conditioner_sha256: &str,
-    lora_sources: &[AnimaLoraSource],
+    _lora_sources: &[AnimaLoraSource],
     t5_tokenizer_path: Option<&Path>,
     quant_policy: QuantPolicy,
 ) -> WarmRunnerKey {
-    let adapters = lora_sources.iter().map(|s| match s {
-        AnimaLoraSource::Checkpoint {
-            slot_name,
-            sha256,
-            strength,
-            ..
-        } => WarmAdapterKey::new(slot_name.clone(), sha256.clone(), "anima_lora", *strength),
-        AnimaLoraSource::LocalFile {
-            name,
-            fingerprint,
-            strength,
-            ..
-        } => WarmAdapterKey::new(name.clone(), fingerprint.clone(), "anima_lora", *strength),
-    });
     let mut key = WarmRunnerKey::new(
         ModelFamily::Anima,
         device,
@@ -1059,8 +1074,7 @@ pub(crate) fn build_anima_warm_key(
         vae_sha256,
         quant_policy,
     )
-    .with_companion(ANIMA_CONDITIONER_COMPONENT, conditioner_sha256)
-    .with_adapters(adapters);
+    .with_companion(ANIMA_CONDITIONER_COMPONENT, conditioner_sha256);
     if let Some(tok_path) = t5_tokenizer_path {
         key = key.with_flag("t5_tokenizer_path", local_file_fingerprint(tok_path));
     }
@@ -1072,6 +1086,7 @@ pub(crate) fn build_anima_warm_key(
 pub(crate) struct WarmAnimaRunner {
     engine: Arc<Engine>,
     pipeline: AnimaPipeline,
+    active_adapters: Vec<WarmAdapterKey>,
     t5_tokenizer: Arc<Tokenizer>,
 }
 
@@ -1134,6 +1149,7 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
         })?;
 
     let quant_policy = QuantPolicy::auto();
+    let requested_adapters = anima_adapter_keys(lora_sources);
     let warm_key = build_anima_warm_key(
         device,
         vram_budget_bytes,
@@ -1150,7 +1166,20 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
         let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
-        Some(WarmRunner::Anima(runner)) => *runner,
+        Some(WarmRunner::Anima(mut runner)) => {
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let loras = load_anima_lora_set(lora_sources)?;
+                runner.pipeline.set_loras(loras);
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    adapters = requested_adapters.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "Anima hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+            *runner
+        }
         _ => {
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -1216,6 +1245,7 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
             WarmAnimaRunner {
                 engine,
                 pipeline,
+                active_adapters: requested_adapters.clone(),
                 t5_tokenizer,
             }
         }
