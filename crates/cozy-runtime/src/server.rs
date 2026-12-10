@@ -47,6 +47,7 @@ use crate::flux2_app::{Flux2RequestExtras, default_flux2_guidance};
 #[cfg(feature = "cuda")]
 use crate::flux2_app::extract_flux2_lora_slots;
 use crate::flux3_klein_app::Flux3KleinRequestExtras;
+use crate::hidream_o1_app::HiDreamO1RequestExtras;
 use crate::krea2_app::Krea2RequestExtras;
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 use crate::llm_client::CozyLlamaClient;
@@ -424,6 +425,7 @@ struct PreparedCall {
     fibo2_extras: Fibo2RequestExtras,
     ideogram46_extras: Ideogram46RequestExtras,
     anima_extras: AnimaRequestExtras,
+    hidream_o1_extras: HiDreamO1RequestExtras,
     relayvsr: Option<RelayVsrRequest>,
     upscale_dat2: Option<UpscaleDat2Request>,
     birefnet: Option<BiRefNetRequest>,
@@ -2517,6 +2519,7 @@ impl ExecutorSession {
                     fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2588,6 +2591,7 @@ impl ExecutorSession {
                     fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2662,6 +2666,7 @@ impl ExecutorSession {
                     fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2734,6 +2739,7 @@ impl ExecutorSession {
                     fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2806,6 +2812,7 @@ impl ExecutorSession {
                     fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2880,6 +2887,7 @@ impl ExecutorSession {
                     fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2940,6 +2948,7 @@ impl ExecutorSession {
                     fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     relayvsr: Some(rvsr_req),
                     upscale_dat2: None,
                     birefnet: None,
@@ -2996,6 +3005,7 @@ impl ExecutorSession {
                     fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: Some(dat2_req),
                     birefnet: None,
@@ -3052,6 +3062,7 @@ impl ExecutorSession {
                     fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: Some(biref_req),
@@ -3155,6 +3166,18 @@ impl ExecutorSession {
             }
         } else {
             AnimaRequestExtras::default()
+        };
+        let hidream_o1_extras = if family == ModelFamily::HiDreamO1 {
+            match HiDreamO1RequestExtras::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(ex) => ex,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            }
+        } else {
+            HiDreamO1RequestExtras::default()
         };
         let precomputed_hidden_states = match family {
             ModelFamily::Flux2 => flux2_extras.hidden_states_path.clone(),
@@ -3378,6 +3401,20 @@ impl ExecutorSession {
                 features.insert("lora_count".into(), Value::from(anima_extras.loras.len()));
             }
         }
+        if family == ModelFamily::HiDreamO1 {
+            features.insert(
+                "output_format".into(),
+                Value::from(hidream_o1_extras.output_format.as_str()),
+            );
+            features.insert(
+                "pictures".into(),
+                Value::from(hidream_o1_extras.pictures.len()),
+            );
+            features.insert(
+                "guidance_interval".into(),
+                Value::from(hidream_o1_extras.guidance_interval),
+            );
+        }
         self.prepared.insert(
             prep.request_id.clone(),
             PreparedCall {
@@ -3400,6 +3437,7 @@ impl ExecutorSession {
                 fibo2_extras,
                 ideogram46_extras,
                 anima_extras,
+                hidream_o1_extras,
                 relayvsr: None,
                 upscale_dat2: None,
                 birefnet: None,
@@ -4926,6 +4964,7 @@ impl ExecutorSession {
             mut fibo2_extras,
             mut ideogram46_extras,
             mut anima_extras,
+            mut hidream_o1_extras,
             mut h3_image_req,
             mut ph3_image_req,
             precomputed_hidden_states,
@@ -4945,6 +4984,7 @@ impl ExecutorSession {
                 p.fibo2_extras,
                 p.ideogram46_extras,
                 p.anima_extras,
+                p.hidream_o1_extras,
                 p.minimax_h3_image,
                 p.p_h3_image,
                 p.precomputed_hidden_states,
@@ -4986,6 +5026,7 @@ impl ExecutorSession {
                         Fibo2RequestExtras::default(),
                         Ideogram46RequestExtras::default(),
                         AnimaRequestExtras::default(),
+                        HiDreamO1RequestExtras::default(),
                         Some(img_req),
                         None,
                         None,
@@ -5031,6 +5072,7 @@ impl ExecutorSession {
                         Fibo2RequestExtras::default(),
                         Ideogram46RequestExtras::default(),
                         AnimaRequestExtras::default(),
+                        HiDreamO1RequestExtras::default(),
                         None,
                         Some(ph3_req),
                         None,
@@ -5071,6 +5113,7 @@ impl ExecutorSession {
                         Fibo2RequestExtras::default(),
                         Ideogram46RequestExtras::default(),
                         AnimaRequestExtras::default(),
+                        HiDreamO1RequestExtras::default(),
                         None,
                         None,
                         None,
@@ -5088,6 +5131,7 @@ impl ExecutorSession {
         fibo2_extras.resolve_inputs(&input_paths);
         ideogram46_extras.resolve_inputs(&input_paths);
         anima_extras.resolve_inputs(&input_paths);
+        hidream_o1_extras.resolve_inputs(&input_paths);
         if let Some(ref mut r) = h3_image_req {
             r.resolve_inputs(&input_paths);
         }
@@ -5153,6 +5197,7 @@ impl ExecutorSession {
                 &fibo2_extras,
                 &ideogram46_extras,
                 &anima_extras,
+                &hidream_o1_extras,
                 h3_image_req.as_ref(),
                 ph3_image_req.as_ref(),
                 &llm_client_cfg,
@@ -5191,6 +5236,7 @@ impl ExecutorSession {
             ModelFamily::Fibo2 => fibo2_extras.output_format,
             ModelFamily::Ideogram46 => ideogram46_extras.output_format,
             ModelFamily::Anima => anima_extras.output_format,
+            ModelFamily::HiDreamO1 => hidream_o1_extras.output_format,
             ModelFamily::MinimaxH3Image => h3_image_req
                 .as_ref()
                 .map_or(ImageFormat::Png, |r| r.output_format),
@@ -6337,6 +6383,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     _fibo2_extras: &Fibo2RequestExtras,
     _ideogram46_extras: &Ideogram46RequestExtras,
     _anima_extras: &AnimaRequestExtras,
+    _hidream_o1_extras: &HiDreamO1RequestExtras,
     _h3_image_req: Option<&MinimaxH3ImageRequest>,
     _ph3_image_req: Option<&PH3ImageRequest>,
     _llm_cfg: &LlmClientConfig,
@@ -6374,6 +6421,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     fibo2_extras: &Fibo2RequestExtras,
     ideogram46_extras: &Ideogram46RequestExtras,
     anima_extras: &AnimaRequestExtras,
+    hidream_o1_extras: &HiDreamO1RequestExtras,
     h3_image_req: Option<&MinimaxH3ImageRequest>,
     ph3_image_req: Option<&PH3ImageRequest>,
     llm_cfg: &LlmClientConfig,
@@ -6800,6 +6848,29 @@ fn run_gpu_pipeline<W: Write + Send>(
                 peak_vram_bytes,
             })
         }
+        ModelFamily::HiDreamO1 => {
+            let (images, cancelled, peak_vram_bytes) =
+                crate::hidream_o1_app::run_hidream_o1_real_gpu_pipeline(
+                    &invoke.request_id,
+                    Arc::clone(&loaded.primary_checkpoint),
+                    loaded.tokenizer.as_ref(),
+                    &loaded.warm_runner,
+                    device_ordinal,
+                    vram_budget_bytes,
+                    vram_cap_bytes,
+                    &sidecar_path,
+                    params,
+                    hidream_o1_extras,
+                    cancel_flag,
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
         other => Err(InvokeError::CudaUnavailable(format!(
             "live GPU invoke runner for {other:?} ({variant_name}) is not wired yet"
         ))),
@@ -7169,10 +7240,12 @@ fn write_invoke_outputs_with_format(
             doc.insert(field.clone(), Value::Array(asset_objects));
         }
     }
+    let out_width = images.first().map_or(params.width, |i| i.width);
+    let out_height = images.first().map_or(params.height, |i| i.height);
     doc.insert("model".into(), json!(variant_name));
     doc.insert("prompt".into(), json!(params.prompt));
-    doc.insert("width".into(), json!(params.width));
-    doc.insert("height".into(), json!(params.height));
+    doc.insert("width".into(), json!(out_width));
+    doc.insert("height".into(), json!(out_height));
     doc.insert("steps".into(), json!(params.steps));
     doc.insert("guidance_scale".into(), json!(params.guidance_scale));
     doc.insert("seed".into(), json!(params.seed));
@@ -7247,6 +7320,12 @@ fn parse_generation_params(
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
         });
         crate::anima_app::resolve_anima_size(aspect_ratio.as_deref(), mp)?
+    } else if family == ModelFamily::HiDreamO1 {
+        let mp = obj.get("megapixels").and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        });
+        crate::hidream_o1_app::resolve_hidream_o1_size(aspect_ratio.as_deref(), mp)?
     } else {
         match aspect_ratio.as_deref() {
             Some(ar) => resolve_aspect_ratio(ar)?,
@@ -7278,6 +7357,7 @@ fn parse_generation_params(
         ModelFamily::Fibo2 => fibo_2::FIBO2_PIXEL_STRIDE,
         ModelFamily::Ideogram46 => ideogram_4_6::IDEOGRAM46_PIXEL_STRIDE,
         ModelFamily::Anima => anima::ANIMA_PATCH_PX,
+        ModelFamily::HiDreamO1 => hidream_o1::HIDREAM_O1_PATCH as u32,
         _ => flux_2::FLUX2_PATCH_PX,
     };
     let max_side = match family {
@@ -7320,6 +7400,7 @@ fn parse_generation_params(
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, true),
             ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
             ModelFamily::Anima => AnimaRequestExtras::default_steps(),
+            ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_steps(true),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ if variant.contains("klein") => 4,
             _ => 8,
@@ -7334,6 +7415,7 @@ fn parse_generation_params(
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, false),
             ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
             ModelFamily::Anima => AnimaRequestExtras::default_steps(),
+            ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_steps(false),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ => 28,
         }
@@ -7363,6 +7445,7 @@ fn parse_generation_params(
         ModelFamily::Fibo2 => Fibo2RequestExtras::default_guidance(variant, turbo),
         ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_guidance(),
         ModelFamily::Anima => AnimaRequestExtras::default_guidance(),
+        ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_guidance(turbo),
         ModelFamily::QwenImage2 if turbo => 1.0,
         ModelFamily::PH3Image => 1.0,
         _ => 4.0,
@@ -11841,6 +11924,7 @@ mod tests {
             ModelFamily::BiRefNet,
             ModelFamily::UpscaleDat2,
             ModelFamily::Anima,
+            ModelFamily::HiDreamO1,
         ];
         for family in families {
             let expected_slug = match family {
@@ -11860,6 +11944,7 @@ mod tests {
                 ModelFamily::BiRefNet => "bi-ref-net",
                 ModelFamily::UpscaleDat2 => "upscale-dat2",
                 ModelFamily::Anima => "anima",
+                ModelFamily::HiDreamO1 => "hidream-o1",
             };
             let matches: Vec<_> = api::builtins::all()
                 .iter()
@@ -11935,6 +12020,8 @@ mod tests {
             (ModelFamily::Fibo2, "generate_turbo", "fibo-2-dev"),
             (ModelFamily::Ideogram46, "generate", "ideogram-4-6-dev"),
             (ModelFamily::Anima, "generate", "anima-base-28l-2048d"),
+            (ModelFamily::HiDreamO1, "generate", "hidream-o1"),
+            (ModelFamily::HiDreamO1, "generate_turbo", "hidream-o1-dev"),
         ] {
             let params = parse_generation_params(&calcifer_payload, ep, family, variant)
                 .unwrap_or_else(|e| panic!("family {family:?} rejected Calcifer structured prompt: {e}"));

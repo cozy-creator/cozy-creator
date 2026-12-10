@@ -1008,10 +1008,11 @@ mod tests {
         assert!(tools.iter().any(|t| t.id == "flux-2/image"));
         assert!(tools.iter().any(|t| t.id == "qwen-image-2/image"));
         assert!(tools.iter().any(|t| t.id == "minimax-h3/generate"));
+        assert!(tools.iter().any(|t| t.id == "hidream-o1/generate"));
         assert!(tools.iter().any(|t| t.id == "qwen3/write"));
 
         // Legacy uninstalled Tier-3 Python packages must NEVER appear in GET /v1/tools.
-        for legacy in ["hidream-o1", "hunyuan-image-3", "ideogram-4", "qwen-image", "seedvr2"] {
+        for legacy in ["hunyuan-image-3", "ideogram-4", "qwen-image", "seedvr2"] {
             assert!(
                 !tools.iter().any(|t| t.package == legacy),
                 "uninstalled legacy package {legacy} leaked into GET /v1/tools"
@@ -1100,7 +1101,7 @@ mod tests {
 
     #[test]
     fn wasm_artifact_required_returns_http_422() {
-        let err = wasm_artifact_required_error("_/hidream-o1", "0.13.1");
+        let err = wasm_artifact_required_error("_/ideogram-4", "0.13.1");
         assert_eq!(err.code, "wasm_artifact_required");
         assert_eq!(err.http_status(), 422);
         let resp = Refusal(err).into_response();
