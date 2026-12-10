@@ -264,9 +264,9 @@ type redeemed struct {
 }
 
 func redeem(w workload, endpoint, capability string) redeemed {
-	assertion := w.jws("JWT", map[string]any{"iss": "engine", "sub": w.thumbprint, "aud": endpoint, "iat": time.Now().Unix(),
+	assertion := w.jws("JWT", map[string]any{"iss": "cozy-machine", "sub": w.thumbprint, "aud": endpoint, "iat": time.Now().Unix(),
 		"exp": time.Now().Add(time.Minute).Unix(), "jti": nonce(), "capability": capability})
-	form := url.Values{"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"}, "client_id": {"engine"}, "assertion": {assertion}}
+	form := url.Values{"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"}, "client_id": {"cozy-machine"}, "assertion": {assertion}}
 	req, _ := http.NewRequest("POST", endpoint, strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("DPoP", w.proof("POST", endpoint, ""))
