@@ -339,7 +339,7 @@ pub(crate) fn patiently<T>(job: &Job, mut prepare: impl FnMut() -> Result<T, Fai
     }
 }
 
-/// What one environment generation is built from: the release's card (its exact pyproject and
+/// Prepares and caches published native generations and their models from a Hub.
 pub(crate) struct Publisher {
     machine: Arc<Machine>,
     store: Arc<Store>,
@@ -850,13 +850,6 @@ impl Publisher {
     /// The installation the request's alias names for this signer, unless the run pinned a release digest other than the one its
     /// files were checked against (xs-196): then none, and the release is read again at its Hub, which must have the pinned files.
     fn held_by_alias(&self, service: &Service, actor: &str, request: &Request) -> io::Result<Option<Installation>> {
-        if request.installed.is_none()
-            && crate::native_executor::NativeDiscovery::from_env()
-                .select(&request.package)
-                .is_err()
-        {
-            return Ok(None);
-        }
         let Ok(expected_native) = crate::native_executor::NativeDiscovery::from_env().select(&request.package) else {
             return Ok(None);
         };

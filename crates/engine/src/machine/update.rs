@@ -103,8 +103,6 @@ impl Status {
             ("waiting_activation", 1) => "waiting for a run to finish".into(),
             ("waiting_activation", n) => format!("waiting for {n} runs to finish"),
             ("queued", _) => "waiting for this machine to start or finish its current update".into(),
-            ("installing_torch", _) if self.bytes == 0 => "installing this machine's PyTorch".into(),
-            ("installing_torch", _) => format!("installing this machine's PyTorch, {} so far", crate::reclaim::size(self.bytes)),
             _ => String::new(),
         }
     }
@@ -120,9 +118,9 @@ impl Status {
     }
 }
 
-/// What an update installs of one component: a release `version` the machine fetches (PyPI's
-/// wheel; for `cozy`, its GitHub release), a dev build the caller staged (`file`, `sha256`), or a
-/// `file` at an https `url` the machine fetches, held to `sha256`.
+/// What an update installs of one component: a release `version`/tag the machine fetches, a dev
+/// build the caller staged (`file`, `sha256`), or a `file` at an https `url` the machine fetches,
+/// held to `sha256`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Choice {
     #[serde(default)]
@@ -1627,7 +1625,7 @@ fn restore_strassen_backups(backups: &[StrassenBackup]) -> io::Result<()> {
     }
 }
 
-/// Resolves SDK requirements for the executors' `python` over uv's configured index, read afresh (`--no-cache`). A
+/// Reads the current target of symlink `link`, or `None` if it does not exist.
 fn previous_link(link: &Path) -> io::Result<Option<PathBuf>> {
     match fs::read_link(link) {
         Ok(target) => Ok(Some(target)),

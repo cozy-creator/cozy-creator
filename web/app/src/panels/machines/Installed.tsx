@@ -11,7 +11,6 @@ const byName = (a: Environment, b: Environment) => a.package.localeCompare(b.pac
 /** The packages it holds installed, each release once, live from its Status: whoever's run put them there (Paul, 11-13). */
 export function Packages({ status }: { status: MachineStatus }) {
   const packages = [...(status.environments ?? [])].sort(byName)
-  const isStrassen = status.executor_backend === "strassen"
   return (
     <Section title="Packages" actions={packages.length ? <small className="count">{packages.length}</small> : undefined}>
       {packages.length ? (
@@ -24,9 +23,7 @@ export function Packages({ status }: { status: MachineStatus }) {
           ))}
         </ul>
       ) : (
-        <p className="muted">
-          {isStrassen ? "This machine runs native models directly — no Python packages are needed." : "No packages installed yet. A package installs here the first time a run needs it."}
-        </p>
+        <p className="muted">This machine runs native models directly — no Python packages are needed.</p>
       )}
     </Section>
   )
