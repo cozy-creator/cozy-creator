@@ -453,31 +453,7 @@ fn detail(frame: &mut Frame, title: &str, lines: Vec<String>) {
     frame.render_widget(Paragraph::new(lines).block(block), frame.area());
 }
 
-/// SIGINT and SIGTERM sent from outside: raw mode turns the terminal's own Ctrl-C into a key.
-struct Signals {
-    #[cfg(unix)]
-    term: tokio::signal::unix::Signal,
-}
-
-impl Signals {
-    fn new() -> Result<Self, Error> {
-        Ok(Self {
-            #[cfg(unix)]
-            term: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(drawing)?,
-        })
-    }
-
-    async fn next(&mut self) {
-        #[cfg(unix)]
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = self.term.recv() => {}
-        }
-        #[cfg(not(unix))]
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
+use crate::util::Signals;
 
 fn drawing(e: io::Error) -> Error {
     Error::new(Kind::Internal, "terminal", format!("the terminal: {e}"))

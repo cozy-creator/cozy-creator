@@ -4,6 +4,27 @@
 //! `code` is the stable specific name (`idempotency_conflict`, `machine_not_found`).
 use serde::{Deserialize, Serialize};
 
+/// Process exit codes shared by the CLI and documented for scripts and agents.
+///
+/// - `0` ([`OK`]): success.
+/// - `1` ([`INTERNAL`]): internal error, or a run that ended failed/canceled.
+/// - `2` ([`USAGE`]): usage or validation error (`Kind::Usage`, `Kind::Validation`).
+/// - `3` ([`UNFOLLOWED`]): caller detached/interrupted while live work continues.
+/// - `4` ([`NOT_FOUND`]): requested resource does not exist (`Kind::NotFound`).
+/// - `5` ([`CREDENTIAL`]): missing/invalid credential or forbidden (`Kind::Credential`, `Kind::Forbidden`).
+/// - `6` ([`CONFLICT`]): conflict, concurrent writer, or idempotency collision (`Kind::Conflict`).
+/// - `7` ([`UNAVAILABLE`]): transient unavailability or capacity exhaustion (`Kind::Unavailable`, `Kind::Capacity`).
+pub mod exit_code {
+    pub const OK: i32 = 0;
+    pub const INTERNAL: i32 = 1;
+    pub const USAGE: i32 = 2;
+    pub const UNFOLLOWED: i32 = 3;
+    pub const NOT_FOUND: i32 = 4;
+    pub const CREDENTIAL: i32 = 5;
+    pub const CONFLICT: i32 = 6;
+    pub const UNAVAILABLE: i32 = 7;
+}
+
 /// A refusal's class: what a program branches on; it sets the HTTP status and exit code.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(rename = "ErrorKind"))]
@@ -278,13 +299,32 @@ impl Error {
             || (self.kind == Kind::Unavailable && self.cause.as_ref() == Some(&self.code))
     }
 
-    /// The process exit code: 2 for usage, 1 for everything else.
+    /// The process exit code, deterministically mapped from [`Kind`] (`0`–`7`; `0` is success and
+    /// `3` is reserved for detached/unfollowed live operations):
+    /// - `1`: [`Kind::Internal`]
+    /// - `2`: [`Kind::Usage`], [`Kind::Validation`]
+    /// - `4`: [`Kind::NotFound`]
+    /// - `5`: [`Kind::Credential`], [`Kind::Forbidden`]
+    /// - `6`: [`Kind::Conflict`]
+    /// - `7`: [`Kind::Unavailable`], [`Kind::Capacity`]
     pub fn exit_code(&self) -> i32 {
-        if self.kind == Kind::Usage { 2 } else { 1 }
+        self.kind.exit_code()
     }
 }
 
 impl Kind {
+    /// Deterministic CLI exit code (`1`–`7`, reserving `0` for ok and `3` for detached/unfollowed).
+    pub const fn exit_code(self) -> i32 {
+        match self {
+            Kind::Internal => exit_code::INTERNAL,
+            Kind::Usage | Kind::Validation => exit_code::USAGE,
+            Kind::NotFound => exit_code::NOT_FOUND,
+            Kind::Credential | Kind::Forbidden => exit_code::CREDENTIAL,
+            Kind::Conflict => exit_code::CONFLICT,
+            Kind::Unavailable | Kind::Capacity => exit_code::UNAVAILABLE,
+        }
+    }
+
     pub fn http_status(self) -> u16 {
         match self {
             Kind::Usage | Kind::Validation => 400,
@@ -342,5 +382,27 @@ mod tests {
         let decoded: Envelope = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.error, original);
         assert_eq!(decoded.error.to_string(), "rate_limited: try later");
+    }
+
+    #[test]
+    fn exit_codes_map_deterministically_by_kind_and_reserve_zero_and_three() {
+        let cases = [
+            (Kind::Internal, exit_code::INTERNAL, 1),
+            (Kind::Usage, exit_code::USAGE, 2),
+            (Kind::Validation, exit_code::USAGE, 2),
+            (Kind::NotFound, exit_code::NOT_FOUND, 4),
+            (Kind::Credential, exit_code::CREDENTIAL, 5),
+            (Kind::Forbidden, exit_code::CREDENTIAL, 5),
+            (Kind::Conflict, exit_code::CONFLICT, 6),
+            (Kind::Capacity, exit_code::UNAVAILABLE, 7),
+            (Kind::Unavailable, exit_code::UNAVAILABLE, 7),
+        ];
+        for (kind, expected_const, expected_num) in cases {
+            assert_eq!(expected_const, expected_num);
+            assert_eq!(kind.exit_code(), expected_num);
+            assert_eq!(Error::new(kind, "test", "msg").exit_code(), expected_num);
+            assert_ne!(kind.exit_code(), exit_code::OK);
+            assert_ne!(kind.exit_code(), exit_code::UNFOLLOWED);
+        }
     }
 }

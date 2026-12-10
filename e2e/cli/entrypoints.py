@@ -114,11 +114,12 @@ def main() -> None:
             run(f"removed {command}", [command, "--help"], code=2)
         run("account help", ["whoami", "--help"])
         run_help = run("run help", ["run", "--help"]).stdout
-        assert "cozy run <ls|watch|cancel|retry>" in run_help, "run usage does not name its subcommands"
+        assert "cozy run <ls|show|watch|cancel|retry>" in run_help, "run usage does not name its subcommands"
         assert "<COMMAND>" not in run_help, "run usage still uses the unexplained COMMAND placeholder"
         run("nested cancellation", ["run", "cancel", "--help"])
         assert "Usage: cozy run watch" in run("watch help", ["run", "watch", "--help"]).stdout
-        run("removed run show", ["run", "show", "1", "--once"], code=2)
+        assert "Usage: cozy run show" in run("show help", ["run", "show", "--help"]).stdout
+        run("run show rejects --once", ["run", "show", "1", "--once"], code=2)
         run("removed run play", ["run", "play", "1", "--expires", "1h"], code=2)
         run("internal controller help", ["calcifer", "--help"])
         run("internal worker help", ["machine", "serve", "--help"])
@@ -199,7 +200,7 @@ def main() -> None:
         existing_directory.mkdir(exist_ok=True)
         unrelated_file = existing_directory / "README.txt"
         unrelated_file.write_text("keep me", encoding="utf-8")
-        nonempty = json.loads(run("encrypted new refuses a non-empty directory", ["--json", "new", "."], existing_directory, code=1).stdout)["error"]
+        nonempty = json.loads(run("encrypted new refuses a non-empty directory", ["--json", "new", "."], existing_directory, code=6).stdout)["error"]
         assert nonempty["code"] == "project_not_empty", nonempty
         assert list(existing_directory.iterdir()) == [unrelated_file]
         initialized = json.loads(run("new in a non-empty current directory", ["--json", "new", "--unencrypted", "."], existing_directory).stdout)

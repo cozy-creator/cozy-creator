@@ -52,7 +52,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     let gpus = rent.gpus.unwrap_or(1);
     let ssh_key = rent.ssh.as_ref().map(|file| ssh_key(ctx, file.as_deref())).transpose()?;
     // One key names this order: Calcifer keeps the ask under it, and a retry never orders twice.
-    let key = mint_key();
+    let key = crate::util::mint_key("rent");
     let ask = |agreed| NewMachine::Rent {
         sku: sku.clone(),
         hub: hub.to_string(),
@@ -82,7 +82,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     let agreed = Some(quoted.quote.agreed);
     // Register SIGINT/SIGTERM before POST /v1/machines so Ctrl-C while the order is in flight
     // warns the user and exits UNFOLLOWED (3) rather than silently orphaning a paid rental.
-    let stop = stopped();
+    let stop = crate::util::interrupt();
     tokio::pin!(stop);
     let order = ask(agreed);
     let post = calcifer.post::<_, Rented>("/v1/machines", &order, Some(&key));
@@ -173,8 +173,8 @@ fn ssh_key(ctx: &Context, file: Option<&std::path::Path>) -> Result<String, Erro
             .find(|path| path.is_file())
             .ok_or_else(|| {
                 Error::new(Kind::Usage, "ssh_key_missing", "no SSH public key in ~/.ssh")
-                    .remedy("Create a key, or provide an existing .pub file with --ssh <file>")
-                    .next("ssh-keygen -t ed25519")
+                    .remedy("Create a key with `ssh-keygen -t ed25519`, or provide an existing .pub file with --ssh <file>")
+                    .next("cozy machine rent <sku> --ssh <file>")
             })?,
     };
     let text = std::fs::read_to_string(&file).map_err(|e| {
@@ -300,16 +300,8 @@ fn read_confirm(reader: &mut impl std::io::BufRead) -> bool {
 }
 
 /// Consistent NDJSON envelope for a ready rental, matching `rental.quote`/`rental.accepted`/`rental.unfollowed`.
-#[derive(serde::Serialize)]
-struct RentalReady {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(flatten)]
-    rented: Rented,
-}
-
-fn rental_ready(rented: Rented) -> RentalReady {
-    RentalReady { kind: "rental.ready", rented }
+fn rental_ready(rented: Rented) -> output::TypedEvent<Rented> {
+    output::TypedEvent { kind: "rental.ready", payload: rented }
 }
 
 /// Emitted when SIGINT/SIGTERM arrives while `POST /v1/machines` is still in flight.
@@ -353,7 +345,7 @@ pub(crate) enum Followed {
 
 /// `machine rent`'s exit once it stops following an order that goes on (Ctrl-C, SIGTERM, Calcifer
 /// lost): 0 is a ready machine, and 1 an order that ended without one.
-const UNFOLLOWED: u8 = 3;
+const UNFOLLOWED: u8 = api::error::exit_code::UNFOLLOWED as u8;
 
 /// Follows an order over Calcifer's machine events until it ends: its machine ready, or the order
 /// ended, which its Hub says only once nothing of it bills. Everything between is progress, said on
@@ -366,7 +358,7 @@ pub(crate) async fn follow(
     booting: Machine,
     notices: Notices,
 ) -> Result<Followed, Error> {
-    follow_with_stop(ctx, booting, notices, stopped()).await
+    follow_with_stop(ctx, booting, notices, crate::util::interrupt()).await
 }
 
 async fn follow_with_stop(
@@ -482,22 +474,6 @@ async fn stopped_waiting(ctx: &Context, calcifer: &Client, machine: &Machine) ->
     ))
 }
 
-/// Ctrl-C, or SIGTERM from a supervisor (`timeout`).
-async fn stopped() {
-    #[cfg(unix)]
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut term) => tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        },
-        Err(_) => {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
-}
-
 /// Says the follower stopped (`lost`: Calcifer could not be followed) while the order goes on,
 /// and how to find and end it.
 fn unfollowed(ctx: &Context, machine: &Machine, lost: Option<Error>) -> Followed {
@@ -529,12 +505,6 @@ fn ended(m: &Machine) -> Error {
         format!("{}: ended without a machine, nothing bills ({why})", m.called()),
     )
     .next(m.rental.as_ref().map_or_else(|| "cozy machine rent".to_owned(), |rental| format!("cozy machine rent {}", rental.sku)))
-}
-
-fn mint_key() -> String {
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).expect("the OS has randomness");
-    format!("rent-{}", hex::encode(bytes))
 }
 
 /// The catalog, cheapest first: each product's GPUs and what we charge for them an hour

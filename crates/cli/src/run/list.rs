@@ -290,21 +290,12 @@ pub(crate) fn progress(run: &Run) -> String {
 
 /// Its own time, never its queue's: since it began executing, then its execution's total.
 fn time(run: &Run) -> String {
+    let seconds = |ms: u64| crate::util::seconds_ms(ms.min(i64::MAX as u64) as i64);
     match (run.status, run.execution_ms, run.started_at_ms) {
-        (Status::InProgress, _, Some(at)) => seconds(now_ms().saturating_sub(at.max(0) as u64)),
+        (Status::InProgress, _, Some(at)) => seconds(crate::util::now_ms_u64().saturating_sub(at.max(0) as u64)),
         (Status::InProgress | Status::Queued, ..) => "—".into(),
         (_, Some(ms), _) => seconds(ms),
         (_, None, Some(at)) => run.settled_at_ms.map_or_else(|| "—".into(), |end| seconds(end.saturating_sub(at).max(0) as u64)),
         _ => "—".into(),
     }
-}
-
-fn seconds(ms: u64) -> String {
-    format!("{:.1}s", ms as f64 / 1000.0)
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }

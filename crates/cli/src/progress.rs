@@ -60,17 +60,7 @@ pub(crate) struct Bytes(pub u64);
 
 impl std::fmt::Display for Bytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const UNITS: [&str; 8] = ["Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "Zi", "Yi"];
-        let mut value = self.0 as f64;
-        let mut unit = 0;
-        while value >= 1024.0 && unit < UNITS.len() {
-            value /= 1024.0;
-            unit += 1;
-        }
-        match unit {
-            0 => write!(f, "{value:.0} B"),
-            _ => write!(f, "{value:.2} {}B", UNITS[unit - 1]),
-        }
+        f.write_str(&crate::util::bytes_precise(self.0))
     }
 }
 

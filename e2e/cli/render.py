@@ -151,7 +151,7 @@ def main() -> int:
     check("chain_named_renders_in_order", chain.code == 0 and re.search(r"rendering (it|them) first", chain.out) is None
           and all(took(chain, name) == [1] for name in ("mara", "shot_1", "shot_2", "film")), chain)
     check("chain_film_last_with_its_file", film is not None and film.is_absolute() and film.exists() and chain.lines()[-2].startswith("film take 1 "), chain.lines()[-3:])
-    check("chain_next_step", nexts(chain) == [f"next: look at {film}; approve with approved: 1 and apply"], nexts(chain))
+    check("chain_next_step", nexts(chain) == ["next: cozy get film"], nexts(chain))
     check("no_progress_off_a_terminal", "running" not in chain.err and "waits for" not in chain.err, chain.err[-1000:])
 
     # The same cut again would make the same film: said, and nothing queued (cl-910).

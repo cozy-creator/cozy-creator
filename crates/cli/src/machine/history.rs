@@ -21,21 +21,6 @@ fn cost(micros: i64, basis: &str) -> String {
     }
 }
 
-/// `48h`, `7d`, `2w` or `90m`.
-pub(super) fn since(text: &str) -> Result<SignedDuration, String> {
-    let refused = || format!("{text:?} is not a duration such as 90m, 48h, 7d or 2w");
-    let split = text.find(|c: char| !c.is_ascii_digit()).ok_or_else(refused)?;
-    let count: i64 = text[..split].parse().map_err(|_| refused())?;
-    let unit = match &text[split..] {
-        "m" => 60,
-        "h" => 3_600,
-        "d" => 86_400,
-        "w" => 604_800,
-        _ => return Err(refused()),
-    };
-    Ok(SignedDuration::from_secs(count.saturating_mul(unit)))
-}
-
 pub(crate) async fn list(ctx: &Context, since: Option<SignedDuration>) -> Result<ExitCode, Error> {
     let mut query = vec![("hub", ctx.hub().to_string())];
     if let Some(window) = since {

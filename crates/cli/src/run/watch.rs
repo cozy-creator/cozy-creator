@@ -39,7 +39,7 @@ pub(crate) async fn exec(
             return Ok(follow::exit_code(&ended));
         }
         run = calcifer.get_query(&crate::calcifer_client::RunAddress::of(&ended).path(), detail).await?;
-        output::ndjson(&run);
+        output::ndjson(&run_record_event(&run));
         return Ok(follow::exit_code(&run));
     }
     if let Some(dir) = download {
@@ -66,7 +66,7 @@ pub(crate) async fn exec(
         if !follow::settled(&run) {
             follow::next(ctx, &run);
         }
-        println!("its stages, memory, calls and log: cozy run watch {} --full", super::handle(&run));
+        println!("its stages, memory, calls and log: cozy run show {} --full", super::handle(&run));
         return Ok(snapshot_exit_code(&run));
     }
     grid(&["STAGE", "TIME", "DETAIL"], measured, stage_rows).print(ctx, "stages");
@@ -364,16 +364,43 @@ fn or_dash(text: &str) -> String {
     }
 }
 
-/// A time as people read it: `850ms`, `7.6s`, `3m48.7s`.
+/// Typed NDJSON envelope for the final run record emitted by `cozy run watch --json`.
+fn run_record_event(run: &Run) -> output::TypedEvent<serde_json::Value> {
+    output::TypedEvent {
+        kind: "run.record",
+        payload: serde_json::json!({
+            "run": run,
+        }),
+    }
+}
+
 fn duration(ms: f64) -> String {
-    match ms {
-        ms if ms < 1000.0 => format!("{ms:.0}ms"),
-        ms if ms < 60_000.0 => format!("{:.1}s", ms / 1000.0),
-        ms => format!(
-            "{}m{:.1}s",
-            (ms / 60_000.0).floor(),
-            (ms % 60_000.0) / 1000.0
-        ),
+    crate::util::duration_ms(ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_record_ndjson_carries_type_discriminator_and_is_single_line() {
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run-42",
+            "number": 42,
+            "name": "CO-42",
+            "kind": "call",
+            "target": "sdxl/generate",
+            "hub": "https://tensorhub.com",
+            "machine": "local",
+            "status": "completed",
+            "created_at_ms": 0
+        }))
+        .unwrap();
+        let line = output::format_ndjson(&run_record_event(&run));
+        assert!(!line.contains('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["type"], "run.record");
+        assert_eq!(parsed["run"]["name"], "CO-42");
     }
 }
 

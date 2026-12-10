@@ -452,8 +452,8 @@ impl<'a> Follow<'a> {
             (Some(run), true) => project.calcifer.run(&crate::calcifer_client::RunAddress { project: Some(project.id.clone()), run: run.to_string() }).await.ok().and_then(|run| seams(run.result.as_ref())),
             _ => None,
         };
-        let took = job.took_ms.or_else(|| job.started_at_ms.map(|at| (now_ms() - at).max(0) as u64));
-        let mut what = vec![format!("done in {:<5}", took.map_or_else(|| "-".to_owned(), clock))];
+        let took = job.took_ms.or_else(|| job.started_at_ms.map(|at| (crate::util::now_ms() - at).max(0) as u64));
+        let mut what = vec![format!("done in {:<5}", took.map_or_else(|| "-".to_owned(), crate::util::clock_ms))];
         let mut about = vec![];
         match (seconds, main.as_ref().and_then(|main| main.width.zip(main.height))) {
             (Some(seconds), _) => about.push(format!("{seconds:.1} s")),
@@ -543,7 +543,7 @@ impl<'a> Follow<'a> {
             return Err(error);
         }
         let last = self.takes.iter().rev().find(|take| take["name"].as_str().is_some_and(|name| self.names.contains(&key(name)))).or(self.takes.last());
-        let next = last.and_then(|take| Some(format!("look at {}; approve with approved: {} and apply", take["file"].as_str()?, take["number"])));
+        let next = last.and_then(render_next);
         match self.ctx.json {
             true => output::ndjson(&json!({"type": "rendered", "takes": self.takes, "next": next})),
             false => {
@@ -554,6 +554,10 @@ impl<'a> Follow<'a> {
         }
         Ok(ExitCode::SUCCESS)
     }
+}
+
+fn render_next(take: &Value) -> Option<String> {
+    take["name"].as_str().map(|name| format!("cozy get {name}"))
 }
 
 /// What's said of `name`, without its name and a `failed:` the line says already.
@@ -592,16 +596,6 @@ fn and(names: &[&str]) -> String {
     }
 }
 
-/// `3m40s`, `2s`, `1h02m`.
-fn clock(ms: u64) -> String {
-    let s = (ms + 500) / 1000;
-    match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
-        _ => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
-    }
-}
-
 /// Where each segment after the first starts, as the run that made a take said it (`result.seams`, se-130).
 fn seams(result: Option<&Value>) -> Option<Vec<u32>> {
     let seams = result?.get("seams")?.as_array()?;
@@ -614,10 +608,17 @@ fn pickup_at(frame: u32, last: u32, snap: Snap) -> Option<u32> {
     (at >= first).then(|| first.max(offset + (at - offset).div_euclid(every) * every) as u32)
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64)
-}
-
 fn usage(code: &str, message: impl Into<String>) -> Error {
     Error::new(Kind::Usage, code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_next_is_a_runnable_cozy_command() {
+        let take = json!({"name": "shot_1", "number": 2, "file": "shot_1.png"});
+        assert_eq!(render_next(&take).as_deref(), Some("cozy get shot_1"));
+    }
 }

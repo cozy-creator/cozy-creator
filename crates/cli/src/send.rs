@@ -153,7 +153,7 @@ impl<'a> Sender<'a> {
     /// What it sent, in a line: `sent 2 files, 4.1 MiB`. None: nothing moved.
     pub(crate) fn said(&self) -> Option<String> {
         let (files, bytes) = (self.sent.0.load(Ordering::Relaxed), self.sent.1.load(Ordering::Relaxed));
-        (files > 0).then(|| format!("sent {files} file{}, {:.1} MiB", if files == 1 { "" } else { "s" }, bytes as f64 / 1_048_576.0))
+        (files > 0).then(|| format!("sent {files} file{}, {}", if files == 1 { "" } else { "s" }, crate::util::bytes(bytes)))
     }
 
     fn memo(&self) -> PathBuf {

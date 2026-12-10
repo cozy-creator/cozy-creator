@@ -3,13 +3,15 @@
 use std::{io::IsTerminal as _, process::ExitCode};
 
 use api::{
+    calcifer::hub::{PackageDetail, PackageSearch},
     error::Error,
-    calcifer::hub::PackageSearch,
 };
 
+use super::PackageRef;
 use crate::{
     Context,
-    output::{self, Table},
+    calcifer_client::path,
+    output::{self, Record, Table},
 };
 
 pub(crate) async fn search(ctx: &Context, query: &str, limit: u32, offset: u32) -> Result<ExitCode, Error> {
@@ -31,4 +33,46 @@ pub(crate) async fn search(ctx: &Context, query: &str, limit: u32, offset: u32) 
 
 pub(super) async fn read(ctx: &Context, request: &super::browse::Searching) -> Result<PackageSearch, Error> {
     ctx.calcifer().await?.get_query("/v1/packages", request).await
+}
+
+/// `cozy package show <PKG>`: releases and warnings for a Hub package (`GET /v1/packages/{org}/{name}`).
+pub(crate) async fn show(ctx: &Context, package: &PackageRef) -> Result<ExitCode, Error> {
+    let at = path(&["v1", "packages", &package.org, &package.name]);
+    let mut query = vec![("hub", ctx.hub().to_string())];
+    if let Some(release) = &package.release {
+        query.push(("release", release.clone()));
+    }
+    let detail: PackageDetail = ctx.calcifer().await?.get_query(&at, &query).await?;
+    if ctx.json {
+        output::json(&detail);
+        return Ok(ExitCode::SUCCESS);
+    }
+    Record::new()
+        .field("package", &detail.package)
+        .field("latest", detail.latest_release.as_deref().unwrap_or("—"))
+        .field("releases", detail.releases.len())
+        .print(ctx);
+    for warning in &detail.warnings {
+        output::warn(warning);
+    }
+    if !detail.releases.is_empty() {
+        let mut table = Table::new(ctx, ["RELEASE", "PUBLISHED", "STATUS"]);
+        for release in &detail.releases {
+            let status = if release.yanked {
+                "yanked"
+            } else if detail.latest_release.as_deref() == Some(release.release.as_str()) {
+                "latest"
+            } else {
+                "published"
+            };
+            table = table.row([
+                release.release.as_str(),
+                release.published.as_deref().unwrap_or("—"),
+                status,
+            ]);
+        }
+        table.print();
+    }
+    output::next(ctx, &[&format!("cozy package install {}", detail.package)]);
+    Ok(ExitCode::SUCCESS)
 }

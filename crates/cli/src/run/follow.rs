@@ -138,13 +138,11 @@ pub(crate) fn again(run: &Run) -> String {
 
 /// A fresh idempotency key.
 pub(crate) fn mint_key() -> String {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("the OS has randomness");
-    format!("idem-{}", hex::encode(bytes))
+    crate::util::mint_key("idem")
 }
 
 /// Exit code when following detaches on SIGINT/SIGTERM while the run or its outputs continue.
-pub(crate) const UNFOLLOWED: u8 = 3;
+pub(crate) const UNFOLLOWED: u8 = api::error::exit_code::UNFOLLOWED as u8;
 
 /// 0 for a run that completed and saved its outputs, 1 for one that failed or was canceled,
 /// 3 (`UNFOLLOWED`) when detached while still running or saving outputs (matching `machine rent`).
@@ -163,7 +161,7 @@ pub(crate) fn exit_code(run: &Run) -> ExitCode {
 /// and never the run; answers the run as it ended, or as it was when following stopped. An output
 /// that was not saved is a refusal naming it, after the record.
 pub(crate) async fn follow(ctx: &Context, run: Run) -> Result<Run, Error> {
-    follow_until(ctx, run, interrupt()).await
+    follow_until(ctx, run, crate::util::interrupt()).await
 }
 
 /// `cozy run watch` until `stop`, which never cancels the run: the live view, then the record.
@@ -186,7 +184,7 @@ pub(crate) async fn follow_until(
 /// quantize`): a run that failed or was canceled is the command's refusal, said once as a typed error with its reason's code and
 /// remedy (`--json`: the envelope after the run's events, cl-998).
 pub(crate) async fn carry_out(ctx: &Context, run: Run) -> Result<Run, Error> {
-    let (run, interrupted, wrote) = watch(ctx, run, ctx.json, interrupt()).await?;
+    let (run, interrupted, wrote) = watch(ctx, run, ctx.json, crate::util::interrupt()).await?;
     if matches!(run.status, Status::Failed | Status::Canceled) {
         let reason = run.reason.clone().unwrap_or_default();
         let code = if reason.code.is_empty() { "run_failed" } else { reason.code.as_str() };
@@ -203,22 +201,6 @@ pub(crate) async fn carry_out(ctx: &Context, run: Run) -> Result<Run, Error> {
         true => Ok(run),
         false => saved(run),
     }
-}
-
-/// Ctrl-C, or SIGTERM from a supervisor (`timeout`).
-async fn interrupt() {
-    #[cfg(unix)]
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut term) => tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        },
-        Err(_) => {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// `run` as `event` moves it: its record anew, or one of its outputs. An event's record names no project, so the run keeps the
@@ -278,7 +260,7 @@ fn saved(run: Run) -> Result<Run, Error> {
 /// Follows a run another one waits on (local code's install): its progress on stderr, `--json`
 /// too, so an install is never silent; no record and no events of its own.
 pub(crate) async fn settle(ctx: &Context, run: Run) -> Result<Run, Error> {
-    Ok(watch(ctx, run, false, interrupt()).await?.0)
+    Ok(watch(ctx, run, false, crate::util::interrupt()).await?.0)
 }
 
 /// Renders `run`'s events until it ended and its outputs landed or failed (NDJSON with `events`,
@@ -493,7 +475,7 @@ fn placed_words(placed: &api::calcifer::Placed) -> String {
     let warm = if placed.warm { ", warm" } else { "" };
     let fetch = match placed.fetch_bytes {
         0 => String::new(),
-        bytes => format!(", {:.1} GiB to fetch", bytes as f64 / (1u64 << 30) as f64),
+        bytes => format!(", {} to fetch", output::bytes(bytes)),
     };
     let preparing = match placed.prepare_ms / 1000 {
         0 => String::new(),
@@ -538,7 +520,7 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
         record = record.field("stalled", format!("{}. It keeps running until you end it", stalled_words(stalled)));
     }
     // All of its time: until its machine started it, executing there, and recording it here after.
-    let s = |ms: i64| format!("{:.1}s", ms.max(0) as f64 / 1000.0);
+    let s = crate::util::seconds_ms;
     match (run.execution_ms, run.started_at_ms, run.settled_at_ms) {
         (Some(ms), Some(started), Some(settled)) => {
             let (ms, created) = (ms as i64, run.created_at_ms);
