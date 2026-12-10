@@ -2112,11 +2112,15 @@ fn build_cuda_region_layout(
                         src_dtype,
                         e.dtype,
                     )?;
+                    let needs_conv_perm =
+                        crate::weights::is_channels_last_conv_perm(&t_hdr.shape, &shape_u64);
                     let (role, stored_dtype, len) = if e.dtype == DType::Bf16
-                        && !src_dtype.eq_ignore_ascii_case("BF16")
+                        && (!src_dtype.eq_ignore_ascii_case("BF16") || needs_conv_perm)
                     {
                         ("convert_bf16".to_owned(), "bf16".to_owned(), e.logical_bytes)
-                    } else if e.dtype == DType::F32 && !src_dtype.eq_ignore_ascii_case("F32") {
+                    } else if e.dtype == DType::F32
+                        && (!src_dtype.eq_ignore_ascii_case("F32") || needs_conv_perm)
+                    {
                         ("convert_f32".to_owned(), "f32".to_owned(), e.logical_bytes)
                     } else {
                         if loc.length != e.logical_bytes {

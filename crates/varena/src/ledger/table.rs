@@ -392,6 +392,12 @@ impl Table {
         let row = &self.page.rows[row.0];
         row.last_use.store(now_ns(), Release);
         let _ = row.running.try_update(AcqRel, Acquire, |running| running.checked_sub(1));
+        ring(&row.bell);
+    }
+
+    /// Wake this row's donor thread so it republishes updated holdings promptly.
+    pub fn poke(&self, row: Row) {
+        ring(&self.page.rows[row.0].bell);
     }
 
     /// Bytes idle in every row but `row`.

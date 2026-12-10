@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -191,6 +191,8 @@ struct LoadedConstruction {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     vae_checkpoint: Option<Arc<Checkpoint>>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    vae_explicit: bool,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     audio_vae_checkpoint: Option<Arc<Checkpoint>>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pdd8_checkpoint: Option<Arc<Checkpoint>>,
@@ -348,6 +350,205 @@ pub(crate) fn resolve_vram_policy(
     (cap, budget)
 }
 
+/// Conservative fallback VRAM estimate when NVML is unavailable in a nested PID namespace.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const FALLBACK_LLM_SIDECAR_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Thread-safe cache slot for the companion `cozy-llama` IPC client so `varena`'s cooperative
+/// donor thread can observe and evict an idle sidecar's VRAM under multi-model GPU pressure
+/// without ever contending with an in-flight `Invoke`.
+struct SharedLlmClientCache {
+    slot: Arc<Mutex<Option<CozyLlamaClient>>>,
+    in_flight: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
+}
+
+impl SharedLlmClientCache {
+    fn new() -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(None)),
+            in_flight: Arc::new(AtomicBool::new(false)),
+            child_pid: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_some(&self) -> bool {
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    #[cfg(test)]
+    fn is_none(&self) -> bool {
+        !self.is_some()
+    }
+
+    #[cfg(test)]
+    fn set(&self, client: Option<CozyLlamaClient>) {
+        let pid = client
+            .as_ref()
+            .and_then(CozyLlamaClient::child_pid)
+            .unwrap_or(0);
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::replace(&mut *guard, client);
+        self.child_pid.store(pid, Ordering::Release);
+        drop(guard);
+        drop(old);
+    }
+
+    fn take(&self) -> Option<CozyLlamaClient> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = guard.take();
+        self.child_pid.store(0, Ordering::Release);
+        taken
+    }
+
+    fn checkout(&self) -> LlmClientCheckout {
+        self.in_flight.store(true, Ordering::Release);
+        let client = self
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        LlmClientCheckout {
+            slot: Arc::clone(&self.slot),
+            in_flight: Arc::clone(&self.in_flight),
+            child_pid: Arc::clone(&self.child_pid),
+            client,
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn vram_donor(&self, device: i32) -> Arc<LlmSidecarVramDonor> {
+        Arc::new(LlmSidecarVramDonor {
+            device,
+            slot: Arc::clone(&self.slot),
+            in_flight: Arc::clone(&self.in_flight),
+            child_pid: Arc::clone(&self.child_pid),
+        })
+    }
+}
+
+/// RAII checkout of the cached `CozyLlamaClient` during an `Invoke`; guarantees the client is
+/// returned to the shared slot and `in_flight` cleared on every exit path.
+struct LlmClientCheckout {
+    slot: Arc<Mutex<Option<CozyLlamaClient>>>,
+    in_flight: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
+    client: Option<CozyLlamaClient>,
+}
+
+impl LlmClientCheckout {
+    fn as_mut(&mut self) -> &mut Option<CozyLlamaClient> {
+        &mut self.client
+    }
+}
+
+impl Drop for LlmClientCheckout {
+    fn drop(&mut self) {
+        let client = self.client.take();
+        let pid = client
+            .as_ref()
+            .and_then(CozyLlamaClient::child_pid)
+            .unwrap_or(0);
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let displaced = std::mem::replace(&mut *guard, client);
+        self.child_pid.store(pid, Ordering::Release);
+        self.in_flight.store(false, Ordering::Release);
+        drop(guard);
+        drop(displaced);
+    }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+struct LlmSidecarVramDonor {
+    device: i32,
+    slot: Arc<Mutex<Option<CozyLlamaClient>>>,
+    in_flight: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl varena::ExternalVramDonor for LlmSidecarVramDonor {
+    fn holdings(&self) -> (u64, u64) {
+        let pid = self.child_pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return (0, 0);
+        }
+        let held = varena::nvml_process_used_bytes(self.device, pid)
+            .unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES);
+        let idle = if self.in_flight.load(Ordering::Acquire) {
+            0
+        } else {
+            held
+        };
+        (held, idle)
+    }
+
+    fn reclaim(&self, wanted_bytes: u64) -> u64 {
+        if wanted_bytes == 0 || self.in_flight.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if self.in_flight.load(Ordering::Acquire) {
+            return 0;
+        }
+        let Some(client) = guard.take() else {
+            self.child_pid.store(0, Ordering::Release);
+            return 0;
+        };
+        let pid = client.child_pid().unwrap_or(0);
+        let freed = if pid != 0 {
+            varena::nvml_process_used_bytes(self.device, pid)
+                .unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES)
+        } else {
+            0
+        };
+        self.child_pid.store(0, Ordering::Release);
+        drop(guard);
+        tracing::info!(
+            device = self.device,
+            pid,
+            freed_mib = freed / (1024 * 1024),
+            wanted_mib = wanted_bytes / (1024 * 1024),
+            "evicting idle cozy-llama sidecar on varena cooperative VRAM reclaim"
+        );
+        // Drop outside the lock so waiting threads are not blocked while `ManagedLlamaProcess`
+        // waits for child exit and CUDA context teardown.
+        drop(client);
+        freed
+    }
+}
+
+/// RAII wrapper signaling `varena::request_boundary(device, begin/end)` around a GPU `Invoke`.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+struct VarenaInvokeBoundaryGuard {
+    device: i32,
+    work: String,
+    completed: bool,
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl VarenaInvokeBoundaryGuard {
+    fn begin(device: i32, work: String) -> Self {
+        varena::request_boundary(device, true, Some(&work), false);
+        Self {
+            device,
+            work,
+            completed: false,
+        }
+    }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl Drop for VarenaInvokeBoundaryGuard {
+    fn drop(&mut self) {
+        varena::request_boundary(self.device, false, Some(&self.work), self.completed);
+    }
+}
+
 /// Stateful `executor-api` session hosted by `cozy-runtime`.
 pub struct ExecutorSession {
     config: ServerConfig,
@@ -363,14 +564,20 @@ pub struct ExecutorSession {
     prepared: BTreeMap<String, PreparedCall>,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
-    llm_client_cache: Option<CozyLlamaClient>,
+    llm_client_cache: SharedLlmClientCache,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    external_vram_donor: Option<(i32, varena::ExternalVramDonorGuard)>,
 }
 
 impl Drop for ExecutorSession {
     fn drop(&mut self) {
-        // Drop the cached `cozy-llama` sidecar client first so its IPC stream closes cleanly
-        // (EOF) and `ManagedLlamaProcess::drop` terminates/reaps the child and frees its VRAM
-        // before session teardown finishes.
+        // Unregister the cooperative donor first, then drop the cached `cozy-llama` sidecar
+        // client so its IPC stream closes cleanly (EOF) and `ManagedLlamaProcess::drop`
+        // terminates/reaps the child and frees its VRAM before session teardown finishes.
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.external_vram_donor = None;
+        }
         drop(self.llm_client_cache.take());
         self.constructions.clear();
     }
@@ -405,7 +612,29 @@ impl ExecutorSession {
             prepared: BTreeMap::new(),
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
-            llm_client_cache: None,
+            llm_client_cache: SharedLlmClientCache::new(),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            external_vram_donor: None,
+        }
+    }
+
+    fn ensure_external_vram_donor_registered(&mut self) {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            if self.config.cpu_smoke_mode || self.devices.trim().is_empty() {
+                return;
+            }
+            let device = parse_first_cuda_device(&self.devices);
+            if self
+                .external_vram_donor
+                .as_ref()
+                .is_some_and(|(registered_dev, _)| *registered_dev == device)
+            {
+                return;
+            }
+            let donor = self.llm_client_cache.vram_donor(device);
+            let guard = varena::register_external_vram_donor(device, donor);
+            self.external_vram_donor = Some((device, guard));
         }
     }
 
@@ -517,6 +746,7 @@ impl ExecutorSession {
         self.start_gpu_memory_limit = start.gpu_memory_limit.filter(|&n| n > 0);
         self.start_display_limit = start.display_limit;
         self.refresh_live_vram_policy();
+        self.ensure_external_vram_donor_registered();
         let kernels_absent = if cfg!(feature = "cuda") {
             String::new()
         } else {
@@ -558,6 +788,7 @@ impl ExecutorSession {
             }
             self.refresh_live_target_arch();
             self.refresh_live_vram_policy();
+        self.ensure_external_vram_donor_registered();
         }
         if self.constructions.contains_key(&load.construction) {
             return Frame {
@@ -779,7 +1010,7 @@ impl ExecutorSession {
                 }
             }
             if upsampler_binding.is_none()
-                && slot_name == "upsampler"
+                && slot_leaf_name(&slot_name) == "upsampler"
                 && !binding.snapshot.is_empty()
                 && let Some(comp) = ck
                     .header()
@@ -793,7 +1024,7 @@ impl ExecutorSession {
                 ));
             }
             if edit_upsampler_binding.is_none()
-                && slot_name == "edit_upsampler"
+                && slot_leaf_name(&slot_name) == "edit_upsampler"
                 && !binding.snapshot.is_empty()
                 && let Some(comp) = ck
                     .header()
@@ -974,6 +1205,7 @@ impl ExecutorSession {
                 dit_plan,
                 primary_checkpoint,
                 vae_checkpoint,
+                vae_explicit,
                 audio_vae_checkpoint,
                 pdd8_checkpoint,
                 regenerate_lora_checkpoint,
@@ -2086,6 +2318,7 @@ impl ExecutorSession {
             ));
         }
 
+        self.ensure_external_vram_donor_registered();
         let output_schema = self.resolve_output_schema(&invoke.entrypoint);
         let devices = self.devices.clone();
         let vram_budget_bytes = self.vram_budget_bytes;
@@ -2095,7 +2328,18 @@ impl ExecutorSession {
         let target_arch = self.config.target_arch;
         let target_arch_explicit = self.config.target_arch_explicit;
         let llm_client_cfg = self.config.llm_client.clone();
-        let llm_cache = &mut self.llm_client_cache;
+        // Drop order matters: `llm_checkout` is declared AFTER `_varena_req_guard`, so on every
+        // exit path `llm_checkout` drops FIRST (restoring `CozyLlamaClient` + clearing
+        // `in_flight`), and `_varena_req_guard` drops SECOND (`varena::request_boundary(..., false)`
+        // wakes the donor thread to immediately publish idle sidecar VRAM to the ledger).
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let _varena_req_guard = (!cpu_smoke_mode && !devices.trim().is_empty()).then(|| {
+            let dev = parse_first_cuda_device(&devices);
+            let work = format!("{}:{}", self.application, invoke.entrypoint);
+            VarenaInvokeBoundaryGuard::begin(dev, work)
+        });
+        let mut llm_checkout = self.llm_client_cache.checkout();
+        let llm_cache = llm_checkout.as_mut();
 
         let cancel_flag = prepared
             .as_ref()
@@ -4102,20 +4346,23 @@ fn run_gpu_pipeline<W: Write + Send>(
 
     match loaded.family() {
         ModelFamily::Flux2 => {
+            let (active_dit, active_vae) =
+                select_active_dit_and_vae(loaded, invoke, params.turbo);
             let lora_slots = extract_flux2_lora_slots(
                 &variant_name,
                 params.turbo,
-                &loaded.primary_checkpoint,
+                &active_dit,
                 loaded
                     .slots
                     .iter()
+                    .filter(|(k, _)| !is_slot_unbound(invoke, k))
                     .map(|(k, s)| (k.as_str(), &s.checkpoint)),
             );
             let (images, cancelled, peak_vram_bytes) = flux2_app::run_flux2_real_gpu_pipeline(
                 &invoke.request_id,
                 &variant_name,
-                Arc::clone(&loaded.primary_checkpoint),
-                loaded.vae_checkpoint.clone(),
+                active_dit,
+                active_vae,
                 &lora_slots,
                 &loaded.warm_runner,
                 device_ordinal,
@@ -4168,18 +4415,24 @@ fn run_gpu_pipeline<W: Write + Send>(
             })
         }
         ModelFamily::QwenImage2 => {
+            let (active_dit, active_vae) =
+                select_active_dit_and_vae(loaded, invoke, params.turbo);
             let adapter_slots = crate::qwen_image_2_app::extract_qwen_image_2_adapter_slots(
-                &loaded.primary_checkpoint,
+                &active_dit,
                 loaded
                     .slots
                     .iter()
+                    .filter(|(k, _)| {
+                        !is_slot_unbound(invoke, k)
+                            && (params.turbo || slot_leaf_name(k) != "turbo_lora")
+                    })
                     .map(|(k, s)| (k.as_str(), &s.checkpoint)),
             );
             let (images, cancelled, peak_vram_bytes) =
                 crate::qwen_image_2_app::run_qwen_image_2_real_gpu_pipeline(
                     &invoke.request_id,
-                    Arc::clone(&loaded.primary_checkpoint),
-                    loaded.vae_checkpoint.clone(),
+                    active_dit,
+                    active_vae,
                     &adapter_slots,
                     &loaded.warm_runner,
                     device_ordinal,
@@ -4276,11 +4529,13 @@ fn run_gpu_pipeline<W: Write + Send>(
             })
         }
         ModelFamily::Flux3Klein => {
+            let (active_dit, active_vae) =
+                select_active_dit_and_vae(loaded, invoke, params.turbo);
             let (images, cancelled, peak_vram_bytes) =
                 crate::flux3_klein_app::run_flux3_klein_real_gpu_pipeline(
                     &invoke.request_id,
-                    Arc::clone(&loaded.primary_checkpoint),
-                    loaded.vae_checkpoint.clone(),
+                    active_dit,
+                    active_vae,
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
@@ -4301,11 +4556,13 @@ fn run_gpu_pipeline<W: Write + Send>(
             })
         }
         ModelFamily::Krea2 => {
+            let (active_dit, active_vae) =
+                select_active_dit_and_vae(loaded, invoke, params.turbo);
             let (images, cancelled, peak_vram_bytes) =
                 crate::krea2_app::run_krea2_real_gpu_pipeline(
                     &invoke.request_id,
-                    Arc::clone(&loaded.primary_checkpoint),
-                    loaded.vae_checkpoint.clone(),
+                    active_dit,
+                    active_vae,
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
@@ -4351,30 +4608,34 @@ fn run_gpu_pipeline<W: Write + Send>(
             })
         }
         ModelFamily::Fibo2 => {
-            // Canvas box `image` selects `full` (Dev) when `!params.turbo`, else `model` (Edit Turbo).
-            let active_dit = if !params.turbo
-                && let Some(full_slot) = loaded.slots.get("full")
-            {
-                Arc::clone(&full_slot.checkpoint)
-            } else if params.turbo
-                && let Some(model_slot) = loaded.slots.get("model")
-            {
-                Arc::clone(&model_slot.checkpoint)
-            } else {
-                Arc::clone(&loaded.primary_checkpoint)
-            };
-            let active_vae = if active_dit.header().component("vae").is_some() {
-                Some(Arc::clone(&active_dit))
-            } else {
-                loaded.vae_checkpoint.clone()
-            };
+            // Canvas box `image` binds both `image.models.full` (`!request.turbo`) and
+            // `image.models.model` (`request.turbo`) as on-demand DiT slots; pick the bound
+            // active checkpoint and never open unbound sibling slots.
+            let (active_dit, active_vae) =
+                select_active_dit_and_vae(loaded, invoke, params.turbo);
             let lora_slots = extract_fibo2_lora_slots(
                 &active_dit,
                 loaded
                     .slots
                     .iter()
+                    .filter(|(k, _)| {
+                        !is_slot_unbound(invoke, k)
+                            && !matches!(slot_leaf_name(k), "full" | "model")
+                    })
                     .map(|(k, v)| (k.as_str(), &v.checkpoint)),
             );
+            let active_upsampler = loaded.upsampler_binding.as_ref().filter(|_| {
+                !loaded
+                    .slots
+                    .keys()
+                    .any(|k| slot_leaf_name(k) == "upsampler" && is_slot_unbound(invoke, k))
+            });
+            let active_edit_upsampler = loaded.edit_upsampler_binding.as_ref().filter(|_| {
+                !loaded
+                    .slots
+                    .keys()
+                    .any(|k| slot_leaf_name(k) == "edit_upsampler" && is_slot_unbound(invoke, k))
+            });
             let (images, cancelled, peak_vram_bytes) =
                 crate::fibo2_app::run_fibo2_real_gpu_pipeline(
                     &invoke.request_id,
@@ -4389,8 +4650,8 @@ fn run_gpu_pipeline<W: Write + Send>(
                     params,
                     fibo2_extras,
                     llm_cfg,
-                    loaded.upsampler_binding.as_ref(),
-                    loaded.edit_upsampler_binding.as_ref(),
+                    active_upsampler,
+                    active_edit_upsampler,
                     llm_cache,
                     cancel_flag,
                     writer,
@@ -4943,11 +5204,20 @@ fn parse_generation_params(
         ));
     }
 
+    let default_turbo = entrypoint == "image"
+        && matches!(
+            family,
+            ModelFamily::Fibo2
+                | ModelFamily::Krea2
+                | ModelFamily::Flux3Klein
+                | ModelFamily::QwenImage2
+                | ModelFamily::Flux2
+        );
     let turbo = entrypoint.contains("turbo")
         || obj
             .get("turbo")
             .and_then(Value::as_bool)
-            .unwrap_or(family == ModelFamily::Fibo2 && entrypoint == "image");
+            .unwrap_or(default_turbo);
 
     let default_steps = if turbo {
         match family {
@@ -5374,6 +5644,65 @@ pub(crate) fn is_optional_companion_slot(slot_name: &str) -> bool {
         || leaf.starts_with("edit_")
         || leaf.ends_with("_edit")
         || leaf.contains("faceid")
+}
+
+fn slot_leaf_name(slot: &str) -> &str {
+    slot.rsplit('.').next().unwrap_or(slot)
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn is_slot_unbound(invoke: &executor_api::Invoke, slot_name: &str) -> bool {
+    invoke.unbound.contains_key(slot_name)
+        || invoke.unbound.contains_key(slot_leaf_name(slot_name))
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn select_active_dit_and_vae(
+    loaded: &LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    turbo: bool,
+) -> (Arc<Checkpoint>, Option<Arc<Checkpoint>>) {
+    let find_bound = |leaf: &str| -> Option<Arc<Checkpoint>> {
+        loaded
+            .slots
+            .iter()
+            .find(|(k, _)| slot_leaf_name(k) == leaf && !is_slot_unbound(invoke, k))
+            .map(|(_, s)| Arc::clone(&s.checkpoint))
+    };
+    let bound_model = find_bound("model");
+    let bound_full = find_bound("full");
+    let active_dit = if turbo {
+        bound_model
+            .or(bound_full)
+            .unwrap_or_else(|| Arc::clone(&loaded.primary_checkpoint))
+    } else {
+        bound_full
+            .or(bound_model)
+            .unwrap_or_else(|| Arc::clone(&loaded.primary_checkpoint))
+    };
+
+    let active_vae = if loaded.vae_explicit {
+        let explicit_bound = loaded
+            .slots
+            .iter()
+            .find(|(k, _)| {
+                let leaf = slot_leaf_name(k).to_ascii_lowercase();
+                matches!(leaf.as_str(), "vae" | "video_vae" | "vae_decoder")
+                    && !is_slot_unbound(invoke, k)
+            })
+            .map(|(_, s)| Arc::clone(&s.checkpoint));
+        explicit_bound
+            .or_else(|| {
+                (active_dit.header().component("vae").is_some()).then(|| Arc::clone(&active_dit))
+            })
+            .or_else(|| loaded.vae_checkpoint.clone())
+    } else if active_dit.header().component("vae").is_some() {
+        Some(Arc::clone(&active_dit))
+    } else {
+        loaded.vae_checkpoint.clone()
+    };
+
+    (active_dit, active_vae)
 }
 
 fn binding_slot_name(binding: &executor_api::Binding, idx: usize) -> String {
@@ -8352,7 +8681,7 @@ mod tests {
             ..LlmClientConfig::default()
         })
         .unwrap();
-        session.llm_client_cache = Some(client1);
+        session.llm_client_cache.set(Some(client1));
 
         let map_gpu = session
             .handle_command(Command::Map(Map {
@@ -8418,7 +8747,7 @@ mod tests {
             ..LlmClientConfig::default()
         })
         .unwrap();
-        session.llm_client_cache = Some(client2);
+        session.llm_client_cache.set(Some(client2));
         session
             .constructions
             .get("c1")
@@ -8511,7 +8840,7 @@ mod tests {
             );
         }
         let (client1, srv1) = connect_mock("shared-gpu");
-        session.llm_client_cache = Some(client1);
+        session.llm_client_cache.set(Some(client1));
 
         // Demoting `c2` to RAM while `c1` stays mapped on GPU must preserve `llm_client_cache`.
         assert!(
@@ -8572,7 +8901,7 @@ mod tests {
                 .ok
         );
         let (client2, srv2) = connect_mock("release-last");
-        session.llm_client_cache = Some(client2);
+        session.llm_client_cache.set(Some(client2));
         assert!(
             session
                 .handle_command(Command::Release(Release {
@@ -8600,7 +8929,7 @@ mod tests {
                 .ok
         );
         let (client3, srv3) = connect_mock("session-drop");
-        session.llm_client_cache = Some(client3);
+        session.llm_client_cache.set(Some(client3));
         drop(session);
         srv3.join().unwrap();
     }
@@ -9285,5 +9614,175 @@ mod tests {
         assert!(reply2.ok);
         assert_eq!(cli_capped.vram_cap_bytes(), Some(8 * gib));
         assert_eq!(cli_capped.vram_budget_bytes(), 8 * gib);
+    }
+
+    #[test]
+    fn canvas_image_entrypoint_defaults_turbo_true_and_selects_bound_dit_and_vae() {
+        // 1. All 5 Canvas UI `image` entrypoints with `turbo` default = true in builtin JSONs
+        //    must default `params.turbo = true` when omitted, and honor explicit `turbo = false`.
+        for (family, variant) in [
+            (ModelFamily::Fibo2, "fibo-2-dev"),
+            (ModelFamily::Krea2, "krea-2"),
+            (ModelFamily::Flux3Klein, "flux-3-klein-base"),
+            (ModelFamily::QwenImage2, "qwen-image-2.1"),
+            (ModelFamily::Flux2, "flux-2-dev"),
+        ] {
+            let p_default = parse_generation_params(&json!({}), "image", family, variant).unwrap();
+            assert!(
+                p_default.turbo,
+                "{family:?} `image` entrypoint must default turbo=true"
+            );
+            let p_false =
+                parse_generation_params(&json!({"turbo": false}), "image", family, variant)
+                    .unwrap();
+            assert!(
+                !p_false.turbo,
+                "{family:?} `image` entrypoint must honor explicit turbo=false"
+            );
+        }
+
+        // 2. When `Load.models` binds both `image.models.full` (first alphabetically!) and
+        //    `image.models.model`, `select_active_dit_and_vae` must pick the bound slot matching
+        //    `turbo` AND its embedded `vae` (never touching an unbound sibling slot).
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let make_ckpt = |tag: &[u8], with_vae: bool| -> Arc<Checkpoint> {
+            use tensorfs::format::{
+                Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
+                Tensor as TfsTensor,
+            };
+            let obj = store.put_bytes(tag).unwrap();
+            let mut comps = vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("test", "1", "DiT"),
+                config: Config::default(),
+                tensors: vec![TfsTensor {
+                    key: "w".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![1],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 2,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                ..Default::default()
+            }];
+            if with_vae {
+                comps.push(Component {
+                    name: "vae".into(),
+                    class: ClassRef::new("test", "1", "VAE"),
+                    config: Config::default(),
+                    tensors: vec![],
+                    assets: BTreeMap::new(),
+                    ..Default::default()
+                });
+            }
+            let header = Header::new(vec![obj], None, comps, Metadata::new()).unwrap();
+            let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
+        };
+
+        let full_ck = make_ckpt(b"full-weights-bytes", true);
+        let model_ck = make_ckpt(b"turbo-model-bytes!", true);
+        let explicit_vae_ck = make_ckpt(b"explicit-vae-bytes", true);
+
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            "image.models.full".into(),
+            LoadedSlot {
+                slot_name: "image.models.full".into(),
+                checkpoint: Arc::clone(&full_ck),
+                store_path: None,
+            },
+        );
+        slots.insert(
+            "image.models.model".into(),
+            LoadedSlot {
+                slot_name: "image.models.model".into(),
+                checkpoint: Arc::clone(&model_ck),
+                store_path: None,
+            },
+        );
+
+        let mut loaded = LoadedConstruction {
+            model: ResolvedModel::Dit(Box::new(fibo_2::Fibo2Model::dev())),
+            dit_plan: None,
+            primary_checkpoint: Arc::clone(&full_ck),
+            vae_checkpoint: Some(Arc::clone(&full_ck)),
+            vae_explicit: false,
+            audio_vae_checkpoint: None,
+            pdd8_checkpoint: None,
+            regenerate_lora_checkpoint: None,
+            connectors_checkpoint: None,
+            text_connector_checkpoint: None,
+            flash_vsr_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            vocoder_checkpoint: None,
+            text_encoder_binding: None,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            tokenizer: None,
+            tokenizer_2: None,
+            slots,
+            warm_level: None,
+            warm_runner: ConstructionWarmCache::new(),
+        };
+
+        let mut invoke_turbo = executor_api::Invoke {
+            tensorfs: None,
+            max_output_bytes: 0,
+            request_id: "req-turbo".into(),
+            construction: "c1".into(),
+            entrypoint: "image".into(),
+            spool: dir.path().to_path_buf(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 0,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            unbound: BTreeMap::from([(
+                "image.models.full".into(),
+                ("unbound".into(), "not needed for turbo".into()),
+            )]),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: Vec::new(),
+            scratch: None,
+            store: None,
+        };
+        let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
+        assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
+        assert_eq!(vae_t.unwrap().id().sha256, model_ck.id().sha256);
+
+        // Switching to `turbo = false` with `image.models.model` unbound picks `image.models.full`.
+        invoke_turbo.unbound.clear();
+        invoke_turbo.unbound.insert(
+            "image.models.model".into(),
+            ("unbound".into(), "not needed for full".into()),
+        );
+        let (dit_f, vae_f) = select_active_dit_and_vae(&loaded, &invoke_turbo, false);
+        assert_eq!(dit_f.id().sha256, full_ck.id().sha256);
+        assert_eq!(vae_f.unwrap().id().sha256, full_ck.id().sha256);
+
+        // When an explicit `image.models.vae` slot is bound (like Krea 2 / Qwen-Image 2.1), keep it.
+        loaded.vae_explicit = true;
+        loaded.vae_checkpoint = Some(Arc::clone(&explicit_vae_ck));
+        loaded.slots.insert(
+            "image.models.vae".into(),
+            LoadedSlot {
+                slot_name: "image.models.vae".into(),
+                checkpoint: Arc::clone(&explicit_vae_ck),
+                store_path: None,
+            },
+        );
+        let (_, vae_exp) = select_active_dit_and_vae(&loaded, &invoke_turbo, false);
+        assert_eq!(vae_exp.unwrap().id().sha256, explicit_vae_ck.id().sha256);
     }
 }

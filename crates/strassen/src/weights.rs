@@ -1514,6 +1514,8 @@ fn pack_checkpoint_region_bytes_with_workers(
         key: &'a str,
         role: &'a str,
         src_dtype: &'a str,
+        src_shape: &'a [u64],
+        dst_shape: &'a [u64],
     }
 
     let mut disk_bytes_read = 0u64;
@@ -1545,10 +1547,12 @@ fn pack_checkpoint_region_bytes_with_workers(
                     dst.len()
                 )));
             }
-            let src_dtype = comp_header
-                .and_then(|c| c.tensors.iter().find(|t| t.key == tensor.key))
-                .map(|t| t.dtype.name())
-                .unwrap_or("BF16");
+            let hdr_tensor = comp_header
+                .and_then(|c| c.tensors.iter().find(|t| t.key == tensor.key));
+            let src_dtype = hdr_tensor.map(|t| t.dtype.name()).unwrap_or("BF16");
+            let src_shape: &[u64] = hdr_tensor
+                .map(|t| t.shape.as_slice())
+                .unwrap_or(tensor.logical_shape.as_slice());
             converted_jobs.push(ConvertedJob {
                 off,
                 end,
@@ -1556,6 +1560,8 @@ fn pack_checkpoint_region_bytes_with_workers(
                 key: tensor.key.as_str(),
                 role: single_role,
                 src_dtype,
+                src_shape,
+                dst_shape: tensor.logical_shape.as_slice(),
             });
             all_ranges.push((off, end));
         } else {
@@ -1617,6 +1623,13 @@ fn pack_checkpoint_region_bytes_with_workers(
                     job.expected_len,
                     job.key,
                 )?;
+                let elem_bytes = if job.role == "convert_f32" { 4 } else { 2 };
+                let bytes = permute_channels_last_conv_weight_bytes(
+                    bytes,
+                    job.src_shape,
+                    job.dst_shape,
+                    elem_bytes,
+                );
                 dst[job.off..job.end].copy_from_slice(&bytes);
             }
         } else {
@@ -1658,6 +1671,13 @@ fn pack_checkpoint_region_bytes_with_workers(
                                     job.expected_len,
                                     job.key,
                                 )?;
+                                let elem_bytes = if job.role == "convert_f32" { 4 } else { 2 };
+                                let bytes = permute_channels_last_conv_weight_bytes(
+                                    bytes,
+                                    job.src_shape,
+                                    job.dst_shape,
+                                    elem_bytes,
+                                );
                                 slot.copy_from_slice(&bytes);
                             }
                             Ok(local_bytes)
@@ -1724,6 +1744,59 @@ pub(crate) fn convert_packed_tensor_bytes(
         )));
     }
     Ok(bytes)
+}
+
+/// Returns `true` when `src_shape` is a channels-last convolution kernel layout
+/// (`[C_out, K..., C_in]`, e.g. 4D `[O, Kh, Kw, I]` or 5D `[O, Kt, Kh, Kw, I]`, as stored by
+/// TensorFS `int8.convrot` conv checkpoints such as `lbh-123-ai/h3-latent-upscaler`) and
+/// `dst_shape` is the corresponding channels-first layout `[C_out, C_in, K...]`.
+pub(crate) fn is_channels_last_conv_perm(src_shape: &[u64], dst_shape: &[u64]) -> bool {
+    let ndim = src_shape.len();
+    ndim >= 4
+        && ndim == dst_shape.len()
+        && src_shape != dst_shape
+        && src_shape[0] == dst_shape[0]
+        && src_shape[ndim - 1] == dst_shape[1]
+        && src_shape[1..ndim - 1] == dst_shape[2..]
+}
+
+/// Transpose a channels-last convolution weight buffer `[C_out, K..., C_in]` into channels-first
+/// `[C_out, C_in, K...]` when `is_channels_last_conv_perm(src_shape, dst_shape)` holds.
+/// No-op when shapes already match or when `C_in <= 1` or `prod(K...) <= 1`.
+pub(crate) fn permute_channels_last_conv_weight_bytes(
+    bytes: Vec<u8>,
+    src_shape: &[u64],
+    dst_shape: &[u64],
+    elem_bytes: usize,
+) -> Vec<u8> {
+    if !is_channels_last_conv_perm(src_shape, dst_shape) || elem_bytes == 0 {
+        return bytes;
+    }
+    let c_out = dst_shape[0] as usize;
+    let c_in = dst_shape[1] as usize;
+    let k_prod: usize = dst_shape[2..].iter().map(|&d| d as usize).product();
+    if c_out == 0 || c_in <= 1 || k_prod <= 1 {
+        return bytes;
+    }
+    let expected = c_out * c_in * k_prod * elem_bytes;
+    if bytes.len() != expected {
+        return bytes;
+    }
+    let mut out = vec![0u8; expected];
+    let slice_elems = c_in * k_prod;
+    for o in 0..c_out {
+        let o_base = o * slice_elems;
+        for k in 0..k_prod {
+            let src_k_base = o_base + k * c_in;
+            for i in 0..c_in {
+                let src_off = (src_k_base + i) * elem_bytes;
+                let dst_off = (o_base + i * k_prod + k) * elem_bytes;
+                out[dst_off..dst_off + elem_bytes]
+                    .copy_from_slice(&bytes[src_off..src_off + elem_bytes]);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2624,5 +2697,72 @@ mod tests {
         assert_eq!(seq_bytes, 6 * 64);
         assert_eq!(par_bytes, seq_bytes);
         assert_eq!(par_dst, seq_dst);
+    }
+
+    #[test]
+    fn permute_channels_last_conv_weight_bytes_handles_5d_4d_and_noop_shapes() {
+        // 5D channels-last [O=2, Kt=2, Kh=2, Kw=2, I=3] -> channels-first [O=2, I=3, Kt=2, Kh=2, Kw=2]
+        let src_5d = [2u64, 2, 2, 2, 3];
+        let dst_5d = [2u64, 3, 2, 2, 2];
+        assert!(is_channels_last_conv_perm(&src_5d, &dst_5d));
+        let mut raw_bf16 = Vec::new();
+        for o in 0u16..2 {
+            for k in 0u16..8 {
+                for i in 0u16..3 {
+                    let tag = (o << 12) | (i << 8) | k;
+                    raw_bf16.extend_from_slice(&tag.to_le_bytes());
+                }
+            }
+        }
+        let permuted = permute_channels_last_conv_weight_bytes(raw_bf16, &src_5d, &dst_5d, 2);
+        let mut idx = 0usize;
+        for o in 0u16..2 {
+            for i in 0u16..3 {
+                for k in 0u16..8 {
+                    let got = u16::from_le_bytes([permuted[idx], permuted[idx + 1]]);
+                    assert_eq!(got, (o << 12) | (i << 8) | k);
+                    idx += 2;
+                }
+            }
+        }
+
+        // 4D channels-last [O=2, Kh=3, Kw=3, I=4] -> channels-first [O=2, I=4, Kh=3, Kw=3] (F32)
+        let src_4d = [2u64, 3, 3, 4];
+        let dst_4d = [2u64, 4, 3, 3];
+        assert!(is_channels_last_conv_perm(&src_4d, &dst_4d));
+        let mut raw_f32 = Vec::new();
+        for o in 0u32..2 {
+            for k in 0u32..9 {
+                for i in 0u32..4 {
+                    let val = (o * 100 + i * 10 + k) as f32;
+                    raw_f32.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+        }
+        let permuted_4d = permute_channels_last_conv_weight_bytes(raw_f32, &src_4d, &dst_4d, 4);
+        let mut idx4 = 0usize;
+        for o in 0u32..2 {
+            for i in 0u32..4 {
+                for k in 0u32..9 {
+                    let got = f32::from_le_bytes(permuted_4d[idx4..idx4 + 4].try_into().unwrap());
+                    assert_eq!(got, (o * 100 + i * 10 + k) as f32);
+                    idx4 += 4;
+                }
+            }
+        }
+
+        // 1x1x1 [O=4, 1, 1, 1, I=4] -> [O=4, I=4, 1, 1, 1] is byte-identical (fast no-op).
+        let src_1x1 = [4u64, 1, 1, 1, 4];
+        let dst_1x1 = [4u64, 4, 1, 1, 1];
+        assert!(is_channels_last_conv_perm(&src_1x1, &dst_1x1));
+        let data_1x1: Vec<u8> = (0u8..32).collect();
+        assert_eq!(
+            permute_channels_last_conv_weight_bytes(data_1x1.clone(), &src_1x1, &dst_1x1, 2),
+            data_1x1
+        );
+
+        // Identical shapes and rank-2 matrices must not permute.
+        assert!(!is_channels_last_conv_perm(&dst_5d, &dst_5d));
+        assert!(!is_channels_last_conv_perm(&[16, 32], &[16, 32]));
     }
 }

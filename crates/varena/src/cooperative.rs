@@ -5,7 +5,7 @@ use crate::{Device, Error, Result, cache_owner, cuda, working};
 use nvml_wrapper::{Nvml, enums::device::UsedGpuMemory};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use crate::ledger::{Donor, Look, Recovery, Row, Table};
@@ -26,6 +26,121 @@ struct Service {
 
 static SERVICES: Mutex<BTreeMap<i32, Arc<Service>>> = Mutex::new(BTreeMap::new());
 static JOINING: Mutex<()> = Mutex::new(());
+static NEXT_EXTERNAL_DONOR_ID: AtomicU64 = AtomicU64::new(1);
+static EXTERNAL_DONORS: Mutex<BTreeMap<i32, Vec<(u64, Arc<dyn ExternalVramDonor>)>>> =
+    Mutex::new(BTreeMap::new());
+
+/// External GPU memory held by a child/companion process (such as a `cozy-llama` text encoder
+/// sidecar) owned by this process outside `varena`'s VMM allocations.
+pub trait ExternalVramDonor: Send + Sync + 'static {
+    /// Current `(held_bytes, idle_bytes)` on the registered device. `idle_bytes` must be `0`
+    /// while a request is actively using the companion so peers never evict it mid-call.
+    fn holdings(&self) -> (u64, u64);
+
+    /// Reclaim idle external GPU memory to help satisfy `wanted_bytes`, returning the bytes freed
+    /// once the companion has exited and released its VRAM.
+    fn reclaim(&self, wanted_bytes: u64) -> u64;
+}
+
+/// RAII handle unregistering an [`ExternalVramDonor`] on drop.
+#[must_use]
+pub struct ExternalVramDonorGuard {
+    device: i32,
+    id: u64,
+}
+
+impl Drop for ExternalVramDonorGuard {
+    fn drop(&mut self) {
+        let mut map = EXTERNAL_DONORS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(list) = map.get_mut(&self.device) {
+            list.retain(|(id, _)| *id != self.id);
+            if list.is_empty() {
+                map.remove(&self.device);
+            }
+        }
+        drop(map);
+        if let Some(service) = service(self.device) {
+            service.table.poke(service.row);
+        }
+    }
+}
+
+pub(crate) fn register_external_vram_donor(
+    device: i32,
+    donor: Arc<dyn ExternalVramDonor>,
+) -> ExternalVramDonorGuard {
+    let id = NEXT_EXTERNAL_DONOR_ID.fetch_add(1, Ordering::Relaxed);
+    EXTERNAL_DONORS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(device)
+        .or_default()
+        .push((id, donor));
+    if let Some(service) = service(device) {
+        service.table.poke(service.row);
+    }
+    ExternalVramDonorGuard { device, id }
+}
+
+fn external_donors(device: i32) -> Vec<Arc<dyn ExternalVramDonor>> {
+    EXTERNAL_DONORS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&device)
+        .map(|list| list.iter().map(|(_, donor)| Arc::clone(donor)).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn external_holdings(device: i32) -> (u64, u64) {
+    let mut held = 0u64;
+    let mut idle = 0u64;
+    for donor in external_donors(device) {
+        let (h, i) = donor.holdings();
+        held = held.saturating_add(h);
+        idle = idle.saturating_add(i.min(h));
+    }
+    (held, idle)
+}
+
+pub(crate) fn reclaim_external(device: i32, wanted: u64) -> u64 {
+    if wanted == 0 {
+        return 0;
+    }
+    let mut freed = 0u64;
+    for donor in external_donors(device) {
+        if freed >= wanted {
+            break;
+        }
+        freed = freed.saturating_add(donor.reclaim(wanted - freed));
+    }
+    freed
+}
+
+/// GPU memory currently held by OS process `pid` on `device`, as reported by NVML.
+pub(crate) fn nvml_process_used_bytes(device: i32, pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let uuid = cuda::device_uuid(device).ok()?;
+    let nvml = NVML.get_or_init(|| Nvml::init().ok()).as_ref()?;
+    let gpu = nvml_device(nvml, &uuid)?;
+    let mut max_bytes: Option<u64> = None;
+    for process in gpu
+        .running_compute_processes()
+        .ok()?
+        .into_iter()
+        .chain(gpu.running_graphics_processes().ok()?)
+    {
+        if process.pid == pid
+            && let UsedGpuMemory::Used(bytes) = process.used_gpu_memory
+        {
+            max_bytes = Some(max_bytes.map_or(bytes, |prev| prev.max(bytes)));
+        }
+    }
+    max_bytes
+}
 
 /// A claimed row until its donor stops serving it. Dropped, the row goes, so no peer waits on it.
 struct Serving(i32, Arc<Service>);
@@ -116,6 +231,27 @@ pub(crate) fn peers_idle(device: i32) -> bool {
 
 pub(crate) fn ask_idle_peers(device: i32, bytes: usize) -> bool {
     service(device).is_some_and(|service| service.table.ask_idle_peers(service.row, bytes as u64, Instant::now() + PEER_WAIT))
+}
+
+/// Ensure at least `needed_bytes` of VRAM are free on `device` by asking idle peers (including
+/// peers holding external `cozy-llama` sidecars) to release idle holdings before an external
+/// non-`varena` allocation (such as spawning a `cozy-llama` child process) begins.
+pub(crate) fn ensure_free_from_idle_peers(device: i32, needed_bytes: u64) -> bool {
+    let mut reclaimed_any = false;
+    for _ in 0..8 {
+        let Some(free) = card_free(device) else {
+            break;
+        };
+        if (free as u64) >= needed_bytes {
+            break;
+        }
+        let short = (needed_bytes - free as u64) as usize;
+        if !ask_idle_peers(device, short) {
+            break;
+        }
+        reclaimed_any = true;
+    }
+    reclaimed_any
 }
 
 /// A request began or ended on `device`. `work` names the code path it runs, its function and the
@@ -392,10 +528,11 @@ impl Native {
 
 impl Donor for Native {
     fn holdings(&mut self) -> (u64, u64) {
-        let held = self.gpu.owned();
-        // A momentary refusal keeps the last count: zero would read as nothing left to ask for.
+        let (ext_held, ext_idle) = external_holdings(self.device);
+        let held = (self.gpu.owned() as u64).saturating_add(ext_held);
+        // A momentary refusal keeps the last varena idle count: zero would read as nothing left to ask for.
         self.idle = self.count_idle().unwrap_or(self.idle);
-        (held as u64, self.idle)
+        (held, self.idle.saturating_add(ext_idle))
     }
 
     fn trim(&mut self, bytes: u64) -> u64 {
@@ -414,7 +551,14 @@ impl Donor for Native {
         if released() - since < bytes {
             let _ = crate::reclaim::release_high(self.device, wanted);
         }
-        released() - since
+        let mut total_released = released() - since;
+        if total_released < bytes && !in_request(self.device).unwrap_or(false) {
+            total_released = total_released.saturating_add(reclaim_external(
+                self.device,
+                bytes - total_released,
+            ));
+        }
+        total_released
     }
 
     /// Design §4.6: `free < H` gives back up to `2H - free`, wherever a foreign program or this
@@ -489,5 +633,51 @@ mod tests {
             escalated_shortfall(normal_reserve, normal_reserve / 2, normal_total, 64),
             normal_total
         );
+    }
+
+    #[test]
+    fn external_vram_donor_reports_holdings_reclaims_and_unregisters_on_drop() {
+        use std::sync::atomic::AtomicBool;
+
+        struct FakeDonor {
+            bytes: AtomicU64,
+            busy: AtomicBool,
+        }
+        impl ExternalVramDonor for FakeDonor {
+            fn holdings(&self) -> (u64, u64) {
+                let held = self.bytes.load(Ordering::Acquire);
+                let idle = if self.busy.load(Ordering::Acquire) { 0 } else { held };
+                (held, idle)
+            }
+            fn reclaim(&self, wanted: u64) -> u64 {
+                if wanted == 0 || self.busy.load(Ordering::Acquire) {
+                    return 0;
+                }
+                self.bytes.swap(0, Ordering::AcqRel)
+            }
+        }
+
+        // Use a dedicated synthetic device ordinal so parallel tests never collide.
+        let dev = 9876;
+        let donor = Arc::new(FakeDonor {
+            bytes: AtomicU64::new(30 << 30),
+            busy: AtomicBool::new(true),
+        });
+        let guard = register_external_vram_donor(dev, donor.clone());
+        // Busy donor reports held bytes but 0 idle and refuses reclaim.
+        assert_eq!(external_holdings(dev), (30 << 30, 0));
+        assert_eq!(reclaim_external(dev, 8 << 30), 0);
+        assert_eq!(donor.bytes.load(Ordering::Acquire), 30 << 30);
+
+        // Once idle, donor reports full idle bytes and releases them on reclaim.
+        donor.busy.store(false, Ordering::Release);
+        assert_eq!(external_holdings(dev), (30 << 30, 30 << 30));
+        assert_eq!(reclaim_external(dev, 8 << 30), 30 << 30);
+        assert_eq!(external_holdings(dev), (0, 0));
+
+        // Re-arm and drop guard: must unregister cleanly.
+        donor.bytes.store(12 << 30, Ordering::Release);
+        drop(guard);
+        assert_eq!(external_holdings(dev), (0, 0));
     }
 }

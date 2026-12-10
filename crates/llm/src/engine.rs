@@ -3661,7 +3661,11 @@ pub mod live {
                         .map_err(|e| EngineError::Vision(crate::vision::VisionError::Mtmd(e)))?;
                         (total_tokens, total_tokens, token_tags, None, imask, true)
                     } else {
-                        let raw_tokens = self.tokenize(&mm_prompt, add_special, parse_special)?;
+                        let mut raw_tokens =
+                            self.tokenize(&mm_prompt, add_special, parse_special)?;
+                        if raw_tokens.is_empty() {
+                            self.fallback_empty_hidden_state_tokens(&mut raw_tokens);
+                        }
                         let plan = self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
                         let mut tokens = plan.decode_tokens;
                         let n_tokens = plan.real_len;
@@ -3700,8 +3704,11 @@ pub mod live {
                         )
                     }
                 } else {
-                    let raw_tokens =
+                    let mut raw_tokens =
                         self.tokenize(prompt, spec.add_special_tokens, spec.parse_special)?;
+                    if raw_tokens.is_empty() {
+                        self.fallback_empty_hidden_state_tokens(&mut raw_tokens);
+                    }
                     let plan = self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
                     let mut tokens = plan.decode_tokens;
                     let n_tokens = plan.real_len;
@@ -3867,6 +3874,31 @@ pub mod live {
             params.n_threads_batch = config.n_threads;
         }
         params
+    }
+
+    /// Populate a single fallback token when an empty text prompt tokenized to 0 tokens with
+    /// `add_special_tokens = false` (e.g. Qwen3-VL text-only conditioning on `""`).
+    fn fallback_empty_hidden_state_tokens(&self, tokens: &mut Vec<ffi::llama_token>) {
+        if !tokens.is_empty() {
+            return;
+        }
+        if let Ok(space_tokens) = self.tokenize(" ", false, false)
+            && !space_tokens.is_empty()
+        {
+            tokens.extend(space_tokens);
+            return;
+        }
+        // SAFETY: `self.vocab` is valid for the lifetime of `self`.
+        let bos = unsafe { ffi::llama_vocab_bos(self.vocab) };
+        if bos != ffi::LLAMA_TOKEN_NULL {
+            tokens.push(bos);
+            return;
+        }
+        // SAFETY: `self.vocab` is valid for the lifetime of `self`.
+        let eos = unsafe { ffi::llama_vocab_eos(self.vocab) };
+        if eos != ffi::LLAMA_TOKEN_NULL {
+            tokens.push(eos);
+        }
     }
 
     fn build_sampler(

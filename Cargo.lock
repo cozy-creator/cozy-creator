@@ -808,6 +808,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "upscale-dat2",
+ "varena",
 ]
 
 [[package]]

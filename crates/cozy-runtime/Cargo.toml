@@ -23,6 +23,8 @@ path = "src/bin/bench_ulysses.rs"
 default = []
 # Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution across all Tier-1 + Tier-2 models.
 cuda = [
+    "dep:varena",
+    "varena/cuda",
     "strassen/cuda",
     "strassen-components/cuda",
     "anima/cuda",
@@ -67,6 +69,7 @@ tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+varena = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

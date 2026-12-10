@@ -401,8 +401,15 @@ impl LlmHiddenStateQuery {
         references: Vec<LlmRefMedia>,
         expected_hidden_dim: Option<usize>,
     ) -> Self {
+        let mut prompt = prompt.into();
+        if prompt.is_empty() && references.is_empty() {
+            // Qwen3-VL text-only extraction runs with `add_special_tokens = false`; normalize an
+            // empty prompt (e.g. `minimax-h3/upscale` default or unprompted `minimax-h3-image`)
+            // to a single neutral space so tokenization produces 1 valid text token instead of 0.
+            prompt.push(' ');
+        }
         Self {
-            prompt: prompt.into(),
+            prompt,
             layers: vec![H3_QWEN3_VL_LAYER_OUT],
             gemma4_all_layers: None,
             packing: None,
@@ -573,7 +580,7 @@ impl LlmHiddenStateQuery {
             Qwen3VlMode::Ref2va
         };
         let raw_prompt = prompt.into();
-        let formatted_prompt = if !references.is_empty()
+        let mut formatted_prompt = if !references.is_empty()
             && !raw_prompt.trim_start().starts_with("Edit <Picture 1>.")
             && !raw_prompt.trim_start().starts_with("subject_definitions:")
         {
@@ -581,6 +588,9 @@ impl LlmHiddenStateQuery {
         } else {
             raw_prompt
         };
+        if formatted_prompt.is_empty() && references.is_empty() {
+            formatted_prompt.push(' ');
+        }
         Self {
             prompt: formatted_prompt,
             // 0-based decoder outputs l_out-{12,18,24,30}; the 5th layer (decoder layer 35,
@@ -755,8 +765,12 @@ impl LlmHiddenStateQuery {
         prompt: impl Into<String>,
         expected_hidden_dim: Option<usize>,
     ) -> Self {
+        let mut prompt = prompt.into();
+        if prompt.is_empty() {
+            prompt.push(' ');
+        }
         Self {
-            prompt: prompt.into(),
+            prompt,
             layers: Vec::new(),
             gemma4_all_layers: None,
             packing: None,
@@ -1058,6 +1072,13 @@ pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
     loaded_snapshot: Option<PathBuf>,
     loaded_store: Option<PathBuf>,
     loaded_component: Option<String>,
+}
+
+impl<S: Read + Write> CozyLlamaClient<S> {
+    /// OS process ID of the managed companion `cozy-llama` child process, when auto-spawned.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.managed_child.as_ref().map(|child| child.child.id())
+    }
 }
 
 impl CozyLlamaClient<LocalStream> {
@@ -3472,6 +3493,17 @@ fn read_stderr_excerpt(stderr_path: &Path) -> String {
 }
 
 fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, ManagedLlamaProcess)> {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        if let Some(dev) = parse_cuda_ordinal_for_llama(&config.devices) {
+            // Ensure this process holds a varena ledger row and ask idle peer executors (including
+            // their cached `cozy-llama` sidecars) to release VRAM before `llama.cpp` allocates
+            // outside `varena` via `cudaMalloc`.
+            const COMPANION_LLAMA_HEADROOM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
+            let _ = varena::activate(dev, false);
+            let _ = varena::ensure_free_from_idle_peers(dev, COMPANION_LLAMA_HEADROOM_BYTES);
+        }
+    }
     let bin = discover_companion_llama_binary(config)?;
     spawn_companion_llama_with(
         &bin,
@@ -3479,6 +3511,22 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
         config.spool_root.as_deref(),
         DEFAULT_AUTO_SPAWN_TIMEOUT,
     )
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn parse_cuda_ordinal_for_llama(devices: &str) -> Option<i32> {
+    for tok in devices.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let trimmed = tok.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("cuda:")
+            .or_else(|| trimmed.strip_prefix("CUDA:"))
+            && let Ok(ord) = rest.parse::<i32>()
+            && ord >= 0
+        {
+            return Some(ord);
+        }
+    }
+    None
 }
 
 fn spawn_companion_llama_with(
@@ -4892,5 +4940,40 @@ pub(crate) mod tests {
             serde_json::to_string(&Qwen3VlMode::QwenImage2).unwrap(),
             "\"qwen_image_2\""
         );
+    }
+
+    #[test]
+    fn empty_text_only_prompts_normalize_to_single_space_for_no_special_tokens_builders() {
+        // Bug 1 regression: Qwen3-VL / Anima text-only hidden-state extraction runs with
+        // `add_special_tokens = false`; an empty prompt with no references must normalize to `" "`
+        // so `cozy-llama` tokenizes >= 1 token instead of failing with `prompt tokenized to 0 tokens`.
+        let h3_empty =
+            LlmHiddenStateQuery::minimax_h3_qwen3_vl("", Qwen3VlMode::Fl2va, vec![], Some(5120));
+        assert_eq!(h3_empty.prompt, " ");
+
+        let h3_img_empty =
+            LlmHiddenStateQuery::minimax_h3_image_qwen3_vl("", vec![], Some(5120));
+        assert_eq!(h3_img_empty.prompt, " ");
+
+        let ph3_empty = LlmHiddenStateQuery::p_h3_image_qwen3_vl("", vec![], Some(2560));
+        assert_eq!(ph3_empty.prompt, " ");
+
+        let anima_empty = LlmHiddenStateQuery::anima_qwen3("", Some(1024));
+        assert_eq!(anima_empty.prompt, " ");
+
+        // Non-empty prompts remain completely untouched.
+        let h3_nonempty = LlmHiddenStateQuery::minimax_h3_qwen3_vl(
+            "red fox",
+            Qwen3VlMode::T2va,
+            vec![],
+            Some(5120),
+        );
+        assert_eq!(h3_nonempty.prompt, "red fox");
+
+        // Empty prompt WITH a visual reference keeps `""` (vision tokens provide non-empty sequence).
+        let img = LlmRefMedia::Image(LlmRgbImage::new(2, 2, vec![0u8; 12]).unwrap());
+        let h3_ref =
+            LlmHiddenStateQuery::minimax_h3_qwen3_vl("", Qwen3VlMode::Ref2va, vec![img], Some(5120));
+        assert_eq!(h3_ref.prompt, "");
     }
 }
