@@ -38,6 +38,9 @@ use crate::dispatch::{ResolvedModel, resolve_model};
 use crate::fibo2_app::Fibo2RequestExtras;
 #[cfg(feature = "cuda")]
 use crate::fibo2_app::extract_fibo2_lora_slots;
+use crate::ideogram_4_6_app::Ideogram46RequestExtras;
+#[cfg(feature = "cuda")]
+use crate::ideogram_4_6_app::extract_ideogram46_lora_slots;
 #[cfg(feature = "cuda")]
 use crate::flux2_app;
 use crate::flux2_app::{Flux2RequestExtras, default_flux2_guidance};
@@ -419,6 +422,7 @@ struct PreparedCall {
     krea2_extras: Krea2RequestExtras,
     moss_image_extras: MossImageRequestExtras,
     fibo2_extras: Fibo2RequestExtras,
+    ideogram46_extras: Ideogram46RequestExtras,
     anima_extras: AnimaRequestExtras,
     relayvsr: Option<RelayVsrRequest>,
     upscale_dat2: Option<UpscaleDat2Request>,
@@ -2511,6 +2515,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
@@ -2581,6 +2586,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
@@ -2654,6 +2660,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
@@ -2725,6 +2732,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
@@ -2796,6 +2804,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
@@ -2869,6 +2878,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
@@ -2928,6 +2938,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     relayvsr: Some(rvsr_req),
                     upscale_dat2: None,
@@ -2983,6 +2994,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: Some(dat2_req),
@@ -3038,6 +3050,7 @@ impl ExecutorSession {
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
                     fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
@@ -3123,6 +3136,14 @@ impl ExecutorSession {
         } else {
             Fibo2RequestExtras::default()
         };
+        let ideogram46_extras = if family == ModelFamily::Ideogram46 {
+            match Ideogram46RequestExtras::from_payload(&prep.payload.0, &BTreeMap::new()) {
+                Ok(ex) => ex,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            }
+        } else {
+            Ideogram46RequestExtras::default()
+        };
         let anima_extras = if family == ModelFamily::Anima {
             match AnimaRequestExtras::from_payload(
                 &prep.payload.0,
@@ -3142,6 +3163,7 @@ impl ExecutorSession {
             ModelFamily::Krea2 => krea2_extras.hidden_states_path.clone(),
             ModelFamily::MossImage => moss_image_extras.hidden_states_path.clone(),
             ModelFamily::Fibo2 => fibo2_extras.hidden_states_path.clone(),
+            ModelFamily::Ideogram46 => ideogram46_extras.hidden_states_path.clone(),
             ModelFamily::Anima => anima_extras.hidden_states_path.clone(),
             _ => None,
         };
@@ -3202,6 +3224,7 @@ impl ExecutorSession {
             reference_tokens: match family {
                 ModelFamily::Flux2 => flux2_extras.references.len() as u32,
                 ModelFamily::Fibo2 => fibo2_extras.images.len() as u32,
+                ModelFamily::Ideogram46 => ideogram46_extras.references.len() as u32,
                 _ => qwen_image_2_extras.reference_images.len() as u32,
             },
         };
@@ -3314,6 +3337,17 @@ impl ExecutorSession {
                 Value::from(fibo2_extras.prompt_upsampling),
             );
         }
+        if family == ModelFamily::Ideogram46 {
+            features.insert(
+                "output_format".into(),
+                Value::from(ideogram46_extras.output_format.as_str()),
+            );
+            features.insert(
+                "reference_count".into(),
+                Value::from(ideogram46_extras.references.len()),
+            );
+            features.insert("snapback".into(), Value::from(ideogram46_extras.snapback));
+        }
         if family == ModelFamily::Anima {
             features.insert(
                 "output_format".into(),
@@ -3364,6 +3398,7 @@ impl ExecutorSession {
                 krea2_extras,
                 moss_image_extras,
                 fibo2_extras,
+                ideogram46_extras,
                 anima_extras,
                 relayvsr: None,
                 upscale_dat2: None,
@@ -4889,6 +4924,7 @@ impl ExecutorSession {
             mut krea2_extras,
             mut moss_image_extras,
             mut fibo2_extras,
+            mut ideogram46_extras,
             mut anima_extras,
             mut h3_image_req,
             mut ph3_image_req,
@@ -4907,6 +4943,7 @@ impl ExecutorSession {
                 p.krea2_extras,
                 p.moss_image_extras,
                 p.fibo2_extras,
+                p.ideogram46_extras,
                 p.anima_extras,
                 p.minimax_h3_image,
                 p.p_h3_image,
@@ -4947,6 +4984,7 @@ impl ExecutorSession {
                         Krea2RequestExtras::default(),
                         MossImageRequestExtras::default(),
                         Fibo2RequestExtras::default(),
+                        Ideogram46RequestExtras::default(),
                         AnimaRequestExtras::default(),
                         Some(img_req),
                         None,
@@ -4991,6 +5029,7 @@ impl ExecutorSession {
                         Krea2RequestExtras::default(),
                         MossImageRequestExtras::default(),
                         Fibo2RequestExtras::default(),
+                        Ideogram46RequestExtras::default(),
                         AnimaRequestExtras::default(),
                         None,
                         Some(ph3_req),
@@ -5030,6 +5069,7 @@ impl ExecutorSession {
                         Krea2RequestExtras::default(),
                         MossImageRequestExtras::default(),
                         Fibo2RequestExtras::default(),
+                        Ideogram46RequestExtras::default(),
                         AnimaRequestExtras::default(),
                         None,
                         None,
@@ -5046,6 +5086,7 @@ impl ExecutorSession {
         krea2_extras.resolve_inputs(&input_paths);
         moss_image_extras.resolve_inputs(&input_paths);
         fibo2_extras.resolve_inputs(&input_paths);
+        ideogram46_extras.resolve_inputs(&input_paths);
         anima_extras.resolve_inputs(&input_paths);
         if let Some(ref mut r) = h3_image_req {
             r.resolve_inputs(&input_paths);
@@ -5110,6 +5151,7 @@ impl ExecutorSession {
                 &krea2_extras,
                 &moss_image_extras,
                 &fibo2_extras,
+                &ideogram46_extras,
                 &anima_extras,
                 h3_image_req.as_ref(),
                 ph3_image_req.as_ref(),
@@ -5147,6 +5189,7 @@ impl ExecutorSession {
             ModelFamily::Krea2 => krea2_extras.output_format,
             ModelFamily::MossImage => moss_image_extras.output_format,
             ModelFamily::Fibo2 => fibo2_extras.output_format,
+            ModelFamily::Ideogram46 => ideogram46_extras.output_format,
             ModelFamily::Anima => anima_extras.output_format,
             ModelFamily::MinimaxH3Image => h3_image_req
                 .as_ref()
@@ -5312,6 +5355,7 @@ fn resolve_llm_client_config(
             | ModelFamily::Krea2
             | ModelFamily::MossImage
             | ModelFamily::Fibo2
+            | ModelFamily::Ideogram46
             | ModelFamily::Anima
             | ModelFamily::Ltx25
     ) && let Some((snapshot, store, component)) = text_encoder_binding
@@ -6291,6 +6335,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     _krea2_extras: &Krea2RequestExtras,
     _moss_image_extras: &MossImageRequestExtras,
     _fibo2_extras: &Fibo2RequestExtras,
+    _ideogram46_extras: &Ideogram46RequestExtras,
     _anima_extras: &AnimaRequestExtras,
     _h3_image_req: Option<&MinimaxH3ImageRequest>,
     _ph3_image_req: Option<&PH3ImageRequest>,
@@ -6327,6 +6372,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     krea2_extras: &Krea2RequestExtras,
     moss_image_extras: &MossImageRequestExtras,
     fibo2_extras: &Fibo2RequestExtras,
+    ideogram46_extras: &Ideogram46RequestExtras,
     anima_extras: &AnimaRequestExtras,
     h3_image_req: Option<&MinimaxH3ImageRequest>,
     ph3_image_req: Option<&PH3ImageRequest>,
@@ -6656,6 +6702,46 @@ fn run_gpu_pipeline<W: Write + Send>(
                     llm_cfg,
                     active_upsampler,
                     active_edit_upsampler,
+                    llm_cache,
+                    cancel_flag,
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
+        ModelFamily::Ideogram46 => {
+            let (active_dit, active_vae) =
+                select_active_dit_and_vae(loaded, invoke, params.turbo);
+            let lora_slots = extract_ideogram46_lora_slots(
+                &active_dit,
+                loaded
+                    .slots
+                    .iter()
+                    .filter(|(k, _)| {
+                        !is_slot_unbound(invoke, k)
+                            && !matches!(slot_leaf_name(k), "full" | "model")
+                    })
+                    .map(|(k, v)| (k.as_str(), &v.checkpoint)),
+            );
+            let (images, cancelled, peak_vram_bytes) =
+                crate::ideogram_4_6_app::run_ideogram46_real_gpu_pipeline(
+                    &invoke.request_id,
+                    active_dit,
+                    active_vae,
+                    &lora_slots,
+                    &loaded.warm_runner,
+                    shared_flux2_vae,
+                    device_ordinal,
+                    vram_budget_bytes,
+                    vram_cap_bytes,
+                    &sidecar_path,
+                    params,
+                    ideogram46_extras,
+                    llm_cfg,
                     llm_cache,
                     cancel_flag,
                     writer,
@@ -7190,11 +7276,13 @@ fn parse_generation_params(
         ModelFamily::Krea2 => krea_2::KREA2_PIXEL_STRIDE,
         ModelFamily::MossImage => moss_image::MOSS_PATCH_PX,
         ModelFamily::Fibo2 => fibo_2::FIBO2_PIXEL_STRIDE,
+        ModelFamily::Ideogram46 => ideogram_4_6::IDEOGRAM46_PIXEL_STRIDE,
         ModelFamily::Anima => anima::ANIMA_PATCH_PX,
         _ => flux_2::FLUX2_PATCH_PX,
     };
     let max_side = match family {
         ModelFamily::Fibo2 => fibo_2::FIBO2_MAX_SIDE,
+        ModelFamily::Ideogram46 => ideogram_4_6::IDEOGRAM46_MAX_IMAGE_SIDE,
         _ => 4096,
     };
     if !(64..=max_side).contains(&width) || !(64..=max_side).contains(&height) {
@@ -7230,6 +7318,7 @@ fn parse_generation_params(
             ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, true),
             ModelFamily::MossImage => MossImageRequestExtras::default_steps(),
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, true),
+            ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
             ModelFamily::Anima => AnimaRequestExtras::default_steps(),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ if variant.contains("klein") => 4,
@@ -7243,6 +7332,7 @@ fn parse_generation_params(
             ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, false),
             ModelFamily::MossImage => MossImageRequestExtras::default_steps(),
             ModelFamily::Fibo2 => Fibo2RequestExtras::default_steps(variant, false),
+            ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
             ModelFamily::Anima => AnimaRequestExtras::default_steps(),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ => 28,
@@ -7271,6 +7361,7 @@ fn parse_generation_params(
         ModelFamily::Krea2 => Krea2RequestExtras::default_guidance(variant, turbo),
         ModelFamily::MossImage => MossImageRequestExtras::default_guidance(),
         ModelFamily::Fibo2 => Fibo2RequestExtras::default_guidance(variant, turbo),
+        ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_guidance(),
         ModelFamily::Anima => AnimaRequestExtras::default_guidance(),
         ModelFamily::QwenImage2 if turbo => 1.0,
         ModelFamily::PH3Image => 1.0,
@@ -10537,6 +10628,7 @@ mod tests {
             ModelFamily::Krea2,
             ModelFamily::MossImage,
             ModelFamily::Fibo2,
+            ModelFamily::Ideogram46,
             ModelFamily::Anima,
         ] {
             let cfg = resolve_llm_client_config(
@@ -10680,6 +10772,11 @@ mod tests {
                 "fibo2",
                 Box::new(fibo_2::Fibo2Model::dev()),
                 "fibo-2",
+            ),
+            (
+                "ideogram46",
+                Box::new(ideogram_4_6::Ideogram46Model::dev()),
+                "ideogram-4-6",
             ),
         ];
         for (name, arch, expected_family_json) in tier2_models {
@@ -11739,6 +11836,7 @@ mod tests {
             ModelFamily::Krea2,
             ModelFamily::MossImage,
             ModelFamily::Fibo2,
+            ModelFamily::Ideogram46,
             ModelFamily::RelayVsr,
             ModelFamily::BiRefNet,
             ModelFamily::UpscaleDat2,
@@ -11757,6 +11855,7 @@ mod tests {
                 ModelFamily::Krea2 => "krea2",
                 ModelFamily::MossImage => "moss-image",
                 ModelFamily::Fibo2 => "fibo-2",
+                ModelFamily::Ideogram46 => "ideogram-4-6",
                 ModelFamily::RelayVsr => "relay-vsr",
                 ModelFamily::BiRefNet => "bi-ref-net",
                 ModelFamily::UpscaleDat2 => "upscale-dat2",
@@ -11834,6 +11933,7 @@ mod tests {
             (ModelFamily::Flux3Klein, "generate", "flux-3-klein-4b"),
             (ModelFamily::MossImage, "generate", "moss-image"),
             (ModelFamily::Fibo2, "generate_turbo", "fibo-2-dev"),
+            (ModelFamily::Ideogram46, "generate", "ideogram-4-6-dev"),
             (ModelFamily::Anima, "generate", "anima-base-28l-2048d"),
         ] {
             let params = parse_generation_params(&calcifer_payload, ep, family, variant)

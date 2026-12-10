@@ -149,6 +149,16 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         interface_json: include_str!("../builtins/flux.3-klein.json"),
     },
     BuiltinPackage {
+        package: "_/ideogram-4-6",
+        aliases: &["_/ideogram-4.6", "_/ideogram46"],
+        release: "0.1.0",
+        application: "ideogram_4_6:app",
+        summary: "Cozy text-to-image and multi-reference editing with Ideogram 4.6 dev (12-step CFG-free + Snapback)",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("ideogram-4-6"),
+        interface_json: include_str!("../builtins/ideogram-4-6.json"),
+    },
+    BuiltinPackage {
         package: "_/krea-2",
         aliases: &["_/krea2"],
         release: "0.12.2",
@@ -367,7 +377,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 19);
+        assert_eq!(BUILTINS.len(), 20);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -417,6 +427,8 @@ mod tests {
     #[test]
     fn lookup_by_package_alias_and_application() {
         assert_eq!(find("flux-2").map(|b| b.package), Some("_/flux-2"));
+        assert_eq!(find("ideogram-4-6").map(|b| b.package), Some("_/ideogram-4-6"));
+        assert_eq!(find("ideogram-4.6").map(|b| b.package), Some("_/ideogram-4-6"));
         assert_eq!(find("_/flux-2@0.13.2").map(|b| b.package), Some("_/flux-2"));
         assert_eq!(
             find("flux-3-klein").map(|b| b.package),

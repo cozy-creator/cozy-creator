@@ -32,6 +32,8 @@ pub enum ModelFamily {
     UpscaleDat2,
     #[serde(rename = "anima")]
     Anima,
+    #[serde(rename = "ideogram-4-6")]
+    Ideogram46,
 }
 
 /// Geometry of a denoising request used to size activations, schedules, and block graphs.
