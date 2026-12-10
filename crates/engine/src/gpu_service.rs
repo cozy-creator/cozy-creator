@@ -284,6 +284,29 @@ impl Plan {
         }
         Ok(plan)
     }
+    /// Whether two journaled `Preparation` records describe identical authored plan semantics,
+    /// ignoring runtime-resolved executor pool binding (`executor`, `executor_binary`) which may
+    /// legitimately change across in-place engine upgrades (`#4307`) or `cozy machine update --strassen`
+    /// binary swaps.
+    pub(crate) fn same_authored_semantics(prior: &Preparation, record: &Preparation) -> bool {
+        if prior.actor != record.actor
+            || prior.id != record.id
+            || prior.installation != record.installation
+        {
+            return false;
+        }
+        let (Ok(mut a), Ok(mut b)) = (Plan::of(prior), Plan::of(record)) else {
+            return false;
+        };
+        a.executor.clear();
+        b.executor.clear();
+        a.executor_binary = None;
+        b.executor_binary = None;
+        match (serde_json::to_value(&a), serde_json::to_value(&b)) {
+            (Ok(va), Ok(vb)) => va == vb,
+            _ => false,
+        }
+    }
     /// Normalize an older journaled plan (without `executor_binary`) onto the unified Strassen
     /// executor pool when `native` is `NativeExecutor::Strassen(_)`. Non-Strassen executors
     /// (`NativeExecutor::Llm(_)`, future `.wasm` plugins) keep their isolated per-app key.

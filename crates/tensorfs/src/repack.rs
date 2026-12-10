@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use sha2::{Digest, Sha256};
 
@@ -18,7 +20,8 @@ use crate::format::{Body, Component, Header, Location, ObjectRef, Part, Tensor};
 use crate::store::retention::Hold;
 use crate::store::{fail, Checkpoint, Error, Result, Store};
 
-const COPY_BUF_BYTES: usize = 1 << 20;
+const COPY_BUF_BYTES: usize = 4 << 20;
+const MAX_REPACK_WORKERS: usize = 12;
 const MAX_OPEN_CHUNKS: usize = 64;
 const ZEROS: [u8; ALIGN as usize] = [0; ALIGN as usize];
 
@@ -119,6 +122,7 @@ pub fn repack_checkpoint_with_progress(
 
     // 2. Slice each part across its destination chunks in `plan`.
     let mut chunk_slices: Vec<Vec<DestSlice>> = (0..plan.chunks.len()).map(|_| Vec::new()).collect();
+    let mut part_chunk_counts: Vec<usize> = vec![0usize; parts.len()];
     let mut total_tensor_bytes = 0u64;
     for (part_idx, (part, place)) in parts.iter().zip(&plan.places).enumerate() {
         if part.loc.length == 0 {
@@ -138,73 +142,198 @@ pub fn repack_checkpoint_with_progress(
                 part_offset,
                 length: take,
             });
+            part_chunk_counts[part_idx] += 1;
             left -= take;
             part_offset += take;
             chunk_idx += 1;
             dst_offset = 0;
         }
     }
+    for slices in &mut chunk_slices {
+        slices.sort_by_key(|s| s.dst_offset);
+    }
 
-    // 3. Stream raw bytes chunk-by-chunk straight into `dst_store`, computing per-part SHA-256
-    //    digests over the source stream as bytes flow through.
-    let mut src_part_hashers: Vec<Sha256> = (0..parts.len()).map(|_| Sha256::new()).collect();
-    let mut part_hashed_bytes: Vec<u64> = vec![0u64; parts.len()];
-    let mut open_src_chunks: BTreeMap<usize, File> = BTreeMap::new();
-    let mut new_chunks: Vec<ObjectRef> = Vec::with_capacity(plan.chunks.len());
-    let mut buf = vec![0u8; COPY_BUF_BYTES];
+    // 3. Stream raw bytes chunk-by-chunk in parallel into `dst_store` (bounded scratch memory:
+    //    `workers * COPY_BUF_BYTES <= 48 MiB`), computing per-part SHA-256 digests inline for
+    //    single-chunk parts and hashing any rare multi-chunk (> 64 MiB) parts in parallel.
+    let worker_cap = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_REPACK_WORKERS);
+    let pack_workers = plan.chunks.len().min(worker_cap).max(1);
+
+    let mut expected_part_digests: Vec<Option<[u8; 32]>> = parts
+        .iter()
+        .map(|p| {
+            if p.loc.length == 0 {
+                Some(Sha256::new().finalize().into())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut new_chunks_opt: Vec<Option<ObjectRef>> = vec![None; plan.chunks.len()];
     let mut streamed = 0u64;
     progress(0, total_tensor_bytes);
 
-    for (chunk_idx, slices) in chunk_slices.iter_mut().enumerate() {
-        slices.sort_by_key(|s| s.dst_offset);
-        let mut admit = dst_store.admit(None)?;
-        let mut end = 0u64;
-        for slice in slices.iter() {
-            let pad = (slice.dst_offset - end) as usize;
-            if pad > 0 {
-                admit
-                    .write_all(&ZEROS[..pad])
-                    .map_err(fail("write", dst_store.root()))?;
-            }
-            debug_assert_eq!(part_hashed_bytes[slice.part_idx], slice.part_offset);
-            stream_location_slice(
-                src,
-                &mut open_src_chunks,
-                &parts[slice.part_idx].loc,
-                slice.part_offset,
-                slice.length,
-                &mut buf,
-                &mut admit,
-                &mut src_part_hashers[slice.part_idx],
-            )?;
-            part_hashed_bytes[slice.part_idx] += slice.length;
-            end = slice.dst_offset + slice.length;
-            streamed += slice.length;
-        }
-        let obj = {
-            let _acquisition = hold.acquire()?;
-            let obj = admit.finish()?;
-            hold.extend([obj.sha256.clone()])?;
-            obj
-        };
-        if obj.length != plan.chunks[chunk_idx] {
-            return Err(Error::Mismatch {
-                expected: ObjectRef {
-                    sha256: obj.sha256.clone(),
-                    length: plan.chunks[chunk_idx],
-                },
-                got: format!("repacked chunk {chunk_idx} length {} bytes", obj.length),
-            });
-        }
-        new_chunks.push(obj);
-        progress(streamed, total_tensor_bytes);
-    }
-    drop(open_src_chunks);
+    if !plan.chunks.is_empty() {
+        type ChunkDone = (usize, ObjectRef, u64, Vec<(usize, [u8; 32])>);
+        let next_chunk = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let chunk_slices_ref: &[Vec<DestSlice>] = &chunk_slices;
+        let plan_chunks_ref: &[u64] = &plan.chunks;
+        let parts_ref: &[SourcePart<'_>] = &parts;
+        let part_chunk_counts_ref: &[usize] = &part_chunk_counts;
+        let hold_ref = &hold;
 
-    let expected_part_digests: Vec<[u8; 32]> = src_part_hashers
+        let mut first_err: Option<Error> = None;
+        std::thread::scope(|s| {
+            let (tx, rx) = mpsc::channel::<Result<ChunkDone>>();
+            for _ in 0..pack_workers {
+                let tx = tx.clone();
+                let next_chunk = &next_chunk;
+                let aborted = &aborted;
+                s.spawn(move || {
+                    let mut open_src_chunks: BTreeMap<usize, File> = BTreeMap::new();
+                    let mut buf = vec![0u8; COPY_BUF_BYTES];
+                    loop {
+                        if aborted.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                        if chunk_idx >= chunk_slices_ref.len() {
+                            break;
+                        }
+                        let res = pack_single_chunk(
+                            dst_store,
+                            hold_ref,
+                            src,
+                            chunk_idx,
+                            plan_chunks_ref[chunk_idx],
+                            &chunk_slices_ref[chunk_idx],
+                            parts_ref,
+                            part_chunk_counts_ref,
+                            &mut open_src_chunks,
+                            &mut buf,
+                        );
+                        let is_err = res.is_err();
+                        if is_err {
+                            aborted.store(true, Ordering::Release);
+                        }
+                        let _ = tx.send(res);
+                        if is_err {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+
+            for msg in rx {
+                match msg {
+                    Ok((chunk_idx, obj, chunk_streamed, local_digests)) => {
+                        new_chunks_opt[chunk_idx] = Some(obj);
+                        for (part_idx, digest) in local_digests {
+                            expected_part_digests[part_idx] = Some(digest);
+                        }
+                        streamed += chunk_streamed;
+                        if first_err.is_none() {
+                            progress(streamed, total_tensor_bytes);
+                        }
+                    }
+                    Err(e) => {
+                        aborted.store(true, Ordering::Release);
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+
+    let new_chunks: Vec<ObjectRef> = new_chunks_opt
         .into_iter()
-        .map(|h| h.finalize().into())
+        .map(|o| o.expect("every planned chunk packed"))
         .collect();
+
+    // Compute source SHA-256 digests for any multi-chunk (> 64 MiB) parts in parallel.
+    let multi_chunk_parts: Vec<usize> = part_chunk_counts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &cnt)| (cnt > 1).then_some(idx))
+        .collect();
+    if !multi_chunk_parts.is_empty() {
+        let hash_workers = multi_chunk_parts.len().min(worker_cap).max(1);
+        let next_multi = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let parts_ref: &[SourcePart<'_>] = &parts;
+        let multi_ref: &[usize] = &multi_chunk_parts;
+        let mut first_err: Option<Error> = None;
+
+        std::thread::scope(|s| {
+            let (tx, rx) = mpsc::channel::<Result<(usize, [u8; 32])>>();
+            for _ in 0..hash_workers {
+                let tx = tx.clone();
+                let next_multi = &next_multi;
+                let aborted = &aborted;
+                s.spawn(move || {
+                    let mut open_src_chunks: BTreeMap<usize, File> = BTreeMap::new();
+                    let mut buf = vec![0u8; COPY_BUF_BYTES];
+                    loop {
+                        if aborted.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let pos = next_multi.fetch_add(1, Ordering::Relaxed);
+                        if pos >= multi_ref.len() {
+                            break;
+                        }
+                        let part_idx = multi_ref[pos];
+                        let res = hash_source_location(
+                            src,
+                            &mut open_src_chunks,
+                            &parts_ref[part_idx].loc,
+                            &mut buf,
+                        )
+                        .map(|digest| (part_idx, digest));
+                        let is_err = res.is_err();
+                        if is_err {
+                            aborted.store(true, Ordering::Release);
+                        }
+                        let _ = tx.send(res);
+                        if is_err {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+
+            for msg in rx {
+                match msg {
+                    Ok((part_idx, digest)) => expected_part_digests[part_idx] = Some(digest),
+                    Err(e) => {
+                        aborted.store(true, Ordering::Release);
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+
+    let expected_part_digests: Vec<[u8; 32]> = expected_part_digests
+        .into_iter()
+        .map(|d| d.expect("every part digest computed"))
+        .collect();
+
+    let mut buf = vec![0u8; COPY_BUF_BYTES];
 
     // 4. Copy & verify all companion assets into `dst_store`.
     let mut copied_assets: BTreeSet<String> = BTreeSet::new();
@@ -316,6 +445,117 @@ pub fn repack_checkpoint_with_progress(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn pack_single_chunk(
+    dst_store: &Store,
+    hold: &Hold,
+    src: &Checkpoint,
+    chunk_idx: usize,
+    expected_len: u64,
+    slices: &[DestSlice],
+    parts: &[SourcePart<'_>],
+    part_chunk_counts: &[usize],
+    open_src_chunks: &mut BTreeMap<usize, File>,
+    buf: &mut [u8],
+) -> Result<(usize, ObjectRef, u64, Vec<(usize, [u8; 32])>)> {
+    let mut admit = dst_store.admit(None)?;
+    let mut end = 0u64;
+    let mut chunk_streamed = 0u64;
+    let mut local_digests = Vec::new();
+    for slice in slices {
+        let pad = (slice.dst_offset - end) as usize;
+        if pad > 0 {
+            admit
+                .write_all(&ZEROS[..pad])
+                .map_err(fail("write", dst_store.root()))?;
+        }
+        let single_chunk = part_chunk_counts[slice.part_idx] == 1;
+        let mut part_hasher = single_chunk.then(Sha256::new);
+        stream_location_slice(
+            src,
+            open_src_chunks,
+            &parts[slice.part_idx].loc,
+            slice.part_offset,
+            slice.length,
+            buf,
+            &mut admit,
+            part_hasher.as_mut(),
+        )?;
+        if let Some(h) = part_hasher {
+            local_digests.push((slice.part_idx, h.finalize().into()));
+        }
+        end = slice.dst_offset + slice.length;
+        chunk_streamed += slice.length;
+    }
+    // Sync temp file data OUTSIDE the retention acquisition fence so parallel workers overlap
+    // `fdatasync` and keep the fence critical section down to rename + hold extension.
+    admit.sync_data()?;
+    let obj = {
+        let _acquisition = hold.acquire()?;
+        let obj = admit.finish()?;
+        hold.extend([obj.sha256.clone()])?;
+        obj
+    };
+    if obj.length != expected_len {
+        return Err(Error::Mismatch {
+            expected: ObjectRef {
+                sha256: obj.sha256.clone(),
+                length: expected_len,
+            },
+            got: format!("repacked chunk {chunk_idx} length {} bytes", obj.length),
+        });
+    }
+    Ok((chunk_idx, obj, chunk_streamed, local_digests))
+}
+
+fn hash_source_location(
+    src: &Checkpoint,
+    open_chunks: &mut BTreeMap<usize, File>,
+    loc: &Location,
+    buf: &mut [u8],
+) -> Result<[u8; 32]> {
+    let header = src.header();
+    let mut hasher = Sha256::new();
+    let mut left_total = loc.length;
+    for span in header.spans(loc) {
+        if open_chunks.len() >= MAX_OPEN_CHUNKS && !open_chunks.contains_key(&span.chunk) {
+            open_chunks.clear();
+        }
+        if let std::collections::btree_map::Entry::Vacant(entry) = open_chunks.entry(span.chunk) {
+            entry.insert(src.chunk(span.chunk)?);
+        }
+        let file = open_chunks.get_mut(&span.chunk).expect("chunk opened");
+        let chunk_path = src.chunk_path(span.chunk);
+        file.seek(SeekFrom::Start(span.start))
+            .map_err(fail("seek", &chunk_path))?;
+        let mut left = span.length;
+        while left > 0 {
+            let step = left.min(buf.len() as u64) as usize;
+            let n = read_retry(file, &mut buf[..step]).map_err(fail("read", &chunk_path))?;
+            if n == 0 {
+                return Err(Error::Mismatch {
+                    expected: header.chunks[span.chunk].clone(),
+                    got: format!("unexpected EOF reading chunk {}", span.chunk),
+                });
+            }
+            hasher.update(&buf[..n]);
+            left -= n as u64;
+            left_total -= n as u64;
+        }
+    }
+    if left_total != 0 {
+        return Err(Error::Io {
+            op: "read",
+            path: PathBuf::from("repack source"),
+            source: io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("short read: {left_total} bytes remaining"),
+            ),
+        });
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stream_location_slice(
     src: &Checkpoint,
     open_chunks: &mut BTreeMap<usize, File>,
@@ -324,7 +564,7 @@ fn stream_location_slice(
     mut take: u64,
     buf: &mut [u8],
     dst: &mut dyn Write,
-    hasher: &mut Sha256,
+    mut hasher: Option<&mut Sha256>,
 ) -> Result<()> {
     let header = src.header();
     for span in header.spans(loc) {
@@ -363,7 +603,9 @@ fn stream_location_slice(
             let chunk_bytes = &buf[..n];
             dst.write_all(chunk_bytes)
                 .map_err(fail("write", &chunk_path))?;
-            hasher.update(chunk_bytes);
+            if let Some(h) = hasher.as_deref_mut() {
+                h.update(chunk_bytes);
+            }
             left -= n as u64;
         }
         take -= want;
@@ -454,78 +696,173 @@ fn verify_repacked_before_commit(
     expected_part_digests: &[[u8; 32]],
     buf: &mut [u8],
 ) -> Result<()> {
-    let mut open_dst_chunks: BTreeMap<usize, File> = BTreeMap::new();
-    let mut part_idx = 0usize;
+    struct VerifyTask<'a> {
+        comp_name: &'a str,
+        tensor_key: &'a str,
+        role: &'a str,
+        loc: Location,
+        expected: [u8; 32],
+    }
 
+    let mut tasks: Vec<VerifyTask<'_>> = Vec::with_capacity(expected_part_digests.len());
+    let mut part_idx = 0usize;
     for comp in new_header.components() {
         for tensor in &comp.tensors {
             for (role, loc) in tensor.locations() {
-                let mut hasher = Sha256::new();
-                for span in new_header.spans(&loc) {
-                    if open_dst_chunks.len() >= MAX_OPEN_CHUNKS
-                        && !open_dst_chunks.contains_key(&span.chunk)
-                    {
-                        open_dst_chunks.clear();
-                    }
-                    let chunk_ref = &new_header.chunks[span.chunk];
-                    if let std::collections::btree_map::Entry::Vacant(entry) =
-                        open_dst_chunks.entry(span.chunk)
-                    {
-                        entry.insert(dst_store.file(chunk_ref)?);
-                    }
-                    let file = open_dst_chunks.get_mut(&span.chunk).expect("chunk opened");
-                    let path = dst_store.object_path(&chunk_ref.sha256);
-                    file.seek(SeekFrom::Start(span.start))
-                        .map_err(fail("seek", &path))?;
-                    let mut left = span.length;
-                    while left > 0 {
-                        let step = left.min(buf.len() as u64) as usize;
-                        let n = read_retry(file, &mut buf[..step]).map_err(fail("read", &path))?;
-                        if n == 0 {
-                            return Err(Error::Mismatch {
-                                expected: chunk_ref.clone(),
-                                got: format!(
-                                    "unexpected EOF verifying {}/{}{}",
-                                    comp.name,
-                                    tensor.key,
-                                    if role.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" part {role}")
-                                    }
-                                ),
-                            });
-                        }
-                        hasher.update(&buf[..n]);
-                        left -= n as u64;
-                    }
-                }
-                let actual: [u8; 32] = hasher.finalize().into();
-                let expected = expected_part_digests[part_idx];
-                if actual != expected {
-                    return Err(Error::Mismatch {
-                        expected: ObjectRef {
-                            sha256: hex_digest(&expected),
-                            length: loc.length,
-                        },
-                        got: format!(
-                            "repack parity mismatch for {}/{}{}: got {}",
-                            comp.name,
-                            tensor.key,
-                            if role.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" part {role}")
-                            },
-                            hex_digest(&actual)
-                        ),
-                    });
-                }
+                tasks.push(VerifyTask {
+                    comp_name: comp.name.as_str(),
+                    tensor_key: tensor.key.as_str(),
+                    role,
+                    loc,
+                    expected: expected_part_digests[part_idx],
+                });
                 part_idx += 1;
             }
         }
     }
-    drop(open_dst_chunks);
+
+    if !tasks.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_REPACK_WORKERS)
+            .min(tasks.len())
+            .max(1);
+        let next_task = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let tasks_ref: &[VerifyTask<'_>] = &tasks;
+
+        let verify_one = |task: &VerifyTask<'_>,
+                          open_dst_chunks: &mut BTreeMap<usize, File>,
+                          read_buf: &mut [u8]|
+         -> Result<()> {
+            let mut hasher = Sha256::new();
+            for span in new_header.spans(&task.loc) {
+                if open_dst_chunks.len() >= MAX_OPEN_CHUNKS
+                    && !open_dst_chunks.contains_key(&span.chunk)
+                {
+                    open_dst_chunks.clear();
+                }
+                let chunk_ref = &new_header.chunks[span.chunk];
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    open_dst_chunks.entry(span.chunk)
+                {
+                    entry.insert(dst_store.file(chunk_ref)?);
+                }
+                let file = open_dst_chunks.get_mut(&span.chunk).expect("chunk opened");
+                let path = dst_store.object_path(&chunk_ref.sha256);
+                file.seek(SeekFrom::Start(span.start))
+                    .map_err(fail("seek", &path))?;
+                let mut left = span.length;
+                while left > 0 {
+                    let step = left.min(read_buf.len() as u64) as usize;
+                    let n = read_retry(file, &mut read_buf[..step]).map_err(fail("read", &path))?;
+                    if n == 0 {
+                        return Err(Error::Mismatch {
+                            expected: chunk_ref.clone(),
+                            got: format!(
+                                "unexpected EOF verifying {}/{}{}",
+                                task.comp_name,
+                                task.tensor_key,
+                                if task.role.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" part {}", task.role)
+                                }
+                            ),
+                        });
+                    }
+                    hasher.update(&read_buf[..n]);
+                    left -= n as u64;
+                }
+            }
+            let actual: [u8; 32] = hasher.finalize().into();
+            if actual != task.expected {
+                return Err(Error::Mismatch {
+                    expected: ObjectRef {
+                        sha256: hex_digest(&task.expected),
+                        length: task.loc.length,
+                    },
+                    got: format!(
+                        "repack parity mismatch for {}/{}{}: got {}",
+                        task.comp_name,
+                        task.tensor_key,
+                        if task.role.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" part {}", task.role)
+                        },
+                        hex_digest(&actual)
+                    ),
+                });
+            }
+            Ok(())
+        };
+
+        if workers <= 1 {
+            let mut open_dst_chunks: BTreeMap<usize, File> = BTreeMap::new();
+            for task in tasks_ref {
+                verify_one(task, &mut open_dst_chunks, buf)?;
+            }
+        } else {
+            let first_err: Option<Error> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers - 1);
+                for _ in 1..workers {
+                    let next_task = &next_task;
+                    let aborted = &aborted;
+                    handles.push(s.spawn(move || -> Result<()> {
+                        let mut open_dst_chunks: BTreeMap<usize, File> = BTreeMap::new();
+                        let mut worker_buf = vec![0u8; COPY_BUF_BYTES];
+                        loop {
+                            if aborted.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                            if idx >= tasks_ref.len() {
+                                return Ok(());
+                            }
+                            if let Err(e) =
+                                verify_one(&tasks_ref[idx], &mut open_dst_chunks, &mut worker_buf)
+                            {
+                                aborted.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                        }
+                    }));
+                }
+                let mut err: Option<Error> = None;
+                let mut open_dst_chunks: BTreeMap<usize, File> = BTreeMap::new();
+                loop {
+                    if aborted.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                    if idx >= tasks_ref.len() {
+                        break;
+                    }
+                    if let Err(e) = verify_one(&tasks_ref[idx], &mut open_dst_chunks, buf) {
+                        aborted.store(true, Ordering::Release);
+                        err = Some(e);
+                        break;
+                    }
+                }
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if err.is_none() {
+                                err = Some(e);
+                            }
+                        }
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    }
+                }
+                err
+            });
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+    }
 
     // Independently verify every unique companion asset in `dst_store`.
     let mut verified_asset_shas: BTreeSet<String> = BTreeSet::new();

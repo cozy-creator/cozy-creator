@@ -253,17 +253,32 @@ impl CheckpointSpec {
                 "checkpoint header missing component {component:?} (available components: {available:?})"
             ))
         })?;
+        let is_composed_view = comp
+            .assets
+            .contains_key(crate::weights::COMPOSED_ADAPTER_GRAPH_ASSET);
         let mut available_keys = BTreeSet::new();
         let mut tensor_lanes = BTreeMap::new();
         let mut unsupported_keys = BTreeMap::new();
         for t in &comp.tensors {
+            let alias = is_composed_view
+                .then(|| crate::weights::strip_base_layer_alias_key(&t.key))
+                .flatten();
             match quant_lane_from_tensor(t) {
                 Ok(lane) => {
                     available_keys.insert(t.key.clone());
                     tensor_lanes.insert(t.key.clone(), lane);
+                    if let Some(canonical) = alias {
+                        if available_keys.insert(canonical.clone()) {
+                            tensor_lanes.insert(canonical, lane);
+                        }
+                    }
                 }
                 Err(err) => {
-                    unsupported_keys.insert(t.key.clone(), err.to_string());
+                    let msg = err.to_string();
+                    unsupported_keys.insert(t.key.clone(), msg.clone());
+                    if let Some(canonical) = alias {
+                        unsupported_keys.entry(canonical).or_insert(msg);
+                    }
                 }
             }
         }
@@ -2102,7 +2117,7 @@ fn build_cuda_region_layout(
             ..
         } = mode
             && let Some(comp) = ck.header().component(&spec.component)
-            && let Some(t_hdr) = comp.tensors.iter().find(|t| t.key == e.key)
+            && let Some(t_hdr) = crate::weights::resolve_component_tensor(comp, &e.key)
         {
             match &t_hdr.body {
                 Body::Data(loc) => {

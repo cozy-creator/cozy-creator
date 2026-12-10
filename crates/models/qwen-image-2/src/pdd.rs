@@ -440,41 +440,7 @@ impl FunAccPddOverlay {
     ///   [`LoraAdapter`] and validates via [`FunAccPddOverlay::new`].
     pub fn from_checkpoint(ck: &Checkpoint, strength: f32) -> Result<Self> {
         let mut plan = read_pdd_plan_from_checkpoint(ck)?;
-        let comp = ck.component("transformer").map_err(|e| {
-            QwenImage2Error::Pdd(format!(
-                "Fun Acc PDD checkpoint missing required `transformer` component: {e}"
-            ))
-        })?;
-        let heads_tensor = comp
-            .tensors
-            .iter()
-            .find(|t| t.key == "proj_out.heads" || t.key == QWEN2_PDD_HEADS_KEY)
-            .ok_or_else(|| {
-                QwenImage2Error::Pdd(format!(
-                    "Fun Acc PDD checkpoint `transformer` component missing required PDD heads tensor ({QWEN2_PDD_HEADS_KEY:?} or \"proj_out.heads\")"
-                ))
-            })?;
-        let raw_heads = ck.read("transformer", &heads_tensor.key).map_err(|e| {
-            QwenImage2Error::Pdd(format!("read PDD heads {:?}: {e}", heads_tensor.key))
-        })?;
-        let (heads_shape, heads_vals) = decode_checkpoint_tensor_f32(
-            &heads_tensor.key,
-            &heads_tensor.dtype,
-            &heads_tensor.shape,
-            &raw_heads,
-        )?;
-        if heads_shape.len() != 3 {
-            return Err(QwenImage2Error::Pdd(format!(
-                "{:?}: expected 3D [steps, out_channels, hidden_dim], got shape {heads_shape:?}",
-                heads_tensor.key
-            )));
-        }
-        let heads = PddOutputHeads::from_f32(
-            heads_shape[0],
-            heads_shape[1],
-            heads_shape[2],
-            heads_vals,
-        )?;
+        let heads = read_pdd_heads_from_checkpoint(ck)?;
         plan.heads_shape = [heads.steps, heads.out_channels, heads.hidden_dim];
         let lora = load_qwen2_lora_from_checkpoint_inner(ck, "fun_acc_pdd", strength, true)?;
         Self::new(QWEN2_FUN_ACC_DEFAULT_REF, plan, lora, heads)
@@ -867,6 +833,307 @@ pub fn load_qwen2_lora_from_checkpoint(
     strength: f32,
 ) -> Result<LoraAdapter> {
     load_qwen2_lora_from_checkpoint_inner(ck, name, strength, false)
+}
+
+#[derive(Debug, Deserialize)]
+struct ComposedAdapterGraph {
+    #[serde(default)]
+    layers: Vec<ComposedAdapterLayer>,
+    #[serde(default)]
+    adapters: Vec<ComposedAdapterRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ComposedAdapterLayer {
+    component: String,
+    target: String,
+    adapter: String,
+    rank: usize,
+    alpha: f64,
+    strength: f64,
+    #[serde(default)]
+    dora: bool,
+    #[serde(default)]
+    kron: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ComposedAdapterRef {
+    #[serde(rename = "ref", default)]
+    reference: String,
+    #[serde(default)]
+    scale: f64,
+    #[serde(default)]
+    component: String,
+    #[serde(default)]
+    pdd: bool,
+}
+
+/// Load grafted LoRA / Fun Acc PDD adapters from a Cozy composed adapter view (`model_adapters.json`
+/// in component `"transformer"`, created when the user passes `--lora ...` to `qwen-image-2/generate`).
+///
+/// When the composed view carries PDD overlay markers (`proj_out.heads` + `pdd_config.json`),
+/// routes the PDD adapter into [`Qwen2AdapterStack::set_fun_acc`] so 4-step PDD sampling and
+/// per-step `proj_out.heads` activate automatically, while any additional caller LoRAs stack
+/// cleanly into `caller_loras`.
+pub fn load_composed_view_adapters(ck: &Checkpoint) -> Result<Qwen2AdapterStack> {
+    let comp = ck.component("transformer").map_err(|e| {
+        QwenImage2Error::Pdd(format!(
+            "composed adapter view missing required `transformer` component: {e}"
+        ))
+    })?;
+    let graph_bytes = ck
+        .asset("transformer", strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET)
+        .map_err(|e| {
+            QwenImage2Error::Pdd(format!(
+                "composed adapter view missing `transformer/{}`: {e}",
+                strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET
+            ))
+        })?;
+    let graph: ComposedAdapterGraph = serde_json::from_slice(&graph_bytes).map_err(|e| {
+        QwenImage2Error::Pdd(format!("invalid `model_adapters.json` in composed view: {e}"))
+    })?;
+
+    let has_pdd_heads = comp
+        .tensors
+        .iter()
+        .any(|t| t.key == "proj_out.heads" || t.key == QWEN2_PDD_HEADS_KEY);
+    let has_pdd_config = comp.assets.contains_key("pdd_config.json")
+        || comp.assets.contains_key("transformer/pdd_config.json");
+    let has_pdd_overlay = has_pdd_heads || has_pdd_config;
+
+    // Group transformer layers by adapter alias (`adapter_0`, `adapter_1`, ...).
+    let mut layers_by_alias: BTreeMap<String, Vec<&ComposedAdapterLayer>> = BTreeMap::new();
+    for layer in &graph.layers {
+        if layer.component != "transformer" {
+            continue;
+        }
+        if layer.kron.is_some() {
+            return Err(QwenImage2Error::Pdd(format!(
+                "Qwen-Image 2.1 composed view layer {:?} ({}) uses LoKr which is not supported by QwenImage2Pipeline",
+                layer.target, layer.adapter
+            )));
+        }
+        layers_by_alias
+            .entry(layer.adapter.clone())
+            .or_default()
+            .push(layer);
+    }
+
+    let tensor_meta: BTreeMap<&str, &tensorfs::format::Tensor> = comp
+        .tensors
+        .iter()
+        .map(|t| (t.key.as_str(), t))
+        .collect();
+
+    // Determine ordered `(alias, ref, is_pdd, strength)` entries from `graph.adapters`.
+    let mut ordered_aliases: Vec<(String, String, bool, f32)> = Vec::new();
+    for (idx, ad) in graph.adapters.iter().enumerate() {
+        if !ad.component.is_empty() && ad.component != "transformer" {
+            continue;
+        }
+        let alias = format!("adapter_{idx}");
+        if layers_by_alias.contains_key(&alias) {
+            ordered_aliases.push((alias, ad.reference.clone(), ad.pdd, ad.scale as f32));
+        }
+    }
+    // Include any alias present in `layers` not covered by `adapters` metadata.
+    for alias in layers_by_alias.keys() {
+        if !ordered_aliases.iter().any(|(a, _, _, _)| a == alias) {
+            let strength = layers_by_alias[alias]
+                .first()
+                .map_or(1.0, |l| l.strength as f32);
+            ordered_aliases.push((alias.clone(), alias.clone(), false, strength));
+        }
+    }
+
+    // If PDD markers are present but no adapter was explicitly tagged `pdd: true` (e.g. a view
+    // composed without the `pdd` flag), pick the unique adapter that does not target `proj_out`.
+    let mut pdd_alias: Option<String> = ordered_aliases
+        .iter()
+        .find(|(_, _, is_pdd, _)| *is_pdd)
+        .map(|(alias, _, _, _)| alias.clone());
+    if has_pdd_overlay && pdd_alias.is_none() {
+        let candidates: Vec<&str> = ordered_aliases
+            .iter()
+            .filter(|(alias, _, _, _)| {
+                layers_by_alias
+                    .get(alias)
+                    .is_some_and(|ls| !ls.iter().any(|l| l.target == "proj_out"))
+            })
+            .map(|(alias, _, _, _)| alias.as_str())
+            .collect();
+        if candidates.len() == 1 {
+            pdd_alias = Some(candidates[0].to_owned());
+        }
+    }
+
+    let mut stack = Qwen2AdapterStack::empty();
+    for (alias, reference, _, fallback_strength) in ordered_aliases {
+        let is_pdd = pdd_alias.as_deref() == Some(alias.as_str());
+        let Some(entries) = layers_by_alias.get(&alias) else {
+            continue;
+        };
+        let strength = entries
+            .first()
+            .map_or(fallback_strength, |l| l.strength as f32);
+        if !strength.is_finite() {
+            return Err(QwenImage2Error::Pdd(format!(
+                "composed adapter {alias:?} has non-finite strength {strength}"
+            )));
+        }
+        let mut layer_deltas = Vec::with_capacity(entries.len());
+        let mut adapter_format = LoraFormat::StandardLora;
+        for entry in entries {
+            if is_pdd && entry.target == "proj_out" {
+                continue;
+            }
+            let a_key = format!("{}.lora_A.{alias}.weight", entry.target);
+            let b_key = format!("{}.lora_B.{alias}.weight", entry.target);
+            let a_t = tensor_meta.get(a_key.as_str()).ok_or_else(|| {
+                QwenImage2Error::Pdd(format!("composed view missing grafted tensor {a_key:?}"))
+            })?;
+            let b_t = tensor_meta.get(b_key.as_str()).ok_or_else(|| {
+                QwenImage2Error::Pdd(format!("composed view missing grafted tensor {b_key:?}"))
+            })?;
+            let a_raw = ck.read("transformer", &a_key).map_err(|e| {
+                QwenImage2Error::Pdd(format!("read composed tensor {a_key:?}: {e}"))
+            })?;
+            let b_raw = ck.read("transformer", &b_key).map_err(|e| {
+                QwenImage2Error::Pdd(format!("read composed tensor {b_key:?}: {e}"))
+            })?;
+            let (a_shape, a_vals) =
+                decode_checkpoint_tensor_f32(&a_key, &a_t.dtype, &a_t.shape, &a_raw)?;
+            let (b_shape, b_vals) =
+                decode_checkpoint_tensor_f32(&b_key, &b_t.dtype, &b_t.shape, &b_raw)?;
+            if a_shape.len() != 2 || b_shape.len() != 2 {
+                return Err(QwenImage2Error::Pdd(format!(
+                    "composed LoRA target {:?} ({alias}): expected 2D A/B shapes, got {a_shape:?} and {b_shape:?}",
+                    entry.target
+                )));
+            }
+            let rank = a_shape[0];
+            let in_features = a_shape[1];
+            let out_features = b_shape[0];
+            if b_shape[1] != rank || (entry.rank > 0 && entry.rank != rank) {
+                return Err(QwenImage2Error::Pdd(format!(
+                    "composed LoRA target {:?} ({alias}): rank mismatch A={a_shape:?} B={b_shape:?} declared={}",
+                    entry.target, entry.rank
+                )));
+            }
+            let dora_mag = if entry.dora {
+                let m_key = format!("{}.lora_magnitude_vector.{alias}.weight", entry.target);
+                let m_t = tensor_meta.get(m_key.as_str()).ok_or_else(|| {
+                    QwenImage2Error::Pdd(format!(
+                        "composed DoRA view missing magnitude tensor {m_key:?}"
+                    ))
+                })?;
+                let m_raw = ck.read("transformer", &m_key).map_err(|e| {
+                    QwenImage2Error::Pdd(format!("read composed DoRA tensor {m_key:?}: {e}"))
+                })?;
+                let (_, m_vals) =
+                    decode_checkpoint_tensor_f32(&m_key, &m_t.dtype, &m_t.shape, &m_raw)?;
+                adapter_format = LoraFormat::Dora;
+                Some(m_vals)
+            } else {
+                None
+            };
+            let layer_fmt = if dora_mag.is_some() {
+                LoraFormat::Dora
+            } else {
+                LoraFormat::StandardLora
+            };
+            let delta = LoraLayerDelta::new(
+                entry.target.clone(),
+                in_features,
+                out_features,
+                rank,
+                entry.alpha as f32,
+                a_vals,
+                b_vals,
+                dora_mag,
+                layer_fmt,
+            )
+            .map_err(|e| {
+                QwenImage2Error::Pdd(format!(
+                    "composed LoRA target {:?} ({alias}): {e}",
+                    entry.target
+                ))
+            })?;
+            layer_deltas.push(delta);
+        }
+
+        let adapter_name = if reference.is_empty() {
+            format!("composed:{alias}")
+        } else {
+            format!("composed:{alias}:{reference}")
+        };
+        let lora = LoraAdapter::from_layers(adapter_name, adapter_format, strength, layer_deltas);
+        if is_pdd {
+            let mut plan = read_pdd_plan_from_checkpoint(ck)?;
+            let heads = read_pdd_heads_from_checkpoint(ck)?;
+            plan.heads_shape = [heads.steps, heads.out_channels, heads.hidden_dim];
+            let overlay = FunAccPddOverlay::new(
+                if reference.is_empty() {
+                    QWEN2_FUN_ACC_DEFAULT_REF.to_owned()
+                } else {
+                    reference
+                },
+                plan,
+                lora,
+                heads,
+            )?;
+            stack.set_fun_acc(overlay);
+        } else {
+            stack.push_caller_lora(lora);
+        }
+    }
+
+    if has_pdd_overlay && stack.turbo_lora.is_none() {
+        return Err(QwenImage2Error::Pdd(
+            "composed view carries PDD overlay markers (`proj_out.heads` / `pdd_config.json`) but no matching PDD LoRA adapter could be resolved".into(),
+        ));
+    }
+
+    Ok(stack)
+}
+
+fn read_pdd_heads_from_checkpoint(ck: &Checkpoint) -> Result<PddOutputHeads> {
+    let comp = ck.component("transformer").map_err(|e| {
+        QwenImage2Error::Pdd(format!(
+            "Fun Acc PDD checkpoint missing required `transformer` component: {e}"
+        ))
+    })?;
+    let heads_tensor = comp
+        .tensors
+        .iter()
+        .find(|t| t.key == "proj_out.heads" || t.key == QWEN2_PDD_HEADS_KEY)
+        .ok_or_else(|| {
+            QwenImage2Error::Pdd(format!(
+                "Fun Acc PDD checkpoint `transformer` component missing required PDD heads tensor ({QWEN2_PDD_HEADS_KEY:?} or \"proj_out.heads\")"
+            ))
+        })?;
+    let raw_heads = ck.read("transformer", &heads_tensor.key).map_err(|e| {
+        QwenImage2Error::Pdd(format!("read PDD heads {:?}: {e}", heads_tensor.key))
+    })?;
+    let (heads_shape, heads_vals) = decode_checkpoint_tensor_f32(
+        &heads_tensor.key,
+        &heads_tensor.dtype,
+        &heads_tensor.shape,
+        &raw_heads,
+    )?;
+    if heads_shape.len() != 3 {
+        return Err(QwenImage2Error::Pdd(format!(
+            "{:?}: expected 3D [steps, out_channels, hidden_dim], got shape {heads_shape:?}",
+            heads_tensor.key
+        )));
+    }
+    PddOutputHeads::from_f32(
+        heads_shape[0],
+        heads_shape[1],
+        heads_shape[2],
+        heads_vals,
+    )
 }
 
 fn read_pdd_plan_from_checkpoint(ck: &Checkpoint) -> Result<PddPlan> {

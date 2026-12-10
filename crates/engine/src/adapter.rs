@@ -137,6 +137,9 @@ struct AdapterRef {
     component: String,
     source_component: String,
     family: &'static str,
+    /// True when this adapter also supplies a PDD overlay (`proj_out.heads` / `pdd_config.json`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pdd: bool,
 }
 
 #[derive(Serialize)]
@@ -335,15 +338,24 @@ fn infer_component(base: &Header, runs: &[String], factors: &BTreeMap<String, Te
 /// is the base, `i + 1` adapter `i`.
 type Take = (String, String, usize, String, String);
 
-/// What the view takes, in execution order, its graph, what each selection's run is told of
-/// what did not apply, and how many of its layers do. Nothing is written.
-fn plan(base: &Checkpoint, adapters: &[(Selection, Checkpoint)]) -> io::Result<(Vec<Take>, Graph, Vec<Vec<String>>, Vec<usize>)> {
+/// Extra component assets carried from adapter checkpoints into the composed view
+/// (e.g. PDD overlay `pdd_config.json`).
+type ExtraAssets = BTreeMap<String, BTreeMap<String, ObjectRef>>;
+
+/// What the view takes, in execution order, its graph, any grafted adapter assets, what each
+/// selection's run is told of what did not apply, and how many of its layers do. Nothing is written.
+#[allow(clippy::type_complexity)]
+fn plan(
+    base: &Checkpoint,
+    adapters: &[(Selection, Checkpoint)],
+) -> io::Result<(Vec<Take>, Graph, ExtraAssets, Vec<Vec<String>>, Vec<usize>)> {
     if base.components().iter().any(|c| c.assets.contains_key(GRAPH_FILE)) {
         return Err(refuse("nested", "select the original base and one complete ordered adapter stack"));
     }
     let header = base.header();
     let mut renamed: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut grafts: BTreeMap<String, Vec<Take>> = BTreeMap::new();
+    let mut extra_assets: ExtraAssets = BTreeMap::new();
     let mut graph = Graph { format: FORMAT, layers: vec![], adapters: vec![] };
     // The base's verified family, and each stored component's family component (tfs-137).
     let family = tensorfs::family::Record::of(header);
@@ -426,7 +438,18 @@ fn plan(base: &Checkpoint, adapters: &[(Selection, Checkpoint)]) -> io::Result<(
             let base_tensors = &keyed(
                 header.component(&component).ok_or_else(|| refuse("component", format!("base has no component {component:?}")))?,
             );
-            let (layers, stray) = pairs(factors);
+            let (layers, mut stray) = pairs(factors);
+            let pdd_heads_key = ["proj_out.heads", "transformer.proj_out.heads"]
+                .into_iter()
+                .find(|k| factors.contains_key(*k));
+            let pdd_config_asset = found
+                .assets
+                .get("pdd_config.json")
+                .or_else(|| found.assets.get("transformer/pdd_config.json"));
+            let is_pdd_overlay = pdd_heads_key.is_some() || pdd_config_asset.is_some();
+            if let Some(heads_key) = pdd_heads_key {
+                stray.retain(|k| k != heads_key);
+            }
             let alias = format!("adapter_{}", graph.adapters.len());
             let (total, mut skipped) = (layers.len(), vec![]);
             let mut taken = 0usize;
@@ -534,6 +557,27 @@ fn plan(base: &Checkpoint, adapters: &[(Selection, Checkpoint)]) -> io::Result<(
                 });
             }
             if taken > 0 {
+                if is_pdd_overlay && selection.strength != 0.0 {
+                    if let Some(heads_key) = pdd_heads_key {
+                        let heads_tensor = &factors[heads_key];
+                        if plain(heads_tensor) {
+                            validate(adapter, source_component, heads_key, heads_tensor)?;
+                        }
+                        grafts.entry(component.clone()).or_default().push((
+                            component.clone(),
+                            "proj_out.heads".to_owned(),
+                            index + 1,
+                            source_component.clone(),
+                            heads_key.to_owned(),
+                        ));
+                    }
+                    if let Some(asset_ref) = pdd_config_asset {
+                        extra_assets
+                            .entry(component.clone())
+                            .or_default()
+                            .insert("pdd_config.json".to_owned(), asset_ref.clone());
+                    }
+                }
                 graph.adapters.push(AdapterRef {
                     reference: selection.checkpoint.id(),
                     scale: selection.strength,
@@ -541,6 +585,7 @@ fn plan(base: &Checkpoint, adapters: &[(Selection, Checkpoint)]) -> io::Result<(
                     component: component.clone(),
                     source_component: source_component.clone(),
                     family: "",
+                    pdd: is_pdd_overlay && selection.strength != 0.0,
                 });
             }
             took += taken;
@@ -568,7 +613,7 @@ fn plan(base: &Checkpoint, adapters: &[(Selection, Checkpoint)]) -> io::Result<(
         takes.extend(renames);
         takes.extend(grafts.remove(name).unwrap_or_default());
     }
-    Ok((takes, graph, warnings, layers))
+    Ok((takes, graph, extra_assets, warnings, layers))
 }
 
 /// The adapter view of `base` with `selections`, composed by reference (the same bytes, so the
@@ -578,7 +623,7 @@ pub(crate) fn compose(store: &Store, base: &ObjectRef, selections: &[Selection])
     let base_ref = base;
     let base = checkpoint(base)?;
     let adapters = selections.iter().map(|s| Ok((s.clone(), checkpoint(&s.checkpoint)?))).collect::<io::Result<Vec<_>>>()?;
-    let (takes, mut graph, warnings, layers) = plan(&base, &adapters)?;
+    let (takes, mut graph, extra_assets, warnings, layers) = plan(&base, &adapters)?;
     let each = (selections.iter())
         .map(|s| {
             let id = s.checkpoint.id();
@@ -602,7 +647,7 @@ pub(crate) fn compose(store: &Store, base: &ObjectRef, selections: &[Selection])
     }
     let graph = serde_json_canonicalizer::to_vec(&graph).map_err(io::Error::other)?;
     let sources: Vec<&Header> = std::iter::once(base.header()).chain(adapters.iter().map(|(_, a)| a.header())).collect();
-    let header = by_reference(&sources, &takes, &adapted, ObjectRef::of(&graph))?.to_cbor().map_err(io::Error::other)?;
+    let header = by_reference(&sources, &takes, &adapted, ObjectRef::of(&graph), &extra_assets)?.to_cbor().map_err(io::Error::other)?;
     let recipe = Recipe {
         base: base_ref.id(),
         selections: (selections.iter())
@@ -623,7 +668,13 @@ pub(crate) fn compose(store: &Store, base: &ObjectRef, selections: &[Selection])
 /// source's own chunks. Every source's chunks that a take touches keep their order (a range runs
 /// on into the next chunk); no byte is read. The base's components, its pipeline and metadata
 /// (less the recipe that wrote its lane), and `graph` as each adapted component's asset.
-fn by_reference(sources: &[&Header], takes: &[Take], adapted: &BTreeSet<&str>, graph: ObjectRef) -> io::Result<Header> {
+fn by_reference(
+    sources: &[&Header],
+    takes: &[Take],
+    adapted: &BTreeSet<&str>,
+    graph: ObjectRef,
+    extra_assets: &ExtraAssets,
+) -> io::Result<Header> {
     let base = sources[0];
     let found = |(component, key, source, from_component, from_key): &Take| -> io::Result<Tensor> {
         let tensor = sources[*source].tensor(from_component, from_key)
@@ -671,6 +722,11 @@ fn by_reference(sources: &[&Header], takes: &[Take], adapted: &BTreeSet<&str>, g
             if adapted.contains(c.name.as_str()) {
                 component.assets.insert(GRAPH_FILE.into(), graph.clone());
             }
+            if let Some(assets) = extra_assets.get(c.name.as_str()) {
+                for (name, obj) in assets {
+                    component.assets.insert(name.clone(), obj.clone());
+                }
+            }
             component
         })
         .collect();
@@ -678,4 +734,115 @@ fn by_reference(sources: &[&Header], takes: &[Take], adapted: &BTreeSet<&str>, g
     let mut metadata = base.metadata.clone();
     metadata.remove(tensorfs::format::Provenance::KEY);
     Header::new(chunks, base.pipeline().cloned(), components, metadata).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod pdd_compose_tests {
+    use super::*;
+    use tensorfs::format::{ClassRef, Config, Location, Metadata};
+
+    #[test]
+    fn compose_preserves_pdd_heads_and_config_for_lora_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let w_bytes = vec![0u8; 4 * 4 * 2];
+        let a_bytes = vec![0u8; 2 * 4 * 2];
+        let b_bytes = vec![0u8; 4 * 2 * 2];
+        let heads_bytes = vec![0u8; 4 * 4 * 4 * 2];
+        let pdd_cfg = br#"{"pdd_num_steps":4,"pdd_block_size":1,"pdd_sigmas":[1.0,0.75,0.5,0.25,0.0]}"#;
+
+        let w_obj = store.put_bytes(&w_bytes).unwrap();
+        let mut lora_blob = Vec::new();
+        let mut push_aligned = |bytes: &[u8]| -> u64 {
+            let rem = lora_blob.len() % 4096;
+            if rem != 0 {
+                lora_blob.resize(lora_blob.len() + (4096 - rem), 0);
+            }
+            let off = lora_blob.len() as u64;
+            lora_blob.extend_from_slice(bytes);
+            off
+        };
+        let a_off = push_aligned(&a_bytes);
+        let b_off = push_aligned(&b_bytes);
+        let h_off = push_aligned(&heads_bytes);
+        let lora_obj = store.put_bytes(&lora_blob).unwrap();
+        let pdd_asset = store.put_bytes(pdd_cfg).unwrap();
+
+        let base_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::default(),
+            config: Config::default(),
+            tensors: vec![Tensor {
+                key: "img_in.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![4, 4],
+                body: Body::Data(Location { chunk: 0, offset: 0, length: w_bytes.len() as u64 }),
+            }],
+            ..Component::default()
+        };
+        let base_hdr = Header::new(vec![w_obj], None, vec![base_comp], Metadata::new()).unwrap();
+        let base_ref = store.put_bytes(&base_hdr.to_cbor().unwrap()).unwrap();
+
+        let mut adapter_assets = BTreeMap::new();
+        adapter_assets.insert("pdd_config.json".into(), pdd_asset);
+        let adapter_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::default(),
+            config: Config::default(),
+            tensors: vec![
+                Tensor {
+                    key: "img_in.lora_A.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location { chunk: 0, offset: a_off, length: a_bytes.len() as u64 }),
+                },
+                Tensor {
+                    key: "img_in.lora_B.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 2],
+                    body: Body::Data(Location { chunk: 0, offset: b_off, length: b_bytes.len() as u64 }),
+                },
+                Tensor {
+                    key: "proj_out.heads".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 4, 4],
+                    body: Body::Data(Location { chunk: 0, offset: h_off, length: heads_bytes.len() as u64 }),
+                },
+            ],
+            assets: adapter_assets,
+            ..Component::default()
+        };
+        let adapter_hdr = Header::new(vec![lora_obj], None, vec![adapter_comp], Metadata::new()).unwrap();
+        let adapter_ref = store.put_bytes(&adapter_hdr.to_cbor().unwrap()).unwrap();
+
+        let composed = compose(
+            &store,
+            &base_ref,
+            &[Selection {
+                checkpoint: adapter_ref,
+                component: String::new(),
+                source_component: String::new(),
+                strength: 1.0,
+                runs: vec!["transformer".into()],
+            }],
+        )
+        .expect("compose PDD LoRA overlay must succeed");
+
+        let tf = composed.checkpoint.header().component("transformer").unwrap();
+        assert!(tf.tensors.iter().any(|t| t.key == "img_in.base_layer.weight"));
+        assert!(tf.tensors.iter().any(|t| t.key == "img_in.lora_A.adapter_0.weight"));
+        assert!(tf.tensors.iter().any(|t| t.key == "img_in.lora_B.adapter_0.weight"));
+        assert!(tf.tensors.iter().any(|t| t.key == "proj_out.heads"), "PDD heads must be grafted into composed view");
+        assert!(tf.assets.contains_key("pdd_config.json"), "pdd_config.json must be carried into composed view");
+        assert!(tf.assets.contains_key(GRAPH_FILE));
+        assert!(
+            composed.warnings.iter().flatten().all(|w| !w.contains("proj_out.heads")),
+            "proj_out.heads must not trigger stray-entry warning: {:?}",
+            composed.warnings
+        );
+        let graph_bytes = composed.checkpoint.asset("transformer", GRAPH_FILE).unwrap();
+        let graph_val: serde_json::Value = serde_json::from_slice(&graph_bytes).unwrap();
+        assert_eq!(graph_val["adapters"][0]["pdd"], serde_json::Value::Bool(true));
+    }
 }
