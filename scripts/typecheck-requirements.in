@@ -1,5 +1,5 @@
 # The type check's environment (scripts/typecheck.sh): mypy and the libraries the creator's Python imports, CPU-only.
-# `scripts/typecheck.sh lock` pins them into typecheck-requirements.txt. TensorFS is checked from crates/tensorfs-py/python;
+# `scripts/typecheck.sh lock` pins them into typecheck-requirements.txt;
 # sdxl and birefnet (packages repo) are local stubs under typings/.
 mypy
 cryptography
@@ -26,5 +26,4 @@ nvidia-ml-py
 tomli-w
 pyyaml
 types-pyyaml
-maturin
 typing-extensions

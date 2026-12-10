@@ -7,7 +7,7 @@
 #   scripts/typecheck.sh lock     re-pin typecheck-requirements.txt from typecheck-requirements.in
 # A root is a file's nearest ancestor without an __init__.py, and mypy takes it as a package base (--explicit-package-bases),
 # so a root under a package (suites/tensorfs/programs) isn't named into it. Its run sees what its scripts put on sys.path
-# themselves, TensorFS from this tree (crates/tensorfs-py/python) and the stubs in typings/.
+# themselves and the stubs in typings/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 top=$PWD
@@ -34,7 +34,7 @@ roots() {  # "<root> <file>…": each root's own files, relative to it (a direct
 }
 
 mypy_path() {
-  local path=$top/crates/tensorfs-py/python:$top/typings
+  local path=$top/typings
   case $1 in
     e2e/capabilities) path=$top/e2e:$path ;;
     e2e/cli/containment) path=$top/e2e:$path ;;  # run.py and legacy_seed.py put e2e (test_hub) on sys.path

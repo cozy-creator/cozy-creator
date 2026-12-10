@@ -464,7 +464,7 @@ jobs:
           echo "clients=[$out]" | tee -a "$GITHUB_OUTPUT"
 
   # One candidate a job (e2e/candidates/build.sh), each this run's candidate-<what>-<inputs> artifact for every Linux
-  # suite: Engine and TensorFS reused from an earlier merge-group or dispatched run that built the same build inputs
+  # suite: Engine reused from an earlier merge-group or dispatched run that built the same build inputs
   # (a PR's own dispatch, when the PR is up to date), else built. A taken one (its version) builds nothing.
   candidate:
     name: candidate ${{ matrix.what }}
@@ -474,7 +474,6 @@ jobs:
       matrix:
         include:
           - { what: cozy, repo: cozy-creator, take: "${{ inputs.engine || inputs.publish_run }}" }
-          - { what: tensorfs, repo: cozy-creator, take: "${{ inputs.tensorfs }}" }
           - { what: runtime, repo: cozy-runtime, take: "${{ inputs.runtime }}" }
     runs-on: ubuntu-24.04
     # Last resort (tracker design/stalls.md): a runner that hangs sends no signal.
@@ -495,7 +494,7 @@ jobs:
           repository: cozy-creator/${{ matrix.repo }}
           ref: ${{ needs.affected.outputs.repo == matrix.repo && needs.affected.outputs.ref || matrix.repo == 'cozy-runtime' && needs.affected.outputs.runtime || needs.affected.outputs.stack }}
           path: .build
-          # TensorFS's and the Runtime's versions count the commit's first-parent history (dev-version.sh, build.sh): all of it, no trees.
+          # The Runtime's version counts the commit's first-parent history (build.sh): all of it, no trees.
           fetch-depth: ${{ matrix.what == 'cozy' && 1 || 0 }}
           filter: ${{ matrix.what != 'cozy' && 'tree:0' || '' }}
       - uses: astral-sh/setup-uv@v7

@@ -1,12 +1,8 @@
-//! Engine ↔ executor seam: the commands Engine sends a Runtime executor, the replies, progress
+//! Engine ↔ executor seam: the commands Engine sends a native executor, the replies, progress
 //! and requests the executor sends back, and Engine's answers. One definition for both sides.
 //!
-//! The Runtime keeps no copy: it reads and builds these through the tensorfs wheel's
-//! `tensorfs.executor` (the `python` feature). Declared optional fields take their defaults;
-//! required fields fail by name and an unknown command is refused.
-//!
-//! A crate of its own so the tensorfs wheel builds it alone: as `api::executor` the wheel took 20 more crates and
-//! built 31% longer, for a library 0.7% larger (cl-829).
+//! Declared optional fields take their defaults; required fields fail by name and an unknown
+//! command is refused.
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 use std::{collections::BTreeMap, path::PathBuf};
@@ -169,7 +165,6 @@ impl Command {
 
 /// Bring the executor up before any Load: its GPUs, its package and what its attempts may call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct Start {
     /// The session's GPUs; empty runs on the CPU and never opens CUDA.
     #[serde(default)]
@@ -219,7 +214,6 @@ pub struct Start {
 /// `pause_ms` (a 60 Hz frame) after each `work_ms` of work, keeping about work / (work + pause)
 /// of its speed. A `pause_ms` of 0 never pauses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 #[serde(default)]
 pub struct DisplayPace {
     pub work_ms: u32,
@@ -233,7 +227,6 @@ impl Default for DisplayPace {
 
 /// Construct a construction's models and register their weights.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct Load {
     pub construction: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,7 +247,6 @@ pub struct Load {
 
 /// Resolve one request before entry and keep it for its Invoke; no device is touched.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct PrepareRequest {
     pub request_id: String,
     pub construction: String,
@@ -274,7 +266,6 @@ pub struct PrepareRequest {
 /// A client watches call `request_id`'s previews for the next `for_ms`: its executor makes them
 /// until then (cr-282).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct Preview {
     pub request_id: String,
     pub for_ms: u64,
@@ -283,7 +274,6 @@ pub struct Preview {
 /// Loaded constructions the machine's disk needs the room of and no call of this executor's runs on: they go, their
 /// models' store holds and open chunk files with them, and a later call on one loads it anew (tfs-303).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct Release {
     pub constructions: Vec<String>,
 }
@@ -291,14 +281,12 @@ pub struct Release {
 /// A request to stop, by its id: a queued preparation is discarded, a running invoke stops at its next
 /// cancellation point and replies.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct Cancel {
     pub request_id: String,
 }
 
 /// Run one prepared request in its own spool, with its inputs, checkpoints and output allowances.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct Invoke {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tensorfs: Option<TensorFSOptions>,
@@ -361,7 +349,6 @@ pub struct Invoke {
 
 /// Warm a loaded construction at `level`; with a `payload`, also prepare its entrypoint's program.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct Map {
     pub construction: String,
     #[serde(default)]
@@ -390,7 +377,6 @@ pub enum Level {
 
 /// Where the forked executor runs: its seam's socket, its root directory and its environment.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct Fork {
     pub socket: PathBuf,
     pub root: PathBuf,
@@ -401,7 +387,6 @@ pub struct Fork {
 /// A checkpoint whose header lives only in Engine's memory (an adapter view composed by
 /// reference): the executor opens it from these bytes (`tensorfs.view`), never from the store.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 #[serde(default)]
 pub struct View {
     /// The cozytensors header, base64.
@@ -413,7 +398,6 @@ pub struct View {
 /// One model's construction: its class, where its weights are, and how to fill them. A
 /// weightless binding names only its release and an empty `model_class`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 #[serde(default)]
 pub struct Binding {
     pub application: String,
@@ -443,7 +427,6 @@ pub struct Binding {
 /// An executor's stage memo tiers (`memo: stage/1`): its in-memory tier (-1: its own default;
 /// 0: off) and the largest entry the machine keeps (0: that tier off).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 #[serde(default)]
 pub struct MemoSettings {
     pub process_bytes: i64,
@@ -457,7 +440,6 @@ impl Default for MemoSettings {
 
 /// One constructed model slot of a session: its checkpoint and the components it uses.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct Construction {
     /// `<fn>.models.<param>`
     pub path: String,
@@ -470,7 +452,6 @@ pub struct Construction {
 
 /// One callable an attempt may call: its own package's, or another App's of its environment.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct CallInterface {
     pub module: String,
     pub export: String,
@@ -483,7 +464,6 @@ pub struct CallInterface {
 
 /// One file input's identity, before its bytes are granted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct InputMetadata {
     pub input_id: String,
     pub media_type: String,
@@ -495,7 +475,6 @@ pub struct InputMetadata {
 
 /// One verified input file in the attempt's own spool.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct InputFile {
     pub local: PathBuf,
     pub media_type: String,
@@ -683,7 +662,6 @@ pub struct Residency {
 
 /// One part of a composite product: a spool file and the media time it adds.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 #[serde(default)]
 pub struct PublishPart {
     pub local: String,
@@ -882,13 +860,11 @@ pub enum Request {
 
 /// Ask for the child-call nudge socket; it has no fields.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct ChildEvents {}
 
 /// A file the caller saved in this attempt and passes to its child: its spool handle, and the
 /// digest `payload` names it by, which its bytes must have.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 #[serde(default)]
 pub struct SavedFile {
     pub asset_ref: String,
@@ -898,7 +874,6 @@ pub struct SavedFile {
 
 /// Start a child call: its callee, its request and the files passed to it, once per `call_index`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct ChildCall {
     pub call_index: u64,
     pub module: String,
@@ -913,33 +888,28 @@ pub struct ChildCall {
 
 /// Ask a child call's state (its answer's `CallState`), by index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct ChildPoll {
     pub call_index: u64,
 }
 
 /// Cancel a child call, by index; its answer is `pending`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct ChildCancel {
     pub call_index: u64,
 }
 
 /// Drop a child call's record, by index, once it has ended.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct ChildForget {
     pub call_index: u64,
 }
 
 /// A deviceless root giving up its GPUs; it has no fields.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct GpuRelease {}
 
 /// A future call's callee and its model choices, for Engine to prepare.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct ModelPrefetch {
     pub module: String,
     pub export: String,
@@ -951,7 +921,6 @@ pub struct ModelPrefetch {
 /// A checkpoint the call's own function reads now (an on-demand model it builds) and the components it reads (all,
 /// when none): what isn't here comes first, with the machine's whole downloader (cl-966).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct ModelNeed {
     pub manifest: String,
     #[serde(default)]
@@ -960,7 +929,6 @@ pub struct ModelNeed {
 
 /// One product to show now: the result file field it belongs to, its spool file or `parts`, its kind.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct Publish {
     pub output: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -980,7 +948,6 @@ pub struct Publish {
 
 /// A weights output's commit: its repository, revision and the tag moved to it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct CheckpointItem {
     pub output: String,
     /// Runtime 0.48 (TensorFS 0.27) names it `repo_id`: read either, as a machine not yet updated sends it (skew both ways, cl-1326).
@@ -997,7 +964,6 @@ pub struct CheckpointItem {
 
 /// A memoized method's key and the scope (`stage`, `numerics`) it is looked up in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct StageMemoLookup {
     pub key: String,
     pub stage: String,
@@ -1006,7 +972,6 @@ pub struct StageMemoLookup {
 
 /// `local` names the entry's spool file; empty means nothing is stored and `reason` says why.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct StageMemoStore {
     pub key: String,
     pub stage: String,
@@ -1053,7 +1018,6 @@ impl Request {
 
 /// Engine's answer to one executor request, under its `seq`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 #[serde(default)]
 pub struct Answer {
     pub event: String,
@@ -1152,7 +1116,6 @@ impl Answer {
 /// A child's result byte, granted into the caller's spool: what the caller checks against the
 /// result's own record before it hands out a handle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct ByteGrant {
     pub output_id: String,
     pub kind: String,
@@ -1166,7 +1129,6 @@ pub struct ByteGrant {
 
 /// A managed call's newest progress: its sequence and the child's progress frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct CallProgress {
     pub sequence: u64,
     pub payload: Json,
@@ -1198,263 +1160,14 @@ fn max_output_bytes() -> u64 {
     256 << 20
 }
 
-/// A JSON document carried as it is (a request's payload, an interface): Python reads it as plain
-/// dicts, lists and scalars.
+/// A JSON document carried as it is (a request's payload, an interface).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Json(pub Value);
 
-#[cfg(feature = "python")]
-mod python {
-    use pyo3::{
-        exceptions::PyValueError,
-        prelude::*,
-        types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple},
-        IntoPyObjectExt,
-    };
-    use serde_json::Value;
-
-    use super::*;
-
-    /// A JSON value as plain Python dicts, lists and scalars.
-    pub(crate) fn value<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
-        Ok(match value {
-            Value::Null => py.None().into_bound(py),
-            Value::Bool(b) => b.into_bound_py_any(py)?,
-            Value::Number(n) => match (n.as_i64(), n.as_u64()) {
-                (Some(i), _) => i.into_bound_py_any(py)?,
-                (_, Some(u)) => u.into_bound_py_any(py)?,
-                _ => n.as_f64().unwrap_or(f64::NAN).into_bound_py_any(py)?,
-            },
-            Value::String(s) => s.into_bound_py_any(py)?,
-            Value::Array(items) => {
-                let list = PyList::empty(py);
-                for item in items {
-                    list.append(self::value(py, item)?)?;
-                }
-                list.into_any()
-            }
-            Value::Object(fields) => {
-                let dict = PyDict::new(py);
-                for (key, item) in fields {
-                    dict.set_item(key, self::value(py, item)?)?;
-                }
-                dict.into_any()
-            }
-        })
-    }
-
-    /// A Python value as JSON: a class of this module as its own wire JSON, a path as its text,
-    /// else dicts, lists and scalars.
-    fn json_of(value: &Bound<'_, PyAny>) -> PyResult<Value> {
-        let invalid = |what: &str| PyValueError::new_err(format!("{what} has no JSON form"));
-        Ok(if value.is_none() {
-            Value::Null
-        } else if let Ok(b) = value.cast::<PyBool>() {
-            Value::Bool(b.is_true())
-        } else if value.is_instance_of::<PyInt>() {
-            match value.extract::<i64>() {
-                Ok(i) => i.into(),
-                Err(_) => value.extract::<u64>()?.into(),
-            }
-        } else if value.is_instance_of::<PyFloat>() {
-            serde_json::Number::from_f64(value.extract::<f64>()?).map(Value::Number).ok_or_else(|| invalid("a non-finite float"))?
-        } else if let Ok(s) = value.cast::<PyString>() {
-            Value::String(s.to_cow()?.into_owned())
-        } else if let Ok(d) = value.cast::<PyDict>() {
-            let mut fields = serde_json::Map::new();
-            for (key, item) in d.iter() {
-                fields.insert(key.extract::<String>()?, json_of(&item)?);
-            }
-            Value::Object(fields)
-        } else if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() {
-            Value::Array(value.try_iter()?.map(|item| json_of(&item?)).collect::<PyResult<_>>()?)
-        } else if value.hasattr("__fspath__")? {
-            Value::String(value.call_method0("__fspath__")?.extract::<String>()?)
-        } else if value.hasattr("json")? && value.get_type().module()?.to_cow()? == "tensorfs.executor" {
-            serde_json::from_str(&value.call_method0("json")?.extract::<String>()?).map_err(|e| PyValueError::new_err(e.to_string()))?
-        } else {
-            return Err(invalid(&value.get_type().name()?.to_cow()?));
-        })
-    }
-
-    /// `this` with `changes` in place of its fields, through serde.
-    fn replaced<T: Serialize + serde::de::DeserializeOwned>(this: &T, changes: Option<&Bound<'_, PyDict>>) -> PyResult<T> {
-        match serde_json::to_value(this).map_err(|e| PyValueError::new_err(e.to_string()))? {
-            Value::Object(fields) => merged(fields, changes),
-            _ => Err(PyValueError::new_err("not a record")),
-        }
-    }
-
-    /// The record `fields` and `changes` make, through serde: a change of the wrong shape is
-    /// refused by its path, one naming no field of the record by its name, and a needed field
-    /// left out by its name.
-    fn merged<T: Serialize + serde::de::DeserializeOwned>(
-        mut fields: serde_json::Map<String, Value>,
-        changes: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<T> {
-        let error = |e: &dyn std::fmt::Display| PyValueError::new_err(e.to_string());
-        let mut given = vec![];
-        for (key, value) in changes.into_iter().flat_map(|d| d.iter()) {
-            let (key, value) = (key.extract::<String>()?, json_of(&value)?);
-            fields.insert(key.clone(), value.clone());
-            given.push((key, value));
-        }
-        let result: T = serde_path_to_error::deserialize(Value::Object(fields)).map_err(|e| error(&e))?;
-        let after = serde_json::to_value(&result).map_err(|e| error(&e))?;
-        // A field serde leaves out when empty reads back absent; any other change must read back.
-        let empty = |v: &Value| match v {
-            Value::Null => true,
-            Value::Bool(b) => !b,
-            Value::Number(n) => n.as_f64() == Some(0.0),
-            Value::String(s) => s.is_empty(),
-            Value::Array(a) => a.is_empty(),
-            Value::Object(o) => o.is_empty(),
-        };
-        if let Some((key, _)) = given.iter().find(|(key, value)| after.get(key).is_none() && !empty(value)) {
-            return Err(PyValueError::new_err(format!("no field `{key}`")));
-        }
-        Ok(result)
-    }
-
-    impl<'py> IntoPyObject<'py> for &Json {
-        type Target = PyAny;
-        type Output = Bound<'py, PyAny>;
-        type Error = PyErr;
-        fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-            value(py, &self.0)
-        }
-    }
-
-    impl<'py> IntoPyObject<'py> for Json {
-        type Target = PyAny;
-        type Output = Bound<'py, PyAny>;
-        type Error = PyErr;
-        fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-            value(py, &self.0)
-        }
-    }
-
-    /// A level reads as its wire name, `gpu` or `ram`.
-    impl<'py> IntoPyObject<'py> for &Level {
-        type Target = PyAny;
-        type Output = Bound<'py, PyAny>;
-        type Error = PyErr;
-        fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-            match self {
-                Level::Gpu => "gpu",
-                Level::Ram => "ram",
-            }
-            .into_bound_py_any(py)
-        }
-    }
-
-    macro_rules! methods {
-        ($($t:ty),*) => {$(
-            #[pymethods]
-            impl $t {
-                fn __repr__(&self) -> String {
-                    format!("{self:?}")
-                }
-                /// Its wire JSON.
-                fn json(&self) -> PyResult<String> {
-                    serde_json::to_string(self).map_err(|e| PyValueError::new_err(e.to_string()))
-                }
-                /// A copy with `changes` in place of its fields (`msgspec.structs.replace`).
-                #[pyo3(signature = (**changes))]
-                fn replace(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-                    replaced(self, changes)
-                }
-                /// One built from `fields` by name: a field left out takes its default; a needed one
-                /// left out is refused by its name.
-                #[new]
-                #[pyo3(signature = (**fields))]
-                fn new(fields: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-                    merged(serde_json::Map::new(), fields)
-                }
-            }
-        )*};
-    }
-    methods!(
-        Binding, MemoSettings, Construction, CallInterface, InputMetadata, InputFile,
-        ByteGrant, CallProgress, Answer, PublishPart, SavedFile, DisplayPace, View, TensorFSOptions
-    );
-
-    macro_rules! request_methods {
-        ($($t:ident),*) => {$(
-            #[pymethods]
-            impl $t {
-                fn __repr__(&self) -> String {
-                    format!("{self:?}")
-                }
-                /// Its request's members, `kind` included.
-                fn json(&self) -> PyResult<String> {
-                    serde_json::to_string(&Request::$t(self.clone())).map_err(|e| PyValueError::new_err(e.to_string()))
-                }
-                /// A copy with `changes` in place of its fields.
-                #[pyo3(signature = (**changes))]
-                fn replace(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-                    replaced(self, changes)
-                }
-                /// One built from `fields` by name: a field left out takes its default; a needed one
-                /// left out is refused by its name.
-                #[new]
-                #[pyo3(signature = (**fields))]
-                fn new(fields: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-                    merged(serde_json::Map::new(), fields)
-                }
-            }
-        )*};
-    }
-    request_methods!(
-        ChildEvents, ChildCall, ChildPoll, ChildCancel, ChildForget, GpuRelease, ModelPrefetch, ModelNeed, Publish,
-        CheckpointItem, StageMemoLookup, StageMemoStore
-    );
-
-    macro_rules! command_methods {
-        ($($t:ident => $wrap:expr),*) => {$(
-            #[pymethods]
-            impl $t {
-                fn __repr__(&self) -> String {
-                    format!("{self:?}")
-                }
-                /// Its frame, `cmd` included.
-                fn json(&self) -> PyResult<String> {
-                    let wrap: fn($t) -> Command = $wrap;
-                    serde_json::to_string(&wrap(self.clone())).map_err(|e| PyValueError::new_err(e.to_string()))
-                }
-                /// A copy with `changes` in place of its fields (`msgspec.structs.replace`).
-                #[pyo3(signature = (**changes))]
-                fn replace(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-                    replaced(self, changes)
-                }
-                /// One built from `fields` by name: a field left out takes its default; a needed one
-                /// left out is refused by its name.
-                #[new]
-                #[pyo3(signature = (**fields))]
-                fn new(fields: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-                    merged(serde_json::Map::new(), fields)
-                }
-            }
-        )*};
-    }
-    command_methods!(
-        Start => Command::Start,
-        Load => |c| Command::Load(Box::new(c)),
-        PrepareRequest => Command::PrepareRequest,
-        Cancel => Command::Cancel,
-        Preview => Command::Preview,
-        Release => Command::Release,
-        Invoke => |c| Command::Invoke(Box::new(c)),
-        Map => Command::Map,
-        Fork => Command::Fork
-    );
-}
-
 /// Public TensorFS transport options. Engine forwards a supplied token without acquiring one: at
 /// the run's Hub, the run capability its computer minted, never an account's sign-in.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 #[serde(default)]
 pub struct TensorFSOptions {
     pub endpoint: String,

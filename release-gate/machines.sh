@@ -110,7 +110,7 @@ tag_built() {
   local repo tag workflow dir signer
   case $1 in
     cozy_runtime) repo=cozy-creator/cozy-runtime tag=v$2 workflow=runtime-publish.yaml ;;
-    tensorfs) repo=cozy-creator/cozy-creator tag=tensorfs-v$2 workflow=tensorfs-publish.yaml ;;
+    tensorfs) echo "tag_built: tensorfs Python wheel publishing is retired (tensorfs-publish.yaml removed)"; return 1 ;;
     *) echo "tag_built: no publish workflow for $1"; return 1 ;;
   esac
   dir=$(mktemp -d) || return 1
