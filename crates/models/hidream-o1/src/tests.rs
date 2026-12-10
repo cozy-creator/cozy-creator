@@ -523,6 +523,13 @@ fn tiny_synthetic_end_to_end_t2i_edit_and_layout_boxes_cpu() {
     assert!(out_cancel.cancelled);
     assert_eq!(out_cancel.steps_executed, 0);
 
+    // 3. CFG branch StepGraphs carry distinct `slot_namespace` values (prevents CUDA slot collision).
+    let cfg_graphs = crate::pipeline::make_branch_step_graphs(true, 2);
+    assert_eq!(cfg_graphs.len(), 2);
+    assert_eq!(cfg_graphs[0].slot_namespace(), 0);
+    assert_eq!(cfg_graphs[1].slot_namespace(), 1);
+    assert_ne!(cfg_graphs[0].slot_namespace(), cfg_graphs[1].slot_namespace());
+
     // Suppress unused BTreeSet warning if not used elsewhere
     let _: BTreeSet<usize> = BTreeSet::new();
 }

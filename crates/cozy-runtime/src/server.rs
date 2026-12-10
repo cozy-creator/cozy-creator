@@ -7240,10 +7240,12 @@ fn write_invoke_outputs_with_format(
             doc.insert(field.clone(), Value::Array(asset_objects));
         }
     }
+    let out_width = images.first().map_or(params.width, |i| i.width);
+    let out_height = images.first().map_or(params.height, |i| i.height);
     doc.insert("model".into(), json!(variant_name));
     doc.insert("prompt".into(), json!(params.prompt));
-    doc.insert("width".into(), json!(params.width));
-    doc.insert("height".into(), json!(params.height));
+    doc.insert("width".into(), json!(out_width));
+    doc.insert("height".into(), json!(out_height));
     doc.insert("steps".into(), json!(params.steps));
     doc.insert("guidance_scale".into(), json!(params.guidance_scale));
     doc.insert("seed".into(), json!(params.seed));

@@ -237,7 +237,7 @@ impl HiDreamO1Pipeline {
         if self.weights.visual.is_some() {
             return Ok(());
         }
-        let Some(loader) = self.lazy_vision_loader.take() else {
+        let Some(loader) = self.lazy_vision_loader.as_ref() else {
             return Err(Error::Config(
                 "HiDreamO1Pipeline has no vision tower loaded and no lazy vision loader attached"
                     .into(),
@@ -250,6 +250,7 @@ impl HiDreamO1Pipeline {
             "HiDream-O1 lazily loaded Qwen3-VL vision tower for reference editing"
         );
         self.weights.attach_vision(vis);
+        self.lazy_vision_loader = None;
         Ok(())
     }
 
@@ -532,13 +533,13 @@ impl HiDreamO1Pipeline {
         let d = cfg.text.hidden_size;
         let mut z_buf = ctx.alloc_persistent([1, n_target, patch_dim], DType::Bf16)?;
         let mut t_sin_buf = ctx.alloc_persistent([1, cfg.timestep_frequencies], DType::Bf16)?;
+        let mut h_init_buf = ctx.alloc_persistent([1, denoise_seq, d], DType::Bf16)?;
         let mut h_buf = ctx.alloc_persistent([1, denoise_seq, d], DType::Bf16)?;
         let mut x0_buf = ctx.alloc_persistent([1, n_target, patch_dim], DType::Bf16)?;
 
-        // One `StepGraph` per prefix branch (cond & uncond have distinct prefix K/V VAs & lengths).
-        let mut step_graphs: Vec<StepGraph> = (0..prefixes.len())
-            .map(|_| StepGraph::new(self.use_graphs))
-            .collect();
+        // One `StepGraph` per prefix branch with distinct `slot_namespace` (cond = 0, uncond = 1)
+        // so live CUDA graph slots never collide in `GraphSlotTable::resolve`.
+        let mut step_graphs = make_branch_step_graphs(self.use_graphs, prefixes.len());
         let branch_ghs: Vec<u64> = prefixes
             .iter()
             .enumerate()
@@ -561,8 +562,9 @@ impl HiDreamO1Pipeline {
             let t_sin_bytes = self.weights.heads.sinusoidal_bf16(t_model);
             ctx.upload_bf16_into(&mut t_sin_buf, &t_sin_bytes)?;
 
-            // Compute shared `[t_emb, x_emb]` once per step (identical for cond & uncond branches!).
-            let h_init = self.weights.heads.with_pinned(&ctx, |heads| {
+            // Compute shared `[t_emb, x_emb]` once per step into persistent `h_init_buf`
+            // (identical for cond & uncond branches, zero per-step persistent VRAM allocations).
+            self.weights.heads.with_pinned(&ctx, |heads| {
                 ctx.scope(|s| {
                     let t_emb = heads.embed_timestep(s, &t_sin_buf)?;
                     let inputs = match &refs_tensor {
@@ -571,9 +573,7 @@ impl HiDreamO1Pipeline {
                     };
                     let x_emb = heads.embed_patches(s, &inputs)?;
                     let combined = cat(s, &[&t_emb, &x_emb], 1)?;
-                    let mut saved = s.alloc_persistent([1, denoise_seq, d], DType::Bf16)?;
-                    copy_into(s, &combined, &mut saved)?;
-                    Ok(saved)
+                    copy_into(s, &combined, &mut h_init_buf)
                 })
             })?;
 
@@ -585,7 +585,7 @@ impl HiDreamO1Pipeline {
 
             let mut velocities: Vec<Vec<f32>> = Vec::with_capacity(active_branches);
             for branch in 0..active_branches {
-                copy_into(&ctx, &h_init, &mut h_buf)?;
+                copy_into(&ctx, &h_init_buf, &mut h_buf)?;
                 let pref = &prefixes[branch];
                 let gh = branch_ghs[branch];
                 let sg = &mut step_graphs[branch];
@@ -666,6 +666,14 @@ impl HiDreamO1Pipeline {
             cancelled: false,
         })
     }
+}
+
+/// Construct per-branch [`StepGraph`] instances with distinct `slot_namespace` (`0, 1, ...`)
+/// so CFG cond/uncond CUDA graphs never collide in `GraphSlotTable::resolve`.
+pub(crate) fn make_branch_step_graphs(use_graphs: bool, branch_count: usize) -> Vec<StepGraph> {
+    (0..branch_count)
+        .map(|branch| StepGraph::with_slot_namespace(use_graphs, branch as u16))
+        .collect()
 }
 
 /// Scatter (overwrite or add) `[N_vis, D]` visual rows into `[1, S, D]` hidden states at
