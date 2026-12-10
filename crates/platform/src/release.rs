@@ -77,7 +77,24 @@ impl Workflow {
         }
     }
 
+    /// The workflow that publishes moving Strassen RC-dev release bundles (`strassen-rc-dev`)
+    /// in `cozy-creator/cozy-creator` (from an `rc/X.Y.Z` branch).
+    pub fn strassen_rc_dev() -> Self {
+        Self {
+            repository_id: REPOSITORY_ID,
+            file: "strassen-rc-dev.yaml",
+            refs: vec![],
+            allow_rc_branches: true,
+        }
+    }
+
     fn said(&self) -> String {
+        if self.refs.is_empty() && self.allow_rc_branches {
+            return format!(
+                "{} of GitHub repository {} from refs/heads/rc/*",
+                self.file, self.repository_id
+            );
+        }
         let rc = if self.allow_rc_branches { " or refs/heads/rc/*" } else { "" };
         format!("{} of GitHub repository {} from {}{rc}", self.file, self.repository_id, self.refs.join(" or "))
     }
@@ -291,12 +308,25 @@ pub fn strassen_archive_name() -> Result<String, Refused> {
     }
 }
 
+/// Download directory URL for the moving Strassen RC-dev release (`strassen-rc-dev`).
+pub fn strassen_rc_dev_dir() -> String {
+    format!("{RELEASES}/download/strassen-rc-dev")
+}
+
 /// Verifies `STRASSEN-SHA256SUMS` against `STRASSEN-SHA256SUMS.sigstore.jsonl` signed by
 /// `strassen-publish.yaml` in `cozy-creator/cozy-creator`.
 pub fn strassen_sums(tag: &str, sums: &str, bundles: &str, lines: &str) -> Result<String, Refused> {
     use sha2::Digest as _;
     let sha256 = hex::encode(sha2::Sha256::digest(sums.as_bytes()));
     attested(&sha256, bundles, lines, &Workflow::strassen(tag))
+}
+
+/// Verifies `strassen-rc-dev-manifest.json` against `strassen-rc-dev-manifest.json.sigstore.jsonl`
+/// signed by `strassen-rc-dev.yaml` in `cozy-creator/cozy-creator` on `refs/heads/rc/*`.
+pub fn strassen_rc_dev_manifest(manifest: &str, bundles: &str, lines: &str) -> Result<String, Refused> {
+    use sha2::Digest as _;
+    let sha256 = hex::encode(sha2::Sha256::digest(manifest.as_bytes()));
+    attested(&sha256, bundles, lines, &Workflow::strassen_rc_dev())
 }
 
 /// Extracts the 64-hex SHA-256 digest of `asset` from a `SHA256SUMS` / `STRASSEN-SHA256SUMS` file.
@@ -841,6 +871,7 @@ mod tests {
     fn strassen_tag_validation() {
         assert!(strassen_tag_valid("strassen-v0.29.5"));
         assert!(strassen_tag_valid("strassen-rc-0.29.0"));
+        assert!(strassen_tag_valid("strassen-rc-dev"));
         assert!(strassen_tag_valid("strassen-v0.29.5-hotfix.1"));
         assert!(!strassen_tag_valid("v0.29.5"));
         assert!(!strassen_tag_valid("rc-0.29.0"));
@@ -848,6 +879,20 @@ mod tests {
         assert!(!strassen_tag_valid("strassen-rc-"));
         assert!(!strassen_tag_valid("strassen-v0.29.5/../evil"));
         assert!(!strassen_tag_valid("strassen-v0.29..5"));
+
+        let wf = Workflow::strassen_rc_dev();
+        assert_eq!(wf.file, "strassen-rc-dev.yaml");
+        assert!(wf.allow_rc_branches);
+        assert!(wf.refs.is_empty());
+        assert!(wf.said().contains("strassen-rc-dev.yaml"));
+        assert!(wf.said().contains("refs/heads/rc/*"));
+        assert_eq!(
+            strassen_rc_dev_dir(),
+            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev"
+        );
+        // Empty attestation lines must refuse with `unattested`.
+        let err = strassen_rc_dev_manifest("{}", "bundles.jsonl", "").unwrap_err();
+        assert_eq!(err.code, "unattested");
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub(crate) mod net;
 pub(crate) mod player;
 pub(crate) mod probe;
 pub(crate) mod provider;
+pub(crate) mod rc_autoupdate;
 pub(crate) mod release;
 pub(crate) mod receipt;
 pub(crate) mod speed;

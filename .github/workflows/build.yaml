@@ -4,22 +4,27 @@ name: build
 # in the Hub contract selected by ci/hub-ref, and the engine's router, its client and crates/engine/api/openapi.yaml name the same
 # routes, and every route web/app calls is one Calcifer serves; web/app/src/api/calcifer.ts is api's types as ts-rs writes them
 # (scripts/web-types.sh). It also builds the page, so the checks compile it in.
-# Required for merges into master and rc/*: it runs on the merge queue's group (merge_group), on the final
-# PR + branch state; on a pull request it is skipped, which lets the PR be queued. A docs-only entry (its diff from
-# the entry ahead) passes without building; ALLGREEN keeps it from vouching for the entries ahead (e2e.yaml).
+# Required for merges into master and rc/*: `build` runs fast light-CI on the merge queue's group (merge_group),
+# on the final PR + branch state; on a pull request it is skipped, which lets the PR be queued. A docs-only entry
+# (its diff from the entry ahead) passes without building; ALLGREEN keeps it from vouching for the entries ahead (e2e.yaml).
+# On `push` to master and rc/*, `build` refreshes the branch rust-cache for future merge-queue runs and the post-merge
+# `test` job runs the deterministic Rust unit test suite (`api`, `platform`, `engine`) without blocking PR merges.
 # The memory-safety step (scripts/memory-safety.sh) enforces unsafe-boundaries.txt on every build; Cargo.lock
 # advisory checks run daily and on demand in advisories.yaml (scripts/advisories.sh) so upstream advisory drops
 # never eject unrelated PRs from the merge queue.
-# Fast, zero-network Rust unit tests run for api, platform and engine after clippy.
-# The Python type check (scripts/typecheck.sh: mypy --strict per import root).
+# The Python type check (scripts/typecheck.sh: mypy --strict per import root) covers remaining scripts/ and release-gate/ Python tools.
 # A queue entry that deletes what a tracker issue or changelog.d entry added names it under `## Removed` (xs-199).
 on:
   pull_request:
   merge_group:
+  push:
+    branches:
+      - master
+      - 'rc/*'
   workflow_dispatch:
 
 concurrency:
-  group: build-${{ github.event.merge_group.head_ref || github.event.pull_request.number || github.ref }}
+  group: build-${{ github.event_name }}-${{ github.event.merge_group.head_ref || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -37,10 +42,14 @@ jobs:
         name: Docs-only changes skip the build
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE: ${{ github.event.merge_group.base_sha }}
-          HEAD: ${{ github.event.merge_group.head_sha }}
+          BASE: ${{ github.event.merge_group.base_sha || github.event.before }}
+          HEAD: ${{ github.event.merge_group.head_sha || github.sha }}
         run: |
-          files=$([ -z "$BASE" ] || gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --paginate --jq '.files[].filename') || files=
+          if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ]; then
+            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --paginate --jq '.files[].filename') || files=
+          else
+            files=
+          fi
           # A picture under web/app is in the page.
           if [ -n "$files" ] && ! grep -qvE '\.(md|txt|png|jpe?g|svg)$|^docs/|(^|/)LICENSE$' <<< "$files" && ! grep -q '^web/app/' <<< "$files"; then
             echo "docs only"; echo run=false >> "$GITHUB_OUTPUT"
@@ -121,7 +130,7 @@ jobs:
       - if: steps.scope.outputs.run == 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
       - if: steps.scope.outputs.run == 'true'
         run: scripts/web-types.sh
       - if: steps.scope.outputs.run == 'true'
@@ -140,12 +149,41 @@ jobs:
       - if: steps.scope.outputs.run == 'true'
         run: |
           cd .github/workflows
-          ! grep -nE '^\s*(- )?uses: *[^. ]' cozy-publish.yaml cozy-attestations.yaml cozy-promote.yaml rc-dev.yaml dev-build.yaml \
+          ! grep -nE '^\s*(- )?uses: *[^. ]' cozy-publish.yaml cozy-attestations.yaml cozy-promote.yaml rc-dev.yaml strassen-rc-dev.yaml dev-build.yaml \
             | grep -vE '@[0-9a-f]{40} # '
-      - if: steps.scope.outputs.run == 'true'
-        run: cargo check --workspace --all-targets --locked
+      # cargo clippy already compiles and typechecks every workspace target; a separate cargo check is redundant.
       - if: steps.scope.outputs.run == 'true'
         run: cargo clippy --workspace --all-targets --locked
+
+  test:
+    name: Rust unit tests (post-merge)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - id: scope
+        name: Docs-only changes skip unit tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: |
+          if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ]; then
+            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" --paginate --jq '.files[].filename') || files=
+          else
+            files=
+          fi
+          if [ -n "$files" ] && ! grep -qvE '\.(md|txt|png|jpe?g|svg)$|^docs/|(^|/)LICENSE$' <<< "$files" && ! grep -q '^web/app/' <<< "$files"; then
+            echo "docs only"; echo run=false >> "$GITHUB_OUTPUT"
+          else
+            echo run=true >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.scope.outputs.run == 'true'
+        uses: actions/checkout@v5
+      - if: steps.scope.outputs.run == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
       - if: steps.scope.outputs.run == 'true'
         name: Fast deterministic Rust unit tests (api, platform, engine)
         run: cargo test --locked -p api -p platform -p engine --lib --tests
