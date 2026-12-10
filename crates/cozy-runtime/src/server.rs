@@ -48,6 +48,9 @@ use crate::flux2_app::{Flux2RequestExtras, default_flux2_guidance};
 use crate::flux2_app::extract_flux2_lora_slots;
 use crate::flux3_klein_app::Flux3KleinRequestExtras;
 use crate::hidream_o1_app::HiDreamO1RequestExtras;
+use crate::kandinsky_6_app::{
+    Kandinsky6Request, run_kandinsky6_synthetic_pipeline, write_kandinsky6_spool_outputs,
+};
 use crate::krea2_app::Krea2RequestExtras;
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 use crate::llm_client::CozyLlamaClient;
@@ -418,6 +421,7 @@ struct PreparedCall {
     minimax_h3_image: Option<MinimaxH3ImageRequest>,
     p_h3_image: Option<PH3ImageRequest>,
     ltx25: Option<Ltx25Request>,
+    kandinsky6: Option<Kandinsky6Request>,
     qwen_image_2_extras: QwenImage2RequestExtras,
     flux3_klein_extras: Flux3KleinRequestExtras,
     krea2_extras: Krea2RequestExtras,
@@ -2136,6 +2140,14 @@ impl ExecutorSession {
                     text_tokens: 128,
                     reference_tokens: 0,
                 },
+                ModelFamily::Kandinsky6 => DenoiseGeometry {
+                    width: kandinsky_6::KANDINSKY6_DEFAULT_WIDTH,
+                    height: kandinsky_6::KANDINSKY6_DEFAULT_HEIGHT,
+                    frames: kandinsky_6::KANDINSKY6_DEFAULT_FRAMES,
+                    batch: 1,
+                    text_tokens: 128,
+                    reference_tokens: 0,
+                },
                 ModelFamily::MinimaxH3Image | ModelFamily::PH3Image => DenoiseGeometry {
                     width: 1024,
                     height: 1024,
@@ -2512,6 +2524,7 @@ impl ExecutorSession {
                     minimax_h3_image: None,
                     p_h3_image: None,
                     ltx25: None,
+                    kandinsky6: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2584,6 +2597,7 @@ impl ExecutorSession {
                     minimax_h3_image: None,
                     p_h3_image: None,
                     ltx25: None,
+                    kandinsky6: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2659,6 +2673,7 @@ impl ExecutorSession {
                     minimax_h3_image: None,
                     p_h3_image: None,
                     ltx25: None,
+                    kandinsky6: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2732,6 +2747,7 @@ impl ExecutorSession {
                     minimax_h3_image: Some(img_req),
                     p_h3_image: None,
                     ltx25: None,
+                    kandinsky6: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2805,6 +2821,7 @@ impl ExecutorSession {
                     minimax_h3_image: None,
                     p_h3_image: Some(ph3_req),
                     ltx25: None,
+                    kandinsky6: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2880,6 +2897,85 @@ impl ExecutorSession {
                     minimax_h3_image: None,
                     p_h3_image: None,
                     ltx25: Some(ltx_req),
+                    kandinsky6: None,
+                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
+                    relayvsr: None,
+                    upscale_dat2: None,
+                    birefnet: None,
+                    flux2_extras: Flux2RequestExtras::default(),
+                    sdxl_extras: SdxlRequestExtras::default(),
+                    precomputed_hidden_states: None,
+                    cancelled,
+                },
+            );
+            return make_prepare_ok(prep.request_id, features);
+        }
+
+        if family == ModelFamily::Kandinsky6 {
+            let k6_req = match Kandinsky6Request::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(r) => r,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            };
+            let geometry = DenoiseGeometry {
+                width: k6_req.width,
+                height: k6_req.height,
+                frames: k6_req.num_frames,
+                batch: 1,
+                text_tokens: 128,
+                reference_tokens: u32::from(k6_req.first_frame.is_some())
+                    + u32::from(k6_req.last_frame.is_some()),
+            };
+            let steps = k6_req.steps.unwrap_or(10);
+            let timesteps = loaded
+                .model
+                .as_dit()
+                .map(|a| a.default_schedule(&geometry, steps, true))
+                .unwrap_or_default();
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            let mut features = k6_req.summary_features();
+            features.insert("block_count".into(), Value::from(block_count));
+            if let Some(mode) = residency_mode {
+                features.insert("residency_mode".into(), mode);
+            }
+            let params = GenerationParams {
+                prompt: k6_req.prompt.clone(),
+                negative_prompt: k6_req.negative_prompt.clone(),
+                width: k6_req.width,
+                height: k6_req.height,
+                steps,
+                guidance_scale: k6_req.guidance_scale.unwrap_or(1.0),
+                seed: k6_req.seed,
+                num_images: 1,
+                turbo: true,
+                aspect_ratio: k6_req.aspect_ratio.clone(),
+            };
+            self.prepared.insert(
+                prep.request_id.clone(),
+                PreparedCall {
+                    construction: prep.construction,
+                    params,
+                    geometry,
+                    timesteps,
+                    prompt_tokens: None,
+                    negative_tokens: None,
+                    minimax_h3: None,
+                    minimax_h3_upscale: None,
+                    orbit: None,
+                    minimax_h3_image: None,
+                    p_h3_image: None,
+                    ltx25: None,
+                    kandinsky6: Some(k6_req),
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2941,6 +3037,7 @@ impl ExecutorSession {
                     minimax_h3_image: None,
                     p_h3_image: None,
                     ltx25: None,
+                    kandinsky6: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2998,6 +3095,7 @@ impl ExecutorSession {
                     minimax_h3_image: None,
                     p_h3_image: None,
                     ltx25: None,
+                    kandinsky6: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -3055,6 +3153,7 @@ impl ExecutorSession {
                     minimax_h3_image: None,
                     p_h3_image: None,
                     ltx25: None,
+                    kandinsky6: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -3430,6 +3529,7 @@ impl ExecutorSession {
                 minimax_h3_image: None,
                 p_h3_image: None,
                 ltx25: None,
+                kandinsky6: None,
                 qwen_image_2_extras,
                 flux3_klein_extras,
                 krea2_extras,
@@ -4742,6 +4842,95 @@ impl ExecutorSession {
             ));
         }
 
+        if family == ModelFamily::Kandinsky6 {
+            let mut k6_req = match prepared.and_then(|p| p.kandinsky6) {
+                Some(r) => r,
+                None => match Kandinsky6Request::from_payload(
+                    &json!({}),
+                    &invoke.entrypoint,
+                    &input_paths,
+                ) {
+                    Ok(r) => r,
+                    Err(detail) => {
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        return Ok(refusal("invoke", "invalid_request", &detail));
+                    }
+                },
+            };
+            k6_req.resolve_inputs(&input_paths);
+            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
+            let work_dir = match create_unique_work_dir(work_base) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(refusal(
+                        "invoke",
+                        "invalid_request",
+                        &format!("failed to create isolated Kandinsky 6.0 work dir: {err}"),
+                    ));
+                }
+            };
+            let k6_res = if cpu_smoke_mode {
+                let mut smoke_llm = llm_client_cfg.clone();
+                if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
+                    smoke_llm.auto_spawn = false;
+                    smoke_llm.allow_synthetic_fallback = true;
+                }
+                run_kandinsky6_synthetic_pipeline(
+                    &invoke.request_id,
+                    &k6_req,
+                    &smoke_llm,
+                    Some(llm_cache),
+                    &work_dir,
+                    Arc::clone(&cancel_flag),
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)
+            } else {
+                run_kandinsky6_gpu_dispatch(
+                    loaded,
+                    &invoke,
+                    &devices,
+                    vram_budget_bytes,
+                    vram_cap_bytes,
+                    target_arch,
+                    target_arch_explicit,
+                    sidecar_override.as_deref(),
+                    &k6_req,
+                    &llm_client_cfg,
+                    Some(llm_cache),
+                    &work_dir,
+                    Arc::clone(&cancel_flag),
+                    writer,
+                )
+            };
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let _ = fs::remove_dir_all(&work_dir);
+            let k6_out = match k6_res {
+                Ok(out) => out,
+                Err(err) => {
+                    return invoke_error_to_frame(
+                        err,
+                        invoke.request_id,
+                        &variant_name,
+                        block_count,
+                        verified_peak_vram,
+                        t0,
+                    );
+                }
+            };
+            if k6_out.cancelled {
+                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+            }
+            return Ok(finalize_spool_result(
+                write_kandinsky6_spool_outputs(&invoke, &variant_name, &k6_out),
+                &invoke,
+                k6_out.peak_vram_bytes.max(verified_peak_vram),
+                !cpu_smoke_mode && !devices.is_empty(),
+                t0,
+            ));
+        }
+
         if family == ModelFamily::UpscaleDat2 {
             let mut dat2_req = match prepared.and_then(|p| p.upscale_dat2) {
                 Some(r) => r,
@@ -5404,6 +5593,7 @@ fn resolve_llm_client_config(
             | ModelFamily::Ideogram46
             | ModelFamily::Anima
             | ModelFamily::Ltx25
+            | ModelFamily::Kandinsky6
     ) && let Some((snapshot, store, component)) = text_encoder_binding
     {
         let mut effective_fp: Option<&str> = None;
@@ -5991,6 +6181,95 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
         vocoder: loaded.vocoder_checkpoint.clone(),
     };
     crate::ltx25_app::run_ltx25_real_gpu_pipeline(
+        &invoke.request_id,
+        req,
+        &checkpoints,
+        &loaded.warm_runner,
+        device_ordinal,
+        vram_budget_bytes,
+        vram_cap_bytes,
+        &sidecar_path,
+        llm_cfg,
+        llm_cache,
+        work_dir,
+        cancel_flag,
+        writer,
+    )
+    .map_err(map_strassen_invoke_err)
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
+    loaded: &mut LoadedConstruction,
+    _invoke: &executor_api::Invoke,
+    _devices: &str,
+    _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
+    _target_arch: SmArch,
+    _target_arch_explicit: bool,
+    _sidecar_override: Option<&Path>,
+    _req: &Kandinsky6Request,
+    _llm_cfg: &LlmClientConfig,
+    _llm_cache: Option<&SharedLlmClientCache>,
+    _work_dir: &Path,
+    _cancel_flag: Arc<AtomicBool>,
+    _writer: &mut W,
+) -> std::result::Result<crate::kandinsky_6_app::Kandinsky6Output, InvokeError> {
+    Err(InvokeError::CudaUnavailable(format!(
+        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
+        loaded.variant_name(),
+        loaded.block_count(),
+    )))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
+    loaded: &mut LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    devices: &str,
+    vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    target_arch: SmArch,
+    target_arch_explicit: bool,
+    sidecar_override: Option<&Path>,
+    req: &Kandinsky6Request,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&SharedLlmClientCache>,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> std::result::Result<crate::kandinsky_6_app::Kandinsky6Output, InvokeError> {
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
+    let clip_checkpoint = loaded
+        .slots
+        .values()
+        .find(|s| {
+            s.checkpoint.header().component("text_encoder_2").is_some()
+                || s.checkpoint.header().component("clip").is_some()
+        })
+        .map(|s| Arc::clone(&s.checkpoint));
+    let tokenizer_2_checkpoint = loaded
+        .slots
+        .values()
+        .find(|s| s.checkpoint.header().component("tokenizer_2").is_some())
+        .map(|s| Arc::clone(&s.checkpoint));
+    let checkpoints = crate::kandinsky_6_app::Kandinsky6Checkpoints {
+        primary: Arc::clone(&loaded.primary_checkpoint),
+        video_vae: loaded.vae_checkpoint.clone(),
+        audio_vae: loaded.audio_vae_checkpoint.clone(),
+        vocoder: loaded.vocoder_checkpoint.clone(),
+        clip: clip_checkpoint,
+        tokenizer_2: tokenizer_2_checkpoint,
+    };
+    crate::kandinsky_6_app::run_kandinsky6_real_gpu_pipeline(
         &invoke.request_id,
         req,
         &checkpoints,
@@ -10378,6 +10657,32 @@ mod tests {
             .unwrap();
         assert!(ltx_prep.ok, "ltx25 prepare failed: {:?}", ltx_prep.detail);
 
+        let k6_path = dir.path().join("kandinsky-6.cozytensors");
+        fs::write(
+            &k6_path,
+            build_header_cbor_for_dit(
+                &kandinsky_6::Kandinsky6Model::new(kandinsky_6::Kandinsky6Config::lite_distill())
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+        load_and_assert(&mut session, "c-k6", &k6_path, "kandinsky-6");
+        let k6_prep = session
+            .handle_command(make_test_prepare(
+                "req-k6",
+                "c-k6",
+                "generate",
+                json!({
+                    "prompt": "ocean waves crashing on rocky shore with seagulls",
+                    "width": 128,
+                    "height": 64,
+                    "num_frames": 9,
+                    "steps": 4
+                }),
+            ))
+            .unwrap();
+        assert!(k6_prep.ok, "kandinsky-6 prepare failed: {:?}", k6_prep.detail);
+
         let h3_path = dir.path().join("minimax-h3.cozytensors");
         fs::write(
             &h3_path,
@@ -10427,6 +10732,23 @@ mod tests {
                 ltx_inv.outcome
             );
             assert!(ltx_spool.join("video-0").is_file());
+
+            let k6_spool = dir.path().join("spool-k6");
+            let k6_inv = session
+                .handle_command(make_test_invoke(
+                    "req-k6",
+                    "c-k6",
+                    "generate",
+                    k6_spool.clone(),
+                ))
+                .unwrap();
+            assert_eq!(
+                k6_inv.outcome.as_ref().map(|o| o.terminal.as_str()),
+                Some("succeeded"),
+                "kandinsky-6 invoke failed: {:?}",
+                k6_inv.outcome
+            );
+            assert!(k6_spool.join("video-0").is_file());
 
             let orbit_spool = dir.path().join("spool-orbit");
             let orbit_inv = session
@@ -11915,6 +12237,7 @@ mod tests {
             ModelFamily::PH3Image,
             ModelFamily::QwenImage2,
             ModelFamily::Ltx25,
+            ModelFamily::Kandinsky6,
             ModelFamily::Sdxl,
             ModelFamily::Krea2,
             ModelFamily::MossImage,
@@ -11935,6 +12258,7 @@ mod tests {
                 ModelFamily::PH3Image => "p-h3-image",
                 ModelFamily::QwenImage2 => "qwen-image-2",
                 ModelFamily::Ltx25 => "ltx25",
+                ModelFamily::Kandinsky6 => "kandinsky-6",
                 ModelFamily::Sdxl => "sdxl",
                 ModelFamily::Krea2 => "krea2",
                 ModelFamily::MossImage => "moss-image",

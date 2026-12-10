@@ -22,6 +22,7 @@ pub mod flux2_app;
 pub mod flux3_klein_app;
 pub mod hidream_o1_app;
 pub mod ideogram_4_6_app;
+pub mod kandinsky_6_app;
 pub mod krea2_app;
 pub mod llm_client;
 pub mod ltx25_app;

@@ -850,6 +850,7 @@ dependencies = [
  "flux-3-klein",
  "hidream-o1",
  "ideogram-4-6",
+ "kandinsky-6",
  "krea-2",
  "ltx-2-5",
  "minimax-h3",
@@ -2568,6 +2569,19 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kandinsky-6"
+version = "0.29.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

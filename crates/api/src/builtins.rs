@@ -169,6 +169,16 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         interface_json: include_str!("../builtins/ideogram-4-6.json"),
     },
     BuiltinPackage {
+        package: "_/kandinsky-6",
+        aliases: &["_/kandinsky6", "_/kandinsky-6.0"],
+        release: "0.1.0",
+        application: "kandinsky_6:app",
+        summary: "Kandinsky 6.0 native 44.1 kHz audio and video generation, image-to-video, and lip-sync (Lite 3B and Pro 29B)",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("kandinsky-6"),
+        interface_json: include_str!("../builtins/kandinsky-6.json"),
+    },
+    BuiltinPackage {
         package: "_/krea-2",
         aliases: &["_/krea2"],
         release: "0.12.2",
@@ -387,7 +397,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 21);
+        assert_eq!(BUILTINS.len(), 22);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {

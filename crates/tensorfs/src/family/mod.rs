@@ -24,7 +24,7 @@ macro_rules! family {
 }
 
 /// The built-in families.
-pub(crate) const FAMILIES: [&str; 17] = [
+pub(crate) const FAMILIES: [&str; 18] = [
     family!("minimax-h3"),
     family!("sdxl"),
     family!("anima"),
@@ -42,6 +42,7 @@ pub(crate) const FAMILIES: [&str; 17] = [
     family!("hidream-o1"),
     family!("ltx-2-5"),
     family!("pan2"),
+    family!("kandinsky-6"),
 ];
 
 /// The form a family's reference is in.
@@ -887,6 +888,10 @@ mod tests {
         assert!(named("minimax-h3").expect("minimax-h3").forms.contains_key("curve"));
         assert!(named("pan2").expect("pan2").forms.contains_key("curve"));
         assert!(named("ideogram-4-6").expect("ideogram-4-6").forms.contains_key("fused"));
+        let k6 = named("kandinsky-6").expect("kandinsky-6 family");
+        assert!(k6.forms.contains_key("pro"));
+        assert!(k6.forms.contains_key("lite"));
+        assert!(k6.forms.contains_key("lite-distill"));
     }
 
     #[test]
@@ -939,6 +944,66 @@ mod tests {
         let fused_record = Record::of(&fused_header).expect("ideogram-4-6 fused record");
         assert_eq!(fused_record.name, "ideogram-4-6");
         assert_eq!(fused_record.form, "fused");
+    }
+
+    #[test]
+    fn kandinsky6_verifies_pro_distill_pro_lite_and_lite_distill_forms() {
+        let k6 = named("kandinsky-6").expect("kandinsky-6 family");
+        assert_eq!(k6.components["transformer"].keys.len(), 4471);
+        assert_eq!(k6.components["vae"].keys.len(), 248);
+        assert_eq!(k6.components["audio_vae"].keys.len(), 726);
+        assert_eq!(k6.components["vocoder"].keys.len(), 667);
+        assert_eq!(k6.components["text_encoder"].keys.len(), 729);
+        assert_eq!(k6.components["text_encoder_2"].keys.len(), 196);
+
+        // Verify expected key counts & output head shapes for all 4 forms.
+        let pro_distill = k6.expected("transformer", CANONICAL).expect("canonical pro-distill");
+        assert_eq!(pro_distill.len(), 4471);
+        assert_eq!(pro_distill["out_layer.out_layer.weight"], vec![Some(640), Some(4096)]);
+        assert_eq!(pro_distill["audio_out_layer.out_layer.weight"], vec![Some(400), Some(2048)]);
+
+        let pro_base = k6.expected("transformer", "pro").expect("pro base");
+        assert_eq!(pro_base.len(), 4471);
+        assert_eq!(pro_base["out_layer.out_layer.weight"], vec![Some(64), Some(4096)]);
+        assert_eq!(pro_base["audio_out_layer.out_layer.weight"], vec![Some(40), Some(2048)]);
+
+        let lite_base = k6.expected("transformer", "lite").expect("lite base");
+        assert_eq!(lite_base.len(), 2399);
+        assert_eq!(lite_base["out_layer.out_layer.weight"], vec![Some(64), Some(1792)]);
+        assert_eq!(lite_base["audio_out_layer.out_layer.weight"], vec![Some(40), Some(896)]);
+        assert_eq!(
+            lite_base["visual_transformer_blocks.31.va_modulation.out_layer.weight"],
+            vec![Some(4480), Some(512)]
+        );
+        assert!(!lite_base.contains_key("visual_transformer_blocks.32.va_modulation.out_layer.weight"));
+
+        let lite_distill = k6.expected("transformer", "lite-distill").expect("lite distill");
+        assert_eq!(lite_distill.len(), 2399);
+        assert_eq!(lite_distill["out_layer.out_layer.weight"], vec![Some(640), Some(1792)]);
+        assert_eq!(lite_distill["audio_out_layer.out_layer.weight"], vec![Some(400), Some(896)]);
+
+        // End-to-end header detection for Lite-distill across all 6 components.
+        let lite_distill_keys: Vec<(String, Vec<u64>)> = lite_distill
+            .iter()
+            .map(|(k, s)| (k.clone(), s.iter().map(|d| d.unwrap()).collect()))
+            .collect();
+        let header = make_header(
+            ("diffusers", "0.40.0.dev0", "Kandinsky6TI2VAPipeline"),
+            vec![
+                make_component("transformer", ("diffusers", "0.40.0.dev0", "Kandinsky6Transformer3DModel"), lite_distill_keys),
+                make_component("vae", ("diffusers", "0.32.0.dev0", "AutoencoderKLHunyuanVideo"), k6.components["vae"].keys.clone()),
+                make_component("audio_vae", ("diffusers", "0.41.0.dev0", "MMAudioVAE"), k6.components["audio_vae"].keys.clone()),
+                make_component("vocoder", ("diffusers", "0.40.0.dev0", "MMAudioVocoder"), k6.components["vocoder"].keys.clone()),
+                make_component("text_encoder", ("transformers", "4.41.2", "Qwen2_5_VLForConditionalGeneration"), k6.components["text_encoder"].keys.clone()),
+                make_component("text_encoder_2", ("transformers", "5.14.1", "CLIPTextModel"), k6.components["text_encoder_2"].keys.clone()),
+            ],
+        );
+        let facts = Facts::of(&header).expect("kandinsky-6 facts");
+        assert!(!facts.lora);
+        assert_eq!(facts.family.as_deref(), Some("kandinsky-6"));
+        let record = Record::of(&header).expect("kandinsky-6 record");
+        assert_eq!(record.name, "kandinsky-6");
+        assert_eq!(record.form, "lite-distill");
     }
 
     #[test]
