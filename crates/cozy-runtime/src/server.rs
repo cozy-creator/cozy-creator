@@ -8874,6 +8874,28 @@ mod tests {
         .unwrap();
         assert!(!p_base.turbo);
         assert!((p_base.guidance_scale - 4.0).abs() < 1e-6);
+
+        // `flux-2/image` schema defaults `turbo=true` -> Klein gets 4 steps, Dev gets 8 steps.
+        let p_klein_img = parse_generation_params(
+            &json!({ "instructions": { "text": "a cabin", "references": [] } }),
+            "image",
+            ModelFamily::Flux2,
+            "flux-2-klein-9b",
+        )
+        .unwrap();
+        assert!(p_klein_img.turbo);
+        assert_eq!(p_klein_img.steps, 4);
+        assert!((p_klein_img.guidance_scale - 1.0).abs() < 1e-6);
+
+        let p_klein_img_off = parse_generation_params(
+            &json!({ "instructions": { "text": "a cabin", "references": [] }, "turbo": false }),
+            "image",
+            ModelFamily::Flux2,
+            "flux-2-klein-9b",
+        )
+        .unwrap();
+        assert!(!p_klein_img_off.turbo);
+        assert_eq!(p_klein_img_off.steps, 28);
     }
 
     #[test]
