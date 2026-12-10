@@ -430,6 +430,30 @@ impl VaeTileConfig {
             overlap_latents,
         })
     }
+
+    /// Select a VRAM-appropriate spatial tiling configuration:
+    /// - `>= 64 GiB` VRAM (H100 / H200 / B200): `tile_latent_size = 256, overlap_latents = 32` so
+    ///   images up to `2048×2048` run in a single untiled GPU pass.
+    /// - `>= 16 GiB` VRAM (consumer 16–48 GiB GPUs): `tile_latent_size = 128, overlap_latents = 32`
+    ///   so `1024×1024` runs untiled while `2048²`/`4096²` tile cleanly without blowing VRAM.
+    /// - `< 16 GiB` VRAM (12 GiB 4070 / 8 GiB / CPU with `0` budget): default `64`-latent
+    ///   (`512` px) tiles with `32`-latent overlap.
+    pub fn for_vram(vram_budget_bytes: u64) -> Self {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if vram_budget_bytes >= 64 * GIB {
+            Self {
+                tile_latent_size: 256,
+                overlap_latents: 32,
+            }
+        } else if vram_budget_bytes >= 16 * GIB {
+            Self {
+                tile_latent_size: 128,
+                overlap_latents: 32,
+            }
+        } else {
+            Self::default()
+        }
+    }
 }
 
 /// Integrity gate for decoded VAE float RGB buffers (`[C, H, W]` or `[N, C, H, W]`):
@@ -480,23 +504,29 @@ impl VaeResnetBlock2D {
         })
     }
 
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let (n, h, w) = (x.dim(0)?, x.dim(2)?, x.dim(3)?);
+    fn forward_nhwc(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
+        let (n, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
         let out_c = self.conv2.config.out_channels;
-        ctx.scoped_out([n, out_c, h, w], x.dtype(), |s, out| {
-            let h1 = self.conv1.forward(s, &self.norm1.forward_silu(s, x)?)?;
+        ctx.scoped_out([n, h, w, out_c], x.dtype(), |s, out| {
+            let x_nhwc = x.clone().with_layout(Layout::Nhwc);
+            let h1 = self.conv1.forward(s, &self.norm1.forward_silu(s, &x_nhwc)?)?;
             let mut h2 = self.conv2.forward(s, &self.norm2.forward_silu(s, &h1)?)?;
             if let Some(ref sc) = self.conv_shortcut {
-                let skip = sc.forward(s, x)?;
+                let skip = sc.forward(s, &x_nhwc)?;
                 nn::add_in_place(s, &mut h2, &skip)?;
             } else {
-                nn::add_in_place(s, &mut h2, x)?;
+                nn::add_in_place(s, &mut h2, &x_nhwc)?;
             }
             nn::copy_into(s, &h2, out)
         })
-        .map(|t| t.with_layout(Layout::Nchw))
+        .map(|t| t.with_layout(Layout::Nhwc))
     }
 }
+
+/// Default query tile size (`Bq`) for GPU chunked `cuBLASLt` BF16 single-head SDPA in
+/// [`VaeMidAttention`]: keeps the `[Bq, seq]` score tile under `32 MiB` at `1024×1024`
+/// (`seq = 16,384`, `Bq = 1024` -> `32 MiB`) while running on Tensor Cores in `~0.8 ms`.
+const VAE_MID_ATTN_TILE_Q: usize = 1024;
 
 #[derive(Debug)]
 struct VaeMidAttention {
@@ -520,31 +550,76 @@ impl VaeMidAttention {
         })
     }
 
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let (n, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    fn forward_nhwc(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
+        let (n, h, w, c) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
         let seq = h * w;
-        ctx.scoped_out([n, c, h, w], x.dtype(), |s, out| {
-            let normed = self.group_norm.forward(s, x)?.with_layout(Layout::Nchw);
-            let nhwc = normed.to_layout(s, Layout::Nhwc)?.view([n * seq, c])?;
+        ctx.scoped_out([n, h, w, c], x.dtype(), |s, out| {
+            let x_nhwc = x.clone().with_layout(Layout::Nhwc);
+            let normed = self.group_norm.forward(s, &x_nhwc)?;
+            let nhwc = normed.view([n * seq, c])?;
             let q = self.to_q.forward(s, &nhwc)?.view([n, seq, 1, c])?;
             let k = self.to_k.forward(s, &nhwc)?.view([n, seq, 1, c])?;
             let v = self.to_v.forward(s, &nhwc)?.view([n, seq, 1, c])?;
-            let ao = self
-                .attn
-                .forward(s, &q, &k, &v, AttnSpec::new())?
-                .view([n * seq, c])?;
-            let proj = self
+            let ao = if s.engine().is_cuda()
+                && s.engine().has_row_softmax_bf16()
+                && q.dtype() == DType::Bf16
+            {
+                let mut ao_buf = s.alloc([n, seq, 1, c], DType::Bf16)?;
+                nn::tiled_single_head_sdpa_bf16(s, &q, &k, &v, &mut ao_buf, VAE_MID_ATTN_TILE_Q)?;
+                ao_buf.view([n * seq, c])?
+            } else {
+                self.attn
+                    .forward(s, &q, &k, &v, AttnSpec::new())?
+                    .view([n * seq, c])?
+            };
+            let mut proj = self
                 .to_out
                 .forward(s, &ao)?
                 .view([n, h, w, c])?
-                .with_layout(Layout::Nhwc)
-                .to_layout(s, Layout::Nchw)?;
-            let mut sum = proj;
-            nn::add_in_place(s, &mut sum, x)?;
-            nn::copy_into(s, &sum, out)
+                .with_layout(Layout::Nhwc);
+            nn::add_in_place(s, &mut proj, &x_nhwc)?;
+            nn::copy_into(s, &proj, out)
         })
-        .map(|t| t.with_layout(Layout::Nchw))
+        .map(|t| t.with_layout(Layout::Nhwc))
     }
+}
+
+/// Asymmetric `(pad_l=0, pad_r=1, pad_t=0, pad_b=1)` zero padding on `[N, H, W, C]` NHWC
+/// matching Diffusers `Downsample2D(padding=0)` without leaving `Layout::Nhwc`.
+pub(crate) fn pad_bottom_right_zero_2d_nhwc(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
+    let (n, h, w, c) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    let dtype = x.dtype();
+    ctx.scoped_out([n, h + 1, w + 1, c], dtype, |s, out| {
+        let xc = x.contiguous(s)?;
+        #[cfg(feature = "cuda")]
+        if s.engine().is_cuda() && dtype == DType::F32 {
+            let zc = s.from_host_f32(&vec![0.0f32; n * h * c], [n, h, 1, c])?;
+            let padded_w = nn::cat(s, &[&xc, &zc], 2)?;
+            let zr = s.from_host_f32(&vec![0.0f32; n * (w + 1) * c], [n, 1, w + 1, c])?;
+            let padded = nn::cat(s, &[&padded_w, &zr], 1)?;
+            return nn::copy_into(s, &padded, out);
+        }
+        let col_src = xc
+            .view([n * h, w * c])?
+            .narrow(1, 0, c)?
+            .contiguous(s)?
+            .view([n, h, 1, c])?;
+        let mut zc = s.alloc([n, h, 1, c], dtype)?;
+        nn::copy_into(s, &col_src, &mut zc)?;
+        nn::scale_in_place(s, &mut zc, 0.0)?;
+        let padded_w = nn::cat(s, &[&xc, &zc], 2)?;
+        let row_src = padded_w
+            .view([n, h * (w + 1) * c])?
+            .narrow(1, 0, (w + 1) * c)?
+            .contiguous(s)?
+            .view([n, 1, w + 1, c])?;
+        let mut zr = s.alloc([n, 1, w + 1, c], dtype)?;
+        nn::copy_into(s, &row_src, &mut zr)?;
+        nn::scale_in_place(s, &mut zr, 0.0)?;
+        let padded = nn::cat(s, &[&padded_w, &zr], 1)?;
+        nn::copy_into(s, &padded, out)
+    })
+    .map(|t| t.with_layout(Layout::Nhwc))
 }
 
 /// Asymmetric `(pad_l=0, pad_r=1, pad_t=0, pad_b=1)` zero padding on `[N, C, H, W]` NCHW
@@ -554,6 +629,7 @@ impl VaeMidAttention {
 /// Runs inside [`StepCtx::scoped_out`] using a single uniform device-side path (zero host
 /// transfers, identical scratch footprint across Warmup & CUDA Graph Capture, immediate rewind
 /// of intermediate tensors).
+#[cfg(test)]
 pub(crate) fn pad_bottom_right_zero_2d(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
     let (n, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
     let dtype = x.dtype();
@@ -725,8 +801,9 @@ impl VaeEncoder {
         let (in_h, in_w) = (rgb_nchw.dim(2)?, rgb_nchw.dim(3)?);
         let first_c = enc.conv_in.config.out_channels;
 
-        // Fold conv_in + down_blocks[0] into one scoped_out so high-resolution feature maps
-        // and asymmetric downsample pad buffers rewind immediately once stage 0 downsamples.
+        // Fold entry NCHW->NHWC + conv_in + down_blocks[0] into one scoped_out so high-resolution
+        // feature maps and asymmetric downsample pad buffers rewind immediately once stage 0
+        // downsamples. All encoder stages execute natively in Layout::Nhwc.
         let mut h = if let Some(stage0) = enc.down_blocks.first() {
             let out_c = stage0
                 .resnets
@@ -737,23 +814,26 @@ impl VaeEncoder {
             } else {
                 (in_h, in_w)
             };
-            ctx.scoped_out([n, out_c, next_h, next_w], dtype, |s, out| {
-                let mut cur = enc
-                    .conv_in
-                    .forward(s, &rgb_nchw.clone().with_layout(Layout::Nchw))?;
+            ctx.scoped_out([n, next_h, next_w, out_c], dtype, |s, out| {
+                let rgb_nhwc = nn::to_layout(
+                    s,
+                    &rgb_nchw.clone().with_layout(Layout::Nchw),
+                    Layout::Nhwc,
+                )?;
+                let mut cur = enc.conv_in.forward(s, &rgb_nhwc)?;
                 for res in &stage0.resnets {
-                    if res.conv2.config.out_channels == cur.dim(1)? {
+                    if res.conv2.config.out_channels == cur.dim(3)? {
                         s.scope(|s2| {
-                            let r = res.forward(s2, &cur)?;
+                            let r = res.forward_nhwc(s2, &cur)?;
                             nn::copy_into(s2, &r, &mut cur)
                         })?;
                     } else {
-                        cur = res.forward(s, &cur)?;
+                        cur = res.forward_nhwc(s, &cur)?;
                     }
                 }
                 if let Some(ref down_conv) = stage0.downsample {
                     s.scope(|s2| {
-                        let padded = pad_bottom_right_zero_2d(s2, &cur)?;
+                        let padded = pad_bottom_right_zero_2d_nhwc(s2, &cur)?;
                         let down = down_conv.forward(s2, &padded)?;
                         nn::copy_into(s2, &down, out)
                     })
@@ -761,14 +841,22 @@ impl VaeEncoder {
                     nn::copy_into(s, &cur, out)
                 }
             })?
-            .with_layout(Layout::Nchw)
+            .with_layout(Layout::Nhwc)
         } else {
-            enc.conv_in
-                .forward(ctx, &rgb_nchw.clone().with_layout(Layout::Nchw))?
+            ctx.scoped_out([n, in_h, in_w, first_c], dtype, |s, out| {
+                let rgb_nhwc = nn::to_layout(
+                    s,
+                    &rgb_nchw.clone().with_layout(Layout::Nchw),
+                    Layout::Nhwc,
+                )?;
+                let cur = enc.conv_in.forward(s, &rgb_nhwc)?;
+                nn::copy_into(s, &cur, out)
+            })?
+            .with_layout(Layout::Nhwc)
         };
 
         for stage in enc.down_blocks.iter().skip(1) {
-            let (cur_c, cur_h, cur_w) = (h.dim(1)?, h.dim(2)?, h.dim(3)?);
+            let (cur_h, cur_w, cur_c) = (h.dim(1)?, h.dim(2)?, h.dim(3)?);
             let out_c = stage
                 .resnets
                 .last()
@@ -779,26 +867,26 @@ impl VaeEncoder {
                 (cur_h, cur_w)
             };
             h = ctx
-                .scoped_out([n, out_c, next_h, next_w], dtype, |s, out| {
+                .scoped_out([n, next_h, next_w, out_c], dtype, |s, out| {
                     let mut cur: Option<Tensor> = None;
                     for res in &stage.resnets {
                         if let Some(ref mut cur_t) = cur {
-                            if res.conv2.config.out_channels == cur_t.dim(1)? {
+                            if res.conv2.config.out_channels == cur_t.dim(3)? {
                                 s.scope(|s2| {
-                                    let r = res.forward(s2, cur_t)?;
+                                    let r = res.forward_nhwc(s2, cur_t)?;
                                     nn::copy_into(s2, &r, cur_t)
                                 })?;
                             } else {
-                                *cur_t = res.forward(s, cur_t)?;
+                                *cur_t = res.forward_nhwc(s, cur_t)?;
                             }
                         } else {
-                            cur = Some(res.forward(s, &h)?);
+                            cur = Some(res.forward_nhwc(s, &h)?);
                         }
                     }
                     let stage_h = cur.as_ref().unwrap_or(&h);
                     if let Some(ref down_conv) = stage.downsample {
                         s.scope(|s2| {
-                            let padded = pad_bottom_right_zero_2d(s2, stage_h)?;
+                            let padded = pad_bottom_right_zero_2d_nhwc(s2, stage_h)?;
                             let down = down_conv.forward(s2, &padded)?;
                             nn::copy_into(s2, &down, out)
                         })
@@ -806,19 +894,19 @@ impl VaeEncoder {
                         nn::copy_into(s, stage_h, out)
                     }
                 })?
-                .with_layout(Layout::Nchw);
+                .with_layout(Layout::Nhwc);
         }
 
-        let (out_h, out_w) = (h.dim(2)?, h.dim(3)?);
+        let (out_h, out_w) = (h.dim(1)?, h.dim(2)?);
         let two_z = enc.conv_out.config.out_channels;
         ctx.scoped_out([n, two_z, out_h, out_w], dtype, |s, out| {
-            let mut mid_h = enc.mid_res0.forward(s, &h)?;
+            let mut mid_h = enc.mid_res0.forward_nhwc(s, &h)?;
             s.scope(|s2| {
-                let a = enc.mid_attn.forward(s2, &mid_h)?;
+                let a = enc.mid_attn.forward_nhwc(s2, &mid_h)?;
                 nn::copy_into(s2, &a, &mut mid_h)
             })?;
             s.scope(|s2| {
-                let r = enc.mid_res1.forward(s2, &mid_h)?;
+                let r = enc.mid_res1.forward_nhwc(s2, &mid_h)?;
                 nn::copy_into(s2, &r, &mut mid_h)
             })?;
             s.scope(|s2| {
@@ -827,7 +915,8 @@ impl VaeEncoder {
                 if let Some(ref qc) = enc.quant_conv {
                     moments = qc.forward(s2, &moments)?;
                 }
-                nn::copy_into(s2, &moments, out)
+                let moments_nchw = nn::to_layout(s2, &moments, Layout::Nchw)?;
+                nn::copy_into(s2, &moments_nchw, out)
             })
         })
         .map(|t| t.with_layout(Layout::Nchw))
@@ -1129,37 +1218,103 @@ impl VaeDecoder {
     ) -> strassen::Result<Tensor> {
         let scale_f = cfg.decoder_spatial_scale_factor() as usize;
         let n = z_nchw.dim(0)?;
-        let out_h = z_nchw.dim(2)? * scale_f;
-        let out_w = z_nchw.dim(3)? * scale_f;
+        let lat_h = z_nchw.dim(2)?;
+        let lat_w = z_nchw.dim(3)?;
+        let out_h = lat_h * scale_f;
+        let out_w = lat_w * scale_f;
         let out_c = cfg.out_channels as usize;
+        let dtype = z_nchw.dtype();
+        let top_c = dec.conv_in.config.out_channels;
 
-        ctx.scoped_out([n, out_c, out_h, out_w], z_nchw.dtype(), |s, out| {
-            let mut z = z_nchw.clone().with_layout(Layout::Nchw);
-            if apply_scaling_factor && (cfg.scaling_factor - 1.0).abs() > 1e-9 {
-                let mut scaled = s.alloc_like(&z)?;
-                nn::copy_into(s, &z, &mut scaled)?;
-                nn::scale_in_place(s, &mut scaled, (1.0 / cfg.scaling_factor) as f32)?;
-                z = scaled.with_layout(Layout::Nchw);
-            }
-            if let Some(ref pqc) = dec.post_quant_conv {
-                z = pqc.forward(s, &z)?;
-            }
-            let mut h = dec.conv_in.forward(s, &z)?;
-            h = dec.mid_res0.forward(s, &h)?;
-            h = dec.mid_attn.forward(s, &h)?;
-            h = dec.mid_res1.forward(s, &h)?;
+        // Execute the entire decoder natively in `Layout::Nhwc` (converting once at latent entry
+        // and once on the final 3-channel RGB output) with per-stage scratch rewinds so peak
+        // activation scratch stays bounded even for untiled 1024×1024 / 2048×2048 decodes.
+        ctx.scoped_out([n, out_c, out_h, out_w], dtype, |s, out| {
+            let mut h = s
+                .scoped_out([n, lat_h, lat_w, top_c], dtype, |s0, dst0| {
+                    let mut z = nn::to_layout(
+                        s0,
+                        &z_nchw.clone().with_layout(Layout::Nchw),
+                        Layout::Nhwc,
+                    )?;
+                    if apply_scaling_factor && (cfg.scaling_factor - 1.0).abs() > 1e-9 {
+                        let mut scaled = s0.alloc_like(&z)?;
+                        nn::copy_into(s0, &z, &mut scaled)?;
+                        nn::scale_in_place(s0, &mut scaled, (1.0 / cfg.scaling_factor) as f32)?;
+                        z = scaled.with_layout(Layout::Nhwc);
+                    }
+                    if let Some(ref pqc) = dec.post_quant_conv {
+                        z = pqc.forward(s0, &z)?;
+                    }
+                    let mut mid = dec.conv_in.forward(s0, &z)?;
+                    s0.scope(|sm| {
+                        let r0 = dec.mid_res0.forward_nhwc(sm, &mid)?;
+                        nn::copy_into(sm, &r0, &mut mid)
+                    })?;
+                    s0.scope(|sm| {
+                        let a = dec.mid_attn.forward_nhwc(sm, &mid)?;
+                        nn::copy_into(sm, &a, &mut mid)
+                    })?;
+                    s0.scope(|sm| {
+                        let r1 = dec.mid_res1.forward_nhwc(sm, &mid)?;
+                        nn::copy_into(sm, &r1, &mut mid)
+                    })?;
+                    nn::copy_into(s0, &mid, dst0)
+                })?
+                .with_layout(Layout::Nhwc);
+
             for stage in &dec.up_blocks {
-                for res in &stage.resnets {
-                    h = res.forward(s, &h)?;
-                }
-                if let Some(ref up_conv) = stage.upsample {
-                    let up = nn::upsample_nearest_2d(s, &h, 2)?;
-                    h = up_conv.forward(s, &up)?;
-                }
+                let (cur_h, cur_w, cur_c) = (h.dim(1)?, h.dim(2)?, h.dim(3)?);
+                let stage_out_c = stage
+                    .resnets
+                    .last()
+                    .map_or(cur_c, |r| r.conv2.config.out_channels);
+                let (next_h, next_w) = if stage.upsample.is_some() {
+                    (cur_h * 2, cur_w * 2)
+                } else {
+                    (cur_h, cur_w)
+                };
+                h = s
+                    .scoped_out([n, next_h, next_w, stage_out_c], dtype, |ss, dst| {
+                        let mut cur: Option<Tensor> = None;
+                        for res in &stage.resnets {
+                            if let Some(ref mut cur_t) = cur {
+                                if res.conv2.config.out_channels == cur_t.dim(3)? {
+                                    ss.scope(|s2| {
+                                        let r = res.forward_nhwc(s2, cur_t)?;
+                                        nn::copy_into(s2, &r, cur_t)
+                                    })?;
+                                } else {
+                                    *cur_t = res.forward_nhwc(ss, cur_t)?;
+                                }
+                            } else {
+                                cur = Some(res.forward_nhwc(ss, &h)?);
+                            }
+                        }
+                        let stage_h = cur.as_ref().unwrap_or(&h);
+                        if let Some(ref up_conv) = stage.upsample {
+                            ss.scope(|s2| {
+                                let up = nn::upsample_nearest_2d(
+                                    s2,
+                                    &stage_h.clone().with_layout(Layout::Nhwc),
+                                    2,
+                                )?;
+                                let y = up_conv.forward(s2, &up)?;
+                                nn::copy_into(s2, &y, dst)
+                            })
+                        } else {
+                            nn::copy_into(ss, stage_h, dst)
+                        }
+                    })?
+                    .with_layout(Layout::Nhwc);
             }
-            let normed = dec.conv_norm_out.forward_silu(s, &h)?;
-            let rgb = dec.conv_out.forward(s, &normed)?;
-            nn::copy_into(s, &rgb, out)
+
+            s.scope(|so| {
+                let normed = dec.conv_norm_out.forward_silu(so, &h)?;
+                let rgb_nhwc = dec.conv_out.forward(so, &normed)?;
+                let rgb_nchw = nn::to_layout(so, &rgb_nhwc, Layout::Nchw)?;
+                nn::copy_into(so, &rgb_nchw, out)
+            })
         })
         .map(|t| t.with_layout(Layout::Nchw))
     }
@@ -1176,20 +1331,15 @@ impl VaeDecoder {
         })
     }
 
-    /// Spatial overlap-tiled VAE decode over `[N, z_ch, H_lat, W_lat]` NCHW latents using smooth
-    /// linear ramp cross-fading across tile overlaps (default `64` latents = `512` px with
-    /// `32`-latent = `256`-px overlap) plus the [`check_finite_rgb`] NaN/Inf integrity gate.
-    ///
-    /// Peak GPU/CPU activation scratch is bounded to a single tile (`ctx.scope` rewinds after
-    /// each tile). Falls back cleanly to a single whole-frame decode when the latent fits inside
-    /// one tile.
-    pub fn decode_tiled(
+    /// Direct host-output spatial overlap-tiled VAE decode returning verified `[N, 3, H, W]` F32
+    /// pixels directly on host without redundant GPU re-upload/re-download round-trips.
+    pub fn decode_tiled_to_host_f32(
         &self,
         ctx: &StepCtx,
         z_nchw: &Tensor,
         apply_scaling_factor: bool,
         tile: VaeTileConfig,
-    ) -> strassen::Result<Tensor> {
+    ) -> strassen::Result<Vec<f32>> {
         if tile.tile_latent_size == 0 || tile.overlap_latents >= tile.tile_latent_size {
             return Err(strassen::Error::Config(format!(
                 "invalid VaeTileConfig: tile_latent_size={}, overlap_latents={}",
@@ -1215,12 +1365,14 @@ impl VaeDecoder {
             )));
         }
 
-        // Fast path: latent fits inside a single tile (still runs check_finite_rgb integrity gate).
+        // Fast path: latent fits inside a single tile — stays 100% on GPU until a single final D2H!
         if h_lat <= tile.tile_latent_size && w_lat <= tile.tile_latent_size {
-            let decoded = self.decode_nchw(ctx, z_nchw, apply_scaling_factor)?;
-            let host_f32 = ctx.to_host_f32(&decoded)?;
+            let host_f32 = ctx.scope(|s| {
+                let decoded = self.decode_nchw(s, z_nchw, apply_scaling_factor)?;
+                s.to_host_f32(&decoded)
+            })?;
             check_finite_rgb(&host_f32).map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-            return Ok(decoded);
+            return Ok(host_f32);
         }
 
         let dtype = z_nchw.dtype();
@@ -1347,6 +1499,58 @@ impl VaeDecoder {
         }
 
         check_finite_rgb(&out_f32).map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+        Ok(out_f32)
+    }
+
+    /// Spatial overlap-tiled VAE decode over `[N, z_ch, H_lat, W_lat]` NCHW latents using smooth
+    /// linear ramp cross-fading across tile overlaps plus the [`check_finite_rgb`] NaN/Inf
+    /// integrity gate.
+    pub fn decode_tiled(
+        &self,
+        ctx: &StepCtx,
+        z_nchw: &Tensor,
+        apply_scaling_factor: bool,
+        tile: VaeTileConfig,
+    ) -> strassen::Result<Tensor> {
+        if tile.tile_latent_size == 0 || tile.overlap_latents >= tile.tile_latent_size {
+            return Err(strassen::Error::Config(format!(
+                "invalid VaeTileConfig: tile_latent_size={}, overlap_latents={}",
+                tile.tile_latent_size, tile.overlap_latents
+            )));
+        }
+        if z_nchw.ndim() != 4 {
+            return Err(strassen::Error::Config(format!(
+                "VaeDecoder::decode_tiled expects 4D [N, C, H, W] latent, got {:?}",
+                z_nchw.shape()
+            )));
+        }
+        let (n, z_c, h_lat, w_lat) = (
+            z_nchw.dim(0)?,
+            z_nchw.dim(1)?,
+            z_nchw.dim(2)?,
+            z_nchw.dim(3)?,
+        );
+        if z_c != self.config.latent_channels as usize {
+            return Err(strassen::Error::Config(format!(
+                "VaeDecoder::decode_tiled latent channels {z_c} != configured {}",
+                self.config.latent_channels
+            )));
+        }
+
+        // Fast path: latent fits inside a single tile (still runs check_finite_rgb integrity gate).
+        if h_lat <= tile.tile_latent_size && w_lat <= tile.tile_latent_size {
+            let decoded = self.decode_nchw(ctx, z_nchw, apply_scaling_factor)?;
+            let host_f32 = ctx.to_host_f32(&decoded)?;
+            check_finite_rgb(&host_f32).map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+            return Ok(decoded);
+        }
+
+        let dtype = z_nchw.dtype();
+        let scale = self.config.decoder_spatial_scale_factor() as usize;
+        let out_c = self.config.out_channels as usize;
+        let out_h = h_lat * scale;
+        let out_w = w_lat * scale;
+        let out_f32 = self.decode_tiled_to_host_f32(ctx, z_nchw, apply_scaling_factor, tile)?;
 
         let out = match dtype {
             DType::Bf16 => ctx.from_host_f32_as_bf16(&out_f32, [n, out_c, out_h, out_w])?,
@@ -1973,11 +2177,8 @@ impl Flux2Vae {
             let z_t = s
                 .from_host_f32_as_bf16(&unpatched, [1, z_c, h_lat, w_lat])?
                 .with_layout(Layout::Nchw);
-            let dec_t = decoder.decode_tiled(s, &z_t, false, tile)?;
-            s.to_host_f32(&dec_t)
+            decoder.decode_tiled_to_host_f32(s, &z_t, false, tile)
         })?;
-
-        check_finite_rgb(&rgb_f32)?;
 
         let scale = self.config.decoder_spatial_scale_factor();
         let height = (h_lat as u32) * scale;
@@ -2231,6 +2432,12 @@ pub mod gpu {
             ))
         }
 
+        /// Configured VRAM budget of the underlying [`Engine`] (for [`VaeTileConfig::for_vram`]).
+        #[inline]
+        pub fn vram_budget_bytes(&self) -> u64 {
+            self.engine.vram_budget_bytes()
+        }
+
         /// Decode a host `f32` latent into RGB u8 pixels (`[H, W, 3]`) + telemetry using spatial
         /// overlap-tiled decoding and the [`check_finite_rgb`] integrity gate.
         pub fn decode_host_f32_tiled(
@@ -2251,18 +2458,11 @@ pub mod gpu {
                 .from_host_f32_as_bf16(&nchw_f32, [1, z_ch, h_lat, w_lat])
                 .map_err(|e| Error::Kernel(e.to_string()))?
                 .with_layout(Layout::Nchw);
-            let rgb_t = self
+            let rgb_f32 = self
                 .decoder
-                .decode_tiled(&ctx, &z, apply_scale, tile)
-                .map_err(|e| Error::Kernel(e.to_string()))?;
-            self.engine
-                .sync_compute()
+                .decode_tiled_to_host_f32(&ctx, &z, apply_scale, tile)
                 .map_err(|e| Error::Kernel(e.to_string()))?;
             let peak_vram_bytes = self.engine.mem_info().map_or(0, |(used, _)| used);
-            let rgb_f32 = ctx
-                .to_host_f32(&rgb_t)
-                .map_err(|e| Error::Kernel(e.to_string()))?;
-            check_finite_rgb(&rgb_f32)?;
             let (rgb_u8, pixel_stats) =
                 f32_chw_to_rgb_u8(&rgb_f32, width, height).map_err(map_media_err)?;
 
@@ -3008,5 +3208,26 @@ mod tests {
             tiled_err.to_string().contains("non-finite"),
             "decode_tiled must refuse NaN loudly, got: {tiled_err}"
         );
+    }
+
+    #[test]
+    fn vae_tile_config_for_vram_tiers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for &b in &[0, 8 * GIB, 12 * GIB, 16 * GIB - 1] {
+            let cfg = VaeTileConfig::for_vram(b);
+            assert_eq!(cfg, VaeTileConfig::default(), "budget={b}");
+            assert_eq!(cfg.tile_latent_size, 64);
+            assert_eq!(cfg.overlap_latents, 32);
+        }
+        for &b in &[16 * GIB, 24 * GIB, 48 * GIB, 64 * GIB - 1] {
+            let cfg = VaeTileConfig::for_vram(b);
+            assert_eq!(cfg.tile_latent_size, 128, "budget={b}");
+            assert_eq!(cfg.overlap_latents, 32, "budget={b}");
+        }
+        for &b in &[64 * GIB, 80 * GIB, 96 * GIB] {
+            let cfg = VaeTileConfig::for_vram(b);
+            assert_eq!(cfg.tile_latent_size, 256, "budget={b}");
+            assert_eq!(cfg.overlap_latents, 32, "budget={b}");
+        }
     }
 }

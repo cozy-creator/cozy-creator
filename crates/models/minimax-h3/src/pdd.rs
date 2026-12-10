@@ -987,9 +987,9 @@ pub struct PddOutputHeadBank {
     pub weight: Vec<f32>,
     /// Strict FP32 row-major `[evaluations, out_features]`.
     pub bias: Vec<f32>,
-    /// Lazily uploaded strict-FP32 GPU binding keyed by owning `Engine` (avoiding per-step host
-    /// round-trips on CUDA without duplicating weights across steps).
-    gpu_bound: Mutex<Option<(Weak<Engine>, Arc<BoundPddOutputHeadBank>)>>,
+    /// Lazily uploaded strict-FP32 GPU bindings keyed by owning `Engine` (supports multi-GPU
+    /// Ulysses ranks concurrently without thrashing, while pruning dropped engines).
+    gpu_bound: Mutex<Vec<(Weak<Engine>, Arc<BoundPddOutputHeadBank>)>>,
 }
 
 impl Clone for PddOutputHeadBank {
@@ -1001,7 +1001,7 @@ impl Clone for PddOutputHeadBank {
             in_features: self.in_features,
             weight: self.weight.clone(),
             bias: self.bias.clone(),
-            gpu_bound: Mutex::new(None),
+            gpu_bound: Mutex::new(Vec::new()),
         }
     }
 }
@@ -1061,7 +1061,7 @@ impl PddOutputHeadBank {
             in_features,
             weight,
             bias,
-            gpu_bound: Mutex::new(None),
+            gpu_bound: Mutex::new(Vec::new()),
         })
     }
 
@@ -1293,15 +1293,23 @@ impl PddOutputHeadBank {
     pub fn preupload_on_engine(&self, engine: Arc<Engine>) -> Result<Arc<BoundPddOutputHeadBank>> {
         {
             let guard = self.gpu_bound.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ref weak, ref bound)) = *guard
-                && weak.upgrade().is_some_and(|e| Arc::ptr_eq(&e, &engine))
+            if let Some((_, bound)) = guard
+                .iter()
+                .find(|(weak, _)| weak.upgrade().is_some_and(|e| Arc::ptr_eq(&e, &engine)))
             {
                 return Ok(Arc::clone(bound));
             }
         }
         let bound = Arc::new(self.bind_on_engine(Arc::clone(&engine))?);
         let mut guard = self.gpu_bound.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some((Arc::downgrade(&engine), Arc::clone(&bound)));
+        guard.retain(|(weak, _)| weak.strong_count() > 0);
+        if let Some((_, existing)) = guard
+            .iter()
+            .find(|(weak, _)| weak.upgrade().is_some_and(|e| Arc::ptr_eq(&e, &engine)))
+        {
+            return Ok(Arc::clone(existing));
+        }
+        guard.push((Arc::downgrade(&engine), Arc::clone(&bound)));
         Ok(bound)
     }
 
@@ -1344,7 +1352,7 @@ impl PddOutputHeadBank {
         if ctx.engine().is_cuda() {
             let cached = {
                 let guard = self.gpu_bound.lock().unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().and_then(|(weak, bound)| {
+                guard.iter().find_map(|(weak, bound)| {
                     weak.upgrade()
                         .filter(|e| Arc::ptr_eq(e, ctx.engine()))
                         .map(|_| Arc::clone(bound))

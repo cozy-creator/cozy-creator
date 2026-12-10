@@ -22,6 +22,8 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use strassen::graph::BlockGraphSpec;
@@ -30,8 +32,10 @@ use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, Expecte
 use strassen::scheduler::bf16_bits_to_f32;
 use strassen::v1::adapter::f16_bits_to_f32;
 use strassen::v1::ctx::StepCtx;
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{WeightLoader, WeightManifest, WeightTensor};
+use strassen::v1::engine::Engine;
+use strassen::v1::nn::Linear;
+use strassen::v1::tensor::{DType, DimVec, Tensor};
+use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::{Component, Dtype as TensorFsDtype};
 use tensorfs::store::Checkpoint;
 
@@ -447,12 +451,32 @@ pub fn size_at_area(width: u32, height: u32, target_pixels: u64) -> Result<(u32,
 // Strict-FP32 `TextConnector` (Qwen3-VL-4B Layers 12/18/24/30/35 + Token-0 Sink)
 // ============================================================================
 
+static NEXT_TEXT_CONNECTOR_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// GPU-bound strict-FP32 `TextConnector.proj` (`[out_channels, input_dim]` F32, bias-free)
+/// executing via `cuBLASLt` `CUBLAS_COMPUTE_32F` on CUDA instead of single-core CPU FP64 loops.
+#[derive(Debug)]
+pub struct BoundTextConnectorProj {
+    proj: PinnedModule<Linear>,
+    engine: Arc<Engine>,
+    group_name: String,
+    release_token: u64,
+}
+
+impl Drop for BoundTextConnectorProj {
+    fn drop(&mut self) {
+        let _ = self
+            .engine
+            .release_weight_group_if_token(&self.group_name, self.release_token);
+    }
+}
+
 /// Pruna AI's strict-FP32 `PH3ImageTextConnector`:
 /// concatenates Qwen3-VL-4B layers `(12, 18, 24, 30, 35)` (`[seq, 12800]`), standardizes via
 /// `(x - input_mean) / input_std`, projects via bias-free `proj.weight [5120, 12800]`,
 /// destandardizes via `y * output_std + output_mean`, and **replaces token `0`** with the learned
 /// `sink_embedding [5120]` row.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct TextConnector {
     pub config: TextConnectorConfig,
     pub input_mean: Vec<f32>,
@@ -462,6 +486,35 @@ pub struct TextConnector {
     pub output_mean: Vec<f32>,
     pub output_std: Vec<f32>,
     pub sink_embedding: Vec<f32>,
+    /// Lazily uploaded strict-FP32 GPU projection weight keyed by owning `Engine`.
+    gpu_proj: Mutex<Option<(Weak<Engine>, Arc<BoundTextConnectorProj>)>>,
+}
+
+impl Clone for TextConnector {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            input_mean: self.input_mean.clone(),
+            input_std: self.input_std.clone(),
+            proj_weight: self.proj_weight.clone(),
+            output_mean: self.output_mean.clone(),
+            output_std: self.output_std.clone(),
+            sink_embedding: self.sink_embedding.clone(),
+            gpu_proj: Mutex::new(None),
+        }
+    }
+}
+
+impl PartialEq for TextConnector {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+            && self.input_mean == other.input_mean
+            && self.input_std == other.input_std
+            && self.proj_weight == other.proj_weight
+            && self.output_mean == other.output_mean
+            && self.output_std == other.output_std
+            && self.sink_embedding == other.sink_embedding
+    }
 }
 
 impl TextConnector {
@@ -542,7 +595,136 @@ impl TextConnector {
             output_mean,
             output_std,
             sink_embedding,
+            gpu_proj: Mutex::new(None),
         })
+    }
+
+    /// Pre-upload strict-FP32 `proj.weight` (`[out_channels, input_dim]`, ~262 MiB) onto `engine`
+    /// as a pinned `strassen::v1::nn::Linear` (`DType::F32`, `quantizable: false`) so `p-h3-image`
+    /// conditioning runs on GPU `cuBLASLt` `CUBLAS_COMPUTE_32F` (`~0.08 ms`) instead of single-core
+    /// CPU FP64 matmul (`~1,750 ms`).
+    pub fn preupload_on_engine(&self, engine: Arc<Engine>) -> Result<Arc<BoundTextConnectorProj>> {
+        {
+            let guard = self.gpu_proj.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ref weak, ref bound)) = *guard
+                && weak.upgrade().is_some_and(|e| Arc::ptr_eq(&e, &engine))
+            {
+                return Ok(Arc::clone(bound));
+            }
+        }
+        let in_dim = self.config.input_dim();
+        let out_dim = self.config.out_channels;
+        let mut bytes = Vec::with_capacity(self.proj_weight.len() * 4);
+        for &v in &self.proj_weight {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let w_shape = DimVec::from_slice(&[out_dim, in_dim])?;
+        let mut map = BTreeMap::new();
+        map.insert("proj.weight".to_owned(), (bytes, w_shape, DType::F32));
+
+        let gid = NEXT_TEXT_CONNECTOR_GROUP_ID.fetch_add(1, Ordering::Relaxed);
+        let group_name = format!("ph3_text_connector_proj_{gid}");
+        let loader = WeightLoader::from_host_bytes_on_engine(Arc::clone(&engine), map)?;
+        let proj = loader.pinned_group(&group_name, |g| {
+            let weight = g.pp("proj").tensor_dtype("weight", [out_dim, in_dim], DType::F32)?;
+            Ok(Linear {
+                weight,
+                bias: None,
+                in_features: in_dim,
+                out_features: out_dim,
+                quantizable: false,
+                lora_target: "__ph3_text_connector_proj".to_owned(),
+            })
+        })?;
+        let release_token = engine.mark_weight_group(&group_name);
+        let bound = Arc::new(BoundTextConnectorProj {
+            proj,
+            engine: Arc::clone(&engine),
+            group_name,
+            release_token,
+        });
+        let mut guard = self.gpu_proj.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Arc::downgrade(&engine), Arc::clone(&bound)));
+        Ok(bound)
+    }
+
+    /// Forward over concatenated BF16 hidden states `[seq_len, input_dim]` (as returned directly by
+    /// `cozy-llama` multi-layer extraction), executing the `[seq_len - 1, input_dim] @ proj^T`
+    /// FP32 matmul on CUDA `cuBLASLt` when `ctx.engine().is_cuda()`, or falling back cleanly to the
+    /// exact CPU reference on CPU engines.
+    pub fn forward_concat_bf16_on_ctx(
+        &self,
+        ctx: &StepCtx,
+        hidden_states_bf16: &[u8],
+        seq_len: usize,
+    ) -> Result<Vec<f32>> {
+        if seq_len == 0 {
+            return Err(MinimaxH3Error::Geometry(
+                "TextConnector requires seq_len >= 1".into(),
+            ));
+        }
+        let in_dim = self.config.input_dim();
+        let out_dim = self.config.out_channels;
+        let expected_bytes = seq_len * in_dim * 2;
+        if hidden_states_bf16.len() != expected_bytes {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "TextConnector hidden_states_bf16 len ({}) != expected ({expected_bytes})",
+                hidden_states_bf16.len()
+            )));
+        }
+
+        let mut out = vec![0.0f32; seq_len * out_dim];
+        // Token 0 is an attention sink replaced verbatim by `sink_embedding`!
+        out[..out_dim].copy_from_slice(&self.sink_embedding);
+        if seq_len == 1 {
+            return Ok(out);
+        }
+
+        let tail_tokens = seq_len - 1;
+        let chunks = hidden_states_bf16.as_chunks::<2>().0;
+        let mut std_rows = vec![0.0f32; tail_tokens * in_dim];
+        for t in 0..tail_tokens {
+            let src = &chunks[(t + 1) * in_dim..(t + 2) * in_dim];
+            let dst = &mut std_rows[t * in_dim..(t + 1) * in_dim];
+            for c in 0..in_dim {
+                let val = bf16_bits_to_f32(u16::from_le_bytes(src[c]));
+                dst[c] = (val - self.input_mean[c]) / self.input_std[c];
+            }
+        }
+
+        if ctx.engine().is_cuda() {
+            let bound = self.preupload_on_engine(Arc::clone(ctx.engine()))?;
+            let raw_out = bound.proj.with_pinned(ctx, |lin| {
+                ctx.scope(|s| {
+                    let x_t = s.from_host_f32(&std_rows, [tail_tokens, in_dim])?;
+                    let y_t = lin.forward(s, &x_t)?;
+                    s.to_host_f32(&y_t)
+                })
+            })?;
+            for t in 0..tail_tokens {
+                let src = &raw_out[t * out_dim..(t + 1) * out_dim];
+                let dst = &mut out[(t + 1) * out_dim..(t + 2) * out_dim];
+                for o in 0..out_dim {
+                    dst[o] = src[o] * self.output_std[o] + self.output_mean[o];
+                }
+            }
+            return Ok(out);
+        }
+
+        // Exact CPU fallback.
+        for t in 0..tail_tokens {
+            let std_row = &std_rows[t * in_dim..(t + 1) * in_dim];
+            let dst = &mut out[(t + 1) * out_dim..(t + 2) * out_dim];
+            for (o, slot) in dst.iter_mut().enumerate() {
+                let w_row = &self.proj_weight[o * in_dim..(o + 1) * in_dim];
+                let mut acc = 0.0f64;
+                for (&xv, &wv) in std_row.iter().zip(w_row.iter()) {
+                    acc += f64::from(xv) * f64::from(wv);
+                }
+                *slot = (acc as f32) * self.output_std[o] + self.output_mean[o];
+            }
+        }
+        Ok(out)
     }
 
     /// Load a `TextConnector` from a checkpoint FP32 map (`input_mean`, `input_std`, `proj.weight`,
@@ -1146,6 +1328,40 @@ pub fn pack_ph3_image_latents(
     )?;
     rows.extend_from_slice(&target_patched);
     Ok((rows, cond_rows))
+}
+
+/// GPU-native `(1, 2, 2)` unpatchification of denoised `p-h3-image` target rows
+/// `[gh * gw, 96]` directly into `[1, 24, 1, latent_h, latent_w]` with zero host D2H/H2D round-trip.
+pub fn unpatchify_h3_image_rows_tensor(
+    ctx: &StepCtx,
+    rows: &Tensor,
+    latent_h: u32,
+    latent_w: u32,
+) -> Result<Tensor> {
+    let (lh, lw) = (latent_h as usize, latent_w as usize);
+    if lh == 0 || lw == 0 || !lh.is_multiple_of(2) || !lw.is_multiple_of(2) {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "unpatchify_h3_image_rows_tensor expects positive even latent dims, got ({lh}x{lw})"
+        )));
+    }
+    let gh = lh / 2;
+    let gw = lw / 2;
+    let c = crate::image_h3::H3_IMAGE_LATENT_CHANNELS;
+    let patch_dim = c * 4;
+    if rows.ndim() != 2 || rows.dim(0)? != gh * gw || rows.dim(1)? != patch_dim {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "unpatchify_h3_image_rows_tensor expected [{}, {patch_dim}], got {:?}",
+            gh * gw,
+            rows.shape()
+        )));
+    }
+    let out = rows
+        .contiguous(ctx)?
+        .view([gh, gw, c, 2, 2])?
+        .permute(&[2, 0, 3, 1, 4])?
+        .contiguous(ctx)?
+        .view([1, c, 1, lh, lw])?;
+    Ok(out)
 }
 
 /// Discard the 4 dummy stereo audio rows and unpatchify only the target-image patch rows back into

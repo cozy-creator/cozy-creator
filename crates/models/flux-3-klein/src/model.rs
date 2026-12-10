@@ -1426,6 +1426,7 @@ impl Flux3Transformer2DModel {
 /// - `Flux3AlphaSchedule` (`alpha = 16.0`), FP32 Euler stepping, `StepGraph` caching,
 ///   and shared `AutoencoderKLFlux2` (`flux_2::Flux2Vae`) encode/decode hookup.
 pub struct Flux3KleinPipeline {
+    cached_ctx: Option<StepCtx>,
     engine: Arc<Engine>,
     transformer: Flux3Transformer2DModel,
     vae: Option<Arc<Flux2Vae>>,
@@ -1447,12 +1448,14 @@ impl Flux3KleinPipeline {
         let variant_label = Flux3KleinModel::new(transformer.config.clone())
             .map(|m| m.variant_name())
             .unwrap_or_else(|_| "flux-3-klein".into());
+        let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
         Self {
+            cached_ctx: None,
             engine,
             transformer,
             vae: None,
             vae_engine: None,
-            tile_config: VaeTileConfig::default(),
+            tile_config,
             loras: LoraSet::empty_arc(),
             start_denoise_override: None,
             variant_label,
@@ -1481,6 +1484,11 @@ impl Flux3KleinPipeline {
     pub fn with_tile_config(mut self, tile_config: VaeTileConfig) -> Self {
         self.tile_config = tile_config;
         self
+    }
+
+    /// Release the cached `StepCtx` scratch slab when demoting this runner out of VRAM.
+    pub fn clear_cached_ctx(&mut self) {
+        self.cached_ctx = None;
     }
 
     /// Attach a runtime [`LoraSet`] applied during denoising.
@@ -1758,11 +1766,15 @@ impl Pipeline for Flux3KleinPipeline {
         };
 
         let effective_loras = self.build_effective_loras(req)?;
-        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?
-            .with_quant_policy(req.quant_policy.clone())
-            .with_attn_policy(req.attn_policy.clone())
-            .with_loras(effective_loras)
-            .with_cancel(cb.cancel_token());
+        let mut ctx = match self.cached_ctx.take() {
+            Some(c) => c,
+            None => StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?,
+        }
+        .with_quant_policy(req.quant_policy.clone())
+        .with_attn_policy(req.attn_policy.clone())
+        .with_loras(effective_loras)
+        .with_cancel(cb.cancel_token());
+        ctx.begin_step();
 
         // Partition StartFrame (`image`/`upscale`) vs up to 10 reference images.
         let mut start_media: Option<&ReferenceMedia> = None;
@@ -2009,6 +2021,7 @@ impl Pipeline for Flux3KleinPipeline {
             )?;
             out = out.with_image(img_tensor);
         }
+        self.cached_ctx = Some(ctx);
         Ok(out)
     }
 }

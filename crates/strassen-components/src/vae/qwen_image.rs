@@ -37,6 +37,7 @@ use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
+use crate::vae::autoencoder_kl::pad_bottom_right_zero_2d_nhwc;
 use crate::{Error, Result};
 
 /// Spatial latent downsample factor of `AutoencoderKLQwenImage21` (`16×`).
@@ -1010,6 +1011,7 @@ pub fn denormalize_latents_nchw(
 
 /// Asymmetric `(pad_l=0, pad_r=1, pad_t=0, pad_b=1)` zero padding on `[N, C, H, W]` NCHW
 /// matching Diffusers `nn.ZeroPad2d((0, 1, 0, 1))` before stride-2 `Conv2d(k=3, s=2, p=0)`.
+#[allow(dead_code)]
 fn pad_bottom_right_zero_2d(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
     let (n, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
     let dtype = x.dtype();
@@ -1313,6 +1315,103 @@ pub fn dup_up_3d_lone_frame(
     Ok(out.with_layout(Layout::Nchw))
 }
 
+fn avg_pool_2x2_nhwc(ctx: &StepCtx, x_nhwc: &Tensor) -> Result<Tensor> {
+    let (n, h, w, c) = (
+        x_nhwc.dim(0)?,
+        x_nhwc.dim(1)?,
+        x_nhwc.dim(2)?,
+        x_nhwc.dim(3)?,
+    );
+    let (oh, ow) = (h / 2, w / 2);
+    let dtype = x_nhwc.dtype();
+    ctx.scoped_out([n, oh, ow, c], dtype, |s, out| {
+        let xc = nn::contiguous(s, x_nhwc)?;
+        let rows_pair = xc.view([n * oh, 2 * w * c])?;
+        let mut row_sum = rows_pair.narrow(1, 0, w * c)?.contiguous(s)?;
+        let row_odd = rows_pair.narrow(1, w * c, w * c)?.contiguous(s)?;
+        nn::add_in_place(s, &mut row_sum, &row_odd)?;
+
+        let cols_pair = row_sum.view([n * oh * ow, 2 * c])?;
+        let mut col_sum = cols_pair.narrow(1, 0, c)?.contiguous(s)?;
+        let col_odd = cols_pair.narrow(1, c, c)?.contiguous(s)?;
+        nn::add_in_place(s, &mut col_sum, &col_odd)?;
+        nn::scale_in_place(s, &mut col_sum, 0.25)?;
+        let pooled = col_sum.view([n, oh, ow, c])?;
+        nn::copy_into(s, &pooled, out)
+    })
+    .map(|t| t.with_layout(Layout::Nhwc))
+    .map_err(Error::from)
+}
+
+/// Native `Layout::Nhwc` lone-frame `QwenImage21AvgDown3D` shortcut over `[N, H, W, in_c]` ->
+/// `[N, H / factor_s, W / factor_s, out_c]` with zero per-stage NCHW transposes.
+pub fn avg_down_3d_lone_frame_nhwc(
+    ctx: &StepCtx,
+    x_nhwc: &Tensor,
+    in_channels: usize,
+    out_channels: usize,
+    factor_t: usize,
+    factor_s: usize,
+) -> Result<Tensor> {
+    if x_nhwc.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "avg_down_3d_lone_frame_nhwc expects 4D [N, H, W, C], got {:?}",
+            x_nhwc.shape()
+        )));
+    }
+    validate_vae_dtype(x_nhwc.dtype())?;
+    let (n, h, w, c) = (
+        x_nhwc.dim(0)?,
+        x_nhwc.dim(1)?,
+        x_nhwc.dim(2)?,
+        x_nhwc.dim(3)?,
+    );
+    if c != in_channels {
+        return Err(Error::Config(format!(
+            "avg_down_3d_lone_frame_nhwc channels {c} != in_channels {in_channels}"
+        )));
+    }
+    let factor = factor_t * factor_s * factor_s;
+    if factor == 0 || out_channels == 0 || !(in_channels * factor).is_multiple_of(out_channels) {
+        return Err(Error::Config(format!(
+            "avg_down_3d_lone_frame_nhwc invalid factors: in_c={in_channels}, out_c={out_channels}, ft={factor_t}, fs={factor_s}"
+        )));
+    }
+    if !h.is_multiple_of(factor_s) || !w.is_multiple_of(factor_s) {
+        return Err(Error::Config(format!(
+            "avg_down_3d_lone_frame_nhwc spatial dims ({h}, {w}) must be divisible by factor_s ({factor_s})"
+        )));
+    }
+
+    if in_channels == out_channels && factor_t == 1 && factor_s == 1 {
+        return Ok(nn::contiguous(ctx, x_nhwc)?.with_layout(Layout::Nhwc));
+    }
+    if in_channels == out_channels && factor_t == 1 && factor_s == 2 {
+        return avg_pool_2x2_nhwc(ctx, x_nhwc);
+    }
+    if out_channels == 2 * in_channels && factor_t == 2 && factor_s == 2 {
+        let (oh, ow) = (h / 2, w / 2);
+        let dtype = x_nhwc.dtype();
+        let out = ctx.scoped_out([n, oh, ow, out_channels], dtype, |s, dst| {
+            let pool = avg_pool_2x2_nhwc(s, x_nhwc)
+                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+            let mut zeros = s.alloc_like(&pool)?;
+            nn::copy_into(s, &pool, &mut zeros)?;
+            nn::scale_in_place(s, &mut zeros, 0.0)?;
+            let z_col = zeros.view([n * oh * ow * in_channels, 1])?;
+            let p_col = pool.view([n * oh * ow * in_channels, 1])?;
+            let interleaved =
+                nn::cat(s, &[&z_col, &p_col], 1)?.view([n, oh, ow, out_channels])?;
+            nn::copy_into(s, &interleaved, dst)
+        })?;
+        return Ok(out.with_layout(Layout::Nhwc));
+    }
+
+    let x_nchw = nn::to_layout(ctx, &x_nhwc.clone().with_layout(Layout::Nhwc), Layout::Nchw)?;
+    let y_nchw = avg_down_3d_lone_frame(ctx, &x_nchw, in_channels, out_channels, factor_t, factor_s)?;
+    Ok(nn::to_layout(ctx, &y_nchw, Layout::Nhwc)?)
+}
+
 /// Exact lone-frame (`T = 1, first_chunk = true`) Diffusers `QwenImage21DupUp3D` shortcut over
 /// native NHWC `[N, H, W, in_c]` -> `[N, H * factor_s, W * factor_s, out_c]`.
 ///
@@ -1475,6 +1574,7 @@ impl QwenImage21RmsNorm {
         })
     }
 
+    #[cfg(test)]
     fn forward_nhwc(&self, ctx: &StepCtx, x_nchw: &Tensor) -> strassen::Result<Tensor> {
         let (n, c, h, w) = (x_nchw.dim(0)?, x_nchw.dim(1)?, x_nchw.dim(2)?, x_nchw.dim(3)?);
         ctx.scoped_out([n, h, w, c], x_nchw.dtype(), |s, out| {
@@ -1499,6 +1599,7 @@ impl QwenImage21RmsNorm {
         .map(|t| t.with_layout(Layout::Nhwc))
     }
 
+    #[cfg(test)]
     fn forward_nchw_silu(&self, ctx: &StepCtx, x_nchw: &Tensor) -> strassen::Result<Tensor> {
         let (n, c, h, w) = (x_nchw.dim(0)?, x_nchw.dim(1)?, x_nchw.dim(2)?, x_nchw.dim(3)?);
         ctx.scoped_out([n, c, h, w], x_nchw.dtype(), |s, out| {
@@ -1577,6 +1678,7 @@ impl LoneFrameConv {
         }
     }
 
+    #[cfg(test)]
     fn forward(&self, ctx: &StepCtx, x_nchw: &Tensor) -> strassen::Result<Tensor> {
         match self {
             Self::Conv2d(c) => c.forward(ctx, &x_nchw.clone().with_layout(Layout::Nchw)),
@@ -1668,6 +1770,7 @@ impl QwenImage21ResidualBlock {
         self.conv2.out_channels()
     }
 
+    #[cfg(test)]
     fn forward(&self, ctx: &StepCtx, x_nchw: &Tensor) -> strassen::Result<Tensor> {
         let (n, h, w) = (x_nchw.dim(0)?, x_nchw.dim(2)?, x_nchw.dim(3)?);
         let out_c = self.out_channels();
@@ -1816,6 +1919,7 @@ impl QwenImage21AttentionBlock {
         })
     }
 
+    #[cfg(test)]
     fn forward(&self, ctx: &StepCtx, x_nchw: &Tensor) -> strassen::Result<Tensor> {
         let (n, c, h, w) = (x_nchw.dim(0)?, x_nchw.dim(1)?, x_nchw.dim(2)?, x_nchw.dim(3)?);
         let seq = h * w;
@@ -1907,6 +2011,7 @@ impl QwenImage21MidBlock {
         Ok(Self { res0, attn, res1 })
     }
 
+    #[cfg(test)]
     fn forward(&self, ctx: &StepCtx, x_nchw: &Tensor) -> strassen::Result<Tensor> {
         let (n, c, h, w) = (x_nchw.dim(0)?, x_nchw.dim(1)?, x_nchw.dim(2)?, x_nchw.dim(3)?);
         ctx.scoped_out([n, c, h, w], x_nchw.dtype(), |s, out| {
@@ -1968,14 +2073,14 @@ impl QwenImage21Downsampler {
         })
     }
 
-    fn forward(&self, ctx: &StepCtx, x_nchw: &Tensor) -> strassen::Result<Tensor> {
-        let (n, c, h, w) = (x_nchw.dim(0)?, x_nchw.dim(1)?, x_nchw.dim(2)?, x_nchw.dim(3)?);
-        ctx.scoped_out([n, c, h / 2, w / 2], x_nchw.dtype(), |s, out| {
-            let padded = pad_bottom_right_zero_2d(s, x_nchw)?;
+    fn forward_nhwc(&self, ctx: &StepCtx, x_nhwc: &Tensor) -> strassen::Result<Tensor> {
+        let (n, h, w, c) = (x_nhwc.dim(0)?, x_nhwc.dim(1)?, x_nhwc.dim(2)?, x_nhwc.dim(3)?);
+        ctx.scoped_out([n, h / 2, w / 2, c], x_nhwc.dtype(), |s, out| {
+            let padded = pad_bottom_right_zero_2d_nhwc(s, x_nhwc)?;
             let down = self.conv.forward(s, &padded)?;
             nn::copy_into(s, &down, out)
         })
-        .map(|t| t.with_layout(Layout::Nchw))
+        .map(|t| t.with_layout(Layout::Nhwc))
     }
 }
 
@@ -2547,14 +2652,30 @@ impl QwenImage21Vae {
     ) -> Result<Tensor> {
         let n = pixels_nchw.dim(0)?;
         let dtype = pixels_nchw.dtype();
-        let mut h = enc.conv_in.forward(ctx, pixels_nchw)?;
+        let (in_h, in_w) = (pixels_nchw.dim(2)?, pixels_nchw.dim(3)?);
+        let first_c = enc.conv_in.out_channels();
+
+        // Execute the entire encoder natively in `Layout::Nhwc` (converting once at pixel entry
+        // and once on final posterior moments) so cuDNN 9 NHWC Tensor Core convolutions run with
+        // zero per-conv layout transposes (matching `decode_nchw`!).
+        let mut h = ctx
+            .scoped_out([n, in_h, in_w, first_c], dtype, |s, dst| {
+                let pixels_nhwc = nn::to_layout(
+                    s,
+                    &pixels_nchw.clone().with_layout(Layout::Nchw),
+                    Layout::Nhwc,
+                )?;
+                let cin = enc.conv_in.forward_nhwc(s, &pixels_nhwc)?;
+                nn::copy_into(s, &cin, dst)
+            })?
+            .with_layout(Layout::Nhwc);
 
         for stage in &enc.down_blocks {
-            let (cur_h, cur_w) = (h.dim(2)?, h.dim(3)?);
+            let (cur_h, cur_w) = (h.dim(1)?, h.dim(2)?);
             let out_c = stage
                 .resnets
                 .last()
-                .map_or_else(|| h.dim(1).unwrap_or(0), QwenImage21ResidualBlock::out_channels);
+                .map_or_else(|| h.dim(3).unwrap_or(0), QwenImage21ResidualBlock::out_channels);
             let (next_h, next_w) = if stage.downsampler.is_some() {
                 (cur_h / 2, cur_w / 2)
             } else {
@@ -2562,16 +2683,16 @@ impl QwenImage21Vae {
             };
 
             h = ctx
-                .scoped_out([n, out_c, next_h, next_w], dtype, |s, dst| {
+                .scoped_out([n, next_h, next_w, out_c], dtype, |s, dst| {
                     let mut cur = h.clone();
                     for res in &stage.resnets {
-                        cur = res.forward(s, &cur)?;
+                        cur = res.forward_nhwc(s, &cur)?;
                     }
                     if let Some(ref ds) = stage.downsampler {
-                        cur = ds.forward(s, &cur)?;
+                        cur = ds.forward_nhwc(s, &cur)?;
                     }
                     if let Some(ref avg) = stage.avg_shortcut {
-                        let skip = avg_down_3d_lone_frame(
+                        let skip = avg_down_3d_lone_frame_nhwc(
                             s,
                             &h,
                             avg.in_channels,
@@ -2579,22 +2700,23 @@ impl QwenImage21Vae {
                             avg.factor_t,
                             avg.factor_s,
                         )
-                        ?;
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
                         nn::add_in_place(s, &mut cur, &skip)?;
                     }
                     nn::copy_into(s, &cur, dst)
                 })?
-                .with_layout(Layout::Nchw);
+                .with_layout(Layout::Nhwc);
         }
 
-        let (lat_h, lat_w) = (h.dim(2)?, h.dim(3)?);
+        let (lat_h, lat_w) = (h.dim(1)?, h.dim(2)?);
         let two_z = enc.quant_conv.out_channels();
         let moments = ctx.scoped_out([n, two_z, lat_h, lat_w], dtype, |s, dst| {
-            let mid = enc.mid_block.forward(s, &h)?;
-            let normed = enc.norm_out.forward_nchw_silu(s, &mid)?;
-            let raw = enc.conv_out.forward(s, &normed)?;
-            let q = enc.quant_conv.forward(s, &raw)?;
-            nn::copy_into(s, &q, dst)
+            let mid = enc.mid_block.forward_nhwc(s, &h)?;
+            let normed = enc.norm_out.forward_nhwc_silu(s, &mid)?;
+            let raw = enc.conv_out.forward_nhwc(s, &normed)?;
+            let q_nhwc = enc.quant_conv.forward_nhwc(s, &raw)?;
+            let q_nchw = nn::to_layout(s, &q_nhwc, Layout::Nchw)?;
+            nn::copy_into(s, &q_nchw, dst)
         })?;
         Ok(moments.with_layout(Layout::Nchw))
     }

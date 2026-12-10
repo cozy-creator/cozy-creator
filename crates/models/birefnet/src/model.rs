@@ -249,6 +249,12 @@ impl BiRefNet {
     ) -> Result<BackgroundRemovalOutput> {
         remove_background(self, ctx, image)
     }
+
+    /// Predict only the resized [`AlphaMatte`] for `image` without eagerly computing both
+    /// `rgba_cutout` and `white_composite`.
+    pub fn predict_alpha(&self, ctx: &StepCtx, image: &RgbImage) -> Result<AlphaMatte> {
+        predict_alpha(self, ctx, image)
+    }
 }
 
 // ============================================================================
@@ -441,13 +447,12 @@ pub fn composite_on_white(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbIma
         .map_err(media_err)
 }
 
-/// End-to-end background removal pipeline parameterized by an alpha-prediction callback
-/// (`nchw [1, 3, S, S]` -> `alpha [S * S]` in `[0, 1]`).
-pub fn remove_background_with_fn(
+/// Predict only the resized [`AlphaMatte`] for `image` via `run_alpha`.
+pub fn predict_alpha_with_fn(
     image: &RgbImage,
     cfg: &BiRefNetConfig,
     run_alpha: impl FnOnce(&[f32], usize) -> Result<Vec<f32>>,
-) -> Result<BackgroundRemovalOutput> {
+) -> Result<AlphaMatte> {
     cfg.validate()?;
     if cfg.in_channels != 3 {
         return Err(Error::Config(format!(
@@ -469,7 +474,29 @@ pub fn remove_background_with_fn(
         )));
     }
     let resized_alpha = resize_bilinear_plane(&raw_alpha, s, s, image.width, image.height)?;
-    let alpha = AlphaMatte::from_f32(image.width, image.height, resized_alpha)?;
+    AlphaMatte::from_f32(image.width, image.height, resized_alpha)
+}
+
+/// Predict only the resized [`AlphaMatte`] running [`BiRefNet`] on `ctx` (skipping redundant
+/// `rgba_cutout` + `white_composite` materialization when the caller only needs one output mode).
+pub fn predict_alpha(model: &BiRefNet, ctx: &StepCtx, image: &RgbImage) -> Result<AlphaMatte> {
+    predict_alpha_with_fn(image, &model.config, |nchw, s| {
+        ctx.scope(|sc| {
+            let input = sc.from_host_f32_as_bf16(nchw, [1, 3, s, s])?;
+            let alpha_t = model.forward_alpha(sc, &input)?;
+            sc.to_host_f32(&alpha_t)
+        })
+    })
+}
+
+/// End-to-end background removal pipeline parameterized by an alpha-prediction callback
+/// (`nchw [1, 3, S, S]` -> `alpha [S * S]` in `[0, 1]`).
+pub fn remove_background_with_fn(
+    image: &RgbImage,
+    cfg: &BiRefNetConfig,
+    run_alpha: impl FnOnce(&[f32], usize) -> Result<Vec<f32>>,
+) -> Result<BackgroundRemovalOutput> {
+    let alpha = predict_alpha_with_fn(image, cfg, run_alpha)?;
     let rgba_cutout = composite_rgba_cutout(image, &alpha)?;
     let white_composite = composite_on_white(image, &alpha)?;
     Ok(BackgroundRemovalOutput {

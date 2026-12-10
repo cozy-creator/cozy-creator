@@ -373,9 +373,7 @@ pub fn decode_flux2_latent_with_check_finite_rgb(
         &unpacked,
         [1, vae_decoder.config.latent_channels as usize, h_lat, w_lat],
     )?;
-    let decoded = vae_decoder.decode_tiled(ctx, &z, false, tile)?;
-    let rgb_chw_f32 = ctx.to_host_f32(&decoded)?;
-    check_finite_rgb(&rgb_chw_f32).map_err(|e| Error::Kernel(e.to_string()))?;
+    let rgb_chw_f32 = vae_decoder.decode_tiled_to_host_f32(ctx, &z, false, tile)?;
     let (rgb_u8, _stats) = f32_chw_to_rgb_u8(&rgb_chw_f32, width, height)
         .map_err(|e| Error::Kernel(e.to_string()))?;
     encode_png_rgb(&rgb_u8, width, height).map_err(|e| Error::Kernel(e.to_string()))
@@ -616,7 +614,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                     &latent_f32,
                     params.width,
                     params.height,
-                    VaeTileConfig::default(),
+                    VaeTileConfig::for_vram(vae_decoder.vram_budget_bytes()),
                 )
                 .map_err(|e| Error::Config(format!("FLUX.2 VAE decode: {e}")))?;
             *peak = (*peak).max(vrep.peak_vram_bytes);

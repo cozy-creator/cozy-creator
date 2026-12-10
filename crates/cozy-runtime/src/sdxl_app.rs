@@ -33,7 +33,9 @@ use sdxl::scheduler::{
 use sdxl::scheduler::{SdxlSchedulerConfig, build_sdxl_schedule};
 #[cfg(feature = "cuda")]
 use sdxl::vae::VaeConfig;
-use sdxl::vae::{VaeDecoder, VaeEncoder, VaeTileConfig, check_finite_rgb};
+use sdxl::vae::{VaeDecoder, VaeEncoder, VaeTileConfig};
+#[cfg(test)]
+use sdxl::vae::check_finite_rgb;
 #[cfg(feature = "cuda")]
 use sdxl::SDXL_DEFAULT_TEXT_TOKENS;
 use sdxl::SDXL_LATENT_SCALE;
@@ -573,9 +575,7 @@ pub fn decode_sdxl_latent_tiled_to_png(
     let h_lat = (height / SDXL_LATENT_SCALE) as usize;
     let w_lat = (width / SDXL_LATENT_SCALE) as usize;
     let z = upload_nchw_for_vae(ctx, latent_f32, [1, 4, h_lat, w_lat])?;
-    let decoded = vae_decoder.decode_tiled(ctx, &z, true, tile)?;
-    let rgb_chw_f32 = ctx.to_host_f32(&decoded)?;
-    check_finite_rgb(&rgb_chw_f32).map_err(|e| Error::Kernel(e.to_string()))?;
+    let rgb_chw_f32 = vae_decoder.decode_tiled_to_host_f32(ctx, &z, true, tile)?;
     let (rgb_u8, _stats) = f32_chw_to_rgb_u8(&rgb_chw_f32, width, height)
         .map_err(|e| Error::Kernel(e.to_string()))?;
     encode_png_rgb(&rgb_u8, width, height).map_err(|e| Error::Kernel(e.to_string()))
@@ -667,6 +667,7 @@ pub(crate) struct WarmSdxlRunner {
     vae_encoder: Option<VaeEncoder>,
     vae_decoder_primed: bool,
     vae_encoder_primed_hw: Option<(u32, u32)>,
+    vae_ctx: Option<StepCtx>,
     step_cache: Option<WarmSdxlStepCache>,
 }
 
@@ -676,6 +677,7 @@ impl WarmSdxlRunner {
     /// on `Map(Level::Ram)`.
     pub(crate) fn release_gpu_ephemera(&mut self) {
         self.step_cache = None;
+        self.vae_ctx = None;
         self.engine.release_ephemeral_buffers();
     }
 }
@@ -1038,6 +1040,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     vae_encoder: None,
                     vae_decoder_primed: false,
                     vae_encoder_primed_hw: None,
+                    vae_ctx: None,
                     step_cache: None,
                 }
             }
@@ -1175,21 +1178,29 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 return Ok((Vec::new(), true, peak_vram_bytes));
             }
 
-            // Phase 5: Tiled VAE decode on resident `VaeDecoder` + `check_finite_rgb`.
-            let dec_ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
+            // Phase 5: Tiled VAE decode on resident `VaeDecoder` + `check_finite_rgb` (reusing persistent `vae_ctx`).
+            if warm.vae_ctx.is_none() {
+                warm.vae_ctx = Some(StepCtx::with_engine(
+                    Arc::clone(&warm.engine),
+                    64 * 1024 * 1024,
+                )?);
+            }
+            let dec_ctx = warm.vae_ctx.as_ref().expect("SDXL vae_ctx initialized above");
+            let tile_cfg = VaeTileConfig::for_vram(warm.engine.vram_budget_bytes());
             let mut images = Vec::with_capacity(denoised_latents.len());
             for (img_idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
                 if cancel_flag.load(Ordering::Acquire) {
                     return Ok((Vec::new(), true, peak_vram_bytes));
                 }
+                dec_ctx.begin_step();
                 let decode_t0 = Instant::now();
                 let png_bytes = decode_sdxl_latent_tiled_to_png(
                     &warm.vae_decoder,
-                    &dec_ctx,
+                    dec_ctx,
                     &latent_f32,
                     params.width,
                     params.height,
-                    VaeTileConfig::default(),
+                    tile_cfg,
                 )?;
                 if !warm.vae_decoder_primed {
                     warm.vae_decoder_primed = true;
@@ -1398,7 +1409,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             &latent_f32,
             params.width,
             params.height,
-            VaeTileConfig::default(),
+            VaeTileConfig::for_vram(engine.vram_budget_bytes()),
         )?;
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);

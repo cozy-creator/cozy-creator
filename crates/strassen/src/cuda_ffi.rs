@@ -2933,6 +2933,48 @@ impl CublasLt {
             CublasDataType::F32,
             true,
             alpha,
+            0.0,
+            x,
+            k,
+            w,
+            k,
+            y,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
+    /// Row-major BF16 accumulating linear projection `Y[M, N] += alpha * (X[M, K] @ W[N, K]^T)`
+    /// (`beta = 1.0`) using FP32 accumulation. Eliminates intermediate `[M, N]` scratch buffers for
+    /// runtime LoRA deltas (`out += scale * (x @ A^T) @ B^T`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16_accum(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major_ex(
+            CublasDataType::Bf16,
+            CublasDataType::Bf16,
+            CublasDataType::Bf16,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            true,
+            alpha,
+            1.0,
             x,
             k,
             w,
@@ -2974,6 +3016,7 @@ impl CublasLt {
             CublasDataType::F32,
             false,
             1.0,
+            0.0,
             x,
             k,
             b,
@@ -3020,6 +3063,7 @@ impl CublasLt {
             scale_type,
             true,
             1.0,
+            0.0,
             x,
             x_stride,
             w,
@@ -3046,6 +3090,7 @@ impl CublasLt {
         scale_type: CublasDataType,
         trans_w: bool,
         alpha: f32,
+        beta: f32,
         x: CuDevicePtr,
         x_stride: usize,
         w: CuDevicePtr,
@@ -3079,7 +3124,7 @@ impl CublasLt {
             std::ptr::null_mut()
         };
         let alpha_f32: f32 = alpha;
-        let beta_f32: f32 = 0.0;
+        let beta_f32: f32 = beta;
         let alpha_i32: i32 = 1;
         let beta_i32: i32 = 0;
         let (alpha_ptr, beta_ptr): (*const c_void, *const c_void) = match compute_type {

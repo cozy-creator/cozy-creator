@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::Path;
 
 use flate2::Compression;
+use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
 
@@ -1303,16 +1304,248 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320_u32;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 fn crc32_chunk(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffff_u32;
-    for &b in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320_u32 & mask);
-        }
+    for &b in chunk_type.iter() {
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    for &b in data.iter() {
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+#[inline]
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a = i32::from(a);
+    let b = i32::from(b);
+    let c = i32::from(c);
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// Pure-Rust fast-path decoder for standard 8-bit non-interlaced PNG images (color types
+/// 0=Gray, 2=RGB, 4=GrayAlpha, 6=RGBA; all 5 PNG scanline filters) returning `(width, height,
+/// pixels)` in either 3-channel RGB8 (`want_alpha == false`) or 4-channel RGBA8
+/// (`want_alpha == true`). Returns `None` for exotic/unsupported PNGs (e.g., palette/16-bit/
+/// interlaced/tRNS) so callers fall back cleanly to `ffmpeg`.
+pub fn try_decode_png(bytes: &[u8], want_alpha: bool) -> Option<(u32, u32, Vec<u8>)> {
+    use std::io::Read;
+
+    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 33 || bytes[0..8] != PNG_SIG {
+        return None;
+    }
+
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut color_type = 0u8;
+    let mut saw_ihdr = false;
+    let mut idat = Vec::new();
+
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        let crc_end = data_end.checked_add(4)?;
+        if crc_end > bytes.len() {
+            return None;
+        }
+        let chunk_data = &bytes[data_start..data_end];
+        match ctype {
+            b"IHDR" => {
+                if len != 13 || saw_ihdr {
+                    return None;
+                }
+                width = u32::from_be_bytes(chunk_data[0..4].try_into().ok()?);
+                height = u32::from_be_bytes(chunk_data[4..8].try_into().ok()?);
+                let bit_depth = chunk_data[8];
+                color_type = chunk_data[9];
+                let compression = chunk_data[10];
+                let filter_method = chunk_data[11];
+                let interlace = chunk_data[12];
+                if width == 0
+                    || height == 0
+                    || bit_depth != 8
+                    || compression != 0
+                    || filter_method != 0
+                    || interlace != 0
+                    || !matches!(color_type, 0 | 2 | 4 | 6)
+                {
+                    return None;
+                }
+                saw_ihdr = true;
+            }
+            b"tRNS" => {
+                // Fall back to ffmpeg for transparency-keyed RGB/Gray PNGs.
+                return None;
+            }
+            b"IDAT" => {
+                idat.extend_from_slice(chunk_data);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = crc_end;
+    }
+
+    if !saw_ihdr || idat.is_empty() {
+        return None;
+    }
+
+    let bpp: usize = match color_type {
+        0 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    };
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.checked_mul(bpp)?;
+    let expected_raw = h.checked_mul(row_bytes.checked_add(1)?)?;
+    // Cap decoded raw allocation to 512 MiB to avoid malformed-header OOMs.
+    if expected_raw > 512 * 1024 * 1024 {
+        return None;
+    }
+
+    let mut raw = Vec::with_capacity(expected_raw);
+    let mut decoder = ZlibDecoder::new(idat.as_slice()).take((expected_raw + 1) as u64);
+    decoder.read_to_end(&mut raw).ok()?;
+    if raw.len() != expected_raw {
+        return None;
+    }
+
+    let out_ch = if want_alpha { 4 } else { 3 };
+    let mut out = vec![0u8; w.checked_mul(h)?.checked_mul(out_ch)?];
+    let mut prev = vec![0u8; row_bytes];
+    let mut cur = vec![0u8; row_bytes];
+
+    for y in 0..h {
+        let row_in = &raw[y * (row_bytes + 1)..(y + 1) * (row_bytes + 1)];
+        let filter = row_in[0];
+        let src = &row_in[1..];
+        match filter {
+            0 => cur.copy_from_slice(src),
+            1 => {
+                for i in 0..row_bytes {
+                    let left = if i >= bpp { cur[i - bpp] } else { 0 };
+                    cur[i] = src[i].wrapping_add(left);
+                }
+            }
+            2 => {
+                for i in 0..row_bytes {
+                    cur[i] = src[i].wrapping_add(prev[i]);
+                }
+            }
+            3 => {
+                for i in 0..row_bytes {
+                    let left = if i >= bpp { u16::from(cur[i - bpp]) } else { 0 };
+                    let up = u16::from(prev[i]);
+                    cur[i] = src[i].wrapping_add(((left + up) >> 1) as u8);
+                }
+            }
+            4 => {
+                for i in 0..row_bytes {
+                    let left = if i >= bpp { cur[i - bpp] } else { 0 };
+                    let up = prev[i];
+                    let up_left = if i >= bpp { prev[i - bpp] } else { 0 };
+                    cur[i] = src[i].wrapping_add(paeth_predictor(left, up, up_left));
+                }
+            }
+            _ => return None,
+        }
+
+        let dst_row = &mut out[y * w * out_ch..(y + 1) * w * out_ch];
+        match (color_type, want_alpha) {
+            (2, false) | (6, true) => dst_row.copy_from_slice(&cur),
+            (2, true) => {
+                for x in 0..w {
+                    dst_row[x * 4] = cur[x * 3];
+                    dst_row[x * 4 + 1] = cur[x * 3 + 1];
+                    dst_row[x * 4 + 2] = cur[x * 3 + 2];
+                    dst_row[x * 4 + 3] = 255;
+                }
+            }
+            (6, false) => {
+                for x in 0..w {
+                    dst_row[x * 3] = cur[x * 4];
+                    dst_row[x * 3 + 1] = cur[x * 4 + 1];
+                    dst_row[x * 3 + 2] = cur[x * 4 + 2];
+                }
+            }
+            (0, false) => {
+                for x in 0..w {
+                    let g = cur[x];
+                    dst_row[x * 3] = g;
+                    dst_row[x * 3 + 1] = g;
+                    dst_row[x * 3 + 2] = g;
+                }
+            }
+            (0, true) => {
+                for x in 0..w {
+                    let g = cur[x];
+                    dst_row[x * 4] = g;
+                    dst_row[x * 4 + 1] = g;
+                    dst_row[x * 4 + 2] = g;
+                    dst_row[x * 4 + 3] = 255;
+                }
+            }
+            (4, false) => {
+                for x in 0..w {
+                    let g = cur[x * 2];
+                    dst_row[x * 3] = g;
+                    dst_row[x * 3 + 1] = g;
+                    dst_row[x * 3 + 2] = g;
+                }
+            }
+            (4, true) => {
+                for x in 0..w {
+                    let g = cur[x * 2];
+                    let a = cur[x * 2 + 1];
+                    dst_row[x * 4] = g;
+                    dst_row[x * 4 + 1] = g;
+                    dst_row[x * 4 + 2] = g;
+                    dst_row[x * 4 + 3] = a;
+                }
+            }
+            _ => return None,
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+
+    Some((width, height, out))
 }
 
 /// Pure-Rust decoder for binary PAM (`P7`, `MAXVAL 255`) images with exact depth and length checks.
@@ -1454,6 +1687,9 @@ pub fn decode_image_file_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     crate::mux::validate_local_path_no_nul(path)?;
     crate::mux::reject_if_symlink(path)?;
     if let Ok(raw) = std::fs::read(path) {
+        if let Some(png) = try_decode_png(&raw, false) {
+            return Ok(png);
+        }
         if let Some(ppm) = try_decode_ppm_p6(&raw) {
             return Ok(ppm);
         }
@@ -1479,6 +1715,9 @@ pub fn decode_image_file_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     crate::mux::validate_local_path_no_nul(path)?;
     crate::mux::reject_if_symlink(path)?;
     if let Ok(raw) = std::fs::read(path) {
+        if let Some(png) = try_decode_png(&raw, true) {
+            return Ok(png);
+        }
         if raw.len() >= 12
             && &raw[0..4] == b"RIFF"
             && &raw[8..12] == b"WEBP"

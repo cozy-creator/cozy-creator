@@ -5,9 +5,10 @@
 //!
 //! Strictly `#![forbid(unsafe_code)]`, using only `strassen::v1::*` primitives.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::cat;
+use strassen::v1::nn::{cat, copy_into, gate_residual_in_place, scale_in_place};
 use strassen::v1::tensor::{DType, Tensor};
 pub use strassen_components::fixture::{
     DeterministicNormalRng, f16_bits_to_f32, f32_to_f16_bits,
@@ -181,12 +182,62 @@ pub fn blend_tensors(
     let a_tail = a.narrow(axis as isize, a_len - extent, extent)?;
     let b_head = b.narrow(axis as isize, 0, extent)?;
 
-    let a_vals = ctx.to_host_f32(&a_tail.contiguous(ctx)?)?;
-    let b_vals = ctx.to_host_f32(&b_head.contiguous(ctx)?)?;
-
     let outer: usize = a.shape()[..axis].iter().copied().product();
     let inner: usize = a.shape()[axis + 1..].iter().copied().product();
     let (wa, wb) = linear_blend_weights(extent);
+    let mut blend_shape = a.shape().to_vec();
+    blend_shape[axis] = extent;
+
+    // GPU-native BF16 linear ramp blend via `gate_residual_in_place` (zero GPU<->CPU syncs!).
+    if ctx.engine().is_cuda() && a.dtype() == DType::Bf16 && b.dtype() == DType::Bf16 {
+        let blended_t = ctx.scoped_out(blend_shape.as_slice(), DType::Bf16, |s, out| {
+            let wa_t = s.from_host_f32_as_bf16(&wa, [extent])?;
+            let wb_t = s.from_host_f32_as_bf16(&wb, [extent])?;
+            if inner == 1 {
+                let a_2d = a_tail.contiguous(s)?.view([outer, extent])?;
+                let b_2d = b_head.contiguous(s)?.view([outer, extent])?;
+                let mut acc = s.alloc([outer, extent], DType::Bf16)?;
+                copy_into(s, &a_2d, &mut acc)?;
+                scale_in_place(s, &mut acc, 0.0)?;
+                gate_residual_in_place(s, &mut acc, &a_2d, Some(&wa_t))?;
+                gate_residual_in_place(s, &mut acc, &b_2d, Some(&wb_t))?;
+                let reshaped = acc.view(blend_shape.as_slice())?;
+                copy_into(s, &reshaped, out)
+            } else {
+                let a_2d = a_tail
+                    .contiguous(s)?
+                    .view([outer, extent, inner])?
+                    .permute(&[0, 2, 1])?
+                    .contiguous(s)?
+                    .view([outer * inner, extent])?;
+                let b_2d = b_head
+                    .contiguous(s)?
+                    .view([outer, extent, inner])?
+                    .permute(&[0, 2, 1])?
+                    .contiguous(s)?
+                    .view([outer * inner, extent])?;
+                let mut acc = s.alloc([outer * inner, extent], DType::Bf16)?;
+                copy_into(s, &a_2d, &mut acc)?;
+                scale_in_place(s, &mut acc, 0.0)?;
+                gate_residual_in_place(s, &mut acc, &a_2d, Some(&wa_t))?;
+                gate_residual_in_place(s, &mut acc, &b_2d, Some(&wb_t))?;
+                let restored = acc
+                    .view([outer, inner, extent])?
+                    .permute(&[0, 2, 1])?
+                    .contiguous(s)?
+                    .view(blend_shape.as_slice())?;
+                copy_into(s, &restored, out)
+            }
+        })?;
+        if extent == b_len {
+            return Ok(blended_t);
+        }
+        let b_rest = b.narrow(axis as isize, extent, b_len - extent)?;
+        return Ok(cat(ctx, &[&blended_t, &b_rest], axis as isize)?);
+    }
+
+    let a_vals = ctx.to_host_f32(&a_tail.contiguous(ctx)?)?;
+    let b_vals = ctx.to_host_f32(&b_head.contiguous(ctx)?)?;
 
     let mut blended = vec![0.0f32; outer * extent * inner];
     for o in 0..outer {
@@ -201,8 +252,6 @@ pub fn blend_tensors(
         }
     }
 
-    let mut blend_shape = a.shape().to_vec();
-    blend_shape[axis] = extent;
     let blended_t = upload_tensor_matching_dtype(ctx, &blended, &blend_shape, b.dtype())?;
     if extent == b_len {
         return Ok(blended_t);
@@ -542,20 +591,29 @@ pub fn denormalize_ncthw_to_rgb8_frames(
         )));
     }
     let mut out = vec![0u8; expected];
-    let hw = height * width;
-    for t in 0..frames {
-        for y in 0..height {
-            for x in 0..width {
-                let src_spatial = t * hw + y * width + x;
-                let dst = ((t * height + y) * width + x) * 3;
-                for c in 0..3 {
-                    let unnorm = (ncthw[c * thw + src_spatial] * PIXEL_STD[c] + PIXEL_MEAN[c])
-                        .clamp(0.0, 1.0);
-                    out[dst + c] = (unnorm * 255.0).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
+    if expected == 0 {
+        return Ok(out);
     }
+    let hw = height * width;
+    let frame_rgb_bytes = hw * 3;
+    let r_plane = &ncthw[0..thw];
+    let g_plane = &ncthw[thw..2 * thw];
+    let b_plane = &ncthw[2 * thw..3 * thw];
+    out.par_chunks_mut(frame_rgb_bytes)
+        .enumerate()
+        .for_each(|(t, frame_out)| {
+            let t_off = t * hw;
+            for p in 0..hw {
+                let idx = t_off + p;
+                let dst = p * 3;
+                let r = (r_plane[idx] * PIXEL_STD[0] + PIXEL_MEAN[0]).clamp(0.0, 1.0);
+                let g = (g_plane[idx] * PIXEL_STD[1] + PIXEL_MEAN[1]).clamp(0.0, 1.0);
+                let b = (b_plane[idx] * PIXEL_STD[2] + PIXEL_MEAN[2]).clamp(0.0, 1.0);
+                frame_out[dst] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                frame_out[dst + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                frame_out[dst + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        });
     Ok(out)
 }
 

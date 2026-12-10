@@ -442,6 +442,7 @@ pub(crate) struct WarmFlux3KleinRunner {
 #[cfg(feature = "cuda")]
 impl WarmFlux3KleinRunner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.pipeline.clear_cached_ctx();
         self.engine.release_ephemeral_buffers();
     }
 }

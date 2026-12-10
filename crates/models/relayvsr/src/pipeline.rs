@@ -11,6 +11,7 @@
 //! - Crops 4× output back to source extent, scales (`area` downscale or `bicubic` upscale) to
 //!   `fitted`, and centers onto the target `canvas` (`1080p` / `1440p` / `2160p`).
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn;
@@ -267,12 +268,145 @@ pub fn bilinear_upsample_2d(
     let planes = b
         .checked_mul(c)
         .ok_or_else(|| Error::Config("bilinear_upsample_2d plane count overflow".into()))?;
-    let out_vals = strassen_media::resize::bilinear_interpolate_planes_f32(
-        &vals, planes, in_h, in_w, out_h, out_w, false,
-    )
-    .map_err(|e| Error::Config(e.to_string()))?;
+    let out_vals = bilinear_interpolate_planes_f32_par(&vals, planes, in_h, in_w, out_h, out_w);
     Ok(upload_f32_in_dtype(ctx, &out_vals, &[b, c, out_h, out_w], x.dtype())?
         .with_layout(Layout::Nchw))
+}
+
+#[inline]
+fn bicubic_keys_weight_f32(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 1.0 {
+        ((1.25 * ax - 2.25) * ax) * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.75 * ax + 3.75) * ax - 6.0) * ax + 3.0
+    } else {
+        0.0
+    }
+}
+
+/// Rayon-parallelized separable f32 bilinear interpolation (`align_corners = false`).
+fn bilinear_interpolate_planes_f32_par(
+    src: &[f32],
+    planes: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Vec<f32> {
+    let x_taps: Vec<(usize, usize, f32, f32)> = (0..out_w)
+        .map(|ox| {
+            let sx = (((ox as f32) + 0.5) * (in_w as f32) / (out_w as f32) - 0.5)
+                .clamp(0.0, (in_w - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(in_w - 1);
+            let dx = sx - (x0 as f32);
+            (x0, x1, 1.0 - dx, dx)
+        })
+        .collect();
+    let y_taps: Vec<(usize, usize, f32, f32)> = (0..out_h)
+        .map(|oy| {
+            let sy = (((oy as f32) + 0.5) * (in_h as f32) / (out_h as f32) - 0.5)
+                .clamp(0.0, (in_h - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(in_h - 1);
+            let dy = sy - (y0 as f32);
+            (y0, y1, 1.0 - dy, dy)
+        })
+        .collect();
+    let in_plane = in_h * in_w;
+    let out_plane = out_h * out_w;
+    let mut out = vec![0.0f32; planes * out_plane];
+    out.par_chunks_mut(out_w)
+        .enumerate()
+        .for_each(|(global_row, dst_row)| {
+            let p = global_row / out_h;
+            let oy = global_row % out_h;
+            let (y0, y1, wy0, wy1) = y_taps[oy];
+            let r0 = &src[p * in_plane + y0 * in_w..p * in_plane + (y0 + 1) * in_w];
+            let r1 = &src[p * in_plane + y1 * in_w..p * in_plane + (y1 + 1) * in_w];
+            for (ox, slot) in dst_row.iter_mut().enumerate() {
+                let (x0, x1, wx0, wx1) = x_taps[ox];
+                let top = r0[x0] * wx0 + r0[x1] * wx1;
+                let bot = r1[x0] * wx0 + r1[x1] * wx1;
+                *slot = top * wy0 + bot * wy1;
+            }
+        });
+    out
+}
+
+/// Rayon-parallelized separable f32 bicubic resize (`align_corners = false`, Keys `a = -0.75`,
+/// matching PyTorch `F.interpolate(..., mode="bicubic", align_corners=False)`).
+fn resize_bicubic_chw_f32_par(
+    src: &[f32],
+    channels: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Vec<f32> {
+    let build_taps = |in_len: usize, out_len: usize| -> Vec<([usize; 4], [f32; 4])> {
+        let max_i = (in_len - 1) as isize;
+        (0..out_len)
+            .map(|o| {
+                let s = ((o as f32) + 0.5) * (in_len as f32) / (out_len as f32) - 0.5;
+                let base = s.floor() as isize;
+                let t = s - (base as f32);
+                let idx = [
+                    (base - 1).clamp(0, max_i) as usize,
+                    base.clamp(0, max_i) as usize,
+                    (base + 1).clamp(0, max_i) as usize,
+                    (base + 2).clamp(0, max_i) as usize,
+                ];
+                let w = [
+                    bicubic_keys_weight_f32(t + 1.0),
+                    bicubic_keys_weight_f32(t),
+                    bicubic_keys_weight_f32(1.0 - t),
+                    bicubic_keys_weight_f32(2.0 - t),
+                ];
+                (idx, w)
+            })
+            .collect()
+    };
+    let x_taps = build_taps(in_w, out_w);
+    let y_taps = build_taps(in_h, out_h);
+
+    let in_plane = in_h * in_w;
+    let tmp_plane = in_h * out_w;
+    let mut tmp = vec![0.0f32; channels * tmp_plane];
+    tmp.par_chunks_mut(out_w)
+        .enumerate()
+        .for_each(|(global_row, dst_row)| {
+            let c = global_row / in_h;
+            let y = global_row % in_h;
+            let src_row = &src[c * in_plane + y * in_w..c * in_plane + (y + 1) * in_w];
+            for (ox, slot) in dst_row.iter_mut().enumerate() {
+                let (ix, wx) = x_taps[ox];
+                *slot = src_row[ix[0]] * wx[0]
+                    + src_row[ix[1]] * wx[1]
+                    + src_row[ix[2]] * wx[2]
+                    + src_row[ix[3]] * wx[3];
+            }
+        });
+
+    let out_plane = out_h * out_w;
+    let mut out = vec![0.0f32; channels * out_plane];
+    out.par_chunks_mut(out_w)
+        .enumerate()
+        .for_each(|(global_row, dst_row)| {
+            let c = global_row / out_h;
+            let oy = global_row % out_h;
+            let (iy, wy) = y_taps[oy];
+            let base = c * tmp_plane;
+            let r0 = &tmp[base + iy[0] * out_w..base + (iy[0] + 1) * out_w];
+            let r1 = &tmp[base + iy[1] * out_w..base + (iy[1] + 1) * out_w];
+            let r2 = &tmp[base + iy[2] * out_w..base + (iy[2] + 1) * out_w];
+            let r3 = &tmp[base + iy[3] * out_w..base + (iy[3] + 1) * out_w];
+            for (ox, slot) in dst_row.iter_mut().enumerate() {
+                *slot = r0[ox] * wy[0] + r1[ox] * wy[1] + r2[ox] * wy[2] + r3[ox] * wy[3];
+            }
+        });
+    out
 }
 
 /// Crop a padded 4× frame `[1, 3, H_4x_pad, W_4x_pad]` in `[-1, 1]` to `4 × (src_height, src_width)`,
@@ -299,6 +433,11 @@ pub fn finish_frame_to_rgb8(
     let crop_w = src_width
         .checked_mul(4)
         .ok_or_else(|| Error::Config("finish_frame_to_rgb8 crop_w overflow".into()))?;
+    if crop_h == 0 || crop_w == 0 {
+        return Err(Error::Config(format!(
+            "finish_frame_to_rgb8 requires non-zero source dimensions, got ({src_height}, {src_width})"
+        )));
+    }
     if upscaled_4x.dim(2)? < crop_h || upscaled_4x.dim(3)? < crop_w {
         return Err(Error::Config(format!(
             "finish_frame_to_rgb8 tensor {:?} smaller than 4x source ({crop_h}, {crop_w})",
@@ -324,28 +463,35 @@ pub fn finish_frame_to_rgb8(
         strassen_media::resize::resize_area_chw_f32(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
             .map_err(|e| Error::Config(e.to_string()))?
     } else {
-        let resized = nn::interpolate_2d_bicubic(ctx, &cropped, fit_h, fit_w, false)?;
-        ctx.to_host_f32(&resized)?
+        // Single D2H + Rayon-parallelized separable f32 bicubic directly on host (eliminates
+        // the double D2H -> 1-thread FP64 bicubic -> H2D -> D2H round-trip!).
+        let crop_f32 = ctx.to_host_f32(&cropped)?;
+        resize_bicubic_chw_f32_par(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
     };
 
     let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
     let left = (canvas.0 - fit_w) / 2;
     let top = (canvas.1 - fit_h) / 2;
     let plane = fit_h * fit_w;
-    for y in 0..fit_h {
-        let dy = top + y;
-        for x in 0..fit_w {
-            let dx = left + x;
-            let dst_idx = (dy * canvas.0 + dx) * 3;
-            let src_off = y * fit_w + x;
-            for c in 0..3 {
-                let v = ((fitted_f32[c * plane + src_off] + 1.0) * 127.5)
-                    .round()
-                    .clamp(0.0, 255.0);
-                rgb[dst_idx + c] = v as u8;
+    let canvas_w = canvas.0;
+    let row_bytes = canvas_w * 3;
+    let r_plane = &fitted_f32[0..plane];
+    let g_plane = &fitted_f32[plane..2 * plane];
+    let b_plane = &fitted_f32[2 * plane..3 * plane];
+    rgb[top * row_bytes..(top + fit_h) * row_bytes]
+        .par_chunks_mut(row_bytes)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let src_row = y * fit_w;
+            let dst_slice = &mut dst_row[left * 3..(left + fit_w) * 3];
+            for x in 0..fit_w {
+                let s = src_row + x;
+                let d = x * 3;
+                dst_slice[d] = ((r_plane[s] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+                dst_slice[d + 1] = ((g_plane[s] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+                dst_slice[d + 2] = ((b_plane[s] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
             }
-        }
-    }
+        });
     RgbFrame::new(canvas.0, canvas.1, rgb)
 }
 

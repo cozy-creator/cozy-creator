@@ -855,8 +855,29 @@ impl H3ViTDecoder {
         let rope = self.build_rope_table(ctx, frames, height, width)?;
 
         // 3. Block-by-block tile batching: every tile completes block `i` in slices of
-        //    `tile_batch_size` before any tile enters block `i + 1`.
-        let tile_batch_size = self.config.tile_batch_size;
+        //    `tile_batch_size` scaled by live free VRAM (so co-resident warm models / `cozy-llama`
+        //    never trigger OOM while standalone large-VRAM runs batch up to 12 tiles at once).
+        let budget = ctx.engine().vram_budget_bytes();
+        let free_vram = ctx
+            .engine()
+            .mem_info()
+            .map(|(used, total)| {
+                let live_free = total.saturating_sub(used);
+                if budget > 0 {
+                    live_free.min(budget)
+                } else {
+                    live_free
+                }
+            })
+            .unwrap_or(budget);
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let tile_batch_size = if free_vram >= 20 * GIB {
+            self.config.tile_batch_size.max(12)
+        } else if free_vram >= 10 * GIB {
+            self.config.tile_batch_size.max(8)
+        } else {
+            self.config.tile_batch_size
+        };
         self.blocks.for_each(ctx, None, |c, layer_idx, block| {
             let mut start = 0usize;
             while start < tiles {
@@ -1197,14 +1218,20 @@ fn persist_tensor(ctx: &StepCtx, src: &Tensor) -> Result<Tensor> {
 }
 
 /// Apply FP32 `RMSNorm` cleanly using native `strassen::v1::nn::to_dtype` (zero host
-/// round-trips on CUDA; zero-cost when `act_dtype == F32`).
+/// round-trips on CUDA; skips redundant BF16->F32->BF16 casts on CUDA when weights match
+/// `act_dtype` or are affine-less such as QK-RMSNorm, since the CUDA BF16 kernel already
+/// accumulates RMS in FP32).
 fn rms_norm_fp32_preserve_dtype(
     ctx: &StepCtx,
     norm: &RMSNorm,
     x: &Tensor,
     act_dtype: DType,
 ) -> strassen::Result<Tensor> {
-    if act_dtype == DType::F32 {
+    if act_dtype == DType::F32
+        || (ctx.engine().is_cuda()
+            && act_dtype == DType::Bf16
+            && norm.weight.as_ref().is_none_or(|w| w.dtype == act_dtype))
+    {
         return norm.forward(ctx, x);
     }
     let x_f32 = to_dtype(ctx, x, DType::F32)?;

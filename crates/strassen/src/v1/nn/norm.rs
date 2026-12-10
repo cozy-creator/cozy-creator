@@ -1001,12 +1001,19 @@ impl GroupNorm {
         x.validate_live()?;
         if x.ndim() < 3 {
             return Err(Error::Config(format!(
-                "GroupNorm expects rank >= 3 [N, C, ...], got {:?}",
+                "GroupNorm expects rank >= 3 [N, C, ...] or 4D NHWC [N, H, W, C], got {:?}",
+                x.shape()
+            )));
+        }
+        let is_nhwc = x.layout() == Layout::Nhwc;
+        if is_nhwc && x.ndim() != 4 {
+            return Err(Error::Config(format!(
+                "GroupNorm NHWC expects 4D [N, H, W, C], got {:?}",
                 x.shape()
             )));
         }
         let batch = x.dim(0)?;
-        let channels = x.dim(1)?;
+        let channels = if is_nhwc { x.dim(3)? } else { x.dim(1)? };
         if channels != self.channels {
             return Err(Error::Config(format!(
                 "GroupNorm channels {channels} != configured {}",
@@ -1019,7 +1026,107 @@ impl GroupNorm {
                 self.groups
             )));
         }
-        let hw: usize = x.shape()[2..].iter().copied().product();
+        let hw: usize = if is_nhwc {
+            x.dim(1)? * x.dim(2)?
+        } else {
+            x.shape()[2..].iter().copied().product()
+        };
+
+        if is_nhwc {
+            #[cfg(feature = "cuda")]
+            if ctx.engine().is_cuda() {
+                let (h, w) = (x.dim(1)?, x.dim(2)?);
+                if x.dtype() != DType::Bf16 {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA GroupNorm currently requires BF16 (got {})",
+                        x.dtype()
+                    )));
+                }
+                return ctx
+                    .scoped_out([batch, h, w, channels], DType::Bf16, |s, out| {
+                        let x_c = contiguous(s, x)?;
+                        let tmp_nchw = s.alloc([batch, channels, h, w], DType::Bf16)?;
+                        let tmp_norm = s.alloc([batch, channels, h, w], DType::Bf16)?;
+                        let cuda = s.engine().cuda_inner()?;
+                        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                            Error::Kernel(
+                                "CUDA sidecar missing strassen_conv_vae bundle for GroupNorm"
+                                    .into(),
+                            )
+                        })?;
+                        // Resolve all VAs strictly AFTER scratch allocations!
+                        let x_va = cuda.resolve_va(&x_c)?;
+                        let nchw_va = cuda.resolve_va(&tmp_nchw)?;
+                        let norm_va = cuda.resolve_va(&tmp_norm)?;
+                        let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                        let b_va = cuda.resolve_va(self.bias.as_tensor())?;
+                        let out_va = cuda.resolve_va(out)?;
+                        let stream = cuda.compute_stream();
+                        conv_ops.nhwc_to_nchw_bf16(x_va, nchw_va, batch, channels, hw, stream)?;
+                        conv_ops.group_norm_bf16(
+                            nchw_va,
+                            Some(w_va),
+                            Some(b_va),
+                            norm_va,
+                            batch,
+                            channels,
+                            hw,
+                            self.groups,
+                            self.eps,
+                            apply_silu,
+                            stream,
+                        )?;
+                        conv_ops.nchw_to_nhwc_bf16(norm_va, out_va, batch, channels, hw, stream)
+                    })
+                    .map(|t| t.with_layout(Layout::Nhwc));
+            }
+
+            let x_c = contiguous(ctx, x)?;
+            let out = ctx.alloc_like(&x_c)?.with_layout(Layout::Nhwc);
+            let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+            let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
+            let b_vals = ctx.engine().read_weight_f32_cpu(&self.bias)?;
+            let c_per_g = channels / self.groups;
+            let group_size = c_per_g * hw;
+            let mut res = vec![0.0f32; x_vals.len()];
+            for n in 0..batch {
+                let n_base = n * hw * channels;
+                for g in 0..self.groups {
+                    let c_start = g * c_per_g;
+                    let mut sum = 0.0f32;
+                    for i in 0..hw {
+                        let px = n_base + i * channels + c_start;
+                        for dc in 0..c_per_g {
+                            sum += x_vals[px + dc];
+                        }
+                    }
+                    let mean = sum / (group_size.max(1) as f32);
+                    let mut var_sum = 0.0f32;
+                    for i in 0..hw {
+                        let px = n_base + i * channels + c_start;
+                        for dc in 0..c_per_g {
+                            let d = x_vals[px + dc] - mean;
+                            var_sum += d * d;
+                        }
+                    }
+                    let inv_std = 1.0f32 / (var_sum / (group_size.max(1) as f32) + self.eps).sqrt();
+                    for i in 0..hw {
+                        let px = n_base + i * channels + c_start;
+                        for dc in 0..c_per_g {
+                            let c = c_start + dc;
+                            let mut v = (x_vals[px + dc] - mean) * inv_std * w_vals[c] + b_vals[c];
+                            if apply_silu {
+                                v = v / (1.0 + (-v).exp());
+                            }
+                            res[px + dc] = v;
+                        }
+                    }
+                }
+            }
+            ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+            return Ok(out);
+        }
+
         let x_c = contiguous(ctx, x)?;
         let out = ctx.alloc_like(&x_c)?;
 

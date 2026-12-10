@@ -758,6 +758,7 @@ pub(crate) struct WarmFibo2Runner {
 #[cfg(feature = "cuda")]
 impl WarmFibo2Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.pipeline.clear_graph_cache();
         self.engine.release_ephemeral_buffers();
     }
 }

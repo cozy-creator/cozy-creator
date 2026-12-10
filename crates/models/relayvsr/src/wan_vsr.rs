@@ -13,12 +13,23 @@ use strassen::v1::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, LayerNorm, Linear,
     RMSNorm, RMSNorm2d, RopeLayout, RopeTable, UlyssesMode,
 };
-use strassen::v1::tensor::{Layout, Tensor};
+use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 use crate::attention::{persist_tensor, upload_f32_in_dtype, window_attention};
 use crate::config::{WAN_LQ_UNSHUFFLE_FACTOR, WanVsrConfig};
+
+/// Cached static prompt conditioning + per-layer cross-attention `(K, V)` reused across all
+/// keyframes in a video stream (`prompt_embeds` and `fixed_timestep` are invariant per stream).
+#[derive(Debug, Clone)]
+struct StaticPromptKvCache {
+    batch: usize,
+    dtype: DType,
+    temb: Tensor,
+    projected: Tensor,
+    cross_kv: Vec<(Tensor, Tensor)>,
+}
 
 /// Unrotated key/value ring cache holding up to `context` (`4`) recent keyframes across all
 /// `WanVSR` transformer layers, matching upstream's slot-ordered ring (`f % context`).
@@ -28,6 +39,7 @@ pub struct KvRingCache {
     /// Map from global keyframe index -> per-block persistent `(k, v)` tensors `[B, N, H, D]`.
     frames: BTreeMap<usize, Vec<(Tensor, Tensor)>>,
     count: usize,
+    static_prompt_kv: Option<StaticPromptKvCache>,
 }
 
 impl KvRingCache {
@@ -42,6 +54,7 @@ impl KvRingCache {
             context,
             frames: BTreeMap::new(),
             count: 0,
+            static_prompt_kv: None,
         })
     }
 
@@ -106,6 +119,7 @@ impl KvRingCache {
     pub fn clear(&mut self) {
         self.frames.clear();
         self.count = 0;
+        self.static_prompt_kv = None;
     }
 }
 
@@ -519,19 +533,34 @@ impl WanVsr {
         let dtype = upsampled.dtype();
         let dim = self.config.dim;
 
-        // 1. Pinned embedders + patch_embedding + lq_proj.
+        // 1. Pinned embedders + patch_embedding + lq_proj (reusing cached static `temb`/`projected`
+        //    and per-layer cross-attention K/V when `(batch, dtype)` match across keyframes!).
+        let cached_static = ring.static_prompt_kv.as_ref().and_then(|c| {
+            (c.batch == batch && c.dtype == dtype && c.cross_kv.len() == self.config.num_layers)
+                .then_some(c)
+        });
         let mut x = ctx.alloc([batch, seq_len, dim], dtype)?;
-        let (temb, projected, text_b) = self.shared.with_pinned(ctx, |shared| {
-            let prompt_cast = nn::to_dtype(ctx, shared.prompt_embeds.as_tensor(), dtype)?;
-            let (temb, projected, text_1) =
-                shared
-                    .condition_embedder
-                    .forward(ctx, &prompt_cast, self.config.fixed_timestep)?;
-            let text_b = if batch == 1 {
-                text_1
+        let (temb, projected, text_b_opt) = self.shared.with_pinned(ctx, |shared| {
+            let (temb, projected, text_b_opt) = if let Some(cached) = cached_static {
+                (cached.temb.clone(), cached.projected.clone(), None)
             } else {
-                let reps: Vec<&Tensor> = vec![&text_1; batch];
-                nn::cat(ctx, &reps, 0)?
+                let prompt_cast = nn::to_dtype(ctx, shared.prompt_embeds.as_tensor(), dtype)?;
+                let (temb_s, proj_s, text_1) = shared.condition_embedder.forward(
+                    ctx,
+                    &prompt_cast,
+                    self.config.fixed_timestep,
+                )?;
+                let text_b = if batch == 1 {
+                    text_1
+                } else {
+                    let reps: Vec<&Tensor> = vec![&text_1; batch];
+                    nn::cat(ctx, &reps, 0)?
+                };
+                (
+                    persist_tensor(ctx, &temb_s)?,
+                    persist_tensor(ctx, &proj_s)?,
+                    Some(text_b),
+                )
             };
 
             let noise_cast = nn::to_dtype(ctx, noise, dtype)?;
@@ -550,7 +579,7 @@ impl WanVsr {
             }
             nn::copy_into(ctx, &patched_tokens, &mut x)?;
             nn::add_in_place(ctx, &mut x, &lq_tokens)?;
-            Ok((temb, projected, text_b))
+            Ok((temb, projected, text_b_opt))
         })?;
 
         // 2. Build 3D RoPE tables for current query keyframe and slot-ordered ring keyframes.
@@ -588,6 +617,9 @@ impl WanVsr {
 
         // 3. Streamed transformer blocks with bounded per-block scratch via `s.scope(...)`.
         let mut made: Vec<(Tensor, Tensor)> = Vec::with_capacity(self.config.num_layers);
+        let mut made_cross_kv: Option<Vec<(Tensor, Tensor)>> = text_b_opt
+            .as_ref()
+            .map(|_| Vec::with_capacity(self.config.num_layers));
         self.blocks.for_each(ctx, None, |s, block_idx, block| {
             s.scope(|bs| {
                 // Six AdaLN modulation vectors: shift, scale, gate, c_shift, c_scale, c_gate.
@@ -643,10 +675,22 @@ impl WanVsr {
                 let attn1_out = block.attn1.out_proj(bs, &y_self)?;
                 nn::gate_residual_in_place(bs, &mut x, &attn1_out, Some(&gate))?;
 
-                // Dense cross-attention against static prompt_embeds.
+                // Dense cross-attention against static `prompt_embeds` (reusing cached K/V!).
                 let h2 = block.norm2.forward(bs, &x)?;
                 let q_cross = block.attn2.query(bs, &h2)?;
-                let (ck, cv) = block.attn2.keys_values(bs, &text_b)?;
+                let (ck, cv) = if let Some(ref text_b) = text_b_opt {
+                    let (ck, cv) = block.attn2.keys_values(bs, text_b)?;
+                    let pk = persist_tensor(bs, &ck)?;
+                    let pv = persist_tensor(bs, &cv)?;
+                    if let Some(ref mut vec) = made_cross_kv {
+                        vec.push((pk.clone(), pv.clone()));
+                    }
+                    (pk, pv)
+                } else {
+                    let cached = cached_static.expect("static prompt KV cache present");
+                    let (k, v) = &cached.cross_kv[block_idx];
+                    (k.clone(), v.clone())
+                };
                 let y_cross = cross_attn.forward(
                     bs,
                     &q_cross,
@@ -666,6 +710,16 @@ impl WanVsr {
                 Ok(())
             })
         })?;
+
+        if let Some(cross_kv) = made_cross_kv {
+            ring.static_prompt_kv = Some(StaticPromptKvCache {
+                batch,
+                dtype,
+                temb: temb.clone(),
+                projected: projected.clone(),
+                cross_kv,
+            });
+        }
 
         ring.keep(made);
 
