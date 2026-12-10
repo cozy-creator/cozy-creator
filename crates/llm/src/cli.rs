@@ -37,6 +37,20 @@ struct Cli {
     #[arg(long = "listen", value_name = "PATH", conflicts_with = "connect")]
     listen: Option<PathBuf>,
 
+    /// Serve multiple sequential/concurrent clients on `--listen` while keeping loaded models and
+    /// the GPU CUDA context warm across client disconnects and model switches.
+    #[arg(long = "multi-client", requires = "listen")]
+    multi_client: bool,
+
+    /// Maximum number of constructions kept loaded simultaneously in VRAM (LRU eviction before
+    /// loading a replacement; defaults to 1 when `--multi-client` is enabled).
+    #[arg(long = "max-loaded")]
+    max_loaded: Option<usize>,
+
+    /// Optional idle shutdown timeout in seconds for `--multi-client` when 0 clients are connected.
+    #[arg(long = "idle-timeout-secs", requires = "multi_client")]
+    idle_timeout_secs: Option<u64>,
+
     /// Executor working root directory.
     #[arg(long, default_value = ".")]
     root: PathBuf,
@@ -208,14 +222,27 @@ pub fn run() -> ExitCode {
         srv
     };
 
-    let serve_res = if let Some(endpoint) = &cli.connect {
-        server.serve_connect(endpoint)
+    let max_loaded = cli
+        .max_loaded
+        .or_else(|| cli.multi_client.then_some(1));
+    server.set_max_loaded_constructions(max_loaded);
+
+    let (serve_res, shutdown_res) = if let Some(endpoint) = &cli.connect {
+        let s = server.serve_connect(endpoint);
+        let d = server.shutdown();
+        (s, d)
     } else if let Some(listen_path) = &cli.listen {
-        server.serve_listen(listen_path)
+        if cli.multi_client {
+            let idle = cli.idle_timeout_secs.map(std::time::Duration::from_secs);
+            server.serve_listen_multi_at(listen_path, idle)
+        } else {
+            let s = server.serve_listen(listen_path);
+            let d = server.shutdown();
+            (s, d)
+        }
     } else {
         unreachable!("checked above")
     };
-    let shutdown_res = server.shutdown();
     if let Err(err) = serve_res {
         eprintln!("executor seam error: {err}");
         return ExitCode::FAILURE;

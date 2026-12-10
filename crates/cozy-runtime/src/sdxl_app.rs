@@ -671,6 +671,14 @@ pub(crate) struct WarmSdxlRunner {
 }
 
 #[cfg(feature = "cuda")]
+impl WarmSdxlRunner {
+    /// Drop cached GPU step activation tensors before reclaiming VRAM on `Map(Level::Ram)`.
+    pub(crate) fn clear_step_cache(&mut self) {
+        self.step_cache = None;
+    }
+}
+
+#[cfg(feature = "cuda")]
 struct SdxlDenoiseBatch {
     latents: Vec<(u64, Vec<f32>)>,
     cancelled: bool,

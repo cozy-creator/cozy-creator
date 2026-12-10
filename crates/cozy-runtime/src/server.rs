@@ -68,7 +68,9 @@ use crate::sdxl_app::SdxlRequestExtras;
 use crate::upscale_dat2_app::{
     UpscaleDat2Request, run_upscale_dat2_synthetic_pipeline, write_upscale_dat2_spool_outputs,
 };
-use crate::warm_cache::ConstructionWarmCache;
+use crate::warm_cache::{ConstructionWarmCache, WarmResidency};
+#[cfg(feature = "cuda")]
+use crate::warm_cache::WarmRunner;
 use strassen::graph::{
     BlockStreamSchedule, ScheduleVerification, VmmBudget, build_block_stream_schedule,
     verify_schedule,
@@ -83,6 +85,10 @@ use strassen::{Error, Result};
 
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+/// Fallback host-RAM budget (64 GiB) for retaining demoted `Map(Level::Ram)` warm runners when
+/// `varena::ledger::host::budget()` is unavailable (e.g. non-CUDA builds); live CUDA workers derive
+/// the safe budget dynamically from `varena::ledger::host::budget()`.
+pub const DEFAULT_HOST_RAM_RESIDENCY_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Configuration for the `cozy-runtime` executor server process.
 #[derive(Debug, Clone)]
@@ -106,6 +112,11 @@ pub struct ServerConfig {
     /// `Load -> PrepareRequest -> Invoke -> Progress -> PNG/MP4 + result.canonical + ResultRef`
     /// wire contract without a CUDA GPU. Defaults to `false` so production never fakes GPU runs.
     pub cpu_smoke_mode: bool,
+    /// Optional explicit host-RAM cap (bytes) for retaining demoted `Map(Level::Ram)` warm
+    /// runners in host memory for fast PCIe reload. When `None`, live CUDA workers derive a safe
+    /// budget from `varena::ledger::host::budget()` (evicting LRU host-RAM runners whenever room
+    /// is tight); non-CUDA builds default to [`DEFAULT_HOST_RAM_RESIDENCY_BUDGET_BYTES`].
+    pub host_ram_budget_bytes: Option<u64>,
     /// `cozy-llama` IPC client & precomputed hidden-state override configuration (`minimax-h3`,
     /// `flux-2`). Refuses silent fallback to random embeddings unless `allow_synthetic_fallback`
     /// is explicitly set.
@@ -123,8 +134,10 @@ impl Default for ServerConfig {
             root: None,
             sidecar_path: None,
             cpu_smoke_mode: false,
+            host_ram_budget_bytes: None,
             llm_client: LlmClientConfig {
                 auto_spawn: true,
+                shared_daemon: true,
                 ..LlmClientConfig::default()
             },
         }
@@ -232,6 +245,50 @@ impl LoadedConstruction {
         #[cfg(not(feature = "cuda"))]
         {
             let _ = self.warm_runner.clear();
+        }
+    }
+
+    /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): reclaims 100% of idle GPU
+    /// physical pages via `varena::reclaim_idle(device, true)` while keeping pre-packed host-RAM
+    /// weight regions (`CheckpointRegionSource`) and stable-VA `StepGraph`s resident for fast
+    /// ~0.5–1.5 s PCIe H2D reload on the next `Invoke` / `Map(Level::Gpu)`.
+    fn demote_warm_runner_to_ram(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(device) = self
+                .warm_runner
+                .demote_to_ram_with(WarmRunner::release_gpu_ephemera)
+            {
+                let _ = strassen::alloc::reclaim_idle(device, true);
+                return true;
+            }
+            false
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.warm_runner.demote_to_ram().is_some()
+        }
+    }
+
+    /// Estimated host-RAM footprint (bytes) of this construction's packed weights when retained in
+    /// `WarmResidency::HostRam`.
+    fn estimated_host_ram_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        if let Some(plan) = &self.dit_plan {
+            total = total.saturating_add(plan.weights.total_stored_bytes);
+        }
+        if total == 0 {
+            for slot in self.slots.values() {
+                for obj in slot.checkpoint.header().objects() {
+                    total = total.saturating_add(obj.length);
+                }
+            }
+        }
+        if total == 0 && self.warm_runner.is_occupied() {
+            // Ensure even tiny/synthetic checkpoints participate deterministically in budget checks.
+            1
+        } else {
+            total
         }
     }
 
@@ -390,7 +447,7 @@ impl SharedLlmClientCache {
     fn set(&self, client: Option<CozyLlamaClient>) {
         let pid = client
             .as_ref()
-            .and_then(CozyLlamaClient::child_pid)
+            .and_then(CozyLlamaClient::daemon_pid)
             .unwrap_or(0);
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::mem::replace(&mut *guard, client);
@@ -452,7 +509,7 @@ impl Drop for LlmClientCheckout {
         let client = self.client.take();
         let pid = client
             .as_ref()
-            .and_then(CozyLlamaClient::child_pid)
+            .and_then(CozyLlamaClient::daemon_pid)
             .unwrap_or(0);
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let displaced = std::mem::replace(&mut *guard, client);
@@ -496,12 +553,13 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         if self.in_flight.load(Ordering::Acquire) {
             return 0;
         }
-        let Some(client) = guard.take() else {
+        let Some(mut client) = guard.take() else {
             self.child_pid.store(0, Ordering::Release);
             return 0;
         };
-        let pid = client.child_pid().unwrap_or(0);
-        let freed = if pid != 0 {
+        let pid = client.daemon_pid().unwrap_or(0);
+        let is_shared = client.is_shared_daemon();
+        let before_bytes = if pid != 0 {
             varena::nvml_process_used_bytes(self.device, pid)
                 .unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES)
         } else {
@@ -509,17 +567,51 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         };
         self.child_pid.store(0, Ordering::Release);
         drop(guard);
+
+        // First attempt a fast synchronous in-process unload (`Map(Level::Ram)` on `"*"`)
+        // outside the lock: frees 8–24 GiB of LLM weights while keeping the shared `cozy-llama`
+        // daemon + CUDA context warm (~0.3 GiB) so the next text encode avoids a 2–4s cold spawn.
+        let soft_unload_ok = client.unload_to_ram().is_ok();
+        if soft_unload_ok && is_shared {
+            let after_bytes = if pid != 0 {
+                varena::nvml_process_used_bytes(self.device, pid).unwrap_or(0)
+            } else {
+                0
+            };
+            let freed = before_bytes.saturating_sub(after_bytes);
+            tracing::info!(
+                device = self.device,
+                pid,
+                freed_mib = freed / (1024 * 1024),
+                after_mib = after_bytes / (1024 * 1024),
+                wanted_mib = wanted_bytes / (1024 * 1024),
+                "unloaded idle shared cozy-llama weights in-process on varena VRAM reclaim"
+            );
+            // Return the warm connected client to the slot unless a new Invoke started meanwhile.
+            let mut restore = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.in_flight.load(Ordering::Acquire) && restore.is_none() {
+                self.child_pid.store(pid, Ordering::Release);
+                *restore = Some(client);
+            } else {
+                drop(restore);
+                drop(client);
+            }
+            return freed;
+        }
+
         tracing::info!(
             device = self.device,
             pid,
-            freed_mib = freed / (1024 * 1024),
+            freed_mib = before_bytes / (1024 * 1024),
             wanted_mib = wanted_bytes / (1024 * 1024),
+            soft_unload_ok,
+            is_shared,
             "evicting idle cozy-llama sidecar on varena cooperative VRAM reclaim"
         );
         // Drop outside the lock so waiting threads are not blocked while `ManagedLlamaProcess`
         // waits for child exit and CUDA context teardown.
         drop(client);
-        freed
+        before_bytes
     }
 }
 
@@ -602,6 +694,7 @@ impl ExecutorSession {
         }
         if config.cpu_smoke_mode {
             config.llm_client.auto_spawn = false;
+            config.llm_client.shared_daemon = false;
         }
         let (vram_cap_bytes, vram_budget_bytes) = resolve_vram_policy(
             config.explicit_vram_cap_bytes,
@@ -2395,9 +2488,84 @@ impl ExecutorSession {
     }
 
     fn has_active_gpu_construction(&self) -> bool {
+        self.constructions.values().any(|c| {
+            c.warm_level == Some(Level::Gpu)
+                || c.warm_runner.residency() == Some(WarmResidency::Gpu)
+        })
+    }
+
+    fn effective_host_ram_budget_bytes(&self) -> u64 {
+        if let Some(explicit) = self.config.host_ram_budget_bytes {
+            return explicit;
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let host = varena::ledger::host::budget();
+            if host.total > 0 {
+                // Keep retained host-RAM warm runners within half of usable host memory and never
+                // exceed currently available host headroom (preserving >= 4 GiB OS reserve).
+                let half_total = (host.total / 2).max(0) as u64;
+                if host.room() <= 0 {
+                    return 0;
+                }
+                let retained_now = self.retained_host_ram_bytes();
+                let room_plus_retained = (host.room() as u64).saturating_add(retained_now);
+                return half_total.min(room_plus_retained);
+            }
+        }
+        DEFAULT_HOST_RAM_RESIDENCY_BUDGET_BYTES
+    }
+
+    #[cfg(feature = "cuda")]
+    fn retained_host_ram_bytes(&self) -> u64 {
         self.constructions
             .values()
-            .any(|c| c.warm_level == Some(Level::Gpu) || c.warm_runner.is_occupied())
+            .filter(|c| c.warm_runner.residency() == Some(WarmResidency::HostRam))
+            .map(LoadedConstruction::estimated_host_ram_bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Enforce the safe host-RAM budget across all `WarmResidency::HostRam` constructions by
+    /// evicting least-recently-used host-RAM runners until total retained bytes fit within budget.
+    fn enforce_host_ram_budget(&self) -> usize {
+        let budget = self.effective_host_ram_budget_bytes();
+        let mut host_entries: Vec<(u64, &String, u64)> = self
+            .constructions
+            .iter()
+            .filter(|(_, c)| c.warm_runner.residency() == Some(WarmResidency::HostRam))
+            .map(|(name, c)| {
+                (
+                    c.warm_runner.last_used_seq().unwrap_or(0),
+                    name,
+                    c.estimated_host_ram_bytes(),
+                )
+            })
+            .collect();
+        host_entries.sort_by_key(|(seq, _, _)| *seq);
+
+        let mut retained: u64 = host_entries
+            .iter()
+            .map(|(_, _, bytes)| *bytes)
+            .fold(0u64, u64::saturating_add);
+        let mut evicted = 0usize;
+        for (_, name, bytes) in host_entries {
+            if retained <= budget {
+                break;
+            }
+            if let Some(loaded) = self.constructions.get(name) {
+                tracing::info!(
+                    construction = %name,
+                    evicted_mib = bytes / (1024 * 1024),
+                    retained_mib = retained / (1024 * 1024),
+                    budget_mib = budget / (1024 * 1024),
+                    "evicting LRU host-RAM warm runner to stay within safe host-RAM budget"
+                );
+                loaded.clear_warm_runner();
+                retained = retained.saturating_sub(bytes);
+                evicted += 1;
+            }
+        }
+        evicted
     }
 
     fn evict_idle_llm_client_if_quiescent(&mut self) {
@@ -2438,18 +2606,38 @@ impl ExecutorSession {
                 &format!("construction {:?} is not loaded", map.construction),
             );
         };
-        if map.level == Level::Ram {
-            loaded.clear_warm_runner();
+        match map.level {
+            Level::Ram => {
+                // Owner decision (2026-12-10): demote GPU pages via `varena::reclaim_idle` while
+                // keeping pre-packed host-RAM weight regions and stable-VA `StepGraph`s alive
+                // within the safe host-RAM budget so swapping back reloads over PCIe (~0.5–1.5 s)
+                // instead of re-reading/decoding from disk (~5–15 s).
+                loaded.demote_warm_runner_to_ram();
+            }
+            Level::Gpu => {
+                loaded.warm_runner.promote_to_gpu();
+            }
         }
         loaded.warm_level = Some(map.level);
         if map.level == Level::Ram {
+            self.enforce_host_ram_budget();
             self.evict_idle_llm_client_if_quiescent();
         }
+        let residency = match self
+            .constructions
+            .get(&map.construction)
+            .and_then(|c| c.warm_runner.residency())
+        {
+            Some(WarmResidency::Gpu) => "gpu",
+            Some(WarmResidency::HostRam) => "ram",
+            None => "cold",
+        };
         Frame {
             reply: "map".into(),
             ok: true,
             prepared: Some(map.payload.is_some()),
             quiescent: true,
+            fields: json!({ "residency": residency }),
             ..Frame::default()
         }
     }
@@ -3608,28 +3796,8 @@ impl ExecutorSession {
     }
 }
 
-fn llm_construction_name(family: ModelFamily, snapshot: &Path) -> String {
-    let prefix = match family {
-        ModelFamily::MinimaxH3 | ModelFamily::MinimaxH3Image => "h3-text",
-        ModelFamily::PH3Image => "ph3-text",
-        ModelFamily::Flux2 => "flux2-text",
-        ModelFamily::Flux3Klein => "flux3-text",
-        ModelFamily::QwenImage2 => "qwen2-text",
-        ModelFamily::Krea2 => "krea2-text",
-        ModelFamily::MossImage => "moss-text",
-        ModelFamily::Fibo2 => "fibo2-text",
-        ModelFamily::Anima => "anima-text",
-        ModelFamily::Ltx25 => "ltx25-text",
-        _ => "text",
-    };
-    let raw = snapshot.to_string_lossy();
-    let trimmed = raw.strip_prefix("sha256:").unwrap_or(&raw);
-    let tag: String = if trimmed.len() >= 12 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        trimmed[..12].to_ascii_lowercase()
-    } else {
-        hex_digest(raw.as_bytes())[..12].to_owned()
-    };
-    format!("{prefix}-{tag}")
+fn llm_construction_name(snapshot: &Path, component: Option<&str>) -> String {
+    crate::llm_client::llm_construction_key(snapshot, component)
 }
 
 fn resolve_llm_client_config(
@@ -3671,7 +3839,7 @@ fn resolve_llm_client_config(
         if (cfg.construction.is_empty() || cfg.construction == "default")
             && let Some(ref eff_snap) = cfg.model_snapshot
         {
-            cfg.construction = llm_construction_name(family, eff_snap);
+            cfg.construction = llm_construction_name(eff_snap, cfg.model_component.as_deref());
         }
     }
     cfg
@@ -7669,7 +7837,11 @@ mod tests {
         assert_eq!(resolved.devices, "cuda:0");
         assert_eq!(resolved.model_snapshot.as_deref(), Some(h3_path.as_path()));
         assert_eq!(resolved.model_component.as_deref(), Some("text_encoder"));
-        assert!(resolved.construction.starts_with("h3-text-"));
+        // Owner decision (2026-12-10): `cozy-llama` constructions are keyed by
+        // `(snapshot_sha, component)` (DiT-family-agnostic `llm-<sha12>-<component>`) so sibling
+        // diffusion packages share one resident text encoder in the shared GPU daemon.
+        assert!(resolved.construction.starts_with("llm-"));
+        assert!(resolved.construction.ends_with("-text_encoder"));
 
         // Companion `text_encoder` binding on FLUX.2 with TensorFS store + sha256 snapshot digest.
         let store = Store::open(dir.path().join("tfs-store")).unwrap();
@@ -7726,11 +7898,11 @@ mod tests {
         );
         assert_eq!(
             resolved_flux.construction,
-            format!("flux2-text-{}", &te_obj.sha256[..12])
+            format!("llm-{}-text_encoder", &te_obj.sha256[..12])
         );
 
         // E2E check: invoking MiniMax-H3 forwards `components: ["text_encoder"]` + `devices: "cuda:0"`
-        // + unique `h3-text-*` construction to `cozy-llama`!
+        // + shared `(snapshot, component)` `llm-*` construction to `cozy-llama`!
         if !strassen_media::mux::ffmpeg_available() {
             return;
         }
@@ -7909,7 +8081,10 @@ mod tests {
             .unwrap()
             .clone()
             .expect("cozy-llama must receive Command::Load");
-        assert!(construction.starts_with("h3-text-"), "got {construction}");
+        assert!(
+            construction.starts_with("llm-") && construction.ends_with("-text_encoder"),
+            "got {construction}"
+        );
         assert_eq!(devices, "cuda:0");
         assert_eq!(snap, h3_path.to_string_lossy());
         assert_eq!(components, vec!["text_encoder".to_owned()]);
@@ -8685,15 +8860,19 @@ mod tests {
     fn tier2_llm_client_config_and_separate_ph3_text_connector_upgrade_and_lifecycle() {
         // 1. Verify `llm_construction_name` & `resolve_llm_client_config` for all 4 LLM-backed
         //    Tier-2 families and confirm `RelayVsr` does NOT bind `cozy-llama`.
+        // Owner decision (2026-12-10): all LLM-backed families sharing the same
+        // `(snapshot_sha, component)` text encoder MUST resolve to the exact same
+        // DiT-family-agnostic construction key (`llm-<sha12>-<component>`) so they reuse one
+        // resident model in the shared per-GPU `cozy-llama` daemon.
         let snap = PathBuf::from("sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
         let binding = (snap.clone(), Some(PathBuf::from("/store")), "text_encoder".to_owned());
-        for (fam, expected_prefix) in [
-            (ModelFamily::PH3Image, "ph3-text-abcdef012345"),
-            (ModelFamily::Flux3Klein, "flux3-text-abcdef012345"),
-            (ModelFamily::Krea2, "krea2-text-abcdef012345"),
-            (ModelFamily::MossImage, "moss-text-abcdef012345"),
-            (ModelFamily::Fibo2, "fibo2-text-abcdef012345"),
-            (ModelFamily::Anima, "anima-text-abcdef012345"),
+        for fam in [
+            ModelFamily::PH3Image,
+            ModelFamily::Flux3Klein,
+            ModelFamily::Krea2,
+            ModelFamily::MossImage,
+            ModelFamily::Fibo2,
+            ModelFamily::Anima,
         ] {
             let cfg = resolve_llm_client_config(
                 &LlmClientConfig::default(),
@@ -8702,7 +8881,7 @@ mod tests {
                 Some(&binding),
             );
             assert_eq!(cfg.model_snapshot.as_ref(), Some(&snap));
-            assert_eq!(cfg.construction, expected_prefix);
+            assert_eq!(cfg.construction, "llm-abcdef012345-text_encoder");
             assert_eq!(cfg.devices, "cuda:0");
         }
         let rvsr_cfg = resolve_llm_client_config(
@@ -9147,8 +9326,10 @@ mod tests {
             "Map(Level::Gpu) must preserve cached cozy-llama client"
         );
 
-        // Demoting to host RAM clears both the warm runner cache and the cached `cozy-llama`
-        // sidecar immediately once zero constructions remain mapped on GPU.
+        // Owner decision (2026-12-10): demoting to host RAM (`Map(Level::Ram)`) reclaims GPU pages
+        // while keeping the warm runner resident in `WarmResidency::HostRam` (within the safe
+        // host-RAM budget) for fast PCIe reload, AND still evicts the cached `cozy-llama` sidecar
+        // once zero GPU constructions remain.
         let map_ram = session
             .handle_command(Command::Map(Map {
                 construction: "c1".into(),
@@ -9157,23 +9338,47 @@ mod tests {
             }))
             .unwrap();
         assert!(map_ram.ok);
-        assert!(
-            !session
+        assert_eq!(map_ram.fields.get("residency"), Some(&json!("ram")));
+        assert_eq!(
+            session
                 .constructions
                 .get("c1")
                 .unwrap()
                 .warm_runner
-                .is_occupied(),
-            "Map(Level::Ram) must evict warm GPU runner immediately"
+                .residency(),
+            Some(WarmResidency::HostRam),
+            "Map(Level::Ram) must retain warm runner in host RAM when within budget"
         );
         assert!(
             session.llm_client_cache.is_none(),
-            "Map(Level::Ram) must evict cached cozy-llama client when no GPU constructions remain"
+            "Map(Level::Ram) must still evict cached cozy-llama client when no GPU constructions remain"
         );
         srv1.join().unwrap();
 
-        // Re-populate and issue Command::Release (unload): construction is removed & cleared,
-        // and the cached `cozy-llama` sidecar is dropped immediately.
+        // Promoting back to GPU (`Map(Level::Gpu)`) transitions residency from HostRam -> Gpu
+        // without rebuilding the cached runner.
+        let map_gpu_again = session
+            .handle_command(Command::Map(Map {
+                construction: "c1".into(),
+                level: Level::Gpu,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(map_gpu_again.ok);
+        assert_eq!(map_gpu_again.fields.get("residency"), Some(&json!("gpu")));
+        assert_eq!(
+            session
+                .constructions
+                .get("c1")
+                .unwrap()
+                .warm_runner
+                .residency(),
+            Some(WarmResidency::Gpu),
+            "Map(Level::Gpu) must promote HostRam runner back to Gpu residency"
+        );
+
+        // Re-attach a client and issue Command::Release (unload): construction is removed & cleared
+        // completely (both GPU and host RAM), and the cached `cozy-llama` sidecar is dropped.
         let sock2 = sock_dir.path().join("llama-2.ipc");
         let listener2 = platform::ipc::LocalListener::bind(&sock2).unwrap();
         let srv2 = crate::llm_client::tests::spawn_mock_cozy_llama_server(
@@ -9218,6 +9423,153 @@ mod tests {
             "Release must evict cached cozy-llama client when no GPU constructions remain"
         );
         srv2.join().unwrap();
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn map_ram_enforces_host_ram_budget_with_lru_eviction() {
+        use crate::warm_cache::WarmRunnerKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let load_cmd = |name: &str| {
+            Command::Load(Box::new(Load {
+                construction: name.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "Flux2Transformer2DModel".into(),
+                    snapshot: header_path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+
+        // First measure one construction's estimated host-RAM bytes.
+        let mut probe = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(probe.handle_command(sample_start_command()).unwrap().ok);
+        assert!(probe.handle_command(load_cmd("c1")).unwrap().ok);
+        let one_size = probe
+            .constructions
+            .get("c1")
+            .unwrap()
+            .estimated_host_ram_bytes()
+            .max(1);
+
+        // Configure host-RAM budget to fit exactly ONE construction, not two.
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            host_ram_budget_bytes: Some(one_size),
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        assert!(session.handle_command(load_cmd("c1")).unwrap().ok);
+        assert!(session.handle_command(load_cmd("c2")).unwrap().ok);
+
+        let key = WarmRunnerKey::new(
+            ModelFamily::Flux2,
+            0,
+            6 * 1024 * 1024 * 1024,
+            "prim-sha",
+            "vae-sha",
+            strassen::adapter::QuantPolicy::auto(),
+        );
+        session
+            .constructions
+            .get("c1")
+            .unwrap()
+            .warm_runner
+            .insert(key.clone(), ());
+        session
+            .constructions
+            .get("c2")
+            .unwrap()
+            .warm_runner
+            .insert(key.clone(), ());
+
+        // Demoting `c1` first fits inside the 1-model host-RAM budget.
+        let ram1 = session
+            .handle_command(Command::Map(Map {
+                construction: "c1".into(),
+                level: Level::Ram,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(ram1.ok);
+        assert_eq!(ram1.fields.get("residency"), Some(&json!("ram")));
+        assert_eq!(
+            session
+                .constructions
+                .get("c1")
+                .unwrap()
+                .warm_runner
+                .residency(),
+            Some(WarmResidency::HostRam)
+        );
+
+        // Demoting `c2` exceeds the 1-model budget -> LRU (`c1`) is evicted, `c2` stays in HostRam!
+        let ram2 = session
+            .handle_command(Command::Map(Map {
+                construction: "c2".into(),
+                level: Level::Ram,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(ram2.ok);
+        assert_eq!(ram2.fields.get("residency"), Some(&json!("ram")));
+        assert_eq!(
+            session
+                .constructions
+                .get("c1")
+                .unwrap()
+                .warm_runner
+                .residency(),
+            None,
+            "oldest HostRam construction (c1) must be evicted first when host-RAM budget is exceeded"
+        );
+        assert_eq!(
+            session
+                .constructions
+                .get("c2")
+                .unwrap()
+                .warm_runner
+                .residency(),
+            Some(WarmResidency::HostRam),
+            "most recently demoted construction (c2) must stay warm in HostRam"
+        );
+
+        // With `host_ram_budget_bytes = Some(0)`, `Map(Level::Ram)` evicts immediately.
+        let mut zero_budget = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            host_ram_budget_bytes: Some(0),
+            ..ServerConfig::default()
+        });
+        assert!(zero_budget.handle_command(sample_start_command()).unwrap().ok);
+        assert!(zero_budget.handle_command(load_cmd("c1")).unwrap().ok);
+        zero_budget
+            .constructions
+            .get("c1")
+            .unwrap()
+            .warm_runner
+            .insert(key, ());
+        let ram0 = zero_budget
+            .handle_command(Command::Map(Map {
+                construction: "c1".into(),
+                level: Level::Ram,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert!(ram0.ok);
+        assert_eq!(ram0.fields.get("residency"), Some(&json!("cold")));
+        assert!(!zero_budget.constructions.get("c1").unwrap().warm_runner.is_occupied());
     }
 
     #[test]

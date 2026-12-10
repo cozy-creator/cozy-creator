@@ -6,17 +6,17 @@
 //! for text/multimodal generation (`generate`/`chat`) and intermediate hidden-state extraction
 //! (`encode_hidden_states`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use executor_api::{
-    Command, Invoke, Load, LoadFacts, Map, PrepareRequest, Release, Start, RESULT_DOCUMENT,
+    Command, Invoke, Level, Load, LoadFacts, Map, PrepareRequest, Release, Start, RESULT_DOCUMENT,
 };
 #[cfg(any(feature = "llama", test))]
 use executor_api::{Metrics, Output};
@@ -538,6 +538,11 @@ pub struct ExecutorServer {
     devices: String,
     shared: bool,
     constructions: HashMap<String, LoadedConstruction>,
+    /// LRU order of loaded construction keys (front = least recently used, back = most recently used).
+    lru_order: VecDeque<String>,
+    /// Optional cap on simultaneously resident constructions in VRAM (`Some(1)` in shared multi-client
+    /// daemon mode so switching text encoders cleanly evicts the previous LLM before loading the next).
+    max_loaded_constructions: Option<usize>,
     prepared: HashMap<String, (String, PreparedRequest)>,
     canceled: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     #[cfg(test)]
@@ -569,6 +574,8 @@ impl ExecutorServer {
             devices: String::new(),
             shared: false,
             constructions: HashMap::new(),
+            lru_order: VecDeque::new(),
+            max_loaded_constructions: None,
             prepared: HashMap::new(),
             canceled: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -600,6 +607,60 @@ impl ExecutorServer {
         &self.allocator
     }
 
+    /// Cap the number of simultaneously loaded constructions in this server. When a new `Load`
+    /// arrives at capacity, the least-recently-used construction is unloaded in-process first
+    /// (preserving the warm CUDA context while preventing duplicate multi-GiB LLM residency).
+    pub fn set_max_loaded_constructions(&mut self, max: Option<usize>) {
+        self.max_loaded_constructions = max.filter(|&n| n > 0);
+    }
+
+    /// Number of constructions currently loaded in this server.
+    pub fn loaded_construction_count(&self) -> usize {
+        self.constructions.len()
+    }
+
+    /// Snapshot of currently loaded construction keys in LRU order (oldest first).
+    pub fn loaded_constructions_lru(&self) -> Vec<String> {
+        self.lru_order.iter().cloned().collect()
+    }
+
+    fn touch_lru(&mut self, id: &str) {
+        if let Some(pos) = self.lru_order.iter().position(|k| k == id) {
+            self.lru_order.remove(pos);
+        }
+        self.lru_order.push_back(id.to_owned());
+    }
+
+    fn unload_construction(&mut self, id: &str) -> bool {
+        let removed = self.constructions.remove(id).is_some();
+        if let Some(pos) = self.lru_order.iter().position(|k| k == id) {
+            self.lru_order.remove(pos);
+        }
+        removed
+    }
+
+    fn unload_all_constructions(&mut self) -> usize {
+        let count = self.constructions.len();
+        self.constructions.clear();
+        self.lru_order.clear();
+        count
+    }
+
+    fn evict_lru_to_capacity(&mut self, target_len: usize) {
+        while self.constructions.len() > target_len {
+            let Some(victim) = self.lru_order.pop_front() else {
+                break;
+            };
+            if self.constructions.remove(&victim).is_some() {
+                tracing::info!(
+                    construction = %victim,
+                    remaining = self.constructions.len(),
+                    "evicted LRU construction in-process before loading replacement LLM"
+                );
+            }
+        }
+    }
+
     /// Return a shared handle to the live cancellation map so an out-of-band reader thread can
     /// interrupt an in-flight `Invoke` immediately upon receiving `Command::Cancel`.
     pub fn cancel_registry(&self) -> Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> {
@@ -610,7 +671,7 @@ impl ExecutorServer {
     /// `active_allocations == 0`, and uninstall the `varena` allocator from `ggml-cuda`.
     pub fn shutdown(&mut self) -> Result<(), AllocError> {
         // 1. Free every loaded `LlamaEngine` (each `Drop` frees context before model).
-        self.constructions.clear();
+        self.unload_all_constructions();
 
         // 2. Verify zero live allocations and uninstall from `ggml-cuda`.
         #[cfg(all(feature = "cuda", feature = "llama"))]
@@ -810,6 +871,165 @@ impl ExecutorServer {
         self.serve_listen_once(&listener)
     }
 
+    /// Serve multiple sequential and concurrent client connections over a shared `LocalListener`,
+    /// preserving loaded constructions and the warm CUDA context across client disconnects and
+    /// model switches.
+    ///
+    /// Out-of-band `Command::Cancel` frames are routed lock-free through `cancel_registry()` so
+    /// cancellation never blocks behind an active `Invoke`. When `idle_timeout` is `Some(dur)`
+    /// and zero clients remain connected for at least `dur`, the loop exits cleanly so auto-spawned
+    /// shared GPU daemons never leak after workloads finish.
+    pub fn serve_listen_multi(
+        server: Arc<Mutex<Self>>,
+        listener: LocalListener,
+        idle_timeout: Option<Duration>,
+        stop: Arc<AtomicBool>,
+    ) -> io::Result<()> {
+        let own = Birth::own()
+            .and_then(|birth| Exact::open(&birth))
+            .map_err(io::Error::from)?
+            .ok_or_else(|| {
+                io::Error::other("failed to open current process handle for IPC accept")
+            })?;
+
+        let (accept_tx, accept_rx) = mpsc::channel::<io::Result<Option<LocalStream>>>();
+        let stop_accept = Arc::clone(&stop);
+        let _acceptor = std::thread::Builder::new()
+            .name("cozy-llama-multi-accept".into())
+            .spawn(move || loop {
+                if stop_accept.load(Ordering::Acquire) {
+                    break;
+                }
+                match listener.accept_unless(&own) {
+                    Ok(Some(stream)) => {
+                        if accept_tx.send(Ok(Some(stream))).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = accept_tx.send(Ok(None));
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = accept_tx.send(Err(io::Error::from(err)));
+                        break;
+                    }
+                }
+            })?;
+
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let mut client_seq: u64 = 0;
+        let mut idle_since: Option<Instant> = Some(Instant::now());
+        let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        let poll_step = Duration::from_millis(50);
+
+        loop {
+            workers.retain(|h| !h.is_finished());
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let active = active_clients.load(Ordering::Acquire);
+            if active == 0 {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                if let Some(limit) = idle_timeout
+                    && since.elapsed() >= limit
+                {
+                    tracing::info!(
+                        idle_secs = limit.as_secs(),
+                        "shared cozy-llama daemon idle timeout reached with 0 clients; shutting down"
+                    );
+                    break;
+                }
+            } else {
+                idle_since = None;
+            }
+
+            let wait = match (active == 0, idle_timeout) {
+                (true, Some(limit)) => {
+                    let elapsed = idle_since.map_or(Duration::ZERO, |t| t.elapsed());
+                    limit.saturating_sub(elapsed).min(poll_step)
+                }
+                _ => poll_step,
+            };
+
+            match accept_rx.recv_timeout(wait) {
+                Ok(Ok(Some(stream))) => {
+                    idle_since = None;
+                    client_seq = client_seq.wrapping_add(1);
+                    active_clients.fetch_add(1, Ordering::AcqRel);
+                    let srv = Arc::clone(&server);
+                    let active_cnt = Arc::clone(&active_clients);
+                    match std::thread::Builder::new()
+                        .name(format!("cozy-llama-client-{client_seq}"))
+                        .spawn(move || {
+                            let _ = serve_shared_client_ipc(srv, stream);
+                            active_cnt.fetch_sub(1, Ordering::AcqRel);
+                        }) {
+                        Ok(handle) => workers.push(handle),
+                        Err(err) => {
+                            active_clients.fetch_sub(1, Ordering::AcqRel);
+                            tracing::warn!(
+                                "failed to spawn cozy-llama client worker thread: {err}"
+                            );
+                        }
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(err)) => {
+                    stop.store(true, Ordering::Release);
+                    for handle in workers {
+                        let _ = handle.join();
+                    }
+                    return Err(err);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        for handle in workers {
+            let _ = handle.join();
+        }
+        Ok(())
+    }
+
+    /// Bind a standalone cross-platform `platform::ipc::LocalListener` at `endpoint` and serve
+    /// multiple clients until `idle_timeout` elapses with zero connected clients.
+    pub fn serve_listen_multi_at(
+        self,
+        endpoint: &Path,
+        idle_timeout: Option<Duration>,
+    ) -> (io::Result<()>, Result<(), AllocError>) {
+        let listener = match LocalListener::bind(endpoint).map_err(io::Error::from) {
+            Ok(l) => l,
+            Err(err) => {
+                let mut srv = self;
+                let shut = srv.shutdown();
+                return (Err(err), shut);
+            }
+        };
+        #[cfg(unix)]
+        struct SocketCleanup<'a>(&'a Path);
+        #[cfg(unix)]
+        impl Drop for SocketCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0);
+            }
+        }
+        #[cfg(unix)]
+        let _cleanup = SocketCleanup(endpoint);
+
+        let shared = Arc::new(Mutex::new(self));
+        let stop = Arc::new(AtomicBool::new(false));
+        let serve_res = Self::serve_listen_multi(Arc::clone(&shared), listener, idle_timeout, stop);
+        let shutdown_res = shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown();
+        (serve_res, shutdown_res)
+    }
+
     /// Serve commands over a connected Unix domain socket with concurrent `Cancel` reading.
     #[cfg(unix)]
     pub fn serve_unix(&mut self, stream: std::os::unix::net::UnixStream) -> io::Result<()> {
@@ -898,7 +1118,12 @@ impl ExecutorServer {
 
     fn on_start(&mut self, start: Start) -> Value {
         let t0 = Instant::now();
-        self.devices = start.devices;
+        if !start.devices.is_empty() {
+            self.devices = start.devices;
+            self.engine_config.main_gpu = parse_first_device(&self.devices);
+        } else if self.devices.is_empty() {
+            self.engine_config.n_gpu_layers = 0;
+        }
         self.shared = start.shared;
 
         let display_min = start.display_limit.iter().copied().filter(|&n| n > 0).min();
@@ -907,12 +1132,6 @@ impl ExecutorServer {
             (a, b) => a.or(b),
         };
         let budget = start_budget.or_else(|| self.allocator.snapshot().budget_bytes);
-
-        if self.devices.is_empty() {
-            self.engine_config.n_gpu_layers = 0;
-        } else {
-            self.engine_config.main_gpu = parse_first_device(&self.devices);
-        }
 
         #[cfg(all(feature = "cuda", feature = "llama"))]
         if !start.import_only && !self.devices.is_empty() {
@@ -939,12 +1158,19 @@ impl ExecutorServer {
 
     fn on_load(&mut self, load: Load) -> Value {
         if self.constructions.contains_key(&load.construction) {
+            self.touch_lru(&load.construction);
             return json!({
                 "reply": "load",
                 "ok": true,
                 "reused": true,
                 "facts": LoadFacts::default(),
             });
+        }
+        // Evict least-recently-used construction(s) BEFORE allocating the replacement model so
+        // switching text encoders inside a shared `cozy-llama` daemon never holds two 8-24 GiB
+        // LLMs co-resident in VRAM.
+        if let Some(cap) = self.max_loaded_constructions {
+            self.evict_lru_to_capacity(cap.saturating_sub(1));
         }
         let t0 = Instant::now();
         let Some(binding) = load.models.first() else {
@@ -1155,8 +1381,9 @@ impl ExecutorServer {
             ..LoadFacts::default()
         };
 
+        let construction_name = load.construction;
         self.constructions.insert(
-            load.construction,
+            construction_name.clone(),
             LoadedConstruction {
                 snapshot: binding.snapshot.clone(),
                 checkpoint,
@@ -1167,6 +1394,7 @@ impl ExecutorServer {
                 engine,
             },
         );
+        self.touch_lru(&construction_name);
 
         json!({
             "reply": "load",
@@ -1245,7 +1473,31 @@ impl ExecutorServer {
         }
     }
 
-    fn on_map(&self, map: Map) -> Value {
+    fn on_map(&mut self, map: Map) -> Value {
+        if map.level == Level::Ram {
+            let unloaded = if map.construction.is_empty() || map.construction == "*" {
+                self.unload_all_constructions()
+            } else if self.unload_construction(&map.construction) {
+                1
+            } else {
+                return json!({
+                    "reply": "map",
+                    "ok": false,
+                    "request_id": map.request_id,
+                    "code": "construction_not_loaded",
+                    "detail": format!("construction `{}` is not loaded", map.construction),
+                    "terminal": "refused",
+                    "origin": "runtime",
+                });
+            };
+            return json!({
+                "reply": "map",
+                "ok": true,
+                "request_id": map.request_id,
+                "prepared": false,
+                "unloaded": unloaded,
+            });
+        }
         if !self.constructions.contains_key(&map.construction) {
             return json!({
                 "reply": "map",
@@ -1257,6 +1509,7 @@ impl ExecutorServer {
                 "origin": "runtime",
             });
         }
+        self.touch_lru(&map.construction);
         json!({
             "reply": "map",
             "ok": true,
@@ -1266,8 +1519,14 @@ impl ExecutorServer {
     }
 
     fn on_release(&mut self, release: Release) {
+        if release.constructions.is_empty()
+            || release.constructions.iter().any(|id| id == "*")
+        {
+            self.unload_all_constructions();
+            return;
+        }
         for id in release.constructions {
-            self.constructions.remove(&id);
+            self.unload_construction(&id);
         }
     }
 
@@ -1299,6 +1558,7 @@ impl ExecutorServer {
                 format!("construction `{}` is not loaded", invoke.construction),
             ));
         }
+        self.touch_lru(&invoke.construction);
 
         let cancel_flag = acquire_cancel_flag(&self.canceled, &invoke.request_id);
 
@@ -1672,6 +1932,102 @@ impl Drop for ExecutorServer {
             tracing::error!("cozy-llama shutdown error: {err}");
         }
     }
+}
+
+/// Serve one client connection against a shared `Arc<Mutex<ExecutorServer>>` with a dedicated
+/// reader thread so `Command::Cancel` interrupts an active `Invoke` lock-free.
+fn serve_shared_client_ipc(
+    server: Arc<Mutex<ExecutorServer>>,
+    mut stream: LocalStream,
+) -> io::Result<()> {
+    enum ReaderMsg {
+        Command(Command),
+        InvalidCommand(String),
+        Eof,
+        IoError(io::Error),
+    }
+
+    let mut reader = stream.try_clone()?;
+    let cancel_reg = server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancel_registry();
+    let (tx, rx) = mpsc::channel::<ReaderMsg>();
+    let reader_handle = std::thread::Builder::new()
+        .name("cozy-llama-shared-reader".into())
+        .spawn(move || loop {
+            match read_frame(&mut reader) {
+                Ok(None) => {
+                    let _ = tx.send(ReaderMsg::Eof);
+                    break;
+                }
+                Ok(Some(raw)) => match Command::decode(&raw) {
+                    Ok(Command::Cancel(cancel)) => {
+                        mark_cancelled(&cancel_reg, &cancel.request_id);
+                        if tx.send(ReaderMsg::Command(Command::Cancel(cancel))).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(cmd) => {
+                        if tx.send(ReaderMsg::Command(cmd)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if tx.send(ReaderMsg::InvalidCommand(err)).is_err() {
+                            break;
+                        }
+                    }
+                },
+                Err(err) => {
+                    let _ = tx.send(ReaderMsg::IoError(err));
+                    break;
+                }
+            }
+        })?;
+
+    let mut result = Ok(());
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            ReaderMsg::Command(cmd) => {
+                let reply_res = {
+                    let mut guard = server.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.handle(cmd, &mut stream)
+                };
+                match reply_res {
+                    Ok(Some(reply)) => {
+                        if let Err(err) = write_frame(&mut stream, &reply) {
+                            result = Err(err);
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        result = Err(err);
+                        break;
+                    }
+                }
+            }
+            ReaderMsg::InvalidCommand(err) => {
+                if let Err(io_err) = write_frame(&mut stream, &invalid_command_reply(err)) {
+                    result = Err(io_err);
+                    break;
+                }
+            }
+            ReaderMsg::Eof => break,
+            ReaderMsg::IoError(err) => {
+                result = Err(err);
+                break;
+            }
+        }
+    }
+    drop(rx);
+    if result.is_err() {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    } else {
+        let _ = reader_handle.join();
+    }
+    result
 }
 
 /// Emit one streaming text delta frame (`executor_api::Event::Progress`, `kind: "text"`).
@@ -3203,5 +3559,261 @@ mod tests {
         let cjk_label = describe_binding_label(&cjk_binding);
         assert!(cjk_label.starts_with("checkpoint "), "{cjk_label}");
         assert!(cjk_label.contains("モデルパス"), "{cjk_label}");
+    }
+
+    fn write_minimal_q8_checkpoint(store: &Store, seed_byte: u8) -> String {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor};
+        let chunk_ref = store.put_bytes(&vec![seed_byte; 34]).expect("put chunk");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen35"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Value::Object(gguf_kv));
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors: vec![Tensor {
+                    key: "blk.0.attn_q.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![1, 32],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "ggml.q8_0".into(),
+                            params: BTreeMap::from([("block_size".into(), 32u64.into())]),
+                        },
+                        parts: vec![Part {
+                            role: "blocks".into(),
+                            dtype: Dtype::U8,
+                            shape: vec![1, 1, 34],
+                            chunk: 0,
+                            offset: 0,
+                            length: 34,
+                        }],
+                    },
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        store
+            .put_bytes(&header.to_cbor().expect("cbor"))
+            .expect("put header")
+            .id()
+    }
+
+    #[test]
+    fn lru_eviction_and_map_ram_unload_keep_shared_server_bounded() {
+        use executor_api::Binding;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let snap_a = write_minimal_q8_checkpoint(&store, 0x11);
+        let snap_b = write_minimal_q8_checkpoint(&store, 0x22);
+
+        let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        server.set_max_loaded_constructions(Some(1));
+        let mut sink = Vec::new();
+
+        let make_load = |construction: &str, snap: &str| {
+            Command::Load(Box::new(Load {
+                construction: construction.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    store: dir.path().to_string_lossy().into_owned(),
+                    snapshot: snap.into(),
+                    components: vec!["text_encoder".into()],
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+
+        // Load A: resident count is 1.
+        let rep_a = server.handle(make_load("llm-a", &snap_a), &mut sink).unwrap().unwrap();
+        assert_eq!(rep_a["ok"], true);
+        assert_eq!(rep_a["reused"], false);
+        assert_eq!(server.loaded_constructions_lru(), vec!["llm-a"]);
+
+        // Re-loading A is a warm cache hit (`reused: true`).
+        let rep_a2 = server.handle(make_load("llm-a", &snap_a), &mut sink).unwrap().unwrap();
+        assert_eq!(rep_a2["ok"], true);
+        assert_eq!(rep_a2["reused"], true);
+        assert_eq!(server.loaded_construction_count(), 1);
+
+        // Loading B with max_loaded=1 evicts A cleanly BEFORE loading B.
+        let rep_b = server.handle(make_load("llm-b", &snap_b), &mut sink).unwrap().unwrap();
+        assert_eq!(rep_b["ok"], true);
+        assert_eq!(rep_b["reused"], false);
+        assert_eq!(server.loaded_constructions_lru(), vec!["llm-b"]);
+        assert!(!server.constructions.contains_key("llm-a"));
+
+        // Synchronous `Map(Level::Ram)` on `"*"` unloads all constructions while keeping server alive.
+        let unload_rep = server
+            .handle(
+                Command::Map(Map {
+                    construction: "*".into(),
+                    level: Level::Ram,
+                    ..Map::default()
+                }),
+                &mut sink,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(unload_rep["ok"], true);
+        assert_eq!(unload_rep["unloaded"], 1);
+        assert_eq!(server.loaded_construction_count(), 0);
+
+        // Server stays alive and immediately loads A again without respawning.
+        let rep_a3 = server.handle(make_load("llm-a", &snap_a), &mut sink).unwrap().unwrap();
+        assert_eq!(rep_a3["ok"], true);
+        assert_eq!(rep_a3["reused"], false);
+        assert_eq!(server.loaded_constructions_lru(), vec!["llm-a"]);
+    }
+
+    #[test]
+    fn multi_client_shared_listener_reuses_loaded_model_across_clients_and_swaps_cleanly() {
+        use executor_api::Binding;
+        let make_start = || {
+            Command::Start(Start {
+                devices: String::new(),
+                application: "cozy-llm".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: None,
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+            })
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let snap_a = write_minimal_q8_checkpoint(&store, 0x33);
+        let snap_b = write_minimal_q8_checkpoint(&store, 0x44);
+
+        let endpoint = dir.path().join("shared-llama.ipc");
+        let listener = LocalListener::bind(&endpoint).expect("bind multi-client listener");
+
+        let mut srv = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        srv.set_max_loaded_constructions(Some(1));
+        let shared = Arc::new(Mutex::new(srv));
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_thread = {
+            let shared = Arc::clone(&shared);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                ExecutorServer::serve_listen_multi(
+                    shared,
+                    listener,
+                    Some(Duration::from_millis(250)),
+                    stop,
+                )
+            })
+        };
+
+        let send_recv = |stream: &mut LocalStream, cmd: &Command| -> Value {
+            write_frame(&mut *stream, cmd).expect("write frame");
+            let raw = read_frame(&mut *stream).expect("read").expect("frame");
+            serde_json::from_slice(&raw).expect("json")
+        };
+
+        // Client 1 (e.g. `fibo-2`): connects, loads Qwen3-4B (`llm-shared-qwen`), then disconnects.
+        {
+            let mut c1 = connect_local_stream(&endpoint).expect("connect client 1");
+            let hello = send_recv(&mut c1, &Command::Hello);
+            assert_eq!(hello["ok"], true);
+            let start = send_recv(&mut c1, &make_start());
+            assert_eq!(start["ok"], true);
+            let load = send_recv(
+                &mut c1,
+                &Command::Load(Box::new(Load {
+                    construction: "llm-shared-qwen".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: String::new(),
+                    sequence_parallel_degree: 1,
+                    models: vec![Binding {
+                        store: dir.path().to_string_lossy().into_owned(),
+                        snapshot: snap_a.clone(),
+                        components: vec!["text_encoder".into()],
+                        ..Binding::default()
+                    }],
+                    attention_pin: String::new(),
+                })),
+            );
+            assert_eq!(load["ok"], true);
+            assert_eq!(load["reused"], false);
+        }
+
+        // Client 2 (e.g. `krea-2`): connects to the SAME daemon and gets an instant warm hit
+        // (`reused: true`) on `llm-shared-qwen`, then swaps to `llm-mistral` (evicting Qwen).
+        {
+            let mut c2 = connect_local_stream(&endpoint).expect("connect client 2");
+            assert_eq!(send_recv(&mut c2, &Command::Hello)["ok"], true);
+            assert_eq!(send_recv(&mut c2, &make_start())["ok"], true);
+            let load_hit = send_recv(
+                &mut c2,
+                &Command::Load(Box::new(Load {
+                    construction: "llm-shared-qwen".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: String::new(),
+                    sequence_parallel_degree: 1,
+                    models: vec![Binding {
+                        store: dir.path().to_string_lossy().into_owned(),
+                        snapshot: snap_a.clone(),
+                        components: vec!["text_encoder".into()],
+                        ..Binding::default()
+                    }],
+                    attention_pin: String::new(),
+                })),
+            );
+            assert_eq!(load_hit["ok"], true);
+            assert_eq!(
+                load_hit["reused"], true,
+                "sibling client sharing the same (snapshot, component) must reuse loaded model"
+            );
+
+            let load_swap = send_recv(
+                &mut c2,
+                &Command::Load(Box::new(Load {
+                    construction: "llm-mistral".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: String::new(),
+                    sequence_parallel_degree: 1,
+                    models: vec![Binding {
+                        store: dir.path().to_string_lossy().into_owned(),
+                        snapshot: snap_b.clone(),
+                        components: vec!["text_encoder".into()],
+                        ..Binding::default()
+                    }],
+                    attention_pin: String::new(),
+                })),
+            );
+            assert_eq!(load_swap["ok"], true);
+            assert_eq!(load_swap["reused"], false);
+        }
+
+        // Idle timeout exits cleanly once 0 clients remain connected; only `llm-mistral` was kept.
+        assert_eq!(
+            shared.lock().unwrap().loaded_constructions_lru(),
+            vec!["llm-mistral"]
+        );
+        srv_thread.join().expect("join multi server").expect("clean idle exit");
     }
 }

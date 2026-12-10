@@ -19,7 +19,26 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
+
+static NEXT_WARM_USE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_warm_use_seq() -> u64 {
+    NEXT_WARM_USE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Residency tier of a cached warm runner inside [`WarmRunnerCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmResidency {
+    /// Runner is mapped on GPU (weight regions and captured graphs live in VRAM / paging).
+    Gpu,
+    /// Runner has been demoted to host RAM via `Command::Map(Level::Ram)`: all idle GPU physical
+    /// pages were reclaimed through `varena::reclaim_idle`, while pre-packed host-RAM weight
+    /// buffers (`CheckpointRegionSource`) and stable-VA `StepGraph`s remain resident in host RAM
+    /// for fast PCIe H2D reload on the next `Invoke` or `Map(Level::Gpu)`.
+    HostRam,
+}
 
 use strassen::adapter::QuantPolicy;
 use strassen::models::ModelFamily;
@@ -154,6 +173,8 @@ impl WarmRunnerKey {
 pub struct WarmCacheEntry<T> {
     pub key: WarmRunnerKey,
     pub value: T,
+    pub residency: WarmResidency,
+    pub last_used_seq: u64,
 }
 
 /// Thread-safe, zero-`unsafe` warm runner cache slot guarded by `Mutex<Option<WarmCacheEntry<T>>>`.
@@ -178,12 +199,58 @@ impl<T> WarmRunnerCache<T> {
         }
     }
 
-    /// Returns `true` when a warm runner is currently cached.
+    /// Returns `true` when a warm runner is currently cached (either on GPU or in host RAM).
     pub fn is_occupied(&self) -> bool {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
+    }
+
+    /// Returns the current [`WarmResidency`] tier if a runner is cached.
+    pub fn residency(&self) -> Option<WarmResidency> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|entry| entry.residency)
+    }
+
+    /// Returns the monotonic last-use sequence number for LRU host-RAM eviction, if occupied.
+    pub fn last_used_seq(&self) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|entry| entry.last_used_seq)
+    }
+
+    /// Demote the cached runner from GPU residency to host-RAM residency (`WarmResidency::HostRam`)
+    /// WITHOUT dropping the underlying runner (preserving pre-packed `CheckpointRegionSource` host
+    /// buffers and stable-VA `StepGraph`s). Returns the runner's GPU device ordinal so the caller
+    /// can reclaim 100% of its idle GPU physical pages via `varena::reclaim_idle`.
+    pub fn demote_to_ram(&self) -> Option<i32> {
+        self.demote_to_ram_with(|_| {})
+    }
+
+    /// Same as [`Self::demote_to_ram`], running `on_demote` on the cached runner (e.g. to release
+    /// non-`varena` GPU step scratch tensors) before transitioning residency to `HostRam`.
+    pub fn demote_to_ram_with(&self, on_demote: impl FnOnce(&mut T)) -> Option<i32> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.as_mut()?;
+        on_demote(&mut entry.value);
+        entry.residency = WarmResidency::HostRam;
+        entry.last_used_seq = next_warm_use_seq();
+        Some(entry.key.device)
+    }
+
+    /// Promote a host-RAM resident runner back to [`WarmResidency::Gpu`] without rebuilding it.
+    pub fn promote_to_gpu(&self) -> Option<i32> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.as_mut()?;
+        entry.residency = WarmResidency::Gpu;
+        entry.last_used_seq = next_warm_use_seq();
+        Some(entry.key.device)
     }
 
     /// Returns a clone of the cached [`WarmRunnerKey`], if occupied.
@@ -226,11 +293,17 @@ impl<T> WarmRunnerCache<T> {
         (matched, evicted_device)
     }
 
-    /// Stores a warm runner under `key`, dropping any previous entry outside the lock.
+    /// Stores a warm runner under `key` at [`WarmResidency::Gpu`], dropping any previous entry
+    /// outside the lock.
     pub fn insert(&self, key: WarmRunnerKey, value: T) {
         let previous = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.replace(WarmCacheEntry { key, value })
+            guard.replace(WarmCacheEntry {
+                key,
+                value,
+                residency: WarmResidency::Gpu,
+                last_used_seq: next_warm_use_seq(),
+            })
         };
         drop(previous);
     }
@@ -262,6 +335,18 @@ pub(crate) enum WarmRunner {
     BiRefNet(Box<crate::birefnet_app::WarmBiRefNetRunner>),
     UpscaleDat2(Box<crate::upscale_dat2_app::WarmUpscaleDat2Runner>),
     Anima(Box<crate::anima_app::WarmAnimaRunner>),
+}
+
+#[cfg(feature = "cuda")]
+impl WarmRunner {
+    /// Release non-`varena` GPU ephemeral activation caches (such as SDXL's step scratch state)
+    /// when demoting a warm runner to host RAM, so `varena::reclaim_idle` returns 100% of GPU
+    /// physical pages while pre-packed weight regions remain resident in host RAM.
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        if let Self::Sdxl(runner) = self {
+            runner.clear_step_cache();
+        }
+    }
 }
 
 /// Type alias for the warm runner cache slot carried on `LoadedConstruction`.
@@ -829,5 +914,54 @@ mod tests {
             build_upscale_dat2_warm_key(0, 24 << 30, "p1", "upscaler", "net.", Path::new("/a/lib.so"), QuantPolicy::force_bf16()),
             build_upscale_dat2_warm_key(0, 24 << 30, "p1", "upscaler", "", Path::new("/a/lib.so"), QuantPolicy::force_bf16()),
         );
+    }
+
+    #[test]
+    fn demote_to_ram_preserves_runner_for_host_ram_hit_and_promote_to_gpu() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let cache = WarmRunnerCache::new();
+        let key = base_key();
+
+        cache.insert(
+            key.clone(),
+            DropTracker {
+                id: 7,
+                drops: Arc::clone(&drops),
+            },
+        );
+        assert_eq!(cache.residency(), Some(WarmResidency::Gpu));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Demoting to host RAM transitions residency to `HostRam` WITHOUT dropping the runner.
+        let mut ephemeral_cleared = false;
+        let dev = cache.demote_to_ram_with(|tracker| {
+            assert_eq!(tracker.id, 7);
+            ephemeral_cleared = true;
+        });
+        assert_eq!(dev, Some(0));
+        assert!(ephemeral_cleared);
+        assert_eq!(cache.residency(), Some(WarmResidency::HostRam));
+        assert!(cache.is_occupied());
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "demote_to_ram must NOT drop the cached runner"
+        );
+
+        // Promoting back to GPU flips residency without dropping.
+        assert_eq!(cache.promote_to_gpu(), Some(0));
+        assert_eq!(cache.residency(), Some(WarmResidency::Gpu));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Demote again and verify `take_matching_or_evict` hits the `HostRam` runner cleanly!
+        assert_eq!(cache.demote_to_ram(), Some(0));
+        assert_eq!(cache.residency(), Some(WarmResidency::HostRam));
+        let (hit, evicted_dev) = cache.take_matching_or_evict(&key);
+        assert_eq!(evicted_dev, None);
+        let tracker = hit.expect("HostRam runner must still satisfy matching WarmRunnerKey");
+        assert_eq!(tracker.id, 7);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(tracker);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

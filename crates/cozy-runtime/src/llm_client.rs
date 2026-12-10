@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use executor_api::{
-    Binding, Command, Frame, Invoke, Json, Load, PrepareRequest, RESULT_DOCUMENT, Release, Start,
-    read_frame, write_frame,
+    Binding, Command, Frame, Invoke, Json, Level, Load, Map, PrepareRequest, RESULT_DOCUMENT,
+    Release, Start, read_frame, write_frame,
 };
 use platform::ipc::LocalStream;
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,15 @@ pub const ENV_COZY_LLAMA_MODEL_STORE: &str = "COZY_LLAMA_MODEL_STORE";
 pub const ENV_COZY_LLAMA_MODEL_COMPONENT: &str = "COZY_LLAMA_MODEL_COMPONENT";
 /// Environment variable overriding the native `cozy-llama` / `cozy-llm` companion binary path.
 pub const ENV_COZY_NATIVE_LLM_BIN: &str = "COZY_NATIVE_LLM_BIN";
+/// Environment variable toggling shared per-GPU multi-client `cozy-llama` daemon reuse
+/// (`0`/`false` disables sharing and spawns a private per-session companion child).
+pub const ENV_COZY_LLAMA_SHARED: &str = "COZY_LLAMA_SHARED";
+/// Optional directory where shared per-GPU `cozy-llama` IPC sockets and lockfiles are stored.
+pub const ENV_COZY_LLAMA_SHARED_DIR: &str = "COZY_LLAMA_SHARED_DIR";
+
+/// Default idle shutdown timeout (seconds) for auto-spawned shared per-GPU `cozy-llama` daemons
+/// once zero clients remain connected.
+const DEFAULT_SHARED_DAEMON_IDLE_TIMEOUT_SECS: u64 = 120;
 
 /// Default maximum wait for an auto-spawned companion `cozy-llama` process to open its IPC socket.
 const DEFAULT_AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -103,6 +112,15 @@ pub struct LlmClientConfig {
     pub companion_bin: Option<PathBuf>,
     /// Optional working root directory passed as `--root <DIR>` to an auto-spawned `cozy-llama`.
     pub companion_root: Option<PathBuf>,
+    /// When `endpoint` is `None` and `auto_spawn` is `true`, share a single persistent
+    /// multi-client `cozy-llama` daemon per GPU across sibling `cozy-runtime` processes instead of
+    /// spawning a private single-client child per package.
+    ///
+    /// Defaults to `false` in [`LlmClientConfig::default`] (preserving isolated unit tests) and
+    /// `true` in [`LlmClientConfig::from_env`] unless `COZY_LLAMA_SHARED=0`.
+    pub shared_daemon: bool,
+    /// Optional explicit directory for per-GPU shared `cozy-llama` IPC sockets.
+    pub shared_daemon_dir: Option<PathBuf>,
     /// Maximum allowed hidden-state spool artifact bytes.
     pub max_output_bytes: u64,
     /// Optional explicit directory under which temporary IPC spool subdirectories are created.
@@ -123,6 +141,8 @@ impl Default for LlmClientConfig {
             auto_spawn: false,
             companion_bin: None,
             companion_root: None,
+            shared_daemon: false,
+            shared_daemon_dir: None,
             max_output_bytes: DEFAULT_LLM_MAX_OUTPUT_BYTES,
             spool_root: None,
         }
@@ -132,8 +152,8 @@ impl Default for LlmClientConfig {
 impl LlmClientConfig {
     /// Construct configuration populated from process environment variables (`COZY_LLAMA_SOCKET` /
     /// `COZY_LLM_SOCKET`, `COZY_PRECOMPUTED_HIDDEN_STATES`, `COZY_LLAMA_MODEL_SNAPSHOT`,
-    /// `COZY_LLAMA_MODEL_STORE`, and `COZY_LLAMA_MODEL_COMPONENT`), with `auto_spawn` enabled for
-    /// live zero-Python runtime pods.
+    /// `COZY_LLAMA_MODEL_STORE`, `COZY_LLAMA_MODEL_COMPONENT`, `COZY_LLAMA_SHARED`, and
+    /// `COZY_LLAMA_SHARED_DIR`), with `auto_spawn` and `shared_daemon` enabled for live pods.
     pub fn from_env() -> Self {
         let endpoint = std::env::var_os(ENV_COZY_LLAMA_SOCKET)
             .or_else(|| std::env::var_os(ENV_COZY_LLM_SOCKET))
@@ -151,6 +171,13 @@ impl LlmClientConfig {
         let model_component = std::env::var(ENV_COZY_LLAMA_MODEL_COMPONENT)
             .ok()
             .filter(|v| !v.is_empty());
+        let shared_daemon = std::env::var(ENV_COZY_LLAMA_SHARED)
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
+        let shared_daemon_dir = std::env::var_os(ENV_COZY_LLAMA_SHARED_DIR)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Self {
             endpoint,
             model_snapshot,
@@ -158,6 +185,8 @@ impl LlmClientConfig {
             model_component,
             precomputed_safetensors,
             auto_spawn: true,
+            shared_daemon,
+            shared_daemon_dir,
             ..Self::default()
         }
     }
@@ -180,9 +209,44 @@ impl LlmClientConfig {
             auto_spawn: self.auto_spawn,
             companion_bin: self.companion_bin.clone().or(env_cfg.companion_bin),
             companion_root: self.companion_root.clone().or(env_cfg.companion_root),
+            shared_daemon: self.shared_daemon,
+            shared_daemon_dir: self.shared_daemon_dir.clone().or(env_cfg.shared_daemon_dir),
             max_output_bytes: self.max_output_bytes,
             spool_root: self.spool_root.clone(),
         }
+    }
+}
+
+/// Canonical DiT-family-agnostic `cozy-llama` construction key derived solely from
+/// `(snapshot_sha, component)` so sibling diffusion packages sharing the same text encoder
+/// (e.g. `fibo-2`, `krea-2`, `p-h3-image`, `flux-3-klein` sharing Qwen3-4B) reuse one resident
+/// model in the shared GPU `cozy-llama` daemon with zero reload and zero duplicate VRAM.
+pub fn llm_construction_key(snapshot: &Path, component: Option<&str>) -> String {
+    let raw = snapshot.to_string_lossy();
+    let trimmed = raw.strip_prefix("sha256:").unwrap_or(&raw);
+    let tag: String = if trimmed.len() >= 12 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        trimmed[..12].to_ascii_lowercase()
+    } else {
+        tensorfs::sha256::hex_digest(raw.as_bytes())[..12].to_owned()
+    };
+    let comp = component
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| {
+            c.chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .take(32)
+                .collect::<String>()
+        });
+    match comp {
+        Some(c) if !c.is_empty() => format!("llm-{tag}-{c}"),
+        _ => format!("llm-{tag}"),
     }
 }
 
@@ -1079,6 +1143,9 @@ pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
     // clean EOF before `ManagedLlamaProcess::drop` waits / kills / reaps it.
     stream: S,
     managed_child: Option<ManagedLlamaProcess>,
+    /// PID reported by the remote `cozy-llama` process in its `Hello` reply (covers both
+    /// auto-spawned managed children and shared per-GPU multi-client daemons).
+    remote_pid: Option<u32>,
     devices: String,
     construction: String,
     max_output_bytes: u64,
@@ -1095,12 +1162,60 @@ impl<S: Read + Write> CozyLlamaClient<S> {
     pub fn child_pid(&self) -> Option<u32> {
         self.managed_child.as_ref().map(|child| child.child.id())
     }
+
+    /// OS process ID of the `cozy-llama` daemon (either managed child or shared GPU daemon
+    /// reported in `Hello.pid`), used by `LlmSidecarVramDonor` for NVML accounting.
+    pub fn daemon_pid(&self) -> Option<u32> {
+        self.child_pid().or(self.remote_pid)
+    }
+
+    /// Returns `true` when connected to a shared / externally-managed `cozy-llama` daemon rather
+    /// than a private child process owned by this client.
+    pub fn is_shared_daemon(&self) -> bool {
+        self.managed_child.is_none()
+    }
+
+    /// Synchronously unload all resident model weights inside the connected `cozy-llama` process
+    /// via `Command::Map(Level::Ram)` (releasing 8–24 GiB of LLM VRAM while keeping the process
+    /// and CUDA context warm for fast subsequent `Load`).
+    pub fn unload_to_ram(&mut self) -> Result<()> {
+        if !self.started {
+            return Ok(());
+        }
+        let target = if self.loaded && !self.construction.is_empty() {
+            self.construction.clone()
+        } else {
+            "*".to_owned()
+        };
+        let reply = self.send_and_recv(&Command::Map(Map {
+            construction: "*".into(),
+            level: Level::Ram,
+            ..Default::default()
+        }))?;
+        if !reply.ok {
+            // Graceful fallback for older `cozy-llama` binaries that don't support wildcard
+            // `Map(Level::Ram)`: send fire-and-forget `Release` for the active construction.
+            if target != "*" {
+                let _ = write_frame(
+                    &mut self.stream,
+                    &Command::Release(Release {
+                        constructions: vec![target],
+                    }),
+                );
+            }
+        }
+        self.loaded = false;
+        self.loaded_snapshot = None;
+        self.loaded_store = None;
+        self.loaded_component = None;
+        Ok(())
+    }
 }
 
 impl CozyLlamaClient<LocalStream> {
     /// Dial a running `cozy-llama` IPC listener (Unix domain socket on Linux/macOS, Windows Named
-    /// Pipe on Windows) — or lazily spawn a managed companion `cozy-llama` child process when
-    /// `config.endpoint` is `None` and `config.auto_spawn` is enabled — and perform the
+    /// Pipe on Windows) — or reuse/lazily spawn a shared per-GPU multi-client `cozy-llama` daemon
+    /// (or private companion child when `shared_daemon == false`) — and perform the
     /// `Hello -> Start -> [Load]` handshake.
     pub fn connect(config: &LlmClientConfig) -> Result<Self> {
         let (stream, managed_child) = if let Some(endpoint) = config.endpoint.as_deref() {
@@ -1111,6 +1226,8 @@ impl CozyLlamaClient<LocalStream> {
                 ))
             })?;
             (stream, None)
+        } else if config.auto_spawn && config.shared_daemon {
+            connect_or_spawn_shared_llama(config)?
         } else if config.auto_spawn {
             let (stream, managed) = spawn_companion_llama(config)?;
             (stream, Some(managed))
@@ -1136,81 +1253,19 @@ impl CozyLlamaClient<LocalStream> {
     }
 
     /// Execute one hidden-state query reusing an existing persistent `CozyLlamaClient` connection
-    /// in `cache` (avoiding closing the socket after every request, which would terminate a
-    /// single-session `cozy-llama --listen` worker on EOF). Reconnects once cleanly if the cached
-    /// stream hits EOF/broken pipe.
+    /// in `cache` (avoiding closing the socket after every request, and cleanly releasing the
+    /// previous construction before loading a replacement whenever the checkpoint/component/lane
+    /// changes). Reconnects once cleanly if the cached stream hits EOF/broken pipe.
     pub fn extract_reusing(
         cache: &mut Option<Self>,
         config: &LlmClientConfig,
         query: &LlmHiddenStateQuery,
     ) -> Result<ExtractedHiddenStates> {
-        // When `devices` changes on a live cached connection, drop the old socket first so
-        // `Command::Start` is re-sent cleanly with the new CUDA device specification.
-        let device_changed = cache
-            .as_ref()
-            .is_some_and(|c| !config.devices.is_empty() && c.devices != config.devices);
-        if device_changed {
-            *cache = None;
-        }
-
-        let was_cached = cache.is_some();
-        if let Some(client) = cache.as_mut() {
-            let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
-            let binding_changed = config.model_snapshot.is_some()
-                && (client.loaded_snapshot != config.model_snapshot
-                    || client.loaded_store != config.model_store
-                    || client.loaded_component.as_deref() != norm_comp);
-            let needs_load = client.construction != config.construction
-                || (!client.loaded && config.model_snapshot.is_some())
-                || binding_changed;
-            if needs_load {
-                client.construction = config.construction.clone();
-                client.loaded = false;
-                match client.handshake_inner(
-                    config.model_snapshot.as_deref(),
-                    config.model_store.as_deref(),
-                    config.model_component.as_deref(),
-                ) {
-                    Ok(()) => {}
-                    Err(Error::Io(_)) => {
-                        // Drop the dead socket BEFORE redialing so single-session listeners can
-                        // unblock and a failed reconnect never leaves a dead client in `cache`.
-                        *cache = None;
-                        *cache = Some(Self::connect(config)?);
-                    }
-                    Err(other) => return Err(other),
-                }
-            }
-        } else {
-            *cache = Some(Self::connect(config)?);
-        }
-        if was_cached {
-            let first_try = cache
-                .as_mut()
-                .expect("client initialized above")
-                .extract_hidden_states_inner(query);
-            match first_try {
-                Ok(hs) => Ok(hs),
-                Err(Error::Io(_)) => {
-                    // Cached connection closed/broken: reconnect once and retry cleanly.
-                    *cache = None;
-                    let mut fresh = Self::connect(config)?;
-                    let hs = fresh.extract_hidden_states(query)?;
-                    *cache = Some(fresh);
-                    Ok(hs)
-                }
-                Err(other) => Err(other),
-            }
-        } else {
-            let res = cache
-                .as_mut()
-                .expect("client initialized above")
-                .extract_hidden_states(query);
-            if res.is_err() {
-                *cache = None;
-            }
-            res
-        }
+        Self::with_reused_client(cache, config, |c| c.extract_hidden_states_inner(query))
+            .map_err(|e| match cache.as_mut() {
+                Some(c) => c.enrich_io_error("extract_hidden_states", e),
+                None => e,
+            })
     }
     /// Ensure `cache` holds a live `CozyLlamaClient` matching `config` (reconnecting or reloading
     /// on device/snapshot/component/construction changes) and invoke `op`.
@@ -1352,6 +1407,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         Self {
             stream,
             managed_child: None,
+            remote_pid: None,
             devices: devices.into(),
             construction: construction.into(),
             max_output_bytes,
@@ -1407,6 +1463,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                     None,
                     None,
                 )));
+            }
+            if hello.hello.pid > 0 {
+                self.remote_pid = Some(hello.hello.pid);
             }
 
             let start = self.send_and_recv(&Command::Start(Start {
@@ -3599,6 +3658,276 @@ fn read_stderr_excerpt(stderr_path: &Path) -> String {
     }
 }
 
+/// Compute the deterministic per-GPU shared `cozy-llama` IPC socket path for `config`.
+pub(crate) fn shared_daemon_socket_path(config: &LlmClientConfig) -> PathBuf {
+    let dev_tag = parse_cuda_ordinal_for_llama(&config.devices)
+        .map(|ord| format!("gpu{ord}"))
+        .unwrap_or_else(|| "cpu".to_owned());
+    let file_name = format!("cozy-llama-{dev_tag}.ipc");
+
+    let fits_unix_limit = |candidate: &Path| -> bool {
+        #[cfg(unix)]
+        {
+            candidate.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = candidate;
+            true
+        }
+    };
+
+    if let Some(dir) = config.shared_daemon_dir.as_deref() {
+        let candidate = dir.join(&file_name);
+        if fits_unix_limit(&candidate) {
+            return candidate;
+        }
+    }
+    if let Some(root) = config.companion_root.as_deref() {
+        let candidate = root.join("run").join(&file_name);
+        if fits_unix_limit(&candidate) {
+            return candidate;
+        }
+    }
+    if let Some(spool) = config.spool_root.as_deref() {
+        let candidate = spool.join(&file_name);
+        if fits_unix_limit(&candidate) {
+            return candidate;
+        }
+    }
+    let user_tag = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "cozy".into())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect::<String>();
+    let dir_name = if user_tag.is_empty() {
+        "cozy-llama".to_owned()
+    } else {
+        format!("cozy-llama-{user_tag}")
+    };
+    std::env::temp_dir().join(dir_name).join(file_name)
+}
+
+/// Pure-Rust lockfile guard (`O_CREAT | O_EXCL` via `create_new(true)`, zero `unsafe`) serializing
+/// shared per-GPU `cozy-llama` daemon startup across sibling `cozy-runtime` processes.
+struct SharedDaemonSpawnLock {
+    path: PathBuf,
+}
+
+impl SharedDaemonSpawnLock {
+    fn acquire(lock_path: &Path, timeout: Duration) -> io::Result<Self> {
+        let deadline = Instant::now() + timeout;
+        let stale_after = Duration::from_secs(20);
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Self {
+                        path: lock_path.to_path_buf(),
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && modified.elapsed().unwrap_or(Duration::ZERO) >= stale_after
+                    {
+                        let _ = fs::remove_file(lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "timed out waiting for shared cozy-llama startup lock {}",
+                                lock_path.display()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Drop for SharedDaemonSpawnLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Connect to an already-running shared per-GPU `cozy-llama --multi-client` daemon, or atomically
+/// spawn one if none is listening yet. Falls back cleanly to a private managed companion child if
+/// the discovered binary is an older version without `--multi-client`.
+fn connect_or_spawn_shared_llama(
+    config: &LlmClientConfig,
+) -> Result<(LocalStream, Option<ManagedLlamaProcess>)> {
+    let socket_path = shared_daemon_socket_path(config);
+
+    // Fast path: warm shared daemon already listening on this GPU -> instant connect (<1 ms).
+    if let Ok(stream) = connect_local_stream(&socket_path) {
+        tracing::info!(
+            socket = %socket_path.display(),
+            devices = %config.devices,
+            "connected to warm shared per-GPU cozy-llama daemon"
+        );
+        return Ok((stream, None));
+    }
+
+    let parent = socket_path
+        .parent()
+        .ok_or_else(|| Error::Config(format!("invalid shared socket path {}", socket_path.display())))?;
+    fs::create_dir_all(parent).map_err(|e| {
+        Error::Config(format!(
+            "failed to create shared cozy-llama directory {}: {e}",
+            parent.display()
+        ))
+    })?;
+
+    let lock_path = socket_path.with_extension("lock");
+    let _lock = SharedDaemonSpawnLock::acquire(&lock_path, DEFAULT_AUTO_SPAWN_TIMEOUT).map_err(
+        |e| {
+            Error::Config(format!(
+                "failed to acquire shared cozy-llama startup lock {}: {e}",
+                lock_path.display()
+            ))
+        },
+    )?;
+
+    // Double-check after acquiring startup lock: a sibling `cozy-runtime` may have just spawned it.
+    if let Ok(stream) = connect_local_stream(&socket_path) {
+        tracing::info!(
+            socket = %socket_path.display(),
+            devices = %config.devices,
+            "connected to shared per-GPU cozy-llama daemon spawned by peer"
+        );
+        return Ok((stream, None));
+    }
+
+    // Stale socket file from a previously terminated daemon: remove before binding.
+    #[cfg(unix)]
+    if socket_path.exists() {
+        let _ = fs::remove_file(&socket_path);
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        if let Some(dev) = parse_cuda_ordinal_for_llama(&config.devices) {
+            const COMPANION_LLAMA_HEADROOM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
+            let _ = varena::activate(dev, false);
+            let _ = varena::ensure_free_from_idle_peers(dev, COMPANION_LLAMA_HEADROOM_BYTES);
+        }
+    }
+
+    let bin = discover_companion_llama_binary(config)?;
+    let root_dir = config
+        .companion_root
+        .clone()
+        .or_else(|| {
+            std::env::var_os("COZY_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| config.spool_root.clone())
+        .unwrap_or_else(|| parent.to_path_buf());
+    let stderr_path = socket_path.with_extension("stderr.log");
+    let stderr_stdio = fs::File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    tracing::info!(
+        bin = %bin.display(),
+        socket = %socket_path.display(),
+        root = %root_dir.display(),
+        devices = %config.devices,
+        "spawning shared multi-client per-GPU cozy-llama daemon"
+    );
+
+    let mut cmd = ProcessCommand::new(&bin);
+    cmd.arg("--listen")
+        .arg(&socket_path)
+        .arg("--root")
+        .arg(&root_dir)
+        .arg("--multi-client")
+        .arg("--max-loaded")
+        .arg("1")
+        .arg("--idle-timeout-secs")
+        .arg(DEFAULT_SHARED_DAEMON_IDLE_TIMEOUT_SECS.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_stdio);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        Error::Config(format!(
+            "failed to spawn shared cozy-llama daemon ({}): {err}",
+            bin.display()
+        ))
+    })?;
+    drop(cmd);
+
+    let deadline = Instant::now() + DEFAULT_AUTO_SPAWN_TIMEOUT;
+    let stream = loop {
+        let last_connect_err = match connect_local_stream(&socket_path) {
+            Ok(stream) => break stream,
+            Err(err) => err,
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr_excerpt = read_stderr_excerpt(&stderr_path);
+                if stderr_excerpt.contains("multi-client")
+                    || stderr_excerpt.contains("unexpected argument")
+                {
+                    tracing::warn!(
+                        bin = %bin.display(),
+                        "discovered cozy-llama binary lacks --multi-client; falling back to private companion child"
+                    );
+                    let (stream, managed) = spawn_companion_llama(config)?;
+                    return Ok((stream, Some(managed)));
+                }
+                return Err(Error::Config(format!(
+                    "shared cozy-llama daemon ({}) exited early with {status} before opening IPC socket {}{}",
+                    bin.display(),
+                    socket_path.display(),
+                    stderr_excerpt,
+                )));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Config(format!(
+                    "failed to poll shared cozy-llama daemon ({}): {err}",
+                    bin.display()
+                )));
+            }
+        }
+        if Instant::now() >= deadline {
+            let stderr_excerpt = read_stderr_excerpt(&stderr_path);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Config(format!(
+                "timed out after {}s waiting for shared cozy-llama daemon ({}) to listen on {} (last connect error: {last_connect_err}){}",
+                DEFAULT_AUTO_SPAWN_TIMEOUT.as_secs(),
+                bin.display(),
+                socket_path.display(),
+                stderr_excerpt,
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    // Intentionally detach `child` without killing it: the shared daemon outlives individual
+    // `cozy-runtime` sessions and exits cleanly via `--idle-timeout-secs` once all clients leave.
+    Ok((stream, None))
+}
+
 fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, ManagedLlamaProcess)> {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
@@ -3620,7 +3949,6 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
     )
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
 fn parse_cuda_ordinal_for_llama(devices: &str) -> Option<i32> {
     for tok in devices.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
         let trimmed = tok.trim();
@@ -4475,6 +4803,7 @@ pub(crate) mod tests {
                                 ..Frame::default()
                             }
                         }
+                        Command::Release(_) => continue,
                         _ => Frame {
                             reply: "ok".into(),
                             ok: true,
@@ -5111,5 +5440,171 @@ pub(crate) mod tests {
         let h3_ref =
             LlmHiddenStateQuery::minimax_h3_qwen3_vl("", Qwen3VlMode::Ref2va, vec![img], Some(5120));
         assert_eq!(h3_ref.prompt, "");
+    }
+
+    #[test]
+    fn llm_construction_key_is_family_agnostic_and_distinguishes_snapshot_and_component() {
+        let sha_a = Path::new("sha256:ABCDEF0123456789abcdef0123456789");
+        let sha_b = Path::new("sha256:99999999999988888888888888888888");
+        assert_eq!(
+            llm_construction_key(sha_a, Some("text_encoder")),
+            "llm-abcdef012345-text_encoder"
+        );
+        assert_eq!(
+            llm_construction_key(sha_a, Some("upsampler")),
+            "llm-abcdef012345-upsampler"
+        );
+        assert_eq!(llm_construction_key(sha_a, None), "llm-abcdef012345");
+        assert_ne!(
+            llm_construction_key(sha_a, Some("text_encoder")),
+            llm_construction_key(sha_b, Some("text_encoder"))
+        );
+    }
+
+    #[test]
+    fn extract_reusing_releases_previous_construction_before_loading_replacement_and_supports_unload_to_ram() {
+        // Regression for live GPU finding (`ramiris`): switching checkpoints/lanes within the same
+        // `cozy-runtime` session (e.g. `flux-2-klein-9b int8` -> `9b bf16` -> `4b bf16`) MUST send
+        // `Command::Release` for the old construction BEFORE sending `Command::Load` for the new
+        // one so `cozy-llama` never retains 33+ GiB of stale LLMs in VRAM.
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("swap-release.ipc");
+        let listener = platform::ipc::LocalListener::bind(&sock).unwrap();
+
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let events_srv = std::sync::Arc::clone(&events);
+        let srv = std::thread::spawn(move || {
+            let own = platform::process::Birth::own()
+                .and_then(|b| platform::process::Exact::open(&b))
+                .unwrap()
+                .unwrap();
+            let mut stream = listener.accept_unless(&own).unwrap().unwrap();
+            let mut active: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut prepared_req: Option<String> = None;
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                match Command::decode(&raw).unwrap() {
+                    Command::Hello => {
+                        write_frame(
+                            &mut stream,
+                            &json!({"reply": "hello", "ok": true, "pid": std::process::id()}),
+                        )
+                        .unwrap();
+                    }
+                    Command::Start(_) => {
+                        write_frame(&mut stream, &json!({"reply": "start", "ok": true})).unwrap();
+                    }
+                    Command::Load(load) => {
+                        events_srv
+                            .lock()
+                            .unwrap()
+                            .push(format!("load:{}", load.construction));
+                        active.insert(load.construction);
+                        write_frame(&mut stream, &json!({"reply": "load", "ok": true})).unwrap();
+                    }
+                    Command::Release(rel) => {
+                        for c in &rel.constructions {
+                            events_srv.lock().unwrap().push(format!("release:{c}"));
+                            active.remove(c);
+                        }
+                    }
+                    Command::Map(map) => {
+                        events_srv.lock().unwrap().push(format!(
+                            "map:{}:{:?}",
+                            map.construction, map.level
+                        ));
+                        if map.level == Level::Ram {
+                            if map.construction == "*" {
+                                active.clear();
+                            } else {
+                                active.remove(&map.construction);
+                            }
+                        }
+                        write_frame(&mut stream, &json!({"reply": "map", "ok": true})).unwrap();
+                    }
+                    Command::PrepareRequest(req) => {
+                        prepared_req = Some(req.request_id.clone());
+                        write_frame(
+                            &mut stream,
+                            &json!({"reply": "prepare_request", "ok": true, "request_id": req.request_id}),
+                        )
+                        .unwrap();
+                    }
+                    Command::Invoke(inv) => {
+                        let _ = prepared_req.take();
+                        let hs = synthetic_hidden_states("ok", 2, 8, &["l_out-8"]);
+                        let bytes = encode_hidden_states_safetensors(&hs).unwrap();
+                        let st_path = inv.spool.join("tensor-hidden_states.safetensors");
+                        fs::write(&st_path, &bytes).unwrap();
+                        let doc = json!({
+                            "mode": "encode_hidden_states",
+                            "artifact": { "filename": "tensor-hidden_states.safetensors" },
+                        });
+                        fs::write(
+                            inv.spool.join(RESULT_DOCUMENT),
+                            serde_json::to_vec(&doc).unwrap(),
+                        )
+                        .unwrap();
+                        write_frame(
+                            &mut stream,
+                            &json!({
+                                "reply": "invoke",
+                                "ok": true,
+                                "request_id": inv.request_id,
+                                "quiescent": true,
+                                "outcome": {"terminal": "succeeded"},
+                                "result_ref": {"digest": "sha256:00", "length": 1}
+                            }),
+                        )
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut cache: Option<CozyLlamaClient> = None;
+        let mut query = LlmHiddenStateQuery::flux2("sunflower", Flux2EncoderProfile::Klein4B);
+        query.expected_hidden_dim = Some(8);
+
+        let cfg_1 = LlmClientConfig {
+            endpoint: Some(sock.clone()),
+            construction: "llm-111111111111-text_encoder".into(),
+            model_snapshot: Some(PathBuf::from("sha256:111111111111")),
+            model_component: Some("text_encoder".into()),
+            ..LlmClientConfig::default()
+        };
+        let _ = CozyLlamaClient::extract_reusing(&mut cache, &cfg_1, &query).unwrap();
+        assert!(cache.as_ref().unwrap().daemon_pid().is_some());
+
+        // Switching to a second checkpoint MUST release `llm-111111111111-text_encoder` BEFORE
+        // loading `llm-222222222222-text_encoder`.
+        let cfg_2 = LlmClientConfig {
+            endpoint: Some(sock.clone()),
+            construction: "llm-222222222222-text_encoder".into(),
+            model_snapshot: Some(PathBuf::from("sha256:222222222222")),
+            model_component: Some("text_encoder".into()),
+            ..LlmClientConfig::default()
+        };
+        let _ = CozyLlamaClient::extract_reusing(&mut cache, &cfg_2, &query).unwrap();
+
+        // Explicit `unload_to_ram()` sends synchronous `Map(Level::Ram)` on `"*"` while keeping
+        // the IPC connection warm so a subsequent `extract_reusing` reloads cleanly in-process.
+        cache.as_mut().unwrap().unload_to_ram().unwrap();
+        let _ = CozyLlamaClient::extract_reusing(&mut cache, &cfg_1, &query).unwrap();
+
+        drop(cache);
+        srv.join().unwrap();
+
+        let trace = events.lock().unwrap().clone();
+        assert_eq!(
+            trace,
+            vec![
+                "load:llm-111111111111-text_encoder",
+                "release:llm-111111111111-text_encoder",
+                "load:llm-222222222222-text_encoder",
+                "map:*:Ram",
+                "load:llm-111111111111-text_encoder",
+            ]
+        );
     }
 }
