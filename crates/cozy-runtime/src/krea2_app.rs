@@ -33,7 +33,7 @@ use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::{Error, Result};
 
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, resolve_krea2_hidden_states_cached,
+    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, resolve_krea2_hidden_states_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, encode_rgba_with_format,
@@ -245,7 +245,7 @@ pub fn prepare_krea2_conditioning_cached(
     prompt: &str,
     expected_concat_dim: usize,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
     let hs = resolve_krea2_hidden_states_cached(
@@ -513,7 +513,7 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
     params: &GenerationParams,
     extras: &Krea2RequestExtras,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -543,7 +543,7 @@ fn execute_krea2_with_ctx<W: Write + Send>(
     params: &GenerationParams,
     extras: &Krea2RequestExtras,
     llm_cfg: &LlmClientConfig,
-    mut llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -558,7 +558,7 @@ fn execute_krea2_with_ctx<W: Write + Send>(
         &params.prompt,
         expected_concat_dim,
         llm_cfg,
-        llm_cache.as_deref_mut(),
+        llm_cache,
         extras.hidden_states_path.as_deref(),
     )?;
     let use_cfg = params.guidance_scale > 0.0;
@@ -807,7 +807,7 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
     params: &GenerationParams,
     extras: &Krea2RequestExtras,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {

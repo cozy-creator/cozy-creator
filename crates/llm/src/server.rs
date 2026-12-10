@@ -1225,7 +1225,7 @@ impl ExecutorServer {
                 self.on_release(release);
                 Ok(None)
             }
-            Command::Preview(_) => Ok(None),
+            Command::Preview(_) | Command::Prewarm(_) => Ok(None),
             Command::Fork(_) => Ok(Some(json!({
                 "reply": "fork",
                 "ok": false,

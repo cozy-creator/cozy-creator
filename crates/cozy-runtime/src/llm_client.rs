@@ -14,7 +14,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use executor_api::{
@@ -1245,6 +1246,30 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         self.endpoint_path.as_deref()
     }
 
+    /// Returns `true` when this client currently has a loaded model construction on the remote
+    /// `cozy-llama` daemon.
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// Returns `true` when this client is already loaded with the exact `(devices, construction,
+    /// snapshot, store, component)` requested by `config`.
+    pub fn matches_loaded_config(&self, config: &LlmClientConfig) -> bool {
+        if !self.loaded {
+            return false;
+        }
+        if !config.devices.is_empty() && self.devices != config.devices {
+            return false;
+        }
+        if self.construction != config.construction {
+            return false;
+        }
+        let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
+        self.loaded_snapshot == config.model_snapshot
+            && self.loaded_store == config.model_store
+            && self.loaded_component.as_deref() == norm_comp
+    }
+
     /// Synchronously unload all resident model weights inside the connected `cozy-llama` process
     /// via `Command::Map(Level::Ram)` (releasing 8–24 GiB of LLM VRAM while keeping the process
     /// and CUDA context warm for fast subsequent `Load`).
@@ -1342,6 +1367,39 @@ impl CozyLlamaClient<LocalStream> {
             }
         }
         unreachable!("max_attempts >= 1")
+    }
+
+    /// Non-spawning probe for an already-running shared `cozy-llama` daemon: connects to either
+    /// `config.endpoint` or the deterministic per-GPU shared socket path without ever spawning a
+    /// new process, and performs `Hello -> Start -> [Load]` only if a daemon is already listening.
+    /// Returns `Ok(None)` cleanly when no shared daemon is listening.
+    pub fn try_connect_existing_shared_llama(config: &LlmClientConfig) -> Result<Option<Self>> {
+        let endpoint = match config.endpoint.as_deref() {
+            Some(ep) => ep.to_path_buf(),
+            None if config.shared_daemon => shared_daemon_socket_path(config),
+            None => return Ok(None),
+        };
+        let Ok(stream) = connect_local_stream(&endpoint) else {
+            return Ok(None);
+        };
+        let mut client = Self::from_stream_with_devices(
+            stream,
+            config.devices.clone(),
+            config.construction.clone(),
+            config.max_output_bytes,
+            config.spool_root.clone(),
+        );
+        client.endpoint_path = Some(endpoint);
+        match client.handshake_inner(
+            config.model_snapshot.as_deref(),
+            config.model_store.as_deref(),
+            config.model_component.as_deref(),
+            config.weights_fingerprint.as_deref(),
+        ) {
+            Ok(()) => Ok(Some(client)),
+            Err(Error::Io(_)) => Ok(None),
+            Err(err) => Err(client.enrich_io_error("try_connect_existing_shared_llama", err)),
+        }
     }
 
     /// Connect to a shared `cozy-llama` IPC endpoint without loading a model, send synchronous
@@ -1524,6 +1582,254 @@ impl CozyLlamaClient<LocalStream> {
                 Some(c) => c.enrich_io_error("generate_caption", e),
                 None => e,
             })
+    }
+}
+
+/// Thread-safe cache slot for the companion `cozy-llama` IPC client so `varena`'s cooperative
+/// donor thread can observe and evict an idle sidecar's VRAM under multi-model GPU pressure
+/// without ever contending with an in-flight text-encoding RPC.
+///
+/// Checkouts via [`SharedLlmClientCache::with_checked_out`] are scoped strictly to the individual
+/// text-encoding RPC (never held across non-LLM invocations or post-TE DiT denoising), so
+/// `LlmSidecarVramDonor` can always reclaim idle `cozy-llama` VRAM during both non-LLM runs
+/// (SDXL, BiRefNet, RelayVSR, UpscaleDat2) and DiT denoising.
+///
+/// For shared per-GPU daemons, remembers `(endpoint_path, daemon_pid)` even after closing the
+/// idle IPC connection (e.g. on `Map(Level::Ram)`) so `LlmSidecarVramDonor` remains armed and can
+/// reconnect on demand to unload LLM weights when a peer needs VRAM.
+#[derive(Clone)]
+pub struct SharedLlmClientCache {
+    pub(crate) slot: Arc<Mutex<Option<CozyLlamaClient>>>,
+    /// Number of active in-flight text-encoding RPCs or background prewarms (>0 blocks donor reclaim).
+    pub(crate) in_flight: Arc<AtomicU32>,
+    pub(crate) child_pid: Arc<AtomicU32>,
+    pub(crate) shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
+}
+
+impl Default for SharedLlmClientCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedLlmClientCache {
+    pub fn new() -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(None)),
+            in_flight: Arc::new(AtomicU32::new(0)),
+            child_pid: Arc::new(AtomicU32::new(0)),
+            shared_daemon: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn record_shared_daemon(
+        shared_daemon: &Mutex<Option<(PathBuf, u32)>>,
+        client: Option<&CozyLlamaClient>,
+    ) {
+        if let Some(c) = client
+            && c.is_shared_daemon()
+            && let Some(ep) = c.endpoint_path()
+            && let Some(pid) = c.daemon_pid()
+        {
+            *shared_daemon.lock().unwrap_or_else(|e| e.into_inner()) = Some((ep.to_path_buf(), pid));
+        }
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_some(&self) -> bool {
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_none(&self) -> bool {
+        !self.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_daemon_target(&self) -> Option<(PathBuf, u32)> {
+        self.shared_daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set(&self, client: Option<CozyLlamaClient>) {
+        Self::record_shared_daemon(&self.shared_daemon, client.as_ref());
+        let pid = client
+            .as_ref()
+            .and_then(CozyLlamaClient::daemon_pid)
+            .unwrap_or(0);
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::replace(&mut *guard, client);
+        self.child_pid.store(pid, Ordering::Release);
+        drop(guard);
+        drop(old);
+    }
+
+    /// Close and return the cached IPC client while keeping any remembered shared-daemon
+    /// `(endpoint, pid)` descriptor armed for `LlmSidecarVramDonor` so non-LLM peers can still
+    /// reclaim shared daemon VRAM on demand.
+    pub fn take(&self) -> Option<CozyLlamaClient> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = guard.take();
+        Self::record_shared_daemon(&self.shared_daemon, taken.as_ref());
+        self.child_pid.store(0, Ordering::Release);
+        taken
+    }
+
+    /// Reconnect to the remembered detached shared daemon (if any) and synchronously unload its
+    /// resident weights via `Map(Level::Ram)`. Returns `true` if unload succeeded.
+    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+    pub(crate) fn unload_detached_shared_daemon(
+        shared_daemon: &Mutex<Option<(PathBuf, u32)>>,
+        device_spec: &str,
+    ) -> bool {
+        let target = shared_daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some((endpoint, _pid)) = target else {
+            return false;
+        };
+        match CozyLlamaClient::unload_endpoint_to_ram(&endpoint, device_spec) {
+            Ok(()) => true,
+            Err(_) => {
+                // Shared daemon already exited on idle timeout or socket disappeared: disarm.
+                let mut guard = shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|(ep, _)| ep == &endpoint) {
+                    *guard = None;
+                }
+                false
+            }
+        }
+    }
+
+    /// Run `f` with exclusive RAII checkout of the cached [`CozyLlamaClient`]. Sets `in_flight`
+    /// strictly for the duration of `f`, restoring the client and clearing `in_flight` on every
+    /// exit path (including errors and panics).
+    pub fn with_checked_out<T>(&self, f: impl FnOnce(&mut Option<CozyLlamaClient>) -> T) -> T {
+        let mut guard = self.checkout();
+        f(guard.as_mut())
+    }
+
+    pub(crate) fn checkout(&self) -> LlmClientCheckout {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        let client = self
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        LlmClientCheckout {
+            slot: Arc::clone(&self.slot),
+            in_flight: Arc::clone(&self.in_flight),
+            child_pid: Arc::clone(&self.child_pid),
+            shared_daemon: Arc::clone(&self.shared_daemon),
+            client,
+        }
+    }
+
+    /// Best-effort non-spawning background prewarm of `config` on an already-running shared
+    /// `cozy-llama` daemon.
+    ///
+    /// Strictly skips (returning `false`) whenever:
+    /// - any text-encoding RPC is currently `in_flight`,
+    /// - the slot lock is contended,
+    /// - the slot already holds a loaded client for a *different* text-encoder construction
+    ///   (preventing eviction of an active/loaded TE in `--multi-client` `max_loaded=1` daemons), or
+    /// - no shared `cozy-llama` daemon is currently listening.
+    ///
+    /// Returns `true` if `config` is already loaded or was successfully prewarmed on the existing
+    /// shared daemon.
+    pub fn try_prewarm_existing_shared(&self, config: &LlmClientConfig) -> bool {
+        if self
+            .in_flight
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        struct ResetInFlight(Arc<AtomicU32>);
+        impl Drop for ResetInFlight {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _reset = ResetInFlight(Arc::clone(&self.in_flight));
+
+        {
+            let Ok(guard) = self.slot.try_lock() else {
+                return false;
+            };
+            if let Some(existing) = guard.as_ref() {
+                if existing.matches_loaded_config(config) {
+                    return true;
+                }
+                if existing.is_loaded() {
+                    // Never evict an already-loaded different TE construction from a shared
+                    // `max_loaded=1` daemon while it may still be active or reused.
+                    return false;
+                }
+            }
+        }
+
+        let Ok(Some(client)) = CozyLlamaClient::try_connect_existing_shared_llama(config) else {
+            return false;
+        };
+        Self::record_shared_daemon(&self.shared_daemon, Some(&client));
+        let pid = client.daemon_pid().unwrap_or(0);
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|c| !c.is_loaded()) {
+            let old = std::mem::replace(&mut *guard, Some(client));
+            self.child_pid.store(pid, Ordering::Release);
+            drop(guard);
+            drop(old);
+            true
+        } else {
+            drop(guard);
+            drop(client);
+            false
+        }
+    }
+}
+
+/// RAII checkout of the cached `CozyLlamaClient` during a text-encoding RPC; guarantees the
+/// client is returned to the shared slot and `in_flight` decremented on every exit path.
+pub(crate) struct LlmClientCheckout {
+    slot: Arc<Mutex<Option<CozyLlamaClient>>>,
+    in_flight: Arc<AtomicU32>,
+    child_pid: Arc<AtomicU32>,
+    shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
+    client: Option<CozyLlamaClient>,
+}
+
+impl LlmClientCheckout {
+    pub(crate) fn as_mut(&mut self) -> &mut Option<CozyLlamaClient> {
+        &mut self.client
+    }
+}
+
+impl Drop for LlmClientCheckout {
+    fn drop(&mut self) {
+        let client = self.client.take();
+        SharedLlmClientCache::record_shared_daemon(&self.shared_daemon, client.as_ref());
+        let pid = client
+            .as_ref()
+            .and_then(CozyLlamaClient::daemon_pid)
+            .unwrap_or(0);
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let displaced = std::mem::replace(&mut *guard, client);
+        self.child_pid.store(pid, Ordering::Release);
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        drop(guard);
+        drop(displaced);
     }
 }
 
@@ -2243,7 +2549,7 @@ pub(crate) fn format_cozy_llama_refusal(
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_minimax_h3_hidden_states_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     mode: Qwen3VlMode,
@@ -2262,7 +2568,7 @@ pub fn resolve_minimax_h3_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -2305,7 +2611,7 @@ pub fn resolve_minimax_h3_hidden_states(
 ///    is explicitly enabled!
 pub fn resolve_flux2_text_embeds_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     profile: Flux2EncoderProfile,
@@ -2318,7 +2624,7 @@ pub fn resolve_flux2_text_embeds_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::flux2(prompt, profile);
         let raw = match client_cache {
-            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query)?,
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query))?,
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)?
@@ -2363,7 +2669,7 @@ pub fn resolve_flux2_text_embeds(
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_qwen_image_2_hidden_states_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     references: Vec<LlmRefMedia>,
@@ -2382,7 +2688,7 @@ pub fn resolve_qwen_image_2_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -2430,7 +2736,7 @@ pub fn resolve_qwen_image_2_hidden_states(
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_ltx25_gemma_hidden_states_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     num_transformer_layers: usize,
@@ -2449,7 +2755,7 @@ pub fn resolve_ltx25_gemma_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -2494,7 +2800,7 @@ pub fn resolve_ltx25_gemma_hidden_states(
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_minimax_h3_image_hidden_states_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     references: Vec<LlmRefMedia>,
@@ -2511,7 +2817,7 @@ pub fn resolve_minimax_h3_image_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -2554,7 +2860,7 @@ pub fn resolve_minimax_h3_image_hidden_states(
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_p_h3_image_hidden_states_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     references: Vec<LlmRefMedia>,
@@ -2578,7 +2884,7 @@ pub fn resolve_p_h3_image_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -2620,7 +2926,7 @@ pub fn resolve_p_h3_image_hidden_states(
 /// states via `cozy-llama` or precomputed `.safetensors` override (refusing silent fallback!).
 pub fn resolve_flux3_klein_hidden_states_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     expected_hidden_dim: usize,
@@ -2632,7 +2938,7 @@ pub fn resolve_flux3_klein_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::flux3_klein_qwen3_vl(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -2672,7 +2978,7 @@ pub fn resolve_flux3_klein_hidden_states(
 /// `.safetensors` override (refusing silent fallback!).
 pub fn resolve_krea2_hidden_states_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     expected_hidden_dim: usize,
@@ -2684,7 +2990,7 @@ pub fn resolve_krea2_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::krea2_qwen3_vl(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -2727,7 +3033,7 @@ pub fn resolve_krea2_hidden_states(
 /// `.safetensors` override (refusing silent fallback!).
 pub fn resolve_moss_image_hidden_states_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     expected_hidden_dim: usize,
@@ -2739,7 +3045,7 @@ pub fn resolve_moss_image_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::moss_image_qwen35(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -2969,7 +3275,7 @@ pub fn parse_hidden_states_safetensors_f32(
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_fibo2_bundles_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     images: Vec<LlmRgbImage>,
@@ -2990,7 +3296,7 @@ pub fn resolve_fibo2_bundles_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::fibo2(prompt, images, Some(expected_15_dim));
         let raw = match client_cache {
-            Some(slot) => CozyLlamaClient::extract_f32_reusing(slot, &eff, &query)?,
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_f32_reusing(c, &eff, &query))?,
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states_f32(&query)?
@@ -3025,7 +3331,7 @@ pub fn resolve_fibo2_bundles_cached(
 /// endpoint and clean the returned structured JSON caption via `fibo_2::clean_upsampler_caption`.
 pub fn resolve_fibo2_upsampler_caption(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     prompt: &str,
     edit_image: Option<LlmRgbImage>,
     seed: u64,
@@ -3039,7 +3345,7 @@ pub fn resolve_fibo2_upsampler_caption(
     }
     let query = LlmGenerateQuery::fibo2_upsampler(prompt, edit_image, seed);
     let raw_text = match client_cache {
-        Some(slot) => CozyLlamaClient::generate_caption_reusing(slot, &eff, &query)?,
+        Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::generate_caption_reusing(c, &eff, &query))?,
         None => {
             let mut client = CozyLlamaClient::connect(&eff)?;
             client.generate_caption(&query)?
@@ -3055,7 +3361,7 @@ pub fn resolve_fibo2_upsampler_caption(
 /// with `attention_mask = [0]`, matching Diffusers `AnimaTextEncoderStep._get_qwen_prompt_embeds`.
 pub fn resolve_anima_hidden_states_cached(
     config: &LlmClientConfig,
-    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    client_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     expected_hidden_dim: usize,
@@ -3078,7 +3384,7 @@ pub fn resolve_anima_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::anima_qwen3(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)

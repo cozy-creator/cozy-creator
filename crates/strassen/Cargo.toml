@@ -14,7 +14,7 @@ path = "src/lib.rs"
 [features]
 default = []
 # Dynamic CUDA Driver / cuBLASLt / NCCL / precompiled per-SM kernel sidecar FFI + varena VMM residency.
-cuda = ["dep:varena", "varena/cuda", "dep:libloading"]
+cuda = ["varena/cuda", "dep:libloading"]
 
 [dependencies]
 serde.workspace = true
@@ -22,9 +22,9 @@ serde_json.workspace = true
 tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true
 tracing.workspace = true
+varena = { workspace = true }
 
 libloading = { workspace = true, optional = true }
-varena = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

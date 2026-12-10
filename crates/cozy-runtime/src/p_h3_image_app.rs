@@ -40,7 +40,7 @@ use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{Error, Result};
 
 use crate::llm_client::{
-    CozyLlamaClient, LlmClientConfig, LlmRefMedia, LlmRgbImage,
+    SharedLlmClientCache, LlmClientConfig, LlmRefMedia, LlmRgbImage,
     resolve_p_h3_image_hidden_states_cached,
 };
 use crate::media_io::{
@@ -344,7 +344,7 @@ pub fn prepare_p_h3_image_conditioning_cached(
     ref_images_rgb: &[(u32, u32, Vec<u8>)],
     connector: &TextConnector,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<(Vec<u8>, Vec<u8>, usize)> {
     let mut llm_refs = Vec::with_capacity(ref_images_rgb.len());
@@ -460,7 +460,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
     connector: &TextConnector,
     vae_bridge: &mut PH3ImageVaeBridge,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -780,7 +780,7 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {

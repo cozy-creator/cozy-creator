@@ -40,7 +40,7 @@ use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig,
+    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig,
     resolve_ltx25_gemma_hidden_states_cached,
 };
 use crate::media_io::{ImageInputSource, IpcStepCallbacks};
@@ -332,7 +332,7 @@ pub fn prepare_ltx25_conditioning_cached(
     num_transformer_layers: usize,
     expected_hidden_dim: usize,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
     let hs = resolve_ltx25_gemma_hidden_states_cached(
@@ -588,7 +588,7 @@ pub fn execute_ltx25_with_components<W: Write + Send>(
     audio_vae: &AutoencoderKLLTX2Audio,
     vocoder: &LTX2VocoderWithBWE,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -824,7 +824,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -1031,7 +1031,7 @@ pub fn run_ltx25_synthetic_pipeline<W: Write + Send>(
     request_id: &str,
     req: &Ltx25Request,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,

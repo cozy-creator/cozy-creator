@@ -190,6 +190,9 @@ type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uin
 type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> CuResult;
 type FnCuMemGetInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
 type FnCuStreamCreate = unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult;
+type FnCuStreamCreateWithPriority =
+    unsafe extern "system" fn(*mut CuStream, c_uint, c_int) -> CuResult;
+type FnCuCtxGetStreamPriorityRange = unsafe extern "system" fn(*mut c_int, *mut c_int) -> CuResult;
 type FnCuStreamDestroy = unsafe extern "system" fn(CuStream) -> CuResult;
 type FnCuStreamSynchronize = unsafe extern "system" fn(CuStream) -> CuResult;
 type FnCuEventCreate = unsafe extern "system" fn(*mut CuEvent, c_uint) -> CuResult;
@@ -288,6 +291,8 @@ pub struct CudaDriver {
     cu_mem_free_host: FnCuMemFreeHost,
     cu_mem_get_info: FnCuMemGetInfo,
     cu_stream_create: FnCuStreamCreate,
+    cu_stream_create_with_priority: Option<FnCuStreamCreateWithPriority>,
+    cu_ctx_get_stream_priority_range: Option<FnCuCtxGetStreamPriorityRange>,
     cu_stream_destroy: FnCuStreamDestroy,
     cu_stream_synchronize: FnCuStreamSynchronize,
     cu_event_create: FnCuEventCreate,
@@ -419,6 +424,18 @@ impl CudaDriver {
             cu_mem_free_host: sym!(b"cuMemFreeHost\0", FnCuMemFreeHost),
             cu_mem_get_info: sym!(b"cuMemGetInfo_v2\0", FnCuMemGetInfo),
             cu_stream_create: sym!(b"cuStreamCreate\0", FnCuStreamCreate),
+            // SAFETY: Optional CUDA Driver API symbols with exact documented signatures.
+            cu_stream_create_with_priority: unsafe {
+                lib.get::<FnCuStreamCreateWithPriority>(b"cuStreamCreateWithPriority\0")
+                    .ok()
+                    .map(|s| *s)
+            },
+            // SAFETY: Optional CUDA Driver API symbol with exact documented signature.
+            cu_ctx_get_stream_priority_range: unsafe {
+                lib.get::<FnCuCtxGetStreamPriorityRange>(b"cuCtxGetStreamPriorityRange\0")
+                    .ok()
+                    .map(|s| *s)
+            },
             cu_stream_destroy: sym!(b"cuStreamDestroy_v2\0", FnCuStreamDestroy),
             cu_stream_synchronize: sym!(b"cuStreamSynchronize\0", FnCuStreamSynchronize),
             cu_event_create: sym!(b"cuEventCreate\0", FnCuEventCreate),
@@ -647,6 +664,28 @@ impl CudaDriver {
             (self.cu_stream_create)(&mut stream, flags)
         })?;
         Ok(stream)
+    }
+
+    /// Create a low-priority non-blocking CUDA transfer stream (`cuStreamCreateWithPriority`)
+    /// so background H2D pre-uploads never preempt the active model's compute/copy streams.
+    /// Falls back cleanly to `cuStreamCreate(flags)` if priority streams are unavailable.
+    pub fn stream_create_low_priority(&self, flags: c_uint) -> Result<CuStream> {
+        if let (Some(create_prio), Some(get_range)) = (
+            self.cu_stream_create_with_priority,
+            self.cu_ctx_get_stream_priority_range,
+        ) {
+            let mut least_priority: c_int = 0;
+            let mut greatest_priority: c_int = 0;
+            // SAFETY: Valid local out-pointers on the active CUDA context.
+            if unsafe { get_range(&mut least_priority, &mut greatest_priority) } == 0 {
+                let mut stream = std::ptr::null_mut();
+                // SAFETY: `stream` is a valid out-pointer; `least_priority` came from the driver.
+                if unsafe { create_prio(&mut stream, flags, least_priority) } == 0 {
+                    return Ok(stream);
+                }
+            }
+        }
+        self.stream_create(flags)
     }
 
     /// # Safety
@@ -6775,12 +6814,32 @@ pub mod varena_bridge {
 
     impl VarenaUploadContext {
         pub fn from_runtime(runtime: &CudaBlockGraphRuntime) -> Result<Self> {
+            Self::from_runtime_with_priority(runtime, false)
+        }
+
+        /// Construct an upload context backed by a dedicated **low-priority** `CU_STREAM_NON_BLOCKING`
+        /// CUDA transfer stream for background next-model H2D pre-uploads (`#4301`), with async
+        /// non-blocking publishing enabled by default so Model A's GPU stream is never stalled.
+        pub fn from_runtime_low_priority(runtime: &CudaBlockGraphRuntime) -> Result<Self> {
+            let ctx = Self::from_runtime_with_priority(runtime, true)?;
+            ctx.set_async_enabled(true);
+            Ok(ctx)
+        }
+
+        fn from_runtime_with_priority(
+            runtime: &CudaBlockGraphRuntime,
+            low_priority: bool,
+        ) -> Result<Self> {
             let driver = runtime.driver_arc();
             let context = runtime.context();
             let (copy_stream, staging) = {
                 // SAFETY: `context` is the live primary context retained by `runtime`.
                 let _ctx = unsafe { driver.ctx_push_current(context) }?;
-                let copy_stream = driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+                let copy_stream = if low_priority {
+                    driver.stream_create_low_priority(CU_STREAM_NON_BLOCKING)?
+                } else {
+                    driver.stream_create(CU_STREAM_NON_BLOCKING)?
+                };
                 let staging = PinnedHostBuf::alloc(Arc::clone(&driver), PAGEABLE_STAGING_BYTES).ok();
                 (copy_stream, staging)
             };

@@ -215,11 +215,16 @@ pub(crate) struct Plan {
     /// them: Runtime's Load/Invoke key and its measured figures' key.
     #[serde(default)]
     pub construction: String,
-    /// Its executors' key: its environment's App and degree (`environment`), so every construction
-    /// of a package loads into one process per lane; one constructing nothing keeps its
-    /// construction's (already per environment, App and degree).
+    /// Its executors' key: unified by canonical native Strassen binary + degree for built-in
+    /// `cozy-runtime` packages (so every built-in model family shares ONE process & CUDA context
+    /// per GPU lane), or by environment's App and degree (`environment`) for isolated executors
+    /// (`cozy-llm`, future `.wasm` plugins).
     #[serde(default)]
     pub executor: String,
+    /// Canonical native Strassen binary path when this plan targets the unified `cozy-runtime`
+    /// pool (`#4301`). `None` for non-Strassen executors (`cozy-llm`, sandboxed `.wasm` plugins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_binary: Option<String>,
     pub installation: String,
     pub generation: String,
     pub entrypoint: String,
@@ -243,6 +248,7 @@ impl Plan {
         Self {
             id: format!("plan-{}", digest(serde_json::json!({"construction": construction, "entrypoint": entrypoint}))),
             executor: construction.clone(),
+            executor_binary: None,
             construction,
             installation: String::new(),
             generation: generation.into(),
@@ -266,7 +272,10 @@ impl Plan {
         // Derived again, so a preparation journaled under an earlier key shares executors too.
         if let Some(application) = plan.slots.first().map(|slot| slot.binding.application.clone()) {
             plan.construction = construction(&plan.generation, &application, &plan.slots, plan.degree)?;
-            plan.executor = environment(&plan.generation, &application, plan.degree)?;
+            plan.executor = match plan.executor_binary.as_deref() {
+                Some(binary) => unified_strassen_environment(binary, plan.degree)?,
+                None => environment(&plan.generation, &application, plan.degree)?,
+            };
         } else if plan.construction.is_empty() {
             plan.construction = plan.id.clone();
         }
@@ -274,6 +283,22 @@ impl Plan {
             plan.executor = plan.construction.clone();
         }
         Ok(plan)
+    }
+    /// Normalize an older journaled plan (without `executor_binary`) onto the unified Strassen
+    /// executor pool when `native` is `NativeExecutor::Strassen(_)`. Non-Strassen executors
+    /// (`NativeExecutor::Llm(_)`, future `.wasm` plugins) keep their isolated per-app key.
+    pub(crate) fn bind_native_executor(
+        &mut self,
+        native: Option<&crate::native_executor::NativeExecutor>,
+    ) -> io::Result<()> {
+        if self.slots.is_empty() && self.degree == 0 {
+            return Ok(());
+        }
+        if let Some(binary) = canonical_strassen_binary(native) {
+            self.executor_binary = Some(binary.clone());
+            self.executor = unified_strassen_environment(&binary, self.degree)?;
+        }
+        Ok(())
     }
     /// The same plan on `degree` GPUs: the machine picks a root's width as it starts (cl-816).
     pub(crate) fn at(mut self, degree: u32) -> io::Result<Self> {
@@ -283,7 +308,10 @@ impl Plan {
         let Some(application) = self.slots.first().map(|slot| slot.binding.application.clone()) else { return Ok(self) };
         self.degree = degree;
         self.construction = construction(&self.generation, &application, &self.slots, degree)?;
-        self.executor = environment(&self.generation, &application, degree)?;
+        self.executor = match self.executor_binary.as_deref() {
+            Some(binary) => unified_strassen_environment(binary, degree)?,
+            None => environment(&self.generation, &application, degree)?,
+        };
         Ok(self)
     }
     /// The request's weight precision (`PrepareRequest::bits`): its main model's lane width, the
@@ -555,6 +583,12 @@ struct Session {
     /// Each construction it loaded, and where Engine last had its models brought (Runtime places
     /// them): `host` once loaded, `gpu` after a call or a `gpu` warming.
     loaded: BTreeMap<String, Level>,
+    /// Per-construction `(generation, application)` so one unified `cozy-runtime` process serving
+    /// multiple model packages records accurate `levels` and generation retirement per construction.
+    loaded_apps: BTreeMap<String, App>,
+    /// Per-construction manifests for accurate per-level `StatusFrame::resident` reporting inside
+    /// a unified multi-model `cozy-runtime` process.
+    loaded_manifests: BTreeMap<String, Vec<String>>,
     executor: DeviceExecutor,
     /// When it last came back idle: idle executors end least recently used first.
     used: Instant,
@@ -587,6 +621,9 @@ struct Leader {
     constructions: std::collections::BTreeSet<String>,
     start: usize,
     lookahead: Option<device_executor::Lookahead>,
+    /// Out-of-band command line for sending `Command::Prewarm` hints while active Model A steps
+    /// (`hello.prewarms > 0 && degree <= 1`).
+    prewarm: Option<device_executor::Line>,
 }
 
 /// Each live executor's loaded constructions, the models (headers) each reads, and those its calls run on now: what its holds
@@ -1035,6 +1072,63 @@ fn construction(generation: &str, application: &str, slots: &[PlanSlot], degree:
 fn environment(generation: &str, application: &str, degree: u32) -> io::Result<String> {
     Ok(format!("env-{}", canonical_digest(serde_json::json!({"generation": generation,
         "application": application, "degree": degree}))?))
+}
+
+/// Canonical Strassen binary identifier for unified per-GPU-lane `cozy-runtime` pooling (`#4301`).
+/// Returns `None` for non-Strassen executors (`cozy-llm`, future sandboxed `.wasm` plugins).
+fn canonical_strassen_binary(native: Option<&crate::native_executor::NativeExecutor>) -> Option<String> {
+    match native {
+        Some(crate::native_executor::NativeExecutor::Strassen(path)) => {
+            let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            Some(canonical.to_string_lossy().into_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Unified executor key for native Strassen (`cozy-runtime`) on a GPU lane (`#4301`): keyed by
+/// canonical Strassen binary + degree (NOT per model package/generation), eliminating duplicate
+/// ~500 MiB CUDA contexts and unifying the in-process host-RAM LRU & chunk-SHA dedup pools.
+fn unified_strassen_environment(binary: &str, degree: u32) -> io::Result<String> {
+    Ok(format!(
+        "env-strassen-{}",
+        canonical_digest(serde_json::json!({
+            "runtime": "cozy-runtime",
+            "binary": binary,
+            "degree": degree,
+        }))?
+    ))
+}
+
+/// Group per-construction loaded manifests by their exact residency `Level` for `StatusFrame::resident`
+/// inside a unified multi-model `cozy-runtime` session (`#4301`).
+fn resident_entries_for_loaded(
+    loaded: &BTreeMap<String, Level>,
+    loaded_manifests: &BTreeMap<String, Vec<String>>,
+    gpus: &[u32],
+) -> Vec<crate::api::v1::Resident> {
+    let mut by_level: BTreeMap<Level, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for (construction, &level) in loaded {
+        let Some(manifests) = loaded_manifests.get(construction) else {
+            continue;
+        };
+        if manifests.is_empty() {
+            continue;
+        }
+        let entry = by_level.entry(level).or_default();
+        for m in manifests {
+            entry.insert(m.clone());
+        }
+    }
+    by_level
+        .into_iter()
+        .filter(|(_, manifests)| !manifests.is_empty())
+        .map(|(level, manifests)| crate::api::v1::Resident {
+            checkpoints: manifests.into_iter().collect(),
+            gpus: gpus.to_vec(),
+            level: level.name().into(),
+        })
+        .collect()
 }
 
 fn canonical_digest(value: serde_json::Value) -> io::Result<String> {
@@ -2280,7 +2374,13 @@ impl Pool {
     }
     /// Every idle executor and import-only parent of the generations `which` names ends.
     fn end_idle_of(&self, which: impl Fn(&str) -> bool) {
-        self.end_idle_executors(|session| which(&session.generation));
+        self.end_idle_executors(|session| {
+            which(&session.generation)
+                || session
+                    .loaded_apps
+                    .values()
+                    .any(|(generation, _)| which(generation))
+        });
         self.end_idle_parents(|(generation, _)| which(generation));
     }
     fn end_idle_parents(&self, which: impl Fn(&App) -> bool) {
@@ -2381,6 +2481,8 @@ impl Pool {
             .map(|construction| session_key(construction, session.start))
             .collect();
         session.loaded.retain(|construction, _| kept.contains_key(construction));
+        session.loaded_apps.retain(|construction, _| kept.contains_key(construction));
+        session.loaded_manifests.retain(|construction, _| kept.contains_key(construction));
         if !removed.is_empty() {
             let mut levels = self.levels.lock().unwrap();
             for key in &removed {
@@ -2736,14 +2838,19 @@ impl Pool {
                 continue;
             }
             session.used = Instant::now();
-            let app = (session.generation.clone(), session.application.clone());
+            let fallback_app = (session.generation.clone(), session.application.clone());
             let width = (session.degree as usize).max(1);
             let mut levels = self.levels.lock().unwrap();
             for (construction, level) in &session.loaded {
+                let app = session
+                    .loaded_apps
+                    .get(construction)
+                    .cloned()
+                    .unwrap_or_else(|| fallback_app.clone());
                 levels.insert(
                     session_key(construction, session.start),
                     ResidentLevel {
-                        app: app.clone(),
+                        app,
                         level: *level,
                         owner: session.executor.birth.clone(),
                         width,
@@ -3005,6 +3112,7 @@ impl Pool {
         mut unbound: BTreeMap<String, (String, String)>,
         degree: u32,
         multi_gpu_group: bool,
+        native_executor: Option<&crate::native_executor::NativeExecutor>,
     ) -> io::Result<Plan> {
         let invalid = |detail: &str| io::Error::new(io::ErrorKind::InvalidData, detail.to_string());
         let interface: serde_json::Value =
@@ -3185,14 +3293,17 @@ impl Pool {
             identity["unbound"] = serde_json::json!(unbound);
         }
         let id = format!("plan-{}", canonical_digest(identity)?);
-        let executor = match planned.is_empty() {
-            true => construction.clone(),
-            false => environment(&installed.generation, application, degree)?,
+        let executor_binary = canonical_strassen_binary(native_executor);
+        let executor = match (planned.is_empty(), executor_binary.as_deref()) {
+            (true, _) => construction.clone(),
+            (false, Some(binary)) => unified_strassen_environment(binary, degree)?,
+            (false, None) => environment(&installed.generation, application, degree)?,
         };
         Ok(Plan {
             id,
             construction,
             executor,
+            executor_binary,
             installation: installed.alias.clone(),
             generation: installed.generation.clone(),
             entrypoint: entrypoint.into(),
@@ -3333,17 +3444,43 @@ impl Pool {
         self.hosting(plan).iter().any(|(_, loaded)| *loaded)
     }
 
-    /// Each idle executor's loaded models, its GPUs and the highest place it has them (`StatusFrame::resident`).
+    /// Each idle executor's loaded models, its GPUs and the highest place each construction has
+    /// them (`StatusFrame::resident`).
+    ///
+    /// Inside a unified `cozy-runtime` process holding multiple constructions at different tiers
+    /// (e.g. Model A at `Level::Gpu` and Model B demoted to `Level::Host`), each residency tier
+    /// reports only the manifests actually resident at that tier.
     pub(crate) fn resident(&self) -> Vec<crate::api::v1::Resident> {
         let held = self.serving.held.lock().unwrap().clone();
-        (self.sessions.lock().unwrap().values())
-            .filter_map(|session| {
-                let level = session.loaded.values().max()?;
-                let checkpoints = held.get(&session.serving).filter(|manifests| !manifests.is_empty())?.clone();
-                let gpus = session.lane().filter(|&device| device < self.devices.len()).map(|device| self.index(device)).collect();
-                Some(crate::api::v1::Resident { checkpoints, gpus, level: level.name().into() })
-            })
-            .collect()
+        let sessions = self.sessions.lock().unwrap();
+        let mut out = Vec::new();
+        for session in sessions.values() {
+            let gpus: Vec<u32> = session
+                .lane()
+                .filter(|&device| device < self.devices.len())
+                .map(|device| self.index(device))
+                .collect();
+            if session.loaded_manifests.is_empty() {
+                let Some(level) = session.loaded.values().max() else {
+                    continue;
+                };
+                let Some(checkpoints) = held.get(&session.serving).filter(|m| !m.is_empty()) else {
+                    continue;
+                };
+                out.push(crate::api::v1::Resident {
+                    checkpoints: checkpoints.clone(),
+                    gpus,
+                    level: level.name().into(),
+                });
+            } else {
+                out.extend(resident_entries_for_loaded(
+                    &session.loaded,
+                    &session.loaded_manifests,
+                    &gpus,
+                ));
+            }
+        }
+        out
     }
 
     /// Constructions currently warm on any GPU (active or idle at `Level::Gpu`), used by
@@ -3470,12 +3607,13 @@ impl Pool {
         engine: &Arc<Engine>,
         record: &Execution,
         held: HeldGeneration,
-        plan: Plan,
+        mut plan: Plan,
         width: Option<u32>,
         claims: &mut Claims,
         calls: Option<Arc<crate::calls::Calls>>,
         admit: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<bool> {
+        plan.bind_native_executor(held.record.native_executor.as_ref())?;
         let root = record.root_seq();
         if plan.degree == 0 {
             if !admit()? { return Ok(false); }
@@ -3672,11 +3810,12 @@ impl Pool {
         &self,
         engine: &Arc<Engine>,
         held: &HeldGeneration,
-        plan: Plan,
+        mut plan: Plan,
         start: usize,
         fetch: Option<Arc<crate::access::Fetch>>,
         preparation: Option<&Stoppable>,
     ) -> io::Result<&'static str> {
+        plan.bind_native_executor(held.record.native_executor.as_ref())?;
         let mut retained = self.sessions.lock().unwrap().remove(&session_key(&plan.executor, start));
         if let Some(session) = retained.as_mut() {
             self.idle_changed();
@@ -4181,14 +4320,20 @@ impl Pool {
         })
     }
 
-    /// The installed package interface, written where the executor reads it.
+    /// The installed package interface, written where the executor reads it, scoped per
+    /// `(generation, application)` so multiple packages sharing one unified `cozy-runtime`
+    /// process never overwrite each other's interface file.
     fn interface_file(
         &self,
         executor: &DeviceExecutor,
         held: &HeldGeneration,
     ) -> io::Result<PathBuf> {
-        let path = executor.root_path().join("package-interface.json");
-        fs::write(&path, serde_json::to_vec(&held.record.interface)?)?;
+        let key = format!("{}\0{}", held.record.identity, held.record.application);
+        let tag = &tensorfs::sha256::hex_digest(key.as_bytes())[..16];
+        let path = executor.root_path().join(format!("package-interface-{tag}.json"));
+        if !path.exists() {
+            fs::write(&path, serde_json::to_vec(&held.record.interface)?)?;
+        }
         Ok(path)
     }
     fn run(
@@ -4530,6 +4675,7 @@ impl Pool {
                 private_project: (!held.record.is_native()).then(|| crate::private_io::project_of(&held.record.python)).flatten(),
                 birth: executor.birth.clone(), env: plan.executor.clone(), constructions: Default::default(), start,
                 lookahead: (plan.degree == 1).then(|| executor.lookahead()),
+                prewarm: (executor.hello.prewarms > 0 && plan.degree <= 1).then(|| executor.line()),
             });
         }
         let selections = plan.selections();
@@ -4556,6 +4702,8 @@ impl Pool {
             followers: vec![],
             started: false,
             loaded: BTreeMap::new(),
+            loaded_apps: BTreeMap::new(),
+            loaded_manifests: BTreeMap::new(),
             executor,
             used: Instant::now(),
             launch,
@@ -4700,11 +4848,18 @@ impl Pool {
             session.started = true;
         }
         if !session.loaded.contains_key(&construction) {
-            let interface_path = session.executor.root_path().join("package-interface.json");
+            // Ensure this package's interface JSON is written to its own per-app file inside the
+            // executor's root and hold this generation alive until the unified process exits.
+            let interface_path = self.interface_file(&session.executor, held)?;
+            session.executor.retain_until_exit(held.retention());
+            let construction_manifests: Vec<String> =
+                plan.selections().into_iter().map(|s| s.manifest).collect();
             // Its manifests are held against storage reclaim for as long as the process lives.
             if let Some(manifests) = self.serving.held.lock().unwrap().get_mut(&session.serving) {
-                for selected in plan.selections() {
-                    if !manifests.contains(&selected.manifest) { manifests.push(selected.manifest); }
+                for manifest in &construction_manifests {
+                    if !manifests.contains(manifest) {
+                        manifests.push(manifest.clone());
+                    }
                 }
             }
             if !load_only && !plan.slots.is_empty() {
@@ -4755,8 +4910,17 @@ impl Pool {
             };
             command_ok(session.executor.command(&load, &mut callbacks).map_err(before_entry)?)?;
             session.loaded.insert(construction.clone(), Level::Host);
+            session.loaded_apps.insert(
+                construction.clone(),
+                (plan.generation.clone(), held.record.application.clone()),
+            );
+            session
+                .loaded_manifests
+                .insert(construction.clone(), construction_manifests.clone());
             if let Some(entry) = self.models.lock().unwrap().get_mut(&session.executor.birth.pid) {
-                entry.constructions.insert(construction.clone(), plan.selections().into_iter().map(|s| s.manifest).collect());
+                entry
+                    .constructions
+                    .insert(construction.clone(), construction_manifests);
             }
             if let Some(leader) = self.leaders.lock().unwrap().get_mut(&session.executor.birth.pid) {
                 leader.constructions.insert(construction.clone());
@@ -6039,6 +6203,122 @@ mod zygote_tests {
         assert!(!zygote.ready());
         assert_eq!(zygote.birth(), None);
     }
+
+    #[test]
+    fn unified_strassen_executor_key_shares_one_process_across_apps_while_isolating_non_strassen() {
+        let dir = tempfile::tempdir().unwrap();
+        let strassen_bin = dir.path().join("cozy-runtime");
+        let llm_bin = dir.path().join("cozy-llama");
+        fs::write(&strassen_bin, b"bin").unwrap();
+        fs::write(&llm_bin, b"bin").unwrap();
+
+        let make_plan = |generation: &str, app: &str| Plan {
+            id: format!("plan-{app}"),
+            construction: format!("gpu-{app}"),
+            executor: environment(generation, app, 1).unwrap(),
+            executor_binary: None,
+            installation: app.into(),
+            generation: generation.into(),
+            entrypoint: "generate".into(),
+            slots: vec![PlanSlot {
+                binding: Binding {
+                    application: app.into(),
+                    snapshot: format!("sha256:{app}"),
+                    ..Binding::default()
+                },
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                selected_encoded_bytes: 1024,
+                on_demand: false,
+                placeable: vec![],
+                adapted: None,
+                view: None,
+            }],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+
+        let mut fibo = make_plan("gen-fibo2", "fibo-2");
+        let mut flux = make_plan("gen-flux2", "flux-2");
+        let mut birefnet = make_plan("gen-birefnet", "birefnet");
+        let mut llm_a = make_plan("gen-llm-a", "qwen-chat");
+        let mut llm_b = make_plan("gen-llm-b", "llama-chat");
+        let mut wasm_a = make_plan("gen-wasm-a", "plugin-alpha");
+        let mut wasm_b = make_plan("gen-wasm-b", "plugin-beta");
+
+        let strassen_exec = crate::native_executor::NativeExecutor::Strassen(strassen_bin.clone());
+        let llm_exec = crate::native_executor::NativeExecutor::Llm(llm_bin);
+        let wasm_exec_a = crate::native_executor::NativeExecutor::StrassenWasm {
+            binary: strassen_bin.clone(),
+            wasm_module: dir.path().join("alpha.wasm"),
+            wasm_sha256: "aaaa".into(),
+        };
+        let wasm_exec_b = crate::native_executor::NativeExecutor::StrassenWasm {
+            binary: strassen_bin,
+            wasm_module: dir.path().join("beta.wasm"),
+            wasm_sha256: "bbbb".into(),
+        };
+
+        fibo.bind_native_executor(Some(&strassen_exec)).unwrap();
+        flux.bind_native_executor(Some(&strassen_exec)).unwrap();
+        birefnet.bind_native_executor(Some(&strassen_exec)).unwrap();
+        llm_a.bind_native_executor(Some(&llm_exec)).unwrap();
+        llm_b.bind_native_executor(Some(&llm_exec)).unwrap();
+        wasm_a.bind_native_executor(Some(&wasm_exec_a)).unwrap();
+        wasm_b.bind_native_executor(Some(&wasm_exec_b)).unwrap();
+
+        // All built-in Strassen model families share ONE unified executor pool key per lane!
+        assert_eq!(fibo.executor, flux.executor);
+        assert_eq!(fibo.executor, birefnet.executor);
+        assert!(fibo.executor.starts_with("env-strassen-"));
+        // Distinct constructions remain distinct!
+        assert_ne!(fibo.construction, flux.construction);
+
+        // Non-Strassen executors (cozy-llm and sandboxed `.wasm` plugins) stay isolated per app!
+        assert_ne!(llm_a.executor, llm_b.executor);
+        assert_ne!(llm_a.executor, fibo.executor);
+        assert!(llm_a.executor_binary.is_none());
+        assert_ne!(wasm_a.executor, wasm_b.executor);
+        assert_ne!(wasm_a.executor, fibo.executor);
+        assert!(wasm_a.executor_binary.is_none());
+
+        // Round-trip through `Plan::of` preserves the unified Strassen key!
+        let prep = Preparation {
+            actor: "actor".into(),
+            id: fibo.id.clone(),
+            installation: fibo.installation.clone(),
+            document: serde_json::to_vec(&fibo).unwrap(),
+        };
+        let restored = Plan::of(&prep).unwrap();
+        assert_eq!(restored.executor, fibo.executor);
+        assert_eq!(restored.executor_binary, fibo.executor_binary);
+    }
+
+    #[test]
+    fn resident_entries_report_distinct_levels_per_construction_in_unified_session() {
+        let mut loaded = BTreeMap::new();
+        loaded.insert("gpu-fibo2".into(), Level::Gpu);
+        loaded.insert("gpu-krea2".into(), Level::Host);
+        loaded.insert("gpu-flux2".into(), Level::Host);
+
+        let mut manifests = BTreeMap::new();
+        manifests.insert("gpu-fibo2".into(), vec!["sha256:fibo".into()]);
+        manifests.insert("gpu-krea2".into(), vec!["sha256:krea".into()]);
+        manifests.insert(
+            "gpu-flux2".into(),
+            vec!["sha256:flux".into(), "sha256:krea".into()],
+        );
+
+        let entries = resident_entries_for_loaded(&loaded, &manifests, &[0]);
+        assert_eq!(entries.len(), 2);
+        let gpu_entry = entries.iter().find(|e| e.level == Level::Gpu.name()).unwrap();
+        let host_entry = entries.iter().find(|e| e.level == Level::Host.name()).unwrap();
+        assert_eq!(gpu_entry.checkpoints, vec!["sha256:fibo"]);
+        assert_eq!(gpu_entry.gpus, vec![0]);
+        assert_eq!(host_entry.checkpoints, vec!["sha256:flux", "sha256:krea"]);
+        assert_eq!(host_entry.gpus, vec![0]);
+    }
 }
 
 #[cfg(test)]
@@ -6072,6 +6352,7 @@ mod gpu_affinity_tests {
             id: format!("plan-{construction}"),
             construction: construction.into(),
             executor: executor.into(),
+            executor_binary: None,
             installation: "inst".into(),
             generation: "gen-1".into(),
             entrypoint: "run".into(),
@@ -6151,6 +6432,7 @@ mod gpu_affinity_tests {
                     constructions: std::collections::BTreeSet::from(["model-a".to_owned()]),
                     start: 0,
                     lookahead: None,
+                    prewarm: None,
                 },
             );
         }
@@ -6253,6 +6535,8 @@ mod gpu_affinity_tests {
             followers: vec![],
             started: true,
             loaded,
+            loaded_apps: BTreeMap::new(),
+            loaded_manifests: BTreeMap::new(),
             executor,
             used: Instant::now(),
             launch: Launch { mode: "spawn", ms: 0.0, start_ms: 0.0, start: vec![] },
@@ -6303,6 +6587,7 @@ mod gpu_affinity_tests {
                 ]),
                 start: 0,
                 lookahead: None,
+                prewarm: None,
             },
         );
         {

@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub use executor_api::{MAX_FRAME, read_frame, write_frame};
@@ -43,7 +45,9 @@ use crate::flux2_app::{Flux2RequestExtras, default_flux2_guidance};
 use crate::flux2_app::extract_flux2_lora_slots;
 use crate::flux3_klein_app::Flux3KleinRequestExtras;
 use crate::krea2_app::Krea2RequestExtras;
-use crate::llm_client::{CozyLlamaClient, LlmClientConfig};
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+use crate::llm_client::CozyLlamaClient;
+use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
 use crate::ltx25_app::{
     Ltx25Request, run_ltx25_synthetic_pipeline, write_ltx25_spool_outputs,
 };
@@ -242,6 +246,12 @@ struct DitLoadedPlan {
 }
 
 struct LoadedConstruction {
+    /// Package application name bound to this construction (`Binding::application`), allowing one
+    /// unified `cozy-runtime` process per GPU lane to serve multiple distinct apps concurrently.
+    application: String,
+    /// Parsed `cozy.package.interface/1` document for this construction's package (if supplied on
+    /// `Load` or matched via `api::builtins::find_by_application`).
+    package_interface: Option<Value>,
     model: ResolvedModel,
     dit_plan: Option<DitLoadedPlan>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -282,35 +292,41 @@ struct LoadedConstruction {
 }
 
 impl LoadedConstruction {
-    fn clear_warm_runner(&self) {
+    fn clear_warm_runner(&self, reclaim_device_idle: bool) {
         #[cfg(feature = "cuda")]
         if let Some(device) = self.warm_runner.clear() {
-            let _ = strassen::alloc::reclaim_idle(device, true);
+            if reclaim_device_idle {
+                let _ = strassen::alloc::reclaim_idle(device, true);
+            }
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = self.warm_runner.clear();
+            let _ = (self.warm_runner.clear(), reclaim_device_idle);
         }
     }
 
-    /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): reclaims 100% of idle GPU
-    /// physical pages via `varena::reclaim_idle(device, true)` while keeping pre-packed host-RAM
-    /// weight regions (`CheckpointRegionSource`) and stable-VA `StepGraph`s resident for fast
-    /// ~0.5–1.5 s PCIe H2D reload on the next `Invoke` / `Map(Level::Gpu)`.
-    fn demote_warm_runner_to_ram(&self) -> bool {
+    /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): releases this construction's
+    /// ephemeral GPU buffers immediately, and reclaims device-wide idle GPU pages via
+    /// `varena::reclaim_idle(device, true)` only when `reclaim_device_idle` is `true` (so demoting
+    /// one construction inside a unified multi-model process never wipes sibling `Level::Gpu`
+    /// constructions' resident weights).
+    fn demote_warm_runner_to_ram(&self, reclaim_device_idle: bool) -> bool {
         #[cfg(feature = "cuda")]
         {
             if let Some(device) = self
                 .warm_runner
                 .demote_to_ram_with(WarmRunner::release_gpu_ephemera)
             {
-                let _ = strassen::alloc::reclaim_idle(device, true);
+                if reclaim_device_idle {
+                    let _ = strassen::alloc::reclaim_idle(device, true);
+                }
                 return true;
             }
             false
         }
         #[cfg(not(feature = "cuda"))]
         {
+            let _ = reclaim_device_idle;
             self.warm_runner.demote_to_ram().is_some()
         }
     }
@@ -366,7 +382,7 @@ impl LoadedConstruction {
 
 impl Drop for LoadedConstruction {
     fn drop(&mut self) {
-        self.clear_warm_runner();
+        self.clear_warm_runner(false);
     }
 }
 
@@ -454,193 +470,34 @@ pub(crate) fn resolve_vram_policy(
 }
 
 /// Conservative fallback VRAM estimate when NVML is unavailable in a nested PID namespace.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 const FALLBACK_LLM_SIDECAR_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-/// Thread-safe cache slot for the companion `cozy-llama` IPC client so `varena`'s cooperative
-/// donor thread can observe and evict an idle sidecar's VRAM under multi-model GPU pressure
-/// without ever contending with an in-flight `Invoke`.
-///
-/// For shared per-GPU daemons, remembers `(endpoint_path, daemon_pid)` even after closing the
-/// idle IPC connection (e.g. on `Map(Level::Ram)`) so `LlmSidecarVramDonor` remains armed and can
-/// reconnect on demand to unload LLM weights when a non-LLM peer (SDXL, BiRefNet, RelayVSR, etc.)
-/// needs VRAM.
-struct SharedLlmClientCache {
-    slot: Arc<Mutex<Option<CozyLlamaClient>>>,
-    in_flight: Arc<AtomicBool>,
-    child_pid: Arc<AtomicU32>,
-    shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+fn make_llm_vram_donor(cache: &SharedLlmClientCache, device: i32) -> Arc<LlmSidecarVramDonor> {
+    Arc::new(LlmSidecarVramDonor {
+        device,
+        slot: Arc::clone(&cache.slot),
+        in_flight: Arc::clone(&cache.in_flight),
+        child_pid: Arc::clone(&cache.child_pid),
+        shared_daemon: Arc::clone(&cache.shared_daemon),
+    })
 }
 
-impl SharedLlmClientCache {
-    fn new() -> Self {
-        Self {
-            slot: Arc::new(Mutex::new(None)),
-            in_flight: Arc::new(AtomicBool::new(false)),
-            child_pid: Arc::new(AtomicU32::new(0)),
-            shared_daemon: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    fn record_shared_daemon(
-        shared_daemon: &Mutex<Option<(PathBuf, u32)>>,
-        client: Option<&CozyLlamaClient>,
-    ) {
-        if let Some(c) = client
-            && c.is_shared_daemon()
-            && let Some(ep) = c.endpoint_path()
-            && let Some(pid) = c.daemon_pid()
-        {
-            *shared_daemon.lock().unwrap_or_else(|e| e.into_inner()) = Some((ep.to_path_buf(), pid));
-        }
-    }
-
-    #[cfg(test)]
-    fn is_some(&self) -> bool {
-        self.slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-    }
-
-    #[cfg(test)]
-    fn is_none(&self) -> bool {
-        !self.is_some()
-    }
-
-    #[cfg(test)]
-    fn shared_daemon_target(&self) -> Option<(PathBuf, u32)> {
-        self.shared_daemon
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    #[cfg(test)]
-    fn set(&self, client: Option<CozyLlamaClient>) {
-        Self::record_shared_daemon(&self.shared_daemon, client.as_ref());
-        let pid = client
-            .as_ref()
-            .and_then(CozyLlamaClient::daemon_pid)
-            .unwrap_or(0);
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        let old = std::mem::replace(&mut *guard, client);
-        self.child_pid.store(pid, Ordering::Release);
-        drop(guard);
-        drop(old);
-    }
-
-    /// Close and return the cached IPC client while keeping any remembered shared-daemon
-    /// `(endpoint, pid)` descriptor armed for `LlmSidecarVramDonor` so non-LLM peers can still
-    /// reclaim shared daemon VRAM on demand.
-    fn take(&self) -> Option<CozyLlamaClient> {
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = guard.take();
-        Self::record_shared_daemon(&self.shared_daemon, taken.as_ref());
-        self.child_pid.store(0, Ordering::Release);
-        taken
-    }
-
-    /// Reconnect to the remembered detached shared daemon (if any) and synchronously unload its
-    /// resident weights via `Map(Level::Ram)`. Returns `true` if unload succeeded.
-    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
-    fn unload_detached_shared_daemon(
-        shared_daemon: &Mutex<Option<(PathBuf, u32)>>,
-        device_spec: &str,
-    ) -> bool {
-        let target = shared_daemon
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some((endpoint, _pid)) = target else {
-            return false;
-        };
-        match CozyLlamaClient::unload_endpoint_to_ram(&endpoint, device_spec) {
-            Ok(()) => true,
-            Err(_) => {
-                // Shared daemon already exited on idle timeout or socket disappeared: disarm.
-                let mut guard = shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.as_ref().is_some_and(|(ep, _)| ep == &endpoint) {
-                    *guard = None;
-                }
-                false
-            }
-        }
-    }
-
-    fn checkout(&self) -> LlmClientCheckout {
-        self.in_flight.store(true, Ordering::Release);
-        let client = self
-            .slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        LlmClientCheckout {
-            slot: Arc::clone(&self.slot),
-            in_flight: Arc::clone(&self.in_flight),
-            child_pid: Arc::clone(&self.child_pid),
-            shared_daemon: Arc::clone(&self.shared_daemon),
-            client,
-        }
-    }
-
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
-    fn vram_donor(&self, device: i32) -> Arc<LlmSidecarVramDonor> {
-        Arc::new(LlmSidecarVramDonor {
-            device,
-            slot: Arc::clone(&self.slot),
-            in_flight: Arc::clone(&self.in_flight),
-            child_pid: Arc::clone(&self.child_pid),
-            shared_daemon: Arc::clone(&self.shared_daemon),
-        })
-    }
-}
-
-/// RAII checkout of the cached `CozyLlamaClient` during an `Invoke`; guarantees the client is
-/// returned to the shared slot and `in_flight` cleared on every exit path.
-struct LlmClientCheckout {
-    slot: Arc<Mutex<Option<CozyLlamaClient>>>,
-    in_flight: Arc<AtomicBool>,
-    child_pid: Arc<AtomicU32>,
-    shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
-    client: Option<CozyLlamaClient>,
-}
-
-impl LlmClientCheckout {
-    fn as_mut(&mut self) -> &mut Option<CozyLlamaClient> {
-        &mut self.client
-    }
-}
-
-impl Drop for LlmClientCheckout {
-    fn drop(&mut self) {
-        let client = self.client.take();
-        SharedLlmClientCache::record_shared_daemon(&self.shared_daemon, client.as_ref());
-        let pid = client
-            .as_ref()
-            .and_then(CozyLlamaClient::daemon_pid)
-            .unwrap_or(0);
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        let displaced = std::mem::replace(&mut *guard, client);
-        self.child_pid.store(pid, Ordering::Release);
-        self.in_flight.store(false, Ordering::Release);
-        drop(guard);
-        drop(displaced);
-    }
-}
-
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 struct LlmSidecarVramDonor {
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(dead_code))]
     device: i32,
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(dead_code))]
     slot: Arc<Mutex<Option<CozyLlamaClient>>>,
-    in_flight: Arc<AtomicBool>,
+    in_flight: Arc<AtomicU32>,
     child_pid: Arc<AtomicU32>,
     shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
-impl varena::ExternalVramDonor for LlmSidecarVramDonor {
-    fn holdings(&self) -> (u64, u64) {
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+impl LlmSidecarVramDonor {
+    fn holdings_with_probe(&self, probe: impl Fn(u32) -> Option<u64>) -> (u64, u64) {
         let active_pid = self.child_pid.load(Ordering::Acquire);
         let (pid, detached_shared) = if active_pid != 0 {
             (active_pid, false)
@@ -656,7 +513,7 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         if pid == 0 {
             return (0, 0);
         }
-        let held = match varena::nvml_process_used_bytes(self.device, pid) {
+        let held = match probe(pid) {
             Some(bytes) => bytes,
             None if detached_shared => {
                 // Check if the detached shared daemon socket is gone (exited on idle timeout).
@@ -674,20 +531,27 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
             }
             None => FALLBACK_LLM_SIDECAR_VRAM_BYTES,
         };
-        let idle = if self.in_flight.load(Ordering::Acquire) {
+        let idle = if self.in_flight.load(Ordering::Acquire) > 0 {
             0
         } else {
             held
         };
         (held, idle)
     }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl varena::ExternalVramDonor for LlmSidecarVramDonor {
+    fn holdings(&self) -> (u64, u64) {
+        self.holdings_with_probe(|pid| varena::nvml_process_used_bytes(self.device, pid))
+    }
 
     fn reclaim(&self, wanted_bytes: u64) -> u64 {
-        if wanted_bytes == 0 || self.in_flight.load(Ordering::Acquire) {
+        if wanted_bytes == 0 || self.in_flight.load(Ordering::Acquire) > 0 {
             return 0;
         }
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if self.in_flight.load(Ordering::Acquire) {
+        if self.in_flight.load(Ordering::Acquire) > 0 {
             return 0;
         }
         let taken = guard.take();
@@ -757,9 +621,9 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 wanted_mib = wanted_bytes / (1024 * 1024),
                 "unloaded idle shared cozy-llama weights in-process on varena VRAM reclaim"
             );
-            // Return the warm connected client to the slot unless a new Invoke started meanwhile.
+            // Return the warm connected client to the slot unless a new RPC started meanwhile.
             let mut restore = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.in_flight.load(Ordering::Acquire) && restore.is_none() {
+            if self.in_flight.load(Ordering::Acquire) == 0 && restore.is_none() {
                 self.child_pid.store(pid, Ordering::Release);
                 *restore = Some(client);
             } else {
@@ -826,6 +690,672 @@ struct PreparedWasmCall {
     cancelled: Arc<AtomicBool>,
 }
 
+/// Metadata for a loaded weightless construction (e.g. `cozy model quantize` recipes) inside a
+/// unified multi-package `cozy-runtime` process.
+struct WeightlessConstruction {
+    #[allow(dead_code)]
+    application: String,
+    package_interface: Option<Value>,
+}
+
+/// Snapshot of runtime settings shared with [`BackgroundPrewarmCoordinator`] so out-of-band
+/// `Command::Prewarm` frames arriving while an `Invoke` is stepping can pre-pack weights (and
+/// opportunistically pre-upload on a low-priority secondary CUDA copy stream) without blocking
+/// the active GPU model.
+#[derive(Clone)]
+struct PrewarmRuntimeContext {
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    devices: String,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    vram_budget_bytes: u64,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    cpu_smoke_mode: bool,
+    root: Option<PathBuf>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    llm_client: LlmClientConfig,
+}
+
+/// Conservative KV-cache + runtime activation headroom reserved alongside raw TE checkpoint
+/// weights before Stage 3 opportunistic text-encoder pre-warming.
+#[cfg(any(test, feature = "cuda"))]
+const TE_PREWARM_KV_MARGIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Pure VRAM headroom gate for Stage 3 opportunistic `cozy-llama` text-encoder pre-warming:
+/// requires positive `te_stored_bytes`, raw free VRAM >= `te_stored_bytes + KV margin + margin`,
+/// AND explicit `vram_budget_bytes` (when > 0) >= `used_vram + te_stored_bytes + KV margin + margin`.
+#[cfg(any(test, feature = "cuda"))]
+fn te_prewarm_headroom_allows(
+    free_vram_bytes: u64,
+    total_vram_bytes: u64,
+    vram_budget_bytes: u64,
+    te_stored_bytes: u64,
+    vram_margin_bytes: u64,
+) -> bool {
+    if te_stored_bytes == 0 || total_vram_bytes == 0 {
+        return false;
+    }
+    let required = te_stored_bytes
+        .saturating_add(TE_PREWARM_KV_MARGIN_BYTES)
+        .saturating_add(vram_margin_bytes.max(2 << 30));
+    if free_vram_bytes < required {
+        return false;
+    }
+    if vram_budget_bytes > 0 {
+        let used = total_vram_bytes.saturating_sub(free_vram_bytes);
+        if used.saturating_add(required) > vram_budget_bytes {
+            return false;
+        }
+    }
+    true
+}
+
+struct PrewarmedConstruction {
+    #[allow(dead_code)]
+    host: Option<strassen::weights::PrepackedHostWeights>,
+    #[cfg(feature = "cuda")]
+    #[allow(dead_code)]
+    gpu: Option<strassen::weights::varena_bind::PreuploadedGpuWeights>,
+}
+
+struct PrewarmPending {
+    generation: u64,
+    prewarm: executor_api::Prewarm,
+    ctx: PrewarmRuntimeContext,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct PrewarmState {
+    generation: u64,
+    pending: Option<PrewarmPending>,
+    active_construction: Option<String>,
+    active_level: Option<Level>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    worker_busy: bool,
+    worker_spawned: bool,
+    shutdown: bool,
+    retained: BTreeMap<String, PrewarmedConstruction>,
+    completed_constructions: BTreeSet<String>,
+    resolved_constructions: BTreeSet<String>,
+    cancel_count: u64,
+    worker_spawn_count: u64,
+}
+
+/// RAII guard releasing retained prewarm slabs for `construction` when `on_invoke` finishes.
+struct PrewarmInvokeReleaseGuard {
+    prewarm: Arc<BackgroundPrewarmCoordinator>,
+    construction: String,
+}
+
+impl Drop for PrewarmInvokeReleaseGuard {
+    fn drop(&mut self) {
+        self.prewarm.release_retained(&self.construction);
+    }
+}
+
+/// Out-of-band background pre-pack & secondary-stream H2D pre-upload coordinator (`#4301`).
+///
+/// Runs all background prewarm work on a single dedicated worker thread with a latest-wins slot
+/// so overlapping OS threads are never spawned, concurrent H2D uploads never race, and `on_invoke`
+/// can deterministically cancel/drain any in-flight upload before binding weights.
+pub(crate) struct BackgroundPrewarmCoordinator {
+    ctx: Mutex<PrewarmRuntimeContext>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    llm_client_cache: SharedLlmClientCache,
+    state: Mutex<PrewarmState>,
+    cv: Condvar,
+    worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl BackgroundPrewarmCoordinator {
+    fn new(ctx: PrewarmRuntimeContext, llm_client_cache: SharedLlmClientCache) -> Self {
+        Self {
+            ctx: Mutex::new(ctx),
+            llm_client_cache,
+            state: Mutex::new(PrewarmState::default()),
+            cv: Condvar::new(),
+            worker_handle: Mutex::new(None),
+        }
+    }
+
+    fn update_context(&self, ctx: PrewarmRuntimeContext) {
+        *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = ctx;
+    }
+
+    /// Cancel any in-flight or pending background prewarm and drop retained prewarm slabs.
+    fn cancel_and_clear_retained(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = None;
+        if let Some(flag) = state.active_cancel.take() {
+            flag.store(true, Ordering::Release);
+            state.cancel_count = state.cancel_count.saturating_add(1);
+        }
+        state.active_construction = None;
+        state.active_level = None;
+        state.retained.clear();
+        state.completed_constructions.clear();
+        self.cv.notify_all();
+    }
+
+    /// Cancel any in-flight or pending prewarm and wait until the worker thread is idle before
+    /// `on_invoke` begins filling `construction`, unless `construction` already completed cleanly
+    /// with no in-flight background work.
+    fn prepare_for_invoke(&self, construction: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.completed_constructions.contains(construction)
+            && !state.worker_busy
+            && state.pending.is_none()
+        {
+            state.retained.retain(|k, _| k == construction);
+            return;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = None;
+        if let Some(flag) = state.active_cancel.take() {
+            flag.store(true, Ordering::Release);
+            state.cancel_count = state.cancel_count.saturating_add(1);
+        }
+        state.active_construction = None;
+        state.active_level = None;
+        state.retained.retain(|k, _| k == construction);
+        self.cv.notify_all();
+        while state.worker_busy {
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Drop retained prewarm slabs for `construction` (e.g. once `on_invoke` exits).
+    fn release_retained(&self, construction: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.retained.remove(construction);
+        state.completed_constructions.remove(construction);
+    }
+
+    /// Drop every retained prewarm slab to relieve host-RAM pressure (called by
+    /// `enforce_host_ram_budget()` before evicting warm runners).
+    fn clear_retained(&self) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = state.retained.len();
+        state.retained.clear();
+        state.completed_constructions.clear();
+        dropped
+    }
+
+    /// Drop any retained prewarmed slabs and cancel active/pending work for `construction`
+    /// (e.g. on `Command::Release` or `Command::Map(Level::Ram)`).
+    fn release(&self, construction: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.prewarm.construction == construction)
+        {
+            state.pending = None;
+        }
+        if state.active_construction.as_deref() == Some(construction) {
+            state.generation = state.generation.wrapping_add(1);
+            if let Some(flag) = state.active_cancel.take() {
+                flag.store(true, Ordering::Release);
+                state.cancel_count = state.cancel_count.saturating_add(1);
+            }
+            state.active_construction = None;
+            state.active_level = None;
+        }
+        state.retained.remove(construction);
+        state.completed_constructions.remove(construction);
+        state.resolved_constructions.remove(construction);
+        self.cv.notify_all();
+    }
+
+    /// Stop the background worker thread and drop every retained prewarmed construction (e.g. on
+    /// session teardown).
+    fn shutdown(&self) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            state.generation = state.generation.wrapping_add(1);
+            state.pending = None;
+            if let Some(flag) = state.active_cancel.take() {
+                flag.store(true, Ordering::Release);
+                state.cancel_count = state.cancel_count.saturating_add(1);
+            }
+            state.active_construction = None;
+            state.active_level = None;
+            state.retained.clear();
+            state.completed_constructions.clear();
+            state.resolved_constructions.clear();
+            self.cv.notify_all();
+        }
+        if let Some(handle) = self
+            .worker_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn is_resolved(&self, construction: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolved_constructions
+            .contains(construction)
+    }
+
+    #[cfg(test)]
+    fn retained_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained
+            .len()
+    }
+
+    #[cfg(test)]
+    fn cancel_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_count
+    }
+
+    #[cfg(test)]
+    fn worker_spawn_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker_spawn_count
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.worker_busy || state.pending.is_some() {
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Handle an out-of-band `Command::Prewarm` frame.
+    ///
+    /// Empty `construction` or empty `models` cancels any in-flight background prewarm and clears
+    /// stale prewarmed slabs. Otherwise enqueues into the single worker thread's latest-wins slot
+    /// for host-RAM pre-packing (and optional secondary-stream low-priority H2D pre-upload +
+    /// shared `cozy-llama` TE pre-warm when VRAM headroom permits).
+    fn submit(self: &Arc<Self>, prewarm: executor_api::Prewarm) {
+        if prewarm.construction.is_empty() || prewarm.models.is_empty() {
+            self.cancel_and_clear_retained();
+            return;
+        }
+
+        let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut spawn_worker = false;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown {
+                return;
+            }
+            let pending_matches = state.pending.as_ref().is_some_and(|p| {
+                p.prewarm.construction == prewarm.construction && p.prewarm.level == prewarm.level
+            });
+            let active_matches = state.pending.is_none()
+                && state.active_construction.as_deref() == Some(prewarm.construction.as_str())
+                && state.active_level == Some(prewarm.level);
+            if pending_matches || active_matches {
+                return;
+            }
+            if prewarm.level == Level::Ram {
+                // On Gpu -> Ram downgrade, immediately drop any retained GPU pre-upload slabs so
+                // VRAM pressure is relieved even if host slabs remain cached.
+                if let Some(entry) = state.retained.get_mut(&prewarm.construction) {
+                    #[cfg(feature = "cuda")]
+                    {
+                        entry.gpu = None;
+                    }
+                    if entry.host.is_some()
+                        && state.completed_constructions.contains(&prewarm.construction)
+                        && !state.worker_busy
+                    {
+                        return;
+                    }
+                }
+            }
+            state.generation = state.generation.wrapping_add(1);
+            if let Some(prev) = state.active_cancel.take() {
+                prev.store(true, Ordering::Release);
+                state.cancel_count = state.cancel_count.saturating_add(1);
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            state.pending = Some(PrewarmPending {
+                generation: state.generation,
+                prewarm,
+                ctx,
+                cancel,
+            });
+            if !state.worker_spawned {
+                state.worker_spawned = true;
+                state.worker_spawn_count = state.worker_spawn_count.saturating_add(1);
+                spawn_worker = true;
+            }
+            self.cv.notify_all();
+        }
+
+        if spawn_worker {
+            let coordinator = Arc::clone(self);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("cozy-runtime-prewarm".into())
+                .spawn(move || coordinator.worker_loop())
+            {
+                *self.worker_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            } else {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.worker_spawned = false;
+                state.pending = None;
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    fn worker_loop(self: Arc<Self>) {
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if state.shutdown {
+                        return;
+                    }
+                    if let Some(job) = state.pending.take() {
+                        state.worker_busy = true;
+                        state.active_construction = Some(job.prewarm.construction.clone());
+                        state.active_level = Some(job.prewarm.level);
+                        state.active_cancel = Some(Arc::clone(&job.cancel));
+                        break job;
+                    }
+                    state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+
+            struct WorkerBusyGuard<'a> {
+                coord: &'a BackgroundPrewarmCoordinator,
+                generation: u64,
+            }
+            impl Drop for WorkerBusyGuard<'_> {
+                fn drop(&mut self) {
+                    let mut state = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.worker_busy = false;
+                    if state.generation == self.generation {
+                        state.active_construction = None;
+                        state.active_level = None;
+                        state.active_cancel = None;
+                    }
+                    self.coord.cv.notify_all();
+                }
+            }
+            let _busy = WorkerBusyGuard {
+                coord: self.as_ref(),
+                generation: job.generation,
+            };
+            self.run_prewarm(job.generation, job.prewarm, job.ctx, job.cancel);
+        }
+    }
+
+    fn run_prewarm(
+        &self,
+        generation: u64,
+        prewarm: executor_api::Prewarm,
+        ctx: PrewarmRuntimeContext,
+        cancel: Arc<AtomicBool>,
+    ) {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let bindings: Vec<&executor_api::Binding> = prewarm
+            .models
+            .iter()
+            .filter(|b| !b.snapshot.is_empty() || !b.store.is_empty() || b.view.is_some())
+            .collect();
+        if bindings.is_empty() {
+            return;
+        }
+
+        // Open checkpoints and resolve primary DiT model + optional text encoder companion.
+        let mut primary: Option<(Arc<Checkpoint>, ResolvedModel)> = None;
+        let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)> =
+            None;
+        for (idx, binding) in bindings.iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let slot_name = binding_slot_name(binding, idx);
+            let Ok(ck) = open_binding_checkpoint(binding, &slot_name, ctx.root.as_deref()) else {
+                continue;
+            };
+            let ck = Arc::new(ck);
+            let store_path = (!binding.store.is_empty()).then(|| PathBuf::from(&binding.store));
+            let slot_lower = slot_name.to_ascii_lowercase();
+            let has_te_comp = ck.header().component("text_encoder").is_some()
+                || ck.header().component("text_encoder_2").is_some();
+            if has_te_comp
+                && (text_encoder_binding.is_none()
+                    || slot_lower == "text_encoder"
+                    || slot_lower == "llm"
+                    || slot_lower.ends_with(".text_encoder"))
+            {
+                let comp = if ck.header().component("text_encoder").is_some() {
+                    "text_encoder"
+                } else {
+                    "text_encoder_2"
+                };
+                let snap = PathBuf::from(&binding.snapshot);
+                text_encoder_binding =
+                    Some((snap, store_path.clone(), comp.to_owned(), Arc::clone(&ck)));
+            }
+            if primary.is_none()
+                && let Ok(resolved) = resolve_model(ck.header())
+            {
+                primary = Some((ck, resolved));
+            }
+        }
+
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let Some((primary_ck, resolved_model)) = primary else {
+            return;
+        };
+        let Some(arch) = resolved_model.as_dit() else {
+            return;
+        };
+        let Ok(resolved_weights) = CheckpointResolver::resolve(primary_ck.header(), arch) else {
+            return;
+        };
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation == generation {
+                state.resolved_constructions.insert(prewarm.construction.clone());
+            }
+        }
+
+        // Stage 1: Background CPU weight pre-packing into the content-addressed host-RAM pool
+        // (zero GPU contention; shared chunk SHAs hit cache with 0 disk I/O and 0 extra host RAM).
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut host_prepack = match strassen::weights::prepack_checkpoint_regions_into_host_pool(
+            &primary_ck,
+            &resolved_weights,
+            &cancel,
+        ) {
+            Ok(p) => Some(p),
+            Err(err) => {
+                tracing::debug!(
+                    construction = %prewarm.construction,
+                    "background pre-pack skipped: {err}"
+                );
+                return;
+            }
+        };
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+
+        // Stage 2 (CUDA): When requested at Level::Gpu and VRAM headroom allows (respecting
+        // `vram_budget_bytes` + safety margin), pre-upload weight regions asynchronously on a
+        // dedicated low-priority non-blocking CUDA copy stream.
+        #[cfg(feature = "cuda")]
+        let gpu_preupload = if prewarm.level == Level::Gpu
+            && !ctx.cpu_smoke_mode
+            && !ctx.devices.trim().is_empty()
+            && !cancel.load(Ordering::Acquire)
+        {
+            let dev_ord = parse_first_cuda_device(&ctx.devices);
+            let margin = usize::try_from(prewarm.vram_margin_bytes.max(1 << 30))
+                .unwrap_or(1 << 30);
+            let budget_allows = ctx.vram_budget_bytes == 0
+                || resolved_weights
+                    .total_stored_bytes
+                    .saturating_add(margin as u64)
+                    <= ctx.vram_budget_bytes;
+            if !budget_allows {
+                None
+            } else {
+                match (
+                    strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev_ord, 0),
+                    varena::Device::open(dev_ord),
+                ) {
+                    (Ok(runtime), Ok(vdev)) => {
+                        strassen::weights::varena_bind::preupload_checkpoint_regions_async(
+                            &runtime,
+                            vdev,
+                            &primary_ck,
+                            &resolved_weights,
+                            &prewarm.construction,
+                            margin,
+                            &cancel,
+                        )
+                        .ok()
+                    }
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
+        // Once Stage 2 has copied weights into pinned/GPU slabs, drop the duplicate pageable
+        // `Arc<[u8]>` slabs from `host_prepack` immediately so host RAM is not doubled.
+        #[cfg(feature = "cuda")]
+        if gpu_preupload.is_some() {
+            host_prepack = None;
+        }
+
+        // Stage 3 (Bonus synergy): When VRAM headroom allows (enforcing both raw free VRAM and
+        // `ctx.vram_budget_bytes` against actual TE stored bytes + KV margin), no TE RPC is
+        // in-flight, and no different TE construction is already loaded in our cache,
+        // opportunistically pre-warm Model B's text encoder on an existing shared `cozy-llama`
+        // daemon (never spawning a new process or evicting an active TE).
+        #[cfg(feature = "cuda")]
+        if prewarm.level == Level::Gpu
+            && !ctx.cpu_smoke_mode
+            && !ctx.devices.trim().is_empty()
+            && ctx.llm_client.shared_daemon
+            && !self.llm_client_cache.is_in_flight()
+            && !cancel.load(Ordering::Acquire)
+            && let Some((ref snap, ref store, ref comp, ref te_ck)) = text_encoder_binding
+        {
+            let te_stored_bytes: u64 = te_ck.header().objects().map(|o| o.length).sum();
+            let te_weights_fp = te_ck
+                .header()
+                .component(comp)
+                .filter(|c| !c.tensors.is_empty())
+                .and_then(|_| component_weights_fingerprint(te_ck, comp).ok());
+            let te_tuple = (snap.clone(), store.clone(), comp.clone());
+            let te_cfg = resolve_llm_client_config(
+                &ctx.llm_client,
+                &ctx.devices,
+                resolved_model.family(),
+                Some(&te_tuple),
+                te_weights_fp.as_deref(),
+            );
+            if te_cfg.model_snapshot.is_some()
+                && te_stored_bytes > 0
+                && !cancel.load(Ordering::Acquire)
+            {
+                let dev_ord = parse_first_cuda_device(&ctx.devices);
+                let has_headroom =
+                    strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev_ord, 0)
+                        .ok()
+                        .and_then(|rt| rt.driver_arc().mem_info().ok())
+                        .is_some_and(|(free, total)| {
+                            te_prewarm_headroom_allows(
+                                free as u64,
+                                total as u64,
+                                ctx.vram_budget_bytes,
+                                te_stored_bytes,
+                                prewarm.vram_margin_bytes,
+                            )
+                        });
+                if has_headroom && !cancel.load(Ordering::Acquire) {
+                    let _ = self.llm_client_cache.try_prewarm_existing_shared(&te_cfg);
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (&text_encoder_binding, ctx.vram_budget_bytes);
+
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation != generation {
+            return;
+        }
+        // Keep at most 1 retained queued prewarm construction so host/GPU memory stays bounded.
+        state.retained.clear();
+        state.completed_constructions.insert(prewarm.construction.clone());
+        state.retained.insert(
+            prewarm.construction,
+            PrewarmedConstruction {
+                host: host_prepack,
+                #[cfg(feature = "cuda")]
+                gpu: gpu_preupload,
+            },
+        );
+    }
+}
+
+/// Resolve the per-construction `(application, package_interface)` from `Load.models` bindings
+/// (falling back to built-in package interfaces or session defaults when bindings omit them).
+fn resolve_binding_app_and_interface(
+    models: &[executor_api::Binding],
+    fallback_app: &str,
+    fallback_iface: Option<&Value>,
+) -> (String, Option<Value>) {
+    let application = models
+        .iter()
+        .find_map(|b| (!b.application.is_empty()).then(|| b.application.clone()))
+        .unwrap_or_else(|| fallback_app.to_owned());
+
+    let from_file = models.iter().find_map(|b| {
+        (!b.package_interface.is_empty())
+            .then(|| fs::read_to_string(&b.package_interface).ok())
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    });
+
+    let package_interface = from_file
+        .or_else(|| {
+            (!application.is_empty())
+                .then(|| api::builtins::find_by_application(&application))
+                .flatten()
+                .map(|b| b.interface_value())
+        })
+        .or_else(|| fallback_iface.cloned());
+
+    (application, package_interface)
+}
+
 /// Stateful `executor-api` session hosted by `cozy-runtime`.
 pub struct ExecutorSession {
     config: ServerConfig,
@@ -838,7 +1368,7 @@ pub struct ExecutorSession {
     start_gpu_memory_limit: Option<u64>,
     start_display_limit: Vec<u64>,
     constructions: BTreeMap<String, LoadedConstruction>,
-    weightless_constructions: BTreeSet<String>,
+    weightless_constructions: BTreeMap<String, WeightlessConstruction>,
     prepared: BTreeMap<String, PreparedCall>,
     prepared_quantize: BTreeMap<String, PreparedQuantize>,
     wasm_plugin: Option<Arc<CompiledWasmPlugin>>,
@@ -848,6 +1378,7 @@ pub struct ExecutorSession {
     child_call_index: AtomicU64,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    prewarm: Arc<BackgroundPrewarmCoordinator>,
     llm_client_cache: SharedLlmClientCache,
     #[cfg(feature = "cuda")]
     shared_flux2_vae: SharedFlux2VaeCache,
@@ -866,6 +1397,7 @@ impl Drop for ExecutorSession {
         {
             self.external_vram_donor = None;
         }
+        self.prewarm.shutdown();
         drop(self.llm_client_cache.take());
         self.constructions.clear();
         #[cfg(feature = "cuda")]
@@ -893,6 +1425,14 @@ impl ExecutorSession {
             None,
             config.default_vram_bytes,
         );
+        let prewarm_ctx = PrewarmRuntimeContext {
+            devices: String::new(),
+            vram_budget_bytes,
+            cpu_smoke_mode: config.cpu_smoke_mode,
+            root: config.root.clone(),
+            llm_client: config.llm_client.clone(),
+        };
+        let llm_client_cache = SharedLlmClientCache::new();
         Self {
             config,
             started: false,
@@ -904,7 +1444,7 @@ impl ExecutorSession {
             start_gpu_memory_limit: None,
             start_display_limit: Vec::new(),
             constructions: BTreeMap::new(),
-            weightless_constructions: BTreeSet::new(),
+            weightless_constructions: BTreeMap::new(),
             prepared: BTreeMap::new(),
             prepared_quantize: BTreeMap::new(),
             wasm_plugin: None,
@@ -914,7 +1454,11 @@ impl ExecutorSession {
             child_call_index: AtomicU64::new(0),
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
-            llm_client_cache: SharedLlmClientCache::new(),
+            prewarm: Arc::new(BackgroundPrewarmCoordinator::new(
+                prewarm_ctx,
+                llm_client_cache.clone(),
+            )),
+            llm_client_cache,
             #[cfg(feature = "cuda")]
             shared_flux2_vae: SharedFlux2VaeCache::new(),
             #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -938,7 +1482,7 @@ impl ExecutorSession {
             {
                 return;
             }
-            let donor = self.llm_client_cache.vram_donor(device);
+            let donor = make_llm_vram_donor(&self.llm_client_cache, device);
             let guard = varena::register_external_vram_donor(device, donor);
             self.external_vram_donor = Some((device, guard));
         }
@@ -948,10 +1492,29 @@ impl ExecutorSession {
         self.answer_rx = Some(rx);
     }
 
-    fn has_quantize_entrypoint(&self) -> bool {
-        self.package_interface.as_ref().is_some_and(|iface| {
+    fn has_quantize_entrypoint_for(&self, iface: Option<&Value>) -> bool {
+        iface.or(self.package_interface.as_ref()).is_some_and(|iface| {
             api::interface::entrypoint(iface, api::interface::RECIPES).is_some()
         })
+    }
+
+    fn sync_prewarm_context(&self) {
+        self.prewarm.update_context(PrewarmRuntimeContext {
+            devices: self.devices.clone(),
+            vram_budget_bytes: self.vram_budget_bytes,
+            cpu_smoke_mode: self.config.cpu_smoke_mode,
+            root: self.config.root.clone(),
+            llm_client: self.config.llm_client.clone(),
+        });
+    }
+
+    pub(crate) fn prewarm_coordinator(&self) -> Arc<BackgroundPrewarmCoordinator> {
+        Arc::clone(&self.prewarm)
+    }
+
+    fn on_prewarm(&self, prewarm: executor_api::Prewarm) {
+        self.sync_prewarm_context();
+        self.prewarm.submit(prewarm);
     }
 
     fn send_checkpoint_item<W: Write + Send>(
@@ -1051,6 +1614,10 @@ impl ExecutorSession {
                 self.on_release(&release.constructions);
                 Ok(None)
             }
+            Command::Prewarm(prewarm) => {
+                self.on_prewarm(*prewarm);
+                Ok(None)
+            }
             Command::Map(map) => Ok(Some(self.on_map(map))),
             Command::Invoke(invoke) => Ok(Some(self.on_invoke(*invoke, writer)?)),
             Command::Fork(_) => Ok(Some(refusal(
@@ -1081,6 +1648,7 @@ impl ExecutorSession {
                 sealed,
                 previews: 1,
                 releases: 1,
+                prewarms: 1,
             },
             ..Frame::default()
         }
@@ -1137,6 +1705,7 @@ impl ExecutorSession {
         self.start_display_limit = start.display_limit;
         self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
+        self.sync_prewarm_context();
         let kernels_absent = if cfg!(feature = "cuda") || self.wasm_plugin.is_some() {
             String::new()
         } else {
@@ -1184,7 +1753,8 @@ impl ExecutorSession {
             }
             self.refresh_live_target_arch();
             self.refresh_live_vram_policy();
-        self.ensure_external_vram_donor_registered();
+            self.ensure_external_vram_donor_registered();
+            self.sync_prewarm_context();
         }
         if self.wasm_plugin.is_some() {
             let reused = !self.wasm_constructions.insert(load.construction);
@@ -1201,7 +1771,7 @@ impl ExecutorSession {
             };
         }
         if self.constructions.contains_key(&load.construction)
-            || self.weightless_constructions.contains(&load.construction)
+            || self.weightless_constructions.contains_key(&load.construction)
         {
             return Frame {
                 reply: "load".into(),
@@ -1212,14 +1782,26 @@ impl ExecutorSession {
             };
         }
 
+        let (construction_application, construction_interface) = resolve_binding_app_and_interface(
+            &load.models,
+            &self.application,
+            self.package_interface.as_ref(),
+        );
+
         let bindings: Vec<&executor_api::Binding> = load
             .models
             .iter()
             .filter(|b| !b.snapshot.is_empty() || !b.store.is_empty() || b.view.is_some())
             .collect();
         if bindings.is_empty() {
-            if self.has_quantize_entrypoint() {
-                self.weightless_constructions.insert(load.construction);
+            if self.has_quantize_entrypoint_for(construction_interface.as_ref()) {
+                self.weightless_constructions.insert(
+                    load.construction,
+                    WeightlessConstruction {
+                        application: construction_application,
+                        package_interface: construction_interface,
+                    },
+                );
                 return Frame {
                     reply: "load".into(),
                     ok: true,
@@ -1630,6 +2212,8 @@ impl ExecutorSession {
         self.constructions.insert(
             load.construction.clone(),
             LoadedConstruction {
+                application: construction_application,
+                package_interface: construction_interface,
                 model,
                 dit_plan,
                 primary_checkpoint,
@@ -1739,8 +2323,18 @@ impl ExecutorSession {
             };
         }
         if prep.entrypoint == api::interface::RECIPES {
+            let construction_iface = self
+                .constructions
+                .get(&prep.construction)
+                .and_then(|c| c.package_interface.as_ref())
+                .or_else(|| {
+                    self.weightless_constructions
+                        .get(&prep.construction)
+                        .and_then(|c| c.package_interface.as_ref())
+                })
+                .or(self.package_interface.as_ref());
             if !self.constructions.contains_key(&prep.construction)
-                && !self.weightless_constructions.contains(&prep.construction)
+                && !self.weightless_constructions.contains_key(&prep.construction)
             {
                 return refusal(
                     "prepare_request",
@@ -1763,7 +2357,7 @@ impl ExecutorSession {
                     };
                 }
             };
-            if let Err(detail) = quantize::validate_request(self.package_interface.as_ref(), &req) {
+            if let Err(detail) = quantize::validate_request(construction_iface, &req) {
                 return Frame {
                     reply: "prepare_request".into(),
                     ok: false,
@@ -1805,13 +2399,24 @@ impl ExecutorSession {
                 ..Frame::default()
             };
         }
-        let output_schema = self.resolve_output_schema(&prep.entrypoint);
         let Some(loaded) = self.constructions.get(&prep.construction) else {
             return refusal(
                 "prepare_request",
                 "unknown_construction",
                 &format!("construction {:?} is not loaded", prep.construction),
             );
+        };
+        let output_schema = Self::resolve_output_schema_for(
+            loaded
+                .package_interface
+                .as_ref()
+                .or(self.package_interface.as_ref()),
+            &prep.entrypoint,
+        );
+        let construction_app = if loaded.application.is_empty() {
+            self.application.as_str()
+        } else {
+            loaded.application.as_str()
         };
 
         let family = loaded.family();
@@ -1845,7 +2450,7 @@ impl ExecutorSession {
         };
 
         if family == ModelFamily::MinimaxH3
-            && is_orbit_request(&self.application, &prep.entrypoint, &prep.payload.0)
+            && is_orbit_request(construction_app, &prep.entrypoint, &prep.payload.0)
         {
             let orbit_req = match OrbitRequest::from_payload(
                 &prep.payload.0,
@@ -3309,7 +3914,8 @@ impl ExecutorSession {
     }
 
     /// Enforce the safe host-RAM budget across all `WarmResidency::HostRam` constructions by
-    /// evicting least-recently-used host-RAM runners until total retained bytes fit within budget.
+    /// dropping speculative retained prewarm slabs first, then evicting least-recently-used
+    /// host-RAM runners until total retained bytes fit within budget.
     fn enforce_host_ram_budget(&self) -> usize {
         let budget = self.effective_host_ram_budget_bytes();
         let mut host_entries: Vec<(u64, &String, u64)> = self
@@ -3330,6 +3936,18 @@ impl ExecutorSession {
             .iter()
             .map(|(_, _, bytes)| *bytes)
             .fold(0u64, u64::saturating_add);
+        if retained > budget || budget == 0 {
+            let dropped_prewarms = self.prewarm.clear_retained();
+            if dropped_prewarms > 0 {
+                tracing::info!(
+                    dropped_prewarms,
+                    retained_mib = retained / (1024 * 1024),
+                    budget_mib = budget / (1024 * 1024),
+                    "dropped speculative background prewarm slabs to relieve host-RAM pressure"
+                );
+            }
+        }
+        let reclaim_device_idle = !self.has_active_gpu_construction();
         let mut evicted = 0usize;
         for (_, name, bytes) in host_entries {
             if retained <= budget {
@@ -3343,7 +3961,7 @@ impl ExecutorSession {
                     budget_mib = budget / (1024 * 1024),
                     "evicting LRU host-RAM warm runner to stay within safe host-RAM budget"
                 );
-                loaded.clear_warm_runner();
+                loaded.clear_warm_runner(reclaim_device_idle);
                 retained = retained.saturating_sub(bytes);
                 evicted += 1;
             }
@@ -3361,8 +3979,10 @@ impl ExecutorSession {
 
     fn on_release(&mut self, constructions: &[String]) {
         for name in constructions {
+            self.prewarm.release(name);
             if let Some(loaded) = self.constructions.remove(name) {
-                loaded.clear_warm_runner();
+                let reclaim_device_idle = !self.has_active_gpu_construction();
+                loaded.clear_warm_runner(reclaim_device_idle);
                 drop(loaded);
             }
             self.weightless_constructions.remove(name);
@@ -3381,7 +4001,7 @@ impl ExecutorSession {
     }
 
     fn on_map(&mut self, map: executor_api::Map) -> Frame {
-        if self.weightless_constructions.contains(&map.construction)
+        if self.weightless_constructions.contains_key(&map.construction)
             || (self.wasm_plugin.is_some() && self.wasm_constructions.contains(&map.construction))
         {
             return Frame {
@@ -3392,20 +4012,33 @@ impl ExecutorSession {
                 ..Frame::default()
             };
         }
-        let Some(loaded) = self.constructions.get_mut(&map.construction) else {
+        if !self.constructions.contains_key(&map.construction) {
             return refusal(
                 "map",
                 "unknown_construction",
                 &format!("construction {:?} is not loaded", map.construction),
             );
-        };
+        }
+        let any_other_gpu = self.constructions.iter().any(|(name, c)| {
+            name != &map.construction
+                && (c.warm_level == Some(Level::Gpu)
+                    || c.warm_runner.residency() == Some(WarmResidency::Gpu))
+        });
+        if map.level == Level::Ram {
+            self.prewarm.release(&map.construction);
+        }
+        let loaded = self
+            .constructions
+            .get_mut(&map.construction)
+            .expect("construction presence checked above");
         match map.level {
             Level::Ram => {
-                // Owner decision (2026-12-10): demote GPU pages via `varena::reclaim_idle` while
-                // keeping pre-packed host-RAM weight regions and stable-VA `StepGraph`s alive
-                // within the safe host-RAM budget so swapping back reloads over PCIe (~0.5–1.5 s)
-                // instead of re-reading/decoding from disk (~5–15 s).
-                loaded.demote_warm_runner_to_ram();
+                // Owner decision (2026-12-10): demote GPU pages while keeping pre-packed host-RAM
+                // weight regions and stable-VA `StepGraph`s alive within the safe host-RAM budget
+                // so swapping back reloads over PCIe (~0.5–1.5 s) instead of re-reading/decoding
+                // from disk (~5–15 s). Only invoke device-wide `reclaim_idle` when no sibling
+                // construction remains at `Level::Gpu` inside this unified process.
+                loaded.demote_warm_runner_to_ram(!any_other_gpu);
             }
             Level::Gpu => {
                 loaded.warm_runner.promote_to_gpu();
@@ -3463,7 +4096,7 @@ impl ExecutorSession {
 
         if invoke.entrypoint == api::interface::RECIPES || prepared_quantize.is_some() {
             if !self.constructions.contains_key(&invoke.construction)
-                && !self.weightless_constructions.contains(&invoke.construction)
+                && !self.weightless_constructions.contains_key(&invoke.construction)
             {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 return Ok(refusal(
@@ -3472,6 +4105,16 @@ impl ExecutorSession {
                     &format!("construction {:?} is not loaded", invoke.construction),
                 ));
             }
+            let construction_iface = self
+                .constructions
+                .get(&invoke.construction)
+                .and_then(|c| c.package_interface.clone())
+                .or_else(|| {
+                    self.weightless_constructions
+                        .get(&invoke.construction)
+                        .and_then(|c| c.package_interface.clone())
+                })
+                .or_else(|| self.package_interface.clone());
             let Some(prep) = prepared_quantize else {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 return Ok(refusal(
@@ -3502,7 +4145,7 @@ impl ExecutorSession {
             let quant_res = quantize::execute(
                 &invoke.request_id,
                 &prep.req,
-                self.package_interface.as_ref(),
+                construction_iface.as_ref(),
                 source_ref,
                 self.config.root.as_deref(),
                 invoke.store.as_deref(),
@@ -3589,7 +4232,34 @@ impl ExecutorSession {
         }
 
         self.ensure_external_vram_donor_registered();
-        let output_schema = self.resolve_output_schema(&invoke.entrypoint);
+        // Cancel and drain any in-flight background prewarm (including partial GPU H2D uploads)
+        // before `on_invoke` begins filling `invoke.construction`, unless prewarm already completed
+        // cleanly for `invoke.construction` (in which case retained slabs stay live until this
+        // `on_invoke` exits so the warm runner bind gets 0-copy slab hits).
+        self.prewarm.prepare_for_invoke(&invoke.construction);
+        let _prewarm_release_guard = PrewarmInvokeReleaseGuard {
+            prewarm: Arc::clone(&self.prewarm),
+            construction: invoke.construction.clone(),
+        };
+        let (output_schema, construction_application) = {
+            let loaded_ref = self
+                .constructions
+                .get(&invoke.construction)
+                .expect("construction presence checked above");
+            let schema = Self::resolve_output_schema_for(
+                loaded_ref
+                    .package_interface
+                    .as_ref()
+                    .or(self.package_interface.as_ref()),
+                &invoke.entrypoint,
+            );
+            let app = if loaded_ref.application.is_empty() {
+                self.application.clone()
+            } else {
+                loaded_ref.application.clone()
+            };
+            (schema, app)
+        };
         let devices = self.devices.clone();
         let vram_budget_bytes = self.vram_budget_bytes;
         let vram_cap_bytes = self.vram_cap_bytes;
@@ -3598,18 +4268,17 @@ impl ExecutorSession {
         let target_arch = self.config.target_arch;
         let target_arch_explicit = self.config.target_arch_explicit;
         let llm_client_cfg = self.config.llm_client.clone();
-        // Drop order matters: `llm_checkout` is declared AFTER `_varena_req_guard`, so on every
-        // exit path `llm_checkout` drops FIRST (restoring `CozyLlamaClient` + clearing
-        // `in_flight`), and `_varena_req_guard` drops SECOND (`varena::request_boundary(..., false)`
-        // wakes the donor thread to immediately publish idle sidecar VRAM to the ledger).
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         let _varena_req_guard = (!cpu_smoke_mode && !devices.trim().is_empty()).then(|| {
             let dev = parse_first_cuda_device(&devices);
-            let work = format!("{}:{}", self.application, invoke.entrypoint);
+            let work = format!("{}:{}", construction_application, invoke.entrypoint);
             VarenaInvokeBoundaryGuard::begin(dev, work)
         });
-        let mut llm_checkout = self.llm_client_cache.checkout();
-        let llm_cache = llm_checkout.as_mut();
+        // Never check out `llm_client_cache` across the whole `on_invoke`: non-LLM models
+        // (`Sdxl`, `BiRefNet`, `RelayVsr`, `UpscaleDat2`) never touch it, and LLM-backed families
+        // scope `with_checked_out` strictly around each text-encoding RPC so `LlmSidecarVramDonor`
+        // can always reclaim `cozy-llama` VRAM during non-LLM runs and post-TE DiT denoising.
+        let llm_cache = &self.llm_client_cache;
 
         let cancel_flag = prepared
             .as_ref()
@@ -3643,7 +4312,7 @@ impl ExecutorSession {
 
         if family == ModelFamily::MinimaxH3
             && (prepared.as_ref().is_some_and(|p| p.orbit.is_some())
-                || is_orbit_request(&self.application, &invoke.entrypoint, &json!({})))
+                || is_orbit_request(&construction_application, &invoke.entrypoint, &json!({})))
         {
             let mut orbit_req = match prepared.and_then(|p| p.orbit) {
                 Some(r) => r,
@@ -4510,10 +5179,15 @@ impl ExecutorSession {
         ))
     }
 
-    /// Inspect `Start.package_interface` (`cozy.package.interface/1`) to determine whether the
-    /// entrypoint's declared result field is a single asset (`image`) or list (`images`).
+    #[cfg(test)]
     fn resolve_output_schema(&self, entrypoint: &str) -> OutputSchema {
-        let Some(doc) = self.package_interface.as_ref() else {
+        Self::resolve_output_schema_for(self.package_interface.as_ref(), entrypoint)
+    }
+
+    /// Inspect a `cozy.package.interface/1` document to determine whether `entrypoint`'s
+    /// declared result field is a single asset (`image`) or list (`images`).
+    fn resolve_output_schema_for(doc: Option<&Value>, entrypoint: &str) -> OutputSchema {
+        let Some(doc) = doc else {
             return OutputSchema::List("images".into());
         };
         let Some(entries) = doc.get("entrypoints").and_then(Value::as_array) else {
@@ -4951,7 +5625,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     _sidecar_override: Option<&Path>,
     _req: &MinimaxH3Request,
     _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    _llm_cache: Option<&SharedLlmClientCache>,
     _work_dir: &Path,
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
@@ -4976,7 +5650,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     sidecar_override: Option<&Path>,
     req: &MinimaxH3Request,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -5029,7 +5703,7 @@ fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
     _sidecar_override: Option<&Path>,
     _req: &MinimaxH3UpscaleRequest,
     _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    _llm_cache: Option<&SharedLlmClientCache>,
     _work_dir: &Path,
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
@@ -5054,7 +5728,7 @@ fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
     sidecar_override: Option<&Path>,
     req: &MinimaxH3UpscaleRequest,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -5105,7 +5779,7 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     _sidecar_override: Option<&Path>,
     _req: &OrbitRequest,
     _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    _llm_cache: Option<&SharedLlmClientCache>,
     _work_dir: &Path,
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
@@ -5129,7 +5803,7 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     sidecar_override: Option<&Path>,
     req: &OrbitRequest,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -5181,7 +5855,7 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     _sidecar_override: Option<&Path>,
     _req: &Ltx25Request,
     _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    _llm_cache: Option<&SharedLlmClientCache>,
     _work_dir: &Path,
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
@@ -5206,7 +5880,7 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     sidecar_override: Option<&Path>,
     req: &Ltx25Request,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -5621,7 +6295,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     _h3_image_req: Option<&MinimaxH3ImageRequest>,
     _ph3_image_req: Option<&PH3ImageRequest>,
     _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    _llm_cache: Option<&SharedLlmClientCache>,
     _precomputed_override: Option<&Path>,
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
@@ -5657,7 +6331,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     h3_image_req: Option<&MinimaxH3ImageRequest>,
     ph3_image_req: Option<&PH3ImageRequest>,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -6899,6 +7573,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
     session.set_answer_receiver(answer_rx);
     let cancel_reg = session.cancel_registry();
+    let prewarm_coord = session.prewarm_coordinator();
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || loop {
@@ -6926,6 +7601,12 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
                             if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
                                 break;
                             }
+                        }
+                        Ok(Command::Prewarm(prewarm)) => {
+                            // Execute out-of-band immediately while active Model A is denoising so
+                            // background CPU weight pre-packing + secondary-stream H2D overlap
+                            // without waiting for `on_invoke` to return.
+                            prewarm_coord.submit(*prewarm);
                         }
                         Ok(cmd) => {
                             if tx.send(ReaderMsg::Command(cmd)).is_err() {
@@ -11527,6 +12208,8 @@ mod tests {
         );
 
         let mut loaded = LoadedConstruction {
+            application: String::new(),
+            package_interface: None,
             model: ResolvedModel::Dit(Box::new(fibo_2::Fibo2Model::dev())),
             dit_plan: None,
             primary_checkpoint: Arc::clone(&full_ck),
@@ -11795,5 +12478,699 @@ mod tests {
             "detached shared daemon must receive Map(Level::Ram, \"*\") on VRAM reclaim"
         );
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn unified_session_loads_and_invokes_multiple_distinct_apps_and_families_concurrently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flux_header = dir.path().join("flux2.cozytensors");
+        fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
+        let sdxl_header = dir.path().join("sdxl.cozytensors");
+        fs::write(&sdxl_header, build_synthetic_sdxl_header_cbor()).unwrap();
+
+        // Distinct per-app package interface files with different result schemas (`image` vs `images`).
+        let flux_iface = dir.path().join("iface-flux2.json");
+        fs::write(
+            &flux_iface,
+            serde_json::to_vec(&json!({
+                "entrypoints": [{
+                    "name": "generate",
+                    "result": { "fields": [{ "name": "image", "type": { "asset": "image/png" } }] }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sdxl_iface = dir.path().join("iface-sdxl.json");
+        fs::write(
+            &sdxl_iface,
+            serde_json::to_vec(&json!({
+                "entrypoints": [{
+                    "name": "generate",
+                    "result": { "fields": [{ "name": "images", "type": { "list": { "asset": "image/png" } } }] }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        let hello = session.handle_command(Command::Hello).unwrap();
+        assert_eq!(hello.hello.prewarms, 1);
+
+        // Start unified session initially with flux-2's application.
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "0".into(),
+                    application: "flux-2".into(),
+                    package_interface: flux_iface.clone(),
+                    sequence_parallel_degree: 1,
+                    import_only: false,
+                    call_interfaces: Vec::new(),
+                    constructions: Vec::new(),
+                    memo: None,
+                    gpu_memory_limit: None,
+                    shared: false,
+                    display_limit: Vec::new(),
+                    display_pace: None,
+                    dev: false,
+                    wasm_module: None,
+                    wasm_sha256: None,
+                }))
+                .unwrap()
+                .ok
+        );
+
+        // Load two distinct ModelFamily / application constructions into the SAME ExecutorSession!
+        let load_flux = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "c-flux2".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    application: "flux-2".into(),
+                    package_interface: flux_iface.display().to_string(),
+                    model_parameter_name: "model".into(),
+                    snapshot: flux_header.display().to_string(),
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load_flux.ok, "{load_flux:?}");
+
+        let load_sdxl = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "c-sdxl".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    application: "sdxl".into(),
+                    package_interface: sdxl_iface.display().to_string(),
+                    model_parameter_name: "model".into(),
+                    snapshot: sdxl_header.display().to_string(),
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load_sdxl.ok, "{load_sdxl:?}");
+        assert_eq!(session.loaded_construction_count(), 2);
+
+        // Verify per-construction application & package_interface stayed isolated inside 1 process!
+        assert_eq!(session.constructions["c-flux2"].application, "flux-2");
+        assert_eq!(session.constructions["c-sdxl"].application, "sdxl");
+        assert_eq!(
+            ExecutorSession::resolve_output_schema_for(
+                session.constructions["c-flux2"].package_interface.as_ref(),
+                "generate"
+            ),
+            OutputSchema::Single("image".into())
+        );
+        assert_eq!(
+            ExecutorSession::resolve_output_schema_for(
+                session.constructions["c-sdxl"].package_interface.as_ref(),
+                "generate"
+            ),
+            OutputSchema::List("images".into())
+        );
+
+        // Prepare & Invoke BOTH families inside the same unified process.
+        for (req_id, construction, expected_output_id) in [
+            ("req-flux", "c-flux2", "image"),
+            ("req-sdxl", "c-sdxl", "images[0]"),
+        ] {
+            let prep = session
+                .handle_command(Command::PrepareRequest(PrepareRequest {
+                    request_id: req_id.into(),
+                    construction: construction.into(),
+                    entrypoint: "generate".into(),
+                    payload: executor_api::Json(json!({
+                        "prompt": "test unified runtime",
+                        "width": 64,
+                        "height": 64,
+                        "steps": 1,
+                        "seed": 7,
+                    })),
+                    attention_kernel: String::new(),
+                    bits: 16,
+                    input_metadata: BTreeMap::new(),
+                }))
+                .unwrap();
+            assert!(prep.ok, "{construction} prepare failed: {prep:?}");
+
+            let spool = dir.path().join(format!("spool-{req_id}"));
+            let inv = session
+                .handle_command(Command::Invoke(Box::new(Invoke {
+                    tensorfs: None,
+                    max_output_bytes: 64 * 1024 * 1024,
+                    request_id: req_id.into(),
+                    construction: construction.into(),
+                    entrypoint: "generate".into(),
+                    spool,
+                    deadline_s: None,
+                    attention_kernel: String::new(),
+                    attention_capture: String::new(),
+                    bits: 16,
+                    inputs: BTreeMap::new(),
+                    trees: BTreeMap::new(),
+                    sources: BTreeMap::new(),
+                    unbound: BTreeMap::new(),
+                    weights: BTreeMap::new(),
+                    destination: String::new(),
+                    actor: String::new(),
+                    operation: String::new(),
+                    family: String::new(),
+                    display_limit: Vec::new(),
+                    scratch: None,
+                    store: None,
+                })))
+                .unwrap();
+            assert!(inv.ok, "{construction} invoke failed: {inv:?}");
+            assert_eq!(inv.outcome.as_ref().unwrap().terminal, "succeeded");
+            assert_eq!(
+                inv.outputs.first().map(|o| o.output_id.as_str()),
+                Some(expected_output_id),
+                "{construction} must resolve its own per-construction output schema"
+            );
+        }
+
+        // Map c-flux2 to Ram while keeping c-sdxl at Gpu, then Release c-flux2 cleanly.
+        assert!(
+            session
+                .handle_command(Command::Map(Map {
+                    construction: "c-flux2".into(),
+                    level: Level::Ram,
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        assert!(
+            session
+                .handle_command(Command::Map(Map {
+                    construction: "c-sdxl".into(),
+                    level: Level::Gpu,
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        assert_eq!(session.constructions["c-flux2"].warm_level, Some(Level::Ram));
+        assert_eq!(session.constructions["c-sdxl"].warm_level, Some(Level::Gpu));
+
+        assert!(
+            session
+                .handle_command(Command::Release(Release {
+                    constructions: vec!["c-flux2".into()],
+                }))
+                .is_none()
+        );
+        assert_eq!(session.loaded_construction_count(), 1);
+        assert!(session.constructions.contains_key("c-sdxl"));
+    }
+
+    #[test]
+    fn out_of_band_prewarm_resolves_model_and_cancels_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flux_header = dir.path().join("prewarm-flux2.cozytensors");
+        fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "0".into(),
+                    application: "flux-2".into(),
+                    package_interface: PathBuf::new(),
+                    sequence_parallel_degree: 1,
+                    import_only: false,
+                    call_interfaces: Vec::new(),
+                    constructions: Vec::new(),
+                    memo: None,
+                    gpu_memory_limit: None,
+                    shared: false,
+                    display_limit: Vec::new(),
+                    display_pace: None,
+                    dev: false,
+                    wasm_module: None,
+                    wasm_sha256: None,
+                }))
+                .unwrap()
+                .ok
+        );
+
+        let coord = session.prewarm_coordinator();
+        assert!(
+            session
+                .handle_command(Command::Prewarm(Box::new(executor_api::Prewarm {
+                    construction: "c-next-model".into(),
+                    models: vec![Binding {
+                        application: "flux-2".into(),
+                        model_parameter_name: "model".into(),
+                        snapshot: flux_header.display().to_string(),
+                        ..Binding::default()
+                    }],
+                    level: Level::Ram,
+                    vram_margin_bytes: 2 * 1024 * 1024 * 1024,
+                })))
+                .is_none()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.is_resolved("c-next-model") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            coord.is_resolved("c-next-model"),
+            "background prewarm must resolve Model B asynchronously off the active thread"
+        );
+
+        // Sending empty Prewarm cancels cleanly, clears retained slabs, and Release frees state.
+        assert!(
+            session
+                .handle_command(Command::Prewarm(Box::new(executor_api::Prewarm::default())))
+                .is_none()
+        );
+        coord.wait_idle();
+        assert_eq!(
+            coord.retained_count(),
+            0,
+            "explicit empty Prewarm cancel must immediately drop retained prewarm slabs"
+        );
+        assert_eq!(
+            coord.worker_spawn_count(),
+            1,
+            "BackgroundPrewarmCoordinator must serialize work onto one dedicated worker thread"
+        );
+        assert!(
+            session
+                .handle_command(Command::Release(Release {
+                    constructions: vec!["c-next-model".into()],
+                }))
+                .is_none()
+        );
+        assert_eq!(coord.retained_count(), 0);
+        assert!(!coord.is_resolved("c-next-model"));
+        let _ = coord.cancel_count();
+    }
+
+    #[test]
+    fn llm_sidecar_vram_donor_reports_reclaimable_during_non_llm_invoke_and_after_te_finishes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("shared-llama-donor.sock");
+        let listener = LocalListener::bind(&sock).expect("bind mock shared cozy-llama");
+        let srv = std::thread::spawn(move || {
+            let own = platform::process::Birth::own()
+                .and_then(|b| platform::process::Exact::open(&b))
+                .unwrap()
+                .unwrap();
+            let mut stream = listener.accept_unless(&own).unwrap().unwrap();
+            while let Some(raw) = executor_api::read_frame(&mut stream).unwrap() {
+                match Command::decode(&raw).unwrap() {
+                    Command::Hello => {
+                        write_frame(
+                            &mut stream,
+                            &json!({
+                                "reply": "hello",
+                                "ok": true,
+                                "pid": std::process::id(),
+                            }),
+                        )
+                        .unwrap();
+                    }
+                    Command::Start(_) => {
+                        write_frame(&mut stream, &json!({ "reply": "start", "ok": true }))
+                            .unwrap();
+                    }
+                    _ => {
+                        write_frame(&mut stream, &json!({ "reply": "ok", "ok": true })).unwrap();
+                    }
+                }
+            }
+        });
+
+        let sdxl_header = dir.path().join("donor-sdxl.cozytensors");
+        fs::write(&sdxl_header, build_synthetic_sdxl_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "0".into(),
+                    application: "sdxl".into(),
+                    package_interface: PathBuf::new(),
+                    sequence_parallel_degree: 1,
+                    import_only: false,
+                    call_interfaces: Vec::new(),
+                    constructions: Vec::new(),
+                    memo: None,
+                    gpu_memory_limit: None,
+                    shared: false,
+                    display_limit: Vec::new(),
+                    display_pace: None,
+                    dev: false,
+                    wasm_module: None,
+                    wasm_sha256: None,
+                }))
+                .unwrap()
+                .ok
+        );
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "c-sdxl".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "0".into(),
+                    sequence_parallel_degree: 1,
+                    models: vec![Binding {
+                        application: "sdxl".into(),
+                        model_parameter_name: "model".into(),
+                        snapshot: sdxl_header.display().to_string(),
+                        ..Binding::default()
+                    }],
+                    attention_pin: String::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        // Populate `llm_client_cache` with a live shared `cozy-llama` client (as left warm by an
+        // earlier LLM-backed model in the same unified `cozy-runtime` process).
+        let client = CozyLlamaClient::connect(&LlmClientConfig {
+            endpoint: Some(sock.clone()),
+            auto_spawn: false,
+            ..LlmClientConfig::default()
+        })
+        .unwrap();
+        session.llm_client_cache.set(Some(client));
+
+        let donor = make_llm_vram_donor(&session.llm_client_cache, 0);
+        const SIMULATED_LLM_VRAM: u64 = 12 * 1024 * 1024 * 1024;
+
+        // 1. During an active TE checkout (`with_checked_out`), donor MUST report 0 idle bytes.
+        session.llm_client_cache.with_checked_out(|_| {
+            assert_eq!(
+                donor.holdings_with_probe(|_| Some(SIMULATED_LLM_VRAM)),
+                (SIMULATED_LLM_VRAM, 0),
+                "in-flight text encoding must protect cozy-llama VRAM from reclaim"
+            );
+        });
+        // 2. Immediately after the TE RPC returns (before DiT denoising / weight loading!),
+        //    donor MUST report full reclaimable VRAM (`idle == held`).
+        assert_eq!(
+            donor.holdings_with_probe(|_| Some(SIMULATED_LLM_VRAM)),
+            (SIMULATED_LLM_VRAM, SIMULATED_LLM_VRAM),
+            "post-TE phase must immediately expose cozy-llama VRAM as reclaimable"
+        );
+
+        // 3. During a non-LLM `on_invoke` (SDXL), a concurrent observer writer checks
+        //    `donor.holdings_with_probe(...)` on every progress frame: `in_flight` must NEVER be
+        //    set and donor MUST continuously report full reclaimable VRAM!
+        struct DonorObservingWriter {
+            donor: Arc<LlmSidecarVramDonor>,
+            saw_write: bool,
+            min_idle_seen: u64,
+        }
+        impl Write for DonorObservingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let (held, idle) = self
+                    .donor
+                    .holdings_with_probe(|_| Some(SIMULATED_LLM_VRAM));
+                assert_eq!(
+                    (held, idle),
+                    (SIMULATED_LLM_VRAM, SIMULATED_LLM_VRAM),
+                    "non-LLM on_invoke must NOT block LlmSidecarVramDonor reclaim"
+                );
+                self.saw_write = true;
+                self.min_idle_seen = self.min_idle_seen.min(idle);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut observer = DonorObservingWriter {
+            donor: Arc::clone(&donor),
+            saw_write: false,
+            min_idle_seen: u64::MAX,
+        };
+        let spool = dir.path().join("spool-sdxl-donor");
+        let inv = session
+            .handle_command_with_writer(
+                Command::Invoke(Box::new(Invoke {
+                    tensorfs: None,
+                    max_output_bytes: 64 * 1024 * 1024,
+                    request_id: "req-sdxl-donor".into(),
+                    construction: "c-sdxl".into(),
+                    entrypoint: "generate".into(),
+                    spool,
+                    deadline_s: None,
+                    attention_kernel: String::new(),
+                    attention_capture: String::new(),
+                    bits: 16,
+                    inputs: BTreeMap::new(),
+                    trees: BTreeMap::new(),
+                    sources: BTreeMap::new(),
+                    unbound: BTreeMap::new(),
+                    weights: BTreeMap::new(),
+                    destination: String::new(),
+                    actor: String::new(),
+                    operation: String::new(),
+                    family: String::new(),
+                    display_limit: Vec::new(),
+                    scratch: None,
+                    store: None,
+                })),
+                &mut observer,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(inv.ok, "{inv:?}");
+        assert!(observer.saw_write, "SDXL invoke must emit progress frames");
+        assert_eq!(observer.min_idle_seen, SIMULATED_LLM_VRAM);
+
+        drop(session);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn te_prewarm_headroom_enforces_vram_budget_and_actual_te_size_and_never_evicts_loaded_te() {
+        let gib = 1u64 << 30;
+        // 12 GiB TE + 2 GiB KV + 2 GiB margin = 16 GiB required.
+        // Plenty of raw free VRAM (32 GiB of 80 GiB) and uncapped budget -> allowed.
+        assert!(te_prewarm_headroom_allows(32 * gib, 80 * gib, 0, 12 * gib, 2 * gib));
+        // Actual TE size (24 GiB + 4 GiB = 28 GiB) exceeds raw free VRAM (20 GiB) -> refused!
+        assert!(!te_prewarm_headroom_allows(20 * gib, 80 * gib, 0, 24 * gib, 2 * gib));
+        // Raw free VRAM fits (32 GiB >= 16 GiB), BUT explicit `vram_budget_bytes` (56 GiB) is
+        // exceeded because `used = 48 GiB`, `48 + 16 = 64 > 56` -> refused!
+        assert!(!te_prewarm_headroom_allows(32 * gib, 80 * gib, 56 * gib, 12 * gib, 2 * gib));
+        // Explicit budget allows (`used = 30 GiB`, `30 + 16 = 46 <= 56`) -> allowed!
+        assert!(te_prewarm_headroom_allows(50 * gib, 80 * gib, 56 * gib, 12 * gib, 2 * gib));
+        // Zero TE size or zero total VRAM -> refused!
+        assert!(!te_prewarm_headroom_allows(50 * gib, 80 * gib, 0, 0, 2 * gib));
+
+        // Non-spawning probe returns false cleanly when no shared daemon is listening.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_sock = dir.path().join("nonexistent-llama.sock");
+        let cache = SharedLlmClientCache::new();
+        let cfg = LlmClientConfig {
+            endpoint: Some(missing_sock),
+            auto_spawn: true,
+            shared_daemon: true,
+            ..LlmClientConfig::default()
+        };
+        assert!(!cache.try_prewarm_existing_shared(&cfg));
+
+        // When `in_flight` is active, Stage 3 MUST skip without touching the socket!
+        let sock = dir.path().join("busy-llama.sock");
+        let listener = LocalListener::bind(&sock).expect("bind");
+        let accept_count = Arc::new(AtomicU32::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let srv = std::thread::spawn(move || {
+            let own = platform::process::Birth::own()
+                .and_then(|b| platform::process::Exact::open(&b))
+                .unwrap()
+                .unwrap();
+            if let Ok(Some(mut stream)) = listener.accept_unless(&own) {
+                accept_count_srv.fetch_add(1, Ordering::AcqRel);
+                while let Ok(Some(raw)) = executor_api::read_frame(&mut stream) {
+                    let reply = match Command::decode(&raw).unwrap() {
+                        Command::Hello => json!({ "reply": "hello", "ok": true, "pid": std::process::id() }),
+                        Command::Start(_) => json!({ "reply": "start", "ok": true }),
+                        Command::Load(_) => json!({ "reply": "load", "ok": true }),
+                        _ => json!({ "reply": "ok", "ok": true }),
+                    };
+                    if write_frame(&mut stream, &reply).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let live_cfg = LlmClientConfig {
+            endpoint: Some(sock.clone()),
+            auto_spawn: false,
+            shared_daemon: true,
+            construction: "te-model-b".into(),
+            ..LlmClientConfig::default()
+        };
+        cache.with_checked_out(|_| {
+            assert!(
+                !cache.try_prewarm_existing_shared(&live_cfg),
+                "Stage 3 TE prewarm must skip while any TE RPC is in_flight"
+            );
+        });
+        assert_eq!(accept_count.load(Ordering::Acquire), 0);
+
+        // When idle and no different loaded TE is cached, non-spawning prewarm connects cleanly!
+        assert!(cache.try_prewarm_existing_shared(&live_cfg));
+        assert_eq!(accept_count.load(Ordering::Acquire), 1);
+        assert!(cache.is_some());
+
+        drop(cache.take());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn prewarm_clears_retained_on_map_ram_host_budget_and_invoke_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flux_header = dir.path().join("prewarm-retain-flux2.cozytensors");
+        fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            host_ram_budget_bytes: Some(0),
+            ..ServerConfig::default()
+        });
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "0".into(),
+                    application: "flux-2".into(),
+                    package_interface: PathBuf::new(),
+                    sequence_parallel_degree: 1,
+                    import_only: false,
+                    call_interfaces: Vec::new(),
+                    constructions: Vec::new(),
+                    memo: None,
+                    gpu_memory_limit: None,
+                    shared: false,
+                    display_limit: Vec::new(),
+                    display_pace: None,
+                    dev: false,
+                    wasm_module: None,
+                    wasm_sha256: None,
+                }))
+                .unwrap()
+                .ok
+        );
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "c-flux".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "0".into(),
+                    sequence_parallel_degree: 1,
+                    models: vec![Binding {
+                        application: "flux-2".into(),
+                        model_parameter_name: "model".into(),
+                        snapshot: flux_header.display().to_string(),
+                        ..Binding::default()
+                    }],
+                    attention_pin: String::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        let coord = session.prewarm_coordinator();
+        let insert_dummy_retained = |name: &str| {
+            let mut state = coord.state.lock().unwrap();
+            state.retained.insert(
+                name.to_owned(),
+                PrewarmedConstruction {
+                    host: None,
+                    #[cfg(feature = "cuda")]
+                    gpu: None,
+                },
+            );
+            state.completed_constructions.insert(name.to_owned());
+        };
+
+        // 1. `Map(Level::Ram)` must clear retained prewarm slabs for that construction.
+        insert_dummy_retained("c-flux");
+        assert_eq!(coord.retained_count(), 1);
+        assert!(
+            session
+                .handle_command(Command::Map(Map {
+                    construction: "c-flux".into(),
+                    level: Level::Ram,
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        assert_eq!(coord.retained_count(), 0);
+
+        // 2. `enforce_host_ram_budget()` under pressure (budget=0) must drop retained prewarm slabs.
+        insert_dummy_retained("c-other");
+        assert_eq!(coord.retained_count(), 1);
+        let _ = session.enforce_host_ram_budget();
+        assert_eq!(coord.retained_count(), 0);
+
+        // 3. `on_invoke` must release `&invoke.construction` from `state.retained` on exit.
+        insert_dummy_retained("c-flux");
+        assert_eq!(coord.retained_count(), 1);
+        let spool = dir.path().join("spool-prewarm-release");
+        let inv = session
+            .handle_command(Command::Invoke(Box::new(Invoke {
+                tensorfs: None,
+                max_output_bytes: 64 * 1024 * 1024,
+                request_id: "req-prewarm-release".into(),
+                construction: "c-flux".into(),
+                entrypoint: "generate".into(),
+                spool,
+                deadline_s: None,
+                attention_kernel: String::new(),
+                attention_capture: String::new(),
+                bits: 16,
+                inputs: BTreeMap::new(),
+                trees: BTreeMap::new(),
+                sources: BTreeMap::new(),
+                unbound: BTreeMap::new(),
+                weights: BTreeMap::new(),
+                destination: String::new(),
+                actor: String::new(),
+                operation: String::new(),
+                family: String::new(),
+                display_limit: Vec::new(),
+                scratch: None,
+                store: None,
+            })))
+            .unwrap();
+        assert!(inv.ok, "{inv:?}");
+        assert_eq!(
+            coord.retained_count(),
+            0,
+            "on_invoke must release retained prewarm slabs for invoke.construction on exit"
+        );
     }
 }

@@ -116,12 +116,28 @@ pub enum Command {
     /// Constructions no call of its needs go (tfs-303); consumed out of band, without a reply. Sent
     /// only to an executor whose hello says `releases`.
     Release(Release),
+    /// Out-of-band background pre-pack & optional secondary-stream H2D pre-upload hint for the
+    /// next queued construction while the active GPU model is denoising (#4301); consumed out of
+    /// band, without a reply. Sent only to an executor whose hello says `prewarms`. An empty
+    /// `construction` cancels any in-flight background prewarm.
+    Prewarm(Box<Prewarm>),
 }
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 10] =
-        ["hello", "start", "load", "prepare_request", "cancel", "invoke", "map", "fork", "preview", "release"];
+    pub const NAMES: [&'static str; 11] = [
+        "hello",
+        "start",
+        "load",
+        "prepare_request",
+        "cancel",
+        "invoke",
+        "map",
+        "fork",
+        "preview",
+        "release",
+        "prewarm",
+    ];
 
     /// One command from its wire bytes. An unknown member is ignored and a missing one takes its
     /// default; the error names a needed member's path (`spool`, `bits`) or an unknown `cmd`.
@@ -142,6 +158,7 @@ impl Command {
             "fork" => Command::Fork(one(fields)?),
             "preview" => Command::Preview(one(fields)?),
             "release" => Command::Release(one(fields)?),
+            "prewarm" => Command::Prewarm(Box::new(one(fields)?)),
             other => return Err(format!("unknown command `{other}`")),
         })
     }
@@ -159,6 +176,7 @@ impl Command {
             Self::Fork(_) => "fork",
             Self::Preview(_) => "preview",
             Self::Release(_) => "release",
+            Self::Prewarm(_) => "prewarm",
         }
     }
 }
@@ -306,6 +324,26 @@ pub struct Preview {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Release {
     pub constructions: Vec<String>,
+}
+
+/// Out-of-band background pre-pack & optional secondary-stream H2D pre-upload hint for the next
+/// queued model while the active GPU model finishes denoising (`#4301`).
+///
+/// Sending an empty `construction` (or empty `models`) cancels any in-flight background prewarm.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Prewarm {
+    #[serde(default)]
+    pub construction: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<Binding>,
+    /// `Level::Ram` = background host-RAM pre-pack only; `Level::Gpu` = host-RAM pre-pack plus
+    /// opportunistic secondary-stream async H2D pre-upload when free VRAM exceeds `vram_margin_bytes`.
+    #[serde(default)]
+    pub level: Level,
+    /// Minimum free VRAM headroom (bytes) that MUST remain free for the active GPU model before
+    /// any secondary-stream H2D pre-upload is attempted.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vram_margin_bytes: u64,
 }
 
 /// A request to stop, by its id: a queued preparation is discarded, a running invoke stops at its next
@@ -566,6 +604,9 @@ pub struct Hello {
     /// It takes `release` (tfs-303): 1; 0 for one that keeps every construction it loaded.
     #[serde(skip_serializing_if = "is_zero")]
     pub releases: u32,
+    /// It takes out-of-band `prewarm` hints (#4301): 1; 0 otherwise.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub prewarms: u32,
 }
 
 /// One preview of a call's latents (`author.preview`): the step it shows, and its picture.
@@ -1261,6 +1302,7 @@ mod tests {
                 sealed: sealed.clone(),
                 previews: 1,
                 releases: 1,
+                prewarms: 1,
             },
             ..Frame::default()
         };
@@ -1370,6 +1412,37 @@ mod tests {
         assert!(SEALED_ENV_NAMES.contains(&"CUDA_VISIBLE_DEVICES"));
         assert!(SEALED_ENV_NAMES.contains(&"TENSORFS_HOME"));
         assert!(SEALED_ENV_NAMES.contains(&"NCCL_NVLS_ENABLE"));
+    }
+
+    #[test]
+    fn prewarm_command_and_hello_capability_roundtrip() {
+        let cmd = Command::Prewarm(Box::new(Prewarm {
+            construction: "gpu-next-model".into(),
+            models: vec![Binding {
+                application: "krea-2".into(),
+                snapshot: "sha256:aaaa".into(),
+                store: "/tmp/store".into(),
+                ..Binding::default()
+            }],
+            level: Level::Gpu,
+            vram_margin_bytes: 2 * 1024 * 1024 * 1024,
+        }));
+        assert_eq!(cmd.name(), "prewarm");
+        let wire = serde_json::to_vec(&cmd).expect("encode");
+        let decoded = Command::decode(&wire).expect("decode");
+        match decoded {
+            Command::Prewarm(p) => {
+                assert_eq!(p.construction, "gpu-next-model");
+                assert_eq!(p.level, Level::Gpu);
+                assert_eq!(p.vram_margin_bytes, 2 * 1024 * 1024 * 1024);
+                assert_eq!(p.models.len(), 1);
+                assert_eq!(p.models[0].application, "krea-2");
+            }
+            other => panic!("expected Prewarm, got {other:?}"),
+        }
+        // Empty cancel prewarm decodes cleanly.
+        let cancel = Command::decode(br#"{"cmd":"prewarm"}"#).expect("decode cancel");
+        assert!(matches!(cancel, Command::Prewarm(p) if p.construction.is_empty()));
     }
 }
 
