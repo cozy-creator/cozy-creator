@@ -821,8 +821,10 @@ mod tests {
         let tfs_root = dir.path().join("tensorfs");
         let blob_path = tensorfs_blob_path(&tfs_root, digest_hex);
         std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
-        let png = encode_png_rgba(&[12, 34, 56, 255], 1, 1).unwrap();
-        std::fs::write(&blob_path, &png).unwrap();
+        // Use binary PPM P6 so `decode_image_file_rgb` decodes in pure Rust without requiring
+        // `ffmpeg` on macOS CI runners while exercising the exact blob-resolution + decode path.
+        let ppm: &[u8] = b"P6\n1 1\n255\n\x0c\x22\x38";
+        std::fs::write(&blob_path, ppm).unwrap();
 
         let root_only_paths = build_invoke_input_paths(&BTreeMap::new(), Some(&tfs_root));
         let mut blob_src = ImageInputSource::from_json(
