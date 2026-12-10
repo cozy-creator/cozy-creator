@@ -575,31 +575,26 @@ impl LatentResizer3D {
                 self.config.in_channels
             )));
         }
-        let target = match (target_size, scale) {
-            (Some(sz), _) => {
-                if let Some(s) = scale
-                    && (!s.is_finite() || s <= 0.0 || s > H3_LATENT_UPSCALER_MAX_SCALE)
-                {
+        const SCALE_TOL: f32 = 1e-4;
+        let effective_scale = match scale {
+            Some(s) => {
+                if !s.is_finite() || s <= 0.0 || s > H3_LATENT_UPSCALER_MAX_SCALE + SCALE_TOL {
                     return Err(MinimaxH3Error::Geometry(format!(
                         "LatentResizer3D scale must be finite in (0, {}], got {s}",
                         H3_LATENT_UPSCALER_MAX_SCALE
                     )));
                 }
-                sz
+                Some(s.min(H3_LATENT_UPSCALER_MAX_SCALE))
             }
-            (None, Some(s)) => {
-                if !s.is_finite() || s <= 0.0 || s > H3_LATENT_UPSCALER_MAX_SCALE {
-                    return Err(MinimaxH3Error::Geometry(format!(
-                        "LatentResizer3D scale must be finite in (0, {}], got {s}",
-                        H3_LATENT_UPSCALER_MAX_SCALE
-                    )));
-                }
-                (
-                    ((t_in as f32) * s).round().max(1.0) as usize,
-                    ((h_in as f32) * s).round().max(1.0) as usize,
-                    ((w_in as f32) * s).round().max(1.0) as usize,
-                )
-            }
+            None => None,
+        };
+        let target = match (target_size, effective_scale) {
+            (Some(sz), _) => sz,
+            (None, Some(s)) => (
+                ((t_in as f32) * s).round().max(1.0) as usize,
+                ((h_in as f32) * s).round().max(1.0) as usize,
+                ((w_in as f32) * s).round().max(1.0) as usize,
+            ),
             (None, None) => return Ok(contiguous(ctx, x)?),
         };
         if target == (t_in, h_in, w_in) {
@@ -612,8 +607,11 @@ impl LatentResizer3D {
                 "LatentResizer3D target dimensions must be positive, got ({t_out}, {h_out}, {w_out})"
             )));
         }
-        let max_factor = H3_LATENT_UPSCALER_MAX_SCALE as usize;
-        if h_out > h_in.saturating_mul(max_factor) || w_out > w_in.saturating_mul(max_factor) {
+        let h_ratio = (h_out as f32) / (h_in as f32);
+        let w_ratio = (w_out as f32) / (w_in as f32);
+        if h_ratio > H3_LATENT_UPSCALER_MAX_SCALE + SCALE_TOL
+            || w_ratio > H3_LATENT_UPSCALER_MAX_SCALE + SCALE_TOL
+        {
             return Err(MinimaxH3Error::Geometry(format!(
                 "LatentResizer3D supports single-pass spatial upscaling up to {}x \
                  (got ({h_in}, {w_in}) -> ({h_out}, {w_out})); upsample draft to 768p or split into multiple passes",
@@ -638,7 +636,7 @@ impl LatentResizer3D {
                 };
 
                 // `scale_emb = full((B, 1), scale - 1.0)` matching `architecture.py::_forward_seg`
-                let offset = scale.map_or(0.0_f32, |sc| sc - 1.0);
+                let offset = effective_scale.map_or(0.0_f32, |sc| sc - 1.0);
                 let emb_in_vals = vec![offset; b];
                 let emb_in = match work_dtype {
                     DType::Bf16 => s.from_host_f32_as_bf16(&emb_in_vals, [b, 1])?,
@@ -1023,17 +1021,19 @@ pub fn upscale_passes(
             let remaining_hops = max_ratio.log(f64::from(H3_LATENT_UPSCALER_MAX_SCALE)).ceil().max(2.0);
             let step_h = ((dst.0 as f64) / (cur.0 as f64)).powf(1.0 / remaining_hops);
             let step_w = ((dst.1 as f64) / (cur.1 as f64)).powf(1.0 / remaining_hops);
+            let next_even_h = ((cur.0 / align) + 1) * align;
+            let next_even_w = ((cur.1 / align) + 1) * align;
             let mid_h = snap_even(
                 (cur.0 as f64) * step_h,
-                cur.0.min(dst.0),
+                next_even_h.min(dst.0),
                 dst.0.min(cur.0.saturating_mul(max_factor)),
             );
             let mid_w = snap_even(
                 (cur.1 as f64) * step_w,
-                cur.1.min(dst.1),
+                next_even_w.min(dst.1),
                 dst.1.min(cur.1.saturating_mul(max_factor)),
             );
-            let next = (mid_h.max(cur.0 + align).min(dst.0), mid_w.max(cur.1 + align).min(dst.1));
+            let next = (mid_h.max(next_even_h).min(dst.0), mid_w.max(next_even_w).min(dst.1));
             if next == cur || next == dst {
                 break;
             }
@@ -1636,11 +1636,23 @@ mod tests {
             .collect();
         let x = ctx.from_host_f32(&x_vals, [1, 4, 2, 2, 3]).unwrap();
 
-        // 4.0x is the upper bound of trained `scale_range = [1.0, 4.0]` and must succeed.
+        // 4.0x (and tiny FP jitter like 4.000001 within 1e-4 tolerance, clamped to 4.0) must succeed.
         let ok_4x = resizer.forward(&ctx, &x, Some(4.0), Some((2, 8, 12))).unwrap();
         assert_eq!(ok_4x.shape(), &[1, 4, 2, 8, 12]);
+        let ok_4x_eps = resizer
+            .forward(&ctx, &x, Some(4.000_001), Some((2, 8, 12)))
+            .unwrap();
+        assert_eq!(
+            ctx.to_host_f32(&ok_4x).unwrap(),
+            ctx.to_host_f32(&ok_4x_eps).unwrap(),
+            "scale within 1e-4 FP tolerance of 4.0 must clamp cleanly to 4.0"
+        );
 
-        // 5.0x (either via `scale` or via `target_size` ratio) is OOD and must fail loudly.
+        // Above 4.0 + 1e-4 (e.g. 4.05, 5.0, or spatial target ratio > 4.0) is OOD and must fail loudly.
+        assert!(
+            resizer.forward(&ctx, &x, Some(4.05), Some((2, 8, 12))).is_err(),
+            "scale = 4.05 > 4.0 + 1e-4 must be rejected loudly"
+        );
         assert!(
             resizer.forward(&ctx, &x, Some(5.0), Some((2, 8, 12))).is_err(),
             "scale = 5.0 > 4.0 must be rejected loudly"
@@ -1660,27 +1672,34 @@ mod tests {
             vec![(90, 160), (136, 240)]
         );
 
-        // Small precomputed draft `(288, 480)` (`18x30` latents) targeting `1440p` (`90x150` = 5.0x)
-        // must automatically split so every hop stays strictly `<= 4.0x` with even latent dims.
-        for res in [RegenerateResolution::R1440p, RegenerateResolution::R2160p] {
-            let passes = upscale_passes(res, (288, 480)).unwrap();
-            assert!(
-                passes.len() >= 2,
-                "small draft (288, 480) -> {res:?} must split into >= 2 passes, got {passes:?}"
-            );
-            let (mut cur_h, mut cur_w) = (288 / 16, 480 / 16);
-            for &(dst_h, dst_w) in &passes {
-                assert_eq!(dst_h % 2, 0, "latent height {dst_h} must stay patch-aligned (even)");
-                assert_eq!(dst_w % 2, 0, "latent width {dst_w} must stay patch-aligned (even)");
+        // Small precomputed drafts (both even `18x30` from `(288, 480)` and odd `17x29` from
+        // `(272, 464)`) targeting `1440p`/`2160p` (> 4.0x single hop) must automatically split so
+        // every intermediate and final pass is strictly increasing, even-aligned, and `<= 4.0x`.
+        for draft_hw in [(288u32, 480u32), (272u32, 464u32)] {
+            for res in [RegenerateResolution::R1440p, RegenerateResolution::R2160p] {
+                let passes = upscale_passes(res, draft_hw).unwrap();
                 assert!(
-                    dst_h <= cur_h * 4 && dst_w <= cur_w * 4,
-                    "hop ({cur_h},{cur_w}) -> ({dst_h},{dst_w}) exceeded trained 4.0x ceiling"
+                    passes.len() >= 2,
+                    "small draft {draft_hw:?} -> {res:?} must split into >= 2 passes, got {passes:?}"
                 );
-                cur_h = dst_h;
-                cur_w = dst_w;
+                let (mut cur_h, mut cur_w) = ((draft_hw.0 as usize) / 16, (draft_hw.1 as usize) / 16);
+                for &(dst_h, dst_w) in &passes {
+                    assert_eq!(dst_h % 2, 0, "latent height {dst_h} must stay patch-aligned (even)");
+                    assert_eq!(dst_w % 2, 0, "latent width {dst_w} must stay patch-aligned (even)");
+                    assert!(
+                        dst_h > cur_h && dst_w > cur_w,
+                        "hop ({cur_h},{cur_w}) -> ({dst_h},{dst_w}) must strictly increase"
+                    );
+                    assert!(
+                        dst_h <= cur_h * 4 && dst_w <= cur_w * 4,
+                        "hop ({cur_h},{cur_w}) -> ({dst_h},{dst_w}) exceeded trained 4.0x ceiling"
+                    );
+                    cur_h = dst_h;
+                    cur_w = dst_w;
+                }
+                let (want_h, want_w) = target_canvas(res, draft_hw).unwrap().0;
+                assert_eq!((cur_h, cur_w), ((want_h as usize) / 16, (want_w as usize) / 16));
             }
-            let (want_h, want_w) = target_canvas(res, (288, 480)).unwrap().0;
-            assert_eq!((cur_h, cur_w), ((want_h as usize) / 16, (want_w as usize) / 16));
         }
     }
 

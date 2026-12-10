@@ -4307,7 +4307,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     let rows_per_frame = (target_lat_h / 2) * (target_lat_w / 2);
 
     // 5. Extract text-only Qwen3-VL conditioning (`[text | clean silent audio | video]`).
-    send_progress_frame(writer, request_id, "encoding_prompt", 0, 1, 0.0, 0)?;
+    send_progress_frame(writer, request_id, "encoding prompt", 0, 1, 0.0, 0)?;
     let prompt_t0 = Instant::now();
     let hs = resolve_minimax_h3_hidden_states_cached(
         llm_cfg,
@@ -4319,7 +4319,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         cfg.text_dim as usize,
     )?;
     let prompt_ms = prompt_t0.elapsed().as_secs_f64() * 1000.0;
-    send_progress_frame(writer, request_id, "encoding_prompt", 1, 1, prompt_ms, 1)?;
+    send_progress_frame(writer, request_id, "encoding prompt", 1, 1, prompt_ms, 1)?;
 
     // 6. Apply Regenerate-2K LoRA + baked AdaLN curve tables onto the FL2VA pipeline (clearing
     //    any stale PDD-8 heads, LoRAs, and AdaLN tables first so reused pipelines never leak).
@@ -6510,8 +6510,8 @@ mod tests {
             "upscale must emit encoding_draft progress telemetry; got stages={stages:?}"
         );
         assert!(
-            stages.iter().any(|s| s == "encoding_prompt"),
-            "upscale must emit encoding_prompt progress telemetry; got stages={stages:?}"
+            stages.iter().any(|s| s == "encoding prompt"),
+            "upscale must emit encoding prompt progress telemetry; got stages={stages:?}"
         );
         assert!(
             stages.iter().any(|s| s == "decoding"),
