@@ -772,3 +772,25 @@ fn fibo2_gpu_euler_step_graph_lifecycle_geometry_invalidation_and_cfg_parity() {
     assert_eq!(graph.stats().invalidations, total_blocks);
     assert_eq!(graph.stats().warmups, 2 * total_blocks);
 }
+
+#[test]
+fn fibo2_ffn_swiglu_split_prologue_matches_unfused_exact() {
+    let cfg = tiny_fibo2_config();
+    let engine = Engine::cpu(SmArch::Sm89);
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 61);
+    let model = BriaFibo2Transformer2DModel::load(&cfg, &loader).unwrap();
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+
+    let x_bytes = make_bf16_pattern(4 * cfg.dim, 0.3);
+    let x = ctx.from_host_bf16(&x_bytes, [1, 4, cfg.dim]).unwrap();
+
+    let ff = &model.layers.get(0).unwrap().feed_forward;
+    let fused = ff.forward(&ctx, &x).unwrap().to_host_f32(&ctx).unwrap();
+
+    let gate = ff.w1.forward(&ctx, &x).unwrap();
+    let up = ff.w3.forward(&ctx, &x).unwrap();
+    let act = strassen::v1::nn::swiglu_split(&ctx, &gate, &up).unwrap();
+    let unfused = ff.w2.forward(&ctx, &act).unwrap().to_host_f32(&ctx).unwrap();
+
+    assert_eq!(fused, unfused);
+}

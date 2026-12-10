@@ -18,7 +18,8 @@
 
 use strassen::ctx::StepCtx;
 use strassen::nn::{
-    self, AttnSpec, Attention, GateMode, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
+    self, AttnSpec, Attention, GateMode, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout,
+    RopeTable,
 };
 use strassen::v1::graph::{StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, Tensor};
@@ -317,14 +318,13 @@ impl CosmosAdaLayerNormZero {
         })
     }
 
-    /// Returns `(modulated_hidden, gate)` where `gate` has shape `[B_t, dim]`.
-    fn forward(
+    /// Compute `(shift, scale, gate)` modulation slices (`[B_t, dim]` each).
+    fn modulation(
         &self,
         ctx: &StepCtx,
-        hidden: &Tensor,
         embedded_timestep_silu: &Tensor,
         temb: &Tensor,
-    ) -> Result<(Tensor, Tensor)> {
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let h1 = self.linear_1.forward(ctx, embedded_timestep_silu)?;
         let mut table = self.linear_2.forward(ctx, &h1)?;
         nn::add_in_place(ctx, &mut table, temb)?;
@@ -333,6 +333,18 @@ impl CosmosAdaLayerNormZero {
         let shift = nn::contiguous(ctx, &table.narrow(-1, 0, d)?)?;
         let scale = nn::contiguous(ctx, &table.narrow(-1, d, d)?)?;
         let gate = nn::contiguous(ctx, &table.narrow(-1, 2 * d, d)?)?;
+        Ok((shift, scale, gate))
+    }
+
+    /// Returns `(modulated_hidden, gate)` where `gate` has shape `[B_t, dim]`.
+    fn forward(
+        &self,
+        ctx: &StepCtx,
+        hidden: &Tensor,
+        embedded_timestep_silu: &Tensor,
+        temb: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let (shift, scale, gate) = self.modulation(ctx, embedded_timestep_silu, temb)?;
         let normed = self.norm.forward_adaln(ctx, hidden, &shift, &scale)?;
         Ok((normed, gate))
     }
@@ -359,13 +371,14 @@ impl CosmosAdaLayerNormOut {
         })
     }
 
-    fn forward(
+    /// Compute `(shift, scale)` modulation slices (`[B_t, dim]` each) for fused `AdaLnLayerNorm`
+    /// prologue execution on `proj_out`.
+    fn modulation(
         &self,
         ctx: &StepCtx,
-        hidden: &Tensor,
         embedded_timestep_silu: &Tensor,
         temb: &Tensor,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, Tensor)> {
         let h1 = self.linear_1.forward(ctx, embedded_timestep_silu)?;
         let mut table = self.linear_2.forward(ctx, &h1)?;
         let d = self.dim;
@@ -374,7 +387,7 @@ impl CosmosAdaLayerNormOut {
 
         let shift = nn::contiguous(ctx, &table.narrow(-1, 0, d)?)?;
         let scale = nn::contiguous(ctx, &table.narrow(-1, d, d)?)?;
-        self.norm.forward_adaln(ctx, hidden, &shift, &scale)
+        Ok((shift, scale))
     }
 }
 
@@ -430,9 +443,19 @@ impl CosmosAttention {
         let h = self.num_heads;
         let d = self.head_dim;
 
-        let mut q = self.to_q.forward(ctx, hidden)?.view([b, s, h, d])?;
-        let mut k = self.to_k.forward(ctx, hidden)?.view([b, s, h, d])?;
-        let v = self.to_v.forward(ctx, hidden)?.view([b, s, h, d])?;
+        let prep = Linear::prepare_int8_input(ctx, hidden, &[&self.to_q, &self.to_k, &self.to_v])?;
+        let mut q = self
+            .to_q
+            .forward_prepared(ctx, &prep)?
+            .view([b, s, h, d])?;
+        let mut k = self
+            .to_k
+            .forward_prepared(ctx, &prep)?
+            .view([b, s, h, d])?;
+        let v = self
+            .to_v
+            .forward_prepared(ctx, &prep)?
+            .view([b, s, h, d])?;
 
         rope.apply_qk_in_place(ctx, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
 
@@ -447,6 +470,7 @@ impl CosmosAttention {
         &self,
         ctx: &StepCtx,
         hidden: &Tensor,
+        q_prologue: LinearPrologue<'_>,
         encoder_hidden: &Tensor,
         layer_idx: usize,
     ) -> Result<Tensor> {
@@ -456,9 +480,20 @@ impl CosmosAttention {
         let h = self.num_heads;
         let d = self.head_dim;
 
-        let q_raw = self.to_q.forward(ctx, hidden)?.view([b, sq, h, d])?;
-        let k_raw = self.to_k.forward(ctx, encoder_hidden)?.view([b, sk, h, d])?;
-        let v = self.to_v.forward(ctx, encoder_hidden)?.view([b, sk, h, d])?;
+        let q_raw = self
+            .to_q
+            .forward_with_prologue(ctx, hidden, q_prologue)?
+            .view([b, sq, h, d])?;
+        let prep_kv =
+            Linear::prepare_int8_input(ctx, encoder_hidden, &[&self.to_k, &self.to_v])?;
+        let k_raw = self
+            .to_k
+            .forward_prepared(ctx, &prep_kv)?
+            .view([b, sk, h, d])?;
+        let v = self
+            .to_v
+            .forward_prepared(ctx, &prep_kv)?
+            .view([b, sk, h, d])?;
 
         let q = self.norm_q.forward(ctx, &q_raw)?;
         let k = self.norm_k.forward(ctx, &k_raw)?;
@@ -537,14 +572,22 @@ impl CosmosTransformerBlock {
             )
         })?;
 
-        // 2. Cross-attention
+        // 2. Cross-attention (fuses norm2 LayerNorm+AdaLN into attn2.to_q; shares KV prequant)
         ctx.scope(|s| {
-            let (normed, gate) = self
+            let (shift, scale, gate) = self
                 .norm2
-                .forward(s, hidden, embedded_timestep_silu, temb)?;
-            let attn_out = self
-                .attn2
-                .forward_cross(s, &normed, encoder_hidden, layer_idx)?;
+                .modulation(s, embedded_timestep_silu, temb)?;
+            let attn_out = self.attn2.forward_cross(
+                s,
+                hidden,
+                LinearPrologue::AdaLnLayerNorm {
+                    shift: &shift,
+                    scale: &scale,
+                    eps: self.norm2.norm.eps,
+                },
+                encoder_hidden,
+                layer_idx,
+            )?;
             nn::gate_residual_in_place_with_mode(
                 s,
                 hidden,
@@ -554,12 +597,21 @@ impl CosmosTransformerBlock {
             )
         })?;
 
-        // 3. Exact GELU_erf Feed-Forward
+        // 3. Exact GELU_erf Feed-Forward (fuses norm3 LayerNorm+AdaLN into ff_up; keeps exact
+        //    `nn::gelu` erf activation rather than `LinearPrologue::GeluTanh` for bit-exact math)
         ctx.scope(|s| {
-            let (normed, gate) = self
+            let (shift, scale, gate) = self
                 .norm3
-                .forward(s, hidden, embedded_timestep_silu, temb)?;
-            let up = self.ff_up.forward(s, &normed)?;
+                .modulation(s, embedded_timestep_silu, temb)?;
+            let up = self.ff_up.forward_with_prologue(
+                s,
+                hidden,
+                LinearPrologue::AdaLnLayerNorm {
+                    shift: &shift,
+                    scale: &scale,
+                    eps: self.norm3.norm.eps,
+                },
+            )?;
             let act = nn::gelu(s, &up)?;
             let ff_out = self.ff_down.forward(s, &act)?;
             nn::gate_residual_in_place_with_mode(
@@ -800,13 +852,207 @@ impl CosmosTransformer3DModel {
             }
         }
 
-        // 3. Final AdaLN + proj_out + asymmetric unpatchify.
+        // 3. Final fused AdaLnLayerNorm + proj_out + asymmetric unpatchify.
         self.shared.with_pinned(ctx, |sh| {
-            let normed = sh
+            let (shift, scale) = sh
                 .norm_out
-                .forward(ctx, &hidden, &embedded_timestep_silu, &temb)?;
-            let projected = sh.proj_out.forward(ctx, &normed)?;
+                .modulation(ctx, &embedded_timestep_silu, &temb)?;
+            let projected = sh.proj_out.forward_with_prologue(
+                ctx,
+                &hidden,
+                LinearPrologue::AdaLnLayerNorm {
+                    shift: &shift,
+                    scale: &scale,
+                    eps: sh.norm_out.norm.eps,
+                },
+            )?;
             unpatchify_cosmos_latents(ctx, &projected, hp, wp, [pt, ph, pw], self.config.out_channels)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use strassen::engine::Engine;
+    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::v1::weights::WeightLoader;
+    use strassen_components::fixture::deterministic_bf16_vec;
+
+    use super::*;
+
+    fn mini_anima_config() -> AnimaConfig {
+        AnimaConfig {
+            in_channels: 4,
+            out_channels: 4,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            num_layers: 1,
+            mlp_ratio: 2.0,
+            text_embed_dim: 16,
+            adaln_lora_dim: 8,
+            max_size: [16, 16, 16],
+            patch_size: [1, 2, 2],
+            rope_scale: [1.0, 2.0, 2.0],
+            concat_padding_mask: true,
+            layer_norm_eps: 1e-6,
+            qk_norm_eps: 1e-5,
+        }
+    }
+
+    #[test]
+    fn anima_adaln_prologue_and_prepared_qkv_kv_match_unfused_exact() {
+        let cfg = mini_anima_config();
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 31);
+        let model = CosmosTransformer3DModel::load(&cfg, &loader).unwrap();
+
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+        let d = cfg.hidden_size();
+        let td = cfg.text_embed_dim;
+        let seq = 4;
+        let s_txt = 3;
+
+        let hidden = ctx
+            .from_host_bf16(&deterministic_bf16_vec(1, seq * d, 0.5), [1, seq, d])
+            .unwrap();
+        let enc = ctx
+            .from_host_bf16(&deterministic_bf16_vec(2, s_txt * td, 0.5), [1, s_txt, td])
+            .unwrap();
+        let t_silu = ctx
+            .from_host_bf16(&deterministic_bf16_vec(3, d, 0.25), [1, d])
+            .unwrap();
+        let temb = ctx
+            .from_host_bf16(&deterministic_bf16_vec(4, 3 * d, 0.25), [1, 3 * d])
+            .unwrap();
+
+        let block = model.blocks.get(0).unwrap();
+
+        // 1. Cross-attention: fused AdaLnLayerNorm(norm2) -> to_q + prepared KV matches unfused.
+        let (sh2, sc2, _) = block.norm2.modulation(&ctx, &t_silu, &temb).unwrap();
+        let fused_cross = block
+            .attn2
+            .forward_cross(
+                &ctx,
+                &hidden,
+                LinearPrologue::AdaLnLayerNorm {
+                    shift: &sh2,
+                    scale: &sc2,
+                    eps: block.norm2.norm.eps,
+                },
+                &enc,
+                0,
+            )
+            .unwrap()
+            .to_host_f32(&ctx)
+            .unwrap();
+
+        let (normed2, _) = block.norm2.forward(&ctx, &hidden, &t_silu, &temb).unwrap();
+        let unfused_q = block
+            .attn2
+            .to_q
+            .forward(&ctx, &normed2)
+            .unwrap()
+            .view([1, seq, cfg.num_attention_heads, cfg.attention_head_dim])
+            .unwrap();
+        let unfused_k = block
+            .attn2
+            .to_k
+            .forward(&ctx, &enc)
+            .unwrap()
+            .view([1, s_txt, cfg.num_attention_heads, cfg.attention_head_dim])
+            .unwrap();
+        let unfused_v = block
+            .attn2
+            .to_v
+            .forward(&ctx, &enc)
+            .unwrap()
+            .view([1, s_txt, cfg.num_attention_heads, cfg.attention_head_dim])
+            .unwrap();
+        let qn = block.attn2.norm_q.forward(&ctx, &unfused_q).unwrap();
+        let kn = block.attn2.norm_k.forward(&ctx, &unfused_k).unwrap();
+        let unfused_cross_attn = Attention::new(cfg.num_attention_heads, cfg.attention_head_dim)
+            .forward(&ctx, &qn, &kn, &unfused_v, AttnSpec::new().with_layer(0))
+            .unwrap()
+            .view([1, seq, d])
+            .unwrap();
+        let unfused_cross = block
+            .attn2
+            .to_out
+            .forward(&ctx, &unfused_cross_attn)
+            .unwrap()
+            .to_host_f32(&ctx)
+            .unwrap();
+        assert_eq!(fused_cross, unfused_cross);
+
+        // 2. FFN: fused AdaLnLayerNorm(norm3) -> ff_up matches unfused norm3.forward -> ff_up.
+        let (sh3, sc3, _) = block.norm3.modulation(&ctx, &t_silu, &temb).unwrap();
+        let fused_up = block
+            .ff_up
+            .forward_with_prologue(
+                &ctx,
+                &hidden,
+                LinearPrologue::AdaLnLayerNorm {
+                    shift: &sh3,
+                    scale: &sc3,
+                    eps: block.norm3.norm.eps,
+                },
+            )
+            .unwrap()
+            .to_host_f32(&ctx)
+            .unwrap();
+        let (normed3, _) = block.norm3.forward(&ctx, &hidden, &t_silu, &temb).unwrap();
+        let unfused_up = block
+            .ff_up
+            .forward(&ctx, &normed3)
+            .unwrap()
+            .to_host_f32(&ctx)
+            .unwrap();
+        assert_eq!(fused_up, unfused_up);
+
+        // 3. Final output head: fused AdaLnLayerNorm(norm_out) -> proj_out matches unfused.
+        let (fused_proj, unfused_proj) = model
+            .shared
+            .with_pinned(&ctx, |sh| {
+                let (sh_out, sc_out) = sh.norm_out.modulation(&ctx, &t_silu, &temb)?;
+                let fused = sh
+                    .proj_out
+                    .forward_with_prologue(
+                        &ctx,
+                        &hidden,
+                        LinearPrologue::AdaLnLayerNorm {
+                            shift: &sh_out,
+                            scale: &sc_out,
+                            eps: sh.norm_out.norm.eps,
+                        },
+                    )?
+                    .to_host_f32(&ctx)?;
+                let normed_out = sh.norm_out.norm.forward_adaln(&ctx, &hidden, &sh_out, &sc_out)?;
+                let unfused = sh.proj_out.forward(&ctx, &normed_out)?.to_host_f32(&ctx)?;
+                Ok((fused, unfused))
+            })
+            .unwrap();
+        assert_eq!(fused_proj, unfused_proj);
+
+        // 4. Self-attention prepared QKV matches separate Q/K/V calls bit-for-bit.
+        let prep = Linear::prepare_int8_input(
+            &ctx,
+            &hidden,
+            &[&block.attn1.to_q, &block.attn1.to_k, &block.attn1.to_v],
+        )
+        .unwrap();
+        assert_eq!(
+            block.attn1.to_q.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
+            block.attn1.to_q.forward(&ctx, &hidden).unwrap().to_host_f32(&ctx).unwrap(),
+        );
+        assert_eq!(
+            block.attn1.to_k.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
+            block.attn1.to_k.forward(&ctx, &hidden).unwrap().to_host_f32(&ctx).unwrap(),
+        );
+        assert_eq!(
+            block.attn1.to_v.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
+            block.attn1.to_v.forward(&ctx, &hidden).unwrap().to_host_f32(&ctx).unwrap(),
+        );
     }
 }

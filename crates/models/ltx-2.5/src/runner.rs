@@ -14,8 +14,8 @@ use strassen::kernels::QuantLane;
 use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
 use strassen::models::ModelFamily;
 use strassen::nn::{
-    AdalnTable, AttnSpec, Attention, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
-    UlyssesMode, affine_modulate, euler_step_in_place, gate_residual_in_place, gelu_tanh, silu,
+    AdalnTable, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout,
+    RopeTable, UlyssesMode, affine_modulate, euler_step_in_place, gate_residual_in_place, silu,
 };
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::tensor::LatentStats;
@@ -175,7 +175,7 @@ impl Ltx25Attn {
         &self,
         ctx: &StepCtx,
         q_in: &Tensor,
-        kv_in: &Tensor,
+        kv_in: Option<&Tensor>,
         q_rope: Option<&RopeTable>,
         k_rope: Option<&RopeTable>,
         layer_idx: usize,
@@ -183,17 +183,37 @@ impl Ltx25Attn {
         total_steps: usize,
         ulysses: UlyssesMode,
     ) -> strassen::Result<Tensor> {
+        let kv_src = kv_in.unwrap_or(q_in);
         let seq_q = q_in.dim(0)?;
-        let seq_k = kv_in.dim(0)?;
+        let seq_k = kv_src.dim(0)?;
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
 
         let gate_logits = match &self.to_gate_logits {
             Some(g) => Some(g.forward(ctx, q_in)?),
             None => None,
         };
-        let q_2d = self.to_q.forward(ctx, q_in)?;
-        let k_2d = self.to_k.forward(ctx, kv_in)?;
-        let v = self.to_v.forward(ctx, kv_in)?.view([1, seq_k, h, hd])?;
+        let (q_2d, k_2d, v) = if kv_in.is_none() {
+            // Self-attention: share ConvRot-256 INT8 quantization once across Q/K/V.
+            let prep =
+                Linear::prepare_int8_input(ctx, q_in, &[&self.to_q, &self.to_k, &self.to_v])?;
+            (
+                self.to_q.forward_prepared(ctx, &prep)?,
+                self.to_k.forward_prepared(ctx, &prep)?,
+                self.to_v
+                    .forward_prepared(ctx, &prep)?
+                    .view([1, seq_k, h, hd])?,
+            )
+        } else {
+            // Cross-attention: share ConvRot-256 INT8 quantization across K/V.
+            let prep_kv = Linear::prepare_int8_input(ctx, kv_src, &[&self.to_k, &self.to_v])?;
+            (
+                self.to_q.forward(ctx, q_in)?,
+                self.to_k.forward_prepared(ctx, &prep_kv)?,
+                self.to_v
+                    .forward_prepared(ctx, &prep_kv)?
+                    .view([1, seq_k, h, hd])?,
+            )
+        };
 
         let (q, k) = match (q_rope, k_rope) {
             (Some(qr), Some(kr)) => {
@@ -312,7 +332,7 @@ impl Ltx25Block {
                 let out = self.attn1.forward(
                     sub,
                     &vn,
-                    &vn,
+                    None,
                     Some(inp.v_rope),
                     None,
                     idx,
@@ -329,7 +349,7 @@ impl Ltx25Block {
                 let out = self.audio_attn1.forward(
                     sub,
                     &an,
-                    &an,
+                    None,
                     Some(inp.a_rope),
                     None,
                     idx,
@@ -359,7 +379,7 @@ impl Ltx25Block {
                 let out = self.attn2.forward(
                     sub,
                     &vn,
-                    &v_enc,
+                    Some(&v_enc),
                     None,
                     None,
                     idx,
@@ -389,7 +409,7 @@ impl Ltx25Block {
                 let out = self.audio_attn2.forward(
                     sub,
                     &an,
-                    &a_enc,
+                    Some(&a_enc),
                     None,
                     None,
                     idx,
@@ -416,7 +436,7 @@ impl Ltx25Block {
                 let a2v_out = self.a2v_attn.forward(
                     sub,
                     &vn_a2v,
-                    &an_a2v,
+                    Some(&an_a2v),
                     Some(inp.ca_v_rope),
                     Some(inp.ca_a_rope),
                     idx,
@@ -434,7 +454,7 @@ impl Ltx25Block {
                 let v2a_out = self.v2a_attn.forward(
                     sub,
                     &an_v2a,
-                    &vn_v2a,
+                    Some(&vn_v2a),
                     Some(inp.ca_a_rope),
                     Some(inp.ca_v_rope),
                     idx,
@@ -446,19 +466,39 @@ impl Ltx25Block {
                 gate_residual_in_place(sub, audio_hidden, &v2a_out, Some(&a_gate))
             })?;
 
-            // 4.1 Video Feedforward (`ff`: GELU-tanh)
+            // 4.1 Video Feedforward (`ff`: fused AdaLnRmsNorm -> ff_in, fused GeluTanh -> ff_out)
             s.scope(|sub| {
-                let vn = rms_v.forward_adaln(sub, video_hidden, &v_sh_mlp, &v_sc_mlp)?;
-                let h = gelu_tanh(sub, &self.ff_in.forward(sub, &vn)?)?;
-                let out = self.ff_out.forward(sub, &h)?;
+                let h_pre = self.ff_in.forward_with_prologue(
+                    sub,
+                    video_hidden,
+                    LinearPrologue::AdaLnRmsNorm {
+                        weight: None,
+                        shift: &v_sh_mlp,
+                        scale: &v_sc_mlp,
+                        eps: self.eps,
+                    },
+                )?;
+                let out = self
+                    .ff_out
+                    .forward_with_prologue(sub, &h_pre, LinearPrologue::GeluTanh)?;
                 gate_residual_in_place(sub, video_hidden, &out, Some(&v_gt_mlp))
             })?;
 
-            // 4.2 Audio Feedforward (`audio_ff`: GELU-tanh)
+            // 4.2 Audio Feedforward (`audio_ff`: fused AdaLnRmsNorm -> audio_ff_in, fused GeluTanh -> audio_ff_out)
             s.scope(|sub| {
-                let an = rms_a.forward_adaln(sub, audio_hidden, &a_sh_mlp, &a_sc_mlp)?;
-                let h = gelu_tanh(sub, &self.audio_ff_in.forward(sub, &an)?)?;
-                let out = self.audio_ff_out.forward(sub, &h)?;
+                let h_pre = self.audio_ff_in.forward_with_prologue(
+                    sub,
+                    audio_hidden,
+                    LinearPrologue::AdaLnRmsNorm {
+                        weight: None,
+                        shift: &a_sh_mlp,
+                        scale: &a_sc_mlp,
+                        eps: self.eps,
+                    },
+                )?;
+                let out = self
+                    .audio_ff_out
+                    .forward_with_prologue(sub, &h_pre, LinearPrologue::GeluTanh)?;
                 gate_residual_in_place(sub, audio_hidden, &out, Some(&a_gt_mlp))
             })
         })
@@ -1942,5 +1982,80 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(true));
         let mut cb_cancel = NoopCallbacks::with_cancel(cancel);
         assert!(p2.generate(&req_t2v, &mut cb_cancel).is_err());
+    }
+
+    #[test]
+    fn ltx25_ffn_prologues_and_prepared_qkv_match_unfused_exact() {
+        let cfg = mini_ltx25_config();
+        let engine = Engine::cpu(SmArch::Sm89);
+        let pipeline = Ltx25Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 17, false)
+            .unwrap()
+            .with_scratch_bytes(4 * 1024 * 1024);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+
+        let vd = cfg.video_dim() as usize;
+        let seq = 6;
+        let x_bytes = deterministic_bf16_vec(101, seq * vd, 0.5);
+        let sh_bytes = deterministic_bf16_vec(102, 2 * vd, 0.2);
+        let sc_bytes = deterministic_bf16_vec(103, 2 * vd, 0.2);
+        let x = ctx.from_host_bf16(&x_bytes, [seq, vd]).unwrap();
+        let shift = ctx.from_host_bf16(&sh_bytes, [2, vd]).unwrap();
+        let scale = ctx.from_host_bf16(&sc_bytes, [2, vd]).unwrap();
+
+        let block = pipeline.weights.blocks.get(0).unwrap();
+        let rms = RMSNorm::no_affine(block.video_dim, block.eps);
+
+        // 1. Fused AdaLnRmsNorm + GeluTanh FFN matches unfused `rms.forward_adaln -> ff_in -> gelu_tanh -> ff_out`.
+        let fused_pre = block
+            .ff_in
+            .forward_with_prologue(
+                &ctx,
+                &x,
+                LinearPrologue::AdaLnRmsNorm {
+                    weight: None,
+                    shift: &shift,
+                    scale: &scale,
+                    eps: block.eps,
+                },
+            )
+            .unwrap();
+        let fused_out = block
+            .ff_out
+            .forward_with_prologue(&ctx, &fused_pre, LinearPrologue::GeluTanh)
+            .unwrap()
+            .to_host_f32(&ctx)
+            .unwrap();
+
+        let unfused_norm = rms.forward_adaln(&ctx, &x, &shift, &scale).unwrap();
+        let unfused_pre = block.ff_in.forward(&ctx, &unfused_norm).unwrap();
+        let unfused_act = strassen::nn::gelu_tanh(&ctx, &unfused_pre).unwrap();
+        let unfused_out = block
+            .ff_out
+            .forward(&ctx, &unfused_act)
+            .unwrap()
+            .to_host_f32(&ctx)
+            .unwrap();
+
+        assert_eq!(fused_out, unfused_out);
+
+        // 2. Prepared QKV matches separate `to_q`/`to_k`/`to_v` calls bit-for-bit.
+        let prep = Linear::prepare_int8_input(
+            &ctx,
+            &x,
+            &[&block.attn1.to_q, &block.attn1.to_k, &block.attn1.to_v],
+        )
+        .unwrap();
+        assert_eq!(
+            block.attn1.to_q.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
+            block.attn1.to_q.forward(&ctx, &x).unwrap().to_host_f32(&ctx).unwrap(),
+        );
+        assert_eq!(
+            block.attn1.to_k.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
+            block.attn1.to_k.forward(&ctx, &x).unwrap().to_host_f32(&ctx).unwrap(),
+        );
+        assert_eq!(
+            block.attn1.to_v.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
+            block.attn1.to_v.forward(&ctx, &x).unwrap().to_host_f32(&ctx).unwrap(),
+        );
     }
 }
