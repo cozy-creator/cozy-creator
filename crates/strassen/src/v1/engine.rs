@@ -281,6 +281,10 @@ pub struct Engine {
     sm_count: i32,
     vram_budget_bytes: u64,
     next_weight_group_token: AtomicU64,
+    /// Monotonic counter bumped whenever [`Self::release_ephemeral_buffers`] drops `scratch_slabs`,
+    /// so live [`crate::v1::ctx::StepCtx`] instances re-materialize their backing slab lazily on
+    /// the next `begin_step()` / `alloc()` with a single atomic load on the hot path.
+    scratch_slab_epoch: AtomicU64,
     weight_group_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) backend: EngineBackend,
 }
@@ -297,6 +301,7 @@ impl Engine {
             sm_count: 1,
             vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
             next_weight_group_token: AtomicU64::new(1),
+            scratch_slab_epoch: AtomicU64::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cpu(CpuEngineInner::default()),
         })
@@ -311,6 +316,7 @@ impl Engine {
             sm_count: 1,
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
+            scratch_slab_epoch: AtomicU64::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cpu(CpuEngineInner::default()),
         })
@@ -387,6 +393,7 @@ impl Engine {
             sm_count,
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
+            scratch_slab_epoch: AtomicU64::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                 lora_cache: Mutex::new(HashMap::new()),
@@ -484,6 +491,12 @@ impl Engine {
             return c.cublas.cached_plan_count();
         }
         0
+    }
+
+    /// Monotonic epoch bumped whenever [`Self::release_ephemeral_buffers`] clears `scratch_slabs`.
+    #[inline]
+    pub fn scratch_slab_epoch(&self) -> u64 {
+        self.scratch_slab_epoch.load(Ordering::Acquire)
     }
 
     /// Monotonic scratch-buffer reallocation generation combining Engine-owned Conv2d scratch and
@@ -594,6 +607,7 @@ impl Engine {
                 cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
         }
+        self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Snapshot live VMM residency & DMA telemetry (`None` when VMM streaming is disabled or on CPU).
@@ -702,6 +716,7 @@ impl Engine {
                 cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
         }
+        self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Release all registered weight regions, captured CUDA graphs, and cached conv/LoRA scratch

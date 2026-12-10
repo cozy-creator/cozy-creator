@@ -252,6 +252,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             root: cli.root,
             sidecar_path: cli.sidecar,
             cpu_smoke_mode: cli.cpu_smoke,
+            host_ram_budget_bytes: None,
             llm_client,
         };
         return cozy_runtime::server::serve_connect(&endpoint, cfg);
@@ -267,6 +268,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             root: cli.root,
             sidecar_path: cli.sidecar,
             cpu_smoke_mode: cli.cpu_smoke,
+            host_ram_budget_bytes: None,
             llm_client,
         };
         return cozy_runtime::server::serve_listen(&socket, cfg);

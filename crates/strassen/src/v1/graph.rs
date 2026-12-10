@@ -1258,4 +1258,103 @@ mod tests {
         );
         assert_eq!(*observed.lock().unwrap(), Some((7, true)));
     }
+
+    #[test]
+    fn release_ephemeral_buffers_rematerializes_scratch_slab_on_reinvoke_and_recaptures_graph() {
+        use crate::kernels::SmArch;
+        use crate::v1::engine::Engine;
+        use crate::v1::nn::norm::RMSNorm;
+        use crate::v1::tensor::DType;
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(0, 0, geometry_hash(&[1, 4]));
+        let norm = RMSNorm::no_affine(4, 1e-6);
+        let input = ctx.from_host_f32(&[3.0, 4.0, 0.0, 0.0], [1, 4]).unwrap();
+
+        // Warmup -> Capture -> Replay on the initial scratch slab (wrapping block intermediates
+        // in `c.scope(...)` so scratch cursor rewinds cleanly, matching real Strassen models).
+        for expected in [
+            GraphRunOutcome::Warmup,
+            GraphRunOutcome::Captured,
+            GraphRunOutcome::Replayed,
+        ] {
+            ctx.begin_step();
+            let outcome = graph
+                .run(&mut ctx, key, |c| {
+                    c.scope(|s| {
+                        let _ = norm.forward(s, &input)?;
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            assert_eq!(outcome, expected);
+        }
+        let out_initial = ctx
+            .to_host_f32(&norm.forward(&ctx, &input).unwrap())
+            .unwrap();
+        assert_eq!(out_initial.len(), 4);
+        assert!((out_initial[0] - 1.2).abs() < 1e-4);
+        assert!((out_initial[1] - 1.6).abs() < 1e-4);
+
+        // Simulate `Map(Level::Ram)` releasing all ephemeral GPU/CPU scratch slabs & graphs.
+        assert_eq!(engine.scratch_slab_epoch(), 0);
+        engine.release_ephemeral_buffers();
+        assert_eq!(engine.scratch_slab_epoch(), 1);
+
+        // Re-invoke path 1 (`begin_step` -> smaller-than-prior-capacity `alloc` -> op + recapture):
+        // MUST transparently re-materialize the scratch slab without "no slab backing" errors and
+        // invalidate + recapture the StepGraph cleanly.
+        ctx.begin_step();
+        let outcome_re_warm = graph
+            .run(&mut ctx, key, |c| {
+                c.scope(|s| {
+                    let small_tmp = s.alloc([1, 4], DType::F32)?;
+                    assert_eq!(small_tmp.byte_len(), 16);
+                    let _ = norm.forward(s, &input)?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(outcome_re_warm, GraphRunOutcome::Warmup);
+        assert_eq!(graph.stats().invalidations, 1);
+        let out_after = ctx
+            .to_host_f32(&norm.forward(&ctx, &input).unwrap())
+            .unwrap();
+        assert_eq!(out_after, out_initial);
+
+        // Subsequent steps re-capture and replay cleanly.
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |c| {
+                    c.scope(|s| {
+                        let _ = norm.forward(s, &input)?;
+                        Ok(())
+                    })
+                })
+                .unwrap(),
+            GraphRunOutcome::Captured
+        );
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |c| {
+                    c.scope(|s| {
+                        let _ = norm.forward(s, &input)?;
+                        Ok(())
+                    })
+                })
+                .unwrap(),
+            GraphRunOutcome::Replayed
+        );
+
+        // Re-invoke path 2: direct `alloc` + op WITHOUT `begin_step` (e.g. single-shot BiRefNet /
+        // UpscaleDat2 / VAE runners) after a second `release_ephemeral_buffers()`.
+        engine.release_ephemeral_buffers();
+        assert_eq!(engine.scratch_slab_epoch(), 2);
+        let direct_y = norm.forward(&ctx, &input).unwrap();
+        assert_eq!(ctx.to_host_f32(&direct_y).unwrap(), out_initial);
+    }
 }
