@@ -24,6 +24,12 @@ impl Dst {
         if raw.is_empty() {
             return fail(Kind::Invalid, "repack destination cannot be empty");
         }
+        if raw.starts_with("sha256:") {
+            return fail(
+                Kind::Invalid,
+                format!("destination {raw:?}: cannot write to an immutable content digest"),
+            );
+        }
         if raw.ends_with(".cozytensors") {
             return Ok(Self::File(PathBuf::from(raw)));
         }
@@ -44,7 +50,15 @@ impl Dst {
             || Path::new(raw).is_dir();
         if !looks_like_path && raw.matches('/').count() == 1 {
             if let Ok(parsed) = raw.parse::<Ref>() {
-                if !parsed.model_id.starts_with("sha256:") && parsed.release.is_none() {
+                if !parsed.model_id.starts_with("sha256:") {
+                    if parsed.release.is_some() {
+                        return fail(
+                            Kind::Invalid,
+                            format!(
+                                "destination {raw:?}: repack destination cannot pin an immutable @release (use <org>/<name> with --lane)"
+                            ),
+                        );
+                    }
                     return Ok(Self::Named(parsed));
                 }
             }
@@ -158,5 +172,16 @@ mod tests {
             Dst::Folder(PathBuf::from("/tmp/out_dir"))
         );
         assert!(Dst::parse("local/my-model@0.1.0").is_err());
+        let remote_release_err = Dst::parse("cozy/flux2@0.1.0").unwrap_err();
+        assert_eq!(remote_release_err.kind, Kind::Invalid);
+        assert!(
+            remote_release_err.detail.contains("@release"),
+            "unexpected error: {}",
+            remote_release_err.detail
+        );
+        let remote_commit_err = Dst::parse(&format!("cozy/flux2@sha256:{}", "a".repeat(64))).unwrap_err();
+        assert_eq!(remote_commit_err.kind, Kind::Invalid);
+        let digest_err = Dst::parse(&format!("sha256:{}", "b".repeat(64))).unwrap_err();
+        assert_eq!(digest_err.kind, Kind::Invalid);
     }
 }

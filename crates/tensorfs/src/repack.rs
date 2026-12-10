@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::format::layout::{self, ALIGN};
 use crate::format::{Body, Component, Header, Location, ObjectRef, Part, Tensor};
-use crate::store::retention::{self, Hold};
+use crate::store::retention::Hold;
 use crate::store::{fail, Checkpoint, Error, Result, Store};
 
 const COPY_BUF_BYTES: usize = 1 << 20;
@@ -74,7 +74,11 @@ pub fn repack_checkpoint_with_progress(
     progress: &dyn Fn(u64, u64),
 ) -> Result<RepackReport> {
     let src_header = src.header();
-    let _acquisition = retention::acquire(dst_store)?;
+    // Do NOT hold a retention acquisition fence across the entire repack: `dst_store.admit(None)`
+    // runs `Store::maintain(0)` to evict unheld cache entries under pressure, which would be
+    // blocked by a function-wide fence. Instead, acquire the fence tightly around each
+    // `(admit.finish() / reuse) + hold.extend(...)` critical section so newly admitted/reused
+    // blobs are never raced by GC while cache eviction remains unblocked between slabs.
     let hold = Hold::new(dst_store, std::iter::empty::<String>())?;
 
     // 1. Enumerate every stored part in exact header construction order.
@@ -177,7 +181,12 @@ pub fn repack_checkpoint_with_progress(
             end = slice.dst_offset + slice.length;
             streamed += slice.length;
         }
-        let obj = admit.finish()?;
+        let obj = {
+            let _acquisition = hold.acquire()?;
+            let obj = admit.finish()?;
+            hold.extend([obj.sha256.clone()])?;
+            obj
+        };
         if obj.length != plan.chunks[chunk_idx] {
             return Err(Error::Mismatch {
                 expected: ObjectRef {
@@ -187,7 +196,6 @@ pub fn repack_checkpoint_with_progress(
                 got: format!("repacked chunk {chunk_idx} length {} bytes", obj.length),
             });
         }
-        hold.extend([obj.sha256.clone()])?;
         new_chunks.push(obj);
         progress(streamed, total_tensor_bytes);
     }
@@ -282,8 +290,12 @@ pub fn repack_checkpoint_with_progress(
     header_admit
         .write_all(&header_cbor)
         .map_err(fail("write", dst_store.root()))?;
-    let header_ref = header_admit.finish()?;
-    hold.extend([header_ref.sha256.clone()])?;
+    let header_ref = {
+        let _acquisition = hold.acquire()?;
+        let header_ref = header_admit.finish()?;
+        hold.extend([header_ref.sha256.clone()])?;
+        header_ref
+    };
     dst_store.used(
         &header_ref.sha256,
         std::iter::once(&header_ref).chain(new_header.objects()),
@@ -378,9 +390,19 @@ fn copy_asset_verified(
     asset_ref: &ObjectRef,
     buf: &mut [u8],
 ) -> Result<()> {
-    // Always verify source asset bytes against `asset_ref` (and admit into `dst_store` if absent).
+    // Pin an already-present asset atomically under the acquisition fence before dropping the
+    // fence so `dst_store.admit(None)` below can run `maintain(0)` freely if admission is needed.
+    let need_admit = {
+        let _acquisition = hold.acquire()?;
+        if dst_store.reuse(asset_ref)? {
+            hold.extend([asset_ref.sha256.clone()])?;
+            false
+        } else {
+            true
+        }
+    };
+    // Always stream and verify source asset bytes against `asset_ref` (and admit into `dst_store` if absent).
     let mut src_file = src.object(asset_ref)?;
-    let need_admit = !dst_store.reuse(asset_ref)?;
     let mut admit = if need_admit {
         Some(dst_store.admit(None)?)
     } else {
@@ -410,15 +432,19 @@ fn copy_asset_verified(
         });
     }
     if let Some(a) = admit {
+        let _acquisition = hold.acquire()?;
         let got = a.finish()?;
         if got != *asset_ref {
             return Err(Error::Mismatch {
                 expected: asset_ref.clone(),
-                got: format!("admitted asset {component}/{asset_name}: {} ({} bytes)", got.sha256, got.length),
+                got: format!(
+                    "admitted asset {component}/{asset_name}: {} ({} bytes)",
+                    got.sha256, got.length
+                ),
             });
         }
+        hold.extend([asset_ref.sha256.clone()])?;
     }
-    hold.extend([asset_ref.sha256.clone()])?;
     Ok(())
 }
 
@@ -917,6 +943,58 @@ mod tests {
         assert_eq!(dst_ck.read("dit", "blocks.0.a.weight").unwrap(), t0);
         assert_eq!(dst_ck.read("dit", "blocks.0.b.weight").unwrap(), t1);
         assert_eq!(dst_ck.read("dit", "blocks.1.norm.weight").unwrap(), t2);
+    }
+
+    #[test]
+    fn repack_does_not_hold_retention_fence_across_slabs_allowing_gc_eviction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_store = Store::open(src_dir.path()).unwrap();
+        let (legacy_ck, _) = build_legacy_layout_checkpoint(&src_store);
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst_store = Store::open(dst_dir.path()).unwrap();
+
+        // Seed `dst_store` with an unheld stale object and trigger an expired sweep stamp so
+        // `maintain(0)` has work to do if the retention fence is NOT held across repack.
+        let stale = dst_store.put_bytes(b"unheld-stale-blob-to-evict").unwrap();
+        assert!(dst_store.holds(&stale));
+
+        let gc_acquired_mid_repack = AtomicUsize::new(0);
+        let progress = |done: u64, _total: u64| {
+            // Between slabs, no retention acquisition fence may be held by `repack`, so
+            // `collect_fence` / `maintain(0)` must succeed immediately without deadlocking or
+            // being held off, while newly admitted chunks stay protected by `hold`.
+            if done > 0 {
+                // Verify GC can run (exclusive collect lock is unblocked!) mid-repack:
+                let _ = dst_store.maintain(0).unwrap();
+                if crate::store::retention::try_collect(&dst_store)
+                    .unwrap()
+                    .is_some()
+                {
+                    gc_acquired_mid_repack.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        };
+
+        let report =
+            repack_checkpoint_with_progress(&dst_store, &legacy_ck, &progress).expect("repack must succeed");
+        assert!(
+            gc_acquired_mid_repack.load(Ordering::Relaxed) >= 1,
+            "GC collect fence must be acquirable between slabs during repack (not blocked by a function-wide retention fence)"
+        );
+
+        // Verify the repacked checkpoint committed cleanly and reads all tensors bit-identically.
+        let repacked_ck = dst_store.checkpoint(&report.header).unwrap();
+        assert_eq!(report.verified_tensors, 10);
+        assert_eq!(report.verified_assets, 2);
+        for (comp_name, tensor) in legacy_ck.header().tensors() {
+            assert_eq!(
+                legacy_ck.read(comp_name, &tensor.key).unwrap(),
+                repacked_ck.read(comp_name, &tensor.key).unwrap(),
+            );
+        }
     }
 
     #[cfg(feature = "net")]
