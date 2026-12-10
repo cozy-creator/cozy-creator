@@ -3844,6 +3844,31 @@ pub mod live {
                 None
             }
         }
+
+        /// Populate a single fallback token when an empty text prompt tokenized to 0 tokens with
+        /// `add_special_tokens = false` (e.g. Qwen3-VL text-only conditioning on `""`).
+        fn fallback_empty_hidden_state_tokens(&self, tokens: &mut Vec<ffi::LlamaToken>) {
+            if !tokens.is_empty() {
+                return;
+            }
+            if let Ok(space_tokens) = self.tokenize(" ", false, false)
+                && !space_tokens.is_empty()
+            {
+                tokens.extend(space_tokens);
+                return;
+            }
+            // SAFETY: `self.vocab` is valid for the lifetime of `self`.
+            let bos = unsafe { ffi::llama_vocab_bos(self.vocab) };
+            if bos != ffi::LLAMA_TOKEN_NULL {
+                tokens.push(bos);
+                return;
+            }
+            // SAFETY: `self.vocab` is valid for the lifetime of `self`.
+            let eos = unsafe { ffi::llama_vocab_eos(self.vocab) };
+            if eos != ffi::LLAMA_TOKEN_NULL {
+                tokens.push(eos);
+            }
+        }
     }
 
     fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -3874,31 +3899,6 @@ pub mod live {
             params.n_threads_batch = config.n_threads;
         }
         params
-    }
-
-    /// Populate a single fallback token when an empty text prompt tokenized to 0 tokens with
-    /// `add_special_tokens = false` (e.g. Qwen3-VL text-only conditioning on `""`).
-    fn fallback_empty_hidden_state_tokens(&self, tokens: &mut Vec<ffi::llama_token>) {
-        if !tokens.is_empty() {
-            return;
-        }
-        if let Ok(space_tokens) = self.tokenize(" ", false, false)
-            && !space_tokens.is_empty()
-        {
-            tokens.extend(space_tokens);
-            return;
-        }
-        // SAFETY: `self.vocab` is valid for the lifetime of `self`.
-        let bos = unsafe { ffi::llama_vocab_bos(self.vocab) };
-        if bos != ffi::LLAMA_TOKEN_NULL {
-            tokens.push(bos);
-            return;
-        }
-        // SAFETY: `self.vocab` is valid for the lifetime of `self`.
-        let eos = unsafe { ffi::llama_vocab_eos(self.vocab) };
-        if eos != ffi::LLAMA_TOKEN_NULL {
-            tokens.push(eos);
-        }
     }
 
     fn build_sampler(
