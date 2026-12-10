@@ -5583,6 +5583,82 @@ impl StrassenKernelOps {
         self.ew().row_softmax_bf16.is_some()
     }
 
+    /// Whether the loaded sidecar exports single-launch MoE gather/combine kernels
+    /// (`strassen_gather_rows_bf16` and `strassen_moe_combine_bf16`).
+    #[inline]
+    pub fn has_moe_ops(&self) -> bool {
+        self.ew().gather_rows_bf16.is_some() && self.ew().moe_combine_bf16.is_some()
+    }
+
+    /// Single-launch BF16 row gather: `out[i] = src[indices[i]]`.
+    pub fn gather_rows_bf16(
+        &self,
+        src: CuDevicePtr,
+        indices: CuDevicePtr,
+        out: CuDevicePtr,
+        num_out_rows: i64,
+        cols: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if num_out_rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let func = self.ew().gather_rows_bf16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_gather_rows_bf16; rebuild sidecar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid device buffers for `src`, `indices` (i32), and `out` (BF16).
+        check_cu("strassen_gather_rows_bf16", unsafe {
+            func(
+                src as *const c_void,
+                indices as *const i32,
+                out as *mut c_void,
+                num_out_rows,
+                cols,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Single-launch MoE weighted combine with exact FP32 accumulation and zero atomics:
+    /// `out[tok, c] = bf16(sum_{k=0..top_k} tok_weight[tok, k] * f32(expert_out[tok_pos[tok, k], c]))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine_bf16(
+        &self,
+        expert_out: CuDevicePtr,
+        tok_pos: CuDevicePtr,
+        tok_weight: CuDevicePtr,
+        out: CuDevicePtr,
+        num_tokens: i64,
+        top_k: i32,
+        cols: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if num_tokens == 0 || cols == 0 {
+            return Ok(());
+        }
+        let func = self.ew().moe_combine_bf16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_moe_combine_bf16; rebuild sidecar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid device buffers for `expert_out` (BF16), `tok_pos` (i32),
+        // `tok_weight` (f32), and `out` (BF16).
+        check_cu("strassen_moe_combine_bf16", unsafe {
+            func(
+                expert_out as *const c_void,
+                tok_pos as *const i32,
+                tok_weight as *const f32,
+                out as *mut c_void,
+                num_tokens,
+                top_k,
+                cols,
+                stream.raw(),
+            )
+        })
+    }
+
     /// In-place exact FP32 row-wise softmax over contiguous BF16 `[rows, cols]`.
     pub fn row_softmax_bf16(
         &self,

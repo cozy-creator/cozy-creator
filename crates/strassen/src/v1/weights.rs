@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -1789,9 +1790,35 @@ impl WeightLoader {
     }
 
     /// Define a pinned shared weight group (embedders, shared modulations, final norm/proj).
+    ///
+    /// Always-hot weights uploaded eagerly at load time with high `varena` residency priority.
     pub fn pinned_group<M>(
         &self,
         name: &str,
+        build: impl FnOnce(&WeightLoader) -> Result<M>,
+    ) -> Result<PinnedModule<M>> {
+        self.load_module_group(name, true, build)
+    }
+
+    /// Define a stage-scoped weight group (e.g., vision encoder, VAE encoder/decoder, `wte`,
+    /// `lm_head`) that is only pinned during its active [`PinnedModule::with_pinned`] scope.
+    ///
+    /// Unlike [`Self::pinned_group`], a `stage_group` does NOT eagerly upload at load time and
+    /// does NOT mark the `varena` region `high = true`, allowing `varena` to evict cold stage
+    /// weights (such as `SigLIP2`, `vae_encoder`, `wte`, `lm_head`) before evicting active
+    /// streamed blocks or MoE experts on tight-VRAM GPUs.
+    pub fn stage_group<M>(
+        &self,
+        name: &str,
+        build: impl FnOnce(&WeightLoader) -> Result<M>,
+    ) -> Result<PinnedModule<M>> {
+        self.load_module_group(name, false, build)
+    }
+
+    fn load_module_group<M>(
+        &self,
+        name: &str,
+        is_pinned: bool,
         build: impl FnOnce(&WeightLoader) -> Result<M>,
     ) -> Result<PinnedModule<M>> {
         let guard = GroupGuard::enter(&self.state, name, BlockGroupKind::PinnedShared)?;
@@ -1807,14 +1834,14 @@ impl WeightLoader {
             if let Some(engine) = maybe_engine
                 && engine.is_cuda()
             {
-                let reg = self.bind_cuda_group(&engine, &manifest, &entries, true)?;
+                let reg = self.bind_cuda_group(&engine, &manifest, &entries, is_pinned)?;
                 (Some(reg), Some(engine))
             } else {
                 (None, None)
             }
         };
         #[cfg(not(feature = "cuda"))]
-        let _ = entries;
+        let _ = (entries, is_pinned);
 
         Ok(PinnedModule {
             manifest,
@@ -1947,6 +1974,77 @@ impl WeightLoader {
             phase_id: 0,
             #[cfg(feature = "cuda")]
             cuda_streaming,
+        })
+    }
+
+    /// Define a 2D bank of independently-streamed MoE experts (`layers * experts_per_layer`
+    /// individual `varena::Region`s under `--features cuda`), so sparse routing only pins and
+    /// transfers active experts (e.g. 8 of 64 experts per layer during autoregressive decoding).
+    pub fn expert_bank<E>(
+        &self,
+        layers: usize,
+        experts_per_layer: usize,
+        name_fn: impl Fn(usize, usize) -> String,
+        build: impl Fn(usize, usize, &WeightLoader) -> Result<E>,
+    ) -> Result<ExpertBank<E>> {
+        let total = layers.checked_mul(experts_per_layer).ok_or_else(|| {
+            Error::Config(format!(
+                "expert_bank size overflow: layers={layers}, experts_per_layer={experts_per_layer}"
+            ))
+        })?;
+        let seq_guard = StreamedSequenceGuard::enter(&self.state);
+        let mut experts = Vec::with_capacity(total);
+        let mut manifests = Vec::with_capacity(total);
+        let mut all_entries = Vec::with_capacity(total);
+        for layer in 0..layers {
+            for expert in 0..experts_per_layer {
+                let group_name = name_fn(layer, expert);
+                let guard =
+                    GroupGuard::enter(&self.state, &group_name, BlockGroupKind::StreamedBlock)?;
+                let item = build(layer, expert, self)?;
+                let (manifest, entries) = guard.commit()?;
+                experts.push(item);
+                manifests.push(manifest);
+                all_entries.push(entries);
+            }
+        }
+
+        #[cfg(feature = "cuda")]
+        let engine_opt = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.engine.clone()
+        };
+
+        #[cfg(feature = "cuda")]
+        let cuda_bank = if let Some(engine) = engine_opt
+            && engine.is_cuda()
+        {
+            let cuda = engine.cuda_inner()?;
+            let mut regions = Vec::with_capacity(manifests.len());
+            for (manifest, entries) in manifests.iter().zip(all_entries.iter()) {
+                let reg = self.bind_cuda_group(&engine, manifest, entries, false)?;
+                regions.push(reg);
+            }
+            Some(CudaExpertBankState {
+                regions,
+                upload: cuda.varena_upload(),
+                engine,
+            })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let _ = all_entries;
+
+        seq_guard.commit();
+        Ok(ExpertBank {
+            layers,
+            experts_per_layer,
+            experts,
+            manifests,
+            total_runs: AtomicU64::new(0),
+            #[cfg(feature = "cuda")]
+            cuda_bank,
         })
     }
 
@@ -2690,6 +2788,195 @@ impl<B> StreamedBlocks<B> {
     }
 }
 
+/// Live CUDA `varena` region state owned by [`ExpertBank`].
+///
+/// Field declaration order guarantees exact safe Rust `Drop` teardown:
+/// `regions` -> `upload` -> `engine` (primary context drops LAST!).
+#[cfg(feature = "cuda")]
+struct CudaExpertBankState {
+    regions: Vec<Arc<BoundBlockRegion>>,
+    upload: Option<Arc<VarenaUploadContext>>,
+    engine: Arc<Engine>,
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for CudaExpertBankState {
+    fn drop(&mut self) {
+        if let Some(ref upload) = self.upload {
+            let _ = upload.sync_copy_stream();
+        }
+    }
+}
+
+/// Default VRAM free-headroom margin preserved during opportunistic [`ExpertBank::prefetch`].
+#[cfg(feature = "cuda")]
+const EXPERT_PREFETCH_MIN_FREE_MARGIN_BYTES: usize = 128 * 1024 * 1024;
+
+/// Dynamic per-expert `varena` weight bank for sparse Mixture-of-Experts models (e.g. 32 layers ×
+/// 64 experts = 2,048 individual `varena::Region`s for Hunyuan-Image-3).
+///
+/// Each `(layer, expert)` slot owns its own `BoundBlockRegion`, so active experts are pinned and
+/// streamed on demand without forcing inactive experts over PCIe.
+pub struct ExpertBank<E> {
+    layers: usize,
+    experts_per_layer: usize,
+    experts: Vec<E>,
+    manifests: Vec<BlockGroupManifest>,
+    total_runs: AtomicU64,
+    #[cfg(feature = "cuda")]
+    cuda_bank: Option<CudaExpertBankState>,
+}
+
+impl<E: fmt::Debug> fmt::Debug for ExpertBank<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExpertBank")
+            .field("layers", &self.layers)
+            .field("experts_per_layer", &self.experts_per_layer)
+            .field("len", &self.experts.len())
+            .field("total_runs", &self.total_runs.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl<E> ExpertBank<E> {
+    #[inline]
+    pub fn layers(&self) -> usize {
+        self.layers
+    }
+
+    #[inline]
+    pub fn experts_per_layer(&self) -> usize {
+        self.experts_per_layer
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.experts.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.experts.is_empty()
+    }
+
+    /// Flat per-expert weight manifests in `(layer * experts_per_layer + expert)` order.
+    #[inline]
+    pub fn manifests(&self) -> &[BlockGroupManifest] {
+        &self.manifests
+    }
+
+    #[inline]
+    fn flat_index(&self, layer: usize, expert: usize) -> Result<usize> {
+        if layer >= self.layers || expert >= self.experts_per_layer {
+            return Err(Error::Config(format!(
+                "ExpertBank index ({layer}, {expert}) out of bounds for ({}, {})",
+                self.layers, self.experts_per_layer
+            )));
+        }
+        Ok(layer * self.experts_per_layer + expert)
+    }
+
+    /// Borrow expert `(layer, expert)` metadata/weights directly (without acquiring a CUDA pin).
+    #[inline]
+    pub fn get(&self, layer: usize, expert: usize) -> Option<&E> {
+        if layer >= self.layers || expert >= self.experts_per_layer {
+            return None;
+        }
+        self.experts.get(layer * self.experts_per_layer + expert)
+    }
+
+    /// Total number of expert executions completed via [`Self::with_expert`].
+    #[inline]
+    pub fn total_runs(&self) -> u64 {
+        self.total_runs.load(Ordering::Relaxed)
+    }
+
+    /// Opportunistically prefetch the specified `expert_ids` in `layer` into free VRAM ahead of
+    /// [`Self::with_expert`] without blocking or evicting active pages.
+    ///
+    /// Returns the number of experts now resident (already resident or freshly pre-uploaded).
+    /// On CPU or during CUDA Graph capture, validates indices and returns `Ok(0)`.
+    pub fn prefetch(&self, ctx: &StepCtx, layer: usize, expert_ids: &[usize]) -> Result<usize> {
+        for &expert in expert_ids {
+            let _ = self.flat_index(layer, expert)?;
+        }
+        if ctx.is_capturing() {
+            return Ok(0);
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(ref bank) = self.cuda_bank {
+            if let Some(ref upload) = bank.upload {
+                upload.set_async_enabled(true);
+            }
+            let mut resident = 0usize;
+            for &expert in expert_ids {
+                let idx = layer * self.experts_per_layer + expert;
+                let region = &bank.regions[idx];
+                if region.holds_contents() {
+                    resident += 1;
+                    continue;
+                }
+                if let Some(vr) = region.varena_region() {
+                    if vr
+                        .preupload_if_free(EXPERT_PREFETCH_MIN_FREE_MARGIN_BYTES)
+                        .unwrap_or(false)
+                    {
+                        resident += 1;
+                    }
+                }
+            }
+            return Ok(resident);
+        }
+        let _ = ctx;
+        Ok(0)
+    }
+
+    /// Execute `f(&expert)` with expert `(layer, expert)` guaranteed pinned on GPU (and fenced on
+    /// drop) after checking request cancellation.
+    ///
+    /// Rejects calls while `ctx.is_capturing()` is `true` so temporary per-expert VMM pins cannot
+    /// bake unpinned virtual addresses into a captured `CUgraphExec`.
+    pub fn with_expert<R>(
+        &self,
+        ctx: &StepCtx,
+        layer: usize,
+        expert: usize,
+        f: impl FnOnce(&E) -> Result<R>,
+    ) -> Result<R> {
+        ctx.check_cancelled()?;
+        let idx = self.flat_index(layer, expert)?;
+        if ctx.is_capturing() {
+            return Err(Error::Schedule(format!(
+                "ExpertBank slot ({layer}, {expert}) '{}' cannot acquire a temporary VMM pin \
+                 inside an active StepGraph capture",
+                self.manifests[idx].name
+            )));
+        }
+
+        #[cfg(feature = "cuda")]
+        let active_pin = if let Some(ref bank) = self.cuda_bank {
+            let cuda = bank.engine.cuda_inner()?;
+            let pin = bank.regions[idx].acquire_pin(cuda.compute_stream())?;
+            ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
+            Some(pin)
+        } else {
+            None
+        };
+
+        let res = f(&self.experts[idx]);
+
+        #[cfg(feature = "cuda")]
+        if active_pin.is_some() {
+            drop(active_pin);
+            ctx.record_timeline_event("vmm_unpin", Some(&self.manifests[idx].name));
+        }
+
+        let out = res?;
+        self.total_runs.fetch_add(1, Ordering::Relaxed);
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3265,5 +3552,86 @@ mod tests {
             .run(&mut ctx, key, |_| unreachable!("replayed"))
             .expect("replay must succeed");
         assert_eq!(rep, GraphRunOutcome::Replayed);
+    }
+
+    #[test]
+    fn expert_bank_builds_individual_regions_prefetches_runs_and_rolls_back() {
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 7);
+        let bank = loader
+            .expert_bank(
+                2,
+                4,
+                |l, e| format!("layer_{l}_expert_{e}"),
+                |l, e, wl| {
+                    let p = wl.pp(format!("model.layers.{l}.mlp.experts.{e}"));
+                    let up = p.linear("gate_and_up_proj", 16, 32)?;
+                    let down = p.linear("down_proj", 16, 16)?;
+                    Ok((up, down))
+                },
+            )
+            .expect("expert_bank");
+
+        assert_eq!(bank.layers(), 2);
+        assert_eq!(bank.experts_per_layer(), 4);
+        assert_eq!(bank.len(), 8);
+        assert!(!bank.is_empty());
+        assert_eq!(bank.manifests().len(), 8);
+        assert_eq!(bank.manifests()[5].name, "layer_1_expert_1");
+        assert_eq!(
+            bank.get(1, 2).unwrap().0.weight.key,
+            "model.layers.1.mlp.experts.2.gate_and_up_proj.weight"
+        );
+        assert!(bank.get(2, 0).is_none());
+
+        let manifest = loader.finish_manifest();
+        assert_eq!(manifest.groups.len(), 8);
+        assert_eq!(manifest.weights.len(), 16);
+        assert!(manifest.groups.iter().all(|g| g.kind == BlockGroupKind::StreamedBlock));
+
+        let ctx = StepCtx::new(64 * 1024);
+        assert_eq!(bank.prefetch(&ctx, 0, &[1, 3]).unwrap(), 0);
+        assert!(bank.prefetch(&ctx, 0, &[4]).is_err());
+
+        let key = bank
+            .with_expert(&ctx, 1, 3, |(up, _)| Ok(up.weight.key.clone()))
+            .unwrap();
+        assert_eq!(key, "model.layers.1.mlp.experts.3.gate_and_up_proj.weight");
+        assert_eq!(bank.total_runs(), 1);
+
+        // Cancellation is checked before running an expert.
+        ctx.cancel_token().store(true, Ordering::Relaxed);
+        assert!(bank.with_expert(&ctx, 0, 0, |_| Ok(())).is_err());
+
+        // Rollback on failure leaves no partial groups/weights.
+        let fail_loader = WeightLoader::manifest();
+        let err: Result<ExpertBank<LinearWeights>> = fail_loader.expert_bank(
+            2,
+            2,
+            |l, e| format!("l{l}_e{e}"),
+            |l, e, wl| {
+                if l == 1 && e == 0 {
+                    return Err(Error::Config("boom".into()));
+                }
+                wl.pp(format!("l.{l}.e.{e}")).linear("w", 8, 8)
+            },
+        );
+        assert!(err.is_err());
+        assert!(fail_loader.finish_manifest().groups.is_empty());
+        assert!(fail_loader.finish_manifest().weights.is_empty());
+
+        // Stage-scoped group records manifest identically and executes inside `with_pinned`.
+        let st_loader = WeightLoader::manifest();
+        let stage = st_loader
+            .stage_group("stage_vae", |wl| wl.pp("vae").linear("proj", 8, 8))
+            .unwrap();
+        let st_manifest = st_loader.finish_manifest();
+        assert_eq!(st_manifest.groups.len(), 1);
+        assert_eq!(st_manifest.groups[0].name, "stage_vae");
+        assert_eq!(st_manifest.groups[0].kind, BlockGroupKind::PinnedShared);
+        let stage_ctx = StepCtx::new(64 * 1024);
+        let k = stage
+            .with_pinned(&stage_ctx, |l| Ok(l.weight.key.clone()))
+            .unwrap();
+        assert_eq!(k, "vae.proj.weight");
     }
 }

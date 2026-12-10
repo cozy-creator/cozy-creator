@@ -79,6 +79,11 @@ fn try_resolve_dit_component(
             .map_err(|e| Error::Config(e.to_string()))?;
         return Ok(Some(Box::new(model)));
     }
+    if hunyuan_image_3::looks_like_hunyuan_image_3_component(comp) {
+        let model = hunyuan_image_3::HunyuanImage3Model::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
     if krea_2::looks_like_krea2_component(comp) {
         let model =
             krea_2::Krea2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
@@ -487,6 +492,7 @@ pub const SUPPORTED_MODEL_FAMILIES: &[ModelFamily] = &[
     ModelFamily::Sdxl,
     ModelFamily::Anima,
     ModelFamily::HiDreamO1,
+    ModelFamily::HunyuanImage3,
     ModelFamily::UpscaleDat2,
     ModelFamily::BiRefNet,
 ];
@@ -648,6 +654,10 @@ mod tests {
             ),
             (ModelFamily::Sdxl, Box::new(sdxl::SdxlModel::base_1_0())),
             (ModelFamily::Anima, Box::new(anima::AnimaModel::canonical())),
+            (
+                ModelFamily::HunyuanImage3,
+                Box::new(hunyuan_image_3::HunyuanImage3Model::distil()),
+            ),
         ];
 
         for (expected_family, model) in cases {
@@ -758,6 +768,21 @@ mod tests {
             ModelFamily::HiDreamO1
         );
 
-        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 17);
+        // Hunyuan-Image-3 (Distil & Instruct)
+        let hy3_distil = hunyuan_image_3::HunyuanImage3Model::distil();
+        let hy3_header = header_from_manifest(
+            hunyuan_image_3::COMPONENT_NAME,
+            "HunyuanImage3ForCausalMM",
+            &hy3_distil.full_manifest(),
+        );
+        let hy3_resolved = resolve_architecture(&hy3_header).unwrap();
+        assert_eq!(hy3_resolved.family(), ModelFamily::HunyuanImage3);
+        assert_eq!(hy3_resolved.component_name(), hunyuan_image_3::COMPONENT_NAME);
+        assert_eq!(
+            resolve_model_family(&hy3_header).unwrap(),
+            ModelFamily::HunyuanImage3
+        );
+
+        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 18);
     }
 }

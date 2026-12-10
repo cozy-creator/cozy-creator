@@ -38,6 +38,8 @@ pub enum ModelFamily {
     HiDreamO1,
     #[serde(rename = "kandinsky-6")]
     Kandinsky6,
+    #[serde(rename = "hunyuan-image-3")]
+    HunyuanImage3,
 }
 
 /// Geometry of a denoising request used to size activations, schedules, and block graphs.

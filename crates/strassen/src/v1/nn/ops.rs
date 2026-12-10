@@ -1519,17 +1519,41 @@ pub fn euler_step_in_place(ctx: &StepCtx, x: &mut Tensor, pred: &Tensor, dt: f32
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if !x.is_contiguous() || !pred.is_contiguous() || x.dtype() != DType::Bf16 {
+        if !x.is_contiguous() || !pred.is_contiguous() {
             return Err(Error::Unsupported(
-                "CUDA euler_step_in_place requires contiguous BF16 tensors".into(),
+                "CUDA euler_step_in_place requires contiguous tensors".into(),
             ));
         }
-        let cuda = ctx.engine().cuda_inner()?;
-        let x_va = cuda.resolve_va(x)?;
-        let p_va = cuda.resolve_va(pred)?;
-        cuda.ops()
-            .euler_step_bf16(x_va, p_va, dt, x.numel() as i64, cuda.compute_stream())?;
-        return Ok(());
+        match x.dtype() {
+            DType::Bf16 => {
+                let cuda = ctx.engine().cuda_inner()?;
+                let x_va = cuda.resolve_va(x)?;
+                let p_va = cuda.resolve_va(pred)?;
+                cuda.ops()
+                    .euler_step_bf16(x_va, p_va, dt, x.numel() as i64, cuda.compute_stream())?;
+                return Ok(());
+            }
+            DType::F32 => {
+                ctx.scope(|s| {
+                    let mut scaled = s.alloc(pred.shape(), DType::F32)?;
+                    copy_into(s, pred, &mut scaled)?;
+                    let cuda = s.engine().cuda_inner()?;
+                    let scaled_va = cuda.resolve_va(&scaled)?;
+                    let x_va = cuda.resolve_va(x)?;
+                    let stream = cuda.compute_stream();
+                    let n = x.numel() as i64;
+                    cuda.ops().scale_f32_inplace(scaled_va, dt, n, stream)?;
+                    cuda.ops().add_f32_inplace(x_va, scaled_va, n, stream)?;
+                    Ok(())
+                })?;
+                return Ok(());
+            }
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA euler_step_in_place requires contiguous BF16 or F32 tensors (got {other})"
+                )));
+            }
+        }
     }
 
     let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;

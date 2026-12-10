@@ -365,6 +365,8 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         "flux-3-klein",
         "flux3-klein",
         "flux-3",
+        "hunyuan-image-3",
+        "hunyuan-image3",
         "sdxl",
         "stable-diffusion-xl",
         "qwen-image-2",

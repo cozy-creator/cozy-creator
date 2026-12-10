@@ -1,0 +1,29 @@
+[package]
+name = "hunyuan-image-3"
+description = "Hunyuan-Image-3 83B 64-expert MoE + SigLIP2-SO400M-NaFlex + AutoencoderKLConv3D 32ch DCAE VAE on strassen v1 with ExpertBank dynamic varena streaming"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "hunyuan_image_3"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
+cuda = ["strassen/cuda", "strassen-components/cuda"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../../strassen" }
+strassen-components.workspace = true
+strassen-media.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true

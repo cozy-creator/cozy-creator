@@ -159,6 +159,16 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         interface_json: include_str!("../builtins/hidream-o1.json"),
     },
     BuiltinPackage {
+        package: "_/hunyuan-image-3",
+        aliases: &["_/hunyuan-image3"],
+        release: "0.1.0",
+        application: "hunyuan_image_3:app",
+        summary: "Tencent HunyuanImage 3.0 Instruct & Distil: 83B MoE think-and-paint text-to-image and multi-picture editing",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("hunyuan-image-3"),
+        interface_json: include_str!("../builtins/hunyuan-image-3.json"),
+    },
+    BuiltinPackage {
         package: "_/ideogram-4-6",
         aliases: &["_/ideogram-4.6", "_/ideogram46"],
         release: "0.1.0",
@@ -397,7 +407,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 22);
+        assert_eq!(BUILTINS.len(), 23);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -487,7 +497,7 @@ mod tests {
     #[test]
     fn legacy_python_packages_are_not_builtins() {
         for legacy in [
-            "hunyuan-image-3",
+            // Both `hidream-o1` (#4320) and `hunyuan-image-3` (#4323) are now built-in Strassen packages.
             "ideogram-4",
             "qwen-image",
             "seedvr2",

@@ -1,0 +1,757 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use strassen::kernels::{QuantLane, SmArch};
+use strassen::models::{BlockGroupKind, DitArchitecture, ModelFamily};
+use strassen::nn::{Attention, RopeLayout, RopeTable};
+use strassen::tokenizer::Tokenizer;
+use strassen::v1::ctx::StepCtx;
+use strassen::v1::engine::Engine;
+use strassen::v1::weights::WeightLoader;
+use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfsTensor};
+
+use crate::config::{
+    HUNYUAN_BASE_KEY_COUNT, HUNYUAN_DISTIL_KEY_COUNT, HunyuanImage3Config, HunyuanImage3Model,
+    ResolutionGroup, SIGLIP2_UNUSED_HEAD_KEYS, UNUSED_VISION_HEAD_KEYS,
+    looks_like_hunyuan_image_3_component,
+};
+use crate::moe_transformer::{
+    AttnSegment, HunyuanDecoderLayerDense, RopeImageSlice, build_2d_rope_positions,
+    build_2d_rope_table, build_attn_segments, run_segmented_attention,
+};
+use crate::pipeline::{
+    ConditionalSliceVocabProcessor, FlowMatchDiscreteScheduler, HunyuanGenerateOptions,
+    HunyuanImage3Pipeline, HunyuanPictureInput, SeededRng, StageTransitionProcessor,
+    extract_recaption, render_picture_mentions, sample_next_token,
+};
+use crate::siglip2::{
+    Siglip2VisionTower, na_flex_patch_grid, preprocess_siglip2_image,
+    resize_chw_bilinear_antialias, resize_siglip2_pos_embed,
+};
+use crate::vae::{HunyuanVaeDecoder, HunyuanVaeEncoder};
+
+/// Build a valid minimal HuggingFace `tokenizer.json` containing every Hunyuan-Image-3 special
+/// token needed for end-to-end tiny-model tests (fits cleanly in `vocab_size = 256`).
+fn build_tiny_hunyuan_tokenizer(num_ratios: usize) -> Tokenizer {
+    let mut vocab = serde_json::Map::new();
+    let mut added = Vec::new();
+    let mut id: u32 = 0;
+
+    let mut push_special = |tok: &str, vocab: &mut serde_json::Map<String, serde_json::Value>, added: &mut Vec<serde_json::Value>| {
+        vocab.insert(tok.to_owned(), serde_json::json!(id));
+        added.push(serde_json::json!({
+            "id": id,
+            "content": tok,
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }));
+        id += 1;
+    };
+
+    for tok in [
+        "<pad>",
+        "<|startoftext|>",
+        "<|endoftext|>",
+        "<boi>",
+        "<eoi>",
+        "<img>",
+        "<cfg>",
+        "<timestep>",
+        "<timestep_r>",
+        "<guidance>",
+        "<joint_img_sep>",
+        "<answer>",
+        "</answer>",
+        "<think>",
+        "</think>",
+        "<recaption>",
+        "</recaption>",
+        "<img_size_256>",
+        "<img_size_1024>",
+    ] {
+        push_special(tok, &mut vocab, &mut added);
+    }
+    for r in 0..num_ratios {
+        let tok = format!("<img_ratio_{r}>");
+        push_special(&tok, &mut vocab, &mut added);
+    }
+    // Add basic ASCII printable characters + whitespace tokens so arbitrary prompts encode cleanly.
+    for tok in [
+        " ", "\n", "User:", "Assistant:", "A", "red", "fox", "in", "snow", "图1", "cat", "dog",
+    ] {
+        if !vocab.contains_key(tok) {
+            vocab.insert(tok.to_owned(), serde_json::json!(id));
+            id += 1;
+        }
+    }
+    for byte in 32u8..=126u8 {
+        let s = (byte as char).to_string();
+        if !vocab.contains_key(&s) {
+            vocab.insert(s, serde_json::json!(id));
+            id += 1;
+        }
+    }
+    assert!(
+        (id as usize) <= 256,
+        "tiny tokenizer vocab size {id} exceeds 256"
+    );
+
+    let json = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": { "type": "Whitespace" },
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<pad>"
+        }
+    });
+    Tokenizer::from_json_value(&json).expect("parse tiny tokenizer")
+}
+
+#[test]
+fn manifest_completeness_matches_5169_distil_and_5161_base_keys() {
+    let family_json: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tensorfs/families/hunyuan-image-3.json"))
+            .expect("parse crates/tensorfs/families/hunyuan-image-3.json");
+    let raw_keys = family_json["components"]["model"]["keys"]
+        .as_array()
+        .expect("model.keys array");
+    assert_eq!(raw_keys.len(), HUNYUAN_DISTIL_KEY_COUNT);
+
+    let mut ckpt_shapes: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for entry in raw_keys {
+        let key = entry[0].as_str().unwrap().to_owned();
+        let shape: Vec<u64> = entry[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        ckpt_shapes.insert(key, shape);
+    }
+
+    // 1. Distil manifest: 5,158 loaded keys + 11 unused vision_model.head.* = 5,169 exact keys!
+    let distil_model = HunyuanImage3Model::distil();
+    assert_eq!(distil_model.family(), ModelFamily::HunyuanImage3);
+    assert_eq!(
+        serde_json::to_string(&ModelFamily::HunyuanImage3).unwrap(),
+        "\"hunyuan-image-3\""
+    );
+    let distil_manifest = distil_model.full_manifest();
+    assert_eq!(
+        distil_manifest.weights.len() + SIGLIP2_UNUSED_HEAD_KEYS,
+        HUNYUAN_DISTIL_KEY_COUNT
+    );
+
+    let unused_set: BTreeSet<&str> = UNUSED_VISION_HEAD_KEYS.iter().copied().collect();
+    assert_eq!(unused_set.len(), SIGLIP2_UNUSED_HEAD_KEYS);
+    for &u in &unused_set {
+        assert!(
+            ckpt_shapes.contains_key(u),
+            "unused key {u} must exist in hunyuan-image-3.json"
+        );
+    }
+
+    let mut manifest_map: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for w in &distil_manifest.weights {
+        assert!(
+            manifest_map
+                .insert(w.key.clone(), w.shape.to_u64_vec())
+                .is_none(),
+            "duplicate weight key in manifest: {}",
+            w.key
+        );
+    }
+
+    for (k, exp_shape) in &ckpt_shapes {
+        if unused_set.contains(k.as_str()) {
+            assert!(
+                !manifest_map.contains_key(k),
+                "unused head key {k} should not be loaded"
+            );
+            continue;
+        }
+        let got_shape = manifest_map
+            .get(k)
+            .unwrap_or_else(|| panic!("manifest missing checkpoint key {k}"));
+        assert_eq!(
+            got_shape, exp_shape,
+            "shape mismatch for {k}: manifest={got_shape:?}, ckpt={exp_shape:?}"
+        );
+    }
+    for k in manifest_map.keys() {
+        assert!(
+            ckpt_shapes.contains_key(k),
+            "manifest declared unknown extra key {k}"
+        );
+    }
+
+    // Verify 2,048 individual ExpertBank regions + 7 pinned groups
+    // (`decoder_dense` + 6 stage-scoped `PinnedModule`s: `wte`, `lm_head`, `image_heads`,
+    // `siglip2_vision`, `vae_encoder`, `vae_decoder`).
+    let streamed_groups: Vec<_> = distil_manifest
+        .groups
+        .iter()
+        .filter(|g| g.kind == BlockGroupKind::StreamedBlock)
+        .collect();
+    let pinned_groups: Vec<_> = distil_manifest
+        .groups
+        .iter()
+        .filter(|g| g.kind == BlockGroupKind::PinnedShared)
+        .collect();
+    assert_eq!(streamed_groups.len(), 32 * 64);
+    assert_eq!(pinned_groups.len(), 7);
+
+    // Verify PEFT LoRA target names on `qkv_proj` and `o_proj` across all 32 layers.
+    for l in 0..32 {
+        let qkv_key = format!("model.layers.{l}.self_attn.qkv_proj.weight");
+        let o_key = format!("model.layers.{l}.self_attn.o_proj.weight");
+        let qkv_w = distil_manifest
+            .weights
+            .iter()
+            .find(|w| w.key == qkv_key)
+            .unwrap();
+        let o_w = distil_manifest
+            .weights
+            .iter()
+            .find(|w| w.key == o_key)
+            .unwrap();
+        assert!(qkv_w.quantizable && o_w.quantizable);
+        assert!(
+            qkv_w
+                .lora_target
+                .as_deref()
+                .unwrap()
+                .ends_with(&format!("layers.{l}.self_attn.qkv_proj"))
+        );
+        assert!(
+            o_w.lora_target
+                .as_deref()
+                .unwrap()
+                .ends_with(&format!("layers.{l}.self_attn.o_proj"))
+        );
+    }
+
+    // 2. Base Instruct manifest: 5,150 loaded + 11 unused = 5,161 keys (no guidance_emb / timestep_r_emb).
+    let base_model = HunyuanImage3Model::instruct();
+    let base_manifest = base_model.full_manifest();
+    assert_eq!(
+        base_manifest.weights.len() + SIGLIP2_UNUSED_HEAD_KEYS,
+        HUNYUAN_BASE_KEY_COUNT
+    );
+    assert!(
+        !base_manifest
+            .weights
+            .iter()
+            .any(|w| w.key.starts_with("guidance_emb.") || w.key.starts_with("timestep_r_emb."))
+    );
+
+    // 3. Component detection & config inference from synthetic Component built from family JSON.
+    let make_comp = |distil: bool| -> Component {
+        let tensors: Vec<TfsTensor> = ckpt_shapes
+            .iter()
+            .filter(|(k, _)| {
+                distil || (!k.starts_with("guidance_emb.") && !k.starts_with("timestep_r_emb."))
+            })
+            .map(|(k, shape)| TfsTensor {
+                key: k.clone(),
+                dtype: Dtype::BF16,
+                shape: shape.clone(),
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 0,
+                }),
+            })
+            .collect();
+        Component {
+            name: "model".into(),
+            class: ClassRef::new("hunyuan", "0.1.0", "HunyuanImage3ForCausalMM"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        }
+    };
+
+    let c_distil = make_comp(true);
+    assert!(looks_like_hunyuan_image_3_component(&c_distil));
+    let inferred_d = HunyuanImage3Config::from_component(&c_distil).unwrap();
+    assert!(inferred_d.cfg_distilled && inferred_d.use_meanflow);
+    assert_eq!(inferred_d.num_hidden_layers, 32);
+    assert_eq!(inferred_d.num_experts, 64);
+    assert_eq!(inferred_d.num_attention_heads, 32);
+    assert_eq!(inferred_d.num_key_value_heads, 8);
+    assert_eq!(inferred_d.attention_head_dim, 128);
+    assert_eq!(inferred_d.rms_norm_eps, 1e-5);
+
+    let c_base = make_comp(false);
+    let inferred_b = HunyuanImage3Config::from_component(&c_base).unwrap();
+    assert!(!inferred_b.cfg_distilled && !inferred_b.use_meanflow);
+}
+
+#[test]
+fn resolution_group_has_37_canonical_ratios_from_1_4_to_4_1() {
+    let rg = ResolutionGroup::hunyuan_1024();
+    assert_eq!(rg.len(), 37);
+    assert!((rg.tallest_w_over_h() - 0.25).abs() < 1e-9);
+    assert!((rg.widest_w_over_h() - 4.0).abs() < 1e-9);
+    assert_eq!(rg.get_target_size(1024, 1024), (1024, 1024));
+    assert_eq!(rg.get_target_size(16, 9), (1280, 720));
+    assert_eq!(rg.get_target_size(9, 16), (720, 1280));
+    assert_eq!(rg.get_target_size(4, 3), (1024, 768));
+    assert_eq!(rg.get_target_size(3, 4), (768, 1024));
+    assert_eq!(rg.get_target_size(10, 1), (2048, 512));
+    assert_eq!(rg.get_target_size(1, 10), (512, 2048));
+}
+
+#[test]
+fn kv_group_interleaved_qkv_and_2d_rope_strictly_before_qk_rmsnorm() {
+    let engine = Engine::cpu(SmArch::Sm89);
+    let mut cfg = HunyuanImage3Config::tiny(true);
+    cfg.hidden_size = 16;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.attention_head_dim = 4;
+    cfg.moe_intermediate_size = 8;
+    cfg.num_experts = 2;
+    cfg.moe_topk = 1;
+
+    // Construct non-uniform query_layernorm & key_layernorm weights so RoPE-before-Norm != Norm-before-RoPE!
+    let mut host_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let f32_as_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            let bits = (v.to_bits() >> 16) as u16;
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        out
+    };
+    let q_norm_w = [1.0f32, 4.0, 0.25, 2.5];
+    let k_norm_w = [3.0f32, 0.5, 2.0, 0.125];
+    host_map.insert(
+        "layer.self_attn.query_layernorm.weight".into(),
+        f32_as_bf16_bytes(&q_norm_w),
+    );
+    host_map.insert(
+        "layer.self_attn.key_layernorm.weight".into(),
+        f32_as_bf16_bytes(&k_norm_w),
+    );
+
+    let loader = WeightLoader::from_host_bytes_map_on_engine(engine.clone(), host_map, 99);
+    let layer = loader
+        .pinned_group("l0", |g| HunyuanDecoderLayerDense::load(&g.pp("layer"), &cfg, 0))
+        .unwrap();
+
+    let ctx = StepCtx::with_engine(engine, 256 * 1024).unwrap();
+    let seq_len = 6usize; // 2 text + 2x2 image
+    let x_vals: Vec<f32> = (0..seq_len * 16)
+        .map(|i| ((i as f32) * 0.17).sin())
+        .collect();
+    let x = ctx.from_host_f32_as_bf16(&x_vals, [1, seq_len, 16]).unwrap();
+
+    let image_slices = vec![RopeImageSlice {
+        range: 2..6,
+        grid_hw: (2, 2),
+    }];
+    let pos = build_2d_rope_positions(seq_len, &image_slices);
+    // L = 2, h = 2, w = 2 -> beta_y = 2 + (4-2)/2 = 3, beta_x = 3 -> grid (3,3),(3,4),(4,3),(4,4)
+    assert_eq!(pos, vec![(0, 0), (1, 1), (3, 3), (3, 4), (4, 3), (4, 4)]);
+
+    let rope = build_2d_rope_table(&ctx, seq_len, 4, 10_000.0, &image_slices).unwrap();
+    let (q_got, _k_got, _v_got) = layer.project_qkv_rope_norm(&ctx, &x, &rope).unwrap();
+
+    // Compare against the WRONG order (RMSNorm before RoPE): must differ substantially!
+    let qkv = layer.qkv_proj.forward(&ctx, &x).unwrap();
+    let qkv_5d = qkv.view([1, seq_len, 2, 4, 4]).unwrap();
+    let parts = qkv_5d.split(&[2, 1, 1], 3).unwrap();
+    let mut q_wrong = parts[0].contiguous(&ctx).unwrap().view([1, seq_len, 4, 4]).unwrap();
+    let mut k_wrong = parts[1].contiguous(&ctx).unwrap().view([1, seq_len, 2, 4]).unwrap();
+    rope.apply_qk_in_place(
+        &ctx,
+        &mut q_wrong,
+        &mut k_wrong,
+        Some(&layer.query_layernorm),
+        Some(&layer.key_layernorm),
+    )
+    .unwrap();
+
+    let qg = ctx.to_host_f32(&q_got).unwrap();
+    let qw = ctx.to_host_f32(&q_wrong).unwrap();
+    let max_order_diff = qg
+        .iter()
+        .zip(qw.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_order_diff > 0.05,
+        "RoPE-before-RMSNorm must differ from fused RMSNorm-before-RoPE, got diff={max_order_diff}"
+    );
+
+    // Verify exact match against manual split-half RoPE followed by RMSNorm(eps=1e-5).
+    let q_raw = ctx
+        .to_host_f32(&parts[0].contiguous(&ctx).unwrap().view([1, seq_len, 4, 4]).unwrap())
+        .unwrap();
+    let cos_host = ctx.to_host_f32(rope.cos()).unwrap();
+    let sin_host = ctx.to_host_f32(rope.sin()).unwrap();
+    let mut max_ref_diff = 0.0f32;
+    for s in 0..seq_len {
+        let c0 = cos_host[s * 2];
+        let c1 = cos_host[s * 2 + 1];
+        let s0 = sin_host[s * 2];
+        let s1 = sin_host[s * 2 + 1];
+        for h in 0..4 {
+            let base = (s * 4 + h) * 4;
+            let r0 = q_raw[base] * c0 - q_raw[base + 2] * s0;
+            let r1 = q_raw[base + 1] * c1 - q_raw[base + 3] * s1;
+            let r2 = q_raw[base + 2] * c0 + q_raw[base] * s0;
+            let r3 = q_raw[base + 3] * c1 + q_raw[base + 1] * s1;
+            let mean_sq = (r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3) * 0.25;
+            let inv_rms = 1.0 / (mean_sq + 1e-5).sqrt();
+            let expected = [
+                r0 * inv_rms * q_norm_w[0],
+                r1 * inv_rms * q_norm_w[1],
+                r2 * inv_rms * q_norm_w[2],
+                r3 * inv_rms * q_norm_w[3],
+            ];
+            for d in 0..4 {
+                max_ref_diff = max_ref_diff.max((qg[base + d] - expected[d]).abs());
+            }
+        }
+    }
+    assert!(
+        max_ref_diff < 0.05,
+        "KV-group split + 2D RoPE + RMSNorm mismatch vs reference: {max_ref_diff}"
+    );
+}
+
+#[test]
+fn hybrid_segment_attention_matches_explicit_4d_mask_reference() {
+    let engine = Engine::cpu(SmArch::Sm89);
+    let ctx = StepCtx::with_engine(engine, 256 * 1024).unwrap();
+    let seq = 10usize;
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let d = 8usize;
+
+    // Text [0..3] causal, cond image [3..6] bidirectional, text [6..7] causal, gen image [7..10] bidirectional.
+    let segs = build_attn_segments(seq, &[3..6, 7..10]);
+    assert_eq!(
+        segs,
+        vec![
+            AttnSegment { start: 0, end: 3, bidirectional: false },
+            AttnSegment { start: 3, end: 6, bidirectional: true },
+            AttnSegment { start: 6, end: 7, bidirectional: false },
+            AttnSegment { start: 7, end: 10, bidirectional: true },
+        ]
+    );
+
+    let mut rng = SeededRng::new(123);
+    let q_vals = rng.randn_f32(seq * heads * d);
+    let k_vals = rng.randn_f32(seq * kv_heads * d);
+    let v_vals = rng.randn_f32(seq * kv_heads * d);
+
+    let q = ctx.from_host_f32(&q_vals, [1, seq, heads, d]).unwrap();
+    let k = ctx.from_host_f32(&k_vals, [1, seq, kv_heads, d]).unwrap();
+    let v = ctx.from_host_f32(&v_vals, [1, seq, kv_heads, d]).unwrap();
+
+    let attn = Attention::gqa(heads, kv_heads, d).unwrap();
+    let got_t = run_segmented_attention(&ctx, &attn, 0, &q, &k, &v, 0, &segs).unwrap();
+    let got = ctx.to_host_f32(&got_t).unwrap();
+
+    // Brute-force explicit 4D mask reference.
+    let mut mask = vec![vec![false; seq]; seq];
+    for i in 0..seq {
+        for j in 0..=i {
+            mask[i][j] = true;
+        }
+    }
+    for sl in [3..6, 7..10] {
+        for i in sl.clone() {
+            for j in sl.clone() {
+                mask[i][j] = true;
+            }
+        }
+    }
+
+    let scale = 1.0 / (d as f32).sqrt();
+    let mut max_diff = 0.0f32;
+    for qi in 0..seq {
+        for h in 0..heads {
+            let kvh = h / (heads / kv_heads);
+            let mut logits = vec![f32::NEG_INFINITY; seq];
+            let mut max_l = f32::NEG_INFINITY;
+            for ki in 0..seq {
+                if !mask[qi][ki] {
+                    continue;
+                }
+                let mut dot = 0.0f32;
+                for c in 0..d {
+                    dot += q_vals[(qi * heads + h) * d + c] * k_vals[(ki * kv_heads + kvh) * d + c];
+                }
+                logits[ki] = dot * scale;
+                max_l = max_l.max(logits[ki]);
+            }
+            let mut probs = vec![0.0f32; seq];
+            let mut sum_p = 0.0f32;
+            for ki in 0..seq {
+                if mask[qi][ki] {
+                    probs[ki] = (logits[ki] - max_l).exp();
+                    sum_p += probs[ki];
+                }
+            }
+            for c in 0..d {
+                let mut acc = 0.0f32;
+                for ki in 0..seq {
+                    if mask[qi][ki] {
+                        acc += (probs[ki] / sum_p) * v_vals[(ki * kv_heads + kvh) * d + c];
+                    }
+                }
+                let g = got[(qi * heads + h) * d + c];
+                max_diff = max_diff.max((g - acc).abs());
+            }
+        }
+    }
+    assert!(
+        max_diff < 1e-5,
+        "hybrid segment attention vs 4D mask max_diff={max_diff}"
+    );
+}
+
+#[test]
+fn siglip2_antialiased_pos_embed_and_vision_tower_forward() {
+    // 1. Identity resize preserves values exactly.
+    let src: Vec<f32> = (0..3 * 4 * 4).map(|i| i as f32).collect();
+    let id = resize_chw_bilinear_antialias(&src, 3, 4, 4, 4, 4);
+    assert_eq!(id, src);
+
+    // 2. Constant field stays constant under both downsample and upsample.
+    let const_in = vec![2.75f32; 2 * 16 * 16];
+    let down = resize_chw_bilinear_antialias(&const_in, 2, 16, 16, 6, 10);
+    assert!(down.iter().all(|&v| (v - 2.75).abs() < 1e-5));
+    let up = resize_chw_bilinear_antialias(&const_in, 2, 16, 16, 20, 12);
+    assert!(up.iter().all(|&v| (v - 2.75).abs() < 1e-5));
+
+    // 3. Pos embed tail padding copies token 0.
+    let pos_in: Vec<f32> = (0..16 * 8).map(|i| (i as f32) * 0.1).collect();
+    let pos_out = resize_siglip2_pos_embed(&pos_in, 4, 4, 8, 2, 3, 10).unwrap();
+    assert_eq!(pos_out.len(), 10 * 8);
+    for pad_idx in 6..10 {
+        assert_eq!(&pos_out[pad_idx * 8..(pad_idx + 1) * 8], &pos_out[0..8]);
+    }
+
+    // 4. NaFlex patch grid respects max_num_patches.
+    let (hp, wp) = na_flex_patch_grid(480, 640, 16, 256);
+    assert!(hp * wp <= 256 && hp >= 1 && wp >= 1 && wp >= hp);
+
+    // 4b. Regression test: SigLIP2 patch flattening MUST be `[P, P, C]` (`[dy, dx, c]`)
+    // matching HF `Siglip2ImageProcessorFast::convert_image_to_patches`, NOT `[C, P, P]`.
+    {
+        let p_cfg = crate::config::Siglip2Config {
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_channels: 3,
+            patch_size: 2,
+            num_patches: 4,
+            max_num_patches: 4,
+            layer_norm_eps: 1e-6,
+        };
+        // Exact 4x4 RGB image (no resize since 2x2 patches of size 2 == 4x4), distinct per (y,x,c).
+        let mut rgb_4x4 = vec![0u8; 4 * 4 * 3];
+        for y in 0..4 {
+            for x in 0..4 {
+                let idx = (y * 4 + x) * 3;
+                rgb_4x4[idx] = (10 + y * 40 + x * 8) as u8; // R
+                rgb_4x4[idx + 1] = (100 + y * 20 + x * 4) as u8; // G
+                rgb_4x4[idx + 2] = (200 + y * 10 + x * 2) as u8; // B
+            }
+        }
+        let prep = preprocess_siglip2_image(&rgb_4x4, 4, 4, &p_cfg).unwrap();
+        assert_eq!((prep.token_height, prep.token_width), (2, 2));
+        // Inspect patch (py=0, px=1) covering y in 0..2, x in 2..4:
+        // `[dy, dx, c]` -> k = (dy * 2 + dx) * 3 + c.
+        let patch_dim = 2 * 2 * 3;
+        let patch_01 = &prep.pixel_values[patch_dim..2 * patch_dim];
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let src_idx = (dy * 4 + (2 + dx)) * 3;
+                for c in 0..3 {
+                    let expected = (f32::from(rgb_4x4[src_idx + c]) / 255.0 - 0.5) / 0.5;
+                    let got = patch_01[(dy * 2 + dx) * 3 + c];
+                    assert!(
+                        (got - expected).abs() < 1e-6,
+                        "SigLIP2 patch[dy={dy},dx={dx},c={c}] mismatch: got={got}, expected={expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Full Siglip2VisionTower forward on tiny config.
+    let cfg = HunyuanImage3Config::tiny(true);
+    let engine = Engine::cpu(SmArch::Sm89);
+    let wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 11);
+    let tower = Siglip2VisionTower::load(&wl, &cfg.vit, &cfg.vit_aligner).unwrap();
+    let ctx = StepCtx::with_engine(engine, 2 * 1024 * 1024).unwrap();
+    let rgb = vec![128u8; 64 * 48 * 3];
+    let (emb, prep) = tower.encode_rgb(&ctx, &rgb, 64, 48).unwrap();
+    assert_eq!(emb.shape(), &[1, cfg.vit.max_num_patches, cfg.vit_aligner.n_embed]);
+    assert!(prep.valid_len() <= cfg.vit.max_num_patches);
+    assert!(ctx.to_host_f32(&emb).unwrap().iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn autoencoder_kl_conv3d_encoder_and_decoder_shapes_and_finite_outputs() {
+    let cfg = HunyuanImage3Config::tiny(true);
+    let engine = Engine::cpu(SmArch::Sm89);
+    let wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 17);
+    let encoder = HunyuanVaeEncoder::load(&wl, &cfg.vae).unwrap();
+    let decoder = HunyuanVaeDecoder::load(&wl, &cfg.vae).unwrap();
+
+    let ctx = StepCtx::with_engine(engine, 16 * 1024 * 1024).unwrap();
+    let img_vals = vec![0.1f32; 3 * 32 * 32];
+    let img = ctx.from_host_f32_as_bf16(&img_vals, [1, 3, 32, 32]).unwrap();
+    let latents = encoder.encode(&ctx, &img, None).unwrap();
+    assert_eq!(latents.shape(), &[1, cfg.vae.latent_channels, 2, 2]);
+    assert!(ctx.to_host_f32(&latents).unwrap().iter().all(|v| v.is_finite()));
+
+    let recon = decoder.decode(&ctx, &latents).unwrap();
+    assert_eq!(recon.shape(), &[1, 3, 32, 32]);
+    assert!(ctx.to_host_f32(&recon).unwrap().iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn think_logits_processors_mentions_recaption_and_scheduler() {
+    // 1. Picture mentions <Name> -> 图1..图3.
+    let rendered = render_picture_mentions(
+        "Put <Cat> next to <Dog> while <Cat> smiles",
+        &["Cat".into(), "Dog".into()],
+    );
+    assert_eq!(rendered, "Put 图1 next to 图2 while 图1 smiles");
+
+    // 2. Recaption extraction.
+    assert_eq!(
+        extract_recaption(Some("<think>plan</think><recaption>  A crisp photo  </recaption>"), "orig"),
+        "A crisp photo"
+    );
+    assert_eq!(extract_recaption(Some("<think>no close"), "orig"), "orig");
+    assert_eq!(extract_recaption(None, "orig"), "orig");
+
+    // 3. StageTransitionProcessor forces multi-token transitions cleanly once.
+    let mut stage = StageTransitionProcessor::new(vec![(10, vec![20, 21, 22])]);
+    let mut scores = vec![0.5f32; 30];
+    stage.apply(10, &mut scores);
+    assert_eq!(scores[20], 0.0);
+    assert!(scores[0].is_infinite() && scores[0].is_sign_negative());
+
+    scores.fill(0.5);
+    stage.apply(20, &mut scores);
+    assert_eq!(scores[21], 0.0);
+
+    scores.fill(0.5);
+    stage.apply(21, &mut scores);
+    assert_eq!(scores[22], 0.0);
+
+    scores.fill(0.5);
+    stage.apply(22, &mut scores);
+    assert_eq!(scores[0], 0.5);
+
+    // 4. ConditionalSliceVocabProcessor picks greedy argmax within allowed ratio tokens.
+    let slicer = ConditionalSliceVocabProcessor::new(vec![5], vec![12, 13, 14], true);
+    let mut s = vec![10.0f32; 20];
+    s[12] = 1.0;
+    s[13] = 4.5;
+    s[14] = 2.0;
+    slicer.apply(5, &mut s);
+    assert_eq!(s[13], 0.0);
+    assert!(s[0].is_infinite() && s[12].is_infinite() && s[14].is_infinite());
+
+    // 5. Seeded sampling is deterministic.
+    let mut sc1 = vec![0.1, 0.2, 1.5, 0.9, -0.5];
+    let mut sc2 = sc1.clone();
+    let t1 = sample_next_token(&mut sc1, 0.6, 3, 0.95, &mut SeededRng::new(42));
+    let t2 = sample_next_token(&mut sc2, 0.6, 3, 0.95, &mut SeededRng::new(42));
+    assert_eq!(t1, t2);
+
+    // 6. FlowMatchDiscreteScheduler(shift=3.0, steps=8) endpoints and MeanFlow r.
+    let sched = FlowMatchDiscreteScheduler::new(8, 3.0);
+    assert_eq!(sched.steps(), 8);
+    assert!((sched.sigmas[0] - 1.0).abs() < 1e-6);
+    assert!(sched.sigmas[8].abs() < 1e-6);
+    assert!((sched.timestep(0) - 1000.0).abs() < 1e-4);
+    assert!(sched.timestep_r(7).abs() < 1e-6);
+    assert!(sched.dt(0) < 0.0);
+}
+
+#[test]
+fn tiny_end_to_end_distil_and_base_pipelines_with_think_pick_size_and_refs() {
+    for distilled in [true, false] {
+        let cfg = HunyuanImage3Config::tiny(distilled);
+        let engine = Engine::cpu(SmArch::Sm89);
+        let wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, if distilled { 5 } else { 9 });
+        let rg = cfg.resolution_group();
+        let tokenizer = build_tiny_hunyuan_tokenizer(rg.len());
+
+        let pipeline = HunyuanImage3Pipeline::load(&wl, &cfg)
+            .unwrap()
+            .with_tokenizer(tokenizer)
+            .unwrap()
+            .with_engine(engine.clone());
+
+        let ctx = StepCtx::with_engine(engine, 32 * 1024 * 1024).unwrap();
+        let pic = HunyuanPictureInput {
+            name: "Cat".into(),
+            width: 32,
+            height: 32,
+            rgb: vec![120u8; 32 * 32 * 3],
+        };
+
+        let mut token_callbacks = 0usize;
+        let mut step_callbacks = 0usize;
+        let opts = HunyuanGenerateOptions {
+            prompt: "A red fox with <Cat> in snow".into(),
+            pictures: vec![pic],
+            // Explicit small size (32x32 -> 2x2 latents) so CPU end-to-end runs in milliseconds!
+            target_size: None,
+            steps: 2,
+            guidance: 2.5,
+            seed: 7,
+            prompt_upsampling: true,
+            max_new_tokens: 4,
+        };
+        let out = pipeline
+            .generate_image(
+                &ctx,
+                &opts,
+                |_| token_callbacks += 1,
+                |_, _| step_callbacks += 1,
+            )
+            .expect("end-to-end generate_image must succeed");
+
+        assert!(token_callbacks >= 1);
+        assert_eq!(step_callbacks, 2);
+        assert!(out.cot.is_some());
+        assert_eq!(out.rgb.len(), out.width * out.height * 3);
+        assert!(out.width > 0 && out.height > 0);
+        assert!(out.think_routing.total_expert_invocations > 0);
+        assert!(out.denoise_routing.total_expert_invocations > 0);
+        assert!(pipeline.transformer.experts.total_runs() > 0);
+    }
+}
+
+#[test]
+fn rope_table_split_half_smoke() {
+    let engine = Engine::cpu(SmArch::Sm89);
+    let ctx = StepCtx::with_engine(engine, 64 * 1024).unwrap();
+    let t = build_2d_rope_table(&ctx, 4, 8, 10_000.0, &[]).unwrap();
+    assert_eq!(t.layout(), RopeLayout::SplitHalf);
+    assert_eq!(t.seq_len(), 4);
+    assert_eq!(t.rotary_dim(), 8);
+    let _ = std::mem::size_of::<RopeTable>();
+}
