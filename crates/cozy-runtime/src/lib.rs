@@ -29,6 +29,7 @@ pub mod minimax_h3_image_app;
 pub mod moss_image_app;
 pub mod orbit_app;
 pub mod p_h3_image_app;
+pub mod quantize;
 pub mod qwen_image_2_app;
 pub mod relayvsr_app;
 pub mod sdxl_app;

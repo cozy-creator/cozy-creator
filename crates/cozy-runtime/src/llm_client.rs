@@ -530,12 +530,28 @@ impl LlmHiddenStateQuery {
         )
     }
 
+    /// Format a user prompt with Diffusers' exact Qwen3 chat template for FLUX.2 `[klein]`
+    /// (`Flux2KleinPipeline._get_qwen3_prompt_embeds`, `add_generation_prompt=True`,
+    /// `enable_thinking=False`):
+    /// `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`
+    /// (leaving already-templated prompts containing `<|im_start|>` untouched).
+    pub fn format_flux2_klein_prompt(prompt: &str) -> String {
+        if prompt.contains("<|im_start|>") {
+            return prompt.to_owned();
+        }
+        format!(
+            "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        )
+    }
+
     /// Build a FLUX.2 (`[dev]` Mistral-Small-3.2 or `[klein]` Qwen3) hidden-state request.
     pub fn flux2(prompt: impl Into<String>, profile: Flux2EncoderProfile) -> Self {
         let raw_prompt = prompt.into();
         let formatted_prompt = match profile {
             Flux2EncoderProfile::Dev => Self::format_flux2_dev_prompt(&raw_prompt),
-            Flux2EncoderProfile::Klein4B | Flux2EncoderProfile::Klein9B => raw_prompt,
+            Flux2EncoderProfile::Klein4B | Flux2EncoderProfile::Klein9B => {
+                Self::format_flux2_klein_prompt(&raw_prompt)
+            }
         };
         Self {
             prompt: formatted_prompt,
@@ -4905,11 +4921,15 @@ pub(crate) mod tests {
         let already = LlmHiddenStateQuery::flux2(dev.prompt.clone(), Flux2EncoderProfile::Dev);
         assert_eq!(already.prompt, dev.prompt);
 
-        // Klein profiles do not receive Mistral's SYSTEM_MESSAGE wrapper.
+        // Klein profiles receive Diffusers' Qwen3 non-thinking chat template (and never Mistral's
+        // SYSTEM_MESSAGE wrapper), leaving pre-templated prompts untouched.
+        let expected_klein = "<|im_start|>user\npaper lantern<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
         let k9 = LlmHiddenStateQuery::flux2("paper lantern", Flux2EncoderProfile::Klein9B);
-        assert_eq!(k9.prompt, "paper lantern");
+        assert_eq!(k9.prompt, expected_klein);
         let k4 = LlmHiddenStateQuery::flux2("paper lantern", Flux2EncoderProfile::Klein4B);
-        assert_eq!(k4.prompt, "paper lantern");
+        assert_eq!(k4.prompt, expected_klein);
+        let k9_already = LlmHiddenStateQuery::flux2(k9.prompt.clone(), Flux2EncoderProfile::Klein9B);
+        assert_eq!(k9_already.prompt, expected_klein);
     }
 
     #[test]

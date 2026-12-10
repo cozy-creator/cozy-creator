@@ -63,8 +63,11 @@ impl BuiltinPackage {
         shown(self.package)
     }
 
-    /// Human-readable package title (`FLUX.2`, `MiniMax H3`, `Qwen Image 2.1`).
+    /// Human-readable package title (`FLUX.2 Klein`, `MiniMax H3`, `Qwen Image 2.1`).
     pub fn title(&self) -> String {
+        if self.package == "_/flux-2" {
+            return "FLUX.2 Klein".to_owned();
+        }
         tool::title(&self.shown(), self.summary)
     }
 
@@ -84,7 +87,12 @@ impl BuiltinPackage {
     /// All canvas tools (`@app.tool` entrypoints producing media or text) declared by this package.
     pub fn tools(&self) -> Vec<Tool> {
         let interface = self.interface();
-        tool::tools_of(self.package, self.release, &interface, self.summary)
+        let mut tools = tool::tools_of(self.package, self.release, &interface, self.summary);
+        let title = self.title();
+        for t in &mut tools {
+            t.package_title = title.clone();
+        }
+        tools
     }
 }
 
@@ -122,10 +130,10 @@ pub const BUILTINS: &[BuiltinPackage] = &[
     },
     BuiltinPackage {
         package: "_/flux-2",
-        aliases: &["_/flux2"],
+        aliases: &["_/flux2", "_/flux-2-klein", "_/flux.2-klein"],
         release: "0.13.2",
         application: "flux_2:app",
-        summary: "Cozy text-to-image and reference editing with FLUX.2 [dev], its Turbo LoRA, and FLUX.2 [klein] 9B and 4B",
+        summary: "Cozy text-to-image and reference editing with FLUX.2 Klein (9B default, 4B selectable)",
         runtime: BuiltinRuntime::Strassen,
         model_family: Some("flux2"),
         interface_json: include_str!("../builtins/flux-2.json"),
