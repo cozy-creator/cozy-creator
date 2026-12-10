@@ -15,16 +15,14 @@ fn usage(code: &str, message: impl Into<String>) -> Error {
     Error::new(Kind::Usage, code, message)
 }
 
-pub(crate) async fn publish(ctx: &Context, args: Publish, noun: &str) -> Result<ExitCode, Error> {
+pub(super) async fn publish_release(ctx: &Context, args: Publish) -> Result<ModelReleased, Error> {
     let model_id = ModelId::hub(&args.model)?;
     let ask = ModelReleaseAsk { hub: Some(ctx.hub().to_string()), version: args.version, checkpoints: args.checkpoints };
     let at = path(&["v1", "models", &model_id.org, &model_id.name, "releases"]);
-    let view: ModelReleased = ctx.calcifer().await?.post(&at, &ask, None).await?;
-    view.warnings.iter().for_each(|warning| output::warn(warning));
-    if ctx.json {
-        output::json(&view);
-        return Ok(ExitCode::SUCCESS);
-    }
+    ctx.calcifer().await?.post(&at, &ask, None).await
+}
+
+pub(super) fn print_published(ctx: &Context, view: &ModelReleased, noun: &str) {
     Record::new().field("model", &view.model).field("release", &view.version).print(ctx);
     let mut table = Table::new(ctx, ["lane", "checkpoint"]);
     for (lane, checkpoint) in &view.lanes {
@@ -32,6 +30,16 @@ pub(crate) async fn publish(ctx: &Context, args: Publish, noun: &str) -> Result<
     }
     table.print();
     output::next(ctx, &[&format!("cozy {noun} ls {}", view.model)]);
+}
+
+pub(crate) async fn publish(ctx: &Context, args: Publish, noun: &str) -> Result<ExitCode, Error> {
+    let view = publish_release(ctx, args).await?;
+    view.warnings.iter().for_each(|warning| output::warn(warning));
+    if ctx.json {
+        output::json(&view);
+        return Ok(ExitCode::SUCCESS);
+    }
+    print_published(ctx, &view, noun);
     Ok(ExitCode::SUCCESS)
 }
 

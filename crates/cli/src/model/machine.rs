@@ -15,7 +15,7 @@ use crate::output::{self, Record, Table};
 
 /// What the machine made (Engine's `result.models[0]`), after `follow`'s record; `--json`
 /// carries it in the run's result.
-fn made(ctx: &Context, run: &Run) {
+fn made(ctx: &Context, run: &Run, show_next: bool) {
     let Some(model) = run.result.as_ref().map(|r| &r["models"][0]).filter(|m| m.is_object()) else {
         return;
     };
@@ -60,7 +60,7 @@ fn made(ctx: &Context, run: &Run) {
         record = record.field("checkpoint", format!("{destination}@{checkpoint}"));
     }
     record.print(ctx);
-    if let (Some(destination), Some(checkpoint)) = (destination, checkpoint) {
+    if show_next && let (Some(destination), Some(checkpoint)) = (destination, checkpoint) {
         output::next(ctx, &[&format!("cozy model publish {destination} <version> {checkpoint}")]);
     }
 }
@@ -75,7 +75,7 @@ pub(super) async fn download_to(ctx: &Context, mut ask: ModelDownload, on: Optio
     crate::send::held(ctx, &mut ask.model, &mut ask.name, false).await?;
     let run = crate::run::job(ctx, job::MODEL_DOWNLOAD, &ask, on, None, None).await?;
     let run = crate::run::carry_out(ctx, run).await?;
-    made(ctx, &run);
+    made(ctx, &run, true);
     Ok(crate::run::exit_code(&run))
 }
 
@@ -107,8 +107,73 @@ fn print_removed(ctx: &Context, removed: &api::calcifer::RemovedModel, on: &str)
     }
 }
 
-pub(crate) async fn upload(ctx: &Context, args: Upload) -> Result<ExitCode, Error> {
+fn recorded_event(made: &RecordedCheckpoint) -> output::TypedEvent<&RecordedCheckpoint> {
+    output::TypedEvent { kind: "model.recorded", payload: made }
+}
+
+fn published_event(view: &api::calcifer::hub::ModelReleased) -> output::TypedEvent<&api::calcifer::hub::ModelReleased> {
+    output::TypedEvent { kind: "model.published", payload: view }
+}
+
+fn edited_event(view: &api::calcifer::hub::ModelEdited) -> output::TypedEvent<&api::calcifer::hub::ModelEdited> {
+    output::TypedEvent { kind: "model.edited", payload: view }
+}
+
+fn recovery_publish_cmd(noun: &str, model: &str, version: Option<&str>, checkpoints: &[String]) -> String {
+    format!("cozy {noun} publish {model} {} {}", version.unwrap_or("<version>"), checkpoints.join(" "))
+}
+
+fn validate_upload_followups(args: &Upload) -> Result<bool, Error> {
+    let has_followups = !args.quantize.is_empty() || args.publish.is_some() || args.family.is_some() || !args.tag.is_empty();
+    if !has_followups {
+        return Ok(false);
+    }
+    api::model_ref::ModelId::hub(&args.destination)?;
+    if let Some(version) = &args.publish {
+        api::model_ref::label("--publish", version)?;
+    }
+    if !args.quantize.is_empty() {
+        if args.package.is_none() {
+            return Err(Error::new(
+                api::error::Kind::Usage,
+                "model_quantize_package_required",
+                "--quantize requires --package <PACKAGE>",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for lane in &args.quantize {
+            if lane == &args.lane {
+                return Err(Error::new(
+                    api::error::Kind::Usage,
+                    "model_quantize_lane_conflict",
+                    format!("--quantize {lane} matches upload --lane {}", args.lane),
+                ));
+            }
+            if !seen.insert(lane.as_str()) {
+                return Err(Error::new(
+                    api::error::Kind::Usage,
+                    "model_quantize_lane_duplicate",
+                    format!("--quantize {lane} was specified more than once"),
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn published_checkpoint(run: &Run) -> Option<(String, String)> {
+    let published = &run.result.as_ref()?["models"][0]["published"];
+    Some((published["destination"].as_str()?.to_owned(), published["commit"].as_str()?.to_owned()))
+}
+
+pub(crate) async fn upload(ctx: &Context, args: Upload, noun: &str) -> Result<ExitCode, Error> {
+    let has_followups = validate_upload_followups(&args)?;
     let on = args.placement.on()?;
+    // Validate and prepare --package before uploading weights so typos or missing paths fail immediately.
+    let prepared_package = match (&args.quantize.is_empty(), args.package.as_deref()) {
+        (false, Some(package)) => Some(super::quantize::PreparedPackage::prepare(ctx, package).await?),
+        _ => None,
+    };
     let from_run = args.source.starts_with("run:");
     // A file here named with a `:` is that file.
     let (source, components) = match std::path::Path::new(&args.source).exists() {
@@ -151,22 +216,116 @@ pub(crate) async fn upload(ctx: &Context, args: Upload) -> Result<ExitCode, Erro
             ask.source = format!("run:{}{}", crate::run::handle(&found), output.map(|o| format!("#{o}")).unwrap_or_default());
         }
     }
-    let run = crate::run::job(ctx, job::MODEL_UPLOAD, &ask, on, None, None).await?;
+    let show_next = args.publish.is_none();
+    let run = crate::run::job(ctx, job::MODEL_UPLOAD, &ask, on.clone(), None, None).await?;
     // A Hub checkpoint is recorded there by Calcifer: no machine ran.
-    if run.kind == RunKind::Here {
-        recorded(ctx, &crate::run::done(ctx, run).await?);
-        return Ok(ExitCode::SUCCESS);
+    let (uploaded_model, uploaded_checkpoint, mut quant_on) = if run.kind == RunKind::Here {
+        let done = crate::run::done::<RecordedCheckpoint>(ctx, run).await?;
+        recorded(ctx, &done, show_next, has_followups);
+        if !has_followups {
+            return Ok(ExitCode::SUCCESS);
+        }
+        (done.model, done.checkpoint, on)
+    } else {
+        let run = crate::run::carry_out(ctx, run).await?;
+        if !from_run {
+            made(ctx, &run, show_next);
+        }
+        if run.status == Status::Completed
+            && let Some(shown) = after(&run).display
+        {
+            display(ctx, &shown);
+        }
+        if !has_followups || run.status != Status::Completed {
+            return Ok(crate::run::exit_code(&run));
+        }
+        let Some((destination, checkpoint)) = published_checkpoint(&run) else {
+            return Err(Error::new(
+                api::error::Kind::Internal,
+                "model_upload_checkpoint_absent",
+                "Upload completed without recording a Hub checkpoint",
+            ));
+        };
+        // Reuse the concrete machine that wrote the blobs to local TensorFS so quantize reads off disk with zero re-download.
+        let quant_on = run
+            .machine
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(|m| api::calcifer::On::from(m.to_owned()))
+            .or(on);
+        (destination, checkpoint, quant_on)
+    };
+
+    let mut checkpoints = vec![uploaded_checkpoint.clone()];
+    if let Some(prepared) = prepared_package.as_ref() {
+        let source_ref = format!("{uploaded_model}@{uploaded_checkpoint}");
+        for lane in &args.quantize {
+            let recovery = || recovery_publish_cmd(noun, &uploaded_model, args.publish.as_deref(), &checkpoints);
+            let (code, written, ran_on) =
+                super::quantize::run_prepared(ctx, &source_ref, lane, prepared, quant_on.clone(), show_next)
+                    .await
+                    .map_err(|err| err.next(recovery()))?;
+            if let Some(machine) = ran_on {
+                // Pin subsequent quantize lanes to the same concrete machine so they reuse its cached blobs instead of renting again.
+                quant_on = Some(api::calcifer::On::from(machine));
+            }
+            if code != ExitCode::SUCCESS {
+                if !ctx.json {
+                    output::next(ctx, &[&recovery()]);
+                }
+                return Ok(code);
+            }
+            let Some(written) = written else {
+                return Err(Error::new(
+                    api::error::Kind::Internal,
+                    "model_quantize_checkpoint_absent",
+                    format!("Quantize for lane {lane} completed without recording a checkpoint"),
+                )
+                .next(recovery()));
+            };
+            checkpoints.push(written.revision);
+        }
     }
-    let run = crate::run::carry_out(ctx, run).await?;
-    if !from_run {
-        made(ctx, &run);
+
+    if let Some(version) = args.publish {
+        let recovery = recovery_publish_cmd(noun, &uploaded_model, Some(&version), &checkpoints);
+        let view = super::releases::publish_release(
+            ctx,
+            super::Publish { model: uploaded_model.clone(), version, checkpoints },
+        )
+        .await
+        .map_err(|err| err.next(recovery))?;
+        view.warnings.iter().for_each(|warning| output::warn(warning));
+        if ctx.json {
+            output::ndjson(&published_event(&view));
+        } else {
+            super::releases::print_published(ctx, &view, noun);
+        }
     }
-    if run.status == Status::Completed
-        && let Some(shown) = after(&run).display
-    {
-        display(ctx, &shown);
+
+    if args.family.is_some() || !args.tag.is_empty() {
+        let edit_recovery = format!("cozy {noun} edit {uploaded_model}");
+        let (model_id, edited) = super::catalog::apply_edit(
+            ctx,
+            super::Edit {
+                model: uploaded_model,
+                family: args.family,
+                tag: args.tag,
+                untag: vec![],
+                triggers: None,
+                strength: None,
+            },
+        )
+        .await
+        .map_err(|err| err.next(edit_recovery))?;
+        if ctx.json {
+            output::ndjson(&edited_event(&edited));
+        } else {
+            super::catalog::print_edited(&model_id, &edited);
+        }
     }
-    Ok(crate::run::exit_code(&run))
+
+    Ok(ExitCode::SUCCESS)
 }
 
 /// What Calcifer did once the run completed.
@@ -196,15 +355,21 @@ fn display(ctx: &Context, shown: &Displayed) {
 }
 
 /// A Hub checkpoint recorded as a checkpoint of another model: no machine pulled it and no byte uploaded.
-fn recorded(ctx: &Context, made: &RecordedCheckpoint) {
+fn recorded(ctx: &Context, made: &RecordedCheckpoint, show_next: bool, stream_typed: bool) {
     made.warnings.iter().for_each(|warning| output::warn(warning));
     if ctx.json {
-        output::json(made);
+        if stream_typed {
+            output::ndjson(&recorded_event(made));
+        } else {
+            output::json(made);
+        }
         return;
     }
     Record::new().field("checkpoint", format!("{}@{}", made.model, made.checkpoint)).field("lane", &made.lane)
         .field("from", &made.from).note("recorded at the Hub: nothing uploaded").print(ctx);
-    output::nexts(ctx, &made.next);
+    if show_next {
+        output::nexts(ctx, &made.next);
+    }
     if let Some(shown) = &made.display {
         display(ctx, shown);
     }
@@ -253,4 +418,134 @@ pub(crate) async fn list(ctx: &Context, on: Option<String>, words: &[String], ro
     }
     table.print();
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upload_args(destination: &str, lane: &str) -> Upload {
+        Upload {
+            source: "hf://org/model".into(),
+            destination: destination.into(),
+            lane: lane.into(),
+            format: None,
+            mirror: None,
+            trained_on: None,
+            triggers: None,
+            strength: None,
+            base: None,
+            add: vec![],
+            publish: None,
+            family: None,
+            tag: vec![],
+            quantize: vec![],
+            package: None,
+            placement: crate::run::Placement::default(),
+        }
+    }
+
+    #[test]
+    fn validate_upload_followups_catches_invalid_combinations() {
+        // Plain 1-step upload has no followups (even for local/ destinations).
+        assert!(!validate_upload_followups(&upload_args("local/test", "bf16")).unwrap());
+
+        // Followups require a Hub model destination.
+        let mut local_pub = upload_args("local/test", "bf16");
+        local_pub.publish = Some("0.1.0".into());
+        assert!(validate_upload_followups(&local_pub).is_err());
+
+        // Duplicate or colliding --quantize lanes are rejected upfront.
+        let mut same_lane = upload_args("org/model", "bf16");
+        same_lane.quantize = vec!["bf16".into()];
+        same_lane.package = Some("_/flux-2".into());
+        assert_eq!(validate_upload_followups(&same_lane).unwrap_err().code, "model_quantize_lane_conflict");
+
+        let mut dup_lane = upload_args("org/model", "bf16");
+        dup_lane.quantize = vec!["int8".into(), "int8".into()];
+        dup_lane.package = Some("_/flux-2".into());
+        assert_eq!(validate_upload_followups(&dup_lane).unwrap_err().code, "model_quantize_lane_duplicate");
+
+        // Invalid --publish version fails upfront before any upload starts.
+        let mut bad_pub = upload_args("org/model", "bf16");
+        bad_pub.publish = Some("bad version!".into());
+        assert_eq!(validate_upload_followups(&bad_pub).unwrap_err().code, "model_label_invalid");
+
+        // Valid multi-lane + publish + family + tags passes upfront validation.
+        let mut ok = upload_args("org/model", "bf16");
+        ok.quantize = vec!["int8".into(), "fp8".into()];
+        ok.package = Some("_/flux-2".into());
+        ok.publish = Some("0.1.0".into());
+        ok.family = Some("flux-2".into());
+        ok.tag = vec!["fast".into()];
+        assert!(validate_upload_followups(&ok).unwrap());
+    }
+
+    #[test]
+    fn validate_package_rejects_missing_local_dir_and_bad_ref_before_upload() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::new(
+            false,
+            false,
+            false,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(root.path()),
+                user_home: root.path().into(),
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        );
+        let missing = super::super::quantize::validate_package(&ctx, "./does-not-exist", root.path()).unwrap_err();
+        assert_eq!(missing.code, "target_not_found");
+
+        let bad_ref = super::super::quantize::validate_package(&ctx, "org/pkg/fn/extra", root.path()).unwrap_err();
+        assert_eq!(bad_ref.code, "package_ref_invalid");
+
+        assert!(super::super::quantize::validate_package(&ctx, "_/flux-2", root.path()).unwrap().is_none());
+        assert!(super::super::quantize::validate_package(&ctx, "_/flux-2@0.13.2", root.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn followup_json_events_are_compact_typed_ndjson_with_type_discriminator() {
+        let rec = RecordedCheckpoint {
+            checkpoint: "sha256:aaa".into(),
+            from: "other/model".into(),
+            lane: "bf16".into(),
+            model: "org/model".into(),
+            display: None,
+            next: vec![],
+            warnings: vec![],
+        };
+        let pub_view = api::calcifer::hub::ModelReleased {
+            model: "org/model".into(),
+            version: "0.1.0".into(),
+            created_at: "2026-12-10T00:00:00Z".into(),
+            lanes: vec![("bf16".into(), "sha256:aaa".into()), ("int8".into(), "sha256:bbb".into())],
+            warnings: vec![],
+        };
+        let edit_view = api::calcifer::hub::ModelEdited::default();
+
+        let lines = [
+            (output::format_ndjson(&recorded_event(&rec)), "model.recorded"),
+            (output::format_ndjson(&published_event(&pub_view)), "model.published"),
+            (output::format_ndjson(&edited_event(&edit_view)), "model.edited"),
+        ];
+        for (line, expected_type) in lines {
+            assert!(!line.contains('\n'), "NDJSON line must be single-line: {line}");
+            let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+            assert_eq!(parsed["type"].as_str(), Some(expected_type));
+        }
+    }
+
+    #[test]
+    fn recovery_publish_command_lists_all_uploaded_checkpoints() {
+        let cmd = recovery_publish_cmd(
+            "model",
+            "black-forest-labs/flux-2-klein-9b",
+            Some("0.1.0"),
+            &["sha256:aaa".into(), "sha256:bbb".into()],
+        );
+        assert_eq!(cmd, "cozy model publish black-forest-labs/flux-2-klein-9b 0.1.0 sha256:aaa sha256:bbb");
+    }
 }

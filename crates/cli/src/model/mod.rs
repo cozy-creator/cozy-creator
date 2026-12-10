@@ -70,7 +70,7 @@ pub(crate) async fn lora_exec(ctx: &Context, args: LoraArgs) -> Result<ExitCode,
             args.upload.trained_on = args.trained_on;
             args.upload.triggers = given(args.trigger);
             args.upload.strength = args.strength;
-            machine::upload(ctx, args.upload).await
+            machine::upload(ctx, args.upload, "lora").await
         }
         LoraVerb::Publish(args) => releases::publish(ctx, args, "lora").await,
         LoraVerb::Unpublish(args) => releases::unpublish(ctx, args, "lora").await,
@@ -91,14 +91,11 @@ enum Verb {
     Install(Download),
     /// Uninstall downloaded copies from a machine.
     Uninstall(Remove),
-    /// Upload weights as a private model checkpoint.
-    #[command(hide = true)]
-    Upload(Upload),
+    /// Upload weights as a private model checkpoint, optionally quantizing, publishing and tagging it.
+    Upload(ModelUpload),
     /// Create a model checkpoint in a package-defined quantization lane.
-    #[command(hide = true)]
     Quantize(Quantize),
     /// Publish checkpoints as a model release.
-    #[command(hide = true)]
     Publish(Publish),
     /// Make a release private while keeping its checkpoints.
     Unpublish(Unpublish),
@@ -265,8 +262,37 @@ pub(crate) struct Upload {
     /// Add a file as a component's asset, COMPONENT/PATH=FILE. Repeat for several.
     #[arg(long = "add", value_name = "COMPONENT/PATH=FILE")]
     add: Vec<String>,
+    /// Publish the uploaded (and any quantized) checkpoints together as this release version (PEP 440).
+    #[arg(long = "publish", value_name = "VERSION")]
+    publish: Option<String>,
+    /// Set the model's discovery family after upload. Use none to clear.
+    #[arg(long)]
+    family: Option<String>,
+    /// Add a tag after upload. Repeat for multiple tags.
+    #[arg(long = "tag", value_name = "TAG")]
+    tag: Vec<String>,
+    #[arg(skip)]
+    quantize: Vec<String>,
+    #[arg(skip)]
+    package: Option<String>,
     #[command(flatten)]
     placement: crate::run::Placement,
+}
+
+fn quantize_lane(value: &str) -> Result<String, String> {
+    api::model_ref::label("--quantize", value).map_err(|e| e.into_inner().message)
+}
+
+#[derive(clap::Args, Debug)]
+struct ModelUpload {
+    #[command(flatten)]
+    upload: Upload,
+    /// Quantize the uploaded checkpoint into this lane. Repeat for multiple lanes. Requires --package.
+    #[arg(long = "quantize", value_name = "LANE", value_parser = quantize_lane, requires = "package")]
+    quantize: Vec<String>,
+    /// Package with the quantization recipe, [org/]name[@release] or ./dir. Required with --quantize.
+    #[arg(long, requires = "quantize")]
+    package: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -349,7 +375,11 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         Verb::Delete(args) => releases::delete(ctx, args, "model").await,
         Verb::Install(args) => machine::download(ctx, args).await,
         Verb::Uninstall(args) => machine::remove(ctx, &args.model, &args.on).await,
-        Verb::Upload(args) => machine::upload(ctx, args).await,
+        Verb::Upload(mut args) => {
+            args.upload.quantize = args.quantize;
+            args.upload.package = args.package;
+            machine::upload(ctx, args.upload, "model").await
+        }
         Verb::Quantize(args) => quantize::quantize(ctx, args).await,
     }
 }
@@ -412,7 +442,62 @@ mod tests {
         let mut cli = crate::dev::hide(crate::Cli::command());
         cli.build();
         let names = |name: &str| cli.find_subcommand(name).unwrap().get_subcommands().filter(|command| !command.is_hide_set()).map(|command| command.get_name().to_owned()).collect::<Vec<_>>();
-        assert_eq!(names("model"), ["ls", "show", "edit", "install", "uninstall", "unpublish", "delete"]);
+        assert_eq!(names("model"), ["ls", "show", "edit", "install", "uninstall", "upload", "quantize", "publish", "unpublish", "delete"]);
         assert_eq!(names("lora"), ["ls", "show", "install", "uninstall", "edit", "unpublish", "delete"]);
+    }
+
+    #[test]
+    fn model_upload_one_shot_flags_parse_and_validate() {
+        // Basic 1-step upload stays backwards-compatible with defaults.
+        let basic = ModelCommand::try_parse_from(["model", "upload", "hf://org/model", "org/model", "--lane", "bf16"]).unwrap();
+        let Verb::Upload(basic) = basic.args.verb else { panic!("expected upload") };
+        assert!(basic.quantize.is_empty());
+        assert_eq!(basic.package, None);
+        assert_eq!(basic.upload.publish, None);
+        assert_eq!(basic.upload.family, None);
+        assert!(basic.upload.tag.is_empty());
+
+        // Full one-shot upload + multi-lane quantize + publish + family + tags.
+        let full = ModelCommand::try_parse_from([
+            "model", "upload", "hf://black-forest-labs/FLUX.2-klein-9B", "black-forest-labs/flux-2-klein-9b",
+            "--lane", "bf16",
+            "--quantize", "int8", "--quantize", "fp8",
+            "--package", "_/flux-2",
+            "--publish", "0.1.0",
+            "--family", "flux-2",
+            "--tag", "fast", "--tag", "klein",
+            "--on", "my-pod",
+        ]).unwrap();
+        let Verb::Upload(full) = full.args.verb else { panic!("expected upload") };
+        assert_eq!(full.quantize, ["int8", "fp8"]);
+        assert_eq!(full.package.as_deref(), Some("_/flux-2"));
+        assert_eq!(full.upload.publish.as_deref(), Some("0.1.0"));
+        assert_eq!(full.upload.family.as_deref(), Some("flux-2"));
+        assert_eq!(full.upload.tag, ["fast", "klein"]);
+
+        // --quantize without --package is rejected by clap.
+        let missing_pkg = ModelCommand::try_parse_from([
+            "model", "upload", "hf://org/m", "org/m", "--lane", "bf16", "--quantize", "int8",
+        ]).unwrap_err();
+        assert_eq!(missing_pkg.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        // --package without --quantize is rejected by clap.
+        let missing_quant = ModelCommand::try_parse_from([
+            "model", "upload", "hf://org/m", "org/m", "--lane", "bf16", "--package", "_/flux-2",
+        ]).unwrap_err();
+        assert_eq!(missing_quant.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        // Invalid --quantize lane error names --quantize rather than --lane.
+        let bad_quant = ModelCommand::try_parse_from([
+            "model", "upload", "hf://org/m", "org/m", "--lane", "bf16", "--quantize", "bad lane", "--package", "_/flux-2",
+        ]).unwrap_err();
+        let bad_msg = bad_quant.to_string();
+        assert!(bad_msg.contains("--quantize"), "expected --quantize in error, got: {bad_msg}");
+
+        // --quantize/--package are not exposed on `lora upload`.
+        for (flag, val) in [("--quantize", "int8"), ("--package", "_/flux-2")] {
+            let err = LoraCommand::try_parse_from(["lora", "upload", "file", "org/adapter", "--lane", "bf16", flag, val]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
     }
 }
