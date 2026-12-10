@@ -65,8 +65,9 @@ sdxl = { path = "../models/sdxl" }
 upscale-dat2 = { path = "../models/upscale-dat2" }
 serde.workspace = true
 serde_json.workspace = true
-tensorfs = { workspace = true, default-features = false }
+tensorfs = { workspace = true, features = ["net", "quantize"] }
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 varena = { workspace = true, optional = true }

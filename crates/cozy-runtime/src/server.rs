@@ -8,7 +8,7 @@
 //! executing real `flux-2` and `sdxl` inference pipelines with live progress frames, PNG spool
 //! artifacts, and canonical `result.canonical` + SHA-256 `ResultRef` output.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 pub use executor_api::{MAX_FRAME, read_frame, write_frame};
 use executor_api::{
-    Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome, Output, ResultRef,
-    RESULT_DOCUMENT, SEALED_ENV_NAMES,
+    Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome,
+    Output, RESULT_DOCUMENT, ResultRef, SEALED_ENV_NAMES,
 };
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
@@ -59,6 +59,7 @@ use crate::orbit_app::{
     OrbitRequest, is_orbit_request, run_orbit_synthetic_pipeline, write_orbit_spool_outputs,
 };
 use crate::p_h3_image_app::PH3ImageRequest;
+use crate::quantize::{self, QuantizeRequest};
 use crate::qwen_image_2_app::QwenImage2RequestExtras;
 use crate::relayvsr_app::{
     RelayVsrRequest, run_relayvsr_synthetic_pipeline, write_relayvsr_spool_outputs,
@@ -549,6 +550,13 @@ impl Drop for VarenaInvokeBoundaryGuard {
     }
 }
 
+/// Prepared state for a native `quantize` entrypoint call (`cozy model quantize`).
+struct PreparedQuantize {
+    construction: String,
+    req: QuantizeRequest,
+    cancelled: Arc<AtomicBool>,
+}
+
 /// Stateful `executor-api` session hosted by `cozy-runtime`.
 pub struct ExecutorSession {
     config: ServerConfig,
@@ -561,12 +569,16 @@ pub struct ExecutorSession {
     start_gpu_memory_limit: Option<u64>,
     start_display_limit: Vec<u64>,
     constructions: BTreeMap<String, LoadedConstruction>,
+    weightless_constructions: BTreeSet<String>,
     prepared: BTreeMap<String, PreparedCall>,
+    prepared_quantize: BTreeMap<String, PreparedQuantize>,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     llm_client_cache: SharedLlmClientCache,
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     external_vram_donor: Option<(i32, varena::ExternalVramDonorGuard)>,
+    answer_rx: Option<mpsc::Receiver<Answer>>,
+    next_request_seq: u64,
 }
 
 impl Drop for ExecutorSession {
@@ -609,12 +621,16 @@ impl ExecutorSession {
             start_gpu_memory_limit: None,
             start_display_limit: Vec::new(),
             constructions: BTreeMap::new(),
+            weightless_constructions: BTreeSet::new(),
             prepared: BTreeMap::new(),
+            prepared_quantize: BTreeMap::new(),
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
             llm_client_cache: SharedLlmClientCache::new(),
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             external_vram_donor: None,
+            answer_rx: None,
+            next_request_seq: 0,
         }
     }
 
@@ -636,6 +652,55 @@ impl ExecutorSession {
             let guard = varena::register_external_vram_donor(device, donor);
             self.external_vram_donor = Some((device, guard));
         }
+    }
+
+    fn set_answer_receiver(&mut self, rx: mpsc::Receiver<Answer>) {
+        self.answer_rx = Some(rx);
+    }
+
+    fn has_quantize_entrypoint(&self) -> bool {
+        self.package_interface.as_ref().is_some_and(|iface| {
+            api::interface::entrypoint(iface, api::interface::RECIPES).is_some()
+        })
+    }
+
+    fn send_checkpoint_item<W: Write + Send>(
+        &mut self,
+        writer: &mut W,
+        item: &CheckpointItem,
+    ) -> std::result::Result<(), String> {
+        self.next_request_seq = self.next_request_seq.wrapping_add(1).max(1);
+        let seq = self.next_request_seq;
+        let wire = json!({
+            "event": "request",
+            "seq": seq,
+            "kind": "checkpoint_item",
+            "output": item.output,
+            "model_id": item.model_id,
+            "revision": item.revision,
+            "tag": item.tag,
+            "variant": item.variant,
+        });
+        write_frame(writer, &wire)
+            .map_err(|e| format!("send checkpoint_item request to engine: {e}"))?;
+        if let Some(rx) = &self.answer_rx {
+            loop {
+                let answer = rx.recv().map_err(|_| {
+                    "engine IPC closed while awaiting checkpoint_item answer".to_owned()
+                })?;
+                if answer.seq != seq {
+                    continue;
+                }
+                if !answer.ok {
+                    return Err(format!(
+                        "engine refused checkpoint_item ({}): {}",
+                        answer.code, answer.detail
+                    ));
+                }
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Effective VRAM budget (in bytes) used for residency/streaming planning.
@@ -790,7 +855,9 @@ impl ExecutorSession {
             self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
         }
-        if self.constructions.contains_key(&load.construction) {
+        if self.constructions.contains_key(&load.construction)
+            || self.weightless_constructions.contains(&load.construction)
+        {
             return Frame {
                 reply: "load".into(),
                 ok: true,
@@ -806,6 +873,16 @@ impl ExecutorSession {
             .filter(|b| !b.snapshot.is_empty() || !b.store.is_empty() || b.view.is_some())
             .collect();
         if bindings.is_empty() {
+            if self.has_quantize_entrypoint() {
+                self.weightless_constructions.insert(load.construction);
+                return Frame {
+                    reply: "load".into(),
+                    ok: true,
+                    reused: false,
+                    quiescent: true,
+                    ..Frame::default()
+                };
+            }
             return refusal(
                 "load",
                 "invalid_binding",
@@ -1259,6 +1336,74 @@ impl ExecutorSession {
     }
 
     fn on_prepare(&mut self, prep: executor_api::PrepareRequest) -> Frame {
+        if prep.entrypoint == api::interface::RECIPES {
+            if !self.constructions.contains_key(&prep.construction)
+                && !self.weightless_constructions.contains(&prep.construction)
+            {
+                return refusal(
+                    "prepare_request",
+                    "unknown_construction",
+                    &format!("construction {:?} is not loaded", prep.construction),
+                );
+            }
+            let req = match QuantizeRequest::from_payload(&prep.payload.0) {
+                Ok(r) => r,
+                Err(detail) => {
+                    return Frame {
+                        reply: "prepare_request".into(),
+                        ok: false,
+                        request_id: prep.request_id,
+                        code: "invalid_request".into(),
+                        detail,
+                        terminal: "refused".into(),
+                        origin: "request".into(),
+                        ..Frame::default()
+                    };
+                }
+            };
+            if let Err(detail) = quantize::validate_request(self.package_interface.as_ref(), &req) {
+                return Frame {
+                    reply: "prepare_request".into(),
+                    ok: false,
+                    request_id: prep.request_id,
+                    code: "invalid_request".into(),
+                    detail,
+                    terminal: "refused".into(),
+                    origin: "request".into(),
+                    ..Frame::default()
+                };
+            }
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            let mut features = BTreeMap::new();
+            features.insert("entrypoint".into(), Value::from(api::interface::RECIPES));
+            features.insert("lane".into(), Value::from(req.lane.clone()));
+            if !req.recipe.is_empty() {
+                features.insert("recipe".into(), Value::from(req.recipe.clone()));
+            }
+            self.prepared_quantize.insert(
+                prep.request_id.clone(),
+                PreparedQuantize {
+                    construction: prep.construction,
+                    req,
+                    cancelled,
+                },
+            );
+            return Frame {
+                reply: "prepare_request".into(),
+                ok: true,
+                request_id: prep.request_id,
+                outcome: Some(Outcome {
+                    terminal: "succeeded".into(),
+                    origin: String::new(),
+                    code: String::new(),
+                    message: String::new(),
+                    traceback: String::new(),
+                }),
+                features,
+                ..Frame::default()
+            };
+        }
+
         let output_schema = self.resolve_output_schema(&prep.entrypoint);
         let Some(loaded) = self.constructions.get(&prep.construction) else {
             return refusal(
@@ -2237,6 +2382,7 @@ impl ExecutorSession {
     /// after `on_invoke` has cleared it).
     fn on_cancel_cleanup(&mut self, request_id: &str) {
         self.prepared.remove(request_id);
+        self.prepared_quantize.remove(request_id);
         self.preview_deadlines.remove(request_id);
     }
 
@@ -2267,12 +2413,23 @@ impl ExecutorSession {
                 loaded.clear_warm_runner();
                 drop(loaded);
             }
+            self.weightless_constructions.remove(name);
             self.prepared.retain(|_, p| p.construction != *name);
+            self.prepared_quantize.retain(|_, p| p.construction != *name);
         }
         self.evict_idle_llm_client_if_quiescent();
     }
 
     fn on_map(&mut self, map: executor_api::Map) -> Frame {
+        if self.weightless_constructions.contains(&map.construction) {
+            return Frame {
+                reply: "map".into(),
+                ok: true,
+                prepared: Some(map.payload.is_some()),
+                quiescent: true,
+                ..Frame::default()
+            };
+        }
         let Some(loaded) = self.constructions.get_mut(&map.construction) else {
             return refusal(
                 "map",
@@ -2304,9 +2461,128 @@ impl ExecutorSession {
         let t0 = Instant::now();
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
         let prepared = self.prepared.remove(&invoke.request_id);
+        let prepared_quantize = self.prepared_quantize.remove(&invoke.request_id);
         if was_cancelled {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+        }
+
+        if invoke.entrypoint == api::interface::RECIPES || prepared_quantize.is_some() {
+            if !self.constructions.contains_key(&invoke.construction)
+                && !self.weightless_constructions.contains(&invoke.construction)
+            {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(refusal(
+                    "invoke",
+                    "unknown_construction",
+                    &format!("construction {:?} is not loaded", invoke.construction),
+                ));
+            }
+            let Some(prep) = prepared_quantize else {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(refusal(
+                    "invoke",
+                    "invalid_request",
+                    "quantize invoke arrived without a matching prepare_request",
+                ));
+            };
+            let Some(source_ref) = invoke
+                .sources
+                .get("source")
+                .or_else(|| invoke.sources.values().next())
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(refusal(
+                    "invoke",
+                    "invalid_request",
+                    "quantize invoke is missing a `source` weights checkpoint",
+                ));
+            };
+            let max_new_bytes = invoke
+                .weights
+                .get(&prep.req.lane)
+                .copied()
+                .unwrap_or(u64::MAX);
+            let quant_res = quantize::execute(
+                &invoke.request_id,
+                &prep.req,
+                self.package_interface.as_ref(),
+                source_ref,
+                self.config.root.as_deref(),
+                invoke.store.as_deref(),
+                invoke.tensorfs.as_ref(),
+                max_new_bytes,
+                Arc::clone(&prep.cancelled),
+                writer,
+            );
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let out = match quant_res {
+                Ok(out) => out,
+                Err(detail) => {
+                    return Ok(Frame {
+                        reply: "invoke".into(),
+                        ok: true,
+                        request_id: invoke.request_id,
+                        quiescent: true,
+                        outcome: Some(Outcome {
+                            terminal: "failed".into(),
+                            origin: "runtime".into(),
+                            code: "quantize_failed".into(),
+                            message: detail,
+                            traceback: String::new(),
+                        }),
+                        metrics: Some(Metrics {
+                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                            ..Default::default()
+                        }),
+                        ..Frame::default()
+                    });
+                }
+            };
+            if out.cancelled {
+                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+            }
+            let item = CheckpointItem {
+                output: out.lane.clone(),
+                model_id: "local/quantized".into(),
+                revision: out.tree_id.clone(),
+                tag: String::new(),
+                variant: String::new(),
+            };
+            if let Err(detail) = self.send_checkpoint_item(writer, &item) {
+                return Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "failed".into(),
+                        origin: "runtime".into(),
+                        code: "checkpoint_publish_failed".into(),
+                        message: detail,
+                        traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                });
+            }
+            let res = (|| -> io::Result<(ResultRef, Vec<Output>)> {
+                fs::create_dir_all(&invoke.spool)?;
+                let doc = serde_json::to_vec(&json!(format!("local/quantized@{}", out.tree_id)))
+                    .map_err(io::Error::other)?;
+                fs::write(invoke.spool.join(RESULT_DOCUMENT), &doc)?;
+                let result_ref = ResultRef {
+                    digest: format!("sha256:{}", hex_digest(&doc)),
+                    length: doc.len() as u64,
+                };
+                Ok((result_ref, Vec::new()))
+            })();
+            return Ok(finalize_spool_result(res, &invoke, 0, false, t0));
         }
 
         if !self.constructions.contains_key(&invoke.construction) {
@@ -5448,6 +5724,8 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     }
 
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
+    let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
+    session.set_answer_receiver(answer_rx);
     let cancel_reg = session.cancel_registry();
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
@@ -5457,27 +5735,38 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
                     let _ = tx.send(ReaderMsg::Eof);
                     break;
                 }
-                Ok(Some(raw)) => match Command::decode(&raw) {
-                    Ok(Command::Cancel(cancel)) => {
-                        mark_cancelled(&cancel_reg, &cancel.request_id);
-                        // Send cleanup-only message so the main thread drops any queued
-                        // preparation without re-inserting a stale flag after `on_invoke`
-                        // has already observed cancellation and cleared the registry entry.
-                        if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
+                Ok(Some(raw)) => {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&raw)
+                        && val.get("event").and_then(Value::as_str) == Some("answer")
+                        && let Ok(answer) = serde_json::from_value::<Answer>(val)
+                    {
+                        if answer_tx.send(answer).is_err() {
                             break;
                         }
+                        continue;
                     }
-                    Ok(cmd) => {
-                        if tx.send(ReaderMsg::Command(cmd)).is_err() {
-                            break;
+                    match Command::decode(&raw) {
+                        Ok(Command::Cancel(cancel)) => {
+                            mark_cancelled(&cancel_reg, &cancel.request_id);
+                            // Send cleanup-only message so the main thread drops any queued
+                            // preparation without re-inserting a stale flag after `on_invoke`
+                            // has already observed cancellation and cleared the registry entry.
+                            if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(cmd) => {
+                            if tx.send(ReaderMsg::Command(cmd)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            if tx.send(ReaderMsg::DecodeError(err)).is_err() {
+                                break;
+                            }
                         }
                     }
-                    Err(err) => {
-                        if tx.send(ReaderMsg::DecodeError(err)).is_err() {
-                            break;
-                        }
-                    }
-                },
+                }
                 Err(err) => {
                     let _ = tx.send(ReaderMsg::IoError(err));
                     break;
