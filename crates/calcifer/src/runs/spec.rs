@@ -30,8 +30,8 @@ pub(crate) struct Call<'a> {
 /// Where the machine finds the function's code.
 pub(crate) enum Source<'a> {
     /// A published release; none: the one the machine holds, else the newest. With the digest its files must have (the card this
-    /// computer keeps, xs-196); empty: none.
-    Release(Option<&'a str>, &'a str),
+    /// computer keeps, xs-196); empty: none. Optional third field carries a controller-staged install card digest (`Release.card`).
+    Release(Option<&'a str>, &'a str, Option<&'a str>),
     /// Local code the machine installed under `installation`, from `source`, for `owner`.
     Local {
         source: &'a v1::LocalSource,
@@ -44,7 +44,7 @@ impl Call<'_> {
     pub(crate) fn target(&self) -> String {
         let target = format!("{}/{}", self.package, self.callable.name);
         match self.source {
-            Source::Release(Some(release), _) => format!("{target}@{release}"),
+            Source::Release(Some(release), _, _) => format!("{target}@{release}"),
             _ => target,
         }
     }
@@ -172,15 +172,17 @@ impl Call<'_> {
     }
 
     fn release(&self) -> v1::Release {
-        let (release, digest) = match self.source {
-            Source::Release(release, digest) => (release.unwrap_or_default(), digest),
-            Source::Local { .. } => ("", ""),
+        let (release, digest, card) = match self.source {
+            Source::Release(release, digest, card) => {
+                (release.unwrap_or_default(), digest, card.unwrap_or_default())
+            }
+            Source::Local { .. } => ("", "", ""),
         };
         v1::Release {
             package: self.package.to_owned(),
             release: release.to_owned(),
             digest: digest.to_owned(),
-            ..Default::default()
+            card: card.to_owned(),
         }
     }
 }

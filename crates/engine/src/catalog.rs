@@ -179,6 +179,20 @@ impl Catalog {
                 binary.display()
             )));
         }
+        if let Some((wasm_path, _)) = native.wasm_module() {
+            let meta = fs::symlink_metadata(wasm_path).map_err(|_| {
+                invalid(&format!(
+                    "wasm generation module {} is missing",
+                    wasm_path.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(invalid(&format!(
+                    "wasm generation module {} must be a regular non-symlink file",
+                    wasm_path.display()
+                )));
+            }
+        }
         Ok(HeldGeneration {
             record,
             hold: Arc::new(hold),

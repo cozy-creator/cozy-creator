@@ -2269,6 +2269,8 @@ mod tests {
             display_limit: vec![6 << 30],
             display_pace: None,
             dev: false,
+            wasm_module: None,
+            wasm_sha256: None,
         };
         let start_val = server
             .handle(Command::Start(start), &mut sink)
@@ -3714,6 +3716,8 @@ mod tests {
                 display_limit: vec![],
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             })
         };
         let dir = tempfile::tempdir().expect("tempdir");

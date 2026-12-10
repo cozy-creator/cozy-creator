@@ -34,6 +34,9 @@ pub(crate) enum Resolved {
         moved: Option<Note>,
         /// cozy updates itself first, to a release whose line runs it (cl-978): started by whatever sends the run.
         cozy: Option<crate::cozy::Wanted>,
+        /// Locally installed (`~/.cozy/packages/<sha256>/`) or direct-file `.wasm` package metadata,
+        /// when resolved locally rather than from Hub wheels.
+        wasm: Option<crate::packages_store::InstalledWasm>,
     },
     Local {
         local: Box<crate::local_code::Prepared>,
@@ -41,6 +44,116 @@ pub(crate) enum Resolved {
         interface: Option<Interface>,
         function: Option<String>,
     },
+}
+
+/// Validate a tree-relative path strictly (non-empty, portable segments, no leading `/`,
+/// no `.` or `..`, no `\`, `:`, or `\0`).
+fn is_portable_tree_path(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.contains(['\\', ':', '\0']))
+}
+
+/// If `code` names a `.wasm` file uploaded in the content tree (`cozy run ./my-pkg.wasm[/fn]`),
+/// parse the uploaded tree manifest from Calcifer's content-addressed file store (`runs::files::held`)
+/// and resolve ONLY exact, verified tree members (never joining user-supplied `code.at` onto the host
+/// filesystem). Returns `Ok(None)` when `code` is not a `.wasm` target.
+fn resolve_local_wasm(
+    code: &LocalCode,
+    function: Option<String>,
+) -> Result<Option<Resolved>, Error> {
+    resolve_local_wasm_with(code, function, |digest| match crate::private_io::current() {
+        Some(scope) => crate::runs::files::held_for(&scope.storage.view_root, digest),
+        None => crate::runs::files::held(digest),
+    })
+}
+
+fn resolve_local_wasm_with(
+    code: &LocalCode,
+    function: Option<String>,
+    held: impl Fn(&api::ids::Digest) -> Option<std::path::PathBuf>,
+) -> Result<Option<Resolved>, Error> {
+    if !code.at.ends_with(".wasm") {
+        return Ok(None);
+    }
+    if !is_portable_tree_path(&code.at) {
+        return Err(Error::validation(
+            "wasm_path_invalid",
+            format!(
+                "Invalid .wasm tree path {:?}: must be a portable relative path inside the uploaded tree.",
+                code.at
+            ),
+        ));
+    }
+    let tree_path = held(&code.tree).ok_or_else(|| {
+        Error::not_found(
+            "wasm_tree_not_found",
+            format!("Uploaded local code tree {} is not held on this computer.", code.tree),
+        )
+    })?;
+    const MAX_TREE_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+    let tree_bytes =
+        crate::packages_store::PackagesStore::read_local_bytes_bounded(&tree_path, MAX_TREE_MANIFEST_BYTES)?;
+    let members = api::tree::parse(&tree_bytes).map_err(|e| {
+        Error::validation(
+            "wasm_tree_invalid",
+            format!("Uploaded local code tree {} is invalid: {e}", code.tree),
+        )
+    })?;
+    let wasm_member = members.get(&code.at).ok_or_else(|| {
+        Error::not_found(
+            "wasm_file_not_found",
+            format!("Uploaded .wasm file {:?} was not found in local code tree.", code.at),
+        )
+    })?;
+    let wasm_digest: api::ids::Digest = format!("sha256:{}", wasm_member.sha256)
+        .parse()
+        .map_err(|e: &str| Error::validation("wasm_sha256_invalid", e.to_owned()))?;
+    let wasm_path = held(&wasm_digest).ok_or_else(|| {
+        Error::not_found(
+            "wasm_file_not_found",
+            format!(
+                "Uploaded .wasm blob {} for {:?} is not held on this computer.",
+                wasm_digest, code.at
+            ),
+        )
+    })?;
+
+    let (dir_prefix, filename) = match code.at.rsplit_once('/') {
+        Some((dir, file)) => (format!("{dir}/"), file),
+        None => (String::new(), code.at.as_str()),
+    };
+    let stem = filename.strip_suffix(".wasm").unwrap_or("plugin");
+    let sibling_candidates = [
+        format!("{dir_prefix}{stem}.interface.json"),
+        format!("{dir_prefix}interface.json"),
+    ];
+    let sibling_iface = sibling_candidates.iter().find_map(|key| {
+        let member = members.get(key)?;
+        let digest: api::ids::Digest = format!("sha256:{}", member.sha256).parse().ok()?;
+        held(&digest)
+    });
+
+    let installed = crate::packages_store::InstalledWasm::from_local_wasm_blob(
+        &wasm_path,
+        stem,
+        Some(&wasm_member.sha256),
+        sibling_iface.as_deref(),
+        function.as_deref(),
+    )?;
+    let card = installed.card();
+    let chosen_fn = chosen(&card.interface, function);
+    Ok(Some(Resolved::Release {
+        package: installed.package.clone(),
+        function: chosen_fn,
+        card,
+        release: Some("local".to_owned()),
+        from: ReleaseFrom::Local,
+        moved: None,
+        cozy: None,
+        wasm: Some(installed),
+    }))
 }
 
 /// The local code and function a target names: a client's by content (`code`, `text` its function), a project's (`text` a
@@ -90,6 +203,9 @@ pub(crate) async fn resolve(
 ) -> Result<Resolved, Error> {
     if let Some(found) = local(api, text, code, None) {
         let (code, function) = found?;
+        if let Some(wasm) = resolve_local_wasm(&code, function.clone())? {
+            return Ok(wasm);
+        }
         let prepared = crate::local_code::prepare(api, &code, on, hub, warm, key, agreed, &|_| false).await?;
         let interface = match &prepared.interface {
             Some(document) => Some(parse(document)?),
@@ -111,6 +227,9 @@ pub(crate) async fn resolve(
 pub(crate) async fn foreseen(api: &Arc<Api>, hub: &str, text: &str, code: Option<&LocalCode>, on: &On) -> Result<Resolved, Error> {
     if let Some(found) = local(api, text, code, None) {
         let (code, function) = found?;
+        if let Some(wasm) = resolve_local_wasm(&code, function.clone())? {
+            return Ok(wasm);
+        }
         let prepared = crate::local_code::foreseen(api, &code, on, hub).await?;
         let interface = prepared.interface.as_ref().map(parse).transpose()?;
         let function = match &interface {
@@ -133,6 +252,16 @@ pub(crate) async fn describe(api: &Arc<Api>, hub: &str, text: &str, code: Option
 async fn describe_scoped(api: &Arc<Api>, hub: &str, text: &str, code: Option<&LocalCode>, cwd: Option<&Path>, on: &On) -> Result<Target, Error> {
     if let Some(found) = local(api, text, code, cwd) {
         let (code, function) = found?;
+        if let Some(Resolved::Release { package, function, card, from, .. }) =
+            resolve_local_wasm(&code, function.clone())?
+        {
+            let function = match function {
+                Some(function) => Some(super::callable(&package, &card.interface, &function)?.name.clone()),
+                None => None,
+            };
+            let (summary, document) = (card.summary().to_owned(), card.interface_document().clone());
+            return Ok(answer(package, function, card.release.clone(), from, summary, document, &card.interface));
+        }
         let (package, document) = crate::local_code::describe(api, &code, on, hub).await?;
         let interface = parse(&document)?;
         let function = match chosen(&interface, function) {
@@ -228,6 +357,32 @@ fn parse(document: &serde_json::Value) -> Result<Interface, Error> {
 /// machine holding account x's package y and not root package x asks the Hub nothing.
 pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<&On>, wake: bool) -> Result<Resolved, Error> {
     let Published { package, function, release, owned } = Published::parse(text.trim())?;
+    // Prefer locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/` (works 100% offline).
+    let local_wasm = api
+        .packages
+        .resolve_installed(&package)
+        .map(|w| (w, function.clone()))
+        .or_else(|| {
+            owned
+                .as_deref()
+                .and_then(|o| api.packages.resolve_installed(o))
+                .map(|w| (w, None))
+        });
+    if let Some((installed, fn_name)) = local_wasm {
+        if release.as_deref().is_none_or(|r| r == installed.version) {
+            let card = installed.card();
+            return Ok(Resolved::Release {
+                package: installed.package.clone(),
+                function: fn_name,
+                card,
+                release,
+                from: ReleaseFrom::Installed,
+                moved: None,
+                cozy: None,
+                wasm: Some(installed),
+            });
+        }
+    }
     let held = match on {
         Some(on) => Some(crate::stages::stage("machine", Held::read(api, hub, on, wake)).await),
         None => None,
@@ -235,7 +390,7 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
     let holds = |package: &str| held.as_ref().is_some_and(|held| !held.releases(package).is_empty());
     if let Some(owned) = owned.as_ref().filter(|owned| release.is_none() && holds(owned) && !holds(&package)) {
         let Found { card, from, moved, cozy } = release_of(api, hub, owned, None, held.as_ref()).await?;
-        return Ok(Resolved::Release { package: owned.clone(), function: None, card, release, from, moved, cozy });
+        return Ok(Resolved::Release { package: owned.clone(), function: None, card, release, from, moved, cozy, wasm: None });
     }
     let root = crate::stages::stage("release card", release_of(api, hub, &package, release.as_deref(), held.as_ref())).await;
     let (package, function, Found { card, from, moved, cozy }) = match (root, owned) {
@@ -261,7 +416,7 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
     if on.is_some() {
         crate::hub::held::keep_behind(api, hub, &package, &card.release);
     }
-    Ok(Resolved::Release { package, function, card, release, from, moved, cozy })
+    Ok(Resolved::Release { package, function, card, release, from, moved, cozy, wasm: None })
 }
 
 /// What the machine a run goes to holds and runs.
@@ -477,5 +632,95 @@ impl Releases {
     /// Yanked, un-yanked or published here: the next run reads it, not one read later.
     pub(crate) fn forget(&self, hub: &str, package: &str) {
         self.0.lock().expect("releases lock").remove(&(canonical(hub), package.to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod wasm_target_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use api::ids::Digest;
+    use api::tree::Member;
+
+    #[test]
+    fn resolve_local_wasm_rejects_traversal_and_resolves_verified_tree_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm_bytes = b"\0asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00".to_vec();
+        let wasm_digest = Digest::of(&wasm_bytes);
+        let wasm_sha = wasm_digest.to_string().trim_start_matches("sha256:").to_owned();
+        let wasm_blob_path = dir.path().join("blob-wasm");
+        std::fs::write(&wasm_blob_path, &wasm_bytes).unwrap();
+
+        let mut members = BTreeMap::new();
+        members.insert(
+            "my-pkg.wasm".to_owned(),
+            Member {
+                length: wasm_bytes.len() as u64,
+                sha256: wasm_sha.clone(),
+                executable: false,
+            },
+        );
+        let tree_doc = api::tree::document(&members);
+        let tree_digest = Digest::of(&tree_doc);
+        let tree_blob_path = dir.path().join("blob-tree");
+        std::fs::write(&tree_blob_path, &tree_doc).unwrap();
+
+        let lookup = |d: &Digest| -> Option<std::path::PathBuf> {
+            if *d == tree_digest {
+                Some(tree_blob_path.clone())
+            } else if *d == wasm_digest {
+                Some(wasm_blob_path.clone())
+            } else {
+                None
+            }
+        };
+
+        // Path traversal, absolute paths, backslash, and NUL must all be rejected.
+        for evil in [
+            "../escape.wasm",
+            "/etc/passwd.wasm",
+            "sub/../../escape.wasm",
+            "sub\\escape.wasm",
+            "evil\0.wasm",
+            "C:/evil.wasm",
+        ] {
+            let err = resolve_local_wasm_with(
+                &LocalCode { tree: tree_digest, at: evil.to_owned() },
+                None,
+                lookup,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("expected traversal rejection for {evil:?}"));
+            assert_eq!(err.code, "wasm_path_invalid", "bad code for {evil:?}");
+        }
+
+        // Unlisted member in valid tree is rejected with wasm_file_not_found.
+        let err = resolve_local_wasm_with(
+            &LocalCode { tree: tree_digest, at: "missing.wasm".to_owned() },
+            None,
+            lookup,
+        )
+        .err()
+        .expect("missing member must fail");
+        assert_eq!(err.code, "wasm_file_not_found");
+
+        // Exact member inside the uploaded tree resolves cleanly from verified blobs.
+        let resolved = resolve_local_wasm_with(
+            &LocalCode { tree: tree_digest, at: "my-pkg.wasm".to_owned() },
+            Some("invert".to_owned()),
+            lookup,
+        )
+        .unwrap()
+        .expect("valid tree member resolves");
+        match resolved {
+            Resolved::Release { package, function, from, wasm: Some(w), .. } => {
+                assert_eq!(package, "local/my-pkg");
+                assert_eq!(function.as_deref(), Some("invert"));
+                assert_eq!(from, ReleaseFrom::Local);
+                assert_eq!(w.sha256, wasm_sha);
+                assert_eq!(w.wasm_path, wasm_blob_path);
+            }
+            _ => panic!("expected Resolved::Release with wasm"),
+        }
     }
 }

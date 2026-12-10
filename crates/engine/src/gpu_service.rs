@@ -3925,6 +3925,11 @@ impl Pool {
             let hello = spawned.elapsed();
             executor.retain_until_exit(directory);
             let interface = self.interface_file(&executor, held)?;
+            let wasm = held
+                .record
+                .native_executor
+                .as_ref()
+                .and_then(|n| n.wasm_module());
             let reply = executor.command(
                 &Command::Start(Start {
                     devices: self.lane_devices(0, self.devices.len().min(1) as u32)?,
@@ -3940,6 +3945,8 @@ impl Pool {
                     display_limit: vec![],
                     display_pace: None,
                     dev: self.config.dev,
+                    wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
+                    wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
                 }),
                 &mut device_executor::Baseline,
             )?;
@@ -4483,6 +4490,11 @@ impl Pool {
             // Runtime initializes and validates its allocator. Engine schedules device work
             // and owns no allocator-specific protocol or backend-name admission gate.
             let interface_path = self.interface_file(&session.executor, held)?;
+            let wasm = held
+                .record
+                .native_executor
+                .as_ref()
+                .and_then(|n| n.wasm_module());
             let starting = Instant::now();
             // Each executor owns its GPU allocations. The existing GPU permits schedule
             // calls; no page manager, CUDA handle transport or second admission loop runs here.
@@ -4501,6 +4513,8 @@ impl Pool {
                     display_limit: self.display_limit(&lane),
                     display_pace: self.display_pace(gpus),
                     dev: self.config.dev,
+                    wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
+                    wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
                 }),
                 &mut callbacks,
             )?)?;

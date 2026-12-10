@@ -49,7 +49,7 @@ pub(crate) struct Args {
 
 #[derive(clap::Args, Debug)]
 struct RunArgs {
-    /// `[org/]pkg[/fn][@release]`, `./dir[/fn]`, or `./script.py[/fn]`.
+    /// `[org/]pkg[/fn][@release]`, `./pkg.wasm[/fn]`, or `./dir[/fn]`.
     #[arg(required = true, value_name = "TARGET", add = ArgValueCompleter::new(crate::completion::local))]
     target: Option<String>,
     /// Inputs as `key=value`, `key:=json`, `model.<slot>=<ref>`, or files.

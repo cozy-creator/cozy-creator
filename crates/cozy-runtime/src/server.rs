@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,10 @@ use crate::upscale_dat2_app::{
 use crate::warm_cache::{ConstructionWarmCache, WarmResidency};
 #[cfg(feature = "cuda")]
 use crate::warm_cache::WarmRunner;
+use crate::wasm_host::{
+    BuiltinCaller, CompiledWasmPlugin, EventSink, WIT_CONTRACT_VERSION, WasmError, WasmHostEvent,
+    WasmInvokeContext, WasmSandboxConfig,
+};
 use strassen::graph::{
     BlockStreamSchedule, ScheduleVerification, VmmBudget, build_block_stream_schedule,
     verify_schedule,
@@ -90,8 +94,13 @@ pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 /// the safe budget dynamically from `varena::ledger::host::budget()`.
 pub const DEFAULT_HOST_RAM_RESIDENCY_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
+/// Optional in-process hook handling `cozy:package/host.call-builtin` when running outside
+/// Engine's `ChildCall` broker (for example in standalone socket mode or contract tests).
+pub type BuiltinHandler =
+    Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>;
+
 /// Configuration for the `cozy-runtime` executor server process.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerConfig {
     /// Fallback planning VRAM budget used when no explicit cap is supplied and live CUDA
     /// device memory cannot be queried (e.g. CPU-only builds or `--cpu-smoke` mode).
@@ -121,6 +130,33 @@ pub struct ServerConfig {
     /// `flux-2`). Refuses silent fallback to random embeddings unless `allow_synthetic_fallback`
     /// is explicitly set.
     pub llm_client: LlmClientConfig,
+    /// Optional CLI-configured `.wasm` plugin path (used if `Start.wasm_module` is omitted).
+    pub wasm_module: Option<PathBuf>,
+    /// Optional expected SHA-256 for `wasm_module`.
+    pub wasm_sha256: Option<String>,
+    /// Sandbox resource limits (memory ceiling, fuel budget, epoch cancellation interval) for
+    /// `.wasm` plugin invocations.
+    pub wasm_sandbox: WasmSandboxConfig,
+    /// Optional host callback for `cozy:package/host.call-builtin` (overrides Engine `ChildCall`).
+    pub builtin_handler: Option<BuiltinHandler>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("default_vram_bytes", &self.default_vram_bytes)
+            .field("explicit_vram_cap_bytes", &self.explicit_vram_cap_bytes)
+            .field("target_arch", &self.target_arch)
+            .field("target_arch_explicit", &self.target_arch_explicit)
+            .field("root", &self.root)
+            .field("sidecar_path", &self.sidecar_path)
+            .field("cpu_smoke_mode", &self.cpu_smoke_mode)
+            .field("wasm_module", &self.wasm_module)
+            .field("wasm_sha256", &self.wasm_sha256)
+            .field("wasm_sandbox", &self.wasm_sandbox)
+            .field("has_builtin_handler", &self.builtin_handler.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ServerConfig {
@@ -140,6 +176,10 @@ impl Default for ServerConfig {
                 shared_daemon: true,
                 ..LlmClientConfig::default()
             },
+            wasm_module: None,
+            wasm_sha256: None,
+            wasm_sandbox: WasmSandboxConfig::default(),
+            builtin_handler: None,
         }
     }
 }
@@ -152,6 +192,10 @@ struct StartFields {
     vram_cap_bytes: Option<u64>,
     native_kernels: usize,
     fatbin_budget_mib: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wasm_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wasm_wit: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -774,6 +818,13 @@ struct PreparedQuantize {
     cancelled: Arc<AtomicBool>,
 }
 
+struct PreparedWasmCall {
+    construction: String,
+    entrypoint: String,
+    payload: Value,
+    cancelled: Arc<AtomicBool>,
+}
+
 /// Stateful `executor-api` session hosted by `cozy-runtime`.
 pub struct ExecutorSession {
     config: ServerConfig,
@@ -789,6 +840,11 @@ pub struct ExecutorSession {
     weightless_constructions: BTreeSet<String>,
     prepared: BTreeMap<String, PreparedCall>,
     prepared_quantize: BTreeMap<String, PreparedQuantize>,
+    wasm_plugin: Option<Arc<CompiledWasmPlugin>>,
+    wasm_constructions: BTreeSet<String>,
+    wasm_prepared: BTreeMap<String, PreparedWasmCall>,
+    request_seq: AtomicU64,
+    child_call_index: AtomicU64,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     llm_client_cache: SharedLlmClientCache,
@@ -842,6 +898,11 @@ impl ExecutorSession {
             weightless_constructions: BTreeSet::new(),
             prepared: BTreeMap::new(),
             prepared_quantize: BTreeMap::new(),
+            wasm_plugin: None,
+            wasm_constructions: BTreeSet::new(),
+            wasm_prepared: BTreeMap::new(),
+            request_seq: AtomicU64::new(1),
+            child_call_index: AtomicU64::new(0),
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
             llm_client_cache: SharedLlmClientCache::new(),
@@ -921,6 +982,11 @@ impl ExecutorSession {
         Ok(())
     }
 
+    /// Attach the IPC `Answer` receiver so sandboxed `.wasm` plugins can issue bidirectional
+    /// `Request::ChildCall` / `ChildPoll` frames through `cozy:package/host.call-builtin`.
+    pub fn attach_answer_channel(&mut self, rx: mpsc::Receiver<Answer>) {
+        self.answer_rx = Some(rx);
+    }
     /// Effective VRAM budget (in bytes) used for residency/streaming planning.
     pub fn vram_budget_bytes(&self) -> u64 {
         self.vram_budget_bytes
@@ -932,7 +998,7 @@ impl ExecutorSession {
     }
 
     pub fn loaded_construction_count(&self) -> usize {
-        self.constructions.len()
+        self.constructions.len() + self.wasm_constructions.len()
     }
 
     /// Shared cancellation registry so an IPC reader thread can interrupt an in-flight `Invoke`
@@ -1026,11 +1092,41 @@ impl ExecutorSession {
         } else if let Some(builtin) = api::builtins::find_by_application(&self.application) {
             self.package_interface = Some(builtin.interface_value());
         }
+        let wasm_path = start
+            .wasm_module
+            .or_else(|| self.config.wasm_module.clone());
+        let wasm_sha256 = start
+            .wasm_sha256
+            .or_else(|| self.config.wasm_sha256.clone());
+        self.wasm_plugin = None;
+        self.wasm_constructions.clear();
+        self.wasm_prepared.clear();
+        if let Some(wasm_path) = wasm_path {
+            match CompiledWasmPlugin::from_file(
+                &wasm_path,
+                wasm_sha256.as_deref(),
+                self.config.wasm_sandbox.clone(),
+            ) {
+                Ok(plugin) => {
+                    if self.package_interface.is_none()
+                        && let Ok(Some(described)) = plugin.describe()
+                        && let Ok(doc) = serde_json::from_str::<Value>(&described)
+                    {
+                        self.package_interface = Some(doc);
+                    }
+                    self.wasm_plugin = Some(Arc::new(plugin));
+                }
+                Err(err) => {
+                    self.started = false;
+                    return refusal("start", err.code(), &err.to_string());
+                }
+            }
+        }
         self.start_gpu_memory_limit = start.gpu_memory_limit.filter(|&n| n > 0);
         self.start_display_limit = start.display_limit;
         self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
-        let kernels_absent = if cfg!(feature = "cuda") {
+        let kernels_absent = if cfg!(feature = "cuda") || self.wasm_plugin.is_some() {
             String::new()
         } else {
             "cozy-runtime built without `--features cuda`; offline planning and IPC contract active"
@@ -1039,12 +1135,18 @@ impl ExecutorSession {
         let reg = KernelRegistry::native_inventory();
         let stages = serde_json::to_value([("init_registry", 0.1_f64)]).unwrap_or(Value::Null);
         let fields = serde_json::to_value(StartFields {
-            executor: "cozy-runtime",
+            executor: if self.wasm_plugin.is_some() {
+                "cozy-runtime-wasm"
+            } else {
+                "cozy-runtime"
+            },
             target_arch: self.config.target_arch,
             vram_budget_bytes: self.vram_budget_bytes,
             vram_cap_bytes: self.vram_cap_bytes,
             native_kernels: reg.descriptors().len(),
             fatbin_budget_mib: reg.total_estimated_fatbin_mib(),
+            wasm_sha256: self.wasm_plugin.as_ref().map(|p| p.sha256().to_owned()),
+            wasm_wit: self.wasm_plugin.as_ref().map(|_| WIT_CONTRACT_VERSION),
         })
         .unwrap_or(Value::Null);
         Frame {
@@ -1072,6 +1174,20 @@ impl ExecutorSession {
             self.refresh_live_target_arch();
             self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
+        }
+        if self.wasm_plugin.is_some() {
+            let reused = !self.wasm_constructions.insert(load.construction);
+            return Frame {
+                reply: "load".into(),
+                ok: true,
+                reused,
+                quiescent: true,
+                facts: Some(LoadFacts {
+                    prepare_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    ..Default::default()
+                }),
+                ..Frame::default()
+            };
         }
         if self.constructions.contains_key(&load.construction)
             || self.weightless_constructions.contains(&load.construction)
@@ -1555,6 +1671,55 @@ impl ExecutorSession {
     }
 
     fn on_prepare(&mut self, prep: executor_api::PrepareRequest) -> Frame {
+        if self.wasm_plugin.is_some() {
+            if !self.wasm_constructions.contains(&prep.construction) {
+                return refusal(
+                    "prepare_request",
+                    "unknown_construction",
+                    &format!("construction {:?} is not loaded", prep.construction),
+                );
+            }
+            if !prep.payload.0.is_object() && !prep.payload.0.is_null() {
+                return Frame {
+                    reply: "prepare_request".into(),
+                    ok: false,
+                    request_id: prep.request_id,
+                    code: "invalid_request".into(),
+                    detail: "request payload must be a JSON object".into(),
+                    terminal: "refused".into(),
+                    origin: "request".into(),
+                    ..Frame::default()
+                };
+            }
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            let request_id = prep.request_id;
+            self.wasm_prepared.insert(
+                request_id.clone(),
+                PreparedWasmCall {
+                    construction: prep.construction,
+                    entrypoint: prep.entrypoint,
+                    payload: if prep.payload.0.is_null() {
+                        json!({})
+                    } else {
+                        prep.payload.0
+                    },
+                    cancelled,
+                },
+            );
+            return Frame {
+                reply: "prepare_request".into(),
+                ok: true,
+                request_id,
+                outcome: Some(Outcome {
+                    terminal: "succeeded".into(),
+                    origin: String::new(),
+                    code: String::new(),
+                    message: String::new(),
+                    traceback: String::new(),
+                }),
+                ..Frame::default()
+            };
+        }
         if prep.entrypoint == api::interface::RECIPES {
             if !self.constructions.contains_key(&prep.construction)
                 && !self.weightless_constructions.contains(&prep.construction)
@@ -1622,7 +1787,6 @@ impl ExecutorSession {
                 ..Frame::default()
             };
         }
-
         let output_schema = self.resolve_output_schema(&prep.entrypoint);
         let Some(loaded) = self.constructions.get(&prep.construction) else {
             return refusal(
@@ -2590,6 +2754,481 @@ impl ExecutorSession {
         make_prepare_ok(prep.request_id, features)
     }
 
+    fn on_invoke_wasm<W: Write + Send>(
+        &mut self,
+        plugin: Arc<CompiledWasmPlugin>,
+        invoke: executor_api::Invoke,
+        writer: &mut W,
+    ) -> io::Result<Frame> {
+        let t0 = Instant::now();
+        let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
+        let prepared = self.wasm_prepared.remove(&invoke.request_id);
+        if was_cancelled {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+        }
+
+        if !self.wasm_constructions.contains(&invoke.construction) {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return Ok(refusal(
+                "invoke",
+                "unknown_construction",
+                &format!("construction {:?} is not loaded", invoke.construction),
+            ));
+        }
+
+        if let Err(err) = validate_spool_dir(&invoke.spool) {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return Ok(refusal("invoke", "invalid_spool", &err.to_string()));
+        }
+
+        let cancel_flag = prepared
+            .as_ref()
+            .map(|p| Arc::clone(&p.cancelled))
+            .unwrap_or_else(|| acquire_cancel_flag(&self.cancelled_ids, &invoke.request_id));
+        let entrypoint = if !invoke.entrypoint.is_empty() {
+            invoke.entrypoint.clone()
+        } else {
+            prepared
+                .as_ref()
+                .map(|p| p.entrypoint.clone())
+                .unwrap_or_default()
+        };
+        let payload_val = prepared
+            .map(|p| p.payload)
+            .unwrap_or_else(|| json!({}));
+        let request_json = serde_json::to_string(&payload_val)
+            .unwrap_or_else(|_| "{}".to_owned());
+
+        let mut allowed_inputs = BTreeMap::new();
+        for (field, input) in &invoke.inputs {
+            allowed_inputs.insert(field.clone(), input.local.clone());
+            if !input.digest.is_empty() {
+                allowed_inputs
+                    .entry(input.digest.clone())
+                    .or_insert_with(|| input.local.clone());
+            }
+        }
+        let deadline = invoke
+            .deadline_s
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| Instant::now() + Duration::from_secs_f64(d));
+
+        enum HostBridgeMsg {
+            Event(WasmHostEvent),
+            CallBuiltin {
+                target: String,
+                request_json: String,
+                reply_tx: mpsc::SyncSender<std::result::Result<String, String>>,
+            },
+        }
+
+        struct BridgeSink(mpsc::Sender<HostBridgeMsg>);
+        impl EventSink for BridgeSink {
+            fn on_event(&mut self, event: WasmHostEvent) {
+                let _ = self.0.send(HostBridgeMsg::Event(event));
+            }
+        }
+
+        struct BridgeBuiltins(mpsc::Sender<HostBridgeMsg>);
+        impl BuiltinCaller for BridgeBuiltins {
+            fn call_builtin(
+                &mut self,
+                target: &str,
+                request_json: &str,
+            ) -> std::result::Result<String, String> {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                self.0
+                    .send(HostBridgeMsg::CallBuiltin {
+                        target: target.to_owned(),
+                        request_json: request_json.to_owned(),
+                        reply_tx,
+                    })
+                    .map_err(|_| "wasm host bridge closed".to_owned())?;
+                reply_rx
+                    .recv()
+                    .map_err(|_| "wasm host builtin callback closed".to_owned())?
+            }
+        }
+
+        let ctx = WasmInvokeContext {
+            request_id: invoke.request_id.clone(),
+            entrypoint,
+            request_json,
+            spool: invoke.spool.clone(),
+            max_output_bytes: invoke.max_output_bytes,
+            allowed_inputs,
+            cancel_flag: Arc::clone(&cancel_flag),
+            deadline,
+        };
+
+        let request_id = invoke.request_id.clone();
+        let builtin_handler = self.config.builtin_handler.clone();
+        let mut io_err: Option<io::Error> = None;
+
+        let exec_res = std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel::<HostBridgeMsg>();
+            let sink = Box::new(BridgeSink(tx.clone()));
+            let builtins = Box::new(BridgeBuiltins(tx));
+            let worker = scope.spawn(move || plugin.invoke(ctx, sink, builtins));
+
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    HostBridgeMsg::Event(WasmHostEvent::Progress {
+                        stage,
+                        fraction,
+                        detail,
+                    }) => {
+                        let frame = Frame {
+                            event: Some(Event::Progress),
+                            request_id: request_id.clone(),
+                            kind: Kind::Progress,
+                            stage,
+                            stage_fraction: fraction.map(f64::from),
+                            name: detail.unwrap_or_default(),
+                            ..Frame::default()
+                        };
+                        if let Err(err) = write_frame(&mut *writer, &frame) {
+                            cancel_flag.store(true, Ordering::Release);
+                            io_err = Some(err);
+                            break;
+                        }
+                    }
+                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg }) => {
+                        let frame = Frame {
+                            event: Some(Event::Progress),
+                            request_id: request_id.clone(),
+                            kind: Kind::Log,
+                            name: msg,
+                            value: json!(level),
+                            ..Frame::default()
+                        };
+                        if let Err(err) = write_frame(&mut *writer, &frame) {
+                            cancel_flag.store(true, Ordering::Release);
+                            io_err = Some(err);
+                            break;
+                        }
+                    }
+                    HostBridgeMsg::CallBuiltin {
+                        target,
+                        request_json,
+                        reply_tx,
+                    } => {
+                        if let Some(handler) = &builtin_handler {
+                            let res = handler(&target, &request_json);
+                            let _ = reply_tx.send(res);
+                        } else {
+                            match self.call_builtin_via_ipc(
+                                &target,
+                                &request_json,
+                                &cancel_flag,
+                                deadline,
+                                writer,
+                            ) {
+                                Ok(resp) => {
+                                    let _ = reply_tx.send(Ok(resp));
+                                }
+                                Err(BuiltinIpcError::Guest(msg)) => {
+                                    let _ = reply_tx.send(Err(msg));
+                                }
+                                Err(BuiltinIpcError::Io(err)) => {
+                                    cancel_flag.store(true, Ordering::Release);
+                                    let _ = reply_tx.send(Err("IPC channel closed".into()));
+                                    io_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            worker.join().unwrap_or_else(|_| {
+                Err(WasmError::Trap("wasm worker thread panicked".into()))
+            })
+        });
+
+        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+        if let Some(err) = io_err {
+            return Err(err);
+        }
+
+        match exec_res {
+            Ok(outcome) => {
+                let max_result_bytes = crate::wasm_host::MAX_RESULT_JSON_BYTES;
+                if outcome.response_json.len() > max_result_bytes {
+                    return Ok(Frame {
+                        reply: "invoke".into(),
+                        ok: true,
+                        request_id: invoke.request_id,
+                        quiescent: true,
+                        outcome: Some(Outcome {
+                            terminal: "failed".into(),
+                            origin: "author".into(),
+                            code: "wasm_output_limit_exceeded".into(),
+                            message: format!(
+                                "wasm response JSON exceeds {max_result_bytes} byte limit ({} bytes)",
+                                outcome.response_json.len()
+                            ),
+                            traceback: String::new(),
+                        }),
+                        metrics: Some(Metrics {
+                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                            ..Default::default()
+                        }),
+                        ..Frame::default()
+                    });
+                }
+                let doc: Value = match serde_json::from_str::<Value>(&outcome.response_json) {
+                    Ok(Value::Object(map)) => Value::Object(map),
+                    Ok(other) => json!({ "result": other }),
+                    Err(_) => json!({ "text": outcome.response_json }),
+                };
+                let doc_bytes = serde_json::to_vec(&doc)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                if doc_bytes.len() > max_result_bytes {
+                    return Ok(Frame {
+                        reply: "invoke".into(),
+                        ok: true,
+                        request_id: invoke.request_id,
+                        quiescent: true,
+                        outcome: Some(Outcome {
+                            terminal: "failed".into(),
+                            origin: "author".into(),
+                            code: "wasm_output_limit_exceeded".into(),
+                            message: format!(
+                                "serialized wasm result document exceeds {max_result_bytes} byte limit ({} bytes)",
+                                doc_bytes.len()
+                            ),
+                            traceback: String::new(),
+                        }),
+                        metrics: Some(Metrics {
+                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                            ..Default::default()
+                        }),
+                        ..Frame::default()
+                    });
+                }
+                let doc_path = invoke.spool.join(RESULT_DOCUMENT);
+                if let Err(err) = write_spool_file_checked(&doc_path, &doc_bytes) {
+                    return Ok(Frame {
+                        reply: "invoke".into(),
+                        ok: true,
+                        request_id: invoke.request_id,
+                        quiescent: true,
+                        outcome: Some(Outcome {
+                            terminal: "failed".into(),
+                            origin: "runtime".into(),
+                            code: "output_write_failed".into(),
+                            message: err.to_string(),
+                            traceback: String::new(),
+                        }),
+                        metrics: Some(Metrics {
+                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                            ..Default::default()
+                        }),
+                        ..Frame::default()
+                    });
+                }
+                let result_ref = ResultRef {
+                    digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+                    length: doc_bytes.len() as u64,
+                };
+                Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "completed".into(),
+                        origin: String::new(),
+                        code: String::new(),
+                        message: String::new(),
+                        traceback: String::new(),
+                    }),
+                    result_ref: Some(result_ref),
+                    outputs: outcome.outputs,
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                })
+            }
+            Err(WasmError::Cancelled) => Ok(cancelled_invoke_frame(&invoke.request_id, t0)),
+            Err(err) => {
+                let origin = match err {
+                    WasmError::GuestError(_)
+                    | WasmError::FuelExhausted
+                    | WasmError::MemoryLimitExceeded(_)
+                    | WasmError::OutputLimitExceeded(_)
+                    | WasmError::Trap(_) => "author",
+                    _ => "runtime",
+                };
+                Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "failed".into(),
+                        origin: origin.into(),
+                        code: err.code().into(),
+                        message: err.to_string(),
+                        traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                })
+            }
+        }
+    }
+
+    fn call_builtin_via_ipc<W: Write>(
+        &mut self,
+        target: &str,
+        request_json: &str,
+        cancel_flag: &AtomicBool,
+        deadline: Option<Instant>,
+        writer: &mut W,
+    ) -> std::result::Result<String, BuiltinIpcError> {
+        if cancel_flag.load(Ordering::Acquire)
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            return Err(BuiltinIpcError::Guest("cancelled".into()));
+        }
+        let (module, export) = resolve_builtin_target(target).map_err(BuiltinIpcError::Guest)?;
+        let Some(answer_rx) = self.answer_rx.as_ref() else {
+            return Err(BuiltinIpcError::Guest(format!(
+                "builtin_unavailable: call-builtin({target:?}) requires an attached Engine IPC channel"
+            )));
+        };
+        let parsed: Value = serde_json::from_str(request_json)
+            .map_err(|e| BuiltinIpcError::Guest(format!("call-builtin request must be valid JSON: {e}")))?;
+        let serving_payload = match &parsed {
+            Value::Object(map) if map.get("payload").is_some_and(Value::is_object) => parsed,
+            Value::Object(_) => json!({ "payload": parsed, "models": {} }),
+            _ => return Err(BuiltinIpcError::Guest("call-builtin request must be a JSON object".into())),
+        };
+        let payload_str = serde_json::to_string(&serving_payload)
+            .map_err(|e| BuiltinIpcError::Guest(format!("call-builtin payload encode failed: {e}")))?;
+
+        let call_index = self.child_call_index.fetch_add(1, Ordering::Relaxed);
+        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+        let frame = json!({
+            "event": "request",
+            "seq": seq,
+            "kind": "child_call",
+            "call_index": call_index,
+            "module": module,
+            "export": export,
+            "payload": payload_str,
+            "progress_label": target,
+        });
+        write_frame(&mut *writer, &frame).map_err(BuiltinIpcError::Io)?;
+
+        let mut answer = match recv_answer_for_seq(answer_rx, seq, cancel_flag, deadline) {
+            Ok(ans) => ans,
+            Err(RecvAnswerError::Cancelled) => {
+                send_child_cancel(&self.request_seq, call_index, writer)
+                    .map_err(BuiltinIpcError::Io)?;
+                return Err(BuiltinIpcError::Guest("cancelled".into()));
+            }
+            Err(RecvAnswerError::Disconnected) => {
+                return Err(BuiltinIpcError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "IPC channel closed while waiting for call-builtin answer",
+                )));
+            }
+        };
+        loop {
+            if !answer.ok {
+                return Err(BuiltinIpcError::Guest(format!(
+                    "{}: {}",
+                    if answer.code.is_empty() {
+                        "child_call_failed"
+                    } else {
+                        &answer.code
+                    },
+                    answer.detail
+                )));
+            }
+            match answer.state.as_str() {
+                "completed" | "succeeded" => {
+                    return Ok(if answer.result.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        answer.result
+                    });
+                }
+                "failed" | "canceled" | "cancelled" | "refused" => {
+                    return Err(BuiltinIpcError::Guest(format!(
+                        "builtin {target} {}: {}",
+                        answer.state,
+                        if answer.detail.is_empty() {
+                            &answer.code
+                        } else {
+                            &answer.detail
+                        }
+                    )));
+                }
+                _ => {
+                    if cancel_flag.load(Ordering::Acquire)
+                        || deadline.is_some_and(|dl| Instant::now() >= dl)
+                    {
+                        send_child_cancel(&self.request_seq, call_index, writer)
+                            .map_err(BuiltinIpcError::Io)?;
+                        return Err(BuiltinIpcError::Guest("cancelled".into()));
+                    }
+                    let sleep_dur = match deadline {
+                        Some(dl) => dl
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(20)),
+                        None => Duration::from_millis(20),
+                    };
+                    if !sleep_dur.is_zero() {
+                        std::thread::sleep(sleep_dur);
+                    }
+                    if cancel_flag.load(Ordering::Acquire)
+                        || deadline.is_some_and(|dl| Instant::now() >= dl)
+                    {
+                        send_child_cancel(&self.request_seq, call_index, writer)
+                            .map_err(BuiltinIpcError::Io)?;
+                        return Err(BuiltinIpcError::Guest("cancelled".into()));
+                    }
+                    let pseq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+                    write_frame(
+                        &mut *writer,
+                        &json!({
+                            "event": "request",
+                            "seq": pseq,
+                            "kind": "child_poll",
+                            "call_index": call_index,
+                        }),
+                    )
+                    .map_err(BuiltinIpcError::Io)?;
+                    answer = match recv_answer_for_seq(answer_rx, pseq, cancel_flag, deadline) {
+                        Ok(ans) => ans,
+                        Err(RecvAnswerError::Cancelled) => {
+                            send_child_cancel(&self.request_seq, call_index, writer)
+                                .map_err(BuiltinIpcError::Io)?;
+                            return Err(BuiltinIpcError::Guest("cancelled".into()));
+                        }
+                        Err(RecvAnswerError::Disconnected) => {
+                            return Err(BuiltinIpcError::Io(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "IPC channel closed while waiting for call-builtin poll answer",
+                            )));
+                        }
+                    };
+                }
+            }
+        }
+    }
+
     fn on_cancel(&mut self, request_id: &str) {
         mark_cancelled(&self.cancelled_ids, request_id);
         self.on_cancel_cleanup(request_id);
@@ -2602,6 +3241,7 @@ impl ExecutorSession {
     fn on_cancel_cleanup(&mut self, request_id: &str) {
         self.prepared.remove(request_id);
         self.prepared_quantize.remove(request_id);
+        self.wasm_prepared.remove(request_id);
         self.preview_deadlines.remove(request_id);
     }
 
@@ -2708,14 +3348,18 @@ impl ExecutorSession {
                 drop(loaded);
             }
             self.weightless_constructions.remove(name);
+            self.wasm_constructions.remove(name);
             self.prepared.retain(|_, p| p.construction != *name);
             self.prepared_quantize.retain(|_, p| p.construction != *name);
+            self.wasm_prepared.retain(|_, p| p.construction != *name);
         }
         self.evict_idle_llm_client_if_quiescent();
     }
 
     fn on_map(&mut self, map: executor_api::Map) -> Frame {
-        if self.weightless_constructions.contains(&map.construction) {
+        if self.weightless_constructions.contains(&map.construction)
+            || (self.wasm_plugin.is_some() && self.wasm_constructions.contains(&map.construction))
+        {
             return Frame {
                 reply: "map".into(),
                 ok: true,
@@ -2772,6 +3416,9 @@ impl ExecutorSession {
         invoke: executor_api::Invoke,
         writer: &mut W,
     ) -> io::Result<Frame> {
+        if let Some(plugin) = self.wasm_plugin.clone() {
+            return self.on_invoke_wasm(plugin, invoke, writer);
+        }
         let t0 = Instant::now();
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
         let prepared = self.prepared.remove(&invoke.request_id);
@@ -6032,6 +6679,124 @@ fn clear_cancel_flag(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>, reques
     map.remove(request_id);
 }
 
+enum BuiltinIpcError {
+    Guest(String),
+    Io(io::Error),
+}
+
+enum RecvAnswerError {
+    Cancelled,
+    Disconnected,
+}
+
+fn send_child_cancel<W: Write>(
+    request_seq: &AtomicU64,
+    call_index: u64,
+    writer: &mut W,
+) -> std::result::Result<(), io::Error> {
+    let cseq = request_seq.fetch_add(1, Ordering::Relaxed);
+    write_frame(
+        &mut *writer,
+        &json!({
+            "event": "request",
+            "seq": cseq,
+            "kind": "child_cancel",
+            "call_index": call_index,
+        }),
+    )
+}
+
+/// Resolve a `call-builtin` target strictly against `api::builtins::all()`.
+///
+/// Accepts `<package>/<function>`, `<org>/<package>/<function>`, or `<module>:<export>`,
+/// rejecting any non-builtin or internal callable so a `.wasm` guest can never escape the
+/// built-in Strassen/LLM catalog or invoke arbitrary/self targets.
+pub fn resolve_builtin_target(target: &str) -> std::result::Result<(String, String), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("call-builtin target must not be empty".into());
+    }
+    if let Some((module, export)) = trimmed.split_once(':') {
+        if module.is_empty() || export.is_empty() {
+            return Err(format!(
+                "invalid call-builtin target {target:?}; expected `<module>:<export>`"
+            ));
+        }
+        for builtin in api::builtins::all() {
+            let doc = builtin.interface_value();
+            for entry in api::interface::entrypoints(&doc) {
+                if api::interface::internal(entry) {
+                    continue;
+                }
+                if api::interface::callable(entry) == Some((module, export)) {
+                    return Ok((module.to_owned(), export.to_owned()));
+                }
+            }
+        }
+        return Err(format!(
+            "builtin_not_found: {target:?} does not match any public built-in Strassen/LLM callable"
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
+    let (pkg, func) = match parts.as_slice() {
+        [pkg, func] => (format!("_/{pkg}"), *func),
+        [org, pkg, func] => (format!("{org}/{pkg}"), *func),
+        _ => {
+            return Err(format!(
+                "invalid call-builtin target {target:?}; expected `<package>/<function>` or `<org>/<package>/<function>`"
+            ));
+        }
+    };
+    let Some(builtin) = api::builtins::find(&pkg) else {
+        return Err(format!(
+            "builtin_not_found: {target:?} does not match any installed built-in Strassen/LLM package"
+        ));
+    };
+    let doc = builtin.interface_value();
+    for entry in api::interface::entrypoints(&doc) {
+        if api::interface::internal(entry) {
+            continue;
+        }
+        if api::interface::name(entry) == Some(func)
+            && let Some((module, export)) = api::interface::callable(entry)
+        {
+            return Ok((module.to_owned(), export.to_owned()));
+        }
+    }
+    Err(format!(
+        "builtin_entrypoint_not_found: {target:?} does not match any public entrypoint of {pkg}"
+    ))
+}
+
+fn recv_answer_for_seq(
+    rx: &mpsc::Receiver<Answer>,
+    expected_seq: u64,
+    cancel_flag: &AtomicBool,
+    deadline: Option<Instant>,
+) -> std::result::Result<Answer, RecvAnswerError> {
+    loop {
+        if cancel_flag.load(Ordering::Acquire)
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            return Err(RecvAnswerError::Cancelled);
+        }
+        let timeout = match deadline {
+            Some(dl) => dl
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25)),
+            None => Duration::from_millis(25),
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(ans) if ans.seq == expected_seq => return Ok(ans),
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(RecvAnswerError::Disconnected);
+            }
+        }
+    }
+}
+
 /// Run the blocking `executor-api` frame loop over a connected byte stream until clean EOF.
 pub fn serve_stream<R: Read, W: Write + Send>(
     reader: &mut R,
@@ -6748,6 +7513,8 @@ mod tests {
             display_limit: vec![],
             display_pace: None,
             dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
         })
     }
 
@@ -7187,6 +7954,8 @@ mod tests {
                 display_limit: vec![],
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }),
             Command::Load(Box::new(Load {
                 construction: "sdxl-1".into(),
@@ -7456,6 +8225,8 @@ mod tests {
                 display_limit: vec![],
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }),
             sample_load_command(&header_path),
             // num_images=2 on OutputSchema::Single("image") must be refused!
@@ -7638,6 +8409,8 @@ mod tests {
                 display_limit: vec![],
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }),
             Command::Load(Box::new(Load {
                 construction: "h3-1".into(),
@@ -7908,6 +8681,8 @@ mod tests {
                     display_limit: vec![],
                     display_pace: None,
                     dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
                 }))
                 .unwrap()
                 .ok
@@ -8140,6 +8915,8 @@ mod tests {
                 display_limit: vec![],
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }),
             Command::Load(Box::new(Load {
                 construction: "h3-unified".into(),
@@ -8245,6 +9022,8 @@ mod tests {
                     display_limit: vec![],
                     display_pace: None,
                     dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
                 }))
                 .unwrap()
                 .ok
@@ -8438,6 +9217,8 @@ mod tests {
                     display_limit: vec![],
                     display_pace: None,
                     dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
                 }))
                 .unwrap()
                 .ok
@@ -9917,6 +10698,8 @@ mod tests {
                     display_limit: vec![],
                     display_pace: None,
                     dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
                 }))
                 .unwrap()
                 .ok
@@ -10099,6 +10882,8 @@ mod tests {
                     display_limit: vec![],
                     display_pace: None,
                     dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
                 }))
                 .unwrap()
                 .ok
@@ -10229,6 +11014,8 @@ mod tests {
                 display_limit: vec![],
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }))
             .expect("start reply");
         assert!(reply.ok);
@@ -10424,6 +11211,8 @@ mod tests {
                 display_limit: Vec::new(),
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }))
             .expect("start reply");
         assert!(start_uncapped.ok);
@@ -10450,6 +11239,8 @@ mod tests {
                 display_limit: Vec::new(),
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }))
             .expect("start reply");
         assert!(reply.ok);
@@ -10478,6 +11269,8 @@ mod tests {
                 display_limit: vec![20 * gib],
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }))
             .expect("start reply");
         assert!(reply.ok);
@@ -10507,6 +11300,8 @@ mod tests {
                 display_limit: Vec::new(),
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }))
             .expect("start reply");
         assert!(reply.ok);
@@ -10528,6 +11323,8 @@ mod tests {
                 display_limit: Vec::new(),
                 display_pace: None,
                 dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
             }))
             .expect("start reply");
         assert!(reply2.ok);

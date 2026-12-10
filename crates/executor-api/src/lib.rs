@@ -208,6 +208,36 @@ pub struct Start {
     /// replays against their calls as written.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dev: bool,
+    /// Optional path to a sandboxed WebAssembly Component Model package (`module.wasm`) hosted by
+    /// `cozy-runtime` via `wasmtime`. When set, invocations execute inside the Wasm sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_module: Option<PathBuf>,
+    /// Expected lowercase 64-hex SHA-256 digest of `wasm_module`. When set, `cozy-runtime`
+    /// verifies the bytes before compiling the component and refuses any mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_sha256: Option<String>,
+}
+
+impl Default for Start {
+    fn default() -> Self {
+        Self {
+            devices: String::new(),
+            application: String::new(),
+            package_interface: PathBuf::new(),
+            sequence_parallel_degree: 1,
+            import_only: false,
+            call_interfaces: Vec::new(),
+            constructions: Vec::new(),
+            memo: None,
+            gpu_memory_limit: None,
+            shared: false,
+            display_limit: Vec::new(),
+            display_pace: None,
+            dev: false,
+            wasm_module: None,
+            wasm_sha256: None,
+        }
+    }
 }
 
 /// How a call shares a GPU with the display it drives (`machine.display_pace`): it pauses

@@ -133,8 +133,8 @@ async fn priced_scoped(api: &Arc<Api>, ask: RunRequest) -> Result<Option<RunQuot
         None => crate::checkout::named(&ask.target).map(|(path, _)| crate::local_code::own(api, &path)).transpose()?,
     };
     let bound = match &code {
-        // Local code rents with its install, which the call then follows to its machine.
-        Some(code) => {
+        // Local `.wasm` files resolve directly without Python `local_code::source`.
+        Some(code) if !code.at.ends_with(".wasm") => {
             let on = ask.on.first().cloned().unwrap_or_else(|| default_on(api));
             let hub = hub(api, &ask.hub);
             let origin = api::config::Origin::parse(&hub)?;
@@ -142,7 +142,7 @@ async fn priced_scoped(api: &Arc<Api>, ask: RunRequest) -> Result<Option<RunQuot
             crate::maintenance_source::keep_derived(api,code,&source)?;
             crate::local_code::install_run(home, &hub, on, &source)
         }
-        None => match prepare(api, "quote", &ask, For::Quote).await? {
+        _ => match prepare(api, "quote", &ask, For::Quote).await? {
             Prepared::Run { submit, .. } => submit,
             Prepared::Install(_) | Prepared::Cozy(..) => unreachable!("a published target installs nothing first"),
         },
@@ -511,15 +511,29 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         Resolved::Release { cozy: Some(wanted), .. } => Some(Note { level: NoteLevel::Info, message: wanted.said() }),
         _ => None,
     };
+    let wasm_staged: Option<(String, Vec<StagedInput>)> = match &resolved {
+        Resolved::Release { wasm: Some(installed), .. } if purpose == For::Run => {
+            Some(installed.stage_card()?)
+        }
+        _ => None,
+    };
     let (package, function, code) = match &resolved {
         Resolved::Release { package, function, card, .. } => {
+            let card_ref = wasm_staged.as_ref().map(|(digest, _)| digest.as_str());
+            let extra_files: &[StagedInput] = wasm_staged
+                .as_ref()
+                .map_or(&[], |(_, files)| files.as_slice());
             let code = Code {
                 package,
                 interface: &card.interface,
                 summary: card.summary(),
                 release: Some(&card.release),
-                source: spec::Source::Release(Some(&card.release), card.digest().unwrap_or_default()),
-                files: &[],
+                source: spec::Source::Release(
+                    Some(&card.release),
+                    card.digest().unwrap_or_default(),
+                    card_ref,
+                ),
+                files: extra_files,
                 on: on.clone(),
             };
             (package.as_str(), function.as_deref(), code)

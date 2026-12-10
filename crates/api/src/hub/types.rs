@@ -522,6 +522,26 @@ pub struct PackageDeletion {
     pub package: String,
 }
 
+/// Metadata describing a WebAssembly Component Model package artifact (`.wasm`) attached to a
+/// release or install card.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WasmArtifact {
+    /// Lowercase 64-hex SHA-256 digest of `module.wasm`.
+    pub sha256: String,
+    /// Exact byte length of `module.wasm` (`<= 32 MiB`).
+    pub length: u64,
+    /// WIT contract version implemented by the component (e.g. `"cozy:package@0.1.0"`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub wit_version: String,
+    /// Optional Hub download URL for `module.wasm` (empty when pushed directly via `PUT /v1/objects`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// Optional publisher signature JSON document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Value>,
+}
+
 /// The exact files of one release: its interface, pyproject and lock as bytes, and its downloads.
 #[derive(Debug, Deserialize)]
 pub struct PackageInstallPlan {
@@ -532,11 +552,16 @@ pub struct PackageInstallPlan {
     #[serde(default, deserialize_with = "null_is_empty")]
     pub downloads: Vec<PackageInstallFile>,
     pub package_interface: ExactDocument,
+    #[serde(default)]
     pub pyproject: ExactDocument,
+    #[serde(default)]
     pub uv_lock: ExactDocument,
     /// Every file of the release, sorted by path: what `release_digest` is of (xs-196). Empty from a Hub before it.
     #[serde(default, deserialize_with = "null_is_empty")]
     pub release_files: Vec<PackageReleaseFile>,
+    /// Optional `.wasm` package artifact descriptor for sandboxed `wasmtime` execution.
+    #[serde(default)]
+    pub wasm: Option<WasmArtifact>,
 }
 
 /// One file a committed package release holds: its release path, digest and length.

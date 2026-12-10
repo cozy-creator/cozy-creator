@@ -86,10 +86,17 @@ fn refuse(code: &str, detail: impl std::fmt::Display) -> Error {
     Error::new(Kind::Validation, code, detail.to_string())
 }
 
-/// The package (a folder, or a script) and the function `path` names: `./dir`, `./dir/fn`, `./script.py`, `./script.py/fn`.
-/// None: it names neither here.
+/// The package (a folder, a `.wasm` module, or a script) and the function `path` names:
+/// `./dir`, `./dir/fn`, `./pkg.wasm`, `./pkg.wasm/fn`, `./script.py`, `./script.py/fn`.
+/// None: it names none of these here.
 pub fn split(path: &Path) -> Option<(PathBuf, Option<String>)> {
-    let package = |path: &Path| path.is_dir() || (path.is_file() && path.extension().is_some_and(|e| e == "py"));
+    let package = |path: &Path| {
+        path.is_dir()
+            || (path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e == "py" || e == "wasm"))
+    };
     if package(path) {
         return Some((path.to_owned(), None));
     }
@@ -110,6 +117,30 @@ pub fn plan(path: &Path) -> Result<SourcePlan, Error> {
         return Err(Error::new(Kind::NotFound, "target_not_found", format!("{} does not exist", path.display())));
     }
     let package = fs::canonicalize(path).map_err(unreadable)?;
+    let is_wasm = package.is_file() && package.extension().is_some_and(|e| e == "wasm");
+    if is_wasm {
+        let beside = package.parent().unwrap_or(&package).to_owned();
+        let mut names = vec![package.clone()];
+        if let Some(stem) = package.file_stem().and_then(|s| s.to_str()) {
+            let sibling_named = beside.join(format!("{stem}.interface.json"));
+            if sibling_named.is_file() {
+                names.push(sibling_named);
+            }
+        }
+        let sibling_default = beside.join("interface.json");
+        if sibling_default.is_file() {
+            names.push(sibling_default);
+        }
+        names.sort();
+        names.dedup();
+        return Ok(SourcePlan {
+            roots: vec![package.clone()],
+            files: names,
+            root: beside,
+            package,
+            left: vec![],
+        });
+    }
     let script = package.is_file();
     let beside = if script { package.parent().unwrap_or(&package).to_owned() } else { package.clone() };
     let locals = match script {

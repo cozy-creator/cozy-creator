@@ -29,10 +29,12 @@ use std::{
 use api::{
     builtins,
     calcifer::{
-        node,
+        StagedInput, node,
         tool::{self, InstalledPackage, PackageSource, Tool, UninstalledPackage},
     },
     error::Error,
+    hub::cards::Card,
+    ids::Digest,
     interface::Interface,
     names::{ROOT, shown},
     target::Published,
@@ -49,7 +51,7 @@ const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 /// Standard WebAssembly binary magic header (`\0asm`).
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
 /// Default WIT contract version recorded when none is explicitly provided.
-pub(crate) const DEFAULT_WIT_VERSION: &str = "strassen:v1@0.1.0";
+pub(crate) const DEFAULT_WIT_VERSION: &str = "cozy:package@0.1.0";
 
 const INDEX_FILE: &str = "installed.json";
 const MODULE_FILE: &str = "module.wasm";
@@ -89,6 +91,182 @@ struct InstalledRecord {
     installed_at_ms: u64,
     #[serde(default)]
     tools: Vec<String>,
+}
+
+/// Resolved `.wasm` package artifact ready to be staged and dispatched to a local or remote machine.
+#[derive(Debug)]
+pub(crate) struct InstalledWasm {
+    pub package: String,
+    pub version: String,
+    pub summary: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub wit_version: String,
+    pub wasm_path: PathBuf,
+    pub interface_doc: Value,
+    pub interface: Interface,
+    pub signature: Option<Value>,
+}
+
+impl InstalledWasm {
+    /// Build a synthetic [`Card`] suitable for Calcifer binding and description.
+    pub(crate) fn card(&self) -> Card {
+        let interface = Interface::parse(&self.interface_doc)
+            .expect("InstalledWasm holds a validated cozy.package.interface/1 document");
+        Card::from_wasm(
+            self.version.clone(),
+            &self.summary,
+            &self.sha256,
+            &self.wit_version,
+            self.size_bytes,
+            self.interface_doc.clone(),
+            interface,
+        )
+    }
+
+    /// Hold Engine's install card JSON in Calcifer's local store and return `(card_digest, inputs)`
+    /// containing BOTH the card object and `module.wasm` for `CarriedObject` / `PUT /v1/objects`
+    /// delivery to local or remote machines.
+    pub(crate) fn stage_card(&self) -> Result<(String, Vec<StagedInput>), Error> {
+        let card_doc = serde_json::json!({
+            "interface": self.interface_doc,
+            "digest": format!("sha256:{}", self.sha256),
+            "wasm": {
+                "sha256": self.sha256,
+                "length": self.size_bytes,
+                "wit_version": self.wit_version,
+                "url": "",
+                "signature": self.signature,
+            }
+        });
+        let card_bytes = serde_json::to_vec(&card_doc)
+            .map_err(|e| Error::internal("wasm_card_encode", e.to_string()))?;
+        let card_digest = crate::runs::files::hold(&card_bytes)?;
+        let card_path = crate::runs::files::held(&card_digest).ok_or_else(|| {
+            Error::internal("wasm_card_unheld", "held wasm install card disappeared".to_owned())
+        })?;
+        let wasm_digest: Digest = format!("sha256:{}", self.sha256)
+            .parse()
+            .map_err(|e: &str| Error::validation("wasm_sha256_invalid", e.to_owned()))?;
+        Ok((
+            card_digest.to_string(),
+            vec![
+                StagedInput {
+                    path: card_path,
+                    digest: card_digest,
+                    length: card_bytes.len() as u64,
+                },
+                StagedInput {
+                    path: self.wasm_path.clone(),
+                    digest: wasm_digest,
+                    length: self.size_bytes,
+                },
+            ],
+        ))
+    }
+
+    /// Resolve a direct local `.wasm` file (`cozy run ./my-pkg.wasm[/fn]`), reading an optional
+    /// sibling `<stem>.interface.json` or `interface.json`, or synthesizing a default
+    /// `cozy.package.interface/1` document if none is supplied alongside the `.wasm`.
+    pub(crate) fn from_local_wasm_file(
+        wasm_path: &Path,
+        sibling_interface: Option<&Path>,
+        requested_function: Option<&str>,
+    ) -> Result<Self, Error> {
+        let stem = wasm_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("plugin");
+        Self::from_local_wasm_blob(wasm_path, stem, None, sibling_interface, requested_function)
+    }
+
+    /// Resolve a `.wasm` blob (for example a content-addressed file from `runs::files::held`)
+    /// using an explicit logical package `stem`, verifying optional `expected_sha256`.
+    pub(crate) fn from_local_wasm_blob(
+        wasm_path: &Path,
+        stem: &str,
+        expected_sha256: Option<&str>,
+        sibling_interface: Option<&Path>,
+        requested_function: Option<&str>,
+    ) -> Result<Self, Error> {
+        let bytes = PackagesStore::read_local_wasm(wasm_path)?;
+        let sha256 = validate_wasm_bytes(&bytes, expected_sha256)?;
+        let size_bytes = bytes.len() as u64;
+        let sanitized_name: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let pkg_name = if sanitized_name.is_empty() {
+            "plugin".to_owned()
+        } else {
+            sanitized_name
+        };
+        let package = format!("local/{pkg_name}");
+        let (interface_doc, interface) = match sibling_interface {
+            Some(path) => {
+                let doc = PackagesStore::read_local_interface(path)?;
+                let iface = validate_interface(&doc)?;
+                (doc, iface)
+            }
+            None => {
+                let fn_name = requested_function
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("run");
+                let doc = synthesize_local_wasm_interface(&pkg_name, fn_name);
+                let iface = validate_interface(&doc)?;
+                (doc, iface)
+            }
+        };
+        Ok(Self {
+            package,
+            version: "local".to_owned(),
+            summary: format!("Local .wasm package ({stem}.wasm)"),
+            sha256,
+            size_bytes,
+            wit_version: DEFAULT_WIT_VERSION.to_owned(),
+            wasm_path: wasm_path.to_path_buf(),
+            interface_doc,
+            interface,
+            signature: None,
+        })
+    }
+}
+
+fn synthesize_local_wasm_interface(pkg_name: &str, entrypoint: &str) -> Value {
+    let module = pkg_name.replace(['-', '.'], "_");
+    serde_json::json!({
+        "format": "cozy.package.interface/1",
+        "application": format!("{module}:app"),
+        "entrypoints": [{
+            "name": entrypoint,
+            "description": format!("Execute {entrypoint} in local .wasm package {pkg_name}"),
+            "tool": { "label": pkg_name, "named": entrypoint },
+            "accelerator": false,
+            "invocable": {
+                "module": module,
+                "export": entrypoint,
+            },
+            "request": {
+                "fields": [
+                    { "name": "prompt", "type": "str", "wire": "optional", "default": "" },
+                    { "name": "input", "type": "str", "wire": "optional", "default": "" }
+                ]
+            },
+            "result": {
+                "fields": [
+                    { "name": "text", "type": "str" }
+                ]
+            },
+            "models": []
+        }]
+    })
 }
 
 /// Input payload for installing a validated `.wasm` package into [`PackagesStore`].
@@ -404,6 +582,48 @@ impl PackagesStore {
         Some((record.package.clone(), interface))
     }
 
+    /// Resolve a locally installed `.wasm` package (`~/.cozy/packages/<sha256>/`) with its verified
+    /// `module.wasm` path, `interface.json`, and optional `signature.json` for execution.
+    pub(crate) fn resolve_installed(&self, package: &str) -> Option<InstalledWasm> {
+        let canonical = validate_package_name(package).ok()?;
+        let index = self.read_index().ok()?;
+        let record = index.packages.get(&canonical)?;
+        if !self.verify_entry_present(record) {
+            return None;
+        }
+        let dir = self.blob_dir(&record.sha256).ok()?;
+        let meta_dir = self.package_meta_dir(&dir, &record.package).ok()?;
+        let wasm_path = dir.join(MODULE_FILE);
+        let iface_bytes =
+            read_bounded_nofollow(&meta_dir.join(INTERFACE_FILE), MAX_META_BYTES).ok()?;
+        let interface_doc: Value = serde_json::from_slice(&iface_bytes).ok()?;
+        let interface = Interface::parse(&interface_doc).ok()?;
+        let sig_path = meta_dir.join(SIGNATURE_FILE);
+        let signature = if is_regular_nofollow(&sig_path) {
+            read_bounded_nofollow(&sig_path, MAX_META_BYTES)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+        } else {
+            None
+        };
+        let actual_size = fs::symlink_metadata(&wasm_path).ok()?.len();
+        Some(InstalledWasm {
+            package: record.package.clone(),
+            version: record.version.clone(),
+            summary: record.summary.clone(),
+            sha256: record.sha256.clone(),
+            size_bytes: actual_size,
+            wit_version: record
+                .wit_version
+                .clone()
+                .unwrap_or_else(|| DEFAULT_WIT_VERSION.to_owned()),
+            wasm_path,
+            interface_doc,
+            interface,
+            signature,
+        })
+    }
+
     /// Read a local `.wasm` file from `path` safely (never following symlinks, capped at 32 MiB).
     pub(crate) fn read_local_wasm(path: &Path) -> Result<Vec<u8>, Error> {
         check_not_symlink(path)?;
@@ -427,6 +647,29 @@ impl PackagesStore {
             _ => Error::unavailable(
                 "wasm_file_unreadable",
                 format!("Could not read Wasm file {}: {e}", path.display()),
+            ),
+        })
+    }
+
+    /// Read a bounded file safely without following symlinks (used for uploaded tree manifests).
+    pub(crate) fn read_local_bytes_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Error> {
+        check_not_symlink(path)?;
+        read_bounded_nofollow(path, max_bytes).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => Error::not_found(
+                "file_not_found",
+                format!("File not found: {}", path.display()),
+            ),
+            io::ErrorKind::InvalidData => Error::validation(
+                "file_too_large",
+                format!("File {} exceeds the {} byte limit.", path.display(), max_bytes),
+            ),
+            _ if is_symlink_or_non_regular(&e) => Error::forbidden(
+                "package_store_symlink",
+                format!("Refusing to read symlink or non-regular file: {}", path.display()),
+            ),
+            _ => Error::unavailable(
+                "file_unreadable",
+                format!("Could not read {}: {e}", path.display()),
             ),
         })
     }
@@ -1188,5 +1431,61 @@ mod tests {
         fs::write(&big_iface, vec![b' '; MAX_META_BYTES + 1]).unwrap();
         let err = PackagesStore::read_local_interface(&big_iface).unwrap_err();
         assert_eq!(err.code, "package_interface_too_large");
+    }
+
+    #[test]
+    fn resolve_installed_and_local_wasm_file_stage_engine_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PackagesStore::new(dir.path().join("packages"));
+        let installed = store
+            .install(InstallInput {
+                package: "acme/filter".into(),
+                version: "0.2.0".into(),
+                summary: "Filter plugin".into(),
+                wasm_bytes: sample_wasm(),
+                expected_sha256: None,
+                interface_doc: sample_interface(),
+                wit_version: Some("cozy:package@0.1.0".into()),
+                signature: None,
+                origin: Some("local".into()),
+            })
+            .unwrap();
+
+        let resolved = store
+            .resolve_installed("acme/filter")
+            .expect("installed wasm package resolves");
+        assert_eq!(resolved.package, "acme/filter");
+        assert_eq!(resolved.version, "0.2.0");
+        assert_eq!(Some(resolved.sha256.as_str()), installed.sha256.as_deref());
+        assert!(resolved.wasm_path.is_file());
+        let card = resolved.card();
+        assert!(card.has_wasm_artifact());
+        assert_eq!(card.release, "0.2.0");
+
+        // Direct local .wasm file resolution works both without and with sibling interface.json.
+        let local_wasm = dir.path().join("my-pkg.wasm");
+        fs::write(&local_wasm, sample_wasm()).unwrap();
+        let bare = InstalledWasm::from_local_wasm_file(&local_wasm, None, Some("invert")).unwrap();
+        assert_eq!(bare.package, "local/my-pkg");
+        assert_eq!(bare.interface.public(), vec!["invert"]);
+        assert_eq!(api::code::split(&local_wasm), Some((local_wasm.clone(), None)));
+        assert_eq!(
+            api::code::split(&local_wasm.join("invert")),
+            Some((local_wasm.clone(), Some("invert".into())))
+        );
+        let plan = api::code::plan(&local_wasm).unwrap();
+        assert_eq!(plan.files().count(), 1);
+
+        let sibling_iface = dir.path().join("my-pkg.interface.json");
+        fs::write(
+            &sibling_iface,
+            serde_json::to_vec(&sample_interface()).unwrap(),
+        )
+        .unwrap();
+        let plan_with_iface = api::code::plan(&local_wasm).unwrap();
+        assert_eq!(plan_with_iface.files().count(), 2);
+        let with_iface =
+            InstalledWasm::from_local_wasm_file(&local_wasm, Some(&sibling_iface), None).unwrap();
+        assert_eq!(with_iface.interface.public(), vec!["apply"]);
     }
 }

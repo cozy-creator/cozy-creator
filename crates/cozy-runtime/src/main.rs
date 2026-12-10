@@ -60,6 +60,14 @@ struct Cli {
     #[arg(long = "precomputed-hidden-states", value_name = "PATH")]
     precomputed_hidden_states: Option<PathBuf>,
 
+    /// Optional `.wasm` package component path to host inside `wasmtime`.
+    #[arg(long = "wasm", value_name = "PATH")]
+    wasm: Option<PathBuf>,
+
+    /// Optional expected SHA-256 hex digest for `--wasm`.
+    #[arg(long = "wasm-sha256", value_name = "SHA256")]
+    wasm_sha256: Option<String>,
+
     /// Explicit opt-in deterministic CPU smoke/contract mode (no GPU required; for IPC contract testing).
     #[arg(long = "cpu-smoke", hide = true)]
     cpu_smoke: bool,
@@ -254,6 +262,9 @@ fn run(cli: Cli) -> strassen::Result<()> {
             cpu_smoke_mode: cli.cpu_smoke,
             host_ram_budget_bytes: None,
             llm_client,
+            wasm_module: cli.wasm,
+            wasm_sha256: cli.wasm_sha256,
+            ..ServerConfig::default()
         };
         return cozy_runtime::server::serve_connect(&endpoint, cfg);
     }
@@ -270,6 +281,9 @@ fn run(cli: Cli) -> strassen::Result<()> {
             cpu_smoke_mode: cli.cpu_smoke,
             host_ram_budget_bytes: None,
             llm_client,
+            wasm_module: cli.wasm,
+            wasm_sha256: cli.wasm_sha256,
+            ..ServerConfig::default()
         };
         return cozy_runtime::server::serve_listen(&socket, cfg);
     }

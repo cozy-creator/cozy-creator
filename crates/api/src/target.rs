@@ -37,11 +37,15 @@ pub fn spelled(text: &str, cwd: &Path, home: &Path) -> PathBuf {
     }
 }
 
-/// Local code `text` names, when it is written as a path or names a script here (`x.py`).
+/// Local code `text` names, when it is written as a path or names a `.wasm` / `.py` file here
+/// (`my-pkg.wasm`, `my-pkg.wasm/fn`, `x.py`).
 pub fn local(text: &str, cwd: &Path, home: &Path) -> Option<PathBuf> {
     let text = text.trim();
-    let script = text.ends_with(".py") && cwd.join(text).is_file();
-    (written_as_path(text) || script).then(|| spelled(text, cwd, home))
+    let script = (text.ends_with(".py") || text.ends_with(".wasm")) && cwd.join(text).is_file();
+    let wasm_with_fn = text
+        .split_once(".wasm/")
+        .is_some_and(|(stem, _)| cwd.join(format!("{stem}.wasm")).is_file());
+    (written_as_path(text) || script || wasm_with_fn).then(|| spelled(text, cwd, home))
 }
 
 impl Published {
