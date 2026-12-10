@@ -241,6 +241,7 @@ pub(crate) fn run_upscale_dat2_real_gpu_pipeline<W: Write>(
     warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     cancel_flag: &AtomicBool,
     writer: &mut W,
@@ -267,7 +268,7 @@ pub(crate) fn run_upscale_dat2_real_gpu_pipeline<W: Write>(
                     .with_device(device)
                     .with_sidecar_path(sidecar_path)
                     .with_vmm_streaming(false)
-                    .with_vram_budget_bytes(vram_budget_bytes),
+                    .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
             let base_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),

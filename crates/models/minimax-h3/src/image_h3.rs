@@ -896,20 +896,52 @@ pub fn unpatchify_h3_image_rows(
 ///   [`H3DecoderMode::Image2d`] mode into interleaved `RGB8` [`Rgb8FrameChunk`].
 #[derive(Debug)]
 pub struct H3ImageVaeBridge {
-    pub encoder: H3VaeEncoder,
+    pub encoder: Option<H3VaeEncoder>,
     pub decoder: H3ViTDecoder,
 }
 
 impl H3ImageVaeBridge {
     /// Wrap a loaded [`H3VaeEncoder`] and [`H3ViTDecoder`], enforcing `H3DecoderMode::Image2d`.
     pub fn new(encoder: H3VaeEncoder, decoder: H3ViTDecoder) -> Result<Self> {
+        let mut bridge = Self::decoder_only(decoder)?;
+        bridge.encoder = Some(encoder);
+        Ok(bridge)
+    }
+
+    /// Wrap a loaded [`H3ViTDecoder`] without eagerly loading [`H3VaeEncoder`] (for pure T2I
+    /// where Calcifer skips downloading optional `vae_encoder` weights). Call
+    /// [`Self::set_encoder`] lazily if a subsequent request supplies reference images.
+    pub fn decoder_only(decoder: H3ViTDecoder) -> Result<Self> {
         if decoder.config.mode != H3DecoderMode::Image2d {
             return Err(MinimaxH3Error::Config(format!(
                 "H3ImageVaeBridge requires H3DecoderMode::Image2d (got {:?})",
                 decoder.config.mode
             )));
         }
-        Ok(Self { encoder, decoder })
+        Ok(Self {
+            encoder: None,
+            decoder,
+        })
+    }
+
+    /// Attach a lazily loaded [`H3VaeEncoder`] for reference-image encoding.
+    pub fn set_encoder(&mut self, encoder: H3VaeEncoder) {
+        self.encoder = Some(encoder);
+    }
+
+    /// Returns `true` when [`H3VaeEncoder`] weights are already loaded on this bridge.
+    pub fn has_encoder(&self) -> bool {
+        self.encoder.is_some()
+    }
+
+    /// Spatial compression factor (`16` canonically; falls back to `decoder.config.patch_size_s`
+    /// when initialized decoder-only for pure T2I).
+    pub fn spatial_compression_ratio(&self) -> usize {
+        self.encoder
+            .as_ref()
+            .map_or(self.decoder.config.patch_size_s, |e| {
+                e.config.spatial_compression_ratio()
+            })
     }
 
     /// Encode one reference RGB8 image (`[height, width, 3]`, already bounded to `VAE_EDGES`)
@@ -939,7 +971,13 @@ impl H3ImageVaeBridge {
                 rgb8.len()
             )));
         }
-        let ratio = self.encoder.config.spatial_compression_ratio();
+        let encoder = self.encoder.as_ref().ok_or_else(|| {
+            MinimaxH3Error::Config(
+                "H3ImageVaeBridge::encode_reference_rgb8 requires a loaded H3VaeEncoder (bridge was initialized decoder-only for pure T2I)"
+                    .into(),
+            )
+        })?;
+        let ratio = encoder.config.spatial_compression_ratio();
         let crop_h = (height / ratio) * ratio;
         let crop_w = (width / ratio) * ratio;
         if crop_h < 2 * ratio || crop_w < 2 * ratio {
@@ -956,12 +994,12 @@ impl H3ImageVaeBridge {
             cropped.extend_from_slice(&rgb8[row_start..row_start + crop_w * 3]);
         }
         let norm_vals = normalize_rgb8_frames_to_ncthw(&cropped, 1, crop_h, crop_w)?;
-        let act_dtype = self.encoder.weights.conv_in.conv.weight.dtype;
+        let act_dtype = encoder.weights.conv_in.conv.weight.dtype;
         let pixels =
             upload_tensor_matching_dtype(ctx, &norm_vals, &[1, 3, 1, crop_h, crop_w], act_dtype)?;
-        let moments = self.encoder.encode_clip(ctx, &pixels, use_tiling)?;
+        let moments = encoder.encode_clip(ctx, &pixels, use_tiling)?;
         let (lat_h, lat_w) = (moments.dim(3)?, moments.dim(4)?);
-        let lc = self.encoder.config.latent_channels;
+        let lc = encoder.config.latent_channels;
         let expected_noise = lc * lat_h * lat_w;
         if posterior_noise.len() != expected_noise {
             return Err(MinimaxH3Error::Geometry(format!(
@@ -983,11 +1021,11 @@ impl H3ImageVaeBridge {
             .narrow(3, 0, even_h)?
             .narrow(4, 0, even_w)?
             .contiguous(ctx)?;
-        let stats = self.encoder.config.latent_stats()?;
+        let stats = encoder.config.latent_stats()?;
         let norm_5d = stats.normalize_tensor(ctx, &cropped_lat)?;
         Ok(norm_5d
             .contiguous(ctx)?
-            .view([1, self.encoder.config.latent_channels, even_h, even_w])?)
+            .view([1, encoder.config.latent_channels, even_h, even_w])?)
     }
 
     /// Decode normalized `[1, 24, H_lat, W_lat]` image latents through shared `H3ViTDecoder(Image2d)`

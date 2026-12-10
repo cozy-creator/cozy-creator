@@ -86,7 +86,13 @@ pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 /// Configuration for the `cozy-runtime` executor server process.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Fallback planning VRAM budget used when no explicit cap is supplied and live CUDA
+    /// device memory cannot be queried (e.g. CPU-only builds or `--cpu-smoke` mode).
     pub default_vram_bytes: u64,
+    /// Optional explicit hard VRAM cap from `--vram-gib`. When `None`, live CUDA workers leave
+    /// `varena` uncapped unless `Start.gpu_memory_limit` or `Start.display_limit` provides a
+    /// cap, and query the GPU's actual total VRAM via `cuDeviceTotalMem_v2` for planning budgets.
+    pub explicit_vram_cap_bytes: Option<u64>,
     pub target_arch: SmArch,
     /// `true` only when the operator explicitly passed `--arch <SM>` on the CLI. When `false`,
     /// live CUDA workers query `CudaBlockGraphRuntime::query_device_sm_code` and auto-select the
@@ -109,6 +115,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             default_vram_bytes: DEFAULT_VRAM_BUDGET_BYTES,
+            explicit_vram_cap_bytes: None,
             target_arch: SmArch::Sm120,
             target_arch_explicit: false,
             transport_challenge: String::new(),
@@ -128,6 +135,7 @@ struct StartFields {
     executor: &'static str,
     target_arch: SmArch,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     native_kernels: usize,
     fatbin_budget_mib: u64,
 }
@@ -313,6 +321,33 @@ struct ExecutionOutcome {
     peak_vram_bytes: u64,
 }
 
+/// Resolve effective `(hard_varena_cap_bytes, planning_vram_budget_bytes)` from CLI `--vram-gib`,
+/// `Start.gpu_memory_limit`, `Start.display_limit`, live CUDA total device VRAM, and CPU fallback.
+///
+/// - When no explicit cap is supplied (`cli_cap`, `gpu_memory_limit`, `display_limit` all unset/0),
+///   `hard_varena_cap_bytes` is `None` (uncapped `varena::set_limit(dev, None)`) and planning uses
+///   `live_device_total_bytes` (falling back to `fallback_budget_bytes` only without a live GPU).
+/// - When one or more explicit caps are present, the conservative minimum governs both the hard
+///   `varena` ceiling and the planning budget (clamped to `live_device_total_bytes` if known).
+pub(crate) fn resolve_vram_policy(
+    cli_cap: Option<u64>,
+    gpu_memory_limit: Option<u64>,
+    display_limit: &[u64],
+    live_device_total_bytes: Option<u64>,
+    fallback_budget_bytes: u64,
+) -> (Option<u64>, u64) {
+    let cli_cap = cli_cap.filter(|&n| n > 0);
+    let start_cap = gpu_memory_limit.filter(|&n| n > 0);
+    let display_cap = display_limit.iter().copied().filter(|&n| n > 0).min();
+    let cap = [cli_cap, start_cap, display_cap].into_iter().flatten().min();
+    let live_total = live_device_total_bytes.filter(|&n| n > 0);
+    let budget = match cap {
+        Some(c) => live_total.map_or(c, |total| c.min(total)),
+        None => live_total.unwrap_or(fallback_budget_bytes),
+    };
+    (cap, budget)
+}
+
 /// Stateful `executor-api` session hosted by `cozy-runtime`.
 pub struct ExecutorSession {
     config: ServerConfig,
@@ -321,6 +356,9 @@ pub struct ExecutorSession {
     application: String,
     package_interface: Option<Value>,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    start_gpu_memory_limit: Option<u64>,
+    start_display_limit: Vec<u64>,
     constructions: BTreeMap<String, LoadedConstruction>,
     prepared: BTreeMap<String, PreparedCall>,
     preview_deadlines: BTreeMap<String, Instant>,
@@ -336,7 +374,13 @@ impl ExecutorSession {
         if config.cpu_smoke_mode {
             config.llm_client.auto_spawn = false;
         }
-        let vram_budget_bytes = config.default_vram_bytes;
+        let (vram_cap_bytes, vram_budget_bytes) = resolve_vram_policy(
+            config.explicit_vram_cap_bytes,
+            None,
+            &[],
+            None,
+            config.default_vram_bytes,
+        );
         Self {
             config,
             started: false,
@@ -344,12 +388,25 @@ impl ExecutorSession {
             application: String::new(),
             package_interface: None,
             vram_budget_bytes,
+            vram_cap_bytes,
+            start_gpu_memory_limit: None,
+            start_display_limit: Vec::new(),
             constructions: BTreeMap::new(),
             prepared: BTreeMap::new(),
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
             llm_client_cache: None,
         }
+    }
+
+    /// Effective VRAM budget (in bytes) used for residency/streaming planning.
+    pub fn vram_budget_bytes(&self) -> u64 {
+        self.vram_budget_bytes
+    }
+
+    /// Optional hard VRAM ceiling (in bytes) passed to `varena::set_limit` (`None` = uncapped).
+    pub fn vram_cap_bytes(&self) -> Option<u64> {
+        self.vram_cap_bytes
     }
 
     pub fn loaded_construction_count(&self) -> usize {
@@ -447,16 +504,9 @@ impl ExecutorSession {
         } else if let Some(builtin) = api::builtins::find_by_application(&self.application) {
             self.package_interface = Some(builtin.interface_value());
         }
-        if let Some(limit) = start.gpu_memory_limit
-            && limit > 0
-        {
-            self.vram_budget_bytes = limit;
-        }
-        if let Some(&display_cap) = start.display_limit.first()
-            && display_cap > 0
-        {
-            self.vram_budget_bytes = self.vram_budget_bytes.min(display_cap);
-        }
+        self.start_gpu_memory_limit = start.gpu_memory_limit.filter(|&n| n > 0);
+        self.start_display_limit = start.display_limit;
+        self.refresh_live_vram_policy();
         let kernels_absent = if cfg!(feature = "cuda") {
             String::new()
         } else {
@@ -469,6 +519,7 @@ impl ExecutorSession {
             executor: "cozy-runtime",
             target_arch: self.config.target_arch,
             vram_budget_bytes: self.vram_budget_bytes,
+            vram_cap_bytes: self.vram_cap_bytes,
             native_kernels: reg.descriptors().len(),
             fatbin_budget_mib: reg.total_estimated_fatbin_mib(),
         })
@@ -496,6 +547,7 @@ impl ExecutorSession {
                     format!("cuda:{}", parse_first_cuda_device(&self.devices));
             }
             self.refresh_live_target_arch();
+            self.refresh_live_vram_policy();
         }
         if self.constructions.contains_key(&load.construction) {
             return Frame {
@@ -2009,6 +2061,7 @@ impl ExecutorSession {
         let output_schema = self.resolve_output_schema(&invoke.entrypoint);
         let devices = self.devices.clone();
         let vram_budget_bytes = self.vram_budget_bytes;
+        let vram_cap_bytes = self.vram_cap_bytes;
         let cpu_smoke_mode = self.config.cpu_smoke_mode;
         let sidecar_override = self.config.sidecar_path.clone();
         let target_arch = self.config.target_arch;
@@ -2088,6 +2141,7 @@ impl ExecutorSession {
                     &invoke,
                     &devices,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     target_arch,
                     target_arch_explicit,
                     sidecar_override.as_deref(),
@@ -2177,6 +2231,7 @@ impl ExecutorSession {
                     &invoke,
                     &devices,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     target_arch,
                     target_arch_explicit,
                     sidecar_override.as_deref(),
@@ -2268,6 +2323,7 @@ impl ExecutorSession {
                     &invoke,
                     &devices,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     target_arch,
                     target_arch_explicit,
                     sidecar_override.as_deref(),
@@ -2359,6 +2415,7 @@ impl ExecutorSession {
                     &invoke,
                     &devices,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     target_arch,
                     target_arch_explicit,
                     sidecar_override.as_deref(),
@@ -2427,6 +2484,7 @@ impl ExecutorSession {
                     &invoke,
                     &devices,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     target_arch,
                     target_arch_explicit,
                     sidecar_override.as_deref(),
@@ -2491,6 +2549,7 @@ impl ExecutorSession {
                     &invoke,
                     &devices,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     target_arch,
                     target_arch_explicit,
                     sidecar_override.as_deref(),
@@ -2565,6 +2624,7 @@ impl ExecutorSession {
                     &invoke,
                     &devices,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     target_arch,
                     target_arch_explicit,
                     sidecar_override.as_deref(),
@@ -2821,6 +2881,7 @@ impl ExecutorSession {
                 &invoke,
                 &devices,
                 vram_budget_bytes,
+                vram_cap_bytes,
                 target_arch,
                 target_arch_explicit,
                 sidecar_override.as_deref(),
@@ -2963,6 +3024,35 @@ impl ExecutorSession {
                 self.config.target_arch = live_arch;
             }
         }
+    }
+
+    /// Recompute `(self.vram_cap_bytes, self.vram_budget_bytes)` from explicit CLI/Start caps
+    /// and (when live CUDA is active) the physical GPU's total memory (`cuDeviceTotalMem_v2`).
+    fn refresh_live_vram_policy(&mut self) {
+        let live_total = self.query_live_device_total_mem();
+        let (cap, budget) = resolve_vram_policy(
+            self.config.explicit_vram_cap_bytes,
+            self.start_gpu_memory_limit,
+            &self.start_display_limit,
+            live_total,
+            self.config.default_vram_bytes,
+        );
+        self.vram_cap_bytes = cap;
+        self.vram_budget_bytes = budget;
+    }
+
+    fn query_live_device_total_mem(&self) -> Option<u64> {
+        #[cfg(feature = "cuda")]
+        if !self.config.cpu_smoke_mode && !self.devices.trim().is_empty() {
+            let device_ordinal = parse_first_cuda_device(&self.devices);
+            if let Ok(total) =
+                strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device_ordinal)
+                && total > 0
+            {
+                return Some(total);
+            }
+        }
+        None
     }
 }
 
@@ -3254,6 +3344,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     _invoke: &executor_api::Invoke,
     _devices: &str,
     _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
@@ -3278,6 +3369,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     invoke: &executor_api::Invoke,
     devices: &str,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
@@ -3311,6 +3403,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         Some(&loaded.warm_runner),
         device_ordinal,
         vram_budget_bytes,
+        vram_cap_bytes,
         &sidecar_path,
         llm_cfg,
         llm_cache,
@@ -3329,6 +3422,7 @@ fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
     _invoke: &executor_api::Invoke,
     _devices: &str,
     _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
@@ -3353,6 +3447,7 @@ fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
     invoke: &executor_api::Invoke,
     devices: &str,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
@@ -3385,6 +3480,7 @@ fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
         &checkpoints,
         device_ordinal,
         vram_budget_bytes,
+        vram_cap_bytes,
         &sidecar_path,
         llm_cfg,
         llm_cache,
@@ -3402,6 +3498,7 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     _invoke: &executor_api::Invoke,
     _devices: &str,
     _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
@@ -3425,6 +3522,7 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     invoke: &executor_api::Invoke,
     devices: &str,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
@@ -3458,6 +3556,7 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
         Some(&loaded.warm_runner),
         device_ordinal,
         vram_budget_bytes,
+        vram_cap_bytes,
         &sidecar_path,
         llm_cfg,
         llm_cache,
@@ -3475,6 +3574,7 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     _invoke: &executor_api::Invoke,
     _devices: &str,
     _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
@@ -3499,6 +3599,7 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     invoke: &executor_api::Invoke,
     devices: &str,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
@@ -3531,6 +3632,7 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
         &loaded.warm_runner,
         device_ordinal,
         vram_budget_bytes,
+        vram_cap_bytes,
         &sidecar_path,
         llm_cfg,
         llm_cache,
@@ -3548,6 +3650,7 @@ fn run_upscale_dat2_gpu_dispatch<W: Write>(
     _invoke: &executor_api::Invoke,
     _devices: &str,
     _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
@@ -3568,6 +3671,7 @@ fn run_upscale_dat2_gpu_dispatch<W: Write>(
     invoke: &executor_api::Invoke,
     devices: &str,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
@@ -3603,6 +3707,7 @@ fn run_upscale_dat2_gpu_dispatch<W: Write>(
         &loaded.warm_runner,
         device_ordinal,
         vram_budget_bytes,
+        vram_cap_bytes,
         &sidecar_path,
         cancel_flag,
         writer,
@@ -3617,6 +3722,7 @@ fn run_relayvsr_gpu_dispatch<W: Write>(
     _invoke: &executor_api::Invoke,
     _devices: &str,
     _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
@@ -3638,6 +3744,7 @@ fn run_relayvsr_gpu_dispatch<W: Write>(
     invoke: &executor_api::Invoke,
     devices: &str,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
@@ -3661,6 +3768,7 @@ fn run_relayvsr_gpu_dispatch<W: Write>(
         &loaded.warm_runner,
         device_ordinal,
         vram_budget_bytes,
+        vram_cap_bytes,
         &sidecar_path,
         work_dir,
         cancel_flag,
@@ -3676,6 +3784,7 @@ fn run_birefnet_gpu_dispatch<W: Write>(
     _invoke: &executor_api::Invoke,
     _devices: &str,
     _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
@@ -3696,6 +3805,7 @@ fn run_birefnet_gpu_dispatch<W: Write>(
     invoke: &executor_api::Invoke,
     devices: &str,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
@@ -3731,6 +3841,7 @@ fn run_birefnet_gpu_dispatch<W: Write>(
         &loaded.warm_runner,
         device_ordinal,
         vram_budget_bytes,
+        vram_cap_bytes,
         &sidecar_path,
         cancel_flag,
         writer,
@@ -3893,6 +4004,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     _invoke: &executor_api::Invoke,
     _devices: &str,
     _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
@@ -3927,6 +4039,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     invoke: &executor_api::Invoke,
     devices: &str,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
@@ -3976,6 +4089,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 &loaded.warm_runner,
                 device_ordinal,
                 vram_budget_bytes,
+                vram_cap_bytes,
                 &sidecar_path,
                 params,
                 flux2_extras,
@@ -4007,6 +4121,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 &loaded.warm_runner,
                 device_ordinal,
                 vram_budget_bytes,
+                vram_cap_bytes,
                 &sidecar_path,
                 params,
                 sdxl_extras,
@@ -4038,6 +4153,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     &sidecar_path,
                     params,
                     qwen2_extras,
@@ -4076,6 +4192,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     &sidecar_path,
                     llm_cfg,
                     llm_cache,
@@ -4113,6 +4230,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     &sidecar_path,
                     llm_cfg,
                     llm_cache,
@@ -4135,6 +4253,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     &sidecar_path,
                     params,
                     flux3_klein_extras,
@@ -4159,6 +4278,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     &sidecar_path,
                     params,
                     krea2_extras,
@@ -4183,6 +4303,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     &sidecar_path,
                     params,
                     moss_image_extras,
@@ -4232,6 +4353,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     &sidecar_path,
                     params,
                     fibo2_extras,
@@ -4280,6 +4402,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
+                    vram_cap_bytes,
                     &sidecar_path,
                     params,
                     anima_extras,
@@ -5193,7 +5316,13 @@ pub(crate) fn is_optional_companion_slot(slot_name: &str) -> bool {
             | "inpainting"
             | "identity"
             | "faceid"
+            | "faces"
+            | "face_identity"
+            | "face_adapter"
+            | "face_lora"
             | "buffalo"
+            | "vae_encoder"
+            | "edit"
             | "upsampler"
             | "edit_upsampler"
             | "upscaler"
@@ -8723,5 +8852,201 @@ mod tests {
         assert!(MinimaxH3Request::from_payload(&bad, "generate", &empty).is_err());
         assert!(MinimaxH3ImageRequest::from_payload(&bad, "generate", &empty).is_err());
         assert!(PH3ImageRequest::from_payload(&bad, "generate", &empty).is_err());
+    }
+
+    #[test]
+    fn vram_policy_uncapped_uses_live_gpu_total_and_honors_explicit_caps() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let h200_total = 141 * gib;
+
+        // 1. Uncapped GPU (no --vram-gib, Start.gpu_memory_limit=None, display_limit=[]):
+        //    must leave varena uncapped (None) and report real live GPU total (141 GiB), NOT 6 GiB!
+        assert_eq!(
+            resolve_vram_policy(None, None, &[], Some(h200_total), DEFAULT_VRAM_BUDGET_BYTES),
+            (None, h200_total),
+        );
+
+        // 2. Uncapped CPU-only / no-CUDA fallback: leaves cap None, uses fallback budget (6 GiB).
+        assert_eq!(
+            resolve_vram_policy(None, None, &[], None, DEFAULT_VRAM_BUDGET_BYTES),
+            (None, DEFAULT_VRAM_BUDGET_BYTES),
+        );
+
+        // 3. Explicit Start.gpu_memory_limit=Some(16 GiB) applies the requested cap.
+        assert_eq!(
+            resolve_vram_policy(None, Some(16 * gib), &[], Some(h200_total), DEFAULT_VRAM_BUDGET_BYTES),
+            (Some(16 * gib), 16 * gib),
+        );
+
+        // 4. Desktop display_limit applies min positive entry without bogus 6 GiB clamping!
+        assert_eq!(
+            resolve_vram_policy(
+                None,
+                None,
+                &[20 * gib, 18 * gib, 0],
+                Some(24 * gib),
+                DEFAULT_VRAM_BUDGET_BYTES,
+            ),
+            (Some(18 * gib), 18 * gib),
+        );
+
+        // 5. Explicit CLI --vram-gib applies cap even when Start.gpu_memory_limit is None.
+        assert_eq!(
+            resolve_vram_policy(Some(12 * gib), None, &[], Some(80 * gib), 12 * gib),
+            (Some(12 * gib), 12 * gib),
+        );
+
+        // 6. Both CLI --vram-gib and Start.gpu_memory_limit/display_limit present -> conservative min.
+        assert_eq!(
+            resolve_vram_policy(
+                Some(24 * gib),
+                Some(16 * gib),
+                &[20 * gib],
+                Some(80 * gib),
+                24 * gib,
+            ),
+            (Some(16 * gib), 16 * gib),
+        );
+
+        // 7. Explicit CLI cap exceeding physical card total clamps planning budget to live total.
+        assert_eq!(
+            resolve_vram_policy(Some(96 * gib), None, &[], Some(24 * gib), 96 * gib),
+            (Some(96 * gib), 24 * gib),
+        );
+    }
+
+    #[test]
+    fn executor_session_start_tracks_uncapped_vs_explicit_vram_limits() {
+        let gib = 1024_u64 * 1024 * 1024;
+
+        // (a) Uncapped Start { gpu_memory_limit: None, display_limit: [] } leaves vram_cap_bytes=None.
+        let mut uncapped = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        let start_uncapped = uncapped
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "0".into(),
+                application: "qwen_image_2:app".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: Vec::new(),
+                constructions: Vec::new(),
+                memo: None,
+                gpu_memory_limit: None,
+                shared: false,
+                display_limit: Vec::new(),
+                display_pace: None,
+                dev: false,
+            }))
+            .expect("start reply");
+        assert!(start_uncapped.ok);
+        assert_eq!(uncapped.vram_cap_bytes(), None);
+        assert!(start_uncapped.fields["vram_cap_bytes"].is_null());
+
+        // (b) Explicit Start.gpu_memory_limit=Some(16 GiB) applies exact cap and budget.
+        let mut capped_start = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        let reply = capped_start
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "0".into(),
+                application: "qwen_image_2:app".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: Vec::new(),
+                constructions: Vec::new(),
+                memo: None,
+                gpu_memory_limit: Some(16 * gib),
+                shared: false,
+                display_limit: Vec::new(),
+                display_pace: None,
+                dev: false,
+            }))
+            .expect("start reply");
+        assert!(reply.ok);
+        assert_eq!(capped_start.vram_cap_bytes(), Some(16 * gib));
+        assert_eq!(capped_start.vram_budget_bytes(), 16 * gib);
+        assert_eq!(reply.fields["vram_cap_bytes"], json!(16 * gib));
+        assert_eq!(reply.fields["vram_budget_bytes"], json!(16 * gib));
+
+        // (c) Desktop display_limit=[20 GiB] on uncapped CLI applies 20 GiB (NOT clamped to 6 GiB!).
+        let mut display_capped = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        let reply = display_capped
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "0".into(),
+                application: "sdxl:app".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: Vec::new(),
+                constructions: Vec::new(),
+                memo: None,
+                gpu_memory_limit: None,
+                shared: false,
+                display_limit: vec![20 * gib],
+                display_pace: None,
+                dev: false,
+            }))
+            .expect("start reply");
+        assert!(reply.ok);
+        assert_eq!(display_capped.vram_cap_bytes(), Some(20 * gib));
+        assert_eq!(display_capped.vram_budget_bytes(), 20 * gib);
+
+        // (d) Explicit CLI --vram-gib=12 applies cap when Start.gpu_memory_limit is None, and
+        //     yields to a stricter Start.gpu_memory_limit=Some(8 GiB) when both are set.
+        let mut cli_capped = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 12 * gib,
+            explicit_vram_cap_bytes: Some(12 * gib),
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        let reply = cli_capped
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "0".into(),
+                application: "fibo_2:app".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: Vec::new(),
+                constructions: Vec::new(),
+                memo: None,
+                gpu_memory_limit: None,
+                shared: false,
+                display_limit: Vec::new(),
+                display_pace: None,
+                dev: false,
+            }))
+            .expect("start reply");
+        assert!(reply.ok);
+        assert_eq!(cli_capped.vram_cap_bytes(), Some(12 * gib));
+        assert_eq!(cli_capped.vram_budget_bytes(), 12 * gib);
+
+        let reply2 = cli_capped
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "0".into(),
+                application: "fibo_2:app".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: Vec::new(),
+                constructions: Vec::new(),
+                memo: None,
+                gpu_memory_limit: Some(8 * gib),
+                shared: false,
+                display_limit: Vec::new(),
+                display_pace: None,
+                dev: false,
+            }))
+            .expect("start reply");
+        assert!(reply2.ok);
+        assert_eq!(cli_capped.vram_cap_bytes(), Some(8 * gib));
+        assert_eq!(cli_capped.vram_budget_bytes(), 8 * gib);
     }
 }

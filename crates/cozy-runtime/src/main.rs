@@ -78,7 +78,9 @@ struct Cli {
     #[arg(long)]
     arch: Option<String>,
 
-    /// Target GPU VRAM capacity cap in GiB (defaults to 6.0 GiB).
+    /// Optional hard GPU VRAM cap in GiB. When omitted, live CUDA workers leave `varena`
+    /// uncapped (honoring any `Start.gpu_memory_limit` / `Start.display_limit`) and query the
+    /// GPU's actual total VRAM; offline `--inspect-plan` defaults to 6.0 GiB.
     #[arg(long = "vram-gib")]
     vram_gib: Option<f64>,
 
@@ -133,13 +135,19 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> strassen::Result<()> {
     let explicit_arch = cli.arch.as_deref().map(SmArch::parse).transpose()?;
     let arch = explicit_arch.unwrap_or(SmArch::Sm120);
-    let vram_gib = cli.vram_gib.unwrap_or(6.0);
-    if !vram_gib.is_finite() || vram_gib <= 0.0 {
-        return Err(strassen::Error::Config(format!(
-            "--vram-gib must be a positive finite number, got {vram_gib}"
-        )));
-    }
-    let vram_bytes = (vram_gib * 1024.0 * 1024.0 * 1024.0) as u64;
+    let explicit_vram_bytes = match cli.vram_gib {
+        Some(v) => {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(strassen::Error::Config(format!(
+                    "--vram-gib must be a positive finite number, got {v}"
+                )));
+            }
+            Some((v * 1024.0 * 1024.0 * 1024.0) as u64)
+        }
+        None => None,
+    };
+    let inspect_vram_gib = cli.vram_gib.unwrap_or(6.0);
+    let vram_bytes = explicit_vram_bytes.unwrap_or(cozy_runtime::server::DEFAULT_VRAM_BUDGET_BYTES);
 
     if cli.kernels {
         let reg = KernelRegistry::native_inventory();
@@ -212,7 +220,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             );
             println!(
                 "Schedule ({:.2} GiB cap): mode={:?} | max_concurrent_blocks={} | peak={:.2} GiB | verified={}",
-                vram_gib,
+                inspect_vram_gib,
                 report.schedule_summary.mode,
                 report.schedule_summary.max_concurrent_blocks,
                 report.verification.peak_total_vram_bytes as f64 / gib,
@@ -237,6 +245,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
     if let Some(endpoint) = cli.connect {
         let cfg = ServerConfig {
             default_vram_bytes: vram_bytes,
+            explicit_vram_cap_bytes: explicit_vram_bytes,
             target_arch: arch,
             target_arch_explicit: explicit_arch.is_some(),
             transport_challenge: cli.challenge,
@@ -251,6 +260,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
     if let Some(socket) = cli.socket {
         let cfg = ServerConfig {
             default_vram_bytes: vram_bytes,
+            explicit_vram_cap_bytes: explicit_vram_bytes,
             target_arch: arch,
             target_arch_explicit: explicit_arch.is_some(),
             transport_challenge: cli.challenge,

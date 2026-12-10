@@ -174,6 +174,7 @@ type FnCuGraphInstantiateWithFlags =
 type FnCuGraphLaunch = unsafe extern "system" fn(CuGraphExec, CuStream) -> CuResult;
 type FnCuGraphExecDestroy = unsafe extern "system" fn(CuGraphExec) -> CuResult;
 type FnCuGraphDestroy = unsafe extern "system" fn(CuGraph) -> CuResult;
+type FnCuDeviceTotalMem = unsafe extern "system" fn(*mut usize, CuDevice) -> CuResult;
 
 /// Dynamically loaded CUDA Driver API table for explicit per-block `cuGraphLaunch` execution.
 pub struct CudaDriver {
@@ -182,6 +183,7 @@ pub struct CudaDriver {
     cu_device_get_count: FnCuDeviceGetCount,
     cu_device_get: FnCuDeviceGet,
     cu_device_get_attribute: FnCuDeviceGetAttribute,
+    cu_device_total_mem: FnCuDeviceTotalMem,
     cu_device_primary_ctx_retain: FnCuDevicePrimaryCtxRetain,
     cu_device_primary_ctx_release: FnCuDevicePrimaryCtxRelease,
     cu_ctx_set_current: FnCuCtxSetCurrent,
@@ -281,6 +283,7 @@ impl CudaDriver {
             cu_device_get_count: sym!(b"cuDeviceGetCount\0", FnCuDeviceGetCount),
             cu_device_get: sym!(b"cuDeviceGet\0", FnCuDeviceGet),
             cu_device_get_attribute: sym!(b"cuDeviceGetAttribute\0", FnCuDeviceGetAttribute),
+            cu_device_total_mem: sym!(b"cuDeviceTotalMem_v2\0", FnCuDeviceTotalMem),
             cu_device_primary_ctx_retain: sym!(
                 b"cuDevicePrimaryCtxRetain\0",
                 FnCuDevicePrimaryCtxRetain
@@ -388,6 +391,17 @@ impl CudaDriver {
             )
         })?;
         Ok(count)
+    }
+
+    /// Query total device memory in bytes (`cuDeviceTotalMem_v2`) without creating or retaining a
+    /// primary CUDA context.
+    pub fn device_total_mem(&self, device: CuDevice) -> Result<u64> {
+        let mut bytes: usize = 0;
+        // SAFETY: `bytes` is a valid out-pointer and `device` came from `cuDeviceGet`.
+        check_cu("cuDeviceTotalMem_v2", unsafe {
+            (self.cu_device_total_mem)(&mut bytes, device)
+        })?;
+        Ok(bytes as u64)
     }
 
     /// Retain the primary CUDA context for `device` (must be paired with `device_primary_ctx_release`).
@@ -1321,6 +1335,14 @@ impl CudaBlockGraphRuntime {
         let device = driver.device_get(device_ordinal)?;
         let (major, minor) = driver.device_compute_capability(device)?;
         Ok((major * 10 + minor) as u32)
+    }
+
+    /// Query total device memory in bytes (`cuDeviceTotalMem_v2`) for `device_ordinal`
+    /// without creating or retaining a primary CUDA context (safe before `varena::activate`).
+    pub fn query_device_total_mem(device_ordinal: c_int) -> Result<u64> {
+        let driver = CudaDriver::load()?;
+        let device = driver.device_get(device_ordinal)?;
+        driver.device_total_mem(device)
     }
 
     /// Query compute capability as `major * 10 + minor` (e.g. `89` for RTX 4090).

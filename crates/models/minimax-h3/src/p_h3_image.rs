@@ -1179,20 +1179,52 @@ pub fn finalize_ph3_image_latents(
 ///   [`H3DecoderMode::PH3Image3d`] mode (36L, `patch_size_t = 1`, fixed `FRAME_POSITION = -6/7`).
 #[derive(Debug)]
 pub struct PH3ImageVaeBridge {
-    pub encoder: H3VaeEncoder,
+    pub encoder: Option<H3VaeEncoder>,
     pub decoder: H3ViTDecoder,
 }
 
 impl PH3ImageVaeBridge {
     /// Wrap a loaded [`H3VaeEncoder`] and [`H3ViTDecoder`], enforcing `H3DecoderMode::PH3Image3d`.
     pub fn new(encoder: H3VaeEncoder, decoder: H3ViTDecoder) -> Result<Self> {
+        let mut bridge = Self::decoder_only(decoder)?;
+        bridge.encoder = Some(encoder);
+        Ok(bridge)
+    }
+
+    /// Wrap a loaded [`H3ViTDecoder`] without eagerly loading [`H3VaeEncoder`] (for pure T2I
+    /// where no reference/upscale image needs encoding). Call [`Self::set_encoder`] lazily if a
+    /// subsequent request supplies reference or upscale images.
+    pub fn decoder_only(decoder: H3ViTDecoder) -> Result<Self> {
         if decoder.config.mode != H3DecoderMode::PH3Image3d {
             return Err(MinimaxH3Error::Config(format!(
                 "PH3ImageVaeBridge requires H3DecoderMode::PH3Image3d (got {:?})",
                 decoder.config.mode
             )));
         }
-        Ok(Self { encoder, decoder })
+        Ok(Self {
+            encoder: None,
+            decoder,
+        })
+    }
+
+    /// Attach a lazily loaded [`H3VaeEncoder`] for reference/upscale picture encoding.
+    pub fn set_encoder(&mut self, encoder: H3VaeEncoder) {
+        self.encoder = Some(encoder);
+    }
+
+    /// Returns `true` when [`H3VaeEncoder`] weights are already loaded on this bridge.
+    pub fn has_encoder(&self) -> bool {
+        self.encoder.is_some()
+    }
+
+    /// Spatial compression factor (`16` canonically; falls back to `decoder.config.patch_size_s`
+    /// when initialized decoder-only for pure T2I).
+    pub fn spatial_compression_ratio(&self) -> usize {
+        self.encoder
+            .as_ref()
+            .map_or(self.decoder.config.patch_size_s, |e| {
+                e.config.spatial_compression_ratio()
+            })
     }
 
     /// Encode one RGB8 picture (`[height, width, 3]`, multiples of 32) into normalized
@@ -1205,7 +1237,13 @@ impl PH3ImageVaeBridge {
         height: usize,
         use_tiling: bool,
     ) -> Result<Tensor> {
-        let grid = self.encoder.config.spatial_compression_ratio() * 2;
+        let encoder = self.encoder.as_ref().ok_or_else(|| {
+            MinimaxH3Error::Config(
+                "PH3ImageVaeBridge::encode_picture_rgb8 requires a loaded H3VaeEncoder (bridge was initialized decoder-only for pure T2I)"
+                    .into(),
+            )
+        })?;
+        let grid = encoder.config.spatial_compression_ratio() * 2;
         if width == 0
             || height == 0
             || !width.is_multiple_of(grid)
@@ -1216,13 +1254,13 @@ impl PH3ImageVaeBridge {
             )));
         }
         let norm_vals = normalize_rgb8_frames_to_ncthw(rgb8, 1, height, width)?;
-        let act_dtype = self.encoder.weights.conv_in.conv.weight.dtype;
+        let act_dtype = encoder.weights.conv_in.conv.weight.dtype;
         let pixels =
             upload_tensor_matching_dtype(ctx, &norm_vals, &[1, 3, 1, height, width], act_dtype)?;
-        let moments = self.encoder.encode_clip(ctx, &pixels, use_tiling)?;
+        let moments = encoder.encode_clip(ctx, &pixels, use_tiling)?;
         let sampled = sample_posterior_tensor(ctx, &moments, PH3_IMAGE_ENCODE_SEED)?;
         let f16_rt = round_trip_f16_tensor(ctx, &sampled)?;
-        let stats = self.encoder.config.latent_stats()?;
+        let stats = encoder.config.latent_stats()?;
         stats.normalize_tensor(ctx, &f16_rt)
     }
 

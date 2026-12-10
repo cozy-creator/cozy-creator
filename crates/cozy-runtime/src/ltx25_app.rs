@@ -814,6 +814,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&mut Option<CozyLlamaClient>>,
@@ -891,7 +892,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
                     .with_device(device)
                     .with_sidecar_path(sidecar_path)
                     .with_vmm_streaming(true)
-                    .with_vram_budget_bytes(vram_budget_bytes),
+                    .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
 
             let dit_comp = checkpoints

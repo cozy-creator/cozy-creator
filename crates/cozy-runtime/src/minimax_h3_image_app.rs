@@ -330,7 +330,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
     let cfg = pipeline.config().clone();
-    let ratio = vae_bridge.encoder.config.spatial_compression_ratio() as u32;
+    let ratio = vae_bridge.spatial_compression_ratio() as u32;
     let target_lat_h = req.height / ratio;
     let target_lat_w = req.width / ratio;
     if target_lat_h == 0 || target_lat_w == 0 || !target_lat_h.is_multiple_of(2) || !target_lat_w.is_multiple_of(2) {
@@ -517,20 +517,25 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     Ok((images, false, peak_vram_bytes))
 }
 
-/// Resolved encoder + decoder checkpoints and component names for `minimax-h3-image`.
+/// Resolved encoder (optional for pure T2I) + decoder checkpoints and component names for
+/// `minimax-h3-image`.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 struct ResolvedH3ImageVae {
-    encoder_checkpoint: Arc<Checkpoint>,
-    encoder_component: String,
+    encoder: Option<(Arc<Checkpoint>, String)>,
     decoder_checkpoint: Arc<Checkpoint>,
     decoder_component: String,
 }
 
-/// Resolve the `(encoder, decoder)` VAE checkpoints and component names for `minimax-h3-image`.
+/// Resolve the `(optional encoder, required decoder)` VAE checkpoints and component names for
+/// `minimax-h3-image`.
 ///
 /// Always prefers `primary_checkpoint` over an optional companion `vae_checkpoint`, and explicitly
 /// excludes 3D `"video_vae"` (`patch_size_t = 4`, `Conv3d`) from `dec_ck` because it is never
 /// valid for [`minimax_h3::video_vae::decoder::H3DecoderMode::Image2d`].
+///
+/// `encoder` is optional because pure T2I (`references == []`) skips downloading the on-demand
+/// `vae_encoder` component in Calcifer; `H3VaeEncoder` is lazily loaded only when a request
+/// supplies reference images.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn resolve_h3_image_vae_components(
     primary_checkpoint: &Arc<Checkpoint>,
@@ -547,13 +552,7 @@ fn resolve_h3_image_vae_components(
         None
     };
 
-    let (encoder_checkpoint, encoder_component) =
-        find_comp(&["vae_encoder", "vae", "video_vae"]).ok_or_else(|| {
-            Error::Config(
-                "minimax-h3-image is missing required `vae_encoder`/`vae`/`video_vae` component in Load.models"
-                    .into(),
-            )
-        })?;
+    let encoder = find_comp(&["vae_encoder", "vae", "video_vae"]);
     let (decoder_checkpoint, decoder_component) =
         find_comp(&["vae_decoder", "vae"]).ok_or_else(|| {
             Error::Config(
@@ -562,8 +561,7 @@ fn resolve_h3_image_vae_components(
             )
         })?;
     Ok(ResolvedH3ImageVae {
-        encoder_checkpoint,
-        encoder_component,
+        encoder,
         decoder_checkpoint,
         decoder_component,
     })
@@ -577,8 +575,8 @@ pub(crate) fn build_minimax_h3_image_warm_key(
     device: i32,
     vram_budget_bytes: u64,
     primary_sha256: &str,
-    encoder_sha256: &str,
-    encoder_comp_name: &str,
+    encoder_sha256: Option<&str>,
+    encoder_comp_name: Option<&str>,
     decoder_sha256: &str,
     decoder_comp_name: &str,
     quant_policy: QuantPolicy,
@@ -591,8 +589,8 @@ pub(crate) fn build_minimax_h3_image_warm_key(
         decoder_sha256,
         quant_policy,
     )
-    .with_companion("vae_encoder", encoder_sha256)
-    .with_companion("vae_encoder_comp", encoder_comp_name)
+    .with_companion("vae_encoder", encoder_sha256.unwrap_or("none"))
+    .with_companion("vae_encoder_comp", encoder_comp_name.unwrap_or("none"))
     .with_companion("vae_decoder_comp", decoder_comp_name)
 }
 
@@ -614,6 +612,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&mut Option<CozyLlamaClient>>,
@@ -621,8 +620,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
     let ResolvedH3ImageVae {
-        encoder_checkpoint: enc_ck,
-        encoder_component: enc_comp_name,
+        encoder: enc_source,
         decoder_checkpoint: dec_ck,
         decoder_component: dec_comp_name,
     } = resolve_h3_image_vae_components(&primary_checkpoint, vae_checkpoint.as_ref())?;
@@ -632,8 +630,8 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
         device,
         vram_budget_bytes,
         &primary_checkpoint.id().sha256,
-        &enc_ck.id().sha256,
-        &enc_comp_name,
+        enc_source.as_ref().map(|(ck, _)| ck.id().sha256.as_str()),
+        enc_source.as_ref().map(|(_, name)| name.as_str()),
         &dec_ck.id().sha256,
         &dec_comp_name,
         quant_policy.clone(),
@@ -651,7 +649,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
                     .with_device(device)
                     .with_sidecar_path(sidecar_path)
                     .with_vmm_streaming(true)
-                    .with_vram_budget_bytes(vram_budget_bytes),
+                    .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
 
             let dit_comp = primary_checkpoint
@@ -676,25 +674,17 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
                 .map_err(|e| {
                     Error::Config(format!("minimax-h3-image VAE 2D decoder config: {e}"))
                 })?;
-            let enc_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                enc_ck,
-                &enc_comp_name,
-                QuantPolicy::force_bf16(),
-            )?;
             let dec_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
                 dec_ck,
                 &dec_comp_name,
                 quant_policy,
             )?;
-            let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader)
-                .map_err(|e| Error::Config(format!("minimax-h3-image VAE encoder init: {e}")))?;
             let decoder = H3ViTDecoder::load(dec_cfg, &dec_loader).map_err(|e| {
                 Error::Config(format!("minimax-h3-image VAE 2D decoder init: {e}"))
             })?;
             let vae_bridge =
-                H3ImageVaeBridge::new(encoder, decoder).map_err(|e| Error::Config(e.to_string()))?;
+                H3ImageVaeBridge::decoder_only(decoder).map_err(|e| Error::Config(e.to_string()))?;
 
             WarmMinimaxH3ImageRunner {
                 pipeline,
@@ -702,6 +692,31 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
             }
         }
     };
+
+    // Lazily load `H3VaeEncoder` ONLY when reference images are supplied (pure T2I skips
+    // downloading `vae_encoder` weights in Calcifer).
+    if !req.references.is_empty() && !warm.vae_bridge.has_encoder() {
+        let (enc_ck, enc_comp_name) = enc_source.ok_or_else(|| {
+            Error::Config(
+                "minimax-h3-image reference request requires `vae_encoder` weights, but no `vae_encoder`/`vae` component was bound in Load.models"
+                    .into(),
+            )
+        })?;
+        let enc_loader = WeightLoader::from_checkpoint_live(
+            Arc::clone(warm.pipeline.engine()),
+            enc_ck,
+            &enc_comp_name,
+            QuantPolicy::force_bf16(),
+        )?;
+        let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader).map_err(
+            |e| {
+                Error::Config(format!(
+                    "minimax-h3-image VAE encoder init for reference request (component `{enc_comp_name}`): {e}"
+                ))
+            },
+        )?;
+        warm.vae_bridge.set_encoder(encoder);
+    }
 
     let res = execute_minimax_h3_image_with_components(
         request_id,
@@ -916,8 +931,9 @@ mod tests {
         let primary_split = mk_ck(&["transformer", "vae_encoder", "vae_decoder"]);
         let companion_3d = mk_ck(&["video_vae"]);
         let resolved = resolve_h3_image_vae_components(&primary_split, Some(&companion_3d)).unwrap();
-        assert!(Arc::ptr_eq(&resolved.encoder_checkpoint, &primary_split));
-        assert_eq!(resolved.encoder_component, "vae_encoder");
+        let (enc_ck, enc_comp) = resolved.encoder.as_ref().expect("encoder resolved");
+        assert!(Arc::ptr_eq(enc_ck, &primary_split));
+        assert_eq!(enc_comp, "vae_encoder");
         assert!(Arc::ptr_eq(&resolved.decoder_checkpoint, &primary_split));
         assert_eq!(resolved.decoder_component, "vae_decoder");
 
@@ -937,9 +953,158 @@ mod tests {
         let companion_2d = mk_ck(&["vae_encoder", "vae_decoder"]);
         let resolved2 =
             resolve_h3_image_vae_components(&primary_dit_only, Some(&companion_2d)).unwrap();
-        assert!(Arc::ptr_eq(&resolved2.encoder_checkpoint, &companion_2d));
-        assert_eq!(resolved2.encoder_component, "vae_encoder");
+        let (enc_ck2, enc_comp2) = resolved2.encoder.as_ref().expect("companion encoder resolved");
+        assert!(Arc::ptr_eq(enc_ck2, &companion_2d));
+        assert_eq!(enc_comp2, "vae_encoder");
         assert!(Arc::ptr_eq(&resolved2.decoder_checkpoint, &companion_2d));
         assert_eq!(resolved2.decoder_component, "vae_decoder");
+
+        // 4. Pure T2I: primary has ONLY `transformer` + `vae_decoder` (no `vae_encoder` bound at all).
+        //    Must succeed with `encoder == None` so pure T2I never requires `vae_encoder` weights!
+        let primary_t2i = mk_ck(&["transformer", "vae_decoder"]);
+        let resolved3 = resolve_h3_image_vae_components(&primary_t2i, None).unwrap();
+        assert!(resolved3.encoder.is_none());
+        assert!(Arc::ptr_eq(&resolved3.decoder_checkpoint, &primary_t2i));
+        assert_eq!(resolved3.decoder_component, "vae_decoder");
+    }
+
+    #[test]
+    fn minimax_h3_image_pure_t2i_runs_decoder_only_and_lazy_encoder_enables_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h3-img-lazy-llm.ipc");
+        let listener = LocalListener::bind(&sock).unwrap();
+        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            listener,
+            32,
+            4,
+            vec![1; 4],
+            vec![49],
+        );
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(sock),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut dit = MinimaxH3Config::fl2va();
+        dit.variant = MinimaxH3Variant::Custom;
+        dit.modulation = MinimaxH3Modulation::Full;
+        dit.hidden_size = 32;
+        dit.num_attention_heads = 2;
+        dit.attention_head_dim = 16;
+        dit.ffn_dim = 64;
+        dit.num_layers = 1;
+        dit.num_refiner_layers = 1;
+        dit.in_channels = 24;
+        dit.audio_in_channels = 0;
+        dit.text_dim = 32;
+        dit.freq_dim = 16;
+        dit.time_embed_hidden_dim = 32;
+        dit.time_embed_dim = 32;
+        dit.rope_freq_dim = 2;
+
+        let enc_cfg = H3VaeEncoderConfig {
+            in_channels: 3,
+            latent_channels: 24,
+            block_out_channels: vec![8, 8],
+            layers_per_block: 1,
+            spatial_downsample_factors: vec![2, 2],
+            temporal_downsample_factors: vec![2, 2],
+            norm_num_groups: 4,
+            norm_eps: 1e-6,
+            clip_length: 5,
+            token_drop: 1,
+            tile_size: 16,
+            min_overlap: 4,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 24],
+            latents_std: vec![1.0; 24],
+        };
+        let dec_cfg = H3ViTDecoderConfig {
+            mode: H3DecoderMode::Image2d,
+            latent_channels: 24,
+            out_channels: 3,
+            num_layers: 1,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            ffn_mult: 2,
+            num_register_tokens: 1,
+            rope_dim_ratio: 0.5,
+            rope_theta: 10000.0,
+            norm_eps: 1e-6,
+            patch_size_t: 1,
+            patch_size_s: 4,
+            clip_length: 1,
+            token_drop: 0,
+            tile_size: 16,
+            min_overlap: 4,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 24],
+            latents_std: vec![1.0; 24],
+        };
+        let mut h3_img_cfg = MinimaxH3ImageConfig::canonical();
+        h3_img_cfg.dit = dit;
+        h3_img_cfg.vae_encoder = enc_cfg.clone();
+        h3_img_cfg.vae_decoder = dec_cfg.clone();
+
+        let mut pipeline =
+            MinimaxH3ImagePipeline::synthetic(Arc::clone(&engine), h3_img_cfg, QuantLane::Bf16, 17)
+                .unwrap();
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 19);
+        let decoder = H3ViTDecoder::load(dec_cfg, &vae_loader).unwrap();
+        // Pure T2I initializes bridge decoder-only (NO `H3VaeEncoder` loaded!).
+        let mut bridge = H3ImageVaeBridge::decoder_only(decoder).unwrap();
+        assert!(!bridge.has_encoder());
+
+        let t2i_req = MinimaxH3ImageRequest {
+            prompt: "minimal ceramic bowl on linen".into(),
+            width: 8,
+            height: 8,
+            megapixels: 2.0,
+            aspect_ratio: Some("1:1".into()),
+            references: Vec::new(),
+            seed: 5,
+            num_images: 1,
+            output_format: ImageFormat::Png,
+            hidden_states_path: None,
+        };
+        let mut sink = Vec::new();
+        let (images, cancelled, _peak) = execute_minimax_h3_image_with_components(
+            "req-h3-img-t2i-decoder-only",
+            &t2i_req,
+            &mut pipeline,
+            &mut bridge,
+            &llm_cfg,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .unwrap();
+        assert!(!cancelled);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Reference encoding on a decoder-only bridge fails with a clear contextual error.
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+        let ref_rgb = vec![128_u8; 8 * 8 * 3];
+        let noise = vec![0.0_f32; 24 * 2 * 2];
+        let err = bridge
+            .encode_reference_rgb8(&ctx, &ref_rgb, 8, 8, &noise, false)
+            .expect_err("decoder-only bridge must refuse reference encoding without encoder");
+        assert!(
+            err.to_string().contains("H3VaeEncoder"),
+            "unexpected error: {err}"
+        );
+
+        // Once lazily attached via `set_encoder`, reference encoding works cleanly.
+        let encoder = H3VaeEncoder::load(enc_cfg, &vae_loader).unwrap();
+        bridge.set_encoder(encoder);
+        assert!(bridge.has_encoder());
+        let lat = bridge
+            .encode_reference_rgb8(&ctx, &ref_rgb, 8, 8, &noise, false)
+            .unwrap();
+        assert_eq!(lat.shape(), &[1, 24, 2, 2]);
+        srv.join().unwrap();
     }
 }

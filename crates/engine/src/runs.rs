@@ -1488,8 +1488,7 @@ impl Runs {
         let entry = declared.expect("checked above");
         let degree = match (&plan, self.service.pool()) {
             (Some(plan), _) => plan.degree,
-            (None, Some(pool)) => pool
-                .degree(entry, spec.gpus),
+            (None, Some(pool)) => pool.degree_for(entry, Some(&generation.record), spec.gpus),
             (None, None) => 0,
         };
         let widths = match self.service.pool() {
