@@ -74,6 +74,14 @@ impl Generation {
         self.native_executor.is_some()
     }
 
+    /// True when this generation's executor supports multi-GPU distributed groups (`degree > 1`
+    /// with follower rank processes reporting `follower_pids` in `Start`).
+    pub(crate) fn supports_multi_gpu_group(&self) -> bool {
+        self.native_executor
+            .as_ref()
+            .is_none_or(crate::native_executor::NativeExecutor::supports_multi_gpu_group)
+    }
+
     pub(crate) fn owns(&self, application: &str, package: &str) -> bool {
         self.app(application).is_some_and(|(expected, ..)| expected == package)
     }
@@ -81,6 +89,11 @@ impl Generation {
     /// The GPU groups the constructing entrypoints of this environment (its own App's and its
     /// callees') run on `available` GPUs, smallest first: a workflow's allocation widths. None: no GPU.
     pub(crate) fn groups(&self, available: usize) -> Vec<u32> {
+        let available = if self.supports_multi_gpu_group() {
+            available
+        } else {
+            available.min(1)
+        };
         let mut groups: Vec<u32> = std::iter::once(&self.interface)
             .chain(self.callees.iter().map(|callee| &callee.interface))
             .flat_map(api::interface::entrypoints)

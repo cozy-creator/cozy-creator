@@ -2818,23 +2818,46 @@ impl Pool {
             self.retire_returned(&plan, start, &[birth]);
         }
     }
-    /// A call's degree as its declaration and this machine set it: 0 for `accelerator=False`
-    /// or a machine with no GPU, else its constructed slots' group, or the GPUs a call that
-    /// constructs nothing asks for (one by default), up to what the machine has.
-    pub(crate) fn degree(&self, entry: &serde_json::Value, wanted: u32) -> u32 {
+    /// A call's degree as its declaration, this machine, and `generation`'s executor set it:
+    /// 0 for `accelerator=False` or a machine with no GPU, else its constructed slots' group,
+    /// or the GPUs a call that constructs nothing asks for (one by default), up to what the
+    /// machine and executor support. Single-GPU-process native Strassen (`cozy-runtime`)
+    /// executors cap their scheduled degree to `1` even on multi-GPU hosts.
+    pub(crate) fn degree_for(
+        &self,
+        entry: &serde_json::Value,
+        generation: Option<&crate::catalog::Generation>,
+        wanted: u32,
+    ) -> u32 {
+        let multi_gpu = generation.is_none_or(crate::catalog::Generation::supports_multi_gpu_group);
+        self.degree_capped(entry, wanted, multi_gpu)
+    }
+
+    /// Compute a call's degree with an explicit `multi_gpu_group` capability flag.
+    pub(crate) fn degree_capped(
+        &self,
+        entry: &serde_json::Value,
+        wanted: u32,
+        multi_gpu_group: bool,
+    ) -> u32 {
+        let available = if multi_gpu_group {
+            self.devices.len()
+        } else {
+            self.devices.len().min(1)
+        };
         let models = entry.get("models").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
         let constructed: Vec<_> = models.into_iter().filter(constructed).collect();
         match entry.get("accelerator").and_then(serde_json::Value::as_bool) {
             Some(false) => 0,
-            _ if self.devices.is_empty() => 0,
+            _ if available == 0 => 0,
             // It constructs nothing: the GPUs it asks for, held by its one process, up to what there are.
             _ if constructed.is_empty() => {
-                if wanted as usize > self.devices.len() {
-                    tracing::warn!("{wanted} GPUs asked of a machine with {}: it runs on those", self.devices.len());
+                if wanted as usize > available {
+                    tracing::warn!("{wanted} GPUs asked of a machine/executor supporting {available}: it runs on {available}");
                 }
-                wanted.clamp(1, self.devices.len() as u32)
+                wanted.clamp(1, available as u32)
             }
-            _ => group_degree(&constructed, wanted, self.devices.len()),
+            _ => group_degree(&constructed, wanted, available),
         }
     }
 
@@ -2842,10 +2865,14 @@ impl Pool {
     /// constructed slots' groups; a deviceless root's, the groups of the calls it makes. A count
     /// asked for is the one width, as near it as it goes. None: it holds no GPU.
     pub(crate) fn widths(&self, entry: &serde_json::Value, generation: &crate::catalog::Generation, wanted: u32) -> Vec<u32> {
-        let available = self.devices.len();
+        let available = if generation.supports_multi_gpu_group() {
+            self.devices.len()
+        } else {
+            self.devices.len().min(1)
+        };
         let models: Vec<_> = (entry.get("models").and_then(serde_json::Value::as_array).into_iter().flatten())
             .filter(|model| constructed(model)).cloned().collect();
-        match self.degree(entry, wanted) {
+        match self.degree_for(entry, Some(generation), wanted) {
             0 if available == 0 => vec![],
             0 if wanted > 0 => vec![wanted.min(available as u32)],
             0 => generation.groups(available),
@@ -2868,6 +2895,7 @@ impl Pool {
         grants: &[ModelGrant],
         mut unbound: BTreeMap<String, (String, String)>,
         degree: u32,
+        multi_gpu_group: bool,
     ) -> io::Result<Plan> {
         let invalid = |detail: &str| io::Error::new(io::ErrorKind::InvalidData, detail.to_string());
         let interface: serde_json::Value =
@@ -2906,7 +2934,7 @@ impl Pool {
                 ));
             }
         }
-        let degree = self.degree(entry, degree);
+        let degree = self.degree_capped(entry, degree, multi_gpu_group);
         let (mut planned, mut sources) = (vec![], vec![]);
         for (model, (path, parameter, source_path)) in models.iter().zip(&slots) {
             if unbound.contains_key(parameter) {
@@ -3356,11 +3384,18 @@ impl Pool {
             Some(width) => plan.at(width)?,
             None => plan,
         };
+        // Single-GPU-process executors (e.g. native Strassen `cozy-runtime`) cannot form
+        // multi-GPU follower groups, so clamp any stale multi-GPU plan to 1 GPU before placement.
+        let plan = if !held.record.supports_multi_gpu_group() && plan.degree > 1 {
+            plan.at(1)?
+        } else {
+            plan
+        };
         // A call prepared before its root's lane was bound narrower (cl-1187) takes the widest group it declares there.
         let plan = match &lane {
             Some(lane) if plan.degree as usize > lane.len() && !plan.slots.is_empty() => {
                 let entry = api::interface::entrypoint(&held.record.interface, &record.invocation.entrypoint);
-                plan.at(entry.map_or(1, |entry| self.degree(entry, lane.len() as u32)))?
+                plan.at(entry.map_or(1, |entry| self.degree_for(entry, Some(&held.record), lane.len() as u32)))?
             }
             _ => plan,
         };

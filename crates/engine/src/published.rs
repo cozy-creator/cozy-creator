@@ -1824,6 +1824,7 @@ impl Publisher {
             true => "preparing the plan".to_owned(),
             false => format!("preparing the plan for {}", request.package),
         });
+        let multi_gpu_group = installation_supports_multi_gpu_group(service, installation);
         let plan = gpu
             .prepare_root(
                 installation,
@@ -1832,6 +1833,7 @@ impl Publisher {
                 &grants,
                 unbound,
                 request.gpus,
+                multi_gpu_group,
             )
             .map_err(|e| ("model_preparation_failed", e.to_string()))?;
         service
@@ -1868,7 +1870,17 @@ impl Publisher {
         let gpu = service.pool().ok_or(("capability_unavailable", "this machine runs no functions".to_string()))?;
         let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.caller_id(&request.run), ..Default::default() };
         let Granted { grants, unbound, .. } = self.grants(service, &gpu, installation, request, &job)?;
-        let plan = gpu.prepare_root(installation, &request.entrypoint, &request.choices, &grants, unbound, request.gpus)
+        let multi_gpu_group = installation_supports_multi_gpu_group(service, installation);
+        let plan = gpu
+            .prepare_root(
+                installation,
+                &request.entrypoint,
+                &request.choices,
+                &grants,
+                unbound,
+                request.gpus,
+                multi_gpu_group,
+            )
             .map_err(|e| ("model_preparation_failed", e.to_string()))?;
         Ok(Some(plan))
     }
@@ -1894,7 +1906,8 @@ impl Publisher {
             ))?;
         // The GPUs the call runs on (none for `accelerator=False`): what its models resolve for.
         let entry = api::interface::entrypoint(&interface, &request.entrypoint).cloned().unwrap_or_default();
-        let degree = gpu.degree(&entry, request.gpus);
+        let multi_gpu_group = installation_supports_multi_gpu_group(service, installation);
+        let degree = gpu.degree_capped(&entry, request.gpus, multi_gpu_group);
         let hardware = gpu.hardware(degree);
         let main = main_model(&slots);
         // One slot's grant, its Hub checkpoint and its warnings.
@@ -2258,20 +2271,23 @@ fn held_local(store: &Store, model: &str) -> Result<storage::Local, Failure> {
 }
 
 /// Promote transitive same-package GPU child model slots onto CPU-orchestrated parent entrypoints
-/// (`accelerator: false`, `models: []`, non-empty `calls` to internal GPU tasks — e.g.
-/// `_/moss-image/generate` -> `text_to_image`, `_/minimax-h3/upscale` -> `regenerate_shot`,
-/// `_/minimax-h3/generate` -> `fl2va_segment`) when publishing a native Strassen (`cozy-runtime`)
-/// generation.
+/// (`accelerator: false` with non-empty `calls` to internal GPU tasks — e.g.
+/// `_/moss-image/generate` / `image` -> `text_to_image`, `_/minimax-h3/upscale` -> `regenerate_shot`,
+/// `_/minimax-h3/generate` / `edit` -> `fl2va_segment` / `ref2va_segment`) when publishing a native
+/// Strassen (`cozy-runtime`) generation.
 ///
 /// In Python, these CPU parents ran Python orchestration code that invoked internal GPU children
 /// via `ChildCall` RPC. In Strassen zero-Python, `cozy-runtime` executes the full pipeline
 /// directly on GPU, so Engine must resolve and bind the child GPU models onto the parent's `Load`
 /// command and allocate a GPU for it.
 ///
-/// Entrypoints that already declare `models`, internal entrypoints, and `quantize` are left
-/// untouched. The primary callee's slots preserve their original `on_demand` flags; secondary
-/// callees' additional slots are marked `on_demand: true` so plain T2I does not eagerly download
-/// optional edit/controlnet/upscaler weights.
+/// CPU parents that already declare optional / `weights: true` slots (like `_/moss-image/generate`'s
+/// `edit_lora`, `pose`, `depth`, `canny`, `lineart`, `sketch` or `_/minimax-h3/edit`'s edit LoRA
+/// slots) preserve all parent slot declarations untouched and merge missing child GPU slots
+/// alongside them. GPU entrypoints that already declare `models`, internal entrypoints, and
+/// `quantize` are left untouched. The primary callee's slots preserve their original `on_demand`
+/// flags; secondary callees' additional slots are marked `on_demand: true` so plain T2I does not
+/// eagerly download optional edit/controlnet/upscaler weights.
 pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: &Value) -> Value {
     let mut normalized = interface.clone();
     let Some(entries_snapshot) = interface.get("entrypoints").and_then(Value::as_array) else {
@@ -2359,12 +2375,22 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
         if api::interface::internal(entry) || parent_name == api::interface::RECIPES {
             continue;
         }
-        if !api::interface::models(entry).is_empty() {
+        let existing_models = api::interface::models(entry).to_vec();
+        let has_calls = entry
+            .get("calls")
+            .and_then(Value::as_array)
+            .is_some_and(|c| !c.is_empty());
+        let is_cpu = api::interface::cpu(entry);
+        // Promote onto CPU-orchestrated parents (`accelerator: false`) with `calls` even when they
+        // already declare optional/`weights: true` slots (e.g. `_/moss-image/generate`,
+        // `_/moss-image/image`, `_/minimax-h3/edit`), as well as any non-internal parent with no
+        // declared `models`.
+        if !existing_models.is_empty() && !(is_cpu && has_calls) {
             continue;
         }
 
-        // Collect same-package GPU callees transitively from `calls`.
-        let mut collected: Vec<(String, Vec<Value>)> = Vec::new();
+        // Collect same-package GPU callees transitively from `calls` (cycle-safe via `visited`).
+        let mut collected: Vec<(String, Vec<Value>, bool)> = Vec::new();
         let mut visited: HashSet<String> = HashSet::from([parent_name.clone()]);
         let mut queue: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
         queue.push_back(entry.clone());
@@ -2385,6 +2411,10 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 if !visited.insert(call_fn.to_owned()) {
                     continue;
                 }
+                let call_disabled = call
+                    .get("needs")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim() == "false");
                 let callee_entry = by_name.get(call_fn);
                 if let Some(ce) = callee_entry {
                     if api::interface::cpu(ce) {
@@ -2412,7 +2442,7 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                     call_models
                 };
                 if !slots.is_empty() {
-                    collected.push((call_fn.to_owned(), slots));
+                    collected.push((call_fn.to_owned(), slots, call_disabled));
                 } else if let Some(ce) = callee_entry {
                     if ce
                         .get("calls")
@@ -2428,11 +2458,7 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
         // Legacy interface fallback (matching `api::interface::Interface::needs_gpu`):
         // an `accelerator: false` parent with no `calls` array in a package whose internal GPU
         // entrypoints declare models.
-        let has_calls = entry
-            .get("calls")
-            .and_then(Value::as_array)
-            .is_some_and(|c| !c.is_empty());
-        if collected.is_empty() && api::interface::cpu(entry) && !has_calls {
+        if collected.is_empty() && is_cpu && !has_calls {
             for other in entries_snapshot {
                 let Some(other_name) = api::interface::name(other) else {
                     continue;
@@ -2442,7 +2468,7 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 }
                 let slots = api::interface::models(other);
                 if !slots.is_empty() {
-                    collected.push((other_name.to_owned(), slots.to_vec()));
+                    collected.push((other_name.to_owned(), slots.to_vec(), false));
                 }
             }
         }
@@ -2451,13 +2477,39 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
             continue;
         }
 
-        collected.sort_by_key(|(callee_fn, _)| callee_priority(&parent_name, callee_fn));
+        collected.sort_by_key(|(callee_fn, _, disabled)| {
+            (*disabled, callee_priority(&parent_name, callee_fn))
+        });
 
-        let mut promoted: Vec<Value> = Vec::new();
+        let existing_count = existing_models.len();
+        let mut promoted: Vec<Value> = existing_models;
         let mut used_params: HashSet<String> = HashSet::new();
         let mut seen_param_default: HashSet<(String, String)> = HashSet::new();
 
-        for (callee_idx, (callee_fn, slots)) in collected.into_iter().enumerate() {
+        // Seed existing parent slot parameter names & defaults so promoted child slots never
+        // clobber parent declarations.
+        for existing in &promoted {
+            let orig_path = existing
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let raw_param = orig_path
+                .rsplit_once(".models.")
+                .map(|(_, p)| p)
+                .or_else(|| orig_path.rsplit('.').next())
+                .unwrap_or_default();
+            if !raw_param.is_empty() && !raw_param.contains('.') {
+                used_params.insert(raw_param.to_owned());
+                let default_str = existing
+                    .get("default")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                seen_param_default.insert((raw_param.to_owned(), default_str));
+            }
+        }
+
+        for (callee_idx, (callee_fn, slots, _disabled)) in collected.into_iter().enumerate() {
             let is_primary_callee = callee_idx == 0;
             for mut slot in slots {
                 let Some(slot_obj) = slot.as_object_mut() else {
@@ -2520,7 +2572,7 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
             }
         }
 
-        if !promoted.is_empty() {
+        if promoted.len() > existing_count {
             if let Some(entry_obj) = entry.as_object_mut() {
                 entry_obj.insert("models".into(), Value::Array(promoted));
                 if entry_obj.get("accelerator").and_then(Value::as_bool) == Some(false) {
@@ -3242,9 +3294,25 @@ fn elsewhere(markers: &[String], here: &str, machines: &[&str]) -> Option<String
     Some(markers.iter().map(named).collect::<Vec<_>>().join(", "))
 }
 
+/// Whether `installation`'s executor supports multi-GPU distributed follower groups (`degree > 1`).
+fn installation_supports_multi_gpu_group(service: &Service, installation: &Installation) -> bool {
+    if !installation.generation.is_empty() {
+        if let Ok(record) = service.catalog.record(&installation.generation) {
+            return record.supports_multi_gpu_group();
+        }
+    }
+    match crate::native_executor::NativeDiscovery::from_env().select(&installation.package) {
+        Ok(crate::native_executor::ExecutorChoice::Native(native)) => {
+            native.supports_multi_gpu_group()
+        }
+        _ => true,
+    }
+}
+
 /// Installation alias for a native Rust executor (`cozy-runtime` / `cozy-llm`) at `(origin, package, release)`.
-/// Versioned as `native-v2:` so pre-fix cached native installations with unpromoted CPU-parent
-/// interfaces are invalidated for both pinned and unpinned requests.
+/// Versioned as `native-v3:` so pre-fix cached native installations (both unpromoted `native:` and
+/// `native-v2:` where CPU parents with optional/adapter slots were skipped, or multi-GPU plans were
+/// cached for Strassen) are invalidated for both pinned and unpinned requests.
 fn native_release_alias_for(
     origin: &str,
     package: &str,
@@ -3252,7 +3320,7 @@ fn native_release_alias_for(
     native: &crate::native_executor::NativeExecutor,
 ) -> String {
     let key = format!(
-        "{origin}\0{package}\0{release}\0native-v2:{}:{}",
+        "{origin}\0{package}\0{release}\0native-v3:{}:{}",
         native.kind_str(),
         native.binary().display()
     );
@@ -3261,7 +3329,7 @@ fn native_release_alias_for(
 
 /// Pick the newest cached installation for an unpinned request (`request.release.is_empty()`),
 /// filtering out installations whose executor differs OR whose native alias does not match the
-/// current `native-v2:` schema (invalidating stale pre-fix `native:` installations).
+/// current `native-v3:` schema (invalidating stale pre-fix `native:` / `native-v2:` installations).
 fn select_unpinned_installation<'a>(
     held: &'a [Installation],
     package: &str,
@@ -3289,7 +3357,7 @@ mod tests {
     use crate::native_executor::NativeExecutor;
 
     #[test]
-    fn unpinned_native_lookup_ignores_stale_v1_alias_and_matches_native_v2() {
+    fn unpinned_native_lookup_ignores_stale_v1_and_v2_aliases_and_matches_native_v3() {
         let dir = tempfile::tempdir().unwrap();
         let fake_bin = dir.path().join("cozy-runtime");
         fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
@@ -3309,23 +3377,32 @@ mod tests {
 
         let gen_v1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let gen_v2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let gen_v3 = "cccccccccccccccccccccccccccccccc";
         publish_native_generation(dir.path(), gen_v1, package, "0.14.0", &interface, "sha256:v1", &native).unwrap();
         publish_native_generation(dir.path(), gen_v2, package, "0.14.0", &interface, "sha256:v2", &native).unwrap();
+        publish_native_generation(dir.path(), gen_v3, package, "0.14.0", &interface, "sha256:v3", &native).unwrap();
         let catalog = crate::catalog::Catalog::new(dir.path()).unwrap();
 
-        // Pre-fix `native:` alias (even on a newer release string) MUST be ignored.
-        let stale_key = format!(
+        // Both pre-fix `native:` and `native-v2:` aliases MUST be ignored.
+        let stale_v1_key = format!(
             "{origin}\0{package}\00.14.0\0native:{}:{}",
             native.kind_str(),
             native.binary().display()
         );
-        let stale_alias = format!("hub-{}", &sha256::hex_digest(stale_key.as_bytes())[..32]);
+        let stale_v2_key = format!(
+            "{origin}\0{package}\00.14.0\0native-v2:{}:{}",
+            native.kind_str(),
+            native.binary().display()
+        );
+        let stale_v1_alias = format!("hub-{}", &sha256::hex_digest(stale_v1_key.as_bytes())[..32]);
+        let stale_v2_alias = format!("hub-{}", &sha256::hex_digest(stale_v2_key.as_bytes())[..32]);
         let current_alias = native_release_alias_for(origin, package, "0.14.0", &native);
-        assert_ne!(stale_alias, current_alias);
+        assert_ne!(stale_v1_alias, current_alias);
+        assert_ne!(stale_v2_alias, current_alias);
 
-        let stale_install = Installation {
+        let stale_v1_install = Installation {
             actor: "a".into(),
-            alias: stale_alias,
+            alias: stale_v1_alias,
             generation: gen_v1.into(),
             package: package.into(),
             release: "0.14.0".into(),
@@ -3333,17 +3410,29 @@ mod tests {
             hub: origin.into(),
             manifest: String::new(),
         };
+        let stale_v2_install = Installation {
+            alias: stale_v2_alias,
+            generation: gen_v2.into(),
+            ..stale_v1_install.clone()
+        };
         assert!(
-            select_unpinned_installation(&[stale_install.clone()], package, origin, Some(&native), &catalog).is_none(),
-            "stale pre-fix native: installation must be ignored on unpinned lookup"
+            select_unpinned_installation(
+                &[stale_v1_install.clone(), stale_v2_install.clone()],
+                package,
+                origin,
+                Some(&native),
+                &catalog
+            )
+            .is_none(),
+            "stale pre-fix native: and native-v2: installations must be ignored on unpinned lookup"
         );
 
         let current_install = Installation {
             alias: current_alias.clone(),
-            generation: gen_v2.into(),
-            ..stale_install.clone()
+            generation: gen_v3.into(),
+            ..stale_v1_install.clone()
         };
-        let held = [stale_install, current_install];
+        let held = [stale_v1_install, stale_v2_install, current_install];
         let picked = select_unpinned_installation(
             &held,
             package,
@@ -3351,8 +3440,8 @@ mod tests {
             Some(&native),
             &catalog,
         )
-        .expect("current native-v2: installation must match unpinned lookup");
+        .expect("current native-v3: installation must match unpinned lookup");
         assert_eq!(picked.alias, current_alias);
-        assert_eq!(picked.generation, gen_v2);
+        assert_eq!(picked.generation, gen_v3);
     }
 }

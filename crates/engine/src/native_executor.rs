@@ -119,6 +119,18 @@ impl NativeExecutor {
         }
     }
 
+    /// Whether this native executor binary spawns multi-GPU follower ranks and reports
+    /// `follower_pids` in its `Start` reply (required by Calcifer for `degree > 1` groups).
+    ///
+    /// Native Strassen (`cozy-runtime`) currently executes as a single-GPU process returning
+    /// `follower_pids: []`, so multi-GPU group scheduling must cap it to `degree = 1`.
+    pub(crate) fn supports_multi_gpu_group(&self) -> bool {
+        match self {
+            Self::Strassen(_) => false,
+            Self::Llm(_) => true,
+        }
+    }
+
     /// CLI arguments to dial Engine's listening `executor-api` IPC endpoint.
     ///
     /// - `cozy-runtime` dials with `--connect <endpoint>`.
@@ -1982,5 +1994,223 @@ mod tests {
         assert_eq!(gen_h3_models[1]["on_demand"], true);
         assert_eq!(gen_h3_models[2]["path"], "generate.models.latent_upscaler");
         assert_eq!(gen_h3_models[2]["on_demand"], true);
+    }
+
+    #[test]
+    fn promote_native_parent_merges_gpu_children_when_parent_declares_optional_slots_and_cycles() {
+        use crate::published::promote_native_parent_entrypoint_models;
+
+        // 1. Real embedded `_/moss-image` builtin: `generate` and `image` are `accelerator: false`
+        //    and already declare 6 `weights: true` slots (`edit_lora`, `pose`, `depth`, `canny`,
+        //    `lineart`, `sketch`) while `model` + `text_encoder` live in `text_to_image`.
+        let moss_builtin = api::builtins::find_by_application("moss_image:app")
+            .expect("moss-image builtin present");
+        let promoted_moss =
+            promote_native_parent_entrypoint_models("_/moss-image", &moss_builtin.interface_value());
+
+        for parent_ep in ["generate", "image"] {
+            let ep = api::interface::entrypoint(&promoted_moss, parent_ep).unwrap();
+            assert!(
+                !api::interface::cpu(ep),
+                "moss-image/{parent_ep} must be scheduled on GPU after promotion"
+            );
+            let models = api::interface::models(ep);
+            // All 6 parent `weights: true` slots preserved verbatim + 2 promoted constructed slots.
+            assert_eq!(models.len(), 8, "moss-image/{parent_ep} models: {models:?}");
+            for slot in ["edit_lora", "pose", "depth", "canny", "lineart", "sketch"] {
+                let found = models
+                    .iter()
+                    .find(|m| m["path"] == format!("{parent_ep}.models.{slot}"))
+                    .unwrap_or_else(|| panic!("parent slot {slot} missing on {parent_ep}"));
+                assert_eq!(found["weights"], true, "parent slot {slot} must stay weights: true");
+            }
+            let main_model = models
+                .iter()
+                .find(|m| m["path"] == format!("{parent_ep}.models.model"))
+                .expect("promoted primary model slot present");
+            assert!(crate::gpu_service::constructed(main_model));
+            assert_ne!(main_model["on_demand"], true);
+            assert_eq!(main_model["source_path"], "text_to_image.models.model");
+
+            let te = models
+                .iter()
+                .find(|m| m["path"] == format!("{parent_ep}.models.text_encoder"))
+                .expect("promoted text_encoder slot present");
+            assert!(crate::gpu_service::constructed(te));
+            assert_ne!(te["on_demand"], true);
+            assert_eq!(te["source_path"], "text_to_image.models.text_encoder");
+        }
+        // `quantize` stays CPU and untouched; `image_to_image` keeps its own 2 GPU slots untouched.
+        assert!(api::interface::cpu(
+            api::interface::entrypoint(&promoted_moss, "quantize").unwrap()
+        ));
+        assert_eq!(
+            api::interface::models(
+                api::interface::entrypoint(&promoted_moss, "image_to_image").unwrap()
+            )
+            .len(),
+            2
+        );
+
+        // 2. Real embedded `_/minimax-h3` builtin: `edit` is `accelerator: false` with 5 parent
+        //    LoRA `weights: true` slots and `calls: [fl2va_segment(needs="false"), ref2va_segment(needs="true")]`.
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
+        let promoted_h3 =
+            promote_native_parent_entrypoint_models("_/minimax-h3", &h3_builtin.interface_value());
+        let h3_edit = api::interface::entrypoint(&promoted_h3, "edit").unwrap();
+        assert!(!api::interface::cpu(h3_edit), "minimax-h3/edit must be promoted to GPU");
+        let edit_models = api::interface::models(h3_edit);
+        for parent_slot in [
+            "character_swap",
+            "head_swap",
+            "style_transfer",
+            "vfx_edit",
+            "motion_transfer",
+        ] {
+            assert!(
+                edit_models
+                    .iter()
+                    .any(|m| m["path"] == format!("edit.models.{parent_slot}") && m["weights"] == true),
+                "minimax-h3/edit must preserve parent slot {parent_slot}"
+            );
+        }
+        // `ref2va_segment` (needs="true") must be promoted ahead of `fl2va_segment` (needs="false").
+        let edit_base = edit_models
+            .iter()
+            .find(|m| m["path"] == "edit.models.base_model")
+            .expect("edit must promote base_model");
+        assert_eq!(edit_base["source_path"], "ref2va_segment.models.base_model");
+        assert_ne!(edit_base["on_demand"], true);
+        assert!(api::interface::cpu(
+            api::interface::entrypoint(&promoted_h3, "quantize").unwrap()
+        ));
+
+        // 3. Transitive cycle protection + parent slot name collision (no clobber!).
+        let cyclic = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "cyclic:app",
+            "entrypoints": [
+                {
+                    "name": "parent",
+                    "accelerator": false,
+                    "models": [
+                        { "path": "parent.models.model", "class": "Model", "default": "org/parent-lora@0.1.0", "weights": true }
+                    ],
+                    "calls": [
+                        { "package": "cyclic", "function": "mid_cpu" }
+                    ]
+                },
+                {
+                    "name": "mid_cpu",
+                    "accelerator": false,
+                    "internal": true,
+                    "models": [],
+                    "calls": [
+                        { "package": "cyclic", "function": "parent" },
+                        { "package": "cyclic", "function": "leaf_gpu" }
+                    ]
+                },
+                {
+                    "name": "leaf_gpu",
+                    "internal": true,
+                    "models": [
+                        { "path": "leaf_gpu.models.model", "class": "LeafDit", "default": "org/leaf-dit@0.1.0" },
+                        { "path": "leaf_gpu.models.text_encoder", "class": "LeafTe", "default": "org/leaf-te@0.1.0" }
+                    ]
+                }
+            ]
+        });
+        let promoted_cyclic = promote_native_parent_entrypoint_models("_/cyclic", &cyclic);
+        let parent = api::interface::entrypoint(&promoted_cyclic, "parent").unwrap();
+        assert!(!api::interface::cpu(parent));
+        let p_models = api::interface::models(parent);
+        assert_eq!(p_models.len(), 3);
+        // Existing parent `model` slot MUST remain intact (not clobbered).
+        assert_eq!(p_models[0]["path"], "parent.models.model");
+        assert_eq!(p_models[0]["default"], "org/parent-lora@0.1.0");
+        assert_eq!(p_models[0]["weights"], true);
+        // Child `model` slot disambiguated to `leaf_gpu_model`, `text_encoder` promoted directly.
+        assert_eq!(p_models[1]["path"], "parent.models.leaf_gpu_model");
+        assert_eq!(p_models[1]["default"], "org/leaf-dit@0.1.0");
+        assert_eq!(p_models[2]["path"], "parent.models.text_encoder");
+    }
+
+    #[test]
+    fn native_strassen_caps_multi_gpu_group_degree_to_one_on_multi_gpu_host() {
+        use crate::published::publish_native_generation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(tensorfs::store::Store::open(dir.path().join("store")).unwrap());
+        let gpu_cfg: crate::gpu_service::GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0,1" })).unwrap();
+        let pool = crate::gpu_service::Pool::new(&dir.path().join("pool"), gpu_cfg, store)
+            .expect("2-GPU pool init");
+
+        let fake_runtime = dir.path().join("cozy-runtime");
+        let fake_llm = dir.path().join("cozy-llama");
+        make_fake_exec(&fake_runtime);
+        make_fake_exec(&fake_llm);
+
+        // Publish real `_/minimax-h3` (which declares `sequence_parallel.degrees: [2, 4, 7, 8]`)
+        // under `NativeExecutor::Strassen`.
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
+        let gens_dir = dir.path().join("gens");
+        let h3_gen_id = "11111111111111111111111111111111";
+        publish_native_generation(
+            &gens_dir,
+            h3_gen_id,
+            "_/minimax-h3",
+            "0.17.0",
+            &h3_builtin.interface_value(),
+            "sha256:h3",
+            &NativeExecutor::Strassen(fake_runtime.clone()),
+        )
+        .unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let h3_held = catalog.resolve(h3_gen_id).unwrap();
+        let upscale_entry =
+            api::interface::entrypoint(&h3_held.record.interface, "upscale").unwrap();
+
+        // On a 2-GPU host:
+        // - `Generation::groups(2)` caps Strassen to `[1]`
+        // - Auto-scheduled `degree_for(..., wanted=0)` returns `1` (never 2 -> never `group_unformed`!)
+        // - Explicit `--gpus 2` (`wanted=2`) also cleanly caps to `1`
+        // - `widths(..., wanted=0)` returns `[1]`
+        assert_eq!(h3_held.record.groups(2), vec![1]);
+        assert_eq!(pool.degree_for(upscale_entry, Some(&h3_held.record), 0), 1);
+        assert_eq!(pool.degree_for(upscale_entry, Some(&h3_held.record), 2), 1);
+        assert_eq!(pool.widths(upscale_entry, &h3_held.record, 0), vec![1]);
+
+        // Also verify `_/ltx-2.5/generate` (direct GPU entrypoint declaring `degrees: [2, 4, 8]`).
+        let ltx_builtin =
+            api::builtins::find_by_application("ltx_2_5:app").expect("ltx-2.5 builtin present");
+        let ltx_gen_id = "22222222222222222222222222222222";
+        publish_native_generation(
+            &gens_dir,
+            ltx_gen_id,
+            "_/ltx-2.5",
+            "0.1.0",
+            &ltx_builtin.interface_value(),
+            "sha256:ltx",
+            &NativeExecutor::Strassen(fake_runtime),
+        )
+        .unwrap();
+        let ltx_held = catalog.resolve(ltx_gen_id).unwrap();
+        let ltx_gen_entry =
+            api::interface::entrypoint(&ltx_held.record.interface, "generate").unwrap();
+        assert_eq!(ltx_held.record.groups(2), vec![1]);
+        assert_eq!(pool.degree_for(ltx_gen_entry, Some(&ltx_held.record), 0), 1);
+        assert_eq!(pool.widths(ltx_gen_entry, &ltx_held.record, 0), vec![1]);
+
+        // Non-Strassen multi-GPU-capable generation (e.g. Python or Llm) still schedules `degree=2`.
+        let mut multi_gpu_record = h3_held.record.clone();
+        multi_gpu_record.native_executor = None;
+        assert_eq!(pool.degree_for(upscale_entry, Some(&multi_gpu_record), 0), 2);
+        assert_eq!(pool.widths(upscale_entry, &multi_gpu_record, 0), vec![1, 2]);
+        multi_gpu_record.native_executor = Some(NativeExecutor::Llm(fake_llm));
+        assert!(multi_gpu_record.supports_multi_gpu_group());
+        assert_eq!(pool.degree_for(upscale_entry, Some(&multi_gpu_record), 0), 2);
     }
 }

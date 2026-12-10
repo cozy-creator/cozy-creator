@@ -760,8 +760,12 @@ mod tests {
             build_p_h3_image_warm_key(0, 48 << 30, "p", "v", "vae", "c2", "text_connector", QuantPolicy::auto()),
         );
         assert_ne!(
-            build_minimax_h3_image_warm_key(0, 48 << 30, "p", "e1", "vae", "d1", "vae", QuantPolicy::auto()),
-            build_minimax_h3_image_warm_key(0, 48 << 30, "p", "e2", "vae", "d1", "vae", QuantPolicy::auto()),
+            build_minimax_h3_image_warm_key(0, 48 << 30, "p", Some("e1"), Some("vae"), "d1", "vae", QuantPolicy::auto()),
+            build_minimax_h3_image_warm_key(0, 48 << 30, "p", Some("e2"), Some("vae"), "d1", "vae", QuantPolicy::auto()),
+        );
+        assert_ne!(
+            build_minimax_h3_image_warm_key(0, 48 << 30, "p", None, None, "d1", "vae_decoder", QuantPolicy::auto()),
+            build_minimax_h3_image_warm_key(0, 48 << 30, "p", Some("e1"), Some("vae_encoder"), "d1", "vae_decoder", QuantPolicy::auto()),
         );
         assert_ne!(
             build_flux3_klein_warm_key(0, 24 << 30, "p", "v", QuantPolicy::auto()),

@@ -2238,11 +2238,20 @@ impl CachedH3Adapters {
 pub(crate) struct WarmMinimaxH3Runner {
     engine: Arc<Engine>,
     pipeline: MinimaxH3Pipeline,
-    video_encoder: H3VaeEncoder,
+    video_encoder: Option<H3VaeEncoder>,
     video_decoder: H3ViTDecoder,
     audio_ctx: StepCtx,
     audio_vae: H3AudioVae,
     adapters: CachedH3Adapters,
+}
+
+#[cfg(feature = "cuda")]
+fn minimax_h3_request_needs_video_encoder(req: &MinimaxH3Request) -> bool {
+    req.first_frame.is_some()
+        || req.last_frame.is_some()
+        || req.guide_video.is_some()
+        || req.references.iter().any(|r| r.kind != RefKind::Audio)
+        || req.retake.as_ref().is_some_and(|r| r.source_video.is_some())
 }
 
 /// Live CUDA GPU execution entrypoint for `ModelFamily::MinimaxH3` (uncached convenience wrapper).
@@ -2269,6 +2278,7 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
         None,
         device,
         vram_budget_bytes,
+        Some(vram_budget_bytes),
         sidecar_path,
         llm_cfg,
         llm_cache,
@@ -2290,6 +2300,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
     warm_cache: Option<&ConstructionWarmCache>,
     device: i32,
     vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&mut Option<CozyLlamaClient>>,
@@ -2386,7 +2397,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
                     .with_device(device)
                     .with_sidecar_path(sidecar_path)
                     .with_vmm_streaming(true)
-                    .with_vram_budget_bytes(vram_budget_bytes),
+                    .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
             let loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
@@ -2394,7 +2405,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
                 trunk_name,
                 quant_policy,
             )?
-            .with_vram_budget(vram_budget_bytes, 512 * 1024 * 1024);
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
 
             // Extract companion TensorFS PDD-8 Turbo checkpoint (`fl2va_turbo` / `ref2va_turbo`) once when
             // `req.turbo == true` and no explicit file or byte override was provided, scoped to the
@@ -2436,15 +2447,6 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
                 pipeline = pipeline.with_dist(Arc::clone(pg));
             }
 
-            let v_enc_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(vae_ck),
-                vae_comp_name,
-                QuantPolicy::force_bf16(),
-            )?;
-            let video_encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &v_enc_loader)
-                .map_err(|e| Error::Config(format!("H3VaeEncoder::load failed: {e}")))?;
-
             let v_dec_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
                 Arc::clone(vae_ck),
@@ -2460,7 +2462,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
             WarmMinimaxH3Runner {
                 engine,
                 pipeline,
-                video_encoder,
+                video_encoder: None,
                 video_decoder,
                 audio_ctx,
                 audio_vae,
@@ -2469,11 +2471,24 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         }
     };
 
+    // Lazily load `H3VaeEncoder` ONLY when the request supplies visual conditioning inputs.
+    if minimax_h3_request_needs_video_encoder(req) && warm.video_encoder.is_none() {
+        let v_enc_loader = WeightLoader::from_checkpoint_live(
+            Arc::clone(&warm.engine),
+            Arc::clone(vae_ck),
+            vae_comp_name,
+            QuantPolicy::force_bf16(),
+        )?;
+        let video_encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &v_enc_loader)
+            .map_err(|e| Error::Config(format!("H3VaeEncoder::load failed: {e}")))?;
+        warm.video_encoder = Some(video_encoder);
+    }
+
     let res = execute_minimax_h3_with_components_inner(
         request_id,
         req,
         &mut warm.pipeline,
-        Some(&warm.video_encoder),
+        warm.video_encoder.as_ref(),
         Some(&mut warm.video_decoder),
         Some(&warm.audio_vae),
         &warm.audio_ctx,
@@ -4741,7 +4756,8 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
     req: &MinimaxH3UpscaleRequest,
     checkpoints: &MinimaxH3Checkpoints,
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&mut Option<CozyLlamaClient>>,
@@ -4797,7 +4813,7 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
             .with_device(device)
             .with_sidecar_path(sidecar_path)
             .with_vmm_streaming(true)
-            .with_vram_budget_bytes(vram_budget_bytes),
+            .with_optional_vram_budget_bytes(vram_cap_bytes),
     )?;
     let quant_policy = QuantPolicy::auto();
 
@@ -4811,7 +4827,7 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         trunk_name,
         quant_policy,
     )?
-    .with_vram_budget(vram_budget_bytes, 512 * 1024 * 1024);
+    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
     let weights = MinimaxH3Weights::load(&cfg, &loader)?;
     let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
 
@@ -4885,14 +4901,20 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         None
     };
 
-    let vae_enc_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(vae_ck),
-        vae_comp_name,
-        QuantPolicy::force_bf16(),
-    )?;
-    let video_encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &vae_enc_loader)
-        .map_err(|e| Error::Config(format!("upscale H3VaeEncoder init failed: {e}")))?;
+    let video_encoder = if req.latents.is_none() {
+        let vae_enc_loader = WeightLoader::from_checkpoint_live(
+            Arc::clone(&engine),
+            Arc::clone(vae_ck),
+            vae_comp_name,
+            QuantPolicy::force_bf16(),
+        )?;
+        Some(
+            H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &vae_enc_loader)
+                .map_err(|e| Error::Config(format!("upscale H3VaeEncoder init failed: {e}")))?,
+        )
+    } else {
+        None
+    };
 
     let vae_dec_comp = vae_ck
         .component(vae_comp_name)
@@ -4922,7 +4944,7 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         req,
         &mut pipeline,
         resizer.as_ref(),
-        Some(&video_encoder),
+        video_encoder.as_ref(),
         Some(&mut video_decoder),
         audio_vae.as_ref(),
         &audio_ctx,

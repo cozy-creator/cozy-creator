@@ -112,6 +112,13 @@ impl EngineConfig {
         self
     }
 
+    /// Set an optional hard VRAM cap in bytes (`None` leaves `varena` uncapped and queries the
+    /// live GPU's actual total memory for planning budgets).
+    pub fn with_optional_vram_budget_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.vram_budget_bytes = bytes;
+        self
+    }
+
     /// Enable or disable demand-paged CUDA VMM weight streaming (enabled by default).
     pub fn with_vmm_streaming(mut self, enabled: bool) -> Self {
         self.use_vmm_streaming = enabled;
@@ -329,12 +336,13 @@ impl Engine {
 
         let varena_device = if config.use_vmm_streaming {
             varena::activate(config.device, false).map_err(map_varena_err)?;
-            if let Some(limit) = config.vram_budget_bytes {
-                let lim_usize = usize::try_from(limit).map_err(|_| {
+            let limit = match config.vram_budget_bytes {
+                Some(limit) => Some(usize::try_from(limit).map_err(|_| {
                     Error::Config(format!("vram_budget_bytes {limit} exceeds usize"))
-                })?;
-                varena::set_limit(config.device, Some(lim_usize)).map_err(map_varena_err)?;
-            }
+                })?),
+                None => None,
+            };
+            varena::set_limit(config.device, limit).map_err(map_varena_err)?;
             Some(varena::Device::open(config.device).map_err(map_varena_err)?)
         } else {
             None
