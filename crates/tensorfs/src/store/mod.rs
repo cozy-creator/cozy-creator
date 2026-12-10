@@ -98,7 +98,7 @@ pub enum Error {
     /// What is left to evict is in use: `incoming` bytes don't fit beside the reserve.
     #[error("admit {}: the disk is full: {} more need room, and it has {} free past its {} reserve; what's left of its models is in use until the work holding it ends", path.display(), gc::size(*incoming), gc::size(free.saturating_sub(*reserve)), gc::size(*reserve))]
     Short { path: PathBuf, incoming: u64, free: u64, reserve: u64 },
-    #[error("object {0} is absent")]
+    #[error("TensorFS object {0} is absent (not downloaded locally)")]
     Absent(String),
     #[error("expected {} ({} bytes), got {got}", expected.sha256, expected.length)]
     Mismatch { expected: ObjectRef, got: String },

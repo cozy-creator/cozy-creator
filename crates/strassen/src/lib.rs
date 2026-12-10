@@ -33,6 +33,7 @@
 #[doc(hidden)]
 pub use varena as alloc;
 
+pub mod cuda_errors;
 #[cfg(feature = "cuda")]
 #[doc(hidden)]
 pub mod cuda_ffi;
@@ -89,6 +90,14 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("CUDA execution unavailable: {0}")]
     CudaUnavailable(String),
+    #[error("GPU out of memory: {0}")]
+    OutOfMemory(String),
+    #[error("text encoder error: {0}")]
+    TextEncoder(String),
+    #[error("media error: {0}")]
+    Media(String),
+    #[error("runtime error: {0}")]
+    Runtime(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
 }

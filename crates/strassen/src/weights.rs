@@ -360,8 +360,9 @@ impl CheckpointResolver {
     ) -> Result<ResolvedModelWeights> {
         let component_name = arch.component_name();
         let component = header.component(component_name).ok_or_else(|| {
+            let available: Vec<&str> = header.components().iter().map(|c| c.name.as_str()).collect();
             Error::Weights(format!(
-                "checkpoint missing component {component_name:?} required by {}",
+                "checkpoint missing component {component_name:?} required by {} (available components: {available:?})",
                 arch.variant_name()
             ))
         })?;
@@ -1499,6 +1500,63 @@ pub(crate) fn pack_checkpoint_region_bytes(
     pack_checkpoint_region_bytes_with_workers(checkpoint, component, layout, dst, max_workers)
 }
 
+/// Format a `tensorfs::store::Error` encountered while reading tensor weight bytes from a
+/// checkpoint, attaching the component, tensor key, optional part role / region name, and
+/// checkpoint digest while preserving the exact TensorFS object hash for log correlation.
+pub fn describe_checkpoint_read_error(
+    checkpoint: &tensorfs::store::Checkpoint,
+    component: &str,
+    region: Option<&str>,
+    tensor_key: Option<&str>,
+    part_role: Option<&str>,
+    err: tensorfs::store::Error,
+) -> Error {
+    let ck_id = &checkpoint.id().sha256;
+    let ck_short = &ck_id[..ck_id.len().min(12)];
+    let role_suffix = part_role
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(" (part {r:?})"))
+        .unwrap_or_default();
+    let region_suffix = region
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(" in region {r:?}"))
+        .unwrap_or_default();
+    let target = match tensor_key {
+        Some(key) => format!("component {component:?}, tensor {key:?}{role_suffix}{region_suffix}"),
+        None => format!("component {component:?}{region_suffix}"),
+    };
+    match err {
+        tensorfs::store::Error::Absent(sha) => Error::Weights(format!(
+            "missing weight chunk for {target} in checkpoint {ck_short} \
+             (TensorFS object {sha} is not downloaded locally — check that this model slot/component was fetched)"
+        )),
+        other => Error::Weights(format!(
+            "failed to read weight data for {target} in checkpoint {ck_short}: {other}"
+        )),
+    }
+}
+
+/// Format a `tensorfs::store::Error` encountered while reading a companion asset (such as
+/// `tokenizer.json`, `config.json`, or `preprocessor_config.json`) from a checkpoint.
+pub fn describe_checkpoint_asset_error(
+    checkpoint: &tensorfs::store::Checkpoint,
+    component: &str,
+    asset_name: &str,
+    err: tensorfs::store::Error,
+) -> Error {
+    let ck_id = &checkpoint.id().sha256;
+    let ck_short = &ck_id[..ck_id.len().min(12)];
+    match err {
+        tensorfs::store::Error::Absent(sha) => Error::Weights(format!(
+            "missing companion asset {asset_name:?} in component {component:?} of checkpoint {ck_short} \
+             (TensorFS object {sha} is not downloaded locally — check that this model slot/component was fetched)"
+        )),
+        other => Error::Weights(format!(
+            "failed to read companion asset {asset_name:?} in component {component:?} of checkpoint {ck_short}: {other}"
+        )),
+    }
+}
+
 #[allow(dead_code)]
 fn pack_checkpoint_region_bytes_with_workers(
     checkpoint: &tensorfs::store::Checkpoint,
@@ -1517,10 +1575,17 @@ fn pack_checkpoint_region_bytes_with_workers(
         src_shape: &'a [u64],
         dst_shape: &'a [u64],
     }
+    struct DirectCopy<'a> {
+        off: usize,
+        end: usize,
+        loc: Location,
+        key: &'a str,
+        role: &'a str,
+    }
 
     let mut disk_bytes_read = 0u64;
     let mut converted_jobs: Vec<ConvertedJob<'_>> = Vec::new();
-    let mut direct_copies: Vec<(usize, usize, Location)> = Vec::new();
+    let mut direct_copies: Vec<DirectCopy<'_>> = Vec::new();
     let mut all_ranges: Vec<(usize, usize)> = Vec::new();
 
     let comp_header = checkpoint.header().component(component);
@@ -1588,7 +1653,13 @@ fn pack_checkpoint_region_bytes_with_workers(
                     offset: part.chunk_offset,
                     length: part.length,
                 };
-                direct_copies.push((off, end, loc));
+                direct_copies.push(DirectCopy {
+                    off,
+                    end,
+                    loc,
+                    key: tensor.key.as_str(),
+                    role: part.role.as_str(),
+                });
                 all_ranges.push((off, end));
                 disk_bytes_read = disk_bytes_read.saturating_add(part.length);
             }
@@ -1614,7 +1685,16 @@ fn pack_checkpoint_region_bytes_with_workers(
         let workers = max_workers.min(converted_jobs.len()).max(1);
         if workers <= 1 {
             for job in &converted_jobs {
-                let raw = checkpoint.read(component, job.key)?;
+                let raw = checkpoint.read(component, job.key).map_err(|e| {
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(&layout.name),
+                        Some(job.key),
+                        None,
+                        e,
+                    )
+                })?;
                 disk_bytes_read = disk_bytes_read.saturating_add(raw.len() as u64);
                 let bytes = convert_packed_tensor_bytes(
                     job.role,
@@ -1662,7 +1742,16 @@ fn pack_checkpoint_region_bytes_with_workers(
                         s.spawn(move || -> Result<u64> {
                             let mut local_bytes = 0u64;
                             for (job, slot) in bucket {
-                                let raw = checkpoint.read(component, job.key)?;
+                                let raw = checkpoint.read(component, job.key).map_err(|e| {
+                                    describe_checkpoint_read_error(
+                                        checkpoint,
+                                        component,
+                                        Some(&layout.name),
+                                        Some(job.key),
+                                        None,
+                                        e,
+                                    )
+                                })?;
                                 local_bytes = local_bytes.saturating_add(raw.len() as u64);
                                 let bytes = convert_packed_tensor_bytes(
                                     job.role,
@@ -1701,20 +1790,54 @@ fn pack_checkpoint_region_bytes_with_workers(
     }
 
     if !direct_copies.is_empty() {
-        direct_copies.sort_unstable_by_key(|&(off, end, _)| (off, end));
+        direct_copies.sort_unstable_by_key(|c| (c.off, c.end));
         let mut cursor = 0usize;
         let mut rest: &mut [u8] = dst;
         let mut targets: Vec<(&Location, &mut [u8])> = Vec::with_capacity(direct_copies.len());
-        for (off, end, loc) in &direct_copies {
-            let gap = *off - cursor;
-            let len = *end - *off;
+        for copy in &direct_copies {
+            let gap = copy.off - cursor;
+            let len = copy.end - copy.off;
             let (_, after_gap) = rest.split_at_mut(gap);
             let (slot, tail) = after_gap.split_at_mut(len);
-            targets.push((loc, slot));
+            targets.push((&copy.loc, slot));
             rest = tail;
-            cursor = *end;
+            cursor = copy.end;
         }
-        checkpoint.read_targets_host(&mut targets)?;
+        checkpoint.read_targets_host(&mut targets).map_err(|err| {
+            // Map a missing chunk digest (or batch read failure) back to the specific tensor/part
+            // in this region so errors never surface as a bare opaque TensorFS hash.
+            let owner = if let tensorfs::store::Error::Absent(ref sha) = err {
+                let header = checkpoint.header();
+                header
+                    .chunks
+                    .iter()
+                    .position(|c| c.sha256 == *sha)
+                    .and_then(|chunk_idx| {
+                        direct_copies.iter().find(|c| {
+                            c.loc.chunk as usize == chunk_idx
+                                || header.spans(&c.loc).iter().any(|s| s.chunk == chunk_idx)
+                        })
+                    })
+            } else {
+                None
+            };
+            let (tensor_key, part_role) = owner
+                .map(|c| (Some(c.key), (!c.role.is_empty()).then_some(c.role)))
+                .unwrap_or_else(|| {
+                    direct_copies
+                        .first()
+                        .map(|c| (Some(c.key), (!c.role.is_empty()).then_some(c.role)))
+                        .unwrap_or((None, None))
+                });
+            describe_checkpoint_read_error(
+                checkpoint,
+                component,
+                Some(&layout.name),
+                tensor_key,
+                part_role,
+                err,
+            )
+        })?;
     }
 
     Ok(disk_bytes_read)
@@ -2764,5 +2887,172 @@ mod tests {
         // Identical shapes and rank-2 matrices must not permute.
         assert!(!is_channels_last_conv_perm(&dst_5d, &dst_5d));
         assert!(!is_channels_last_conv_perm(&[16, 32], &[16, 32]));
+    }
+
+    #[test]
+    fn missing_tensorfs_chunk_surfaces_component_tensor_region_and_object_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+
+        let present_chunk = vec![0u8; 4096];
+        let present_obj = store.put_bytes(&present_chunk).unwrap();
+        // Absent chunk digest — never written into the local store.
+        let missing_sha = "3764057e9d42925dcc58097f7e564fadc5fbb1c7123ad92d097a4e310092b93a";
+        let missing_obj = ObjectRef {
+            sha256: missing_sha.to_owned(),
+            length: 8192,
+        };
+
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("test", "1", "MissingChunkTest"),
+            config: Config::default(),
+            tensors: vec![
+                Tensor {
+                    key: "layers.0.norm.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![16],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 32,
+                    }),
+                },
+                Tensor {
+                    key: "layers.0.attention.to_q.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![16],
+                    body: Body::Data(Location {
+                        chunk: 1,
+                        offset: 0,
+                        length: 32,
+                    }),
+                },
+                Tensor {
+                    key: "layers.0.attention.to_k.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![16],
+                    body: Body::Data(Location {
+                        chunk: 1,
+                        offset: 4096,
+                        length: 64,
+                    }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let header = Header::new(
+            vec![present_obj, missing_obj],
+            None,
+            vec![comp],
+            Metadata::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint_by_digest(&header_ref.sha256).unwrap();
+
+        // 1. Direct-copy path (`read_targets_host`) must identify the exact tensor on missing chunk 1.
+        let direct_layout = BlockRegionLayout {
+            name: "block_0".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            aligned_bytes: 512,
+            raw_stored_bytes: 64,
+            logical_bytes: 64,
+            dominant_lane: QuantLane::Bf16,
+            tensors: vec![
+                BoundTensor {
+                    key: "layers.0.norm.weight".into(),
+                    logical_dtype: "BF16".into(),
+                    logical_shape: vec![16],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 32,
+                    logical_bytes: 32,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "BF16".into(),
+                        shape: vec![16],
+                        region_offset: 0,
+                        length: 32,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    }],
+                },
+                BoundTensor {
+                    key: "layers.0.attention.to_q.weight".into(),
+                    logical_dtype: "BF16".into(),
+                    logical_shape: vec![16],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 32,
+                    logical_bytes: 32,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "BF16".into(),
+                        shape: vec![16],
+                        region_offset: 256,
+                        length: 32,
+                        chunk: 1,
+                        chunk_offset: 0,
+                    }],
+                },
+            ],
+        };
+        let mut dst = vec![0u8; 512];
+        let direct_err =
+            pack_checkpoint_region_bytes_with_workers(&ck, "transformer", &direct_layout, &mut dst, 1)
+                .unwrap_err()
+                .to_string();
+        assert!(direct_err.contains("transformer"), "{direct_err}");
+        assert!(
+            direct_err.contains("layers.0.attention.to_q.weight"),
+            "{direct_err}"
+        );
+        assert!(direct_err.contains("block_0"), "{direct_err}");
+        assert!(direct_err.contains(missing_sha), "{direct_err}");
+        assert!(direct_err.contains("not downloaded locally"), "{direct_err}");
+        assert!(
+            direct_err.contains(&header_ref.sha256[..12]),
+            "{direct_err}"
+        );
+
+        // 2. Converted-tensor path (`checkpoint.read`) must also report component + tensor + hash.
+        let conv_layout = BlockRegionLayout {
+            name: "block_0_conv".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            aligned_bytes: 256,
+            raw_stored_bytes: 32,
+            logical_bytes: 32,
+            dominant_lane: QuantLane::Bf16,
+            tensors: vec![BoundTensor {
+                key: "layers.0.attention.to_k.weight".into(),
+                logical_dtype: "BF16".into(),
+                logical_shape: vec![16],
+                lane: QuantLane::Bf16,
+                stored_bytes: 32,
+                logical_bytes: 32,
+                parts: vec![BoundPart {
+                    role: "convert_bf16".into(),
+                    dtype: "BF16".into(),
+                    shape: vec![16],
+                    region_offset: 0,
+                    length: 32,
+                    chunk: 1,
+                    chunk_offset: 4096,
+                }],
+            }],
+        };
+        let mut conv_dst = vec![0u8; 256];
+        let conv_err =
+            pack_checkpoint_region_bytes_with_workers(&ck, "transformer", &conv_layout, &mut conv_dst, 1)
+                .unwrap_err()
+                .to_string();
+        assert!(conv_err.contains("transformer"), "{conv_err}");
+        assert!(
+            conv_err.contains("layers.0.attention.to_k.weight"),
+            "{conv_err}"
+        );
+        assert!(conv_err.contains("block_0_conv"), "{conv_err}");
+        assert!(conv_err.contains(missing_sha), "{conv_err}");
+        assert!(conv_err.contains("not downloaded locally"), "{conv_err}");
     }
 }

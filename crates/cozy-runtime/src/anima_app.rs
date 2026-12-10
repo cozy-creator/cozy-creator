@@ -682,9 +682,16 @@ fn load_anima_lora_adapter_from_checkpoint(
             let Some(parsed) = parse_lora_key(&t.key) else {
                 continue;
             };
-            let raw = ck
-                .read(&comp.name, &t.key)
-                .map_err(|e| Error::Weights(format!("read LoRA {}: {e}", t.key)))?;
+            let raw = ck.read(&comp.name, &t.key).map_err(|e| {
+                strassen::weights::describe_checkpoint_read_error(
+                    ck,
+                    &comp.name,
+                    Some(&format!("LoRA {name}")),
+                    Some(&t.key),
+                    None,
+                    e,
+                )
+            })?;
             let vals = convert_bytes_to_f32(t.dtype.name(), &raw)
                 .map_err(|e| Error::Weights(format!("decode LoRA {}: {e}", t.key)))?;
             let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();

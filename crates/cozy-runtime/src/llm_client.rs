@@ -1089,7 +1089,7 @@ impl CozyLlamaClient<LocalStream> {
     pub fn connect(config: &LlmClientConfig) -> Result<Self> {
         let (stream, managed_child) = if let Some(endpoint) = config.endpoint.as_deref() {
             let stream = connect_local_stream(endpoint).map_err(|e| {
-                Error::Config(format!(
+                Error::TextEncoder(format!(
                     "failed to connect to cozy-llama IPC endpoint {}: {e}",
                     endpoint.display()
                 ))
@@ -1099,7 +1099,7 @@ impl CozyLlamaClient<LocalStream> {
             let (stream, managed) = spawn_companion_llama(config)?;
             (stream, Some(managed))
         } else {
-            return Err(Error::Config(format!(
+            return Err(Error::TextEncoder(format!(
                 "cozy-llama IPC endpoint is not configured (set `{ENV_COZY_LLAMA_SOCKET}`, `--llm-socket`, or `precomputed_safetensors`; silent fallback to random embeddings is refused)"
             )));
         };
@@ -1356,7 +1356,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                     .as_mut()
                     .map(ManagedLlamaProcess::crash_diagnostics)
                     .unwrap_or_default();
-                Error::Config(format!(
+                Error::TextEncoder(format!(
                     "cozy-llama IPC error during {context}: {io_err}{diag}"
                 ))
             }
@@ -1384,9 +1384,12 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         if !self.started {
             let hello = self.send_and_recv(&Command::Hello)?;
             if !hello.ok {
-                return Err(Error::Config(format!(
-                    "cozy-llama Hello refused ({}): {}",
-                    hello.code, hello.detail
+                return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                    "Hello",
+                    &hello.code,
+                    &hello.detail,
+                    None,
+                    None,
                 )));
             }
 
@@ -1406,9 +1409,12 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 dev: false,
             }))?;
             if !start.ok {
-                return Err(Error::Config(format!(
-                    "cozy-llama Start refused ({}): {}",
-                    start.code, start.detail
+                return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                    "Start",
+                    &start.code,
+                    &start.detail,
+                    None,
+                    None,
                 )));
             }
             self.started = true;
@@ -1439,9 +1445,12 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 attention_pin: String::new(),
             })))?;
             if !load.ok {
-                return Err(Error::Config(format!(
-                    "cozy-llama Load refused ({}): {}",
-                    load.code, load.detail
+                return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                    "Load",
+                    &load.code,
+                    &load.detail,
+                    Some(snapshot),
+                    model_component,
                 )));
             }
             self.loaded = true;
@@ -1485,9 +1494,12 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             input_metadata: BTreeMap::new(),
         }))?;
         if !prep.ok {
-            return Err(Error::Config(format!(
-                "cozy-llama PrepareRequest refused ({}): {}",
-                prep.code, prep.detail
+            return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                "PrepareRequest",
+                &prep.code,
+                &prep.detail,
+                self.loaded_snapshot.as_deref(),
+                self.loaded_component.as_deref(),
             )));
         }
 
@@ -1520,21 +1532,28 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         })))?;
 
         if !invoke_reply.ok {
-            let msg = invoke_reply
+            let (code, detail) = invoke_reply
                 .outcome
                 .as_ref()
-                .map(|o| format!("{}: {}", o.code, o.message))
-                .unwrap_or_else(|| format!("{}: {}", invoke_reply.code, invoke_reply.detail));
-            return Err(Error::Config(format!(
-                "cozy-llama Invoke failed for {request_id}: {msg}"
+                .map(|o| (o.code.as_str(), o.message.as_str()))
+                .unwrap_or((invoke_reply.code.as_str(), invoke_reply.detail.as_str()));
+            return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                "Invoke",
+                code,
+                detail,
+                self.loaded_snapshot.as_deref(),
+                self.loaded_component.as_deref(),
             )));
         }
         if let Some(ref outcome) = invoke_reply.outcome
             && outcome.terminal != "succeeded"
         {
-            return Err(Error::Config(format!(
-                "cozy-llama Invoke terminated with {:?} ({}): {}",
-                outcome.terminal, outcome.code, outcome.message
+            return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                "Invoke",
+                &outcome.code,
+                &format!("terminated with {:?}: {}", outcome.terminal, outcome.message),
+                self.loaded_snapshot.as_deref(),
+                self.loaded_component.as_deref(),
             )));
         }
 
@@ -1542,13 +1561,13 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         let canon_bytes =
             read_file_no_symlink_bounded(&spool_path.join(RESULT_DOCUMENT), MAX_CANONICAL_RESULT_BYTES)
                 .map_err(|e| {
-                    Error::Config(format!(
+                    Error::TextEncoder(format!(
                         "cozy-llama did not write valid {RESULT_DOCUMENT} in spool {}: {e}",
                         spool_path.display()
                     ))
                 })?;
         let canon: Value = serde_json::from_slice(&canon_bytes).map_err(|e| {
-            Error::Config(format!(
+            Error::TextEncoder(format!(
                 "invalid cozy-llama {RESULT_DOCUMENT} JSON: {e}"
             ))
         })?;
@@ -1564,7 +1583,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             || artifact_filename == "."
             || artifact_filename == ".."
         {
-            return Err(Error::Config(format!(
+            return Err(Error::TextEncoder(format!(
                 "cozy-llama returned invalid artifact filename {artifact_filename:?}"
             )));
         }
@@ -1577,7 +1596,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         };
         let raw_safetensors = read_file_no_symlink_bounded(&tensor_path, max_tensor_bytes)
             .map_err(|e| {
-                Error::Config(format!(
+                Error::TextEncoder(format!(
                     "failed to read cozy-llama hidden-state safetensors {}: {e}",
                     tensor_path.display()
                 ))
@@ -1670,9 +1689,12 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             input_metadata: BTreeMap::new(),
         }))?;
         if !prep.ok {
-            return Err(Error::Config(format!(
-                "cozy-llama PrepareRequest refused ({}): {}",
-                prep.code, prep.detail
+            return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                "PrepareRequest",
+                &prep.code,
+                &prep.detail,
+                self.loaded_snapshot.as_deref(),
+                self.loaded_component.as_deref(),
             )));
         }
 
@@ -1705,21 +1727,28 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         })))?;
 
         if !invoke_reply.ok {
-            let msg = invoke_reply
+            let (code, detail) = invoke_reply
                 .outcome
                 .as_ref()
-                .map(|o| format!("{}: {}", o.code, o.message))
-                .unwrap_or_else(|| format!("{}: {}", invoke_reply.code, invoke_reply.detail));
-            return Err(Error::Config(format!(
-                "cozy-llama Invoke failed for {request_id}: {msg}"
+                .map(|o| (o.code.as_str(), o.message.as_str()))
+                .unwrap_or((invoke_reply.code.as_str(), invoke_reply.detail.as_str()));
+            return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                "Invoke",
+                code,
+                detail,
+                self.loaded_snapshot.as_deref(),
+                self.loaded_component.as_deref(),
             )));
         }
         if let Some(ref outcome) = invoke_reply.outcome
             && outcome.terminal != "succeeded"
         {
-            return Err(Error::Config(format!(
-                "cozy-llama Invoke terminated with {:?} ({}): {}",
-                outcome.terminal, outcome.code, outcome.message
+            return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                "Invoke",
+                &outcome.code,
+                &format!("terminated with {:?}: {}", outcome.terminal, outcome.message),
+                self.loaded_snapshot.as_deref(),
+                self.loaded_component.as_deref(),
             )));
         }
 
@@ -1727,13 +1756,13 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         let canon_bytes =
             read_file_no_symlink_bounded(&spool_path.join(RESULT_DOCUMENT), MAX_CANONICAL_RESULT_BYTES)
                 .map_err(|e| {
-                    Error::Config(format!(
+                    Error::TextEncoder(format!(
                         "cozy-llama did not write valid {RESULT_DOCUMENT} in spool {}: {e}",
                         spool_path.display()
                     ))
                 })?;
         let canon: Value = serde_json::from_slice(&canon_bytes).map_err(|e| {
-            Error::Config(format!(
+            Error::TextEncoder(format!(
                 "invalid cozy-llama {RESULT_DOCUMENT} JSON: {e}"
             ))
         })?;
@@ -1748,7 +1777,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             || artifact_filename == "."
             || artifact_filename == ".."
         {
-            return Err(Error::Config(format!(
+            return Err(Error::TextEncoder(format!(
                 "cozy-llama returned invalid artifact filename {artifact_filename:?}"
             )));
         }
@@ -1761,7 +1790,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         };
         let raw_safetensors = read_file_no_symlink_bounded(&tensor_path, max_tensor_bytes)
             .map_err(|e| {
-                Error::Config(format!(
+                Error::TextEncoder(format!(
                     "failed to read cozy-llama hidden-state safetensors {}: {e}",
                     tensor_path.display()
                 ))
@@ -1794,9 +1823,12 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             input_metadata: BTreeMap::new(),
         }))?;
         if !prep.ok {
-            return Err(Error::Config(format!(
-                "cozy-llama generate PrepareRequest refused ({}): {}",
-                prep.code, prep.detail
+            return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                "generate PrepareRequest",
+                &prep.code,
+                &prep.detail,
+                self.loaded_snapshot.as_deref(),
+                self.loaded_component.as_deref(),
             )));
         }
 
@@ -1829,21 +1861,28 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         })))?;
 
         if !invoke_reply.ok {
-            let msg = invoke_reply
+            let (code, detail) = invoke_reply
                 .outcome
                 .as_ref()
-                .map(|o| format!("{}: {}", o.code, o.message))
-                .unwrap_or_else(|| format!("{}: {}", invoke_reply.code, invoke_reply.detail));
-            return Err(Error::Config(format!(
-                "cozy-llama generate Invoke failed for {request_id}: {msg}"
+                .map(|o| (o.code.as_str(), o.message.as_str()))
+                .unwrap_or((invoke_reply.code.as_str(), invoke_reply.detail.as_str()));
+            return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                "generate Invoke",
+                code,
+                detail,
+                self.loaded_snapshot.as_deref(),
+                self.loaded_component.as_deref(),
             )));
         }
         if let Some(ref outcome) = invoke_reply.outcome
             && outcome.terminal != "succeeded"
         {
-            return Err(Error::Config(format!(
-                "cozy-llama generate Invoke terminated with {:?} ({}): {}",
-                outcome.terminal, outcome.code, outcome.message
+            return Err(Error::TextEncoder(format_cozy_llama_refusal(
+                "generate Invoke",
+                &outcome.code,
+                &format!("terminated with {:?}: {}", outcome.terminal, outcome.message),
+                self.loaded_snapshot.as_deref(),
+                self.loaded_component.as_deref(),
             )));
         }
 
@@ -1851,13 +1890,13 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         let canon_bytes =
             read_file_no_symlink_bounded(&spool_path.join(RESULT_DOCUMENT), MAX_CANONICAL_RESULT_BYTES)
                 .map_err(|e| {
-                    Error::Config(format!(
+                    Error::TextEncoder(format!(
                         "cozy-llama generate did not write valid {RESULT_DOCUMENT} in spool {}: {e}",
                         spool_path.display()
                     ))
                 })?;
         let canon: Value = serde_json::from_slice(&canon_bytes).map_err(|e| {
-            Error::Config(format!(
+            Error::TextEncoder(format!(
                 "invalid cozy-llama generate {RESULT_DOCUMENT} JSON: {e}"
             ))
         })?;
@@ -1866,7 +1905,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| {
-                Error::Config("cozy-llama generate result missing string `text` field".into())
+                Error::TextEncoder("cozy-llama generate result missing string `text` field".into())
             })
     }
 
@@ -1904,13 +1943,65 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 )));
             };
             let frame: Frame = serde_json::from_slice(&raw)
-                .map_err(|e| Error::Config(format!("failed to decode cozy-llama Frame: {e}")))?;
+                .map_err(|e| Error::TextEncoder(format!("failed to decode cozy-llama Frame: {e}")))?;
             // Skip any intermediate progress frames until the terminal reply frame arrives.
             if frame.event.is_some() && frame.reply.is_empty() {
                 continue;
             }
             return Ok(frame);
         }
+    }
+}
+
+/// Translate `cozy-llama` machine error codes into human-readable explanations while preserving
+/// the code and model/component context.
+pub(crate) fn format_cozy_llama_refusal(
+    stage: &str,
+    code: &str,
+    detail: &str,
+    snapshot: Option<&Path>,
+    component: Option<&str>,
+) -> String {
+    let reason = match code {
+        "metadata_plan_failed" => "failed to prepare text encoder metadata/tokenizer",
+        "checkpoint_open_failed" => "failed to open text encoder checkpoint",
+        "store_open_failed" => "failed to open TensorFS store for text encoder",
+        "mmproj_synthesis_failed" => "failed to prepare multimodal vision projector (mmproj)",
+        "model_load_failed" => "failed to load text encoder weights",
+        "cuda_init_failed" => "failed to initialize CUDA/VRAM allocator for text encoder",
+        "llama_hidden_state_failed" => "text encoder hidden-state extraction failed",
+        "llama_generate_failed" => "prompt upsampler / LLM text generation failed",
+        "llama_backend_unavailable" => "cozy-llama binary was built without llama.cpp support",
+        _ => "",
+    };
+    let mut ctx_parts = Vec::new();
+    if let Some(snap) = snapshot {
+        let s = snap.to_string_lossy();
+        let trimmed = s.strip_prefix("sha256:").unwrap_or(&s);
+        let label = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("checkpoint {}", &trimmed[..12])
+        } else {
+            format!("model {}", snap.display())
+        };
+        ctx_parts.push(label);
+    }
+    if let Some(comp) = component.filter(|c| !c.is_empty()) {
+        ctx_parts.push(format!("component {comp:?}"));
+    }
+    let ctx_suffix = if ctx_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", ctx_parts.join(", "))
+    };
+    let code_tag = if code.is_empty() {
+        String::new()
+    } else {
+        format!(" [{code}]")
+    };
+    if reason.is_empty() {
+        format!("cozy-llama {stage} failed{ctx_suffix}{code_tag}: {detail}")
+    } else {
+        format!("cozy-llama {stage}: {reason}{ctx_suffix}{code_tag}: {detail}")
     }
 }
 
@@ -3289,7 +3380,7 @@ pub(crate) fn discover_companion_llama_binary_with(
 ) -> Result<PathBuf> {
     if let Some(p) = explicit_bin {
         if p.as_os_str().is_empty() || !is_executable_file(p) {
-            return Err(Error::Config(format!(
+            return Err(Error::TextEncoder(format!(
                 "configured companion cozy-llama binary {} does not exist or is not executable; refusing silent fallback to random embeddings",
                 p.display()
             )));
@@ -3299,7 +3390,7 @@ pub(crate) fn discover_companion_llama_binary_with(
 
     if let Some(p) = env_bin {
         if p.as_os_str().is_empty() || !is_executable_file(p) {
-            return Err(Error::Config(format!(
+            return Err(Error::TextEncoder(format!(
                 "{ENV_COZY_NATIVE_LLM_BIN} points to {}, which does not exist or is not executable; refusing silent fallback to random embeddings",
                 p.display()
             )));
@@ -3337,7 +3428,7 @@ pub(crate) fn discover_companion_llama_binary_with(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    Err(Error::Config(format!(
+    Err(Error::TextEncoder(format!(
         "failed to locate companion `cozy-llama` binary for auto-spawn (checked `{ENV_COZY_NATIVE_LLM_BIN}` and [{searched_list}]); set `{ENV_COZY_LLAMA_SOCKET}`, `--llm-socket`, or `{ENV_COZY_NATIVE_LLM_BIN}` — refusing silent fallback to random embeddings"
     )))
 }
@@ -3572,7 +3663,7 @@ fn spawn_companion_llama_with(
         .stderr(stderr_stdio);
 
     let child = cmd.spawn().map_err(|err| {
-        Error::Config(format!(
+        Error::TextEncoder(format!(
             "failed to spawn companion cozy-llama ({}): {err}",
             bin.display()
         ))
@@ -3600,7 +3691,7 @@ fn spawn_companion_llama_with(
             Ok(Some(status)) => {
                 let stderr_excerpt = read_stderr_excerpt(&stderr_path);
                 drop(managed);
-                return Err(Error::Config(format!(
+                return Err(Error::TextEncoder(format!(
                     "companion cozy-llama ({}) exited early with {status} before opening IPC socket {}{}",
                     bin.display(),
                     socket_path.display(),
@@ -3610,7 +3701,7 @@ fn spawn_companion_llama_with(
             Ok(None) => {}
             Err(err) => {
                 drop(managed);
-                return Err(Error::Config(format!(
+                return Err(Error::TextEncoder(format!(
                     "failed to poll companion cozy-llama ({}): {err}",
                     bin.display()
                 )));
@@ -3619,7 +3710,7 @@ fn spawn_companion_llama_with(
         if Instant::now() >= deadline {
             let stderr_excerpt = read_stderr_excerpt(&stderr_path);
             drop(managed);
-            return Err(Error::Config(format!(
+            return Err(Error::TextEncoder(format!(
                 "timed out after {}s waiting for companion cozy-llama ({}) to listen on {} (last connect error: {last_connect_err}){}",
                 startup_timeout.as_secs(),
                 bin.display(),
@@ -4867,7 +4958,7 @@ pub(crate) mod tests {
             .handshake(None, None, None)
             .expect_err("EOF on dead companion must fail");
         match err {
-            Error::Config(msg) => {
+            Error::TextEncoder(msg) => {
                 assert!(
                     msg.contains("134"),
                     "expected companion exit status in error, got: {msg}"
@@ -4877,12 +4968,37 @@ pub(crate) mod tests {
                     "expected stderr.log excerpt in error, got: {msg}"
                 );
             }
-            other => panic!("expected Error::Config (never raw Error::Io), got: {other:?}"),
+            other => panic!("expected Error::TextEncoder (never raw Error::Io), got: {other:?}"),
         }
         drop(client);
         assert!(
             !sock_dir.exists(),
             "ManagedLlamaProcess::drop must still clean up socket_dir after capturing diagnostics"
+        );
+    }
+
+    #[test]
+    fn cozy_llama_refusal_formats_plain_english_with_model_and_component_context() {
+        let snap = Path::new("sha256:8a9b0c1d2e3f44556677889900aabbccddeeff0011223344556677889900aabb");
+        let msg = format_cozy_llama_refusal(
+            "Load",
+            "metadata_plan_failed",
+            "missing HuggingFace tokenizer assets",
+            Some(snap),
+            Some("text_encoder"),
+        );
+        assert!(
+            msg.contains("failed to prepare text encoder metadata/tokenizer"),
+            "{msg}"
+        );
+        assert!(msg.contains("checkpoint 8a9b0c1d2e3f"), "{msg}");
+        assert!(msg.contains("text_encoder"), "{msg}");
+        assert!(msg.contains("[metadata_plan_failed]"), "{msg}");
+        assert!(
+            !Error::TextEncoder(msg.clone())
+                .to_string()
+                .contains("invalid configuration"),
+            "text encoder error must never be labeled invalid configuration"
         );
     }
 

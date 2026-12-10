@@ -838,12 +838,13 @@ impl ExecutorSession {
         let mut first_arch_err: Option<Error> = None;
 
         for (idx, binding) in bindings.iter().enumerate() {
-            let ck = match open_binding_checkpoint(binding, self.config.root.as_deref()) {
+            let slot_name = binding_slot_name(binding, idx);
+            let ck = match open_binding_checkpoint(binding, &slot_name, self.config.root.as_deref())
+            {
                 Ok(ck) => Arc::new(ck),
                 Err(e) => return refusal("load", "checkpoint_open_failed", &e.to_string()),
             };
 
-            let slot_name = binding_slot_name(binding, idx);
             let slot_lower = slot_name.to_ascii_lowercase();
             let store_path = (!binding.store.is_empty()).then(|| PathBuf::from(&binding.store));
 
@@ -3417,13 +3418,43 @@ fn unwrap_optional_schema(schema: &Value) -> &Value {
 enum InvokeError {
     Io(io::Error),
     CudaUnavailable(String),
+    Categorized {
+        code: &'static str,
+        message: String,
+    },
     ExecutionFailed(String),
 }
 
 fn map_strassen_invoke_err(err: Error) -> InvokeError {
     // Reserve `InvokeError::Io` strictly for outer IPC socket writer failures so clients always
     // receive an explicit error frame instead of raw EOF when an internal call hits an I/O error.
-    InvokeError::ExecutionFailed(err.to_string())
+    match err {
+        Error::OutOfMemory(_) => InvokeError::Categorized {
+            code: "out_of_memory",
+            message: err.to_string(),
+        },
+        Error::TextEncoder(_) => InvokeError::Categorized {
+            code: "text_encoder_failed",
+            message: err.to_string(),
+        },
+        Error::Media(_) => InvokeError::Categorized {
+            code: "media_decode_failed",
+            message: err.to_string(),
+        },
+        Error::Store(tensorfs::store::Error::Absent(_)) => InvokeError::Categorized {
+            code: "missing_weights",
+            message: err.to_string(),
+        },
+        Error::Weights(ref msg)
+            if msg.contains("not downloaded locally") || msg.contains("missing weight") =>
+        {
+            InvokeError::Categorized {
+                code: "missing_weights",
+                message: err.to_string(),
+            }
+        }
+        other => InvokeError::ExecutionFailed(other.to_string()),
+    }
 }
 
 fn invoke_error_to_frame(
@@ -3451,6 +3482,24 @@ fn invoke_error_to_frame(
             metrics: Some(Metrics {
                 handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                 peak_vram_bytes: Some(verified_peak_vram as i64),
+                ..Default::default()
+            }),
+            ..Frame::default()
+        }),
+        InvokeError::Categorized { code, message } => Ok(Frame {
+            reply: "invoke".into(),
+            ok: true,
+            request_id,
+            quiescent: true,
+            outcome: Some(Outcome {
+                terminal: "failed".into(),
+                origin: "runtime".into(),
+                code: code.into(),
+                message: format!("{variant_name} ({block_count} blocks) execution failed: {message}"),
+                traceback: String::new(),
+            }),
+            metrics: Some(Metrics {
+                handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                 ..Default::default()
             }),
             ..Frame::default()
@@ -5724,11 +5773,33 @@ fn load_tokenizer_from_checkpoint(
     // 1. Check embedded `tokenizer.json` asset in any component of the TensorFS checkpoint.
     for comp in checkpoint.components() {
         for asset_name in comp.assets.keys() {
-            if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
-                && let Ok(bytes) = checkpoint.asset(&comp.name, asset_name)
-                && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
-            {
-                return Some(tok);
+            if asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json") {
+                match checkpoint.asset(&comp.name, asset_name) {
+                    Ok(bytes) => {
+                        if let Ok(tok) = Tokenizer::from_json_bytes(&bytes) {
+                            return Some(tok);
+                        }
+                    }
+                    Err(tensorfs::store::Error::Absent(sha)) => {
+                        let ck_id = &checkpoint.id().sha256;
+                        let ck_short = &ck_id[..ck_id.len().min(12)];
+                        tracing::warn!(
+                            component = %comp.name,
+                            asset = %asset_name,
+                            checkpoint = ck_short,
+                            object_sha = %sha,
+                            "companion tokenizer asset is not downloaded locally"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            component = %comp.name,
+                            asset = %asset_name,
+                            error = %err,
+                            "failed to read companion tokenizer asset"
+                        );
+                    }
+                }
             }
         }
     }
@@ -5759,11 +5830,33 @@ fn load_second_tokenizer_from_checkpoint(
     for comp_name in ["tokenizer_2", "t5_tokenizer"] {
         if let Some(comp) = checkpoint.header().component(comp_name) {
             for asset_name in comp.assets.keys() {
-                if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
-                    && let Ok(bytes) = checkpoint.asset(&comp.name, asset_name)
-                    && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
-                {
-                    return Some(tok);
+                if asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json") {
+                    match checkpoint.asset(&comp.name, asset_name) {
+                        Ok(bytes) => {
+                            if let Ok(tok) = Tokenizer::from_json_bytes(&bytes) {
+                                return Some(tok);
+                            }
+                        }
+                        Err(tensorfs::store::Error::Absent(sha)) => {
+                            let ck_id = &checkpoint.id().sha256;
+                            let ck_short = &ck_id[..ck_id.len().min(12)];
+                            tracing::warn!(
+                                component = %comp.name,
+                                asset = %asset_name,
+                                checkpoint = ck_short,
+                                object_sha = %sha,
+                                "companion secondary tokenizer asset is not downloaded locally"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                component = %comp.name,
+                                asset = %asset_name,
+                                error = %err,
+                                "failed to read companion secondary tokenizer asset"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -5789,56 +5882,106 @@ fn load_second_tokenizer_from_checkpoint(
 
 fn open_binding_checkpoint(
     binding: &executor_api::Binding,
+    slot_name: &str,
     fallback_root: Option<&Path>,
 ) -> Result<Checkpoint> {
+    let model_suffix = if !binding.model.is_empty() && binding.model != slot_name {
+        format!(" (model {:?})", binding.model)
+    } else {
+        String::new()
+    };
+    let slot_ctx = format!("slot {slot_name:?}{model_suffix}");
+
     if let Some(view) = &binding.view {
         let store_path = if !binding.store.is_empty() {
             PathBuf::from(&binding.store)
         } else if let Some(root) = fallback_root {
             root.to_path_buf()
         } else {
-            return Err(Error::Weights(
-                "inline view binding requires a TensorFS store path".into(),
-            ));
+            return Err(Error::Weights(format!(
+                "{slot_ctx}: inline view binding requires a TensorFS store path"
+            )));
         };
-        let store = Store::open(&store_path)?;
+        let store = Store::open(&store_path).map_err(|e| {
+            Error::Weights(format!(
+                "{slot_ctx}: failed to open TensorFS store {:?}: {e}",
+                store_path.display()
+            ))
+        })?;
         let header_bytes = decode_base64(&view.header)
-            .map_err(|e| Error::Weights(format!("decode view header base64: {e}")))?;
+            .map_err(|e| Error::Weights(format!("{slot_ctx}: decode view header base64: {e}")))?;
         let own = view
             .own
             .iter()
             .map(|b64| {
                 decode_base64(b64)
-                    .map_err(|e| Error::Weights(format!("decode view own base64: {e}")))
+                    .map_err(|e| Error::Weights(format!("{slot_ctx}: decode view own base64: {e}")))
             })
             .collect::<Result<Vec<_>>>()?;
-        return Ok(store.view(&header_bytes, &own)?);
+        return store.view(&header_bytes, &own).map_err(|e| match e {
+            tensorfs::store::Error::Absent(sha) => Error::Weights(format!(
+                "{slot_ctx}: checkpoint view object is not downloaded locally in store {:?} \
+                 (TensorFS object {sha} is absent — check that this model slot was fetched)",
+                store_path.display()
+            )),
+            other => Error::Weights(format!(
+                "{slot_ctx}: failed to open inline checkpoint view in store {:?}: {other}",
+                store_path.display()
+            )),
+        });
     }
 
     let snap_path = Path::new(&binding.snapshot);
     if !binding.snapshot.is_empty() && snap_path.exists() {
-        return Ok(Checkpoint::folder(snap_path, None)?);
+        return Checkpoint::folder(snap_path, None).map_err(|e| {
+            Error::Weights(format!(
+                "{slot_ctx}: failed to open checkpoint folder {:?}: {e}",
+                snap_path.display()
+            ))
+        });
     }
     let store_path = Path::new(&binding.store);
     if !binding.store.is_empty() && store_path.is_file() {
-        return Ok(Checkpoint::folder(store_path, None)?);
+        return Checkpoint::folder(store_path, None).map_err(|e| {
+            Error::Weights(format!(
+                "{slot_ctx}: failed to open checkpoint file {:?}: {e}",
+                store_path.display()
+            ))
+        });
     }
     if !binding.store.is_empty() && !binding.snapshot.is_empty() {
-        let store = Store::open(store_path)?;
+        let store = Store::open(store_path).map_err(|e| {
+            Error::Weights(format!(
+                "{slot_ctx}: failed to open TensorFS store {:?}: {e}",
+                store_path.display()
+            ))
+        })?;
         let digest = binding
             .snapshot
             .strip_prefix("sha256:")
             .unwrap_or(&binding.snapshot);
         if !tensorfs::format::is_digest(digest) {
             return Err(Error::Weights(format!(
-                "invalid snapshot sha256 digest {:?}",
+                "{slot_ctx}: invalid snapshot sha256 digest {:?}",
                 binding.snapshot
             )));
         }
-        return Ok(store.checkpoint_by_digest(digest)?);
+        return store.checkpoint_by_digest(digest).map_err(|e| match e {
+            tensorfs::store::Error::Absent(sha) => Error::Weights(format!(
+                "{slot_ctx}: checkpoint header {} is not downloaded locally in store {:?} \
+                 (TensorFS object {sha} is absent — check that this model slot was fetched)",
+                &digest[..digest.len().min(12)],
+                store_path.display()
+            )),
+            other => Error::Weights(format!(
+                "{slot_ctx}: failed to open checkpoint {} from store {:?}: {other}",
+                &digest[..digest.len().min(12)],
+                store_path.display()
+            )),
+        });
     }
     Err(Error::Weights(format!(
-        "cannot locate checkpoint for store={:?} snapshot={:?}",
+        "{slot_ctx}: cannot locate checkpoint for store={:?} snapshot={:?}",
         binding.store, binding.snapshot
     )))
 }
@@ -6823,13 +6966,13 @@ mod tests {
             snapshot: "sha256:../etc/passwd".into(),
             ..Default::default()
         };
-        assert!(open_binding_checkpoint(&bad_binding, None).is_err());
+        assert!(open_binding_checkpoint(&bad_binding, "model", None).is_err());
         let short_binding = Binding {
             store: store.root().to_string_lossy().into_owned(),
             snapshot: "sha256:abcd".into(),
             ..Default::default()
         };
-        assert!(open_binding_checkpoint(&short_binding, None).is_err());
+        assert!(open_binding_checkpoint(&short_binding, "model", None).is_err());
 
         // 4. Malformed mid-stream base64 padding rejected cleanly.
         assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
@@ -9784,5 +9927,79 @@ mod tests {
         );
         let (_, vae_exp) = select_active_dit_and_vae(&loaded, &invoke_turbo, false);
         assert_eq!(vae_exp.unwrap().id().sha256, explicit_vae_ck.id().sha256);
+    }
+
+    #[test]
+    fn open_binding_checkpoint_missing_header_reports_slot_model_and_object_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let _store = Store::open(dir.path()).unwrap();
+        let missing_sha = "3764057e9d42925dcc58097f7e564fadc5fbb1c7123ad92d097a4e310092b93a";
+        let binding = executor_api::Binding {
+            model: "briaai/fibo-2-dev".into(),
+            model_parameter_name: "full".into(),
+            store: dir.path().to_string_lossy().into_owned(),
+            snapshot: format!("sha256:{missing_sha}"),
+            ..Default::default()
+        };
+        let err = open_binding_checkpoint(&binding, "full", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("slot \"full\""), "{err}");
+        assert!(err.contains("briaai/fibo-2-dev"), "{err}");
+        assert!(err.contains(missing_sha), "{err}");
+        assert!(err.contains("not downloaded locally"), "{err}");
+        assert!(!err.contains("invalid configuration"), "{err}");
+    }
+
+    #[test]
+    fn invoke_error_categorizes_oom_text_encoder_media_and_missing_weights() {
+        let t0 = Instant::now();
+
+        let oom_frame = invoke_error_to_frame(
+            map_strassen_invoke_err(Error::OutOfMemory("cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)".into())),
+            "req-1".into(),
+            "fibo-2-dev",
+            46,
+            0,
+            t0,
+        )
+        .unwrap();
+        let oom_out = oom_frame.outcome.unwrap();
+        assert_eq!(oom_out.code, "out_of_memory");
+        assert!(oom_out.message.contains("GPU out of memory"), "{}", oom_out.message);
+        assert!(!oom_out.message.contains("invalid configuration"), "{}", oom_out.message);
+
+        let te_frame = invoke_error_to_frame(
+            map_strassen_invoke_err(Error::TextEncoder("cozy-llama Load: failed to prepare text encoder metadata/tokenizer".into())),
+            "req-2".into(),
+            "fibo-2-dev",
+            46,
+            0,
+            t0,
+        )
+        .unwrap();
+        assert_eq!(te_frame.outcome.unwrap().code, "text_encoder_failed");
+
+        let media_frame = invoke_error_to_frame(
+            map_strassen_invoke_err(Error::Media("input RGB image file not found: /tmp/missing.png".into())),
+            "req-3".into(),
+            "fibo-2-dev",
+            46,
+            0,
+            t0,
+        )
+        .unwrap();
+        assert_eq!(media_frame.outcome.unwrap().code, "media_decode_failed");
+
+        let miss_frame = invoke_error_to_frame(
+            map_strassen_invoke_err(Error::Weights("missing weight chunk for component \"transformer\" (not downloaded locally)".into())),
+            "req-4".into(),
+            "fibo-2-dev",
+            46,
+            0,
+            t0,
+        )
+        .unwrap();
+        assert_eq!(miss_frame.outcome.unwrap().code, "missing_weights");
     }
 }

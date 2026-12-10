@@ -1,0 +1,232 @@
+//! Human-readable translations for NVIDIA CUDA Driver (`CUresult`) and `cuBLAS` (`cublasStatus_t`)
+//! error codes, plus byte-size formatting for VRAM diagnostics.
+//!
+//! Kept unconditional (not gated on `--features cuda`) and `#![forbid(unsafe_code)]` so unit tests
+//! and non-CUDA builds always validate error translation without requiring an NVIDIA driver.
+
+#![forbid(unsafe_code)]
+
+use crate::{Error, Result};
+
+/// Translate a CUDA Driver API `CUresult` numeric code into `(symbol_name, plain_english_hint)`.
+///
+/// Covers the common runtime, memory, device, kernel-module, and driver-compatibility codes
+/// defined in NVIDIA `cuda.h`.
+pub const fn describe_cu_result(code: i32) -> Option<(&'static str, &'static str)> {
+    match code {
+        0 => Some(("CUDA_SUCCESS", "success")),
+        1 => Some(("CUDA_ERROR_INVALID_VALUE", "invalid argument passed to CUDA driver")),
+        2 => Some(("CUDA_ERROR_OUT_OF_MEMORY", "GPU ran out of VRAM")),
+        3 => Some(("CUDA_ERROR_NOT_INITIALIZED", "CUDA driver not initialized")),
+        4 => Some(("CUDA_ERROR_DEINITIALIZED", "CUDA driver is shutting down")),
+        100 => Some(("CUDA_ERROR_NO_DEVICE", "no CUDA GPU detected")),
+        101 => Some((
+            "CUDA_ERROR_INVALID_DEVICE",
+            "invalid CUDA device ordinal — check CUDA_VISIBLE_DEVICES",
+        )),
+        200 => Some(("CUDA_ERROR_INVALID_IMAGE", "corrupted or incompatible CUDA kernel image")),
+        201 => Some(("CUDA_ERROR_INVALID_CONTEXT", "no valid CUDA context bound on this thread")),
+        209 => Some((
+            "CUDA_ERROR_NO_BINARY_FOR_GPU",
+            "no precompiled kernel for this GPU SM architecture",
+        )),
+        218 => Some(("CUDA_ERROR_INVALID_PTX", "invalid PTX kernel image")),
+        222 => Some((
+            "CUDA_ERROR_UNSUPPORTED_PTX_VERSION",
+            "PTX version unsupported by installed NVIDIA driver — update the driver",
+        )),
+        301 => Some(("CUDA_ERROR_FILE_NOT_FOUND", "CUDA kernel module file not found")),
+        500 => Some(("CUDA_ERROR_NOT_FOUND", "named CUDA kernel symbol not found in module")),
+        600 => Some(("CUDA_ERROR_NOT_READY", "asynchronous GPU operation still in flight")),
+        700 => Some(("CUDA_ERROR_ILLEGAL_ADDRESS", "GPU illegal memory access")),
+        701 => Some((
+            "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES",
+            "kernel launch exceeded GPU register/shared-memory/block limits",
+        )),
+        702 => Some(("CUDA_ERROR_LAUNCH_TIMEOUT", "GPU kernel execution timed out")),
+        716 => Some(("CUDA_ERROR_MISALIGNED_ADDRESS", "GPU misaligned memory access")),
+        719 => Some((
+            "CUDA_ERROR_LAUNCH_FAILED",
+            "GPU kernel launch failed (sticky fault from this or an earlier kernel)",
+        )),
+        800 => Some(("CUDA_ERROR_NOT_PERMITTED", "CUDA operation not permitted")),
+        801 => Some(("CUDA_ERROR_NOT_SUPPORTED", "CUDA operation not supported on this GPU/driver")),
+        803 => Some((
+            "CUDA_ERROR_SYSTEM_DRIVER_MISMATCH",
+            "NVIDIA driver/runtime version mismatch — update or restart the NVIDIA driver",
+        )),
+        804 => Some((
+            "CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE",
+            "CUDA forward compatibility not supported on this GPU — update the NVIDIA driver",
+        )),
+        900 => Some((
+            "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED",
+            "operation is not permitted during CUDA graph capture",
+        )),
+        901 => Some((
+            "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED",
+            "CUDA graph capture was invalidated by an earlier error",
+        )),
+        999 => Some(("CUDA_ERROR_UNKNOWN", "unknown CUDA driver error")),
+        _ => None,
+    }
+}
+
+/// Format a CUDA Driver API error with its symbolic name, numeric `CUresult`, and actionable hint.
+pub fn format_cu_error(op: &str, code: i32) -> String {
+    match describe_cu_result(code) {
+        Some((name, hint)) => format!("{op} failed: {name} (CUresult {code}) — {hint}"),
+        None => format!("{op} failed: unknown CUDA error (CUresult {code})"),
+    }
+}
+
+/// Convert a non-zero `CUresult` into a typed [`Error`] (`Error::OutOfMemory` for
+/// `CUDA_ERROR_OUT_OF_MEMORY`, `Error::Kernel` otherwise).
+pub fn check_cu(op: &str, code: i32) -> Result<()> {
+    if code == 0 {
+        Ok(())
+    } else if code == 2 {
+        Err(Error::OutOfMemory(format_cu_error(op, code)))
+    } else {
+        Err(Error::Kernel(format_cu_error(op, code)))
+    }
+}
+
+/// Translate a `cublasStatus_t` numeric code into `(symbol_name, plain_english_hint)`.
+pub const fn describe_cublas_status(code: i32) -> Option<(&'static str, &'static str)> {
+    match code {
+        0 => Some(("CUBLAS_STATUS_SUCCESS", "success")),
+        1 => Some(("CUBLAS_STATUS_NOT_INITIALIZED", "cuBLAS library not initialized")),
+        3 => Some(("CUBLAS_STATUS_ALLOC_FAILED", "GPU memory allocation failed inside cuBLAS")),
+        7 => Some((
+            "CUBLAS_STATUS_INVALID_VALUE",
+            "invalid argument, matrix shape, or dtype passed to cuBLAS",
+        )),
+        8 => Some((
+            "CUBLAS_STATUS_ARCH_MISMATCH",
+            "cuBLAS operation requires a newer GPU SM architecture",
+        )),
+        11 => Some(("CUBLAS_STATUS_MAPPING_ERROR", "GPU memory access error inside cuBLAS")),
+        13 => Some(("CUBLAS_STATUS_EXECUTION_FAILED", "cuBLAS GPU kernel execution failed")),
+        14 => Some(("CUBLAS_STATUS_INTERNAL_ERROR", "internal cuBLAS error")),
+        15 => Some((
+            "CUBLAS_STATUS_NOT_SUPPORTED",
+            "cuBLAS operation or dtype combination is not supported on this GPU",
+        )),
+        _ => None,
+    }
+}
+
+/// Format a `cuBLAS` / `cuBLASLt` status code with its symbolic name, numeric code, and hint.
+pub fn format_cublas_error(op: &str, code: i32) -> String {
+    match describe_cublas_status(code) {
+        Some((name, hint)) => format!("{op} failed: {name} (cublasStatus {code}) — {hint}"),
+        None => format!("{op} failed: unknown cuBLAS error (cublasStatus {code})"),
+    }
+}
+
+/// Convert a non-zero `cublasStatus_t` into a typed [`Error`] (`Error::OutOfMemory` for
+/// `CUBLAS_STATUS_ALLOC_FAILED`, `Error::Kernel` otherwise).
+pub fn check_cublas(op: &str, code: i32) -> Result<()> {
+    if code == 0 {
+        Ok(())
+    } else if code == 3 {
+        Err(Error::OutOfMemory(format_cublas_error(op, code)))
+    } else {
+        Err(Error::Kernel(format_cublas_error(op, code)))
+    }
+}
+
+/// Format a byte count into a human-readable string (e.g., `1.50 GiB`, `256.0 MiB`).
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_cu_translates_common_cuda_error_codes_with_names_hints_and_numbers() {
+        assert!(check_cu("cuInit", 0).is_ok());
+
+        let oom = check_cu("cuMemAlloc_v2", 2).unwrap_err();
+        assert!(
+            matches!(oom, Error::OutOfMemory(_)),
+            "CUresult 2 must classify as Error::OutOfMemory, got: {oom:?}"
+        );
+        let oom_msg = oom.to_string();
+        assert!(oom_msg.contains("cuMemAlloc_v2"), "{oom_msg}");
+        assert!(oom_msg.contains("CUDA_ERROR_OUT_OF_MEMORY"), "{oom_msg}");
+        assert!(oom_msg.contains("CUresult 2"), "{oom_msg}");
+        assert!(oom_msg.contains("VRAM"), "{oom_msg}");
+
+        let no_dev = check_cu("cuInit", 100).unwrap_err().to_string();
+        assert!(no_dev.contains("CUDA_ERROR_NO_DEVICE"), "{no_dev}");
+        assert!(no_dev.contains("CUresult 100"), "{no_dev}");
+
+        let bad_dev = check_cu("cuDeviceGet", 101).unwrap_err().to_string();
+        assert!(bad_dev.contains("CUDA_ERROR_INVALID_DEVICE"), "{bad_dev}");
+        assert!(bad_dev.contains("CUDA_VISIBLE_DEVICES"), "{bad_dev}");
+        assert!(bad_dev.contains("CUresult 101"), "{bad_dev}");
+
+        let bad_ctx = check_cu("cuCtxSetCurrent", 201).unwrap_err().to_string();
+        assert!(bad_ctx.contains("CUDA_ERROR_INVALID_CONTEXT"), "{bad_ctx}");
+        assert!(bad_ctx.contains("CUresult 201"), "{bad_ctx}");
+
+        let no_bin = check_cu("cuModuleLoadData", 209).unwrap_err().to_string();
+        assert!(no_bin.contains("CUDA_ERROR_NO_BINARY_FOR_GPU"), "{no_bin}");
+        assert!(no_bin.contains("SM"), "{no_bin}");
+        assert!(no_bin.contains("CUresult 209"), "{no_bin}");
+
+        let illegal = check_cu("cuStreamSynchronize", 700).unwrap_err().to_string();
+        assert!(illegal.contains("CUDA_ERROR_ILLEGAL_ADDRESS"), "{illegal}");
+        assert!(illegal.contains("CUresult 700"), "{illegal}");
+
+        let launch_fail = check_cu("cuLaunchKernel", 719).unwrap_err().to_string();
+        assert!(launch_fail.contains("CUDA_ERROR_LAUNCH_FAILED"), "{launch_fail}");
+        assert!(launch_fail.contains("CUresult 719"), "{launch_fail}");
+
+        let mismatch = check_cu("cuInit", 803).unwrap_err().to_string();
+        assert!(mismatch.contains("CUDA_ERROR_SYSTEM_DRIVER_MISMATCH"), "{mismatch}");
+        assert!(mismatch.contains("CUresult 803"), "{mismatch}");
+
+        let compat = check_cu("cuInit", 804).unwrap_err().to_string();
+        assert!(compat.contains("CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE"), "{compat}");
+        assert!(compat.contains("CUresult 804"), "{compat}");
+
+        let unknown = check_cu("cuFoo", 12345).unwrap_err().to_string();
+        assert!(unknown.contains("CUresult 12345"), "{unknown}");
+        assert!(unknown.contains("cuFoo"), "{unknown}");
+    }
+
+    #[test]
+    fn check_cublas_translates_status_codes_and_classifies_alloc_failure() {
+        assert!(check_cublas("cublasLtMatmul", 0).is_ok());
+
+        let alloc = check_cublas("cublasLtCreate", 3).unwrap_err();
+        assert!(
+            matches!(alloc, Error::OutOfMemory(_)),
+            "cublasStatus 3 must classify as Error::OutOfMemory, got: {alloc:?}"
+        );
+        let msg = alloc.to_string();
+        assert!(msg.contains("CUBLAS_STATUS_ALLOC_FAILED"), "{msg}");
+        assert!(msg.contains("cublasStatus 3"), "{msg}");
+
+        let unsup = check_cublas("cublasLtMatmul", 15).unwrap_err().to_string();
+        assert!(unsup.contains("CUBLAS_STATUS_NOT_SUPPORTED"), "{unsup}");
+        assert!(unsup.contains("cublasStatus 15"), "{unsup}");
+    }
+}

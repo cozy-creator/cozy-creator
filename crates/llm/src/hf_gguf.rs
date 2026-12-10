@@ -633,7 +633,14 @@ impl<'a> AssetLookup<'a> {
                 match self.ck.asset(&comp.name, name) {
                     Ok(bytes) => return Ok((Some(bytes), None)),
                     Err(tensorfs::store::Error::Absent(digest)) => {
-                        first_absent.get_or_insert_with(|| format!("{}/{name} ({digest})", comp.name));
+                        let ck_id = &self.ck.id().sha256;
+                        let ck_short = &ck_id[..ck_id.len().min(12)];
+                        first_absent.get_or_insert_with(|| {
+                            format!(
+                                "{}/{name} in checkpoint {ck_short} (TensorFS object {digest} is not downloaded locally)",
+                                comp.name
+                            )
+                        });
                     }
                     Err(other) => return Err(other.into()),
                 }

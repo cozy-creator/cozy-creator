@@ -248,7 +248,10 @@ impl CheckpointSpec {
     pub fn from_header(header: &Header, component: impl Into<String>) -> Result<Self> {
         let component = component.into();
         let comp = header.component(&component).ok_or_else(|| {
-            Error::Weights(format!("checkpoint header missing component {component:?}"))
+            let available: Vec<&str> = header.components().iter().map(|c| c.name.as_str()).collect();
+            Error::Weights(format!(
+                "checkpoint header missing component {component:?} (available components: {available:?})"
+            ))
         })?;
         let mut available_keys = BTreeSet::new();
         let mut tensor_lanes = BTreeMap::new();
