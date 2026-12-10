@@ -18,10 +18,29 @@ pub(crate) fn hide(command: clap::Command) -> clap::Command {
 
 fn at(command: clap::Command, path: &[&str], id: &str) -> clap::Command {
     match path.split_first() {
-        Some((name, rest)) => command.mut_subcommand(name, |sub| at(sub, rest, id)),
+        Some((name, rest)) => mut_subcommand_in_place(command, name, |sub| at(sub, rest, id)),
         None if command.get_arguments().any(|arg| arg.get_id() == id) => command.mut_arg(id, |arg| arg.hide(true)),
-        None => command.mut_subcommand(id, |sub| sub.hide(true)),
+        None => mut_subcommand_in_place(command, id, |sub| sub.hide(true)),
     }
+}
+
+/// Mutates a named subcommand in place so hiding dev-only options does not trigger
+/// `clap::Command::mut_subcommand`'s remove-and-push reordering in `--help`.
+fn mut_subcommand_in_place(
+    command: clap::Command,
+    name: &str,
+    f: impl FnOnce(clap::Command) -> clap::Command,
+) -> clap::Command {
+    let mut f = Some(f);
+    let updated = command.mut_subcommands(|sub| {
+        if sub.get_name() == name {
+            f.take().expect("duplicate subcommand name")(sub)
+        } else {
+            sub
+        }
+    });
+    assert!(f.is_none(), "Command `{name}` is undefined");
+    updated
 }
 
 /// Refuses a dev-only entry the command line used, unless `dev`.
@@ -46,4 +65,43 @@ pub(crate) fn admit(matches: &clap::ArgMatches, dev: bool) -> Result<(), Error> 
             .remedy("put `dev = true` at the top of ~/.cozy/config.toml"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn hide_preserves_subcommand_order_while_hiding_dev_only_entries() {
+        let mut raw = crate::Cli::command();
+        raw.build();
+        let mut hidden = hide(crate::Cli::command());
+        hidden.build();
+
+        let sub_names = |cmd: &clap::Command| -> Vec<String> {
+            cmd.get_subcommands().map(|sub| sub.get_name().to_owned()).collect()
+        };
+        assert_eq!(sub_names(&hidden), sub_names(&raw));
+        for group in ["model", "machine"] {
+            assert_eq!(
+                sub_names(hidden.find_subcommand(group).unwrap()),
+                sub_names(raw.find_subcommand(group).unwrap()),
+                "subcommand order changed under `{group}`",
+            );
+        }
+
+        for (path, id) in DEV_ONLY {
+            let mut cmd = &hidden;
+            for name in *path {
+                cmd = cmd.find_subcommand(name).unwrap_or_else(|| panic!("missing `{name}`"));
+            }
+            if let Some(arg) = cmd.get_arguments().find(|arg| arg.get_id() == *id) {
+                assert!(arg.is_hide_set(), "dev-only arg `{id}` under `{path:?}` should be hidden");
+            } else {
+                let sub = cmd.find_subcommand(id).unwrap_or_else(|| panic!("missing `{id}`"));
+                assert!(sub.is_hide_set(), "dev-only subcommand `{id}` under `{path:?}` should be hidden");
+            }
+        }
+    }
 }
