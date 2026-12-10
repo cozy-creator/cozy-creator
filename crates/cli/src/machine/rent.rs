@@ -300,16 +300,8 @@ fn read_confirm(reader: &mut impl std::io::BufRead) -> bool {
 }
 
 /// Consistent NDJSON envelope for a ready rental, matching `rental.quote`/`rental.accepted`/`rental.unfollowed`.
-#[derive(serde::Serialize)]
-struct RentalReady {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(flatten)]
-    rented: Rented,
-}
-
-fn rental_ready(rented: Rented) -> RentalReady {
-    RentalReady { kind: "rental.ready", rented }
+fn rental_ready(rented: Rented) -> output::TypedEvent<Rented> {
+    output::TypedEvent { kind: "rental.ready", payload: rented }
 }
 
 /// Emitted when SIGINT/SIGTERM arrives while `POST /v1/machines` is still in flight.

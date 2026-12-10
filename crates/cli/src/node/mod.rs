@@ -308,27 +308,45 @@ fn explain_tool_json(tool: &Tool, path: &[&str]) -> Result<Value, String> {
             "field": field,
         }));
     }
-    if rest.is_empty() {
-        if let Some(slot) = tool.models.iter().find(|slot| slot.slot == *first).or_else(|| tool.model.as_ref().filter(|slot| slot.slot == *first)) {
-            return Ok(json!({
-                "tool": tool.id,
-                "path": format!("{}.{first}", tool.id),
-                "model": slot,
-            }));
-        }
-        if *first == "loras" {
-            return Ok(json!({
-                "tool": tool.id,
-                "path": format!("{}.loras", tool.id),
-                "field": {
-                    "field": "loras",
-                    "type": "loras",
-                    "description": "list of ref (a LoRA, [org/]name@release) and strength (default 1)",
-                },
-            }));
-        }
+    fn short_slot(slot: &str) -> &str {
+        slot.rsplit_once(".models.").map_or(slot, |(_, param)| param)
     }
-    Err(node::explain_tool(tool, path).err().unwrap_or_default())
+    let matched_model = tool
+        .models
+        .iter()
+        .find(|slot| short_slot(&slot.slot) == *first || slot.slot == *first)
+        .or_else(|| {
+            tool.model
+                .as_ref()
+                .filter(|slot| short_slot(&slot.slot) == *first || slot.slot == *first)
+        });
+    if let Some(slot) = matched_model {
+        if let Some(extra) = rest.first() {
+            return Err(format!("{}.{first} has no field {extra}", tool.id));
+        }
+        return Ok(json!({
+            "tool": tool.id,
+            "path": format!("{}.{first}", tool.id),
+            "model": slot,
+        }));
+    }
+    if *first == "loras" {
+        if let Some(extra) = rest.first() {
+            return Err(format!("{}.loras has no field {extra}", tool.id));
+        }
+        return Ok(json!({
+            "tool": tool.id,
+            "path": format!("{}.loras", tool.id),
+            "field": {
+                "field": "loras",
+                "type": "loras",
+                "description": "list of ref (a LoRA, [org/]name@release) and strength (default 1)",
+            },
+        }));
+    }
+    Err(node::explain_tool(tool, path)
+        .err()
+        .unwrap_or_else(|| format!("{} has no field {first}", tool.id)))
 }
 
 /// The tools a box can be, as the page lists them: of this project's local code too, and with `q`, the Hub's search.
@@ -659,7 +677,25 @@ mod tests {
         let loras = explain_tool_json(&edit, &["loras"]).unwrap();
         assert_eq!(loras["path"], "cozy/edit.loras");
 
-        assert!(explain_tool_json(&edit, &["nonexistent_field"]).is_err());
+        let loras_extra = explain_tool_json(&edit, &["loras", "extra"]).unwrap_err();
+        assert_eq!(loras_extra, "cozy/edit.loras has no field extra");
+
+        let mut with_qualified_slot = edit.clone();
+        with_qualified_slot.models.push(api::calcifer::tool::ToolModel {
+            slot: "decode.models.vae".into(),
+            default: Some("org/vae@1.0".into()),
+            ..Default::default()
+        });
+        let matched = explain_tool_json(&with_qualified_slot, &["vae"]).unwrap();
+        assert_eq!(matched["path"], "cozy/edit.vae");
+        assert_eq!(matched["model"]["slot"], "decode.models.vae");
+        assert_eq!(matched["model"]["default"], "org/vae@1.0");
+
+        let slot_extra = explain_tool_json(&with_qualified_slot, &["vae", "extra"]).unwrap_err();
+        assert_eq!(slot_extra, "cozy/edit.vae has no field extra");
+
+        let missing = explain_tool_json(&edit, &["nonexistent_field"]).unwrap_err();
+        assert!(!missing.is_empty() && missing.contains("nonexistent_field"));
     }
 
     #[test]

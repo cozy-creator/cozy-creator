@@ -84,7 +84,7 @@ function page(verb, ...words) {
   seen.list = listed.out;
   check('one_line_per_node', listed.code === 0 && /^NAME\s+KIND\s+TOOL\s+APPROVED\s+LATEST/.test(listed.out)
     && rows.mara?.[0] === 'image' && rows.look?.[0] === 'video' && rows.shot_1?.[0] === 'video' && rows.style?.[0] === 'text' && rows.film?.[0] === 'edit'
-    && /^next: cozy get NAME prints every field$/m.test(listed.out), listed);
+    && /^next: cozy get <name>$/m.test(listed.out), listed);
   const list = json('get');
   const mara = list.nodes?.find((row) => row.name === 'mara');
   check('the_list_as_json', mara?.kind === 'image' && mara?.approved === 1 && mara?.latest === '1 done' && list.nodes.length === 5, list);
@@ -204,7 +204,7 @@ film:
   const misspelt = at('apply', '-f', file);
   seen.misspelt = misspelt;
   // Off a terminal, uploads say what they sent in one line, with no progress.
-  check('uploads_say_one_line', !misspelt.err.includes('Sending files') && /^sent 2 files, [0-9.]+ MiB$/m.test(misspelt.err), misspelt.err);
+  check('uploads_say_one_line', !misspelt.err.includes('Sending files') && /^sent 2 files, [0-9.]+ (?:B|KiB|MiB|GiB)$/m.test(misspelt.err), misspelt.err);
   check('a_typo_refuses_the_whole_file', misspelt.code === 1 && /^nothing applied: 1 error$/m.test(misspelt.err)
     && misspelt.err.includes(`  shot_2.beat: ${tool} has no field beat. Did you mean beats?`) && at('get').out.startsWith('0 nodes'), misspelt);
   check('diff_says_it_would_refuse', at('diff', '-f', file).code === 2);
@@ -252,7 +252,7 @@ film:
   seen.conflicted = conflicted.out;
   check('a_conflict_with_the_page', conflicted.code === 2 && /^shot_2\.beats\.0\.description\n  - She turns toward a ship's bell behind her\.\n  \+ A ship's bell rings behind her\. She turns toward it and smiles\.$/m.test(conflicted.out)
     && /^conflict: shot_2\.beats\.0\.duration: yours 6, the page's 8 since its rev [0-9a-f]{8}$/m.test(conflicted.out)
-    && /^next: set 8 and apply, or apply --force-conflicts to keep 6$/m.test(conflicted.out), conflicted);
+    && conflicted.out.split('\n').includes(`next: cozy apply -f ${file} --force-conflicts`), conflicted);
   const refused = at('apply', '-f', file);
   check('a_conflict_refuses', refused.code === 1 && /^nothing applied: 1 conflict$/m.test(refused.err), refused);
   writeFileSync(file, edited.replace('        duration: 6', '        duration: 8'));
