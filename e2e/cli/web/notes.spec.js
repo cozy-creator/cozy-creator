@@ -4,9 +4,10 @@
 // Three text files dropped on the canvas are refused, each said in a note at the bottom left: every note one line, the long one cut with an
 // ellipsis. Clicking it opens it in full above the Notifications button, its whole words and its error to copy, with no veil over the page
 // and nothing over the canvas's middle; a selection let go outside keeps it, it doesn't go while open, Esc closes it and gives the keys
-// back, Enter opens it again and a click outside closes it. Gone by themselves, the notes are counted on the button and listed in its
-// history, newest first, and opening it clears the count; an entry opens in full, and Esc goes back to the list. Each at 1440×900 and
-// 1920×1080, on paper and dark, kept for a person to look at: the stack, the note opened, the history.
+// back, Enter opens it again and a click outside closes it. Owner decision (2026-12-09): copy lives inside the expanded notification rather
+// than on the collapsed line, per-notification viewed state keeps the bell count and per-row unread dots intact when opening history, and
+// history rows support per-item × removal alongside Mark all read / Clear all; an entry opens in full, and Esc goes back to the list. Each
+// at 1440×900 and 1920×1080, on paper and dark, kept for a person to look at: the stack, the note opened, the history.
 const { mkdirSync } = require('fs');
 const { join } = require('path');
 const { test, expect, themed, canvasIdle, openPoint } = require('./fixtures');
@@ -33,7 +34,7 @@ test('notes', async ({ page, project, guards }) => {
   const long = stack.filter({ hasText: LONG });
   const opened = page.getByRole('dialog', { name: 'Notification', exact: true });
   const history = page.getByRole('dialog', { name: 'Notifications', exact: true });
-  const bell = page.getByRole('button', { name: 'Notifications', exact: true });
+  const bell = page.getByRole('button', { name: /^Notifications\b/ });
   const count = page.locator('.notes-bell .notes-count');
   const focusIn = (selector) => page.evaluate((selector) => Boolean(document.activeElement?.closest(selector)), selector);
 
@@ -50,6 +51,7 @@ test('notes', async ({ page, project, guards }) => {
 
     if (first) await test.step('nothing said yet: the history says so', async () => {
       await expect.soft(bell, 'the button is there with no note').toBeVisible();
+      await expect.soft(bell, 'plain Notifications label when 0 unread').toHaveAttribute('aria-label', 'Notifications');
       if ((await bell.count()) && !(await count.count()) && !(await stack.count())) {
         await bell.click();
         await expect(history.getByText('No notifications yet.', { exact: true })).toBeVisible();
@@ -74,7 +76,8 @@ test('notes', async ({ page, project, guards }) => {
       for (const one of lines) expect(one.height, `"${one.text.slice(0, 40)}…" is one line: ${JSON.stringify(one)}`).toBeLessThan(one.lineHeight * 2);
       const cut = lines.find((one) => one.text.startsWith(LONG));
       expect(cut, 'the long one keeps its whole words, cut with an ellipsis').toMatchObject({ text: `${LONG}: ${REFUSED}`, cut: true, ellipsis: true });
-      expect(await long.getByRole('button', { name: 'Copy', exact: true }).count(), 'its copy icon on the line').toBe(1);
+      // Owner decision (2026-12-09): Copy lives inside the expanded notification, not on the collapsed line.
+      expect(await long.getByRole('button', { name: 'Copy', exact: true }).count(), 'no copy icon on the collapsed line').toBe(0);
       expect(await long.getByRole('button', { name: 'Show all', exact: true }).count(), 'and that it opens').toBe(1);
       const box = await page.locator('.notes').boundingBox();
       expect(box.x <= 16 && height - (box.y + box.height) <= 24, `at the bottom left: ${JSON.stringify(box)}`).toBe(true);
@@ -95,6 +98,7 @@ test('notes', async ({ page, project, guards }) => {
       }));
       expect(seen.veiled, 'no blur over the page').toEqual([]);
       expect(seen.middle, `nothing over the canvas's middle: ${JSON.stringify(seen.at)}`).toBe(false);
+      await expect(opened.getByRole('button', { name: 'Copy', exact: true }), 'copy icon in expanded notification').toHaveCount(1);
       await opened.getByRole('button', { name: 'Copy', exact: true }).click();
       await expect(opened.getByRole('button', { name: 'Copied', exact: true })).toBeVisible();
       const copied = await page.evaluate(() => navigator.clipboard.readText());
@@ -126,15 +130,18 @@ test('notes', async ({ page, project, guards }) => {
       await page.evaluate(() => window.getSelection().removeAllRanges());
     });
 
-    await test.step(`${tag}: the history lists them, newest first, and opens one in full`, async () => {
+    await test.step(`${tag}: the history lists them, newest first, preserves unread state, and manages queue`, async () => {
       if (first) {
         await page.mouse.move(away.x, away.y);
         await expect(stack, 'let go, they go by themselves').toHaveCount(0, { timeout: 20_000 });
-        await expect(count, 'counted on the button').toHaveText('3');
+        // Owner decision (2026-12-09): opening `long` marked it viewed; the 2 auto-expired notes stay unviewed.
+        await expect(count, 'two unviewed counted on the button').toHaveText('2');
+        await expect(bell, 'bell label includes unread count').toHaveAttribute('aria-label', 'Notifications (2 unread)');
       }
       await bell.click();
       await expect(history).toBeVisible();
-      await expect(count, 'opened, the count clears').toHaveCount(0);
+      // Owner decision (2026-12-09): opening history preserves the unread count and per-row unread dots.
+      await expect(count, 'opened, the count stays intact').toHaveText('2');
       const listed = history.locator('li .line');
       await expect(listed).toHaveCount(3);
       expect(await listed.allTextContents(), 'newest first').toEqual([...order].reverse());
@@ -145,11 +152,27 @@ test('notes', async ({ page, project, guards }) => {
         return;
       }
       expect(await focusIn('.notes-log'), 'the keys move into it').toBe(true);
+      await expect(history.locator('li .note[data-unviewed] .note-dot:not(.note-dot-read)'), 'two unread dots').toHaveCount(2);
+      await expect(history.locator('li .note[data-viewed]', { hasText: LONG }).locator('.note-dot-read'), 'viewed note has read spacer').toHaveCount(1);
       await history.locator('li .note', { hasText: LONG }).locator('.line').click();
       await expect(opened.locator('.note-open-message')).toHaveText(`${LONG}: ${REFUSED}`);
       await expect(opened.getByRole('button', { name: 'Copy', exact: true })).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(history, 'Esc goes back to the list').toBeVisible();
+      // Owner decision (2026-12-09): per-item × removal, Mark all read, and Clear all keep focus inside History.
+      await history.locator('li .note', { hasText: 'notes.txt' }).getByRole('button', { name: 'Remove notification', exact: true }).click();
+      await expect(listed).toHaveCount(2);
+      await expect(count, 'removing an unviewed row decrements count').toHaveText('1');
+      await expect(bell).toHaveAttribute('aria-label', 'Notifications (1 unread)');
+      expect(await focusIn('.notes-log'), 'focus stays inside history after row removal').toBe(true);
+      await history.getByRole('button', { name: 'Mark all read', exact: true }).click();
+      await expect(count, 'Mark all read clears unread count').toHaveCount(0);
+      await expect(bell).toHaveAttribute('aria-label', 'Notifications');
+      await expect(history.locator('li .note[data-unviewed]')).toHaveCount(0);
+      expect(await focusIn('.notes-log'), 'focus stays inside history after Mark all read').toBe(true);
+      await history.getByRole('button', { name: 'Clear all', exact: true }).click();
+      await expect(history.getByText('No notifications yet.', { exact: true })).toBeVisible();
+      expect(await focusIn('.notes-log'), 'focus stays inside history after Clear all').toBe(true);
       await page.keyboard.press('Escape');
       await expect(history).toHaveCount(0);
       expect(await focusIn('.notes-bell'), 'the keys back on the button').toBe(true);
