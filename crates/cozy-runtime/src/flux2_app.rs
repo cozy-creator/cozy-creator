@@ -25,7 +25,7 @@ use serde_json::Value;
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig,
+    SharedLlmClientCache, ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig,
     resolve_flux2_text_embeds_cached,
 };
 use crate::media_io::ImageInputSource;
@@ -52,7 +52,7 @@ pub fn prepare_flux2_conditioning_cached(
     variant_name: &str,
     prompt: &str,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<(Flux2EncoderProfile, ExtractedHiddenStates)> {
     let profile = Flux2EncoderProfile::from_variant_name(variant_name);
@@ -400,7 +400,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     params: &GenerationParams,
     extras: &Flux2RequestExtras,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
     cancel_flag: &AtomicBool,
     writer: &mut W,

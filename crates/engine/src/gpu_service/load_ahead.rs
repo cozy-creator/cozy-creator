@@ -65,6 +65,9 @@ pub(super) struct Ahead {
     /// Overlapped background page-cache staging for the next queued GPU job (`P1 #4`) while the
     /// active GPU job is past its weight load and actively denoising.
     queued_stage: Mutex<Option<QueuedStage>>,
+    /// Overlapped background weight pre-pack + optional secondary-stream H2D pre-upload hint sent
+    /// out-of-band to the active unified `cozy-runtime` process (`#4301`).
+    queued_prewarm: Mutex<Option<QueuedPrewarm>>,
     /// Its thread, started with the first item.
     serving: std::sync::OnceLock<()>,
 }
@@ -72,6 +75,17 @@ pub(super) struct Ahead {
 struct QueuedStage {
     construction: String,
     stage: Arc<crate::stage::Stage>,
+}
+
+/// Safety headroom (bytes) reserved for active Model A before issuing secondary-stream async H2D
+/// pre-upload for the next queued Model B (`#4301`).
+const PREWARM_VRAM_SAFETY_MARGIN: u64 = 2 << 30;
+
+struct QueuedPrewarm {
+    pid: u32,
+    construction: String,
+    level: executor_api::Level,
+    line: device_executor::Line,
 }
 
 struct Item {
@@ -184,6 +198,19 @@ impl Pool {
     /// The calls left waiting for a GPU this dispatch pass, by construction: a load of any other ends now; one of theirs goes on,
     /// and the call takes its executor.
     pub(crate) fn yield_to(&self, waiting: &[String]) {
+        // Cancel any out-of-band background prewarm if waiting calls target a different model.
+        {
+            let mut slot = self.ahead.queued_prewarm.lock().unwrap();
+            let should_cancel = slot
+                .as_ref()
+                .is_some_and(|prev| waiting.iter().any(|c| *c != prev.construction));
+            if should_cancel {
+                if let Some(prev) = slot.take() {
+                    prev.line
+                        .send(&Command::Prewarm(Box::new(executor_api::Prewarm::default())));
+                }
+            }
+        }
         // A stage of another model gives the disk to the call, and goes on once no call waits (`stage_next`).
         for item in self.ahead.items.lock().unwrap().iter() {
             let staged = item.state.lock().unwrap().staged.clone();
@@ -381,11 +408,16 @@ impl Pool {
             if let Some(prev) = self.ahead.queued_stage.lock().unwrap().take() {
                 prev.stage.stop();
             }
+            self.cancel_queued_prewarm();
             return;
         };
 
         let already_loaded = self.loaded(plan);
         let active_loading = self.active_gpu_loading();
+        // Coordinate out-of-band background weight pre-pack + secondary-stream async H2D pre-upload
+        // inside the unified `cozy-runtime` process once active Model A has stepped (`#4301`).
+        self.prewarm_queued_next(engine, record, plan, already_loaded, active_loading);
+
         let decision = {
             let slot = self.ahead.queued_stage.lock().unwrap();
             decide_queued_stage(
@@ -482,6 +514,126 @@ impl Pool {
             construction,
             stage,
         });
+    }
+
+    fn cancel_queued_prewarm(&self) {
+        if let Some(prev) = self.ahead.queued_prewarm.lock().unwrap().take() {
+            prev.line
+                .send(&Command::Prewarm(Box::new(executor_api::Prewarm::default())));
+        }
+    }
+
+    /// Issue, maintain, or cancel an out-of-band `Command::Prewarm` hint on the active unified
+    /// `cozy-runtime` leader while Model A is mid-denoising (`!active_loading`, `#4301`).
+    fn prewarm_queued_next(
+        &self,
+        engine: &Arc<Engine>,
+        record: &Execution,
+        plan: &Plan,
+        already_loaded: bool,
+        active_loading: bool,
+    ) {
+        let already_warm_gpu = self.level(&plan.construction) == Some(Level::Gpu);
+        // Find a live unified active leader matching `plan.executor` that advertises `prewarms`.
+        let candidate = {
+            let leaders = self.leaders.lock().unwrap();
+            leaders
+                .iter()
+                .filter(|(_, leader)| {
+                    leader.env == plan.executor
+                        && !leader.birth.ended().unwrap_or(true)
+                        && leader.prewarm.is_some()
+                        && leader.lookahead.as_ref().is_some_and(device_executor::Lookahead::active)
+                })
+                .min_by_key(|(_, leader)| leader.start)
+                .map(|(pid, leader)| (*pid, leader.start, leader.prewarm.clone().unwrap()))
+        };
+
+        let Some((pid, start, line)) = candidate else {
+            self.cancel_queued_prewarm();
+            return;
+        };
+
+        let need_bytes: u64 = plan
+            .slots
+            .iter()
+            .filter(|slot| !slot.on_demand)
+            .map(|slot| slot.selected_encoded_bytes)
+            .sum();
+        let free_vram = self.free(&(start..start + plan.degree.max(1) as usize));
+        let desired = {
+            let slot = self.ahead.queued_prewarm.lock().unwrap();
+            decide_queued_prewarm(
+                slot.as_ref()
+                    .map(|q| (q.pid, q.construction.as_str(), q.level)),
+                Some((pid, plan.construction.as_str())),
+                already_loaded && already_warm_gpu,
+                active_loading,
+                need_bytes,
+                free_vram,
+                PREWARM_VRAM_SAFETY_MARGIN,
+            )
+        };
+
+        match desired {
+            QueuedPrewarmDecision::Keep => {}
+            QueuedPrewarmDecision::Cancel => {
+                self.cancel_queued_prewarm();
+            }
+            QueuedPrewarmDecision::Send(target_level) => {
+                let store = self.store.root().to_string_lossy().into_owned();
+                let models: Vec<Binding> = plan
+                    .slots
+                    .iter()
+                    .filter(|slot| !slot.on_demand)
+                    .map(|slot| {
+                        let mut binding = slot.binding.clone();
+                        binding.store = store.clone();
+                        binding.view = view(&binding);
+                        binding
+                    })
+                    .collect();
+                if models.is_empty() {
+                    self.cancel_queued_prewarm();
+                    return;
+                }
+                // Cancel any previous prewarm on a different executor before switching.
+                {
+                    let mut slot = self.ahead.queued_prewarm.lock().unwrap();
+                    if let Some(prev) = slot.take() {
+                        if prev.pid != pid {
+                            prev.line.send(&Command::Prewarm(Box::new(
+                                executor_api::Prewarm::default(),
+                            )));
+                        }
+                    }
+                }
+                let caller = engine.caller_id(&record.id);
+                let cmd = Command::Prewarm(Box::new(executor_api::Prewarm {
+                    construction: plan.construction.clone(),
+                    models,
+                    level: target_level,
+                    vram_margin_bytes: PREWARM_VRAM_SAFETY_MARGIN,
+                }));
+                if line.send(&cmd) {
+                    tracing::info!(
+                        run = %caller,
+                        construction = %plan.construction,
+                        pid,
+                        level = ?target_level,
+                        need_mib = need_bytes >> 20,
+                        free_vram_mib = free_vram.unwrap_or(0) >> 20,
+                        "prewarm queued next: dispatched out-of-band background pre-pack/H2D hint to unified cozy-runtime"
+                    );
+                    *self.ahead.queued_prewarm.lock().unwrap() = Some(QueuedPrewarm {
+                        pid,
+                        construction: plan.construction.clone(),
+                        level: target_level,
+                        line,
+                    });
+                }
+            }
+        }
     }
 
     /// The first listed item no GPU has taken, whose weights are here, read into RAM (`crate::stage`), one at a time and never while
@@ -806,6 +958,49 @@ fn decide_queued_stage(
     QueuedStageDecision::Start
 }
 
+/// Decision for out-of-band background weight pre-pack + secondary-stream async H2D pre-upload
+/// dispatched to the unified `cozy-runtime` process while Model A is mid-denoising (`#4301`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuedPrewarmDecision {
+    /// Already prewarming this `(pid, construction, level)` — do not resend.
+    Keep,
+    /// Cancel any in-flight background prewarm (active model still loading, model already warm
+    /// on GPU, or queue became empty).
+    Cancel,
+    /// Send out-of-band `Command::Prewarm` at the chosen residency level (`Ram` = host-RAM
+    /// pre-pack only; `Gpu` = host-RAM pre-pack + secondary-stream async H2D pre-upload).
+    Send(executor_api::Level),
+}
+
+fn decide_queued_prewarm(
+    current: Option<(u32, &str, executor_api::Level)>,
+    target: Option<(u32, &str)>,
+    already_warm_on_gpu: bool,
+    active_gpu_loading: bool,
+    need_bytes: u64,
+    free_vram_bytes: Option<u64>,
+    vram_safety_margin: u64,
+) -> QueuedPrewarmDecision {
+    let Some((pid, construction)) = target else {
+        return QueuedPrewarmDecision::Cancel;
+    };
+    if already_warm_on_gpu || active_gpu_loading {
+        return QueuedPrewarmDecision::Cancel;
+    }
+    let desired_level = match free_vram_bytes {
+        Some(free) if free >= need_bytes.saturating_add(vram_safety_margin) => {
+            executor_api::Level::Gpu
+        }
+        _ => executor_api::Level::Ram,
+    };
+    if let Some((cur_pid, cur_construction, cur_level)) = current {
+        if cur_pid == pid && cur_construction == construction && cur_level == desired_level {
+            return QueuedPrewarmDecision::Keep;
+        }
+    }
+    QueuedPrewarmDecision::Send(desired_level)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,5 +1147,106 @@ mod tests {
         assert!(yielded.ended());
         assert!(yielded.stopped(), "stage must stop immediately when live() is false");
         assert_eq!(yielded.read(), 0);
+    }
+
+    #[test]
+    fn queued_prewarm_decision_selects_ram_vs_gpu_headroom_and_cancels_on_pressure() {
+        let gib = 1u64 << 30;
+        let margin = 2 * gib;
+
+        // Active GPU job still loading -> cancel/suppress prewarm.
+        assert_eq!(
+            decide_queued_prewarm(None, Some((100, "model-b")), false, true, 8 * gib, Some(40 * gib), margin),
+            QueuedPrewarmDecision::Cancel
+        );
+
+        // Model B already warm on GPU -> cancel/skip.
+        assert_eq!(
+            decide_queued_prewarm(None, Some((100, "model-b")), true, false, 8 * gib, Some(40 * gib), margin),
+            QueuedPrewarmDecision::Cancel
+        );
+
+        // Tight VRAM (free < need + margin) -> background host-RAM pre-pack ONLY (zero VRAM risk!).
+        assert_eq!(
+            decide_queued_prewarm(None, Some((100, "model-b")), false, false, 16 * gib, Some(10 * gib), margin),
+            QueuedPrewarmDecision::Send(executor_api::Level::Ram)
+        );
+
+        // Plenty of VRAM headroom (free >= need + margin) -> secondary-stream async H2D pre-upload!
+        assert_eq!(
+            decide_queued_prewarm(None, Some((100, "model-b")), false, false, 16 * gib, Some(24 * gib), margin),
+            QueuedPrewarmDecision::Send(executor_api::Level::Gpu)
+        );
+
+        // Same `(pid, model-b, Gpu)` already dispatched -> Keep (no duplicate spam).
+        assert_eq!(
+            decide_queued_prewarm(
+                Some((100, "model-b", executor_api::Level::Gpu)),
+                Some((100, "model-b")),
+                false,
+                false,
+                16 * gib,
+                Some(24 * gib),
+                margin
+            ),
+            QueuedPrewarmDecision::Keep
+        );
+
+        // Upgraded headroom (was Ram, now Gpu fits) -> upgrade to Gpu secondary-stream H2D!
+        assert_eq!(
+            decide_queued_prewarm(
+                Some((100, "model-b", executor_api::Level::Ram)),
+                Some((100, "model-b")),
+                false,
+                false,
+                16 * gib,
+                Some(24 * gib),
+                margin
+            ),
+            QueuedPrewarmDecision::Send(executor_api::Level::Gpu)
+        );
+
+        // Rising VRAM pressure (was Gpu, now free < need + margin) -> downgrade Gpu -> Ram so
+        // the worker cancels/drops GPU pre-upload slabs immediately!
+        assert_eq!(
+            decide_queued_prewarm(
+                Some((100, "model-b", executor_api::Level::Gpu)),
+                Some((100, "model-b")),
+                false,
+                false,
+                16 * gib,
+                Some(10 * gib),
+                margin
+            ),
+            QueuedPrewarmDecision::Send(executor_api::Level::Ram)
+        );
+
+        // Queue order changed to model-c -> immediately switch prewarm to model-c.
+        assert_eq!(
+            decide_queued_prewarm(
+                Some((100, "model-b", executor_api::Level::Gpu)),
+                Some((100, "model-c")),
+                false,
+                false,
+                12 * gib,
+                Some(24 * gib),
+                margin
+            ),
+            QueuedPrewarmDecision::Send(executor_api::Level::Gpu)
+        );
+
+        // Queued job cancelled / empty queue -> Cancel immediately!
+        assert_eq!(
+            decide_queued_prewarm(
+                Some((100, "model-b", executor_api::Level::Gpu)),
+                None,
+                false,
+                false,
+                0,
+                Some(24 * gib),
+                margin
+            ),
+            QueuedPrewarmDecision::Cancel
+        );
     }
 }

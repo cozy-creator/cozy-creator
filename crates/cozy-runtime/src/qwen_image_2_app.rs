@@ -30,7 +30,7 @@ use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
+    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
     resolve_qwen_image_2_hidden_states_cached,
 };
 use crate::media_io::{
@@ -323,7 +323,7 @@ pub fn prepare_qwen_image_2_conditioning_cached(
     drop_idx: usize,
     expected_hidden_dim: usize,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
     let mut llm_refs = Vec::with_capacity(ref_images_rgb.len());
@@ -357,7 +357,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     params: &GenerationParams,
     extras: &QwenImage2RequestExtras,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -659,7 +659,7 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
     params: &GenerationParams,
     extras: &QwenImage2RequestExtras,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {

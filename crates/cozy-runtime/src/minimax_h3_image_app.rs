@@ -32,7 +32,7 @@ use strassen::models::ModelFamily;
 use strassen::{Error, Result};
 
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
+    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
     resolve_minimax_h3_image_hidden_states_cached,
 };
 use crate::media_io::{
@@ -289,7 +289,7 @@ pub fn prepare_minimax_h3_image_conditioning_cached(
     ref_images_rgb: &[(u32, u32, Vec<u8>)],
     expected_hidden_dim: usize,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
     let mut llm_refs = Vec::with_capacity(ref_images_rgb.len());
@@ -325,7 +325,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     pipeline: &mut MinimaxH3ImagePipeline,
     vae_bridge: &mut H3ImageVaeBridge,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -622,7 +622,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {

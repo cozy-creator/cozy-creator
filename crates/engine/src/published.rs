@@ -1534,7 +1534,10 @@ impl Publisher {
             true => "preparing the plan".to_owned(),
             false => format!("preparing the plan for {}", request.package),
         });
-        let multi_gpu_group = installation_supports_multi_gpu_group(service, installation);
+        let native_executor = installation_native_executor(service, installation);
+        let multi_gpu_group = native_executor
+            .as_ref()
+            .map_or_else(|| installation_supports_multi_gpu_group(service, installation), crate::native_executor::NativeExecutor::supports_multi_gpu_group);
         let plan = gpu
             .prepare_root(
                 installation,
@@ -1544,6 +1547,7 @@ impl Publisher {
                 unbound,
                 request.gpus,
                 multi_gpu_group,
+                native_executor.as_ref(),
             )
             .map_err(|e| ("model_preparation_failed", e.to_string()))?;
         service
@@ -1580,7 +1584,10 @@ impl Publisher {
         let gpu = service.pool().ok_or(("capability_unavailable", "this machine runs no functions".to_string()))?;
         let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.caller_id(&request.run), ..Default::default() };
         let Granted { grants, unbound, .. } = self.grants(service, &gpu, installation, request, &job)?;
-        let multi_gpu_group = installation_supports_multi_gpu_group(service, installation);
+        let native_executor = installation_native_executor(service, installation);
+        let multi_gpu_group = native_executor
+            .as_ref()
+            .map_or_else(|| installation_supports_multi_gpu_group(service, installation), crate::native_executor::NativeExecutor::supports_multi_gpu_group);
         let plan = gpu
             .prepare_root(
                 installation,
@@ -1590,6 +1597,7 @@ impl Publisher {
                 unbound,
                 request.gpus,
                 multi_gpu_group,
+                native_executor.as_ref(),
             )
             .map_err(|e| ("model_preparation_failed", e.to_string()))?;
         Ok(Some(plan))
@@ -2839,6 +2847,20 @@ pub(crate) fn declares_models(installation: &Installation, entrypoint: &str) -> 
 }
 
 /// Whether `installation`'s executor supports multi-GPU distributed follower groups (`degree > 1`).
+fn installation_native_executor(
+    service: &Service,
+    installation: &Installation,
+) -> Option<crate::native_executor::NativeExecutor> {
+    if !installation.generation.is_empty() {
+        if let Ok(record) = service.catalog.record(&installation.generation) {
+            return record.native_executor;
+        }
+    }
+    crate::native_executor::NativeDiscovery::from_env()
+        .select(&installation.package)
+        .ok()
+}
+
 fn installation_supports_multi_gpu_group(service: &Service, installation: &Installation) -> bool {
     if !installation.generation.is_empty() {
         if let Ok(record) = service.catalog.record(&installation.generation) {

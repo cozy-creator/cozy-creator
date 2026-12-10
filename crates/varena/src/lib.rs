@@ -13,6 +13,10 @@
 /// Pure-CPU cross-process GPU and host memory ledger (available without `cuda`).
 pub mod ledger;
 
+/// Content-addressed physical VRAM & host-RAM slab deduplication keyed by immutable TensorFS
+/// chunk SHA-256 (`#4301`, Part 2 of `#4300`).
+pub mod chunk_slab;
+
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(feature = "cuda")]
@@ -565,6 +569,11 @@ struct Entry {
     bytes: usize,
     /// Its physical backing: its own handle, or `PACKED` when its bytes are its pack's pages.
     handle: Option<u64>,
+    /// Optional immutable TensorFS chunk/block SHA-256 for physical VMM slab deduplication.
+    content_sha: Option<chunk_slab::ChunkSha256>,
+    /// Shared ref-counted physical VMM slab (`CUmemGenericAllocationHandle`) when `content_sha`
+    /// is set. Multiple distinct VAs may alias the same slab via `cuMemMap` with 0 extra VRAM.
+    shared_slab: Option<Arc<chunk_slab::PhysicalVmmSlab<u64>>>,
     /// Its pack and offset there, for a small region packed with its set's others (cr-317).
     packed: Option<(u64, usize)>,
     uses: Arc<Uses>,
@@ -964,6 +973,9 @@ pub struct Device {
     plan_generation: AtomicU64,
     cooperation_bound: AtomicBool,
     ahead: source::Ahead,
+    /// Content-addressed physical VMM slab pool deduplicating `CUmemGenericAllocationHandle`s by
+    /// immutable chunk SHA-256 across distinct per-model stable VA ranges.
+    chunk_slabs: Arc<chunk_slab::ChunkSlabPool<u64>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1013,6 +1025,7 @@ impl Device {
             plan_generation: AtomicU64::new(0),
             cooperation_bound: AtomicBool::new(false),
             ahead: source::Ahead::default(),
+            chunk_slabs: Arc::new(chunk_slab::ChunkSlabPool::new()),
         }
     }
 
@@ -1233,6 +1246,11 @@ impl Device {
         Ok(handle)
     }
 
+    /// Snapshot of content-addressed physical VMM slab deduplication counters on this device.
+    pub fn chunk_slab_stats(&self) -> chunk_slab::SlabPoolStats {
+        self.chunk_slabs.stats()
+    }
+
     /// A Region of `bytes` from `source`: address space only, no physical memory. One eviction
     /// group. `use_on` fills it.
     pub fn region(&'static self, bytes: usize, source: Arc<dyn Source>) -> Result<Arc<Region>> {
@@ -1244,6 +1262,23 @@ impl Device {
     /// pages are shared, refcounted by the resident regions on them (cr-317). Qwen3.6-35B-A3B's
     /// 10,496 int8 experts are 3.01 MiB each and took 4 MiB alone: 45.2 GiB for 35.0 GiB.
     pub fn region_in(&'static self, bytes: usize, source: Arc<dyn Source>, set: Option<&str>) -> Result<Arc<Region>> {
+        self.region_with_content_sha(bytes, source, set, None)
+    }
+
+    /// Like [`Self::region_in`], with an optional immutable TensorFS chunk/block SHA-256 key.
+    ///
+    /// When `content_sha` is `Some(sha)`, this region reserves its own stable virtual address range
+    /// (`cuMemAddressReserve`) and backs it with a ref-counted [`chunk_slab::PhysicalVmmSlab`]
+    /// from this device's [`chunk_slab::ChunkSlabPool`]. Two models referencing the same `sha`
+    /// map the exact same physical `CUmemGenericAllocationHandle` onto their distinct VAs via
+    /// `cuMemMap` with **0 extra bytes of physical VRAM** (and 0 extra H2D traffic once populated).
+    pub fn region_with_content_sha(
+        &'static self,
+        bytes: usize,
+        source: Arc<dyn Source>,
+        set: Option<&str>,
+        content_sha: Option<chunk_slab::ChunkSha256>,
+    ) -> Result<Arc<Region>> {
         if bytes == 0 {
             return Err(Error::Invalid("zero-length region"));
         }
@@ -1253,7 +1288,7 @@ impl Device {
             .ok_or(Error::Invalid("region size overflow"))?
             / granularity
             * granularity;
-        let small = bytes < PACK_BELOW && (paged - bytes) * PACK_WASTE > bytes;
+        let small = content_sha.is_none() && bytes < PACK_BELOW && (paged - bytes) * PACK_WASTE > bytes;
         let gate = gate(self.ordinal)?;
         gate.not_capturing()?;
         let mut state = self.lock()?;
@@ -1275,6 +1310,8 @@ impl Device {
                     ptr,
                     bytes: rounded,
                     handle: None,
+                    content_sha,
+                    shared_slab: None,
                     packed,
                     uses: Arc::clone(&uses),
                     region: region.clone(),
@@ -1432,7 +1469,10 @@ impl Device {
             .and_then(|to| to.packed.map(|at| state.packs.missing(at, to.bytes) / self.granularity()))
             .unwrap_or(0);
         let into = into.filter(|to| state.entries[&id].packed.is_none()
-            && state.entries.get(to).is_some_and(|to| to.handle.is_none() && to.packed.is_none() && to.bytes == bytes));
+            && state.entries[&id].shared_slab.is_none()
+            && state.entries.get(to).is_some_and(|to| {
+                to.handle.is_none() && to.packed.is_none() && to.content_sha.is_none() && to.bytes == bytes
+            }));
         let size = self.release_backing_counted(state, id, completed, into, keep)?;
         if prefetched {
             state.prefetch_unused_bytes = state.prefetch_unused_bytes.saturating_add(size as u64);
@@ -1476,7 +1516,21 @@ impl Device {
         if let Err(error) = self.driver().unmap(ptr, size) {
             return Err(poison(state, error));
         }
-        if let Some(to) = into {
+        let shared_slab = state.entries.get_mut(&id).expect("candidate in the table").shared_slab.take();
+        let freed_bytes = if let Some(slab) = shared_slab {
+            // Unmap completed above. Only call `cuMemRelease` if we were the final VA alias of
+            // this content-addressed physical slab; otherwise another model keeps using it!
+            let released_res = self.chunk_slabs.release_checked(slab, |h, sz| {
+                self.driver().release(h)?;
+                self.pages.fetch_sub(sz, Ordering::AcqRel);
+                self.released.fetch_add(sz as u64, Ordering::AcqRel);
+                Ok(())
+            });
+            match released_res {
+                Ok(freed) => freed,
+                Err(error) => return Err(poison(state, error)),
+            }
+        } else if let Some(to) = into {
             // Custody before map, as a fill records it: an ambiguous map failure keeps both.
             let to = state.entries.get_mut(&to).expect("live region");
             to.handle = Some(handle);
@@ -1484,14 +1538,16 @@ impl Device {
             if let Err(error) = self.driver().map(target, size, handle) {
                 return Err(poison(state, error));
             }
+            size
         // If release fails, do not retry or reuse either handle or reservation.
         } else if let Err(error) = self.driver().release(handle) {
             return Err(poison(state, error));
         } else {
             self.pages.fetch_sub(size, Ordering::AcqRel);
             self.released.fetch_add(size as u64, Ordering::AcqRel);
-        }
-        *completed += size;
+            size
+        };
+        *completed += freed_bytes;
         let entry = state.entries.get_mut(&id).expect("candidate in the table");
         entry.uses.waits().clear();
         entry.prefetched = false;
@@ -1503,7 +1559,7 @@ impl Device {
             }
             state.entries.remove(&id);
         }
-        Ok(size)
+        Ok(freed_bytes)
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -1930,8 +1986,9 @@ impl Region {
         let need = {
             let state = self.gpu.lock()?;
             let entry = state.entries.get(&self.id).expect("live region");
-            match (entry.handle, entry.packed) {
-                (None, Some(at)) => state.packs.missing(at, self.rounded),
+            match (entry.handle, entry.packed, entry.content_sha) {
+                (None, _, Some(sha)) if self.gpu.chunk_slabs.contains(&sha, self.rounded) => 0,
+                (None, Some(at), _) => state.packs.missing(at, self.rounded),
                 _ => self.rounded,
             }
         };
@@ -1951,6 +2008,36 @@ impl Region {
             let _ = working::invalidate_current_phase(self.gpu.ordinal, "weight_admission_error");
         }
         result
+    }
+
+    /// If this region aliases a content-addressed [`chunk_slab::PhysicalVmmSlab`] that a peer
+    /// region is currently filling (`SlabFillState::Filling`), drop `self.gpu` and wait until
+    /// that fill commits (`Ready`) or aborts (`Empty`).
+    ///
+    /// Returns `true` when `use_on` should retry `prepare_on` (we waited for a `Filling`
+    /// transition, or the slab transitioned to `Ready` right before we checked), and `false` if
+    /// `Error::Busy` came from an unrelated cause (e.g. an active pin or an `Empty` slab).
+    fn wait_shared_slab_fill(&self) -> bool {
+        let slab = {
+            let Ok(state) = self.gpu.lock() else {
+                return false;
+            };
+            let Some(entry) = state.entries.get(&self.id) else {
+                return false;
+            };
+            if entry.uses.state() != Contents::Cold || entry.uses.pins() != 0 {
+                return false;
+            }
+            entry.shared_slab.clone().or_else(|| {
+                entry
+                    .content_sha
+                    .and_then(|sha| self.gpu.chunk_slabs.peek(&sha, self.rounded))
+            })
+        };
+        let Some(slab) = slab else {
+            return false;
+        };
+        slab.wait_while_filling() || slab.is_ready()
     }
 
     /// Pin this Region for `consumer`, which orders its next work behind the bytes, calling its
@@ -1974,7 +2061,7 @@ impl Region {
                     break self.source.fill(fill, Some(consumer))?
                         .ok_or(Error::Invalid("a Source returned no pin to its consumer"))?;
                 }
-                Err(Error::Busy) if source::wait_for(self) => {}
+                Err(Error::Busy) if source::wait_for(self) || self.wait_shared_slab_fill() => {}
                 Err(error) => return Err(error),
             }
         };
@@ -2002,6 +2089,63 @@ impl Region {
         pin
     }
 
+    /// Opportunistically pre-upload this region into already-free VRAM on a background copy stream
+    /// without evicting any active pages and without blocking if a CUDA graph capture is active.
+    ///
+    /// Returns `Ok(true)` if the region is now resident (already resident, deduplicated via
+    /// [`chunk_slab::ChunkSlabPool`], or freshly pre-uploaded into free room while maintaining at
+    /// least `min_free_margin_bytes` of free VRAM headroom), or `Ok(false)` if declined due to
+    /// tight VRAM, active capture, or concurrent fill.
+    #[allow(unsafe_code)]
+    pub fn preupload_if_free(self: &Arc<Self>, min_free_margin_bytes: usize) -> Result<bool> {
+        if self.holds_contents() {
+            return Ok(true);
+        }
+        let hold = match enter_producer(self.device()) {
+            Ok(hold) => hold,
+            Err(Error::CaptureActive) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // Check VRAM headroom before mapping unless this region can zero-copy alias an already-live
+        // content-addressed physical slab (which consumes 0 extra bytes of VRAM!).
+        let dedup_hit = {
+            let state = self.gpu.lock()?;
+            let entry = state.entries.get(&self.id).expect("live region");
+            entry
+                .content_sha
+                .is_some_and(|sha| self.gpu.chunk_slabs.contains(&sha, self.rounded))
+        };
+        if !dedup_hit {
+            let _ctx = self.gpu.driver().enter()?;
+            let free = self.gpu.sample()?;
+            let cap_headroom = self.gpu.headroom();
+            let effective_free = free.min(cap_headroom);
+            let required = self.rounded.saturating_add(min_free_margin_bytes);
+            if effective_free < required {
+                return Ok(false);
+            }
+        }
+        let Some(fill) = self.prepare_ahead(true)? else {
+            return Ok(self.holds_contents());
+        };
+        let filled = self.source.fill(fill, None);
+        drop(hold);
+        match filled {
+            Ok(maybe_pin) => {
+                if let Some(pin) = maybe_pin {
+                    // SAFETY: `source.fill(fill, None)` returned a freshly committed pin whose
+                    // contents were never handed to a GPU consumer (matching `prepare_ahead`).
+                    // Releasing via `into_completed_region` avoids `Pin::drop -> mark_unjoined`
+                    // and prevents a spurious `cuCtxSynchronize()` on later eviction.
+                    drop(unsafe { pin.into_completed_region() });
+                }
+                Ok(true)
+            }
+            Err(Error::Poisoned(reason)) => Err(Error::Poisoned(reason)),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// A fill ahead of demand, if the rule allows (`reclaim::prefetch_room`). A wrong guess costs
     /// a read, never a refusal: None declines without IO or waiting.
     #[allow(unsafe_code)]
@@ -2020,10 +2164,11 @@ impl Region {
             {
                 return Ok(None);
             }
-            match (entry.handle, entry.packed) {
-                (None, Some(at)) => state.packs.missing(at, self.rounded),
-                (None, None) => self.rounded,
-                (Some(_), _) => 0,
+            match (entry.handle, entry.packed, entry.content_sha) {
+                (None, _, Some(sha)) if arena.chunk_slabs.contains(&sha, self.rounded) => 0,
+                (None, Some(at), _) => state.packs.missing(at, self.rounded),
+                (None, None, _) => self.rounded,
+                (Some(_), _, _) => 0,
             }
         };
         if !reclaim::prefetch_room(device, missing, &std::collections::BTreeSet::from([self.id]), free_only)? {
@@ -2089,11 +2234,63 @@ impl Region {
         }
         gate.not_capturing()?;
         let _context = self.gpu.driver().enter()?;
+        let mut claimed_slab: Option<Arc<chunk_slab::PhysicalVmmSlab<u64>>> = None;
         if entry.handle.is_none() && let Some(at) = entry.packed {
             match state.packs.back(self.gpu, at, self.rounded) {
                 Ok(()) => state.entries.get_mut(&self.id).expect("live region").handle = Some(PACKED),
                 Err(failure) if failure.is_oom() => return Err(failure),
                 Err(failure) => return Err(poison(state, failure.into()).into()),
+            }
+        } else if entry.handle.is_none() && let Some(sha) = entry.content_sha {
+            let gpu_ref = self.gpu;
+            let acq = match self.gpu.chunk_slabs.get_or_try_create(
+                sha,
+                self.rounded,
+                || self.gpu.create(self.rounded),
+                move |handle, sz| {
+                    if let Ok(_ctx) = gpu_ref.driver().enter()
+                        && gpu_ref.driver().release(handle).is_ok()
+                    {
+                        gpu_ref.pages.fetch_sub(sz, Ordering::AcqRel);
+                        gpu_ref.released.fetch_add(sz as u64, Ordering::AcqRel);
+                    }
+                },
+            ) {
+                Ok(acq) => acq,
+                Err(failure) if failure.is_oom() => return Err(failure),
+                Err(failure) => return Err(poison(state, failure.into()).into()),
+            };
+            let handle = acq.slab.handle();
+            let slab_arc = Arc::clone(&acq.slab);
+            {
+                let entry = state.entries.get_mut(&self.id).expect("live region");
+                entry.handle = Some(handle);
+                entry.shared_slab = Some(acq.slab);
+            }
+            if let Err(error) = self.gpu.driver().map(self.ptr, self.rounded, handle) {
+                return Err(poison(state, error).into());
+            }
+            match slab_arc.try_begin_fill() {
+                chunk_slab::SlabFillClaim::AlreadyReady => {
+                    let filled = self.gpu.clock.load(Ordering::Relaxed);
+                    let entry = state.entries.get_mut(&self.id).expect("live region");
+                    entry.prefetched = prefetched;
+                    entry.filled = filled;
+                    self.uses.set(Contents::Ready);
+                    state.hits = state.hits.saturating_add(1);
+                    if !prefetched {
+                        state.used(self.id, self.gpu.next_use());
+                    }
+                    return Ok(Some(Preparation::Resident(self.pin_locked(state)?)));
+                }
+                chunk_slab::SlabFillClaim::Busy => {
+                    // Another region currently holds exclusive write ownership of this physical
+                    // slab. Never issue a concurrent H2D fill onto the same VRAM pages.
+                    return Err(Error::Busy.into());
+                }
+                chunk_slab::SlabFillClaim::Claimed => {
+                    claimed_slab = Some(slab_arc);
+                }
             }
         } else if entry.handle.is_none() {
             let handle = match self.gpu.create(self.rounded) {
@@ -2112,21 +2309,64 @@ impl Region {
             if self.gpu.completion(state, self.id) != Completion::Done {
                 return Ok(None);
             }
+            if let Some(slab_arc) = state.entries.get(&self.id).and_then(|e| e.shared_slab.clone()) {
+                match slab_arc.try_begin_fill() {
+                    chunk_slab::SlabFillClaim::AlreadyReady => {
+                        let filled = self.gpu.clock.load(Ordering::Relaxed);
+                        let entry = state.entries.get_mut(&self.id).expect("live region");
+                        entry.prefetched = prefetched;
+                        entry.filled = filled;
+                        self.uses.set(Contents::Ready);
+                        state.hits = state.hits.saturating_add(1);
+                        if !prefetched {
+                            state.used(self.id, self.gpu.next_use());
+                        }
+                        return Ok(Some(Preparation::Resident(self.pin_locked(state)?)));
+                    }
+                    chunk_slab::SlabFillClaim::Busy => {
+                        return Err(Error::Busy.into());
+                    }
+                    chunk_slab::SlabFillClaim::Claimed => {
+                        claimed_slab = Some(slab_arc);
+                    }
+                }
+            }
         }
-        self.uses.generation.try_update(Ordering::AcqRel, Ordering::Acquire,
-            |generation| generation.checked_add(1))
-            .map_err(|_| Error::Invalid("fill generation overflow"))?;
-        *self.uses.submission.lock().map_err(|_| Error::Poisoned("fill submission mutex".into()))? = None;
+        let gen_res = self.uses.generation.try_update(Ordering::AcqRel, Ordering::Acquire,
+            |generation| generation.checked_add(1));
+        if gen_res.is_err() {
+            if let Some(slab) = claimed_slab {
+                slab.abort_fill();
+            }
+            return Err(Error::Invalid("fill generation overflow").into());
+        }
+        let sub_lock = self.uses.submission.lock();
+        let Ok(mut sub) = sub_lock else {
+            if let Some(slab) = claimed_slab {
+                slab.abort_fill();
+            }
+            return Err(Error::Poisoned("fill submission mutex".into()).into());
+        };
+        *sub = None;
+        drop(sub);
         if !prefetched {
             state.used(self.id, self.gpu.next_use());
         }
-        let pin = self.pin_locked(state)?;
+        let pin = match self.pin_locked(state) {
+            Ok(pin) => pin,
+            Err(err) => {
+                if let Some(slab) = claimed_slab {
+                    slab.abort_fill();
+                }
+                return Err(err.into());
+            }
+        };
         let filled = self.gpu.clock.load(Ordering::Relaxed);
         let entry = state.entries.get_mut(&self.id).expect("live region");
         entry.prefetched = prefetched;
         entry.filled = filled;
         self.uses.set(Contents::Loading);
-        Ok(Some(Preparation::Fill(Fill { pin: Some(pin) })))
+        Ok(Some(Preparation::Fill(Fill { pin: Some(pin), slab_fill: claimed_slab })))
     }
 
     /// Borrow ready contents without creating a fill or doing device work.
@@ -2188,6 +2428,9 @@ enum Preparation {
 /// Exclusive initialization of a mapped region. Uncommitted contents are never published.
 pub struct Fill {
     pin: Option<Pin>,
+    /// Exclusive write-ownership lease on a shared content-addressed slab (`Empty -> Filling`),
+    /// released to `Ready` on commit or back to `Empty` on abort/drop.
+    slab_fill: Option<Arc<chunk_slab::PhysicalVmmSlab<u64>>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2250,6 +2493,11 @@ impl Fill {
         gate.not_capturing()?;
         let mut state = region.gpu.lock()?;
         let entry = state.entries.get_mut(&region.id).expect("fill owns region");
+        if let Some(slab) = self.slab_fill.take() {
+            slab.mark_ready();
+        } else if let Some(slab) = &entry.shared_slab {
+            slab.mark_ready();
+        }
         entry.uses.set(Contents::Ready);
         let bytes = entry.bytes as u64;
         state.fills = state.fills.saturating_add(1);
@@ -2270,6 +2518,9 @@ impl Fill {
     /// nothing submits through it again. An escaped view keeps its own Pin.
     #[allow(unsafe_code)]
     pub unsafe fn abort_completed(mut self) -> Arc<Region> {
+        if let Some(slab) = self.slab_fill.take() {
+            slab.abort_fill();
+        }
         let pin = self.pin.take().expect("uncommitted fill");
         if pin.region().pid == std::process::id() {
             pin.region().uses.set(Contents::Cold);
@@ -2280,6 +2531,9 @@ impl Fill {
 
     /// Abort, handing back the fill's own pin to release with what its owner knows of its writers.
     pub fn abandon(mut self) -> Pin {
+        if let Some(slab) = self.slab_fill.take() {
+            slab.abort_fill();
+        }
         let pin = self.pin.take().expect("uncommitted fill");
         if pin.region().pid == std::process::id() {
             pin.region().uses.set(Contents::Cold);
@@ -2289,6 +2543,9 @@ impl Fill {
 
     /// Abort without waiting, returning reservation ownership for deferred final teardown.
     pub fn into_unpinned_region(mut self) -> Arc<Region> {
+        if let Some(slab) = self.slab_fill.take() {
+            slab.abort_fill();
+        }
         let pin = self.pin.take().expect("uncommitted fill");
         if pin.region().pid == std::process::id() {
             pin.region().uses.set(Contents::Cold);
@@ -2300,6 +2557,9 @@ impl Fill {
 #[cfg(feature = "cuda")]
 impl Drop for Fill {
     fn drop(&mut self) {
+        if let Some(slab) = self.slab_fill.take() {
+            slab.abort_fill();
+        }
         if let Some(pin) = &self.pin
             && pin.region().pid == std::process::id()
         {
@@ -2677,6 +2937,8 @@ mod tests {
             ptr,
             bytes,
             handle,
+            content_sha: None,
+            shared_slab: None,
             packed,
             uses,
             region: Weak::new(),

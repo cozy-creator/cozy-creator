@@ -569,6 +569,14 @@ impl Payload {
         self.quarantine_at(error.clone(), true);
     }
     fn quarantine_at(&mut self, error: Error, retirement: bool) {
+        // Release any held shared physical slab fill lock BEFORE `std::mem::forget(payload)` so a
+        // faulted/quarantined async fill can never leave a peer waiting in `wait_while_filling()`
+        // hung forever.
+        if let Some(fill) = self.fill.as_mut()
+            && let Some(slab) = fill.slab_fill.take()
+        {
+            slab.abort_fill();
+        }
         // Called only after every operation guard has left the stack.
         let phase = if retirement {
             "resource retirement"
@@ -629,10 +637,20 @@ impl Payload {
             let mut fill = self.fill.take().expect("worker fill");
             self.completed_pin = fill.pin.take(); // empty Fill drop cannot reset Published/Ready
             if self.publish {
+                if let Some(slab) = fill.slab_fill.take() {
+                    slab.mark_ready();
+                } else if let Some(entry) = arena.entries.get(&region.id)
+                    && let Some(slab) = &entry.shared_slab
+                {
+                    slab.mark_ready();
+                }
                 region.uses.set(Contents::Ready);
                 arena.fills = arena.fills.saturating_add(1);
                 arena.filled_bytes = arena.filled_bytes.saturating_add(region.len() as u64);
             } else {
+                if let Some(slab) = fill.slab_fill.take() {
+                    slab.abort_fill();
+                }
                 region.uses.set(Contents::Cold);
             }
             self.completed = true;

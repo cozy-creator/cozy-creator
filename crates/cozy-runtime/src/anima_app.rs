@@ -41,7 +41,7 @@ use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, resolve_anima_hidden_states_cached,
+    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, resolve_anima_hidden_states_cached,
 };
 use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
@@ -497,7 +497,7 @@ pub fn prepare_anima_conditioning_cached(
     prompt: &str,
     expected_dim: usize,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
     let hs = resolve_anima_hidden_states_cached(
@@ -846,7 +846,7 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
     params: &GenerationParams,
     extras: &AnimaRequestExtras,
     llm_cfg: &LlmClientConfig,
-    mut llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -866,7 +866,7 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
         prompt,
         src_dim,
         llm_cfg,
-        llm_cache.as_deref_mut(),
+        llm_cache,
         extras.hidden_states_path.as_deref(),
     )?;
     let pos_t5 = t5_tokenizer.encode_with_options(prompt, EncodeOptions::t5_512());
@@ -1115,7 +1115,7 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
     params: &GenerationParams,
     extras: &AnimaRequestExtras,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {

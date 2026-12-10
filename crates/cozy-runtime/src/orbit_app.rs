@@ -38,7 +38,7 @@ use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 
 #[cfg(feature = "cuda")]
-use crate::llm_client::{CozyLlamaClient, LlmClientConfig};
+use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
 use crate::llm_client::encode_base64;
 use crate::media_io::ImageInputSource;
 use crate::minimax_h3_app::{MinimaxH3Request, resize_rgb8};
@@ -371,7 +371,7 @@ pub(crate) fn run_orbit_real_gpu_pipeline<W: Write + Send>(
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,

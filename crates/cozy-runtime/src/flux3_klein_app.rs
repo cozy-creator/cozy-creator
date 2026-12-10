@@ -30,7 +30,7 @@ use strassen::v1::tensor::DType;
 use strassen::{Error, Result};
 
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig,
+    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig,
     resolve_flux3_klein_hidden_states_cached,
 };
 use crate::media_io::{
@@ -229,7 +229,7 @@ pub fn prepare_flux3_klein_conditioning_cached(
     prompt: &str,
     expected_hidden_dim: usize,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
     let hs = resolve_flux3_klein_hidden_states_cached(
@@ -258,7 +258,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
     params: &GenerationParams,
     extras: &Flux3KleinRequestExtras,
     llm_cfg: &LlmClientConfig,
-    mut llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -270,7 +270,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
         &params.prompt,
         expected_dim,
         llm_cfg,
-        llm_cache.as_deref_mut(),
+        llm_cache,
         extras.hidden_states_path.as_deref(),
     )?;
     let use_cfg = !cfg.flow_map && params.guidance_scale > 1.0;
@@ -462,7 +462,7 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
     params: &GenerationParams,
     extras: &Flux3KleinRequestExtras,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {

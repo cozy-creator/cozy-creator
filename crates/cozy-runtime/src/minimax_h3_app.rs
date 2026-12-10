@@ -88,7 +88,7 @@ use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
+    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
     LlmVideoClip, Qwen3VlMode, decode_base64, resolve_minimax_h3_hidden_states_cached,
 };
 use crate::server::send_progress_frame;
@@ -1329,7 +1329,7 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
     audio_vae: Option<&H3AudioVae>,
     audio_ctx: &StepCtx,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     pdd8_overlay_bytes: Option<&[u8]>,
     allow_synthetic_fallbacks: bool,
     work_dir: &Path,
@@ -1365,7 +1365,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     audio_vae: Option<&H3AudioVae>,
     audio_ctx: &StepCtx,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     pdd8_overlay_bytes: Option<&[u8]>,
     prebuilt_adapters: Option<BuiltH3Adapters>,
     allow_synthetic_fallbacks: bool,
@@ -2082,7 +2082,7 @@ pub fn run_minimax_h3_synthetic_pipeline<W: Write + Send>(
     request_id: &str,
     req: &MinimaxH3Request,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -2300,7 +2300,7 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     vram_budget_bytes: u64,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     dist: Option<Arc<ProcessGroup>>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
@@ -2338,7 +2338,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     dist: Option<Arc<ProcessGroup>>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
@@ -4156,7 +4156,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     audio_vae: Option<&H3AudioVae>,
     audio_ctx: &StepCtx,
     llm_cfg: &LlmClientConfig,
-    mut llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     prebuilt_overlay: Option<LoadedRegenerate2kOverlay>,
     allow_synthetic_fallbacks: bool,
     work_dir: &Path,
@@ -4378,7 +4378,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     let prompt_t0 = Instant::now();
     let hs = resolve_minimax_h3_hidden_states_cached(
         llm_cfg,
-        llm_cache.as_mut().map(|c| &mut **c),
+        llm_cache,
         req.precomputed_hidden_states.as_deref(),
         &effective_prompt,
         Qwen3VlMode::Fl2va,
@@ -4817,7 +4817,7 @@ pub fn run_minimax_h3_upscale_synthetic_pipeline<W: Write + Send>(
     request_id: &str,
     req: &MinimaxH3UpscaleRequest,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -4860,7 +4860,7 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -5435,7 +5435,7 @@ mod tests {
             spool_root: Some(dir.path().to_path_buf()),
             ..LlmClientConfig::default()
         };
-        let mut llm_cache: Option<CozyLlamaClient> = None;
+        let llm_cache = SharedLlmClientCache::new();
         let frame_b64 = encode_base64(&vec![90u8; 64 * 64 * 3]);
 
         // Case 1: Ref2VA + plate `vfx_edit` -> prompt must NOT be double-wrapped with `<Picture 1>:`
@@ -5488,7 +5488,7 @@ mod tests {
             "req-qwen-1",
             &ref_plate_req,
             &llm_cfg,
-            Some(&mut llm_cache),
+            Some(&llm_cache),
             dir.path(),
             Arc::new(AtomicBool::new(false)),
             &mut sink,
@@ -5498,7 +5498,7 @@ mod tests {
             "req-qwen-2",
             &fl2va_req,
             &llm_cfg,
-            Some(&mut llm_cache),
+            Some(&llm_cache),
             dir.path(),
             Arc::new(AtomicBool::new(false)),
             &mut sink,

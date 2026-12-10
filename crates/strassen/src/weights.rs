@@ -6,9 +6,13 @@
 //! into 256-byte-aligned `varena` `Region` layouts for zero-copy streaming into stable VAs.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tensorfs::format::{Body, Dtype, Header, Location, Tensor};
+use tensorfs::store::Checkpoint;
+use varena::chunk_slab::{ChunkSha256, HostChunkPool, HostSlab, SlabPoolStats, parse_chunk_sha256};
 
 use crate::models::{BlockGroupKind, DitArchitecture, ExpectedTensor};
 use crate::{Error, Result};
@@ -871,16 +875,262 @@ fn read_exact_at_file(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> 
     file.read_exact(buf)
 }
 
+#[inline]
+fn is_transformed_role(role: &str) -> bool {
+    matches!(role, "decoded_bf16" | "convert_bf16" | "convert_f32")
+}
+
+/// Compute a canonical immutable [`ChunkSha256`] identifying the exact packed byte image of
+/// `layout` drawn from `checkpoint`'s content-addressed TensorFS chunks (`#4301`).
+///
+/// - **1-to-1 single-chunk fast path:** If the region holds a single untransformed tensor part
+///   covering an entire TensorFS chunk (`!is_transformed_role(role) && chunk_offset == 0 &&
+///   length == chunk.length == alloc_len`), returns that TensorFS chunk's raw SHA-256 verbatim.
+/// - **Multi-tensor / packed block path:** Hashes `alloc_len` plus every tensor's target dtype/shape
+///   and every `(region_offset, length, role, dtype, shape, chunk_sha256, chunk_offset)` in
+///   deterministic layout order with SHA-256. For any converted/decoded tensor (`decoded_bf16`,
+///   `convert_bf16`, `convert_f32`), also hashes `hdr_tensor`'s source dtype, source shape,
+///   encoding scheme/params, and every chunk SHA referenced by `hdr_tensor.body` (including
+///   quantization scales/metadata), returning `None` if header lookup fails so distinct decoded
+///   weights can NEVER alias.
+pub fn compute_region_content_sha256(
+    checkpoint: &Checkpoint,
+    component: &str,
+    layout: &BlockRegionLayout,
+    alloc_len: usize,
+) -> Option<ChunkSha256> {
+    if layout.tensors.is_empty() || alloc_len == 0 {
+        return None;
+    }
+    let objects = &checkpoint.header().chunks;
+
+    // 1-to-1 direct chunk match: only for raw untransformed bytes!
+    if layout.tensors.len() == 1 && layout.tensors[0].parts.len() == 1 {
+        let part = &layout.tensors[0].parts[0];
+        if !is_transformed_role(&part.role)
+            && part.region_offset == 0
+            && part.chunk_offset == 0
+            && part.length == alloc_len as u64
+            && let Some(obj) = objects.get(part.chunk as usize)
+            && obj.length == part.length
+            && let Some(raw_sha) = parse_chunk_sha256(&obj.sha256)
+        {
+            return Some(raw_sha);
+        }
+    }
+
+    let mut hasher = tensorfs::sha256::Sha256::new();
+    hasher.update(b"cozy.strassen.region.v2\0");
+    hasher.update(&(alloc_len as u64).to_le_bytes());
+    for tensor in &layout.tensors {
+        hasher.update(&(tensor.logical_dtype.len() as u32).to_le_bytes());
+        hasher.update(tensor.logical_dtype.as_bytes());
+        hasher.update(&(tensor.logical_shape.len() as u32).to_le_bytes());
+        for &dim in &tensor.logical_shape {
+            hasher.update(&dim.to_le_bytes());
+        }
+
+        let has_transformed = tensor.parts.iter().any(|p| is_transformed_role(&p.role));
+        if has_transformed {
+            let hdr_tensor = checkpoint.tensor(component, &tensor.key).ok()?;
+            hasher.update(b"transformed\0");
+            let src_dtype = hdr_tensor.dtype.name();
+            hasher.update(&(src_dtype.len() as u32).to_le_bytes());
+            hasher.update(src_dtype.as_bytes());
+            hasher.update(&(hdr_tensor.shape.len() as u32).to_le_bytes());
+            for &dim in &hdr_tensor.shape {
+                hasher.update(&dim.to_le_bytes());
+            }
+            match &hdr_tensor.body {
+                Body::Data(loc) => {
+                    hasher.update(b"data\0");
+                    let obj = objects.get(loc.chunk as usize)?;
+                    let chunk_sha = parse_chunk_sha256(&obj.sha256)?;
+                    hasher.update(&chunk_sha);
+                    hasher.update(&loc.offset.to_le_bytes());
+                    hasher.update(&loc.length.to_le_bytes());
+                }
+                Body::Encoded { encoding, parts } => {
+                    hasher.update(b"encoded\0");
+                    hasher.update(&(encoding.scheme.len() as u32).to_le_bytes());
+                    hasher.update(encoding.scheme.as_bytes());
+                    let params_json = serde_json::to_vec(&encoding.params).ok()?;
+                    hasher.update(&(params_json.len() as u32).to_le_bytes());
+                    hasher.update(&params_json);
+                    hasher.update(&(parts.len() as u32).to_le_bytes());
+                    for sp in parts {
+                        let obj = objects.get(sp.chunk as usize)?;
+                        let chunk_sha = parse_chunk_sha256(&obj.sha256)?;
+                        hasher.update(&(sp.role.len() as u32).to_le_bytes());
+                        hasher.update(sp.role.as_bytes());
+                        let sp_dtype = sp.dtype.name();
+                        hasher.update(&(sp_dtype.len() as u32).to_le_bytes());
+                        hasher.update(sp_dtype.as_bytes());
+                        hasher.update(&(sp.shape.len() as u32).to_le_bytes());
+                        for &dim in &sp.shape {
+                            hasher.update(&dim.to_le_bytes());
+                        }
+                        hasher.update(&chunk_sha);
+                        hasher.update(&sp.offset.to_le_bytes());
+                        hasher.update(&sp.length.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        for part in &tensor.parts {
+            let obj = objects.get(part.chunk as usize)?;
+            let chunk_sha = parse_chunk_sha256(&obj.sha256)?;
+            hasher.update(&part.region_offset.to_le_bytes());
+            hasher.update(&part.length.to_le_bytes());
+            hasher.update(&part.chunk_offset.to_le_bytes());
+            hasher.update(&(part.role.len() as u32).to_le_bytes());
+            hasher.update(part.role.as_bytes());
+            hasher.update(&(part.dtype.len() as u32).to_le_bytes());
+            hasher.update(part.dtype.as_bytes());
+            hasher.update(&(part.shape.len() as u32).to_le_bytes());
+            for &dim in &part.shape {
+                hasher.update(&dim.to_le_bytes());
+            }
+            hasher.update(&chunk_sha);
+        }
+    }
+    Some(hasher.finish())
+}
+
+/// Checkpoint-scoped fallback key used only when [`compute_region_content_sha256`] returns `None`,
+/// mixing `checkpoint.id().sha256` so two distinct checkpoints can NEVER collide in host RAM.
+fn fallback_region_host_key(
+    checkpoint: &Checkpoint,
+    component: &str,
+    layout: &BlockRegionLayout,
+    alloc_len: usize,
+) -> ChunkSha256 {
+    let mut h = tensorfs::sha256::Sha256::new();
+    h.update(b"cozy.strassen.region.fallback.v1\0");
+    h.update(checkpoint.id().sha256.as_bytes());
+    h.update(b"\0");
+    h.update(component.as_bytes());
+    h.update(b"\0");
+    h.update(layout.name.as_bytes());
+    h.update(&(alloc_len as u64).to_le_bytes());
+    h.finish()
+}
+
+static GLOBAL_HOST_BYTES_POOL: OnceLock<HostChunkPool<Arc<[u8]>>> = OnceLock::new();
+
+fn global_host_bytes_pool() -> &'static HostChunkPool<Arc<[u8]>> {
+    GLOBAL_HOST_BYTES_POOL.get_or_init(HostChunkPool::new)
+}
+
+/// Snapshot of process-wide host-RAM packed-bytes chunk deduplication counters.
+pub fn host_bytes_pool_stats() -> SlabPoolStats {
+    global_host_bytes_pool().stats()
+}
+
+/// Pre-pack one checkpoint region into the process-wide content-addressed host-RAM pool
+/// (`HostChunkPool<Arc<[u8]>>`). Returns `(slab, disk_bytes_read, deduplicated)`.
+///
+/// If another model/checkpoint (or an earlier background prewarm) already packed this exact
+/// content SHA-256, returns the shared `Arc<HostSlab<Arc<[u8]>>>` with **0 disk I/O and 0 extra
+/// host RAM**.
+pub fn prepack_checkpoint_region_host_bytes(
+    checkpoint: &Checkpoint,
+    component: &str,
+    layout: &BlockRegionLayout,
+) -> Result<(Arc<HostSlab<Arc<[u8]>>>, u64, bool)> {
+    let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+        Error::Weights(format!(
+            "region {:?} size {} exceeds usize",
+            layout.name, layout.aligned_bytes
+        ))
+    })?;
+    let alloc_len = aligned_len.max(256);
+    let sha = compute_region_content_sha256(checkpoint, component, layout, alloc_len)
+        .unwrap_or_else(|| fallback_region_host_key(checkpoint, component, layout, alloc_len));
+    let mut disk_bytes_read = 0u64;
+    let acq = global_host_bytes_pool().get_or_try_insert(sha, alloc_len, || {
+        let mut buf = vec![0u8; alloc_len];
+        disk_bytes_read = pack_checkpoint_region_bytes(checkpoint, component, layout, &mut buf)?;
+        Ok::<Arc<[u8]>, Error>(Arc::from(buf))
+    })?;
+    Ok((acq.slab, disk_bytes_read, acq.deduplicated))
+}
+
+/// Retained pre-packed host-RAM slabs produced by background pre-warming (`#4301`).
+///
+/// Holding this guard keeps the ref-counted `HostSlab`s alive in the process-wide
+/// `HostChunkPool` so when Model B starts `on_invoke`, its weight loader gets instant 0-I/O
+/// cache hits. Dropping this guard releases any unshared slabs immediately.
+pub struct PrepackedHostWeights {
+    pub slabs: Vec<Arc<HostSlab<Arc<[u8]>>>>,
+    pub total_bytes: u64,
+    pub disk_bytes_read: u64,
+    pub deduplicated_regions: usize,
+    pub completed: bool,
+}
+
+/// Pre-pack every region (`pinned` + `blocks`) of `resolved` from `checkpoint` into the
+/// process-wide content-addressed host-RAM pool, polling `cancel` before every region so
+/// background pre-packing yields immediately when cancelled or superseded.
+pub fn prepack_checkpoint_regions_into_host_pool(
+    checkpoint: &Checkpoint,
+    resolved: &ResolvedModelWeights,
+    cancel: &AtomicBool,
+) -> Result<PrepackedHostWeights> {
+    let mut slabs = Vec::with_capacity(1 + resolved.blocks.len());
+    let mut total_bytes = 0u64;
+    let mut disk_bytes_read = 0u64;
+    let mut deduplicated_regions = 0usize;
+
+    let regions = std::iter::once(&resolved.pinned).chain(resolved.blocks.iter());
+    for layout in regions {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(PrepackedHostWeights {
+                slabs,
+                total_bytes,
+                disk_bytes_read,
+                deduplicated_regions,
+                completed: false,
+            });
+        }
+        if layout.tensors.is_empty() {
+            continue;
+        }
+        let (slab, read_bytes, dedup) =
+            prepack_checkpoint_region_host_bytes(checkpoint, &resolved.component, layout)?;
+        total_bytes = total_bytes.saturating_add(slab.bytes() as u64);
+        disk_bytes_read = disk_bytes_read.saturating_add(read_bytes);
+        if dedup {
+            deduplicated_regions += 1;
+        }
+        slabs.push(slab);
+    }
+
+    Ok(PrepackedHostWeights {
+        slabs,
+        total_bytes,
+        disk_bytes_read,
+        deduplicated_regions,
+        completed: true,
+    })
+}
+
 #[cfg(feature = "cuda")]
 pub mod varena_bind {
     //! Live `varena::Region` & standalone `DeviceBuf` weight binding for `--features cuda`.
 
     use std::collections::BTreeMap;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
 
     use tensorfs::store::Checkpoint;
+    use varena::chunk_slab::{ChunkSha256, HostChunkPool, HostSlab, SlabPoolStats};
 
-    use super::{BlockRegionLayout, BoundTensor, DirectChunkPlan, QuantLane};
+    use super::{
+        BlockRegionLayout, BoundTensor, DirectChunkPlan, QuantLane, ResolvedModelWeights,
+        compute_region_content_sha256, global_host_bytes_pool,
+    };
     use crate::cuda_ffi::varena_bridge::{
         VarenaUploadContext, map_varena_err, release_pin_fenced, use_region_on,
     };
@@ -903,9 +1153,123 @@ pub mod varena_bind {
     }
 
     /// Pre-packed host memory backing one checkpoint weight region for fast PCIe refills.
+    #[derive(Clone)]
     enum PackedHostRegion {
         Pinned(Arc<PinnedHostBuf>),
         Pageable(Arc<Vec<u8>>),
+        SharedBytes(Arc<HostSlab<Arc<[u8]>>>),
+    }
+
+    impl PackedHostRegion {
+        fn as_slice(&self) -> &[u8] {
+            match self {
+                Self::Pinned(p) => p.as_slice(),
+                Self::Pageable(v) => v.as_slice(),
+                Self::SharedBytes(s) => s.data().as_ref(),
+            }
+        }
+    }
+
+    static GLOBAL_CUDA_HOST_CHUNK_POOL: OnceLock<HostChunkPool<PackedHostRegion>> = OnceLock::new();
+
+    fn global_cuda_host_chunk_pool() -> &'static HostChunkPool<PackedHostRegion> {
+        GLOBAL_CUDA_HOST_CHUNK_POOL.get_or_init(HostChunkPool::new)
+    }
+
+    /// Snapshot of CUDA pinned/pageable host-RAM chunk deduplication stats.
+    pub fn cuda_host_chunk_pool_stats() -> SlabPoolStats {
+        global_cuda_host_chunk_pool().stats()
+    }
+
+    /// Guard retaining background pre-uploaded `varena::Region`s (whose content-addressed
+    /// physical VRAM slabs stay resident and `ready = true` in `varena::ChunkSlabPool` for
+    /// zero-copy `cuMemMap` aliasing when Model B starts `on_invoke`).
+    pub struct PreuploadedGpuWeights {
+        pub regions: Vec<Arc<varena::Region>>,
+        pub uploaded_regions: usize,
+        pub deduplicated_regions: usize,
+        pub completed: bool,
+    }
+
+    /// Background secondary-stream async H2D pre-upload for a queued model (`#4301`):
+    /// creates content-addressed `varena::Region`s backed by a dedicated **low-priority**
+    /// non-blocking `CU_STREAM_NON_BLOCKING` copy stream (`VarenaUploadContext::from_runtime_low_priority`)
+    /// and uploads each block only when free VRAM exceeds `block_bytes + vram_margin_bytes`
+    /// without evicting any active pages and without blocking Model A's GPU stream.
+    ///
+    /// Immediately stops if `cancel` is set, VRAM headroom drops below `vram_margin_bytes`, or
+    /// Model A enters CUDA graph capture.
+    pub fn preupload_checkpoint_regions_async(
+        runtime: &CudaBlockGraphRuntime,
+        device: &'static varena::Device,
+        checkpoint: &Checkpoint,
+        resolved: &ResolvedModelWeights,
+        set_name: &str,
+        vram_margin_bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<PreuploadedGpuWeights> {
+        let upload = Arc::new(VarenaUploadContext::from_runtime_low_priority(runtime)?);
+        let mut pinned_budget = DEFAULT_PINNED_HOST_BUDGET_BYTES / 2;
+        let mut regions = Vec::with_capacity(1 + resolved.blocks.len());
+        let mut uploaded_regions = 0usize;
+        let mut deduplicated_regions = 0usize;
+        let mut completed = true;
+
+        let layouts = std::iter::once(&resolved.pinned).chain(resolved.blocks.iter());
+        for layout in layouts {
+            if cancel.load(Ordering::Acquire) {
+                completed = false;
+                break;
+            }
+            if layout.tensors.is_empty() {
+                continue;
+            }
+            let (bound, _disk_read) = BoundBlockRegion::from_checkpoint_varena(
+                runtime,
+                device,
+                Arc::clone(&upload),
+                checkpoint,
+                &resolved.component,
+                layout.clone(),
+                set_name,
+                &mut pinned_budget,
+            )?;
+            let Some(region) = bound.varena_region() else {
+                continue;
+            };
+            if cancel.load(Ordering::Acquire) {
+                completed = false;
+                break;
+            }
+            let before_hits = device.chunk_slab_stats().dedup_hits;
+            match region.preupload_if_free(vram_margin_bytes) {
+                Ok(true) => {
+                    if device.chunk_slab_stats().dedup_hits > before_hits {
+                        deduplicated_regions += 1;
+                    } else {
+                        uploaded_regions += 1;
+                    }
+                    regions.push(region);
+                }
+                Ok(false) => {
+                    // Tight VRAM or active capture: keep host-RAM pre-pack intact and stop
+                    // uploading more blocks onto VRAM so active Model A always keeps full headroom.
+                    completed = false;
+                    break;
+                }
+                Err(_) => {
+                    completed = false;
+                    break;
+                }
+            }
+        }
+
+        Ok(PreuploadedGpuWeights {
+            regions,
+            uploaded_regions,
+            deduplicated_regions,
+            completed,
+        })
     }
 
     /// Zero-duplicate-copy direct chunk-file streaming backing for transform-free blocks.
@@ -926,7 +1290,7 @@ pub mod varena_bind {
     /// no structural transform is needed, or a pre-packed host buffer fallback for transformed,
     /// transposed, concatenated, decoded, or LoRA-baked regions.
     enum RegionHostBacking {
-        Packed(PackedHostRegion),
+        Packed(DedupHostRegion),
         Direct(DirectChunkSource),
     }
 
@@ -980,10 +1344,13 @@ pub mod varena_bind {
             })?;
             let alloc_len = aligned_len.max(256);
 
+            let content_sha = compute_region_content_sha256(checkpoint, component, &layout, alloc_len);
+
             // Fast path: when this region requires zero structural transform (no dequant, dtype
             // cast, or conv transpose), stream directly from TensorFS's on-disk chunk files via
             // `VarenaUploadContext`'s bounded pinned staging buffer — avoiding a duplicate
-            // full-model host-RAM copy and preserving `pinned_budget_remaining`!
+            // full-model host-RAM copy and preserving `pinned_budget_remaining`, while still
+            // passing `content_sha` to `varena` for cross-model physical VRAM slab deduplication!
             let (host_backing, disk_bytes_read) =
                 if let Some(plan) =
                     DirectChunkPlan::try_from_layout(checkpoint.header(), &layout, alloc_len)?
@@ -999,13 +1366,15 @@ pub mod varena_bind {
                         0u64,
                     )
                 } else {
-                    // Fallback: pre-read & transform the region ONCE into contiguous host memory.
+                    // Fallback: pre-read & transform the region ONCE into contiguous host memory,
+                    // deduplicated across models/checkpoints by immutable region SHA-256.
                     let (host_region, bytes_read) = pack_checkpoint_region_host(
                         runtime,
                         checkpoint,
                         component,
                         &layout,
                         alloc_len,
+                        content_sha,
                         pinned_budget_remaining,
                     )?;
                     (RegionHostBacking::Packed(host_region), bytes_read)
@@ -1016,7 +1385,7 @@ pub mod varena_bind {
                 host: host_backing,
             });
             let region = device
-                .region_in(alloc_len, source, Some(set_name))
+                .region_with_content_sha(alloc_len, source, Some(set_name), content_sha)
                 .map_err(map_varena_err)?;
             let stable_va = region.ptr();
             Ok((
@@ -1090,6 +1459,7 @@ pub mod varena_bind {
                 ))
             })?;
             let alloc_len = aligned_len.max(256);
+            let content_sha = compute_region_content_sha256(checkpoint, component, &layout, alloc_len);
             let mut zero_budget = 0usize;
             let (host_region, disk_bytes_read) = pack_checkpoint_region_host(
                 runtime,
@@ -1097,13 +1467,11 @@ pub mod varena_bind {
                 component,
                 &layout,
                 alloc_len,
+                content_sha,
                 &mut zero_budget,
             )?;
             let buf = runtime.alloc_buf(alloc_len)?;
-            let host_slice: &[u8] = match &host_region {
-                PackedHostRegion::Pinned(p) => p.as_slice(),
-                PackedHostRegion::Pageable(v) => v.as_slice(),
-            };
+            let host_slice: &[u8] = host_region.as_slice();
             buf.upload_sync(host_slice, runtime.copy_stream_handle())?;
             let stable_va = buf.ptr();
             Ok((
@@ -1199,7 +1567,7 @@ pub mod varena_bind {
             )?;
             let source = Arc::new(CheckpointRegionSource {
                 upload,
-                host: RegionHostBacking::Packed(host_region),
+                host: RegionHostBacking::Packed(DedupHostRegion::Owned(host_region)),
             });
             let region = device
                 .region_in(alloc_len, source, Some(set_name))
@@ -1242,10 +1610,7 @@ pub mod varena_bind {
                 &mut zero_budget,
             )?;
             let buf = runtime.alloc_buf(alloc_len)?;
-            let host_slice: &[u8] = match &host_region {
-                PackedHostRegion::Pinned(p) => p.as_slice(),
-                PackedHostRegion::Pageable(v) => v.as_slice(),
-            };
+            let host_slice: &[u8] = host_region.as_slice();
             buf.upload_sync(host_slice, runtime.copy_stream_handle())?;
             let stable_va = buf.ptr();
             Ok((
@@ -1378,7 +1743,79 @@ pub mod varena_bind {
         super::primary_part_offset(tensor)
     }
 
+    /// Either a content-addressed deduplicated host-RAM slab or a unique per-region host buffer.
+    enum DedupHostRegion {
+        Shared(Arc<HostSlab<PackedHostRegion>>),
+        Owned(PackedHostRegion),
+    }
+
+    impl DedupHostRegion {
+        fn as_packed(&self) -> &PackedHostRegion {
+            match self {
+                Self::Shared(slab) => slab.data(),
+                Self::Owned(region) => region,
+            }
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            self.as_packed().as_slice()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn pack_checkpoint_region_host(
+        runtime: &CudaBlockGraphRuntime,
+        checkpoint: &Checkpoint,
+        component: &str,
+        layout: &BlockRegionLayout,
+        alloc_len: usize,
+        content_sha: Option<ChunkSha256>,
+        pinned_budget_remaining: &mut usize,
+    ) -> Result<(DedupHostRegion, u64)> {
+        if let Some(sha) = content_sha {
+            let mut disk_bytes_read = 0u64;
+            let acq = global_cuda_host_chunk_pool().get_or_try_insert(sha, alloc_len, || {
+                // Fast path: if background CPU pre-pack already materialized these exact bytes
+                // in the CPU host pool, reuse them directly (0 disk read!) — copying into pinned
+                // RAM only when pinned budget allows for maximum PCIe DMA bandwidth.
+                if let Some(prepacked) = global_host_bytes_pool().get(&sha, alloc_len) {
+                    if *pinned_budget_remaining >= alloc_len
+                        && let Ok(mut pinned) = runtime.alloc_pinned_host_zeroed(alloc_len)
+                    {
+                        *pinned_budget_remaining -= alloc_len;
+                        pinned.as_mut_slice().copy_from_slice(prepacked.data());
+                        return Ok::<PackedHostRegion, Error>(PackedHostRegion::Pinned(Arc::new(
+                            pinned,
+                        )));
+                    }
+                    return Ok::<PackedHostRegion, Error>(PackedHostRegion::SharedBytes(prepacked));
+                }
+                let (packed, read_bytes) = pack_checkpoint_region_host_uncached(
+                    runtime,
+                    checkpoint,
+                    component,
+                    layout,
+                    alloc_len,
+                    pinned_budget_remaining,
+                )?;
+                disk_bytes_read = read_bytes;
+                Ok(packed)
+            })?;
+            return Ok((DedupHostRegion::Shared(acq.slab), disk_bytes_read));
+        }
+
+        let (packed, disk_bytes_read) = pack_checkpoint_region_host_uncached(
+            runtime,
+            checkpoint,
+            component,
+            layout,
+            alloc_len,
+            pinned_budget_remaining,
+        )?;
+        Ok((DedupHostRegion::Owned(packed), disk_bytes_read))
+    }
+
+    fn pack_checkpoint_region_host_uncached(
         runtime: &CudaBlockGraphRuntime,
         checkpoint: &Checkpoint,
         component: &str,
@@ -1656,12 +2093,15 @@ pub mod varena_bind {
             consumer: Option<u64>,
         ) -> varena::Result<Option<varena::Pin>> {
             match &self.host {
-                RegionHostBacking::Packed(PackedHostRegion::Pinned(buf)) => {
-                    self.upload.fill_from_pinned(fill, Arc::clone(buf), consumer)
-                }
-                RegionHostBacking::Packed(PackedHostRegion::Pageable(bytes)) => {
-                    self.upload.fill_from_pageable(fill, bytes)
-                }
+                RegionHostBacking::Packed(dedup) => match dedup.as_packed() {
+                    PackedHostRegion::Pinned(buf) => {
+                        self.upload.fill_from_pinned(fill, Arc::clone(buf), consumer)
+                    }
+                    PackedHostRegion::Pageable(bytes) => self.upload.fill_from_pageable(fill, bytes),
+                    PackedHostRegion::SharedBytes(slab) => {
+                        self.upload.fill_from_pageable(fill, slab.data().as_ref())
+                    }
+                },
                 RegionHostBacking::Direct(direct) => {
                     let mut open_files: BTreeMap<usize, std::fs::File> = BTreeMap::new();
                     self.upload
@@ -3614,5 +4054,324 @@ mod tests {
                 "role {role:?} must fall back to PackedHostRegion"
             );
         }
+    }
+
+    #[test]
+    fn shared_chunk_sha_deduplicates_host_ram_across_two_distinct_checkpoints() {
+        use tensorfs::format::{ClassRef, Component, Config};
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let shared_payload = vec![0x3Cu8; 4096];
+        let unique_a = vec![0x11u8; 4096];
+        let unique_b = vec![0x22u8; 4096];
+
+        let shared_chunk = store.put_bytes(&shared_payload).expect("put shared");
+        let chunk_a = store.put_bytes(&unique_a).expect("put unique_a");
+        let chunk_b = store.put_bytes(&unique_b).expect("put unique_b");
+
+        let make_ck = |unique_chunk: tensorfs::format::ObjectRef| {
+            let header = Header::new(
+                vec![shared_chunk.clone(), unique_chunk],
+                None,
+                vec![Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("cozy", "0", "strassen"),
+                    config: Config::new(),
+                    tensors: vec![
+                        Tensor {
+                            key: "block.0.weight".into(),
+                            dtype: Dtype::BF16,
+                            shape: vec![2048],
+                            body: Body::Data(Location {
+                                chunk: 0,
+                                offset: 0,
+                                length: 4096,
+                            }),
+                        },
+                        Tensor {
+                            key: "block.1.weight".into(),
+                            dtype: Dtype::BF16,
+                            shape: vec![2048],
+                            body: Body::Data(Location {
+                                chunk: 1,
+                                offset: 0,
+                                length: 4096,
+                            }),
+                        },
+                    ],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                }],
+                BTreeMap::new(),
+            )
+            .expect("header");
+            let href = store
+                .put_bytes(&header.to_cbor().expect("cbor"))
+                .expect("put header");
+            store.checkpoint(&href).expect("open checkpoint")
+        };
+
+        let ck_a = make_ck(chunk_a);
+        let ck_b = make_ck(chunk_b);
+
+        let block_layout = |name: &str, key: &str, chunk_idx: u64| BlockRegionLayout {
+            name: name.into(),
+            kind: BlockGroupKind::StreamedBlock,
+            aligned_bytes: 4096,
+            raw_stored_bytes: 4096,
+            logical_bytes: 4096,
+            dominant_lane: QuantLane::Bf16,
+            tensors: vec![BoundTensor {
+                key: key.into(),
+                logical_dtype: "BF16".into(),
+                logical_shape: vec![2048],
+                lane: QuantLane::Bf16,
+                stored_bytes: 4096,
+                logical_bytes: 4096,
+                parts: vec![BoundPart {
+                    role: String::new(),
+                    dtype: "BF16".into(),
+                    shape: vec![2048],
+                    region_offset: 0,
+                    length: 4096,
+                    chunk: chunk_idx,
+                    chunk_offset: 0,
+                }],
+            }],
+        };
+
+        let shared_layout = block_layout("block_0", "block.0.weight", 0);
+        let unique_layout = block_layout("block_1", "block.1.weight", 1);
+
+        // Shared block produces identical chunk SHA-256 across both distinct checkpoints!
+        let sha_a0 =
+            compute_region_content_sha256(&ck_a, "transformer", &shared_layout, 4096).expect("sha a0");
+        let sha_b0 =
+            compute_region_content_sha256(&ck_b, "transformer", &shared_layout, 4096).expect("sha b0");
+        assert_eq!(sha_a0, sha_b0);
+        // 1-to-1 single-chunk fast path returns the exact TensorFS chunk SHA-256.
+        assert_eq!(
+            Some(sha_a0),
+            parse_chunk_sha256(&shared_chunk.sha256),
+            "1-to-1 block must key directly by TensorFS chunk SHA-256"
+        );
+
+        // Unique block produces distinct chunk SHA-256 across the two checkpoints.
+        let sha_a1 =
+            compute_region_content_sha256(&ck_a, "transformer", &unique_layout, 4096).expect("sha a1");
+        let sha_b1 =
+            compute_region_content_sha256(&ck_b, "transformer", &unique_layout, 4096).expect("sha b1");
+        assert_ne!(sha_a1, sha_b1);
+
+        // Pre-pack Model A's shared block, then Model B's shared block -> shares 1 host allocation!
+        let (slab_a, read_a, dedup_a) =
+            prepack_checkpoint_region_host_bytes(&ck_a, "transformer", &shared_layout)
+                .expect("pack A");
+        let (slab_b, read_b, dedup_b) =
+            prepack_checkpoint_region_host_bytes(&ck_b, "transformer", &shared_layout)
+                .expect("pack B");
+        assert!(!dedup_a);
+        assert!(dedup_b, "Model B must deduplicate Model A's shared chunk in host RAM");
+        assert_eq!(read_a, 4096);
+        assert_eq!(read_b, 0, "Model B must perform 0 disk reads on deduplicated chunk");
+        assert!(Arc::ptr_eq(&slab_a, &slab_b));
+        assert_eq!(Arc::strong_count(&slab_a), 2);
+        assert_eq!(slab_b.data().as_ref(), shared_payload.as_slice());
+
+        // Dropping Model A's slab keeps Model B's slab valid!
+        drop(slab_a);
+        assert_eq!(Arc::strong_count(&slab_b), 1);
+        assert_eq!(slab_b.data().as_ref(), shared_payload.as_slice());
+        drop(slab_b);
+    }
+
+    #[test]
+    fn transformed_roles_differing_scales_and_fallback_keys_never_collide_across_checkpoints() {
+        use tensorfs::format::{ClassRef, Component, Config, Encoding, Part};
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let raw_weights = vec![0x42u8; 256];
+        let scale_a = vec![0x01u8; 32];
+        let scale_b = vec![0x02u8; 32];
+
+        let raw_chunk = store.put_bytes(&raw_weights).expect("put raw");
+        let scale_chunk_a = store.put_bytes(&scale_a).expect("put scale a");
+        let scale_chunk_b = store.put_bytes(&scale_b).expect("put scale b");
+
+        // 1. Two encoded checkpoints sharing the EXACT same weight chunk (`chunk: 0`) but with
+        //    DIFFERENT scale chunks (`chunk: 1`): `decoded_bf16` must NOT take the 1-to-1 raw
+        //    chunk fast path and must produce DISTINCT content SHA-256s!
+        let make_encoded_ck = |scale_chunk: tensorfs::format::ObjectRef| {
+            let header = Header::new(
+                vec![raw_chunk.clone(), scale_chunk],
+                None,
+                vec![Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("cozy", "0", "strassen"),
+                    config: Config::new(),
+                    tensors: vec![Tensor {
+                        key: "w.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![16, 16],
+                        body: Body::Encoded {
+                            encoding: Encoding {
+                                scheme: "fp8.rowwise".into(),
+                                params: BTreeMap::new(),
+                            },
+                            parts: vec![
+                                Part {
+                                    role: "weight".into(),
+                                    dtype: Dtype::F8_E4M3,
+                                    shape: vec![16, 16],
+                                    chunk: 0,
+                                    offset: 0,
+                                    length: 256,
+                                },
+                                Part {
+                                    role: "scale".into(),
+                                    dtype: Dtype::F32,
+                                    shape: vec![8],
+                                    chunk: 1,
+                                    offset: 0,
+                                    length: 32,
+                                },
+                            ],
+                        },
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                }],
+                BTreeMap::new(),
+            )
+            .expect("header");
+            let href = store
+                .put_bytes(&header.to_cbor().expect("cbor"))
+                .expect("put header");
+            store.checkpoint(&href).expect("open")
+        };
+
+        let ck_enc_a = make_encoded_ck(scale_chunk_a);
+        let ck_enc_b = make_encoded_ck(scale_chunk_b);
+
+        let decoded_layout = BlockRegionLayout {
+            name: "block_0".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            aligned_bytes: 256,
+            raw_stored_bytes: 256,
+            logical_bytes: 512,
+            dominant_lane: QuantLane::Bf16,
+            tensors: vec![BoundTensor {
+                key: "w.weight".into(),
+                logical_dtype: "BF16".into(),
+                logical_shape: vec![16, 16],
+                lane: QuantLane::Bf16,
+                stored_bytes: 256,
+                logical_bytes: 512,
+                parts: vec![BoundPart {
+                    role: "decoded_bf16".into(),
+                    dtype: "BF16".into(),
+                    shape: vec![16, 16],
+                    region_offset: 0,
+                    length: 256,
+                    chunk: 0,
+                    chunk_offset: 0,
+                }],
+            }],
+        };
+
+        let sha_enc_a = compute_region_content_sha256(&ck_enc_a, "transformer", &decoded_layout, 256)
+            .expect("encoded sha A");
+        let sha_enc_b = compute_region_content_sha256(&ck_enc_b, "transformer", &decoded_layout, 256)
+            .expect("encoded sha B");
+        let raw_chunk_sha = parse_chunk_sha256(&raw_chunk.sha256).unwrap();
+        assert_ne!(sha_enc_a, raw_chunk_sha, "decoded_bf16 must NOT alias raw chunk SHA");
+        assert_ne!(
+            sha_enc_a, sha_enc_b,
+            "decoded_bf16 checkpoints with differing scale chunks must NEVER collide"
+        );
+
+        // 2. `convert_f32` over the same raw bytes with different source dtypes (F16 vs BF16) must
+        //    NOT alias raw chunk SHA and must NOT collide with each other!
+        let make_plain_ck = |src_dtype: Dtype| {
+            let header = Header::new(
+                vec![raw_chunk.clone()],
+                None,
+                vec![Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("cozy", "0", "strassen"),
+                    config: Config::new(),
+                    tensors: vec![Tensor {
+                        key: "norm.weight".into(),
+                        dtype: src_dtype,
+                        shape: vec![128],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: 256,
+                        }),
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                }],
+                BTreeMap::new(),
+            )
+            .expect("header");
+            let href = store
+                .put_bytes(&header.to_cbor().expect("cbor"))
+                .expect("put header");
+            store.checkpoint(&href).expect("open")
+        };
+
+        let ck_f16 = make_plain_ck(Dtype::F16);
+        let ck_bf16 = make_plain_ck(Dtype::BF16);
+        let convert_f32_layout = BlockRegionLayout {
+            name: "norm".into(),
+            kind: BlockGroupKind::PinnedShared,
+            aligned_bytes: 256,
+            raw_stored_bytes: 256,
+            logical_bytes: 512,
+            dominant_lane: QuantLane::Bf16,
+            tensors: vec![BoundTensor {
+                key: "norm.weight".into(),
+                logical_dtype: "F32".into(),
+                logical_shape: vec![128],
+                lane: QuantLane::Bf16,
+                stored_bytes: 256,
+                logical_bytes: 512,
+                parts: vec![BoundPart {
+                    role: "convert_f32".into(),
+                    dtype: "F32".into(),
+                    shape: vec![128],
+                    region_offset: 0,
+                    length: 256,
+                    chunk: 0,
+                    chunk_offset: 0,
+                }],
+            }],
+        };
+        let sha_f16 =
+            compute_region_content_sha256(&ck_f16, "transformer", &convert_f32_layout, 256)
+                .expect("f16 sha");
+        let sha_bf16 =
+            compute_region_content_sha256(&ck_bf16, "transformer", &convert_f32_layout, 256)
+                .expect("bf16 sha");
+        assert_ne!(sha_f16, raw_chunk_sha, "convert_f32 must NOT alias raw chunk SHA");
+        assert_ne!(
+            sha_f16, sha_bf16,
+            "convert_f32 with different source dtypes must NEVER collide"
+        );
+
+        // 3. Fallback keys (`fallback_region_host_key`) include `checkpoint.id().sha256` so two
+        //    distinct checkpoints with identical layout names NEVER collide when content SHA is None.
+        let fb_a = fallback_region_host_key(&ck_enc_a, "transformer", &decoded_layout, 256);
+        let fb_b = fallback_region_host_key(&ck_enc_b, "transformer", &decoded_layout, 256);
+        assert_ne!(
+            fb_a, fb_b,
+            "fallback host pool keys must be scoped by checkpoint.id().sha256"
+        );
     }
 }

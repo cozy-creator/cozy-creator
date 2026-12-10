@@ -43,7 +43,7 @@ use strassen_media::image::RgbImage;
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    CozyLlamaClient, LlmClientConfig, LlmRgbImage, resolve_fibo2_bundles_cached,
+    SharedLlmClientCache, LlmClientConfig, LlmRgbImage, resolve_fibo2_bundles_cached,
     resolve_fibo2_upsampler_caption,
 };
 use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
@@ -416,7 +416,7 @@ fn resolve_caption(
     llm_cfg: &LlmClientConfig,
     upsampler_binding: Option<&UpsamplerSlotBinding>,
     edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
 ) -> Result<String> {
     let (rewritten, _, warning) = format_prompt_references(raw_prompt, &extras.reference_keys);
     if let Some(w) = warning {
@@ -487,7 +487,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
     llm_cfg: &LlmClientConfig,
     upsampler_binding: Option<&UpsamplerSlotBinding>,
     edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
-    mut llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -529,7 +529,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         llm_cfg,
         upsampler_binding,
         edit_upsampler_binding,
-        llm_cache.as_deref_mut(),
+        llm_cache,
     )?;
 
     // 3. Preprocess edit images into VAE crops + 768px Qwen3-VL copies.
@@ -579,7 +579,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
 
     let prompt_bundles: Fibo2TextBundles = resolve_fibo2_bundles_cached(
         llm_cfg,
-        llm_cache.as_deref_mut(),
+        llm_cache,
         extras.hidden_states_path.as_deref(),
         &formatted_prompt,
         prompt_llm_images,
@@ -590,7 +590,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         let base_prompt = prepare_t2i_prompt(&caption, Some(""));
         Some(resolve_fibo2_bundles_cached(
             llm_cfg,
-            llm_cache.as_deref_mut(),
+            llm_cache,
             None,
             &base_prompt,
             Vec::new(),
@@ -781,7 +781,7 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
     llm_cfg: &LlmClientConfig,
     upsampler_binding: Option<&UpsamplerSlotBinding>,
     edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
-    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
@@ -1288,7 +1288,7 @@ mod tests {
             aspect_ratio: None,
         };
         let t2i_extras = Fibo2RequestExtras::default();
-        let mut cache: Option<CozyLlamaClient> = None;
+        let cache = SharedLlmClientCache::new();
         let mut progress_sink = Cursor::new(Vec::<u8>::new());
         let (images, cancelled, _) = execute_fibo2_with_pipeline(
             "req-fibo2-test",
@@ -1298,7 +1298,7 @@ mod tests {
             &llm_cfg,
             Some(&upsampler_slot),
             None,
-            Some(&mut cache),
+            Some(&cache),
             Arc::new(AtomicBool::new(false)),
             &mut progress_sink,
         )
