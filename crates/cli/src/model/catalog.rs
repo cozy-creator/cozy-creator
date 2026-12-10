@@ -63,7 +63,7 @@ pub(super) async fn read(ctx: &Context, ask: &Searching) -> Result<ModelSearch, 
     ctx.calcifer().await?.get_query("/v1/models", ask).await
 }
 
-pub(crate) async fn edit(ctx: &Context, args: Edit) -> Result<ExitCode, Error> {
+pub(super) async fn apply_edit(ctx: &Context, args: Edit) -> Result<(ModelId, ModelEdited), Error> {
     let model_id = ModelId::hub(&args.model)?;
     let ask = ModelEdit {
         hub: Some(ctx.hub().to_string()),
@@ -78,13 +78,22 @@ pub(crate) async fn edit(ctx: &Context, args: Edit) -> Result<ExitCode, Error> {
             .next("cozy model edit --help"));
     }
     let edited: ModelEdited = ctx.calcifer().await?.patch(&path(&["v1", "models", &model_id.org, &model_id.name]), &ask).await?;
-    if ctx.json {
-        output::json(&edited);
-        return Ok(ExitCode::SUCCESS);
-    }
+    Ok((model_id, edited))
+}
+
+pub(super) fn print_edited(model_id: &ModelId, edited: &ModelEdited) {
     for warning in &edited.warnings {
         output::warn(warning);
     }
     anstream::println!("Updated {}.", api::names::shown(&model_id.to_string()));
+}
+
+pub(crate) async fn edit(ctx: &Context, args: Edit) -> Result<ExitCode, Error> {
+    let (model_id, edited) = apply_edit(ctx, args).await?;
+    if ctx.json {
+        output::json(&edited);
+        return Ok(ExitCode::SUCCESS);
+    }
+    print_edited(&model_id, &edited);
     Ok(ExitCode::SUCCESS)
 }

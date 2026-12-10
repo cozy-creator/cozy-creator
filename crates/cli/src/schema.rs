@@ -102,6 +102,9 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("model edit", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("model install", meta(Mutability::MutatesLocal, Cost::MayIncurCloudSpend, false, false)),
     ("model uninstall", meta(Mutability::MutatesLocal, Cost::None, false, false)),
+    ("model upload", meta(Mutability::MutatesCloud, Cost::MayIncurCloudSpend, false, false)),
+    ("model quantize", meta(Mutability::MutatesCloud, Cost::MayIncurCloudSpend, false, false)),
+    ("model publish", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("model unpublish", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("model delete", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("lora", meta(Mutability::ReadOnly, Cost::None, false, false)),
@@ -509,6 +512,12 @@ mod tests {
         // Aliases resolve cleanly too.
         let via_alias = build(&["machine".into(), "list".into()]).unwrap();
         assert_eq!(via_alias.commands[0].path, "cozy machine ls");
+
+        // Exposed model authoring subcommands resolve cleanly.
+        for verb in ["upload", "quantize", "publish"] {
+            let found = build(&["model".into(), verb.into()]).unwrap();
+            assert_eq!(found.commands[0].path, format!("cozy model {verb}"));
+        }
 
         // Hidden / dev-only subcommands are not exposed.
         let hidden = build(&["package".into(), "publish".into()]).unwrap_err();

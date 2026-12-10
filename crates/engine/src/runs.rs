@@ -2420,8 +2420,35 @@ impl Runs {
         let parsed = store.tree(&tree).map_err(|e| refused("checkpoint_invalid", e.to_string()))?;
         let header = parsed.header().map_err(|e| refused("checkpoint_invalid", e.to_string()))?.1.clone();
         let files = parsed.repo_files().map(|(p, r)| (p.to_owned(), r.clone())).collect();
-        let control = tensorfs::fetch::UploadControl { cancelled: &|| false, progress: &|_, _| {}, retrying: &|_| {}, commit: &|| true };
-        let uploaded = upload(&options, hub.as_ref(), &destination, lane, &header, &files, &store, &control)?;
+        let engine = self.service.engine.clone();
+        let run = id.to_string();
+        let stage = format!("uploading {lane} to {destination}");
+        // Byte counts arrive per chunk: a new stage and a finished count show at once, bytes at
+        // most 4 times a second.
+        let last = std::sync::Mutex::new((String::new(), std::time::Instant::now()));
+        let observe = |stage: &str, done: u64, total: u64| {
+            {
+                let mut last = last.lock().unwrap();
+                if last.0 == stage && last.1.elapsed() < std::time::Duration::from_millis(250) && (total == 0 || done < total) {
+                    return;
+                }
+                *last = (stage.to_string(), std::time::Instant::now());
+            }
+            let detail = json!({"stage": stage, "bytes_done": done, "bytes_total": total});
+            let _ = engine.observe_progress_detail(&run, detail.to_string());
+        };
+        let cancelled = || engine.is_canceled(&run);
+        let control = tensorfs::fetch::UploadControl {
+            cancelled: &cancelled,
+            progress: &|done, total| observe(&stage, done, total),
+            retrying: &|line| observe(&format!("{stage}: {line}"), 0, 0),
+            commit: &|| !cancelled(),
+        };
+        let uploaded = upload(&options, hub.as_ref(), &destination, lane, &header, &files, &store, &control)
+            .map_err(|error| match cancelled() {
+                true => refused(crate::published::CANCELED, "the upload was canceled before its commit; admitted objects remain available"),
+                false => error,
+            })?;
         Ok(Some((destination, uploaded.checkpoint)))
     }
 

@@ -116,7 +116,7 @@ fn model_override(raw: &str) -> Result<String, String> {
 }
 
 /// Where one of Calcifer's jobs goes (an install, a download, a quantization): one place, shared by those verbs.
-#[derive(clap::Args, Debug, Clone)]
+#[derive(clap::Args, Debug, Clone, Default)]
 pub(crate) struct Placement {
     /// Run on `local`, a machine name, `any`, or `new[:sku]`.
     #[arg(long = "on", value_name = "MACHINE")]

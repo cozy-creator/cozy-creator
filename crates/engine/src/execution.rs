@@ -1137,10 +1137,29 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn is_canceled(&self, id: &str) -> bool {
+        self.get(id).is_ok_and(|record| record.cancel_actor.is_some() || record.state.terminal())
+    }
+
     pub(crate) fn observe_progress(
         &self,
         id: &str,
         completed_units: u64,
+        detail: String,
+    ) -> io::Result<()> {
+        self.observe_progress_inner(id, Some(completed_units), detail)
+    }
+
+    /// Update a running execution's progress detail while preserving its current `completed_units`
+    /// (e.g. byte-level checkpoint upload progress after quantization steps complete).
+    pub(crate) fn observe_progress_detail(&self, id: &str, detail: String) -> io::Result<()> {
+        self.observe_progress_inner(id, None, detail)
+    }
+
+    fn observe_progress_inner(
+        &self,
+        id: &str,
+        completed_units: Option<u64>,
         mut detail: String,
     ) -> io::Result<()> {
         // This map has at most one entry per supervised execution, never an event history.
@@ -1165,6 +1184,7 @@ impl Engine {
         if let Some(snapshot) = progress.get(id) {
             snapshot.overlay(&mut record);
         }
+        let completed_units = completed_units.unwrap_or(record.completed_units);
         let own = waits.as_ref().map_or(record.progress.as_deref(), |(_, own)| Some(own.as_str()));
         // Units never regress; a stage or position change without new units still shows.
         if completed_units < record.completed_units
@@ -2043,5 +2063,64 @@ fn holds_project(root: &Path, project_id: &str) -> bool {
     match fs::read(root.join(api::machine::LOCAL_PRIVATE_MARKER)) {
         Ok(raw) => serde_json::from_slice::<api::machine::LocalPrivateMarker>(&raw).map_or(true, |marker| marker.storage.project_id == project_id),
         Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn observe_progress_detail_preserves_units_and_advances_upload_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+
+        let id = "quant-run-1";
+        let accepting = crate::journal::Accepting {
+            id,
+            digest: "sha256:test",
+            invocation: Invocation::default(),
+            objects: &[],
+            spec: b"{}",
+        };
+        let (record, _) = engine
+            .accept_runs("actor", vec![accepting], false)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        let id = record.id.as_str();
+
+        // Simulate quantize finishing 396/396 tensor steps.
+        engine
+            .observe_progress(id, 396, json!({"stage": "uploading (klein_int8)", "position": 396, "total": 396}).to_string())
+            .unwrap();
+        let before = engine.get(id).unwrap();
+        assert_eq!(before.completed_units, 396);
+        let rev_before = before.revision;
+
+        // Byte-level upload progress updates detail without regressing completed_units.
+        let upload_detail = json!({"stage": "uploading int8 to bfl/klein-9b", "bytes_done": 1_048_576, "bytes_total": 10_485_760}).to_string();
+        engine.observe_progress_detail(id, upload_detail.clone()).unwrap();
+        let mid = engine.get(id).unwrap();
+        assert_eq!(mid.completed_units, 396);
+        assert_eq!(mid.progress.as_deref(), Some(upload_detail.as_str()));
+        assert!(mid.revision > rev_before);
+
+        // Identical byte detail does not spuriously bump revision (so real stalls still surface).
+        let rev_mid = mid.revision;
+        engine.observe_progress_detail(id, upload_detail).unwrap();
+        assert_eq!(engine.get(id).unwrap().revision, rev_mid);
+
+        // Advancing byte count bumps revision and updates bytes_done.
+        let done_detail = json!({"stage": "uploading int8 to bfl/klein-9b", "bytes_done": 10_485_760, "bytes_total": 10_485_760}).to_string();
+        engine.observe_progress_detail(id, done_detail.clone()).unwrap();
+        let after = engine.get(id).unwrap();
+        assert_eq!(after.completed_units, 396);
+        assert_eq!(after.progress.as_deref(), Some(done_detail.as_str()));
+        assert!(after.revision > rev_mid);
     }
 }
