@@ -763,6 +763,9 @@ impl Write for Admission {
             .as_mut()
             .expect("an admission has its file until it finishes");
         let n = file.write(bytes)?;
+        if n > 0 {
+            self.synced = false;
+        }
         self.paced.wrote(file, self.length, n as u64);
         self.hash.update(&bytes[..n]);
         self.length += n as u64;
@@ -1428,6 +1431,32 @@ mod tests {
         assert!(p_bad.commit().is_err());
         assert!(!bad_path.exists());
         assert!(!bad_jpath.exists());
+    }
+
+    #[test]
+    fn admission_write_after_sync_data_clears_synced_flag_before_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut admit = store.admit(None).unwrap();
+        assert!(!admit.synced);
+
+        admit.write_all(b"first-half-").unwrap();
+        admit.sync_data().unwrap();
+        assert!(admit.synced, "sync_data must mark admission synced when store flushes");
+
+        // Zero-length write keeps synced state intact; non-empty write invalidates it so `finish`
+        // performs a fresh `fdatasync` for the trailing bytes.
+        assert_eq!(admit.write(&[]).unwrap(), 0);
+        assert!(admit.synced);
+        admit.write_all(b"second-half").unwrap();
+        assert!(
+            !admit.synced,
+            "writing bytes after sync_data must clear `synced` so `finish` flushes trailing data"
+        );
+
+        let obj = admit.finish().unwrap();
+        assert_eq!(obj, ObjectRef::of(b"first-half-second-half"));
+        assert_eq!(store.read(&obj).unwrap(), b"first-half-second-half");
     }
 }
 

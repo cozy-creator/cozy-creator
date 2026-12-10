@@ -846,10 +846,14 @@ fn verify_repacked_before_commit(
                     }
                 }
                 for handle in handles {
-                    if let Ok(Err(e)) = handle.join() {
-                        if err.is_none() {
-                            err = Some(e);
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if err.is_none() {
+                                err = Some(e);
+                            }
                         }
+                        Err(payload) => std::panic::resume_unwind(payload),
                     }
                 }
                 err

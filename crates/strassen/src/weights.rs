@@ -900,10 +900,14 @@ impl DirectChunkPlan {
                         .collect();
                     let mut err = first_batch.and_then(|b| run_batch(b).err());
                     for handle in handles {
-                        if let Ok(Err(e)) = handle.join()
-                            && err.is_none()
-                        {
-                            err = Some(e);
+                        match handle.join() {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                if err.is_none() {
+                                    err = Some(e);
+                                }
+                            }
+                            Err(payload) => std::panic::resume_unwind(payload),
                         }
                     }
                     err

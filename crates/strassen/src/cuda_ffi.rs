@@ -7574,14 +7574,13 @@ pub mod varena_bridge {
                 // SAFETY: `self.copy_stream` is a live stream owned exclusively by `self`.
                 // Synchronize BEFORE destroying any staging events or freeing `PinnedHostBuf`s.
                 let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
-                if let Ok(slots) = self.staging.get_mut() {
-                    for mut slot in slots.drain(..) {
-                        slot.in_flight = false;
-                        if !slot.done_event.is_null() {
-                            // SAFETY: `copy_stream` is quiescent and `done_event` is owned by `slot`.
-                            let _ = unsafe { self.driver.event_destroy(slot.done_event) };
-                            slot.done_event = std::ptr::null_mut();
-                        }
+                let slots = self.staging.get_mut().unwrap_or_else(|e| e.into_inner());
+                for mut slot in slots.drain(..) {
+                    slot.in_flight = false;
+                    if !slot.done_event.is_null() {
+                        // SAFETY: `copy_stream` is quiescent and `done_event` is owned by `slot`.
+                        let _ = unsafe { self.driver.event_destroy(slot.done_event) };
+                        slot.done_event = std::ptr::null_mut();
                     }
                 }
                 // SAFETY: `self.copy_stream` is quiescent and destroyed once here.
