@@ -463,6 +463,13 @@ pub(crate) struct WarmRelayVsrRunner {
     pipeline: RelayVsrPipeline,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmRelayVsrRunner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.engine.release_ephemeral_buffers();
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::RelayVsr`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]

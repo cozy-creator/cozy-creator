@@ -228,6 +228,13 @@ pub(crate) struct WarmUpscaleDat2Runner {
     ctx: StepCtx,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmUpscaleDat2Runner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self._engine.release_ephemeral_buffers();
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::UpscaleDat2` with unified [`ConstructionWarmCache`].
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]

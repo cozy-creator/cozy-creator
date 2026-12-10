@@ -282,6 +282,16 @@ pub(crate) struct WarmFlux2Runner {
     pub(crate) vae_encoder: Option<flux_2::Flux2Vae>,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmFlux2Runner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.runner.engine().release_ephemeral_buffers();
+        if let Some(vae_engine) = &self.vae_engine {
+            vae_engine.release_ephemeral_buffers();
+        }
+    }
+}
+
 /// Load all active TensorFS PEFT FLUX.2 LoRA slots into a runtime [`LoraSet`].
 pub(crate) fn load_flux2_lora_set(loras: &[Flux2LoraSlot]) -> Result<Option<Arc<LoraSet>>> {
     if loras.is_empty() {

@@ -3217,6 +3217,18 @@ impl Pool {
             .collect()
     }
 
+    /// Constructions currently warm on any GPU (active or idle at `Level::Gpu`), used by
+    /// `Queue::order` to prefer already-warm models when starting a new turn.
+    pub(crate) fn warm_gpu_constructions(&self) -> std::collections::HashSet<String> {
+        self.levels
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (_, level, _))| *level == Level::Gpu)
+            .filter_map(|(key, _)| key.split('@').next().map(str::to_owned))
+            .collect()
+    }
+
     fn hosting(&self, plan: &Plan) -> Vec<(usize, bool)> {
         let mut lanes: BTreeMap<usize, bool> = BTreeMap::new();
         for leader in self.leaders.lock().unwrap().values().filter(|leader| leader.env == plan.executor) {
@@ -3227,11 +3239,14 @@ impl Pool {
         hosts
     }
 
-    /// The first actual waiting GPU root may prepare on one compatible active executor.
+    /// The first actual waiting GPU root may prepare on one compatible active executor, and when
+    /// it targets a different not-yet-loaded model, pre-stages its local TensorFS weights into
+    /// host RAM in the background once the active GPU job is stepping (`stage_queued_next`).
     /// This grants no device permit, changes no queue order and never invokes its handler.
-    pub(crate) fn lookahead(&self, engine: &Engine, next: Option<(&Execution, &Plan)>) {
+    pub(crate) fn lookahead(self: &Arc<Self>, engine: &Arc<Engine>, next: Option<(&Execution, &Plan)>) {
         let next = next.filter(|(record, plan)| plan.degree == 1 && record.invocation.parent.is_empty()
             && engine.get(&record.id).is_ok_and(|now| now.state == State::Queued && now.cancel_actor.is_none()));
+        self.stage_queued_next(engine, next);
         let leaders = self.leaders.lock().unwrap();
         let selected = next.and_then(|(record, plan)| leaders.iter()
             .filter(|(_, leader)| leader.env == plan.executor && leader.constructions.contains(&plan.construction)

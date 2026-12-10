@@ -2246,6 +2246,13 @@ pub(crate) struct WarmMinimaxH3Runner {
 }
 
 #[cfg(feature = "cuda")]
+impl WarmMinimaxH3Runner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.engine.release_ephemeral_buffers();
+    }
+}
+
+#[cfg(feature = "cuda")]
 fn minimax_h3_request_needs_video_encoder(req: &MinimaxH3Request) -> bool {
     req.first_frame.is_some()
         || req.last_frame.is_some()

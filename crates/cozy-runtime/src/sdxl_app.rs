@@ -671,6 +671,16 @@ pub(crate) struct WarmSdxlRunner {
 }
 
 #[cfg(feature = "cuda")]
+impl WarmSdxlRunner {
+    /// Drop cached GPU step activation tensors and ephemeral scratch slabs before reclaiming VRAM
+    /// on `Map(Level::Ram)`.
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.step_cache = None;
+        self.engine.release_ephemeral_buffers();
+    }
+}
+
+#[cfg(feature = "cuda")]
 struct SdxlDenoiseBatch {
     latents: Vec<(u64, Vec<f32>)>,
     cancelled: bool,

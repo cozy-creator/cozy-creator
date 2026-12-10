@@ -785,6 +785,13 @@ pub(crate) struct WarmKrea2Runner {
     engine: Arc<Engine>,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmKrea2Runner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.engine.release_ephemeral_buffers();
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Krea2`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]

@@ -281,6 +281,10 @@ pub struct Engine {
     sm_count: i32,
     vram_budget_bytes: u64,
     next_weight_group_token: AtomicU64,
+    /// Monotonic counter bumped whenever [`Self::release_ephemeral_buffers`] drops `scratch_slabs`,
+    /// so live [`crate::v1::ctx::StepCtx`] instances re-materialize their backing slab lazily on
+    /// the next `begin_step()` / `alloc()` with a single atomic load on the hot path.
+    scratch_slab_epoch: AtomicU64,
     weight_group_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) backend: EngineBackend,
 }
@@ -297,6 +301,7 @@ impl Engine {
             sm_count: 1,
             vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
             next_weight_group_token: AtomicU64::new(1),
+            scratch_slab_epoch: AtomicU64::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cpu(CpuEngineInner::default()),
         })
@@ -311,6 +316,7 @@ impl Engine {
             sm_count: 1,
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
+            scratch_slab_epoch: AtomicU64::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cpu(CpuEngineInner::default()),
         })
@@ -387,6 +393,7 @@ impl Engine {
             sm_count,
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
+            scratch_slab_epoch: AtomicU64::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                 lora_cache: Mutex::new(HashMap::new()),
@@ -484,6 +491,12 @@ impl Engine {
             return c.cublas.cached_plan_count();
         }
         0
+    }
+
+    /// Monotonic epoch bumped whenever [`Self::release_ephemeral_buffers`] clears `scratch_slabs`.
+    #[inline]
+    pub fn scratch_slab_epoch(&self) -> u64 {
+        self.scratch_slab_epoch.load(Ordering::Acquire)
     }
 
     /// Monotonic scratch-buffer reallocation generation combining Engine-owned Conv2d scratch and
@@ -594,6 +607,7 @@ impl Engine {
                 cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
         }
+        self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Snapshot live VMM residency & DMA telemetry (`None` when VMM streaming is disabled or on CPU).
@@ -650,6 +664,59 @@ impl Engine {
         {
             let _ = varena::reclaim_idle(c.device, true);
         }
+    }
+
+    /// Release ephemeral GPU scratch buffers (`scratch_slabs`, `conv_im2col_buf`, `conv_out_buf`,
+    /// `lora_cache`) and captured CUDA graphs while keeping `weight_regions` (and their pre-packed
+    /// `CheckpointRegionSource` host-RAM buffers) intact for fast PCIe reload on `Map(Level::Gpu)`.
+    ///
+    /// Bumps `graph_scratch_generation` so every live `StepGraph` safely detects invalidation and
+    /// recaptures cleanly on the next `Invoke` without dereferencing freed scratch buffers.
+    pub fn release_ephemeral_buffers(&self) {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                cpu.scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let _ = cuda.sync_compute_stream();
+                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+                if let Some(ref upload) = cuda.varena_upload {
+                    let _ = upload.sync_copy_stream();
+                }
+                if let Ok(mut rt) = cuda.runtime.lock() {
+                    rt.destroy_block_graphs();
+                }
+                cuda.graph_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                cuda.scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                cuda.lora_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                let _ = cuda
+                    .conv_im2col_buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let _ = cuda
+                    .conv_out_buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Release all registered weight regions, captured CUDA graphs, and cached conv/LoRA scratch

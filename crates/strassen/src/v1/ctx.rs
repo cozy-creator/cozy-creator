@@ -412,6 +412,9 @@ pub struct StepCtx {
     timeline_enabled: Arc<AtomicBool>,
     vram_budget_bytes: u64,
     next_persistent_id: AtomicU64,
+    /// Last observed [`Engine::scratch_slab_epoch`]; mismatch after
+    /// [`Engine::release_ephemeral_buffers`] triggers transparent slab re-materialization.
+    last_slab_epoch: AtomicU64,
     telemetry: Mutex<StepTelemetry>,
 }
 
@@ -433,6 +436,7 @@ impl StepCtx {
         let engine = Engine::cpu(SmArch::Sm89);
         let scratch = ScratchArena::new(scratch_capacity_bytes);
         let cap = scratch.capacity_bytes();
+        let slab_epoch = engine.scratch_slab_epoch();
         let _ = engine.ensure_scratch_capacity(scratch.arena_id(), 0, cap);
         Self {
             engine,
@@ -448,6 +452,7 @@ impl StepCtx {
             timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
             next_persistent_id: AtomicU64::new(1),
+            last_slab_epoch: AtomicU64::new(slab_epoch),
             telemetry: Mutex::new(StepTelemetry {
                 scratch_capacity_bytes: cap,
                 ..StepTelemetry::default()
@@ -459,6 +464,7 @@ impl StepCtx {
     pub fn with_engine(engine: Arc<Engine>, scratch_capacity_bytes: usize) -> Result<Self> {
         let scratch = ScratchArena::new(scratch_capacity_bytes);
         let cap = scratch.capacity_bytes();
+        let slab_epoch = engine.scratch_slab_epoch();
         engine.ensure_scratch_capacity(scratch.arena_id(), 0, cap)?;
         let vram_budget_bytes = engine.vram_budget_bytes();
         Ok(Self {
@@ -475,6 +481,7 @@ impl StepCtx {
             timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes,
             next_persistent_id: AtomicU64::new(1),
+            last_slab_epoch: AtomicU64::new(slab_epoch),
             telemetry: Mutex::new(StepTelemetry {
                 scratch_capacity_bytes: cap,
                 ..StepTelemetry::default()
@@ -553,9 +560,27 @@ impl StepCtx {
         self.telemetry().to_timeline_json()
     }
 
+    /// Re-materialize this context's Engine scratch slab if [`Engine::release_ephemeral_buffers`]
+    /// cleared it while the owning `WarmRunner` was demoted to host RAM. Single atomic load on the
+    /// hot path (zero lock overhead when epochs match).
+    #[inline]
+    fn ensure_scratch_slab_materialized(&self) -> Result<()> {
+        let current_epoch = self.engine.scratch_slab_epoch();
+        if self.last_slab_epoch.load(Ordering::Acquire) != current_epoch {
+            let cap = self.scratch.capacity_bytes();
+            if cap > 0 {
+                self.engine
+                    .ensure_scratch_capacity(self.scratch.arena_id(), 0, cap)?;
+            }
+            self.last_slab_epoch.store(current_epoch, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Reset scratch bump cursor to `0` for a fresh denoising step.
     pub fn begin_step(&self) -> u64 {
         let step = self.scratch.begin_step();
+        let _ = self.ensure_scratch_slab_materialized();
         {
             let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
             t.step_index = step;
@@ -574,6 +599,7 @@ impl StepCtx {
 
     /// Allocate a 256B-aligned temporary tensor from the deterministic bump scratch arena.
     pub fn alloc(&self, shape: impl IntoShape, dtype: DType) -> Result<Tensor> {
+        self.ensure_scratch_slab_materialized()?;
         let shape = shape.into_shape()?;
         let byte_len = shape.byte_len(dtype)?;
         let alloc = self

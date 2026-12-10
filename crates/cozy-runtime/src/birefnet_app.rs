@@ -286,6 +286,13 @@ pub(crate) struct WarmBiRefNetRunner {
     ctx: StepCtx,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmBiRefNetRunner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self._engine.release_ephemeral_buffers();
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::BiRefNet` with unified [`ConstructionWarmCache`].
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]

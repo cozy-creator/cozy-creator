@@ -437,6 +437,13 @@ pub(crate) struct WarmFlux3KleinRunner {
     pipeline: Flux3KleinPipeline,
 }
 
+#[cfg(feature = "cuda")]
+impl WarmFlux3KleinRunner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.engine.release_ephemeral_buffers();
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Flux3Klein`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]

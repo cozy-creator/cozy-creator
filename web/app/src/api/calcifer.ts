@@ -1608,6 +1608,10 @@ disk_needs_bytes: number,
  */
 runs: Array<LiveRun>, models: Array<Model>, models_bytes: number, environments: Array<Environment>, warm: Array<WarmItem>,
 /**
+ * Opportunistically warm idle executors currently holding checkpoints in GPU VRAM or host RAM.
+ */
+resident?: Array<Resident>,
+/**
  * `shared` or `dedicated` (`machine.mode`); empty from an older machine.
  */
 mode?: string,
@@ -2915,6 +2919,19 @@ steps?: Steps | null,
  * The span's time no measurement covers.
  */
 unaccounted?: boolean, };
+
+/**
+ * An idle executor's loaded models (`StatusFrame::resident`).
+ */
+export type Resident = {
+/**
+ * Their headers, `sha256:<hex>`.
+ */
+checkpoints: Array<string>, gpus: Array<number>,
+/**
+ * `host` or `gpu`.
+ */
+level: string, };
 
 /**
  * A run sent again, its machine lost under it or its GPU failed (cl-1132, cl-935): "attempt 2 of 3: stand-r shut down".

@@ -331,6 +331,24 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
                 };
                 record = record.field(&format!("warm {}/{}", item.source, item.entrypoint), held);
             }
+            // Opportunistically warm idle executors currently holding models in VRAM/RAM.
+            for item in &status.resident {
+                let gpus = item.gpus.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+                let label = if gpus.is_empty() {
+                    "resident".to_owned()
+                } else {
+                    format!("resident gpu {gpus}")
+                };
+                let shown: Vec<String> = item
+                    .checkpoints
+                    .iter()
+                    .map(|ck| {
+                        let s = ck.strip_prefix("sha256:").unwrap_or(ck.as_str());
+                        s.get(..12).unwrap_or(s).to_owned()
+                    })
+                    .collect();
+                record = record.field(&label, format!("{} ({})", shown.join(", "), item.level));
+            }
             // Each predicted request, as far as the machine is ready for it (cl-1123).
             for item in &status.ahead {
                 let ready = match &item.readiness {
@@ -898,5 +916,36 @@ mod tests {
         assert!(rendered.contains("executor"), "rendered missing executor:\n{rendered}");
         assert!(rendered.contains("strassen"), "rendered missing strassen:\n{rendered}");
         assert!(rendered.contains("rc/0.29.0 current: matches open RC"), "rc line dropped on Strassen pod:\n{rendered}");
+    }
+
+    #[test]
+    fn machine_show_renders_opportunistically_warm_resident_executors() {
+        let ctx = test_ctx();
+        let status = MachineStatus {
+            resident: vec![api::machine::Resident {
+                checkpoints: vec!["sha256:abcdef0123456789abcdef0123456789".into()],
+                gpus: vec![0],
+                level: "gpu".into(),
+            }],
+            ..Default::default()
+        };
+        let m = Machine {
+            name: "pod-warm".into(),
+            kind: MachineKind::Rental,
+            state: MachineState::Ready,
+            status: Some(status),
+            ..serde_json::from_value(serde_json::json!({
+                "name": "pod-warm",
+                "kind": "rental",
+                "state": "ready",
+                "hub": "https://tensorhub.com"
+            }))
+            .unwrap()
+        };
+        let rendered = record(&ctx, &m, None).lines().join("\n");
+        assert!(
+            rendered.contains("resident gpu 0") && rendered.contains("abcdef012345 (gpu)"),
+            "expected resident GPU entry in rendered machine show:\n{rendered}"
+        );
     }
 }
