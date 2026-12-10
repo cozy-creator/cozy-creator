@@ -1750,3 +1750,26 @@ fn warm_step_graph_cache_hit_and_geometry_change_invalidation() {
     assert_eq!(pipe.graph_cache_hits(), 2);
     assert_eq!(pipe.graph_cache_misses(), 5);
 }
+
+#[test]
+fn krea2_swiglu_split_prologue_matches_unfused_exact() {
+    let engine = tiny_cpu_engine();
+    let tf = build_tiny_model(&engine, 909);
+    let cfg = tf.config.clone();
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+
+    let x_vals: Vec<f32> = (0..4 * cfg.dim)
+        .map(|i| ((i as f32) * 0.19).sin() * 0.5)
+        .collect();
+    let x = ctx.from_host_f32_as_bf16(&x_vals, [1, 4, cfg.dim]).unwrap();
+
+    let ff = &tf.blocks.get(0).unwrap().ff;
+    let fused = ff.forward(&ctx, &x).unwrap().to_host_f32(&ctx).unwrap();
+
+    let gate = ff.gate.forward(&ctx, &x).unwrap();
+    let up = ff.up.forward(&ctx, &x).unwrap();
+    let act = strassen::v1::nn::swiglu_split(&ctx, &gate, &up).unwrap();
+    let unfused = ff.down.forward(&ctx, &act).unwrap().to_host_f32(&ctx).unwrap();
+
+    assert_eq!(fused, unfused);
+}

@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use strassen::kernels::QuantLane;
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn::{
-    AdalnTable, AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode,
-    add_in_place, contiguous, copy_into, gelu_tanh, scale_in_place, to_dtype, to_layout,
+    AdalnTable, AttnSpec, Attention, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
+    UlyssesMode, add_in_place, contiguous, copy_into, scale_in_place, to_dtype, to_layout,
 };
 use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::v1::weights::{
@@ -859,9 +859,19 @@ impl Ltx25ConnectorAttn {
                 Some(g) => Some(g.forward(s, x)?),
                 None => None,
             };
-            let mut q = self.to_q.forward(s, x)?.view([batch, seq_len, h, hd])?;
-            let mut k = self.to_k.forward(s, x)?.view([batch, seq_len, h, hd])?;
-            let v = self.to_v.forward(s, x)?.view([batch, seq_len, h, hd])?;
+            let prep = Linear::prepare_int8_input(s, x, &[&self.to_q, &self.to_k, &self.to_v])?;
+            let mut q = self
+                .to_q
+                .forward_prepared(s, &prep)?
+                .view([batch, seq_len, h, hd])?;
+            let mut k = self
+                .to_k
+                .forward_prepared(s, &prep)?
+                .view([batch, seq_len, h, hd])?;
+            let v = self
+                .to_v
+                .forward_prepared(s, &prep)?
+                .view([batch, seq_len, h, hd])?;
 
             rope.apply_qk_in_place(s, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
 
@@ -929,11 +939,13 @@ impl Ltx25ConnectorBlock {
             let attn_out = self.attn1.forward(s, &norm_h, rope, layer_idx)?;
             add_in_place(s, hidden_states, &attn_out)
         })?;
-        // 2. Pre-norm GELU-tanh FFN + residual
+        // 2. Pre-norm GELU-tanh FFN + residual (fused GeluTanh prologue on ff_out)
         ctx.scope(|s| {
             let norm_h = norm.forward(s, hidden_states)?;
-            let h = gelu_tanh(s, &self.ff_in.forward(s, &norm_h)?)?;
-            let ff_out = self.ff_out.forward(s, &h)?;
+            let h_pre = self.ff_in.forward(s, &norm_h)?;
+            let ff_out = self
+                .ff_out
+                .forward_with_prologue(s, &h_pre, LinearPrologue::GeluTanh)?;
             add_in_place(s, hidden_states, &ff_out)
         })
     }

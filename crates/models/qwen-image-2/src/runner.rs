@@ -2385,4 +2385,36 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (8, 8));
         assert!(kept.is_some());
     }
+
+    #[test]
+    fn qwen2_mlp_swiglu_split_prologue_matches_unfused_exact() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let cfg = mini_qwen2_config();
+        let pipe = QwenImage2Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 77, false)
+            .unwrap()
+            .with_scratch_bytes(4 * 1024 * 1024);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+
+        let d = cfg.hidden_dim() as usize;
+        let x_bytes = deterministic_bf16_vec(88, 6 * d, 0.5);
+        let x = ctx.from_host_bf16(&x_bytes, [6, d]).unwrap();
+
+        let blk = pipe.weights.blocks.get(0).unwrap();
+        let prep = Linear::prepare_int8_input(&ctx, &x, &[&blk.gate_layer, &blk.mlp_proj]).unwrap();
+        let gate_p = blk.gate_layer.forward_prepared(&ctx, &prep).unwrap();
+        let up_p = blk.mlp_proj.forward_prepared(&ctx, &prep).unwrap();
+        let fused = blk
+            .mlp_out
+            .forward_swiglu_split(&ctx, &gate_p, &up_p)
+            .unwrap()
+            .to_host_f32(&ctx)
+            .unwrap();
+
+        let gate = blk.gate_layer.forward(&ctx, &x).unwrap();
+        let up = blk.mlp_proj.forward(&ctx, &x).unwrap();
+        let act = strassen::nn::swiglu_split(&ctx, &gate, &up).unwrap();
+        let unfused = blk.mlp_out.forward(&ctx, &act).unwrap().to_host_f32(&ctx).unwrap();
+
+        assert_eq!(fused, unfused);
+    }
 }

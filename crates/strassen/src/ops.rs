@@ -136,7 +136,7 @@ pub enum LinearBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SdpaBackend {
-    /// Runtime-loaded cuDNN 9 Composite Flash SDPA (`sm_90` WGMMA FA3, `sm_100` UMMA, `head_dim=64`).
+    /// Runtime-loaded cuDNN 9 Composite Flash SDPA (`sm_90` WGMMA FA3, `sm_100`/`sm_103` `tcgen05` UMMA, `head_dim=64`).
     Cudnn9Flash,
     /// Strassen PTX `mma.sync` FlashAttention-2 (`head_dim=128`, Ampere/Ada/SM120).
     StrassenFlashMma,
@@ -168,15 +168,13 @@ pub fn select_linear_backend(
     has_cozy_int8: bool,
 ) -> LinearBackend {
     match lane {
-        QuantLane::Int8ConvRot if has_cozy_int8 => LinearBackend::CozyInt8ConvRot,
-        QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise
-            if matches!(arch, SmArch::Sm89 | SmArch::Sm90 | SmArch::Sm100 | SmArch::Sm120) =>
-        {
+        QuantLane::Int8ConvRot if has_cozy_int8 && !matches!(arch, SmArch::Sm103) => {
+            LinearBackend::CozyInt8ConvRot
+        }
+        QuantLane::Fp8Rowwise if select_fp8_gemm_family(arch, true).is_some() => {
             LinearBackend::Fp8Rowwise
         }
-        QuantLane::SvdqNvfp4 if matches!(arch, SmArch::Sm100 | SmArch::Sm120) => {
-            LinearBackend::SvdqNvfp4
-        }
+        QuantLane::SvdqNvfp4 if arch.supports_blackwell_fp4() => LinearBackend::SvdqNvfp4,
         QuantLane::Nvfp4 if arch.supports_blackwell_fp4() => LinearBackend::Nvfp4,
         QuantLane::W4A8ConvRot if has_cozy_int8 && !matches!(arch, SmArch::Sm103) => {
             LinearBackend::W4A8ConvRot
@@ -188,26 +186,12 @@ pub fn select_linear_backend(
 /// Recommend the default automatic weight quantization lane for `arch` when a model runner is
 /// configured with `--lane auto`.
 ///
-/// Enables native `int8.convrot` across all hardware INT8 Tensor Core architectures
-/// (`sm_80`/`sm_86`/`sm_89`/`sm_90` WGMMA/`sm_100` `tcgen05`/`sm_120`/`sm_121`) whenever the
-/// loaded sidecar exports Cozy INT8 kernels, keeping `sm_103` (B300, no hardware INT8 Tensor
-/// Cores) and non-INT8 sidecars safely on `Bf16`.
+/// Unified with [`SmArch::preferred_auto_lane`]:
+/// - `sm_103` (B300, no hardware INT8 Tensor Cores): `Fp8Rowwise` (`tcgen05` FP8).
+/// - `sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120`/`sm_121`: `Int8ConvRot` whenever the
+///   loaded sidecar exports Cozy INT8 kernels, otherwise dense `Bf16`.
 pub fn recommended_auto_lane(arch: SmArch, has_cozy_int8: bool) -> QuantLane {
-    match arch {
-        SmArch::Sm80
-        | SmArch::Sm86
-        | SmArch::Sm89
-        | SmArch::Sm90
-        | SmArch::Sm100
-        | SmArch::Sm120
-        | SmArch::Sm121
-            if has_cozy_int8 =>
-        {
-            QuantLane::Int8ConvRot
-        }
-        // B300 (sm_103) lacks hardware INT8 Tensor Cores; also fall back to BF16 if sidecar lacks INT8.
-        _ => QuantLane::Bf16,
-    }
+    arch.preferred_auto_lane(has_cozy_int8)
 }
 
 /// Choose the optimal BF16 SDPA backend for `(arch, head_dim, has_cudnn_sdpa)`.
@@ -217,7 +201,7 @@ pub fn select_sdpa_backend(
     has_cudnn_sdpa: bool,
 ) -> SdpaBackend {
     if has_cudnn_sdpa
-        && (matches!(arch, SmArch::Sm90 | SmArch::Sm100) || (head_dim == 64 && arch != SmArch::Sm86))
+        && (arch.prefers_cudnn_sdpa() || (head_dim == 64 && arch != SmArch::Sm86))
     {
         return SdpaBackend::Cudnn9Flash;
     }
@@ -378,9 +362,7 @@ pub fn select_quant_linear_backend(
         {
             LinearBackend::CozyInt8ConvRot
         }
-        QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise
-            if select_fp8_gemm_family(arch, caps.has_fp8_gemm).is_some() =>
-        {
+        QuantLane::Fp8Rowwise if select_fp8_gemm_family(arch, caps.has_fp8_gemm).is_some() => {
             LinearBackend::Fp8Rowwise
         }
         QuantLane::SvdqNvfp4 if arch.supports_blackwell_fp4() && caps.has_svdq => {
@@ -443,17 +425,21 @@ pub fn recommended_quant_lane(arch: SmArch, caps: QuantKernelCapabilities) -> Qu
 
 /// Select the preferred `conv/conv8.cu` tile config for `(arch, has_conv8)`.
 ///
-/// - Config `2` (`128x128x128`, 4-stage, 132 KiB smem) on datacenter `sm_80`/`sm_90`/`sm_100`.
-/// - Config `0` (`128x128x128`, 3-stage, 99 KiB smem) on `sm_86`/`sm_89`/`sm_120`/`sm_121`.
-/// - `None` on `sm_103` (B300 lacks INT8 MMA) or when `has_conv8 == false`.
+/// Matches `cozy-runtime`'s `_conv8.py`:
+/// - Disabled (`None`) on datacenter Hopper/Blackwell (`sm_90`/`sm_100`/`sm_103`) where cuDNN
+///   BF16 Tensor Cores beat INT8 `mma.sync` 3D conv by 1.5–1.7× (450 vs 747 TFLOPS on H100 SXM)
+///   and `sm_103` lacks INT8 MMA.
+/// - Enabled on Ampere/Ada/consumer Blackwell where INT8 3D conv beats cuDNN BF16 by 2.5–2.7×:
+///   config `2` (`128x128x128`, 4-stage, 132 KiB smem) on `sm_80` and config `0` (`128x128x128`,
+///   3-stage, 99 KiB smem) on `sm_86`/`sm_89`/`sm_120`/`sm_121`.
 pub fn select_conv8_config(arch: SmArch, has_conv8: bool) -> Option<i32> {
-    if !has_conv8 || matches!(arch, SmArch::Sm103) {
+    if !has_conv8 {
         return None;
     }
     match arch {
-        SmArch::Sm80 | SmArch::Sm90 | SmArch::Sm100 => Some(2),
+        SmArch::Sm80 => Some(2),
         SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 | SmArch::Sm121 => Some(0),
-        SmArch::Sm103 => None,
+        SmArch::Sm90 | SmArch::Sm100 | SmArch::Sm103 => None,
     }
 }
 
@@ -2066,7 +2052,7 @@ pub mod gpu {
         Ok(backend)
     }
 
-    /// Execute Blackwell consumer/prosumer (`sm_120a`/`sm_121a`) NVFP4 SVDQuant linear projection:
+    /// Execute Blackwell (`sm_100`/`sm_103`/`sm_120`/`sm_121`) NVFP4 SVDQuant linear projection:
     /// `strassen_svdq_quantize` + `strassen_svdq_gemm`.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_svdq(
@@ -2091,7 +2077,7 @@ pub mod gpu {
     ) -> Result<()> {
         if !arch.supports_blackwell_fp4() || !ops.has_svdq() {
             return Err(Error::Unsupported(format!(
-                "linear_svdq requires Blackwell sm120/sm121 and sidecar strassen_svdq_* (arch={arch:?}, has_svdq={})",
+                "linear_svdq requires Blackwell sm100/sm103/sm120/sm121 and sidecar strassen_svdq_* (arch={arch:?}, has_svdq={})",
                 ops.has_svdq()
             )));
         }
@@ -2321,7 +2307,7 @@ pub mod gpu {
     }
 
     /// Execute plain block-scaled NVFP4 linear projection (`nvfp4`, block size 16):
-    /// dispatches `strassen_nvfp4_gemm` on Blackwell `sm_120`/`sm_121` when exported by the sidecar,
+    /// dispatches `strassen_nvfp4_gemm` on Blackwell `sm_100`/`sm_103`/`sm_120`/`sm_121` when exported by the sidecar,
     /// or returns an explicit `Error::Unsupported` naming the SM arch and missing symbol.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_nvfp4(
@@ -2337,7 +2323,7 @@ pub mod gpu {
     ) -> Result<()> {
         if !arch.supports_blackwell_fp4() || !ops.has_nvfp4() {
             return Err(Error::Unsupported(format!(
-                "linear_nvfp4 requires Blackwell sm120/sm121 and sidecar strassen_nvfp4_gemm (arch={arch:?}, has_nvfp4={})",
+                "linear_nvfp4 requires Blackwell sm100/sm103/sm120/sm121 and sidecar strassen_nvfp4_gemm (arch={arch:?}, has_nvfp4={})",
                 ops.has_nvfp4()
             )));
         }
@@ -2818,13 +2804,21 @@ mod tests {
                 "expected Bf16 fallback on {arch:?} when has_cozy_int8=false"
             );
         }
-        // B300 (sm_103) lacks hardware INT8 Tensor Cores and must stay on dense BF16.
-        assert_eq!(recommended_auto_lane(SmArch::Sm103, true), QuantLane::Bf16);
-        assert_eq!(recommended_auto_lane(SmArch::Sm103, false), QuantLane::Bf16);
+        // B300 (sm_103) lacks hardware INT8 Tensor Cores and selects tcgen05 Fp8Rowwise.
+        assert_eq!(recommended_auto_lane(SmArch::Sm103, true), QuantLane::Fp8Rowwise);
+        assert_eq!(recommended_auto_lane(SmArch::Sm103, false), QuantLane::Fp8Rowwise);
 
         assert_eq!(
             select_linear_backend(SmArch::Sm120, QuantLane::Int8ConvRot, true),
             LinearBackend::CozyInt8ConvRot
+        );
+        assert_eq!(
+            select_linear_backend(SmArch::Sm103, QuantLane::Int8ConvRot, true),
+            LinearBackend::CublasLtBf16
+        );
+        assert_eq!(
+            select_linear_backend(SmArch::Sm103, QuantLane::Fp8Rowwise, true),
+            LinearBackend::Fp8Rowwise
         );
         assert_eq!(
             select_linear_backend(SmArch::Sm120, QuantLane::SvdqNvfp4, true),
@@ -2838,7 +2832,7 @@ mod tests {
 
     #[test]
     fn sm_aware_sdpa_and_conv2d_dispatch_rules() {
-        // Hopper / B200 prefer cuDNN 9 Flash SDPA when available.
+        // Hopper / B200 / B300 prefer cuDNN 9 Flash SDPA when available.
         assert_eq!(
             select_sdpa_backend(SmArch::Sm90, 128, true),
             SdpaBackend::Cudnn9Flash
@@ -2846,6 +2840,14 @@ mod tests {
         assert_eq!(
             select_sdpa_backend(SmArch::Sm100, 128, true),
             SdpaBackend::Cudnn9Flash
+        );
+        assert_eq!(
+            select_sdpa_backend(SmArch::Sm103, 128, true),
+            SdpaBackend::Cudnn9Flash
+        );
+        assert_eq!(
+            select_sdpa_backend(SmArch::Sm103, 128, false),
+            SdpaBackend::StrassenFlashMma
         );
         // SM89 / SM120 use Strassen PTX MMA FA2 for head_dim=128 and cuDNN 9 for SDXL head_dim=64.
         assert_eq!(
@@ -3048,10 +3050,10 @@ mod tests {
             );
         }
 
-        // 5. Conv8 3D config selection (excludes sm_103).
+        // 5. Conv8 3D config selection (disabled on datacenter Hopper/Blackwell sm90/100/103).
         assert_eq!(select_conv8_config(SmArch::Sm80, true), Some(2));
-        assert_eq!(select_conv8_config(SmArch::Sm90, true), Some(2));
-        assert_eq!(select_conv8_config(SmArch::Sm100, true), Some(2));
+        assert_eq!(select_conv8_config(SmArch::Sm90, true), None);
+        assert_eq!(select_conv8_config(SmArch::Sm100, true), None);
         assert_eq!(select_conv8_config(SmArch::Sm86, true), Some(0));
         assert_eq!(select_conv8_config(SmArch::Sm89, true), Some(0));
         assert_eq!(select_conv8_config(SmArch::Sm120, true), Some(0));
@@ -3827,21 +3829,21 @@ mod tests {
             LinearBackend::CublasLtBf16
         );
 
-        // Plain NVFP4 supported on Blackwell sm120/sm121 only when sidecar exports it.
-        assert_eq!(
-            select_quant_linear_backend(SmArch::Sm120, QuantLane::Nvfp4, caps),
-            LinearBackend::Nvfp4
-        );
-        assert_eq!(
-            select_quant_linear_backend(SmArch::Sm121, QuantLane::Nvfp4, caps),
-            LinearBackend::Nvfp4
-        );
+        // Plain NVFP4 supported on Blackwell sm100/sm103/sm120/sm121 when sidecar exports it.
+        for sm in [SmArch::Sm100, SmArch::Sm103, SmArch::Sm120, SmArch::Sm121] {
+            assert_eq!(
+                select_quant_linear_backend(sm, QuantLane::Nvfp4, caps),
+                LinearBackend::Nvfp4,
+                "expected Nvfp4 on {sm:?}"
+            );
+            assert_eq!(
+                select_quant_linear_backend(sm, QuantLane::Nvfp4, empty),
+                LinearBackend::CublasLtBf16,
+                "expected Bf16 fallback without has_nvfp4 on {sm:?}"
+            );
+        }
         assert_eq!(
             select_quant_linear_backend(SmArch::Sm89, QuantLane::Nvfp4, caps),
-            LinearBackend::CublasLtBf16
-        );
-        assert_eq!(
-            select_quant_linear_backend(SmArch::Sm120, QuantLane::Nvfp4, empty),
             LinearBackend::CublasLtBf16
         );
 
@@ -3992,5 +3994,144 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parity_cat_a_per_sm_dispatch_matrix_all_arches() {
+        const ALL_SMS: [SmArch; 8] = [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm90,
+            SmArch::Sm100,
+            SmArch::Sm103,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ];
+        let all_caps = QuantKernelCapabilities {
+            has_int8_convrot: true,
+            has_int8_tma_gemm: true,
+            has_int8_gemv: true,
+            has_fp8_gemm: true,
+            has_svdq: true,
+            has_w4a8: true,
+            has_nvfp4: true,
+            has_conv8: true,
+            has_rotate_prologue: true,
+            has_rms_rope: true,
+        };
+
+        for sm in ALL_SMS {
+            // 1. SDPA backend (head_dim=128 with cuDNN 9): Hopper/B200/B300 -> cuDNN 9, others -> FA2.
+            let expected_sdpa = if matches!(sm, SmArch::Sm90 | SmArch::Sm100 | SmArch::Sm103) {
+                SdpaBackend::Cudnn9Flash
+            } else {
+                SdpaBackend::StrassenFlashMma
+            };
+            assert_eq!(
+                select_sdpa_backend(sm, 128, true),
+                expected_sdpa,
+                "select_sdpa_backend({sm:?}, 128, true)"
+            );
+            assert_eq!(
+                select_sdpa_backend(sm, 128, false),
+                SdpaBackend::StrassenFlashMma,
+                "select_sdpa_backend({sm:?}, 128, false)"
+            );
+
+            // 2. Conv8 3D config: disabled on datacenter Hopper/Blackwell (sm90/100/103), enabled on consumer/Ampere.
+            let expected_conv8 = match sm {
+                SmArch::Sm80 => Some(2),
+                SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 | SmArch::Sm121 => Some(0),
+                SmArch::Sm90 | SmArch::Sm100 | SmArch::Sm103 => None,
+            };
+            assert_eq!(
+                select_conv8_config(sm, true),
+                expected_conv8,
+                "select_conv8_config({sm:?}, true)"
+            );
+            assert_eq!(
+                select_conv8_config(sm, false),
+                None,
+                "select_conv8_config({sm:?}, false)"
+            );
+
+            // 3. Auto-lane consistency between `ops::recommended_auto_lane` and `SmArch::preferred_auto_lane`.
+            assert_eq!(
+                recommended_auto_lane(sm, true),
+                sm.preferred_auto_lane(true),
+                "auto lane parity (has_int8=true) on {sm:?}"
+            );
+            assert_eq!(
+                recommended_auto_lane(sm, false),
+                sm.preferred_auto_lane(false),
+                "auto lane parity (has_int8=false) on {sm:?}"
+            );
+            if sm == SmArch::Sm103 {
+                assert_eq!(recommended_auto_lane(sm, true), QuantLane::Fp8Rowwise);
+                assert_eq!(recommended_auto_lane(sm, false), QuantLane::Fp8Rowwise);
+            } else {
+                assert_eq!(recommended_auto_lane(sm, true), QuantLane::Int8ConvRot);
+                assert_eq!(recommended_auto_lane(sm, false), QuantLane::Bf16);
+            }
+
+            // 4. Blackwell FP4 capability includes Sm100 | Sm103 | Sm120 | Sm121.
+            let expected_fp4 = matches!(
+                sm,
+                SmArch::Sm100 | SmArch::Sm103 | SmArch::Sm120 | SmArch::Sm121
+            );
+            assert_eq!(
+                select_linear_backend(sm, QuantLane::Nvfp4, true),
+                if expected_fp4 {
+                    LinearBackend::Nvfp4
+                } else {
+                    LinearBackend::CublasLtBf16
+                },
+                "select_linear_backend({sm:?}, Nvfp4)"
+            );
+            assert_eq!(
+                select_quant_linear_backend(sm, QuantLane::Nvfp4, all_caps),
+                if expected_fp4 {
+                    LinearBackend::Nvfp4
+                } else {
+                    LinearBackend::CublasLtBf16
+                },
+                "select_quant_linear_backend({sm:?}, Nvfp4)"
+            );
+
+            // 5. Full parity between `select_linear_backend` and `select_quant_linear_backend`
+            //    across all QuantLanes (never conflating Fp8Tensorwise with Fp8Rowwise).
+            for lane in [
+                QuantLane::Bf16,
+                QuantLane::Fp16,
+                QuantLane::Int8ConvRot,
+                QuantLane::Fp8Rowwise,
+                QuantLane::Fp8Tensorwise,
+                QuantLane::SvdqNvfp4,
+                QuantLane::Nvfp4,
+                QuantLane::W4A8ConvRot,
+            ] {
+                assert_eq!(
+                    select_linear_backend(sm, lane, true),
+                    select_quant_linear_backend(sm, lane, all_caps),
+                    "select_linear_backend vs select_quant_linear_backend mismatch on ({sm:?}, {lane:?})"
+                );
+            }
+            assert_eq!(
+                select_linear_backend(sm, QuantLane::Fp8Tensorwise, true),
+                LinearBackend::CublasLtBf16,
+                "Fp8Tensorwise must not conflate with Fp8Rowwise on {sm:?}"
+            );
+            let expected_fp8_rowwise = if select_fp8_gemm_family(sm, true).is_some() {
+                LinearBackend::Fp8Rowwise
+            } else {
+                LinearBackend::CublasLtBf16
+            };
+            assert_eq!(
+                select_linear_backend(sm, QuantLane::Fp8Rowwise, true),
+                expected_fp8_rowwise,
+                "select_linear_backend({sm:?}, Fp8Rowwise)"
+            );
+        }
     }
 }

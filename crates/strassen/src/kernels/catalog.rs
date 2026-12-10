@@ -104,8 +104,15 @@ impl SmArch {
         matches!(self, Self::Sm100 | Self::Sm103)
     }
 
+    pub fn supports_fp8(self) -> bool {
+        matches!(
+            self,
+            Self::Sm89 | Self::Sm90 | Self::Sm100 | Self::Sm103 | Self::Sm120 | Self::Sm121
+        )
+    }
+
     pub fn supports_blackwell_fp4(self) -> bool {
-        matches!(self, Self::Sm120 | Self::Sm121)
+        matches!(self, Self::Sm100 | Self::Sm103 | Self::Sm120 | Self::Sm121)
     }
 
     /// Whether `--attn-backend auto` should prefer runtime-loaded cuDNN 9 Flash SDPA
@@ -127,13 +134,25 @@ impl SmArch {
     }
 
     /// Preferred default quantization lane for `--lane auto` on this GPU architecture.
+    ///
+    /// - `sm_103` (B300) lacks hardware INT8 Tensor Cores and uses `tcgen05` FP8 rowwise.
+    /// - `sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120`/`sm_121` use `int8.convrot` when
+    ///   INT8 kernels are available, otherwise dense `bf16`.
     pub fn preferred_auto_lane(self, int8_available: bool) -> QuantLane {
-        if self.supports_tcgen05() {
-            QuantLane::Bf16
-        } else if int8_available {
-            QuantLane::Int8ConvRot
-        } else {
-            QuantLane::Bf16
+        match self {
+            Self::Sm103 => QuantLane::Fp8Rowwise,
+            Self::Sm80
+            | Self::Sm86
+            | Self::Sm89
+            | Self::Sm90
+            | Self::Sm100
+            | Self::Sm120
+            | Self::Sm121
+                if int8_available =>
+            {
+                QuantLane::Int8ConvRot
+            }
+            _ => QuantLane::Bf16,
         }
     }
 
@@ -739,13 +758,13 @@ impl KernelRegistry {
         arch: SmArch,
         lane: QuantLane,
     ) -> Result<&'static KernelDescriptor> {
-        let preferred_ids: &[&str] = if arch.supports_blackwell_fp4() {
+        let preferred_ids: &[&str] = if arch.supports_tcgen05() {
+            // Datacenter Blackwell B200/B300: cuDNN 9 tcgen05 UMMA SDPA (~1,450–1,505 TF).
+            &["attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
+        } else if arch.supports_blackwell_fp4() {
             &["attn.sage3_fp4", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
         } else if arch.supports_wgmma() {
             &["attn.fa3_hopper", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
-        } else if arch.supports_tcgen05() {
-            // Datacenter Blackwell B200/B300: cuDNN 9 tcgen05 UMMA SDPA (~1,450–1,505 TF).
-            &["attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
         } else if matches!(
             lane,
             QuantLane::Bf16 | QuantLane::Fp16 | QuantLane::Fp8Tensorwise
@@ -914,11 +933,13 @@ mod tests {
     fn sm100_b200_vs_sm120_rtx5090_lane_and_attention_preferences() {
         let reg = KernelRegistry::native_inventory();
 
-        // B200 / B300 (tcgen05 UMMA): prefer dense BF16 cuBLASLt over legacy SM80 int8.convrot,
-        // and prefer cuDNN 9 tcgen05 UMMA SDPA.
+        // B200 / B300 (tcgen05 UMMA): avoid legacy SM80 int8.convrot and prefer cuDNN 9 tcgen05
+        // UMMA SDPA. Auto-lane selects Fp8Rowwise on B300 (no hardware INT8 Tensor Cores) and
+        // Int8ConvRot on B200 (tcgen05 TMA INT8) when INT8 kernels are available.
         for arch in [SmArch::Sm100, SmArch::Sm103] {
             assert!(!arch.prefers_sm80_int8_convrot());
-            assert_eq!(arch.preferred_auto_lane(true), QuantLane::Bf16);
+            assert!(arch.supports_blackwell_fp4());
+            assert!(arch.supports_fp8());
             assert!(arch.prefers_cudnn_sdpa());
             assert_eq!(
                 reg.select_linear(arch, QuantLane::Int8ConvRot).unwrap().id,
@@ -933,6 +954,10 @@ mod tests {
                 "attn.fa2_cudnn_sdpa"
             );
         }
+        assert_eq!(SmArch::Sm100.preferred_auto_lane(true), QuantLane::Int8ConvRot);
+        assert_eq!(SmArch::Sm100.preferred_auto_lane(false), QuantLane::Bf16);
+        assert_eq!(SmArch::Sm103.preferred_auto_lane(true), QuantLane::Fp8Rowwise);
+        assert_eq!(SmArch::Sm103.preferred_auto_lane(false), QuantLane::Fp8Rowwise);
 
         // RTX 4090 (sm_89) & RTX 5090 (sm_120): prefer int8.convrot / NVFP4, and keep portable
         // PTX MMA FA2 (non-cuDNN) in auto mode.
@@ -1121,6 +1146,83 @@ mod tests {
                 PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm89.so"),
                 PathBuf::from("crates/strassen/kernels/libstrassen_kernels_sm89.so"),
             ]
+        );
+    }
+
+    #[test]
+    fn all_sm_arches_capabilities_and_auto_lane_matrix() {
+        let reg = KernelRegistry::native_inventory();
+
+        for arch in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm90,
+            SmArch::Sm100,
+            SmArch::Sm103,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ] {
+            let expected_fp8 = !matches!(arch, SmArch::Sm80 | SmArch::Sm86);
+            let expected_fp4 = matches!(
+                arch,
+                SmArch::Sm100 | SmArch::Sm103 | SmArch::Sm120 | SmArch::Sm121
+            );
+            let expected_cudnn_sdpa = matches!(arch, SmArch::Sm90 | SmArch::Sm100 | SmArch::Sm103);
+            let expected_auto_with_int8 = if arch == SmArch::Sm103 {
+                QuantLane::Fp8Rowwise
+            } else {
+                QuantLane::Int8ConvRot
+            };
+            let expected_auto_no_int8 = if arch == SmArch::Sm103 {
+                QuantLane::Fp8Rowwise
+            } else {
+                QuantLane::Bf16
+            };
+
+            assert_eq!(arch.supports_fp8(), expected_fp8, "supports_fp8({arch:?})");
+            assert_eq!(
+                arch.supports_blackwell_fp4(),
+                expected_fp4,
+                "supports_blackwell_fp4({arch:?})"
+            );
+            assert_eq!(
+                arch.prefers_cudnn_sdpa(),
+                expected_cudnn_sdpa,
+                "prefers_cudnn_sdpa({arch:?})"
+            );
+            assert_eq!(
+                arch.preferred_auto_lane(true),
+                expected_auto_with_int8,
+                "preferred_auto_lane({arch:?}, true)"
+            );
+            assert_eq!(
+                arch.preferred_auto_lane(false),
+                expected_auto_no_int8,
+                "preferred_auto_lane({arch:?}, false)"
+            );
+            assert!(reg.select_linear(arch, QuantLane::Bf16).is_ok());
+            assert!(reg.select_attention(arch, QuantLane::Bf16).is_ok());
+        }
+
+        // Datacenter Blackwell must resolve attention to cuDNN tcgen05 (never Sage3 SM120).
+        assert_eq!(
+            reg.select_attention(SmArch::Sm100, QuantLane::Nvfp4)
+                .unwrap()
+                .id,
+            "attn.attn4_int4"
+        );
+        assert_eq!(
+            reg.select_attention(SmArch::Sm103, QuantLane::Bf16)
+                .unwrap()
+                .id,
+            "attn.fa2_cudnn_sdpa"
+        );
+        assert_eq!(
+            reg.select_attention(SmArch::Sm121, QuantLane::Nvfp4)
+                .unwrap()
+                .id,
+            "attn.sage3_fp4"
         );
     }
 }
