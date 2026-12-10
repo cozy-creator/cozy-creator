@@ -38,8 +38,12 @@ export function NameField({ name, draft, onCancel }: { name: string; draft: stri
 
   const key = (event: KeyboardEvent<HTMLInputElement>) => {
     event.stopPropagation()
-    if (event.key === "Enter") input.current?.blur()
+    if (event.key === "Enter") {
+      event.preventDefault()
+      input.current?.blur()
+    }
     if (event.key === "Escape") {
+      event.preventDefault()
       cancelled.current = true
       onCancel()
     }
@@ -55,6 +59,7 @@ export function NameField({ name, draft, onCancel }: { name: string; draft: stri
       onChange={change}
       onCompositionEnd={(event) => store.draft(name, typingName(event.currentTarget.value))}
       onKeyDown={key}
+      onKeyUp={(event) => event.stopPropagation()}
       onBlur={(event) => {
         // A cover hiding or freezing the canvas (a new project's lock read) takes focus without anyone clicking away: the name waits.
         const field = event.currentTarget
