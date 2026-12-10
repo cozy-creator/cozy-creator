@@ -320,7 +320,6 @@ fn host() -> &'static (String, u64) {
 fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) -> v1::StatusFrame {
     let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, mut ahead } = held;
     let (updates, lifecycle) = (&identity.updates, &identity.lifecycle);
-    let software = updates.software();
     let activity = crate::activity::listed(|id| runs.iter().any(|run| run.id == id) || ahead.iter().any(|own| own.id == id));
     crate::ahead::progress(&mut ahead, &activity);
     v1::StatusFrame {
@@ -369,9 +368,9 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
                 machine_id: machine_id.clone(),
             })
             .collect(),
-        runtime: software.runtime,
-        tensorfs: software.tensorfs,
-        torch: identity.torch.version(),
+        runtime: String::new(),
+        tensorfs: String::new(),
+        torch: String::new(),
         environments,
         warm,
         disk: disk(&identity.store),
@@ -386,8 +385,8 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
             false => platform::gpu::DRIVER_FLOOR.into(),
         },
         gpu_problems: identity.gpu_problems.clone(),
-        toolchain: updates.toolchain(),
-        kernels: updates.kernels(),
+        toolchain: api::machine::Toolchain::default(),
+        kernels: Vec::new(),
         engine_pid: std::process::id(),
         stuck: platform::contain::stuck()
             .into_iter()

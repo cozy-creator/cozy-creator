@@ -18,7 +18,7 @@ import { MachineLogs } from "./MachineLogs"
 import { Queue } from "./Queue"
 import { RenderCheck, Spec, useRenderMachines } from "./RenderHere"
 import { stageName, statusWord, target } from "../runs/words"
-import { brokenWords, called, endsWords, holdWords, kindWords, kernelsWords, named, spentWords } from "./words"
+import { brokenWords, called, endsWords, holdWords, kindWords, named, spentWords } from "./words"
 import "./MachineDrawer.css"
 
 /** Its idle clock renewed (`cozy machine keepalive`), which only a person asks for: a rental ends 15 minutes after its last job. */
@@ -36,24 +36,19 @@ function KeepRunning({ machine }: { machine: Machine }) {
   )
 }
 
-/** To a release, by version: dev builds stay in the CLI. Nothing named moves each to its Hub's target. */
+/** To a release, by version: dev builds stay in the CLI. Nothing named moves it to its Hub's target. */
 function Update({ machine }: { machine: Machine }) {
   const { client } = useConnection()
   const ask = useAsk()
-  const [runtime, setRuntime] = useState("")
-  const [tensorfs, setTensorfs] = useState("")
   const [engine, setEngine] = useState("")
   const [said, setSaid] = useState("")
   const asked = useRef<{ body: string; key: string } | null>(null)
 
   const status = machine.status
-  const isStrassen = status?.executor_backend === "strassen"
 
   const update = (event: FormEvent) => {
     event.preventDefault()
     const body: MachineUpdate = {}
-    if (!isStrassen && runtime.trim()) body.runtime = { version: runtime.trim() }
-    if (!isStrassen && tensorfs.trim()) body.tensorfs = { version: tensorfs.trim() }
     if (engine.trim()) body.engine = { version: engine.trim() }
     const text = JSON.stringify(body)
     if (asked.current?.body !== text) asked.current = { body: text, key: `update-${crypto.randomUUID()}` }
@@ -71,31 +66,19 @@ function Update({ machine }: { machine: Machine }) {
     <details className="sect">
       <summary>Update</summary>
       <form className="stack" onSubmit={update}>
-        {!isStrassen && (
-          <>
-            <label>
-              Runtime
-              <input className="field" spellCheck={false} placeholder={status?.runtime || "The Hub's recommended version"} value={runtime} onChange={(event) => setRuntime(event.target.value)} />
-            </label>
-            <label>
-              TensorFS
-              <input className="field" spellCheck={false} placeholder={status?.tensorfs || "The Hub's recommended version"} value={tensorfs} onChange={(event) => setTensorfs(event.target.value)} />
-            </label>
-          </>
-        )}
         <label>
           Cozy
           <input className="field" spellCheck={false} placeholder={status?.version || "The Hub's recommended version"} value={engine} onChange={(event) => setEngine(event.target.value)} />
         </label>
         <div className="row end">
           <button type="submit" className="tb" disabled={ask.busy}>
-            {isStrassen ? (engine ? "Update" : "Update to the recommended version") : runtime || tensorfs || engine ? "Update" : "Update to the recommended versions"}
+            {engine ? "Update" : "Update to the recommended version"}
           </button>
         </div>
       </form>
       {machine.kind === "local" && engine.trim() && <p className="muted">Cozy switches to that version the next time you use it from a terminal.</p>}
       {said && <p className="muted">{said}</p>}
-      <Failure error={ask.error} lead="Couldn't update this machine" />
+      <Failure error={ask.error} lead={`Couldn't update ${called(machine)}`} />
     </details>
   )
 }
@@ -106,7 +89,6 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
   const ended = machine.state === "ended"
   const status = machine.status
   const rental = machine.rental
-  const isStrassen = status?.executor_backend === "strassen"
   return (
     <div className="sect machine-details">
       <KV
@@ -115,10 +97,7 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
         ["Running for", rental ? span((now - rental.rented_at_ms) / 1000) : status && span((now - status.started_at_ms) / 1000)],
         ["Cozy", status && `${status.version}${status.dev ? " (dev)" : ""}`],
         ["Executor", status?.executor_backend],
-        ["Runtime", !isStrassen ? status?.runtime : undefined],
-        ["TensorFS", !isStrassen ? status?.tensorfs : undefined],
         ["RC", machine.rc && `${machine.rc.rc} ${machine.rc.state}: ${machine.rc.detail}`],
-        ["PyTorch", !isStrassen ? status?.torch : undefined],
         ["Update", status?.update],
         ["Disk", !status?.disk_total_bytes && rental?.disk_gb ? `${rental.disk_gb}GB` : ""],
         ["Address", machine.address],
@@ -233,7 +212,6 @@ export function MachineDrawer() {
         <KeepRunning machine={machine} />
         <End machine={machine} />
       </div>
-      {machine.status && kernelsWords(machine.status) && !ended && <p className="warn slow">{kernelsWords(machine.status)}</p>}
       {machine.status?.stuck?.map((stuck) => (
         <p className="warn" key={stuck.pid}>
           Process {stuck.pid} ({stuck.command}) was stopped but is stuck in the kernel{stuck.wchan ? ` (${stuck.wchan})` : ""}. What it's using stays in use until it exits.

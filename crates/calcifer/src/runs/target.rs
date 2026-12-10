@@ -30,11 +30,8 @@ pub(crate) enum Resolved {
         /// The release the target named, if it named one.
         release: Option<String>,
         from: ReleaseFrom,
-        /// What the run moved to and from, in a line: off a yanked release (a warning), onto one newer than its machine's, or
-        /// an older one than the newest its machine's Runtime doesn't run (said).
+        /// What the run moved to and from, in a line: off a yanked release (a warning), or onto one newer than its machine's.
         moved: Option<Note>,
-        /// Its machine's Runtime moves first, to one that runs it (cl-952): started by whatever sends the run.
-        upgrade: Option<crate::floor::Upgrade>,
         /// cozy updates itself first, to a release whose line runs it (cl-978): started by whatever sends the run.
         cozy: Option<crate::cozy::Wanted>,
     },
@@ -237,11 +234,11 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
     };
     let holds = |package: &str| held.as_ref().is_some_and(|held| !held.releases(package).is_empty());
     if let Some(owned) = owned.as_ref().filter(|owned| release.is_none() && holds(owned) && !holds(&package)) {
-        let Found { card, from, moved, upgrade, cozy } = release_of(api, hub, owned, None, held.as_ref()).await?;
-        return Ok(Resolved::Release { package: owned.clone(), function: None, card, release, from, moved, upgrade, cozy });
+        let Found { card, from, moved, cozy } = release_of(api, hub, owned, None, held.as_ref()).await?;
+        return Ok(Resolved::Release { package: owned.clone(), function: None, card, release, from, moved, cozy });
     }
     let root = crate::stages::stage("release card", release_of(api, hub, &package, release.as_deref(), held.as_ref())).await;
-    let (package, function, Found { card, from, moved, upgrade, cozy }) = match (root, owned) {
+    let (package, function, Found { card, from, moved, cozy }) = match (root, owned) {
         (Ok(found), _) => (package, function, found),
         (Err(e), Some(owned)) if matches!(e.kind, Kind::NotFound | Kind::Usage) => {
             match release_of(api, hub, &owned, release.as_deref(), held.as_ref()).await {
@@ -264,7 +261,7 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
     if on.is_some() {
         crate::hub::held::keep_behind(api, hub, &package, &card.release);
     }
-    Ok(Resolved::Release { package, function, card, release, from, moved, upgrade, cozy })
+    Ok(Resolved::Release { package, function, card, release, from, moved, cozy })
 }
 
 /// What the machine a run goes to holds and runs.
@@ -272,13 +269,6 @@ struct Held {
     machine: String,
     environments: Vec<api::machine::Environment>,
     hub: String,
-    /// Its Runtime; empty for a machine still to come.
-    runtime: String,
-    /// The Runtimes it can move to for a release that needs one, and whether it does (cl-952).
-    runtimes: Vec<String>,
-    moves: api::release::Moves,
-    /// The newer cozy whose line runs Runtimes this one's doesn't (cl-978).
-    newer: Option<api::release::Newer>,
 }
 
 impl Held {
@@ -290,22 +280,8 @@ impl Held {
             Some(scope) => api.machines.project_holds(scope).await,
             None => environments,
         };
-        let rc = api.machines.takes_rc(&machine, on);
-        let (runtime, runtimes, moves, newer) = match api.machines.frame(&machine).filter(|frame| !frame.runtime.is_empty()) {
-            Some(frame) => {
-                let (runtimes, moves, newer) = crate::stages::stage("runtimes", api.machines.runtimes(&machine, &frame, rc)).await;
-                (frame.runtime, runtimes, moves, newer)
-            }
-            None => (String::new(), vec![], api::release::Moves::No, None),
-        };
-        Self { machine, environments, hub: canonical(hub), runtime, runtimes, moves, newer }
+        Self { machine, environments, hub: canonical(hub) }
     }
-
-    /// As `choose` reads it.
-    fn machine(&self) -> api::release::Machine<'_> {
-        api::release::Machine { runtime: &self.runtime, runtimes: &self.runtimes, moves: self.moves, newer: self.newer.as_ref() }
-    }
-
 
     /// The releases of `package` from this run's Hub.
     fn releases(&self, package: &str) -> Vec<&str> {
@@ -314,160 +290,51 @@ impl Held {
     }
 }
 
-/// The release a run binds against and runs, why, a line when it moved, and its machine's Runtime move when it needs one.
+/// The release a run binds against and runs, why, and a line when it moved.
 struct Found {
     card: Card,
     from: ReleaseFrom,
     moved: Option<Note>,
-    upgrade: Option<crate::floor::Upgrade>,
     cozy: Option<crate::cozy::Wanted>,
 }
 
-/// Which release a run binds against and runs, once, before binding: the one asked, else the Hub's newest its machine takes
-/// (`unversioned`), which it installs if it holds an older one; on a Runtime that runs it (`api::release::choose`, cl-952). So
-/// inputs bind against what will run and the run is pinned to it. With no machine (`held`), as this computer last read it.
+/// Which release a run binds against and runs, once, before binding: the one asked, else the Hub's
+/// newest (`unversioned`), which it installs if it holds an older one. With no machine (`held`), as
+/// this computer last read it.
 async fn release_of(api: &Arc<Api>, hub: &str, package: &str, release: Option<&str>, held: Option<&Held>) -> Result<Found, Error> {
-    let shown = package.trim_start_matches("_/");
-    let read = std::sync::Mutex::new(HashMap::<String, Card>::new());
-    // A project's run on this computer needs this cozy's Runtime minor (cl-1055), whose every build keeps the call's files in the
-    // project: one more floor, moving the machine as a package's own floor does. A rental keeps its packages' own floors.
-    let project = crate::private_io::current().is_some() && held.is_some_and(|held| held.machine == "local");
-    let requirement = |release: String| {
-        let read = &read;
-        async move {
-            let card = card_of(api, hub, package, &release).await?;
-            let needs = api::release::required(card.requirements().unwrap_or_default(), "cozy-runtime");
-            let needs = if project { Some(api::release::for_project(needs)) } else { needs };
-            read.lock().expect("cards lock").insert(release, card);
-            Ok::<_, Error>(needs)
+    let (asked, from, moved) = match (release, held) {
+        (Some(release), _) => {
+            return Ok(Found { card: card_of(api, hub, package, release).await?, from: ReleaseFrom::Asked, moved: None, cozy: None });
         }
-    };
-    let (asked, from, said) = match (release, held) {
-        (Some(release), Some(_)) => (vec![release.to_owned()], ReleaseFrom::Asked, None),
-        (Some(release), None) => return Ok(Found { card: card_of(api, hub, package, release).await?, from: ReleaseFrom::Asked, moved: None, upgrade: None, cozy: None }),
         (None, Some(held)) => match unversioned(api, hub, package, held).await? {
-            Ok(installed) => return Ok(Found { card: card_of(api, hub, package, &installed).await?, from: ReleaseFrom::Installed, moved: None, upgrade: None, cozy: None }),
+            Ok(installed) => {
+                return Ok(Found { card: card_of(api, hub, package, &installed).await?, from: ReleaseFrom::Installed, moved: None, cozy: None });
+            }
             Err(Unversioned { candidates, said }) => (candidates, ReleaseFrom::Latest, said),
         },
         (None, None) => {
             let newest = api.releases.kept(api, hub, package).await?.newest(package)?;
-            return Ok(Found { card: card_of(api, hub, package, &newest).await?, from: ReleaseFrom::Latest, moved: None, upgrade: None, cozy: None });
+            return Ok(Found { card: card_of(api, hub, package, &newest).await?, from: ReleaseFrom::Latest, moved: None, cozy: None });
         }
     };
     let held = held.expect("a machine's run");
-    let candidates: Vec<&str> = asked.iter().map(String::as_str).collect();
-    let machine = &held.machine;
-    let chosen = api::release::choose(&candidates, &held.machine(), requirement).await.map_err(|refused| match refused {
-        api::release::Refused::Held { release, needs, .. } => Error::new(
-            Kind::Conflict,
-            "runtime_held",
-            format!("{shown} {release} needs cozy-runtime{needs}, but {machine} is pinned to Runtime {} by hand. Update {machine} to let it move.", held.runtime),
-        )
-        .next(format!("cozy machine update {machine}")),
-        // Below this cozy's minor with this cozy's Runtime not to be had now (offline, none named for this cozy): the update names it.
-        api::release::Refused::Unmet { .. }
-            if project && !api::release::on_runtime_minor(&held.runtime) && !held.runtimes.iter().any(|runtime| api::release::on_runtime_minor(runtime)) =>
-        {
-            Error::new(
-                Kind::Unavailable,
-                "runtime_outdated",
-                format!("{machine} runs Runtime {}, older than this computer's, and Cozy can't get a newer one for it right now. Update {machine} to move it.", held.runtime),
-            )
-            .next(format!("cozy machine update {machine}"))
-        }
-        api::release::Refused::Unmet { release, needs } if held.moves == api::release::Moves::ByHand => Error::new(
-            Kind::Conflict,
-            "runtime_unmet",
-            format!("{shown} {release} needs cozy-runtime{needs}, but {machine} runs {}, and another computer of the account rented it, so Cozy moves it only by hand.", held.runtime),
-        )
-        .remedy(format!("Move it by hand, or pick a release of {shown} that runs on {machine}."))
-        .next(format!("cozy machine update {machine}")),
-        api::release::Refused::Unmet { release, needs } if held.moves == api::release::Moves::Busy => Error::new(
-            Kind::Unavailable,
-            "runtime_unmet_busy",
-            format!("{shown} {release} needs cozy-runtime{needs}, but {machine} runs {}, and another computer's runs are on it now: Cozy moves it only when it is idle.", held.runtime),
-        )
-        .remedy(format!("Run it again once {machine} is idle, or on another machine."))
-        .next(format!("cozy machine show {machine}")),
-        api::release::Refused::Unmet { release, needs } => Error::new(
-            Kind::Conflict,
-            "runtime_unmet",
-            format!("{shown} {release} needs cozy-runtime{needs}, but {machine} runs {} and can't move to a Runtime that meets it.", held.runtime),
-        )
-        .remedy(format!("Pick a release of {shown} that runs on {machine}."))
-        .next(format!("cozy run {shown}@<release>")),
-        api::release::Refused::Major { release, cozy, .. } => crate::cozy::major_refusal(&format!("{shown} {release}"), &cozy),
-        api::release::Refused::Unread(e) => e,
+    let chosen = asked.into_iter().next().ok_or_else(|| {
+        Error::new(Kind::NotFound, "release_absent", format!("{} has no published release.", package.trim_start_matches("_/")))
     })?;
-    let mut cozy = None;
-    let (release, moved, upgrade) = match chosen {
-        api::release::Chosen::Runs(release) => (release, said, None),
-        api::release::Chosen::Cozy { release, cozy: to, .. } => {
-            cozy = Some(crate::cozy::Wanted { to, needed_by: format!("{shown} {release}") });
-            (release, said, None)
-        }
-        api::release::Chosen::Older { release, newest, needs } => {
-            let why = match held.moves {
-                api::release::Moves::No => "only its owner can change it",
-                api::release::Moves::Busy => "another computer's runs are on it now",
-                api::release::Moves::ByHand => "another computer of the account rented it, so Cozy moves it only by hand",
-                _ => "no Runtime it can move to does",
-            };
-            let message = format!("{shown} {newest} needs cozy-runtime{needs}, which {machine}'s {} doesn't meet, and {why}, so this run uses {release}.", held.runtime);
-            (release, Some(Note { level: NoteLevel::Info, message }), None)
-        }
-        api::release::Chosen::Moves { release, runtime } => {
-            // Moved for the project's floor rather than the package's: said so.
-            let wanted = match project && !api::release::on_runtime_minor(&held.runtime) {
-                true => format!("this project ({shown} {release})"),
-                false => format!("{shown} {release}"),
-            };
-            let upgrade = crate::floor::Upgrade { machine: machine.clone(), from: held.runtime.clone(), to: runtime, release: wanted };
-            (release, said, Some(upgrade))
-        }
+    let card = card_of(api, hub, package, &chosen).await?;
+    let from = if from == ReleaseFrom::Latest && held.releases(package).contains(&chosen.as_str()) {
+        ReleaseFrom::Installed
+    } else {
+        from
     };
-    let card = read.lock().expect("cards lock").remove(&release).expect("choose read the card it chose");
-    let from = if from == ReleaseFrom::Latest && held.releases(package).contains(&release.as_str()) { ReleaseFrom::Installed } else { from };
-    Ok(Found { card, from, moved, upgrade, cozy })
+    Ok(Found { card, from, moved, cozy: None })
 }
 
-/// What an install of `package` `on` its machine takes, as a run's release is chosen (`release_of`): the one asked, else the Hub's
-/// newest its machine runs; the line it says when it moved; its machine's Runtime move first (cl-952), or cozy's own update
-/// (cl-978).
-pub(crate) async fn installed_release(api: &Arc<Api>, hub: &str, package: &str, release: Option<&str>, on: &On) -> Result<(String, Option<Note>, Option<crate::floor::Upgrade>, Option<crate::cozy::Wanted>), Error> {
+/// What an install of `package` `on` its machine takes, as a run's release is chosen (`release_of`).
+pub(crate) async fn installed_release(api: &Arc<Api>, hub: &str, package: &str, release: Option<&str>, on: &On) -> Result<(String, Option<Note>, Option<crate::cozy::Wanted>), Error> {
     let held = Held::read(api, hub, on, true).await;
-    let Found { card, moved, upgrade, cozy, .. } = release_of(api, hub, package, release, Some(&held)).await?;
-    Ok((card.release, moved, upgrade, cozy))
-}
-
-/// Local code's machine move `on` it, for `needs` (its `cozy-runtime` requirement), as a published release's (cl-952, cl-1069): to the
-/// newest Runtime it can take that runs it, plus this cozy's minor for a project's run on `local` (cl-1055). None for a run not sent
-/// to a named machine, or when its Runtime runs it, isn't known yet, or it moves to none that does (its machine then says why); held
-/// by hand, refused naming the update.
-pub(crate) async fn local_upgrade(api: &Arc<Api>, hub: &str, on: &On, package: &str, needs: Option<pep440_rs::VersionSpecifiers>) -> Result<Option<crate::floor::Upgrade>, Error> {
-    if !matches!(on, On::Machine(_)) {
-        return Ok(None);
-    }
-    let held = Held::read(api, hub, on, true).await;
-    let project = crate::private_io::current().is_some() && held.machine == "local";
-    let needs = match (needs, project) {
-        (needs, true) => api::release::for_project(needs),
-        (Some(needs), false) => needs,
-        (None, false) => return Ok(None),
-    };
-    let machine = &held.machine;
-    match api::release::takes(&needs, &held.machine()) {
-        api::release::Takes::Moves(runtime) => {
-            Ok(Some(crate::floor::Upgrade { machine: machine.clone(), from: held.runtime.clone(), to: runtime, release: package.to_owned() }))
-        }
-        api::release::Takes::Held(_) => Err(Error::new(
-            Kind::Conflict,
-            "runtime_held",
-            format!("{package} needs cozy-runtime{needs}, and {machine} is held on Runtime {} by hand: `cozy machine update {machine}` lets it move", held.runtime),
-        )
-        .next(format!("cozy machine update {machine}"))),
-        _ => Ok(None),
-    }
+    let Found { card, moved, cozy, .. } = release_of(api, hub, package, release, Some(&held)).await?;
+    Ok((card.release, moved, cozy))
 }
 
 /// The card of `release`, with its requirements: `v0.2.0` for the release named `0.2.0` too.

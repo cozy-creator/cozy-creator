@@ -16,7 +16,7 @@ mod history;
 pub(crate) mod list;
 pub(crate) mod live;
 mod local;
-pub(crate) use end::{activate, torch};
+pub(crate) use end::activate;
 pub(crate) use local::{Adopted, adopt};
 mod rent;
 
@@ -89,17 +89,15 @@ enum Verb {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Update a machine's Cozy binary (and legacy Python Runtime/TensorFS where used).
+    /// Update a machine's Cozy binary or Strassen runtime.
     Update {
         /// Machine name or rental ID.
         name: String,
-        // Releases come from PyPI or GitHub prereleases. Updating only Runtime
-        // keeps compatible TensorFS, otherwise it resolves a compatible release.
-        /// Legacy Python Runtime version or path to a wheel or source checkout.
-        #[arg(long, value_name = "VERSION|PATH")]
+        /// Retired: legacy Python Runtime updates are no longer supported (use --engine / --strassen).
+        #[arg(long, hide = true, value_name = "VERSION|PATH")]
         runtime: Option<String>,
-        /// Legacy Python TensorFS version or path to a wheel or source checkout.
-        #[arg(long, value_name = "VERSION|PATH")]
+        /// Retired: legacy Python TensorFS updates are no longer supported (use --engine / --strassen).
+        #[arg(long, hide = true, value_name = "VERSION|PATH")]
         tensorfs: Option<String>,
         // A dev binary on local also replaces the installed CLI and Calcifer.
         /// Cozy binary version, local binary or source checkout.
@@ -429,6 +427,29 @@ mod tests {
         assert!(matches!(
             parsed.args.verb,
             Verb::Ls { history: false, since: Some(d) } if d == jiff::SignedDuration::from_secs(7 * 86_400)
+        ));
+    }
+
+    #[test]
+    fn machine_update_keeps_retired_runtime_and_tensorfs_as_hidden_flags() {
+        let parsed = MachineCli::try_parse_from([
+            "machine",
+            "update",
+            "ryuk",
+            "--runtime",
+            "0.30.0",
+            "--tensorfs",
+            "0.4.0",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.args.verb,
+            Verb::Update {
+                ref name,
+                runtime: Some(_),
+                tensorfs: Some(_),
+                ..
+            } if name == "ryuk"
         ));
     }
 }

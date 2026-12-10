@@ -164,11 +164,34 @@ test("P1-1: Strassen native stages and underscore fallback in runs/words.ts", as
   assert.equal(stageName("custom_native_pass"), "Custom native pass")
 })
 
-// P1-2: Strassen suppresses legacy Python Runtime kernel warnings
-test("P1-2: kernelsWords ignores legacy runtime_kernels on strassen pods", async () => {
-  const { kernelsWords } = await loadTs("panels/machines/words.ts")
-  assert.equal(kernelsWords({ executor_backend: "strassen", runtime: "", runtime_kernels: "missing" }), "")
-  assert.match(kernelsWords({ executor_backend: undefined, runtime: "0.48.0", runtime_kernels: "no sm_90" }), /Runtime 0\.48\.0/)
+// P1-2: Legacy Python Runtime kernel warnings (`kernelsWords`) were retired in PR-CUTOVER-1;
+// `slowWords` now reports only GPU heat/power throttling and ignores any legacy `runtime_kernels` field.
+test("P1-2: slowWords reports GPU throttling and ignores legacy runtime_kernels", async () => {
+  const { slowWords } = await loadTs("panels/machines/words.ts")
+  assert.deepEqual(
+    slowWords({
+      state: "ready",
+      status: { executor_backend: "strassen", runtime: "", runtime_kernels: "missing", heat: [] },
+    }),
+    [],
+  )
+  assert.deepEqual(
+    slowWords({
+      state: "ready",
+      status: { executor_backend: undefined, runtime: "0.48.0", runtime_kernels: "no sm_90", heat: [] },
+    }),
+    [],
+  )
+  const throttled = slowWords({
+    state: "ready",
+    status: {
+      executor_backend: "strassen",
+      runtime_kernels: "no sm_90",
+      heat: [{ gpu: 0, share: 0.5, temperature_max_c: 88, sm_mhz_mean: 1500, sm_mhz_limit: 2500 }],
+    },
+  })
+  assert.equal(throttled.length, 1)
+  assert.match(throttled[0], /GPU 0 slowed down from heat/)
 })
 
 // P1-3: Board.byName is strictly O(1) and preserves first-node semantics across renames

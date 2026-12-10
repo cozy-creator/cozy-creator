@@ -167,33 +167,17 @@ impl Catalog {
         let times = fs::FileTimes::new().set_accessed(now).set_modified(now);
         let _ = platform::durable::set_times(&directory.join(".hold"), times);
         let record = self.read(&directory, identity)?;
-        if let Some(native) = &record.native_executor {
-            let binary = native.binary();
-            if !crate::native_executor::is_executable_file(binary) {
-                return Err(invalid(&format!(
-                    "native generation executor {} is not an executable file",
-                    binary.display()
-                )));
-            }
-        } else {
-            let expected = platform::paths::venv_python(&directory.join("env"));
-            // The venv's interpreter may be a symlink into uv's immutable interpreter store.
-            if record.python != expected {
-                return Err(invalid(&format!(
-                    "generation interpreter {} does not name its held environment's {}",
-                    record.python.display(),
-                    expected.display()
-                )));
-            }
-            match fs::metadata(&record.python) {
-                Ok(metadata) if metadata.is_file() => (),
-                found => {
-                    return Err(invalid(&format!(
-                        "generation interpreter {} is not a file: {found:?}",
-                        record.python.display()
-                    )))
-                }
-            }
+        let Some(native) = &record.native_executor else {
+            return Err(invalid(
+                "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
+            ));
+        };
+        let binary = native.binary();
+        if !crate::native_executor::is_executable_file(binary) {
+            return Err(invalid(&format!(
+                "native generation executor {} is not an executable file",
+                binary.display()
+            )));
         }
         Ok(HeldGeneration {
             record,

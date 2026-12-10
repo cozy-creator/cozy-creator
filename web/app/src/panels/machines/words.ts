@@ -1,4 +1,4 @@
-import type { GpuHeat, Machine, MachineStatus } from "../../api/calcifer"
+import type { GpuHeat, Machine } from "../../api/calcifer"
 import { bytes, span, usd } from "../format"
 
 /** What `name` in a route means: a machine's name, former name or rental id. */
@@ -74,20 +74,12 @@ export const heatWords = (hot: GpuHeat) => {
 /** What held a GPU back, as a sentence's start. */
 const heldBy = (hot: GpuHeat) => (hot.power_limit_w ? `GPU ${hot.gpu} held` : `GPU ${hot.gpu} slowed down from heat`)
 
-/** Its Runtime serves its GPUs none of its fast kernels: runs there are slower. */
-export const kernelsWords = (status: MachineStatus) =>
-  status.executor_backend !== "strassen" && status.runtime_kernels
-    ? `Runtime ${status.runtime} is missing its fast GPU kernels, so runs here are slower: ${status.runtime_kernels}`
-    : ""
-
-/** What makes its runs slow now (cl-913): a GPU throttled for heat or held to its host's power limit, a Runtime without its kernels.
+/** What makes its runs slow now (cl-913): a GPU throttled for heat or held to its host's power limit.
  * Red wherever it shows. */
 export function slowWords(machine: Machine): string[] {
   const status = machine.status
   if (!status || machine.state === "ended") return []
-  const heat = (status.heat ?? []).map((hot) => `${heldBy(hot)} ${heatWords(hot)}`)
-  const kernels = kernelsWords(status)
-  return kernels ? [...heat, kernels] : heat
+  return (status.heat ?? []).map((hot) => `${heldBy(hot)} ${heatWords(hot)}`)
 }
 
 export const stateClass = (machine: Machine) =>

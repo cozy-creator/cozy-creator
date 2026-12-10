@@ -96,8 +96,6 @@
     { "match": "waiting for the models to download: {what}", "says": "Waiting for the models to download: {what}", "phase": "downloading" },
     { "match": "waiting for the models to download", "says": "Waiting for the models to download", "phase": "downloading" },
     { "match": "waiting for {gpus}: {what}", "says": "Waiting for {gpus}: {what}", "phase": "working" },
-    { "match": "installing cpython {version}", "says": "Installing Python {version}", "phase": "installing" },
-    { "match": "cpython {version} ready", "says": "Python {version} ready", "phase": "installing" },
 
     { "match": "preparing", "says": "Preparing", "phase": "preparing" },
     { "match": "waiting", "says": "Waiting", "phase": "queued" },
@@ -105,7 +103,6 @@
     { "match": "waiting_activation", "says": "Finishing the update", "phase": "installing" },
     { "match": "starting", "says": "Starting", "phase": "starting" },
     { "match": "preparing the plan", "says": "Planning the run", "phase": "preparing" },
-    { "match": "installing this machine's pytorch", "says": "Installing PyTorch", "phase": "installing" },
     { "match": "installing {what}", "says": "Installing {what}", "phase": "installing" },
     { "match": "updating {what}", "says": "Updating {what}", "phase": "installing" },
     { "match": "describing {what}", "says": "Reading {what}", "phase": "installing" },

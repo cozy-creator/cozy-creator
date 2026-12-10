@@ -1,6 +1,6 @@
-//! A `cozy` release the machine fetches itself (`cozy machine update --engine <version>`), verified
+//! A `cozy` or Strassen release the machine fetches itself (`cozy machine update --engine/--strassen`), verified
 //! as `cozy update` verifies one (`platform::release`): the archive lands through the machine's
-//! store held to the manifest's sha256, as a published wheel does (`pypi`).
+//! store held to the manifest's sha256 (`fetch`).
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -20,7 +20,7 @@ pub(crate) fn cozy(version: &str, dir: &Path, machine: &Machine, stop: &Stop) ->
     let url = release.url();
     let bundles = format!("{url}.sigstore.jsonl");
     let signer = release.signer(&bundles, &text(machine, stop, bundles.clone())?).map_err(refused)?;
-    let archive = super::pypi::object_at(machine, &url, &release.sha256, None, None, crate::origin::priority::SOFTWARE, stop).map_err(|e| io::Error::other(format!("{url}: {e}")))?;
+    let archive = super::fetch::object_at(machine, &url, &release.sha256, None, None, crate::origin::priority::SOFTWARE, stop).map_err(|e| io::Error::other(format!("{url}: {e}")))?;
     fs::create_dir_all(dir)?;
     let binary = dir.join(format!("cozy-{version}"));
     release.unpack(fs::File::open(archive)?, &mut fs::File::create(&binary)?)?;
@@ -48,7 +48,7 @@ pub(crate) fn strassen(tag: &str, dir: &Path, machine: &Machine, stop: &Stop) ->
         })
     })?;
     let url = format!("{base}/{archive_name}");
-    let cached = super::pypi::object_at(
+    let cached = super::fetch::object_at(
         machine,
         &url,
         &sha256,
@@ -65,7 +65,7 @@ pub(crate) fn strassen(tag: &str, dir: &Path, machine: &Machine, stop: &Stop) ->
     Ok((out, sha256))
 }
 
-/// A release's text file through `pypi::text`'s retry rule; its signature judges it.
+/// A release's text file through `fetch::text`'s retry rule; its signature judges it.
 fn text(machine: &Machine, stop: &Stop, url: String) -> io::Result<String> {
-    super::pypi::text(machine, stop, url).map_err(|e| io::Error::other(e.to_string()))
+    super::fetch::text(machine, stop, url).map_err(|e| io::Error::other(e.to_string()))
 }

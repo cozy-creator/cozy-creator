@@ -1,8 +1,9 @@
 //! Native Rust executor discovery and dispatch policy (`xs-235`).
 //!
-//! Locates installed native `cozy-runtime` (Strassen diffusion/video DiT) and `cozy-llm`
-//! (libllama) binaries and decides whether a package executes via a zero-Python / zero-`uv`
-//! native Rust worker or falls back transparently to the legacy Python `cozy-runtime` venv.
+//! Locates installed native `cozy-runtime` (Strassen diffusion/video DiT) and `cozy-llama`/`cozy-llm`
+//! (libllama) binaries. Legacy Python executor / `uv` / PyTorch execution is retired; setting
+//! `COZY_EXECUTOR_BACKEND=python` or `COZY_STRASSEN_ONLY=0`/`false` fails loudly with
+//! `legacy_python_executor_retired`.
 
 use std::{
     env::{self, VarError},
@@ -13,9 +14,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-/// Environment variable overriding executor backend selection (`auto` | `strassen` | `python`).
+/// Environment variable overriding executor backend selection (`auto` | `strassen`; `python` is retired).
 pub(crate) const ENV_BACKEND: &str = "COZY_EXECUTOR_BACKEND";
-/// Environment variable marking a zero-Python Strassen worker image (forbids Python fallback).
+/// Legacy environment variable for Strassen-only mode (`1`/`true` accepted as no-op; `0`/`false` is retired).
 pub(crate) const ENV_STRASSEN_ONLY: &str = "COZY_STRASSEN_ONLY";
 /// Environment variable overriding the native `cozy-runtime` binary path.
 pub(crate) const ENV_RUNTIME_BIN: &str = "COZY_NATIVE_RUNTIME_BIN";
@@ -56,28 +57,31 @@ pub(crate) const LLM_COMPAT_BIN_NAME: &str = "cozy-llm";
 pub(crate) const LLM_BIN_CANDIDATES: &[&str] = &[LLM_BIN_NAME, LLM_COMPAT_BIN_NAME];
 
 /// Configured executor backend dispatch mode (`COZY_EXECUTOR_BACKEND`).
+///
+/// Legacy Python execution has been retired; `strassen` (and `auto` / empty) are accepted as
+/// no-ops so live baked pods continue booting cleanly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ExecutorBackend {
-    /// Use native Rust executors when supported and installed; fall back to Python otherwise.
+    /// Native Strassen/libllama Rust executors.
     #[default]
-    Auto,
-    /// Require native Rust execution for supported packages; refuse Python fallback.
     Strassen,
-    /// Force legacy Python `cozy-runtime` venv execution.
-    Python,
 }
 
 impl ExecutorBackend {
-    /// Parse `COZY_EXECUTOR_BACKEND` (empty defaults to `Auto`).
+    /// Parse `COZY_EXECUTOR_BACKEND` (empty/`auto`/`strassen` -> `Strassen`; `python` -> loud refusal).
     pub(crate) fn parse(raw: &str) -> Result<Self, NativeRefusal> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => Ok(Self::Auto),
-            "strassen" => Ok(Self::Strassen),
-            "python" => Ok(Self::Python),
+            "" | "auto" | "strassen" => Ok(Self::Strassen),
+            "python" => Err(NativeRefusal {
+                code: "legacy_python_executor_retired",
+                detail: format!(
+                    "{ENV_BACKEND}=python is retired: cozy-creator runs native Strassen (`cozy-runtime`) and `cozy-llama` executors only"
+                ),
+            }),
             other => Err(NativeRefusal {
                 code: "native_executor_config_invalid",
                 detail: format!(
-                    "{ENV_BACKEND}={other:?} is invalid; expected `auto`, `strassen`, or `python`"
+                    "{ENV_BACKEND}={other:?} is invalid; expected `strassen` or `auto` (`python` is retired)"
                 ),
             }),
         }
@@ -148,14 +152,7 @@ impl NativeExecutor {
     }
 }
 
-/// Result of executor backend dispatch for a package.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ExecutorChoice {
-    Native(NativeExecutor),
-    Python,
-}
-
-/// Structured refusal when native execution is explicitly required or misconfigured.
+/// Structured refusal when native execution is unavailable or misconfigured.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NativeRefusal {
     pub code: &'static str,
@@ -174,7 +171,7 @@ impl std::error::Error for NativeRefusal {}
 #[derive(Clone, Debug)]
 pub(crate) struct NativeDiscovery {
     pub backend: Result<ExecutorBackend, NativeRefusal>,
-    pub strassen_only: Result<bool, NativeRefusal>,
+    pub strassen_only: Result<(), NativeRefusal>,
     pub runtime_bin: Result<Option<PathBuf>, NativeRefusal>,
     pub llm_bin: Result<Option<PathBuf>, NativeRefusal>,
 }
@@ -212,98 +209,49 @@ impl NativeDiscovery {
         }
     }
 
-    /// Select native Rust or legacy Python dispatch for `package` (e.g. `"cozy-creator/flux-2"`).
-    pub(crate) fn select(&self, package: &str) -> Result<ExecutorChoice, NativeRefusal> {
-        let backend = self.backend.clone()?;
-        let strassen_only = self.strassen_only.clone()?;
-        if strassen_only && backend == ExecutorBackend::Python {
-            return Err(NativeRefusal {
-                code: "native_executor_conflict",
-                detail: format!(
-                    "{ENV_STRASSEN_ONLY}=1 forbids Python executors, conflicting with {ENV_BACKEND}=python"
-                ),
-            });
-        }
-        if backend == ExecutorBackend::Python {
-            return Ok(ExecutorChoice::Python);
-        }
+    /// Select the native Rust executor binary for `package` (e.g. `"cozy-creator/flux-2"`).
+    pub(crate) fn select(&self, package: &str) -> Result<NativeExecutor, NativeRefusal> {
+        let _backend = self.backend.clone()?;
+        self.strassen_only.clone()?;
 
-        // Explicit `COZY_NATIVE_*_BIN` misconfigurations fail loudly even in `auto` mode;
-        // never silently fall back to Python when an operator pointed at an invalid binary.
         let runtime_bin = self.runtime_bin.clone()?;
         let llm_bin = self.llm_bin.clone()?;
 
-        let family = classify_package(package);
-
-        if strassen_only {
-            return match family {
-                Some(NativeFamily::Llm) => match llm_bin {
-                    Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Llm(path))),
-                    None => Err(missing_binary_refusal(
-                        LLM_BIN_NAME,
-                        ENV_LLM_BIN,
-                        package,
-                        "COZY_STRASSEN_ONLY=1",
-                    )),
-                },
-                Some(NativeFamily::Strassen) | None => match runtime_bin {
-                    Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Strassen(path))),
-                    None => Err(missing_binary_refusal(
-                        RUNTIME_BIN_NAME,
-                        ENV_RUNTIME_BIN,
-                        package,
-                        "COZY_STRASSEN_ONLY=1",
-                    )),
-                },
-            };
-        }
-
-        match (backend, family) {
-            (ExecutorBackend::Auto, Some(NativeFamily::Strassen)) => match runtime_bin {
-                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Strassen(path))),
-                None => Ok(ExecutorChoice::Python),
-            },
-            (ExecutorBackend::Auto, Some(NativeFamily::Llm)) => match llm_bin {
-                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Llm(path))),
-                None => Ok(ExecutorChoice::Python),
-            },
-            (ExecutorBackend::Auto, None) => Ok(ExecutorChoice::Python),
-            (ExecutorBackend::Strassen, Some(NativeFamily::Strassen)) => match runtime_bin {
-                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Strassen(path))),
-                None => Err(missing_binary_refusal(
-                    RUNTIME_BIN_NAME,
-                    ENV_RUNTIME_BIN,
-                    package,
-                    "COZY_EXECUTOR_BACKEND=strassen",
-                )),
-            },
-            (ExecutorBackend::Strassen, Some(NativeFamily::Llm)) => match llm_bin {
-                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Llm(path))),
+        match classify_package(package) {
+            Some(NativeFamily::Llm) => match llm_bin {
+                Some(path) => Ok(NativeExecutor::Llm(path)),
                 None => Err(missing_binary_refusal(
                     LLM_BIN_NAME,
                     ENV_LLM_BIN,
                     package,
-                    "COZY_EXECUTOR_BACKEND=strassen",
+                    "Strassen native execution",
                 )),
             },
-            (ExecutorBackend::Strassen, None) => Err(NativeRefusal {
-                code: "native_executor_unsupported",
-                detail: format!(
-                    "{ENV_BACKEND}=strassen was requested, but package `{package}` is not a natively supported Strassen/LLM family \
-                     (supported: flux-2, flux-3-klein, sdxl, qwen-image-2, minimax-h3, minimax-h3-image, p-h3-image, orbit, ltx-2.5, krea-2, moss-image, relayvsr, upscale-models, upscale-dat2, birefnet, qwen3, cozy-llm, cozy-llama, llm); \
-                     use {ENV_BACKEND}=auto for Python fallback or {ENV_STRASSEN_ONLY}=1 on a Strassen-only worker image"
-                ),
-            }),
-            (ExecutorBackend::Python, _) => unreachable!("handled above"),
+            Some(NativeFamily::Strassen) | None => match runtime_bin {
+                Some(path) => Ok(NativeExecutor::Strassen(path)),
+                None => Err(missing_binary_refusal(
+                    RUNTIME_BIN_NAME,
+                    ENV_RUNTIME_BIN,
+                    package,
+                    "Strassen native execution",
+                )),
+            },
         }
     }
 }
 
-/// Parse `COZY_EXECUTOR_BACKEND` from `env::var`, rejecting non-UTF-8 and unknown values.
+/// Validate retired/invalid executor environment variables eagerly at process startup.
+pub(crate) fn validate_env() -> Result<(), NativeRefusal> {
+    parse_backend_env(env::var(ENV_BACKEND))?;
+    parse_strassen_only_env(env::var(ENV_STRASSEN_ONLY))?;
+    Ok(())
+}
+
+/// Parse `COZY_EXECUTOR_BACKEND` from `env::var`, refusing retired `python` and invalid values.
 pub(crate) fn parse_backend_env(raw: Result<String, VarError>) -> Result<ExecutorBackend, NativeRefusal> {
     match raw {
         Ok(val) => ExecutorBackend::parse(&val),
-        Err(VarError::NotPresent) => Ok(ExecutorBackend::Auto),
+        Err(VarError::NotPresent) => Ok(ExecutorBackend::Strassen),
         Err(VarError::NotUnicode(_)) => Err(NativeRefusal {
             code: "native_executor_config_invalid",
             detail: format!("{ENV_BACKEND} is not valid UTF-8"),
@@ -311,54 +259,37 @@ pub(crate) fn parse_backend_env(raw: Result<String, VarError>) -> Result<Executo
     }
 }
 
-/// Parse `COZY_STRASSEN_ONLY` strictly (`""|"0"|"false"|"no"|"off"` -> `false`,
-/// `"1"|"true"|"yes"|"on"` -> `true`, anything else or non-UTF-8 -> `Err`).
-pub(crate) fn parse_strassen_only_env(raw: Result<String, VarError>) -> Result<bool, NativeRefusal> {
+/// Parse `COZY_STRASSEN_ONLY` strictly: unset/`""`/`"1"|"true"|"yes"|"on"` are accepted as no-ops;
+/// `"0"|"false"|"no"|"off"` fail loudly with `legacy_python_executor_retired`; anything else or
+/// non-UTF-8 fails with `native_executor_config_invalid`.
+pub(crate) fn parse_strassen_only_env(raw: Result<String, VarError>) -> Result<(), NativeRefusal> {
     match raw {
-        Err(VarError::NotPresent) => Ok(false),
+        Err(VarError::NotPresent) => Ok(()),
         Err(VarError::NotUnicode(_)) => Err(NativeRefusal {
             code: "native_executor_config_invalid",
             detail: format!("{ENV_STRASSEN_ONLY} is not valid UTF-8"),
         }),
         Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "false" | "no" | "off" => Ok(false),
-            "1" | "true" | "yes" | "on" => Ok(true),
+            "" | "1" | "true" | "yes" | "on" => Ok(()),
+            "0" | "false" | "no" | "off" => Err(NativeRefusal {
+                code: "legacy_python_executor_retired",
+                detail: format!(
+                    "{ENV_STRASSEN_ONLY}={val:?} is retired: legacy Python execution has been removed; cozy-creator always runs Strassen native executors"
+                ),
+            }),
             other => Err(NativeRefusal {
                 code: "native_executor_config_invalid",
                 detail: format!(
-                    "{ENV_STRASSEN_ONLY}={other:?} is invalid; expected a boolean (0/1, false/true, no/yes, off/on)"
+                    "{ENV_STRASSEN_ONLY}={other:?} is invalid; expected `1`/`true` (no-op) or unset (`0`/`false` is retired)"
                 ),
             }),
         },
     }
 }
 
-/// Whether `COZY_STRASSEN_ONLY` is enabled in the current process environment.
-pub(crate) fn is_strassen_only() -> Result<bool, NativeRefusal> {
-    parse_strassen_only_env(env::var(ENV_STRASSEN_ONLY))
-}
-
-/// Advertised `StatusFrame::executor_backend` value derived from parsed native executor settings.
-///
-/// Returns `"strassen"` when `COZY_STRASSEN_ONLY=1` (or truthy) or `COZY_EXECUTOR_BACKEND=strassen`,
-/// and `""` otherwise so non-Strassen machines omit the field on the wire.
-pub(crate) fn status_executor_backend_from(
-    strassen_only: Result<bool, NativeRefusal>,
-    backend: Result<ExecutorBackend, NativeRefusal>,
-) -> &'static str {
-    if strassen_only.unwrap_or(false) || matches!(backend, Ok(ExecutorBackend::Strassen)) {
-        "strassen"
-    } else {
-        ""
-    }
-}
-
-/// Advertised `StatusFrame::executor_backend` value read from the current process environment.
+/// Advertised `StatusFrame::executor_backend` value (always `"strassen"` after full cutover).
 pub(crate) fn status_executor_backend() -> &'static str {
-    status_executor_backend_from(
-        parse_strassen_only_env(env::var(ENV_STRASSEN_ONLY)),
-        parse_backend_env(env::var(ENV_BACKEND)),
-    )
+    "strassen"
 }
 
 /// Classify a package name (`org/name` or bare `name`) into a natively supported Rust executor family.
@@ -412,6 +343,7 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         "upscale-models",
         "upscale-dat2",
         "birefnet",
+        "anima",
     ];
     if STRASSEN_PREFIXES
         .iter()
@@ -749,6 +681,7 @@ mod tests {
             "acme/llm-eval",
             "acme/chat-llm",
             "acme/pullman",
+            "acme/animal",
             "acme/allman-style",
             "acme/sdxlator",
             "acme/flux-1",
@@ -770,23 +703,27 @@ mod tests {
     fn env_parsing_strictly_validates_backend_and_strassen_only() {
         assert_eq!(
             parse_backend_env(Err(VarError::NotPresent)).unwrap(),
-            ExecutorBackend::Auto
+            ExecutorBackend::Strassen
         );
         assert_eq!(
             parse_backend_env(Ok("".into())).unwrap(),
-            ExecutorBackend::Auto
+            ExecutorBackend::Strassen
         );
         assert_eq!(
             parse_backend_env(Ok("AUTO".into())).unwrap(),
-            ExecutorBackend::Auto
+            ExecutorBackend::Strassen
         );
         assert_eq!(
             parse_backend_env(Ok("strassen".into())).unwrap(),
             ExecutorBackend::Strassen
         );
         assert_eq!(
-            parse_backend_env(Ok("python".into())).unwrap(),
-            ExecutorBackend::Python
+            parse_backend_env(Ok("python".into())).unwrap_err().code,
+            "legacy_python_executor_retired"
+        );
+        assert_eq!(
+            parse_backend_env(Ok("PYTHON".into())).unwrap_err().code,
+            "legacy_python_executor_retired"
         );
         assert_eq!(
             parse_backend_env(Ok("bogus".into())).unwrap_err().code,
@@ -799,13 +736,21 @@ mod tests {
             "native_executor_config_invalid"
         );
 
-        for falsy in ["", "0", "false", "FALSE", "no", "off", "  off "] {
-            assert!(!parse_strassen_only_env(Ok(falsy.into())).unwrap());
+        assert!(parse_strassen_only_env(Err(VarError::NotPresent)).is_ok());
+        for accepted in ["", "1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(
+                parse_strassen_only_env(Ok(accepted.into())).is_ok(),
+                "expected no-op acceptance for COZY_STRASSEN_ONLY={accepted:?}"
+            );
         }
-        assert!(!parse_strassen_only_env(Err(VarError::NotPresent)).unwrap());
-
-        for truthy in ["1", "true", "TRUE", "yes", "on", " 1 "] {
-            assert!(parse_strassen_only_env(Ok(truthy.into())).unwrap());
+        for retired in ["0", "false", "FALSE", "no", "off", "  off "] {
+            assert_eq!(
+                parse_strassen_only_env(Ok(retired.into()))
+                    .unwrap_err()
+                    .code,
+                "legacy_python_executor_retired",
+                "expected loud refusal for COZY_STRASSEN_ONLY={retired:?}"
+            );
         }
         for invalid in ["2", "maybe", "strassen", "enabled"] {
             assert_eq!(
@@ -822,6 +767,8 @@ mod tests {
                 .code,
             "native_executor_config_invalid"
         );
+        assert_eq!(classify_package("cozy-creator/anima"), Some(NativeFamily::Strassen));
+        assert_eq!(classify_package("anima"), Some(NativeFamily::Strassen));
     }
 
     #[test]
@@ -1056,82 +1003,67 @@ mod tests {
     }
 
     #[test]
-    fn status_executor_backend_reports_strassen_for_strassen_only_or_strassen_backend() {
-        assert_eq!(
-            status_executor_backend_from(Ok(false), Ok(ExecutorBackend::Auto)),
-            ""
-        );
-        assert_eq!(
-            status_executor_backend_from(Ok(false), Ok(ExecutorBackend::Python)),
-            ""
-        );
-        assert_eq!(
-            status_executor_backend_from(Ok(false), Ok(ExecutorBackend::Strassen)),
-            "strassen"
-        );
-        assert_eq!(
-            status_executor_backend_from(Ok(true), Ok(ExecutorBackend::Auto)),
-            "strassen"
-        );
-        assert_eq!(
-            status_executor_backend_from(Ok(true), Ok(ExecutorBackend::Strassen)),
-            "strassen"
-        );
-        assert_eq!(
-            status_executor_backend_from(Ok(true), Ok(ExecutorBackend::Python)),
-            "strassen"
-        );
+    fn status_executor_backend_always_reports_strassen() {
+        assert_eq!(status_executor_backend(), "strassen");
     }
 
     #[test]
-    fn discovery_modes_auto_strassen_python_and_strassen_only() {
+    fn discovery_always_selects_native_or_refuses_loudly() {
         let rt = PathBuf::from("/opt/cozy/bin/cozy-runtime");
         let llm = PathBuf::from("/opt/cozy/bin/cozy-llm");
 
-        // 1. auto with both binaries installed
-        let auto_both = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Auto),
-            strassen_only: Ok(false),
+        // 1. Both native binaries installed -> routes diffusion/custom to Strassen and LLMs to cozy-llm.
+        let both = NativeDiscovery {
+            backend: Ok(ExecutorBackend::Strassen),
+            strassen_only: Ok(()),
             runtime_bin: Ok(Some(rt.clone())),
             llm_bin: Ok(Some(llm.clone())),
         };
         assert_eq!(
-            auto_both.select("cozy-creator/flux-2").unwrap(),
-            ExecutorChoice::Native(NativeExecutor::Strassen(rt.clone()))
+            both.select("cozy-creator/flux-2").unwrap(),
+            NativeExecutor::Strassen(rt.clone())
         );
         assert_eq!(
-            auto_both.select("cozy-creator/ltx-2.5").unwrap(),
-            ExecutorChoice::Native(NativeExecutor::Strassen(rt.clone()))
+            both.select("cozy-creator/anima").unwrap(),
+            NativeExecutor::Strassen(rt.clone())
         );
         assert_eq!(
-            auto_both.select("cozy-creator/qwen3").unwrap(),
-            ExecutorChoice::Native(NativeExecutor::Llm(llm.clone()))
+            both.select("cozy-creator/ltx-2.5").unwrap(),
+            NativeExecutor::Strassen(rt.clone())
         );
         assert_eq!(
-            auto_both.select("acme/unported-workflow").unwrap(),
-            ExecutorChoice::Python
+            both.select("cozy-creator/qwen3").unwrap(),
+            NativeExecutor::Llm(llm.clone())
+        );
+        assert_eq!(
+            both.select("cozy-creator/llm").unwrap(),
+            NativeExecutor::Llm(llm.clone())
+        );
+        assert_eq!(
+            both.select("acme/custom-dit").unwrap(),
+            NativeExecutor::Strassen(rt.clone())
         );
 
-        // 2. auto with no binaries installed -> transparent Python fallback
-        let auto_none = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Auto),
-            strassen_only: Ok(false),
+        // 2. Missing native binaries refuse loudly (never fall back to Python/uv).
+        let missing = NativeDiscovery {
+            backend: Ok(ExecutorBackend::Strassen),
+            strassen_only: Ok(()),
             runtime_bin: Ok(None),
             llm_bin: Ok(None),
         };
         assert_eq!(
-            auto_none.select("cozy-creator/flux-2").unwrap(),
-            ExecutorChoice::Python
+            missing.select("cozy-creator/flux-2").unwrap_err().code,
+            "native_executor_missing"
         );
         assert_eq!(
-            auto_none.select("cozy-creator/qwen3").unwrap(),
-            ExecutorChoice::Python
+            missing.select("cozy-creator/qwen3").unwrap_err().code,
+            "native_executor_missing"
         );
 
-        // 3. auto with invalid explicit override MUST refuse loudly (NEVER silently fall back)
-        let auto_bad_override = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Auto),
-            strassen_only: Ok(false),
+        // 3. Invalid explicit override MUST refuse loudly.
+        let bad_override = NativeDiscovery {
+            backend: Ok(ExecutorBackend::Strassen),
+            strassen_only: Ok(()),
             runtime_bin: Err(NativeRefusal {
                 code: "native_executor_config_invalid",
                 detail: "bad override".into(),
@@ -1139,99 +1071,38 @@ mod tests {
             llm_bin: Ok(None),
         };
         assert_eq!(
-            auto_bad_override
-                .select("cozy-creator/flux-2")
-                .unwrap_err()
-                .code,
+            bad_override.select("cozy-creator/flux-2").unwrap_err().code,
             "native_executor_config_invalid"
         );
 
-        // 4. python mode ignores installed native binaries
-        let py_only = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Python),
-            strassen_only: Ok(false),
+        // 4. Retired COZY_EXECUTOR_BACKEND=python fails loudly.
+        let retired_backend = NativeDiscovery {
+            backend: parse_backend_env(Ok("python".into())),
+            strassen_only: Ok(()),
             runtime_bin: Ok(Some(rt.clone())),
             llm_bin: Ok(Some(llm.clone())),
         };
         assert_eq!(
-            py_only.select("cozy-creator/flux-2").unwrap(),
-            ExecutorChoice::Python
-        );
-        assert_eq!(
-            py_only.select("cozy-creator/qwen3").unwrap(),
-            ExecutorChoice::Python
+            retired_backend.select("cozy-creator/flux-2").unwrap_err().code,
+            "legacy_python_executor_retired"
         );
 
-        // 5. strassen mode: native when installed, explicit refusal when missing or unsupported
-        let strassen_missing = NativeDiscovery {
+        // 5. Retired COZY_STRASSEN_ONLY=0 fails loudly.
+        let retired_flag = NativeDiscovery {
             backend: Ok(ExecutorBackend::Strassen),
-            strassen_only: Ok(false),
-            runtime_bin: Ok(None),
-            llm_bin: Ok(None),
-        };
-        assert_eq!(
-            strassen_missing.select("cozy-creator/sdxl").unwrap_err().code,
-            "native_executor_missing"
-        );
-        assert_eq!(
-            strassen_missing.select("cozy-creator/qwen3").unwrap_err().code,
-            "native_executor_missing"
-        );
-        assert_eq!(
-            strassen_missing
-                .select("acme/unported-workflow")
-                .unwrap_err()
-                .code,
-            "native_executor_unsupported"
-        );
-
-        // 6. COZY_STRASSEN_ONLY=1: routes all non-LLM packages to cozy-runtime, refuses Python
-        let strassen_only = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Auto),
-            strassen_only: Ok(true),
-            runtime_bin: Ok(Some(rt.clone())),
-            llm_bin: Ok(Some(llm.clone())),
-        };
-        assert_eq!(
-            strassen_only.select("acme/custom-dit").unwrap(),
-            ExecutorChoice::Native(NativeExecutor::Strassen(rt.clone()))
-        );
-        assert_eq!(
-            strassen_only.select("cozy-creator/llm").unwrap(),
-            ExecutorChoice::Native(NativeExecutor::Llm(llm.clone()))
-        );
-
-        // 7. COZY_STRASSEN_ONLY=1 without cozy-runtime refuses loudly (never falls back to uv)
-        let strassen_only_missing = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Auto),
-            strassen_only: Ok(true),
-            runtime_bin: Ok(None),
-            llm_bin: Ok(None),
-        };
-        assert_eq!(
-            strassen_only_missing.select("cozy/flux-2").unwrap_err().code,
-            "native_executor_missing"
-        );
-
-        // 8. COZY_STRASSEN_ONLY=1 + COZY_EXECUTOR_BACKEND=python is an explicit conflict
-        let conflict = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Python),
-            strassen_only: Ok(true),
+            strassen_only: parse_strassen_only_env(Ok("0".into())),
             runtime_bin: Ok(Some(rt)),
             llm_bin: Ok(Some(llm)),
         };
         assert_eq!(
-            conflict.select("cozy/flux-2").unwrap_err().code,
-            "native_executor_conflict"
+            retired_flag.select("cozy-creator/flux-2").unwrap_err().code,
+            "legacy_python_executor_retired"
         );
 
-        // 9. Invalid COZY_STRASSEN_ONLY value refuses loudly
+        // 6. Invalid COZY_STRASSEN_ONLY value refuses loudly.
         let bad_flag = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Auto),
-            strassen_only: Err(NativeRefusal {
-                code: "native_executor_config_invalid",
-                detail: "invalid bool".into(),
-            }),
+            backend: Ok(ExecutorBackend::Strassen),
+            strassen_only: parse_strassen_only_env(Ok("maybe".into())),
             runtime_bin: Ok(None),
             llm_bin: Ok(None),
         };
@@ -1688,9 +1559,7 @@ mod tests {
 
         let seal = Seal::prepare(&seal_root, "testinc01", identity, "").unwrap();
         let config = ExecutorConfig {
-            within: false,
-            python: PathBuf::new(),
-            native: Some(native),
+            native,
             root: exec_root,
             socket,
             environment: BTreeMap::new(),
@@ -1710,9 +1579,6 @@ mod tests {
         assert!(executor.hello.runtime_version.starts_with("cozy-runtime/"));
         assert_eq!(executor.hello.releases, 1);
         assert_eq!(executor.hello.previews, 1);
-
-        // Prestarting codec on a native executor must cleanly no-op (zero Python spawned).
-        executor.codec().prestart();
 
         // Start
         let start = executor

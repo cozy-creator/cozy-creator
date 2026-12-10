@@ -427,19 +427,9 @@ enum Prepared {
 }
 
 /// What a client following `run` before its ask goes again is told, when it is its machine's update to this cozy's minor.
-async fn updating(api: &Arc<Api>, run: &api::calcifer::Run, project: bool) -> Option<Note> {
+async fn updating(_api: &Arc<Api>, run: &api::calcifer::Run, _project: bool) -> Option<Note> {
     let machine = run.machine.as_deref().filter(|_| run.kind == RunKind::Update)?;
     let own = crate::update::this_release();
-    // `local` on this cozy's Engine below its Runtime minor moves its Runtime alone (cl-1254): said as a project's move says it (cl-1055).
-    if let Some(frame) = api.machines.frame(machine).filter(|frame| crate::update::same_minor(&frame.version, own))
-        && let Ok(Some(to)) = api.machines.own_runtime(machine, &frame).await
-    {
-        let release = match project {
-            true => "this project".to_owned(),
-            false => format!("cozy {own}"),
-        };
-        return Some(crate::floor::Upgrade { machine: machine.to_owned(), from: frame.runtime, to, release }.note());
-    }
     Some(Note { level: NoteLevel::Info, message: format!("Updating {machine} to cozy {own} first.") })
 }
 
@@ -681,13 +671,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         notes.push(moved.clone());
     }
     notes.extend(cozy);
-    // Its machine's Runtime moves first to one that runs the release (cl-952): the run waits behind that update.
-    if let (Resolved::Release { upgrade: Some(upgrade), .. }, For::Run) = (&resolved, purpose)
-        && matches!(&submit.on, On::Machine(name) if *name == upgrade.machine)
-        && api.machines.upgrade(upgrade).await?.is_some()
-    {
-        notes.push(upgrade.note());
-    }
     Ok(Prepared::Run { submit, notes, offers })
 }
 

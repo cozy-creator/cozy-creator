@@ -1,4 +1,4 @@
-//! The executor's launch: its trampoline, inherited environment and seal.
+//! The executor's launch: native process command, inherited environment and seal.
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -29,92 +29,15 @@ pub(crate) fn egid() -> u32 {
     0
 }
 
-/// Reuse Runtime's pre-CUDA seal: expected parent, parent-death SIGKILL, no_new_privs and
-/// OOM score. Every child gets its own process group, so a kill
-/// reaches the descendants that stayed in it and a terminal signal to the machine does not.
-#[cfg(unix)]
-pub(crate) fn trampoline(python: &Path, scope: Option<&platform::contain::Scope>) -> io::Result<Command> {
-    let mut command = Command::new(python);
-    platform::process::inherit_nothing(&mut command);
-    command
-        .args([
-            "-I",
-            "-m",
-            "cozy_runtime.internal.trampoline",
-            "--expect-parent",
-        ])
-        .arg(std::process::id().to_string())
-        .args(["--oom-adj", "1000"]);
-    // The trampoline joins the executor's own cgroup before anything is imported; a token
-    // scope and the process group (set below) need nothing of it.
-    match scope {
-        Some(scope) => command.args(scope.trampoline_args()),
-        None => command.args(["--scope-backend", "inherit"]),
-    };
-    command.process_group(0).arg("--").arg(python);
-    Ok(command)
-}
-
-/// Windows: no trampoline. The executor starts as its Python, its tree held by the machine's
-/// handle on it; there is no parent-death signal and no seal of privileges.
-/// A venv's python.exe is a launcher that starts the interpreter as its child, which would make
-/// the executor a stranger's child: the interpreter starts itself, told its venv as the launcher
-/// tells it ([`interpreter_environment`]).
-#[cfg(windows)]
-pub(crate) fn trampoline(python: &Path, _scope: Option<&platform::contain::Scope>) -> io::Result<Command> {
-    interpreter(python)
-}
-
-/// Direct launch command for a native Rust executor (`cozy-runtime` / `cozy-llm`): zero Python
-/// trampoline, clean inherited handle set, and its own process group on Unix so `pgid == pid`
-/// and teardown kills only the executor's group.
+/// Direct launch command for a native Rust executor (`cozy-runtime` / `cozy-llama` / `cozy-llm`):
+/// clean inherited handle set, and its own process group on Unix so `pgid == pid` and teardown
+/// kills only the executor's group.
 pub(crate) fn native_command(binary: &Path) -> io::Result<Command> {
     let mut command = Command::new(binary);
     platform::process::inherit_nothing(&mut command);
     #[cfg(unix)]
     command.process_group(0);
     Ok(command)
-}
-
-/// `python` with no seal, for the machine's own work in an environment (its bytecode), which a
-/// PyTorch base with no Runtime does too. On Windows, the interpreter `trampoline` starts.
-pub(crate) fn interpreter(python: &Path) -> io::Result<Command> {
-    #[cfg(windows)]
-    let mut command = Command::new(venv_home(python)?.map_or_else(|| python.into(), |home| home.join("python.exe")));
-    #[cfg(unix)]
-    let mut command = Command::new(python);
-    platform::process::inherit_nothing(&mut command);
-    Ok(command)
-}
-
-/// The environment `trampoline`'s interpreter needs beside the executor's own: on Windows, the
-/// venv python it stands in for (`__PYVENV_LAUNCHER__`, CPython's own handoff). None elsewhere.
-pub(crate) fn interpreter_environment(python: &Path) -> io::Result<Option<(&'static str, PathBuf)>> {
-    #[cfg(windows)]
-    if venv_home(python)?.is_some() {
-        return Ok(Some(("__PYVENV_LAUNCHER__", python.to_path_buf())));
-    }
-    let _ = python;
-    Ok(None)
-}
-
-/// The base interpreter's directory a venv's `pyvenv.cfg` names (`home`); None for a Python that
-/// is no venv's.
-#[cfg(windows)]
-fn venv_home(python: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(venv) = python.parent().and_then(Path::parent) else {
-        return Ok(None);
-    };
-    let text = match fs::read_to_string(venv.join("pyvenv.cfg")) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let home = text.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        (key.trim() == "home").then(|| PathBuf::from(value.trim()))
-    });
-    home.map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pyvenv.cfg names no home"))
 }
 
 /// Runtime `child_env.ERASED_PREFIXES`: inherited names no executor sees. The seal imposes

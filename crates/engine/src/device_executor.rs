@@ -1,4 +1,4 @@
-//! Existing Runtime device-executor control seam. Models and codecs remain in Python SDK.
+//! Native Rust device-executor control seam (`cozy-runtime` / `cozy-llama`).
 use platform::process::{Birth, Exact};
 use crate::{
     execution::open_artifact,
@@ -8,19 +8,16 @@ use crate::{
 };
 pub(crate) use executor_api::{
     Answer, Binding, ByteGrant, CallInterface, CallProgress, Cancel, CheckpointItem,
-    Command, Construction, Event, Fork, Frame, Hello, HostFrame, InputFile, InputMetadata, Invoke, Kind, Load, Map, MemoSettings, ModelNeed, ModelPrefetch, Outcome,
+    Command, Construction, Event, Fork, Frame, Hello, InputFile, InputMetadata, Invoke, Kind, Load, Map, MemoSettings, ModelNeed, ModelPrefetch, Outcome,
     Output, PrepareRequest, Preview, Publish, Request, SavedFile,
     StageMemoStore, Start, RESULT_DOCUMENT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use platform::{
-    durable::Mode as _,
-    ipc::{LocalListener, LocalStream},
-};
+use platform::ipc::{LocalListener, LocalStream};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ExitStatus, Stdio},
@@ -28,15 +25,12 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(unix)]
-use std::os::{fd::AsRawFd, unix::process::ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ExecutorConfig {
-    /// Its code is a project's own (cl-984): it runs from its root, in that project.
-    pub within: bool,
-    pub python: PathBuf,
-    /// Native Rust executor (`cozy-runtime` / `cozy-llm`) when running with zero Python / zero `uv`.
-    pub native: Option<crate::native_executor::NativeExecutor>,
+    /// Native Rust executor (`cozy-runtime` / `cozy-llama`).
+    pub native: crate::native_executor::NativeExecutor,
     pub root: PathBuf,
     pub socket: PathBuf,
     /// Explicitly configured locations. Credentials never enter this child.
@@ -230,7 +224,6 @@ pub(crate) struct DeviceExecutor {
     root: PathBuf,
     socket: PathBuf,
     _generation_hold: Option<Arc<File>>,
-    codec: Arc<Codec>,
     retained: Vec<Box<dyn Send>>,
     cancellation: Cancellation,
     /// Where its stderr stood when the request it serves began.
@@ -477,188 +470,6 @@ impl std::error::Error for EndedBeforeStart {}
 /// How an executor ended: its status, and the descendants killed after it.
 pub(crate) type Ended = crate::process::Reaped;
 
-#[derive(Clone)]
-pub(crate) struct CodecConfig {
-    pub python: PathBuf,
-    pub environment: BTreeMap<String, String>,
-    pub generation_hold: Option<Arc<File>>,
-}
-
-/// The selected SDK's encoder for codecs this machine does not encode itself (audio,
-/// video): one reusable helper per executor. Owned output work retains it after the executor
-/// returns or exits; machine death closes its stdin. Its generation and log outlive the helper.
-pub(crate) struct Codec {
-    config: CodecConfig,
-    log: PathBuf,
-    /// Opened before the executor is returned; its directory may disappear afterward.
-    stderr: Mutex<Option<File>>,
-    helper: Mutex<Option<CodecHelper>>,
-}
-struct CodecHelper {
-    child: Child,
-    input: std::process::ChildStdin,
-    output: std::io::BufReader<std::process::ChildStdout>,
-}
-impl Drop for CodecHelper {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-impl Codec {
-    pub(crate) fn new(config: CodecConfig, log: PathBuf) -> Self {
-        Self {
-            config,
-            log,
-            stderr: Mutex::new(None),
-            helper: Mutex::new(None),
-        }
-    }
-    /// Start the helper now if none runs, so a call's first output does not wait for its
-    /// interpreter and imports (0.4-0.6 s on a pod); `encode` starts one if this could not.
-    /// No-ops on native Rust executors, which carry no Python interpreter.
-    pub(crate) fn prestart(&self) {
-        if self.config.python.as_os_str().is_empty() {
-            return;
-        }
-        let mut helper = self.helper.lock().unwrap();
-        if helper.is_none() {
-            match self.spawn() {
-                Ok(started) => *helper = Some(started),
-                Err(error) => tracing::warn!("encoder prestart: {error}"),
-            }
-        }
-    }
-    /// Retain the log inode before an idle executor can be ended or its root removed.
-    pub(crate) fn retain_log(&self) -> io::Result<()> {
-        let mut stderr = self.stderr.lock().unwrap();
-        if stderr.is_none() {
-            *stderr = Some(OpenOptions::new().create(true).read(true).append(true)
-                .mode(0o600).open(&self.log)?);
-        }
-        Ok(())
-    }
-    fn stderr_tail(&self) -> String {
-        use std::io::{Seek, SeekFrom};
-        let read = || -> io::Result<Vec<u8>> {
-            let stderr = self.stderr.lock().unwrap();
-            let mut file = stderr.as_ref().ok_or_else(|| io::Error::other("encoder log unopened"))?.try_clone()?;
-            let end = file.metadata()?.len();
-            file.seek(SeekFrom::Start(end.saturating_sub(4096)))?;
-            let mut bytes = Vec::new();
-            file.take(4096).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        read().map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
-    }
-    fn spawn(&self) -> io::Result<CodecHelper> {
-        self.retain_log()?;
-        let stderr = self.stderr.lock().unwrap().as_ref().expect("retained encoder log").try_clone()?;
-        #[cfg(unix)]
-        let hold = self
-            .config
-            .generation_hold
-            .as_ref()
-            .map(|hold| hold.as_raw_fd());
-        let mut command = std::process::Command::new(&self.config.python);
-        platform::process::inherit_nothing(&mut command);
-        command
-            .args(["-I", "-m", "cozy_runtime.cli.main", "frame-codec"])
-            .env_clear()
-            .envs(&self.config.environment)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(stderr);
-        // The retained generation hold stays open in the codec.
-        #[cfg(unix)]
-        platform::process::keep_open(&mut command, hold.into_iter().collect());
-        let mut child = command.spawn()?;
-        // A project's own codec holds its frames: its view keeps this birth too, so a lock that can't reach this machine ends it (cl-1064).
-        if let Err(error) = Birth::of(child.id()).map_err(io::Error::from).and_then(|birth| crate::private_io::record_birth(&self.config.python, &birth)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-        let input = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("codec stdin missing"))?;
-        let output = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("codec stdout missing"))?;
-        Ok(CodecHelper {
-            child,
-            input,
-            output: std::io::BufReader::new(output),
-        })
-    }
-    /// Encodes `frames` with the Runtime's `cozy-runtime frame-codec`, each into its owned spool
-    /// name: the media type of each, by handle.
-    fn encode(&self, spool: &Path, frames: &[HostFrame]) -> io::Result<BTreeMap<String, String>> {
-        use std::io::BufRead;
-        if self.config.python.as_os_str().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "native executor returned raw frames requiring Python frame-codec, but no Python interpreter is configured",
-            ));
-        }
-        #[derive(Serialize)]
-        struct Encode<'a> {
-            #[serde(flatten)]
-            frame: &'a HostFrame,
-            name: String,
-        }
-        let frames = (frames.iter())
-            .map(|frame| Ok(Encode { frame, name: spool_name(&frame.handle)? }))
-            .collect::<io::Result<Vec<_>>>()?;
-        let mut helper = self.helper.lock().unwrap();
-        if helper.is_none() {
-            *helper = Some(self.spawn()?);
-        }
-        let request = serde_json::json!({"spool": spool, "frames": frames});
-        let mut line = serde_json::to_vec(&request)?;
-        line.push(b'\n');
-        let mut answer = String::new();
-        let exchanged = (|| {
-            let current = helper.as_mut().expect("spawned codec helper");
-            current.input.write_all(&line)?;
-            current.input.flush()?;
-            current.output.read_line(&mut answer)
-        })();
-        match exchanged {
-            Ok(n) if n > 0 => {}
-            Ok(_) | Err(_) => {
-                helper.take(); // the next output starts a fresh helper
-                return Err(io::Error::other(format!(
-                    "selected SDK encoder stopped; {}: {}",
-                    self.log.display(), self.stderr_tail()
-                )));
-            }
-        }
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Answer {
-            Done { media: BTreeMap<String, String> },
-            Refused { error: String },
-        }
-        match serde_json::from_str::<Answer>(&answer).map_err(io::Error::other)? {
-            Answer::Done { media } => Ok(media),
-            Answer::Refused { error } => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("selected SDK encoder refused: {error}"),
-            )),
-        }
-    }
-}
-
-impl Drop for Codec {
-    fn drop(&mut self) {
-        // The helper exits before its generation/log owners are released, including on Windows.
-        drop(self.helper.get_mut().unwrap_or_else(|error| error.into_inner()).take());
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct AssetBinding {
     pub output_id: String,
@@ -708,12 +519,11 @@ pub(crate) fn adjustments(id: &str, reply: &Frame) -> Vec<crate::journal::Adjust
 }
 
 pub(crate) fn postprocess(
-    codec: &Codec,
     spool: &Path,
     reply: &Frame,
 ) -> io::Result<(Value, Vec<AssetBinding>)> {
     let result = read_result(spool, reply)?;
-    // A tree is held as its manifest and member files; the encoders bind every other output.
+    // A tree is held as its manifest and member files; native executors encode every other output directly.
     // Custody (`Engine::managed_result`) reads each bound file once, hashing as it copies.
     let (trees, files): (Vec<_>, Vec<_>) =
         reply.outputs.iter().cloned().partition(|o| o.kind == "tree");
@@ -721,12 +531,13 @@ pub(crate) fn postprocess(
         outputs: files,
         ..reply.clone()
     };
-    // Every frame is encoded by the SDK's one encoder, the one an author's test runs.
-    let media = match reply.frames.is_empty() {
-        true => BTreeMap::new(),
-        false => codec.encode(spool, &reply.frames)?,
-    };
-    let mut bindings = bind(spool, reply, &media)?;
+    if !reply.frames.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "legacy Python frame-codec is retired; native executors must encode output assets directly",
+        ));
+    }
+    let mut bindings = bind(spool, reply)?;
     for tree in &trees {
         bindings.push(tree_binding(spool, tree)?);
     }
@@ -828,8 +639,8 @@ fn spool_name(reference: &str) -> io::Result<String> {
     }
 }
 
-/// Binds every output to its spool file, its frames' media types from `media`.
-fn bind(spool: &Path, reply: &Frame, media: &BTreeMap<String, String>) -> io::Result<Vec<AssetBinding>> {
+/// Binds every output to its spool file.
+fn bind(spool: &Path, reply: &Frame) -> io::Result<Vec<AssetBinding>> {
     let invalid = |detail: &str| io::Error::new(io::ErrorKind::InvalidData, detail.to_string());
     let mut total = 0u64;
     let mut bindings = vec![];
@@ -851,7 +662,7 @@ fn bind(spool: &Path, reply: &Frame, media: &BTreeMap<String, String>) -> io::Re
             asset_ref: output.asset_ref.clone(),
             name,
             kind: output.kind.clone(),
-            media_type: media.get(&output.asset_ref).unwrap_or(&output.media_type).clone(),
+            media_type: output.media_type.clone(),
             length,
         });
     }
@@ -874,33 +685,13 @@ impl DeviceExecutor {
     ) -> io::Result<Self> {
         let (listener, environment) = endpoint(&config)?;
         let scope = scope(&config)?;
-        let is_native = config.native.is_some();
-        let mut command = if let Some(native) = &config.native {
-            let mut command = crate::launch_identity::native_command(native.binary())?;
-            command
-                .args(native.spawn_args(&config.socket, &config.root))
-                .env_clear()
-                .envs(&environment)
-                .envs(scope.as_deref().and_then(platform::contain::Scope::environment))
-                .current_dir(&config.root);
-            command
-        } else {
-            let mut command =
-                crate::launch_identity::trampoline(&config.python, scope.as_deref())?;
-            command
-                .args(["-I", "-m", "cozy_runtime.internal.executor", "--socket"])
-                .arg(&config.socket)
-                .arg("--root")
-                .arg(&config.root)
-                .env_clear()
-                .envs(&environment)
-                .envs(scope.as_deref().and_then(platform::contain::Scope::environment))
-                .envs(crate::launch_identity::interpreter_environment(&config.python)?);
-            if config.within {
-                command.current_dir(&config.root);
-            }
-            command
-        };
+        let mut command = crate::launch_identity::native_command(config.native.binary())?;
+        command
+            .args(config.native.spawn_args(&config.socket, &config.root))
+            .env_clear()
+            .envs(&environment)
+            .envs(scope.as_deref().and_then(platform::contain::Scope::environment))
+            .current_dir(&config.root);
         command
             .stdin(Stdio::null())
             .stdout(File::create(config.root.join("stdout.log"))?)
@@ -920,21 +711,15 @@ impl DeviceExecutor {
             Some(launcher) => launcher.spawn(command)?,
             None => command.spawn()?,
         };
-        // Native Rust executors (and Windows Python executors) do not run the Python trampoline,
-        // so move the child into its containment scope immediately after spawn.
-        let needs_adopt = is_native || cfg!(windows);
-        let child = if needs_adopt {
-            match scope.as_deref().map(|scope| scope.adopt(child.id())) {
-                Some(Err(error)) => {
-                    let mut child = child;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error.into());
-                }
-                _ => child,
+        // Move the native executor child into its containment scope immediately after spawn.
+        let child = match scope.as_deref().map(|scope| scope.adopt(child.id())) {
+            Some(Err(error)) => {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
             }
-        } else {
-            child
+            _ => child,
         };
         let launched = Unready {
             pid: child.id(),
@@ -944,7 +729,7 @@ impl DeviceExecutor {
             birth: None,
             scope,
         };
-        Self::connect(config, listener, environment, launched, on_birth)
+        Self::connect(config, listener, launched, on_birth)
     }
 
     /// An executor forked from this import-only one (`fork/1`), its imports done. It dials
@@ -1000,7 +785,7 @@ impl DeviceExecutor {
             birth: None,
             scope,
         };
-        Self::connect(config, listener, environment, launched, on_birth)
+        Self::connect(config, listener, launched, on_birth)
             .map(|executor| Forked::Ready(Box::new(executor)))
     }
 
@@ -1010,18 +795,9 @@ impl DeviceExecutor {
     fn connect(
         config: ExecutorConfig,
         listener: LocalListener,
-        environment: BTreeMap<String, String>,
         mut unready: Unready,
         on_birth: impl FnOnce(&Birth, &Cancellation) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let codec = Arc::new(Codec::new(
-            CodecConfig {
-                python: config.python.clone(),
-                environment,
-                generation_hold: config.generation_hold.clone(),
-            },
-            config.root.join("codec.stderr.log"),
-        ));
         let pid = unready.pid;
         let birth = Birth::of(pid)?;
         let exact = Exact::open(&birth)?
@@ -1044,8 +820,6 @@ impl DeviceExecutor {
             stopping: Arc::default(),
         };
         on_birth(&birth, &cancellation)?;
-        // A project's own code: its view keeps this birth, so a lock that can't reach this machine ends it (cl-1064).
-        if config.within { crate::private_io::record_birth(&config.python, &birth)?; }
         // Wait for connection OR observed process death. No elapsed-time startup kill.
         let Some(stream) = listener.accept_unless(&exact)? else {
             let status = unready.ended()?;
@@ -1076,7 +850,6 @@ impl DeviceExecutor {
             root: config.root,
             socket: config.socket,
             _generation_hold: config.generation_hold,
-            codec,
             retained: Vec::new(),
             cancellation,
             log_from: 0,
@@ -1115,9 +888,6 @@ impl DeviceExecutor {
         unready.pid = 0;
         executor.hello = hello.hello;
         Ok(executor)
-    }
-    pub(crate) fn codec(&self) -> Arc<Codec> {
-        self.codec.clone()
     }
     /// The machine tier this executor's memoized stages look up and store in.
     pub(crate) fn keep_memo(&mut self, memo: Arc<crate::memo::Memo>) {
@@ -1361,14 +1131,6 @@ impl DeviceExecutor {
             line: Arc::default(),
             stopping: Arc::default(),
         };
-        let codec = Arc::new(Codec::new(
-            CodecConfig {
-                python: PathBuf::new(),
-                environment: BTreeMap::new(),
-                generation_hold: None,
-            },
-            PathBuf::new(),
-        ));
         Ok(Self {
             child: Some(child),
             forked: false,
@@ -1380,7 +1142,6 @@ impl DeviceExecutor {
             root: PathBuf::new(),
             socket: PathBuf::new(),
             _generation_hold: None,
-            codec,
             retained,
             cancellation,
             log_from: 0,

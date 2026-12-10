@@ -78,8 +78,6 @@ pub(crate) struct MachineIdentity {
     pub gpu_samples: Option<std::path::PathBuf>,
     /// `shared` or `dedicated` (`machine.mode`, else by its lifetime).
     pub mode: &'static str,
-    /// Where its PyTorch layer comes from.
-    pub torch: crate::published::layer::Torch,
     /// The engines before this one that can't exit, each until it does (cl-977).
     pub stuck: Arc<crate::machine::stuck::Before>,
     /// Why nothing can run here (cl-977).

@@ -69,14 +69,6 @@ macro_rules! looked_for {
 /// Every tool cozy uses, in the order `cozy doctor` lists them.
 pub const TOOLS: &[Tool] = &[
     Tool {
-        name: "uv",
-        side: Side::Computer,
-        class: Class::Optional,
-        cost: "Python packages can't be authored, locked or published here",
-        install: Install::Fetched,
-        probe: uv,
-    },
-    Tool {
         name: "git",
         side: Side::Computer,
         class: Class::Essential,
@@ -249,93 +241,6 @@ pub fn extract(archive: &Archive, bytes: &mut (impl std::io::Read + std::io::See
         }
     }
     Ok(())
-}
-
-/// The uv cozy fetches where this computer or machine brings none: one version everywhere.
-pub const UV_VERSION: &str = "0.12.24";
-
-/// This OS/CPU's uv archive, or none where no build is pinned.
-pub fn uv_build() -> Option<Archive> {
-    macro_rules! astral {
-        ($triple:literal, $sha256:literal) => {
-            Some(Archive {
-                url: concat!(
-                    "https://github.com/astral-sh/uv/releases/download/0.12.24/uv-",
-                    $triple,
-                    ".tar.gz"
-                ),
-                sha256: $sha256,
-                members: &[(concat!("uv-", $triple, "/uv"), "uv")],
-            })
-        };
-    }
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => astral!(
-            "x86_64-unknown-linux-gnu",
-            "b4dfaef47d491a7296981f8374a4595f55dbf84e8937c8ecd2983574d8bb3da6"
-        ),
-        ("linux", "aarch64") => astral!(
-            "aarch64-unknown-linux-gnu",
-            "5231be65f496304623895dacdbf1de8504fec90303684bdf05805aa34414dd21"
-        ),
-        ("macos", "aarch64") => astral!(
-            "aarch64-apple-darwin",
-            "0c4346de7abdb49495b393b9ec809fe387aa43e586be20fecb972216c1e71732"
-        ),
-        ("windows", "x86_64") => Some(Archive {
-            url: "https://github.com/astral-sh/uv/releases/download/0.12.24/uv-x86_64-pc-windows-msvc.zip",
-            sha256: "7c38608c8a18ee137d748a1773053b07ec8f3a30fab49aebaa6f4e4efeceb019",
-            members: &[("uv.exe", "uv.exe")],
-        }),
-        ("windows", "aarch64") => Some(Archive {
-            url: "https://github.com/astral-sh/uv/releases/download/0.12.24/uv-aarch64-pc-windows-msvc.zip",
-            sha256: "4b783bda5cc44bbae0651a837223873a7acee31152381aef5fc86ef6bef25997",
-            members: &[("uv.exe", "uv.exe")],
-        }),
-        _ => None,
-    }
-}
-
-/// uv's index answers lag a release (cl-846, cl-858): uv serves a page from its cache for the page's max-age (PyPI's:
-/// 10 minutes), and some of PyPI's CDN edges list an upload minutes late, which no refresh reaches. The arguments
-/// that let each of `packages` move to its newest release, its page read afresh.
-pub fn uv_upgrade<'a>(packages: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-    packages.into_iter().flat_map(|package| ["--upgrade-package", package, "--refresh-package", package]).collect()
-}
-
-/// `attempt` (told whether to read every index page afresh: uv's `--refresh`) until uv no longer refuses for an index
-/// that lists no release meeting a requirement: once more at once, refreshed, then as long as `wait` waits out a pause
-/// for the index to catch up (it answers false to stop). `said` is uv's words in a failure, none for any other.
-pub fn uv_listed<T, E>(mut attempt: impl FnMut(bool) -> Result<T, E>, said: impl Fn(&E) -> Option<&str>, mut wait: impl FnMut() -> bool) -> Result<T, E> {
-    let mut refresh = false;
-    loop {
-        match attempt(refresh) {
-            Err(e) if said(&e).is_some_and(uv_unlisted) && (!refresh || wait()) => refresh = true,
-            done => return done,
-        }
-    }
-}
-
-/// uv's refusal for an index that lists no release meeting a requirement.
-fn uv_unlisted(said: &str) -> bool {
-    said.contains("No solution found") && (said.contains("there is no version of") || said.contains("is available") || said.contains("unsatisfiable"))
-}
-
-/// The pinned uv's directory under `tools`.
-pub fn uv_dir(tools: &Path) -> PathBuf {
-    tools.join("uv").join(UV_VERSION)
-}
-
-/// The pinned uv in `tools`, else uv on `path`.
-pub fn uv(tools: &Path, path: &[PathBuf]) -> Option<Found> {
-    std::iter::once(uv_dir(tools))
-        .chain(path.iter().cloned())
-        .map(|dir| dir.join(exe("uv")))
-        .filter(|uv| executable(uv))
-        .find_map(|uv| {
-            let version = first_line(&uv, &["--version"])?;
-            Some(Found { path: uv, version })
-        })
 }
 
 /// ffmpeg's pinned static build, one per OS/CPU: each archive held to its sha256, nothing else

@@ -1,11 +1,10 @@
 //! The tools cozy runs and never bundles, pinned builds held to their sha256, in `~/.cozy/tools`: ffmpeg (thumbnails, measures,
-//! cuts, clips), which the installers fetch (`cozy doctor --fix`) and Calcifer at its start when an install didn't, and uv (local
-//! code, authoring), fetched on its first need.
+//! cuts, clips), which the installers fetch (`cozy doctor --fix`) and Calcifer at its start when an install didn't.
 use std::path::{Path, PathBuf};
 
 use platform::{
     paths::Home,
-    tools::{self, Archive, Found, Install, Tool, install_hint},
+    tools::{self, Archive, Install, Tool, install_hint},
 };
 
 use crate::error::{Error, Kind};
@@ -14,11 +13,10 @@ use crate::error::{Error, Kind};
 pub type Say<'a> = &'a (dyn Fn(&str) + Sync);
 
 /// What cozy otherwise fetches at its first need, fetched now (`cozy doctor --fix`, which the installers run, cl-1030): each tool and
-/// what it came to, its build or why not. ffmpeg that fails is fetched again at Calcifer's next start; uv at its first need.
+/// what it came to, its build or why not. ffmpeg that fails is fetched again at Calcifer's next start.
 pub async fn prefetch(home: &Home, say: Say<'_>) -> Vec<(&'static str, Result<String, String>)> {
     let ffmpeg = ffmpeg(home, say).await.map(|found| found.build).map_err(|error| error.into_message());
-    let uv = uv(home, say).await.map(|path| path.display().to_string()).map_err(|error| error.into_message());
-    vec![("ffmpeg", ffmpeg), ("uv", uv)]
+    vec![("ffmpeg", ffmpeg)]
 }
 
 /// ffmpeg and ffprobe, with the build that answers (`ffmpeg -version`'s first line).
@@ -37,7 +35,6 @@ pub fn path() -> Vec<PathBuf> {
 /// Held by this process's one fetch of each tool: several things want it first at once, one fetches, and the rest wait and find
 /// what it fetched (cl-911: a second local code was refused `uv_unavailable` while the first fetched uv).
 static FETCHING_FFMPEG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static FETCHING_UV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The ffmpeg found usable, by the tools folder it was looked for in: finding it runs it twice (`-version`, `-encoders`), seconds on a
 /// Mac, so it's found once, not on every thumbnail and measure (cl-1054: that held up every request while 100 pictures were imported).
@@ -119,26 +116,6 @@ async fn fetch_ffmpeg(home: &Home, say: Say<'_>) -> Result<Ffmpeg, Error> {
     fetch(say, "ffmpeg", archives, &dir).await?;
     usable_ffmpeg(home).await.ok_or_else(|| {
         Error::new(Kind::Internal, "ffmpeg_unavailable", format!("The ffmpeg Cozy installed in {} doesn't run.", dir.display()))
-    })
-}
-
-/// uv: the pinned build, else PATH's, else the pinned build fetched now.
-pub async fn uv(home: &Home, say: Say<'_>) -> Result<PathBuf, Error> {
-    if let Some(found) = tools::uv(&home.tools(), &path()) {
-        return Ok(found.path);
-    }
-    let _one = FETCHING_UV.lock().await;
-    if let Some(found) = tools::uv(&home.tools(), &path()) {
-        return Ok(found.path);
-    }
-    let Some(archive) = tools::uv_build() else {
-        return Err(unpinned("uv"));
-    };
-    let dir = tools::uv_dir(&home.tools());
-    fetch(say, "uv", std::slice::from_ref(&archive), &dir).await?;
-    let found: Option<Found> = tools::uv(&home.tools(), &[]);
-    found.map(|found| found.path).ok_or_else(|| {
-        Error::new(Kind::Internal, "uv_unavailable", format!("The uv Cozy installed in {} doesn't run.", dir.display()))
     })
 }
 

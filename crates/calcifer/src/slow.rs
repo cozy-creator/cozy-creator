@@ -367,7 +367,7 @@ impl Calcifer {
             causes.push("a GPU slowed down from heat or a power limit its host set".into());
         }
         if without {
-            causes.push("the machine's Runtime has no native kernels (slower GEMMs, no FlashAttention-3)".into());
+            causes.push(format!("{machine} ran without native GPU kernels"));
         }
         if building > 0 {
             causes.push(format!("Sol attention ran dense in {building} calls while its kernel was building"));

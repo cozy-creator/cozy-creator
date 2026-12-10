@@ -20,8 +20,7 @@
 //! the disk moves (`usage`).
 use crate::{catalog::Catalog, execution::Engine};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    ffi::OsString,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -156,12 +155,6 @@ pub(crate) struct Caches<'a> {
     pub bound: &'a HashSet<String>,
     pub kernels: Option<&'a KernelCaches>,
     pub memo: Option<&'a crate::memo::Memo>,
-    /// The uv cache the machine manages (`Publisher::uv_cache`), and where the environments
-    /// that may link it are: generations, editable environments, the toolchain.
-    pub uv_cache: Option<&'a Path>,
-    pub environments: &'a [PathBuf],
-    /// Where the machine's PyTorch layer comes from: a machine's own bases go once unused.
-    pub torch: Option<&'a crate::published::layer::Torch>,
     /// The filesystem the machine's state is on (`measure`; a test's own).
     pub disk: &'a dyn Fn() -> io::Result<Disk>,
 }
@@ -171,10 +164,8 @@ pub(crate) struct Caches<'a> {
 pub(crate) enum Kind {
     Staging,
     Object,
-    UvCache,
     Editable,
     Pair,
-    Torch,
     Result,
     Log,
     Memo,
@@ -188,13 +179,11 @@ impl Kind {
         match self {
             Kind::Staging => "staging spools",
             Kind::Object => "held outputs' objects",
-            Kind::UvCache => "uv cache entries",
             Kind::Result => "result copies",
             Kind::Log => "logs",
             Kind::Memo => "memoized stages",
             Kind::Editable => "editable environments no generation names",
             Kind::Pair => "Runtime pairs no longer selected",
-            Kind::Torch => "PyTorch bases no longer used",
             Kind::Update => "update downloads",
             Kind::Generation => "package environments",
             Kind::Kernel => "kernel caches",
@@ -412,181 +401,6 @@ fn kernel_entries(caches: &KernelCaches) -> Vec<(PathBuf, PathBuf)> {
 /// symlink an image's seeded one (so overlayfs never copies its payload): an entry with a file
 /// linked twice (a hard-linked environment's, the image's own interpreter's) or one an
 /// environment under `environments` symlinks stays. uv takes the cache's `.lock` shared for
-/// each command and the publisher for a whole environment build; the pass holds it exclusively
-/// throughout, and is skipped while either holds it. An entry removed with its pointers is a
-/// cache miss to uv, which unpacks the wheel again. Nothing is removed unless every environment
-/// could be read (`sites`): an entry a scan missed would be deleted from under its environment.
-fn uv_pass(cache: &Path, environments: &[PathBuf], disk: &dyn Fn() -> io::Result<Disk>, swept: &mut Swept) -> io::Result<()> {
-    let lock = File::options().write(true).open(cache.join(".lock"));
-    let Some(_held) = lock.ok().filter(|lock| lock.try_lock().is_ok()) else {
-        return Ok(());
-    };
-    let archives = cache.join("archive-v0");
-    let mut linked = HashSet::new();
-    if let Err(error) = environments.iter().try_for_each(|root| symlinked(root, &archives, &mut linked)) {
-        tracing::warn!("reclaim keeps the whole uv cache: its environments could not all be read: {error}");
-        return Ok(());
-    }
-    // ctime is the kernel's coarse clock: a second's margin.
-    static PASSED: Mutex<Option<SystemTime>> = Mutex::new(None);
-    let since = PASSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(SystemTime::now());
-    let since = since.map(|at| at - Duration::from_secs(1));
-    let mut pointers = HashMap::new();
-    for bucket in fs::read_dir(cache).into_iter().flatten().flatten() {
-        if bucket.file_name() != "archive-v0" {
-            uv_pointers(&bucket.path(), &mut pointers);
-        }
-    }
-    let unlinked = fs::read_dir(&archives).into_iter().flatten().flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()) && !linked.contains(&entry.file_name()));
-    let mut entries: Vec<(SystemTime, PathBuf, Vec<PathBuf>)> = unlinked
-        .filter_map(|entry| Some((unlinked_since(&entry.path())?, entry.path(), pointers.remove(&entry.file_name()).unwrap_or_default())))
-        .collect();
-    entries.sort();
-    let filesystem = FileId::at(cache)?.dev;
-    for (used, path, pointers) in entries {
-        let dropped = since.is_some_and(|since| used >= since);
-        if !dropped && !unused_for(used, TTL) && disk()?.short().is_none() {
-            continue;
-        }
-        let bytes = releasable(&path, filesystem, &HashSet::new()).unwrap_or(0);
-        for pointer in &pointers {
-            remove_pointer(pointer);
-        }
-        if remove(&path) {
-            swept.add(Kind::UvCache, 1, bytes);
-        }
-    }
-    Ok(())
-}
-
-/// The site directories of every environment under `dir`, however deep and never through a link: a
-/// venv's (`pyvenv.cfg`), not looked into further, or an install target's (the toolchain's), any
-/// directory holding a `.dist-info`. A directory already gone has none. Anything else unreadable is an
-/// error, since a caller can then not say that nothing links a thing, and keeps it.
-fn sites(dir: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
-    if dir.join("pyvenv.cfg").is_file() {
-        let site = platform::paths::venv_site_packages(dir);
-        found.push(site.ok_or_else(|| io::Error::other(format!("{} has no site-packages", dir.display())))?);
-        return Ok(());
-    }
-    let entries = match fs::read_dir(dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        entries => entries?,
-    };
-    let mut target = false;
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().ends_with(".dist-info") {
-            target = true;
-        } else if entry.file_type()?.is_dir() {
-            sites(&entry.path(), found)?;
-        }
-    }
-    if target {
-        found.push(dir.to_path_buf());
-    }
-    Ok(())
-}
-
-/// The uv archives (`archive-v0/<id>` under `archives`) the environments under `dir` link by
-/// symlink, each installed distribution by its `METADATA`.
-fn symlinked(dir: &Path, archives: &Path, found: &mut HashSet<OsString>) -> io::Result<()> {
-    let mut all = vec![];
-    sites(dir, &mut all)?;
-    for site in all {
-        for entry in fs::read_dir(site)? {
-            let entry = entry?;
-            if !entry.file_name().to_string_lossy().ends_with(".dist-info") {
-                continue;
-            }
-            match fs::read_link(entry.path().join("METADATA")) {
-                Ok(target) => found.extend(target.strip_prefix(archives).ok().and_then(|rest| rest.iter().next()).map(OsString::from)),
-                // None, or a copied or hard-linked one: it links nothing here.
-                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput) => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Whether an environment under `dir` links into `base`: a site's entry pointing there.
-fn links_into(dir: &Path, base: &Path) -> io::Result<bool> {
-    let mut all = vec![];
-    sites(dir, &mut all)?;
-    for site in all {
-        for entry in fs::read_dir(site)? {
-            if fs::read_link(entry?.path()).is_ok_and(|target| target.starts_with(base)) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// uv's pointers under `dir` to an unpacked wheel in `archive-v0`, by the archive's name: a
-/// symlink, or where uv makes none (Windows) a file whose whole text is `archive-v0/<id>`. Each
-/// has sidecars beside it (`<pointer>.rev`, `.http`, `.msgpack`).
-fn uv_pointers(dir: &Path, found: &mut HashMap<std::ffi::OsString, Vec<PathBuf>>) {
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            uv_pointers(&entry.path(), found);
-            continue;
-        }
-        let target = if kind.is_symlink() {
-            fs::read_link(entry.path()).ok()
-        } else {
-            entry
-                .metadata()
-                .is_ok_and(|m| m.len() < 256)
-                .then(|| fs::read_to_string(entry.path()).ok())
-                .flatten()
-                .map(|text| PathBuf::from(text.trim()))
-        };
-        let archive = target
-            .as_deref()
-            .filter(|t| t.parent().and_then(Path::file_name) == Some("archive-v0".as_ref()));
-        if let Some(name) = archive.and_then(Path::file_name) {
-            found.entry(name.to_owned()).or_default().push(entry.path());
-        }
-    }
-}
-
-/// A uv pointer and its sidecars, before the entry it names: never a pointer to nothing.
-fn remove_pointer(pointer: &Path) {
-    let (Some(dir), Some(name)) = (pointer.parent(), pointer.file_name()) else {
-        return;
-    };
-    let sidecar = format!("{}.", name.to_string_lossy());
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&sidecar) {
-            remove(&entry.path());
-        }
-    }
-    remove(pointer);
-}
-
-/// The newest ctime under `path` (a link or unlink changes it), or None while a file under it
-/// has another link, or cannot be read.
-fn unlinked_since(path: &Path) -> Option<SystemTime> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    let changed = durable::changed(path).ok()?;
-    if metadata.is_dir() {
-        let children = fs::read_dir(path).ok()?.flatten();
-        children
-            .map(|entry| unlinked_since(&entry.path()))
-            .try_fold(changed, |newest, child| Some(newest.max(child?)))
-    } else if metadata.is_file() && durable::links(path).ok()? > 1 {
-        None
-    } else {
-        Some(changed)
-    }
-}
-
 /// TTL always; on a low disk, least recently used first until it is not (`Kind`'s order).
 pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
     // One at a time: the reclaim thread's and a store admit's (`Service::reclaim_for`).
@@ -609,9 +423,6 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
             swept.add(Kind::Staging, 1, bytes);
         }
     }
-    // Garbage first: uv entries no environment links.
-    let uv = |swept: &mut Swept| caches.uv_cache.map_or(Ok(()), |cache| uv_pass(cache, caches.environments, caches.disk, swept));
-    uv(&mut swept)?;
     let mut entries = vec![];
     let mut add = |kind, path: PathBuf, used, guard| entries.push(Entry { kind, path, used, hold: None, guard });
     // Result copies, once what they were kept for has them; until then they are durable outputs.
@@ -658,16 +469,6 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
     let generations = caches.catalog.root();
     let engine_dir = generations.parent().unwrap_or(generations);
     let mut named = HashSet::new();
-    // A machine's own PyTorch bases other than the active one: an unbound environment on one is
-    // never used again, so it goes once idle, and the base once no environment links it.
-    let inactive: Vec<(PathBuf, String)> = match caches.torch {
-        Some(torch @ crate::published::layer::Torch::Own { engine, .. }) => {
-            let active = torch.base();
-            crate::published::layer::bases(engine).into_iter().filter(|(base, _)| Some(base) != active.as_ref()).collect()
-        }
-        _ => vec![],
-    };
-    let mut stale = vec![];
     // Generations unbound by any installation, unfinished run or configured package: a
     // resolve touches `.hold`, and a holder's shared lock on it refuses collection.
     for entry in fs::read_dir(generations)?.flatten() {
@@ -681,12 +482,7 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
         {
             if entry.path().join("generation.json").is_file() {
                 let used = modified(&entry.path().join(".hold"));
-                // Not known to be on one, it is not stale.
-                let on_inactive = inactive.iter().any(|(base, _)| links_into(&entry.path().join("env"), base).unwrap_or(false));
-                match on_inactive && unused_for(used, IDLE) {
-                    true => stale.push(Entry { kind: Kind::Generation, path: entry.path(), used, hold: None, guard: None }),
-                    false => add(Kind::Generation, entry.path(), used, None),
-                }
+                add(Kind::Generation, entry.path(), used, None);
                 continue;
             }
             let lock = File::open(generations.join(".locks").join(format!("{name}.lock")));
@@ -737,24 +533,6 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
         }
         Ok(())
     };
-    for mut entry in stale {
-        discard(&mut entry, &mut swept)?;
-    }
-    for (base, version) in inactive {
-        match caches.environments.iter().try_fold(false, |used, root| Ok::<_, io::Error>(used || links_into(root, &base)?)) {
-            Ok(false) => {}
-            Ok(true) => continue,
-            Err(error) => {
-                tracing::warn!("reclaim keeps PyTorch {version}: its environments could not all be read: {error}");
-                continue;
-            }
-        }
-        let bytes = releasable(&base, filesystem, &open).unwrap_or(0);
-        if remove(&base) {
-            tracing::info!("removed PyTorch {version} ({}): not this machine's PyTorch, and no environment uses it", size(bytes));
-            swept.add(Kind::Torch, 1, bytes);
-        }
-    }
     let mut kept = vec![];
     for mut entry in entries {
         match unused_for(entry.used, TTL) {
@@ -796,10 +574,6 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
                 _ => break,
             }
         }
-    }
-    // The uv entries only the environments and bases just dropped linked.
-    if !swept.is_empty() {
-        uv(&mut swept)?;
     }
     Ok(swept)
 }
@@ -959,16 +733,13 @@ pub(crate) fn measure_reclaimable(store: &crate::storage::Store, letting: &Letti
     true
 }
 
-/// Measures what fills the disk: the TensorFS store at `store`; the package environments under
-/// `engine` (generations, editable ones: their own files, `own`) and the entries this machine
-/// added to `uv_cache` that no environment hard-links; its runs' files (inputs and outputs); the rest of
-/// `engine` (the Runtime pair, kernels, the toolchain, Pythons). And what the store could free with `letting` (`frees`), which
-/// placement weighs a call's weights against (cl-1175): Status is told when that moved.
-pub(crate) fn measure_usage(store: &crate::storage::Store, engine: &Path, uv_cache: Option<&Path>, letting: &Letting) {
+/// Measures what fills the disk: the TensorFS store at `store`; the generations under `engine`;
+/// its runs' files (inputs and outputs); and what the store could free with `letting` (`frees`),
+/// which placement weighs a call's weights against (cl-1175): Status is told when that moved.
+pub(crate) fn measure_usage(store: &crate::storage::Store, engine: &Path, letting: &Letting) {
     let (reclaimable, store) = (store.room().map_or(0, |room| room_freed(&room, letting)), store.root());
     let generations = engine.join("generations");
     let editable = engine.join("editable");
-    let skip: Vec<PathBuf> = [generations.clone(), editable.clone(), engine.join("execution")].into_iter().chain(uv_cache.map(Path::to_path_buf)).collect();
     let changed = ENVIRONMENTS_CHANGED.load(std::sync::atomic::Ordering::Acquire);
     let kept = (*ENVIRONMENTS.lock().unwrap()).filter(|(at, ..)| *at == changed).map(|(_, environments, runtime)| (environments, runtime));
     let (environments, runtime) = kept.unwrap_or_else(|| {
@@ -977,9 +748,7 @@ pub(crate) fn measure_usage(store: &crate::storage::Store, engine: &Path, uv_cac
         let homes = fs::read_dir(&editable).into_iter().flatten().flatten().flat_map(|a| fs::read_dir(a.path()).into_iter().flatten().flatten());
         let envs = homes.flat_map(|home| fs::read_dir(home.path()).into_iter().flatten().flatten()).filter(|e| e.file_name().to_string_lossy().starts_with("env-"));
         environments += envs.map(|env| own(&env.path())).sum::<u64>();
-        let added = uv_cache.into_iter().flat_map(|cache| fs::read_dir(cache.join("archive-v0")).into_iter().flatten().flatten());
-        environments += added.filter(|a| unlinked_since(&a.path()).is_some()).map(|a| du(&a.path(), &[])).sum::<u64>();
-        let runtime = du(engine, &skip);
+        let runtime = 0;
         // Kept at the count it began at: a change while it walked is walked again.
         *ENVIRONMENTS.lock().unwrap() = Some((changed, environments, runtime));
         (environments, runtime)

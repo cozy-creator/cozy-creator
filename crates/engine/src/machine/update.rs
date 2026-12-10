@@ -13,21 +13,14 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex},
 };
-use crate::process::Supervised;
 use crate::{origin::Machine, stop::Stop};
 
-/// The file in a selected pair naming its development Runtime build (`0.24.6+e9baf7a4`), which
-/// runs report: only a wheel a caller sent is one, and a package's bounds on the pair don't bind it.
-const RUNTIME_BUILD: &str = "development-runtime";
-
-/// The service's exit status asking its parent to start the service again on the selected pair.
+/// The service's exit status asking its parent to start the service again on the new binary/settings.
 pub(crate) const REPLACE_EXIT: i32 = 75;
 /// This binary's release, which an update's `from` and `to` name as `cozy`.
 const VERSION: &str = ::api::VERSION;
-const MAX_WHEEL_BYTES: u64 = 256 << 20;
 /// A dev binary's: a debug build with its debug info.
 const MAX_BINARY_BYTES: u64 = 2 << 30;
 /// A dev binary's file name where it is staged.
@@ -110,8 +103,6 @@ impl Status {
             ("waiting_activation", 1) => "waiting for a run to finish".into(),
             ("waiting_activation", n) => format!("waiting for {n} runs to finish"),
             ("queued", _) => "waiting for this machine to start or finish its current update".into(),
-            ("installing_torch", _) if self.bytes == 0 => "installing this machine's PyTorch".into(),
-            ("installing_torch", _) => format!("installing this machine's PyTorch, {} so far", crate::reclaim::size(self.bytes)),
             _ => String::new(),
         }
     }
@@ -127,9 +118,9 @@ impl Status {
     }
 }
 
-/// What an update installs of one component: a release `version` the machine fetches (PyPI's
-/// wheel; for `cozy`, its GitHub release), a dev build the caller staged (`file`, `sha256`), or a
-/// `file` at an https `url` the machine fetches, held to `sha256`.
+/// What an update installs of one component: a release `version`/tag the machine fetches, a dev
+/// build the caller staged (`file`, `sha256`), or a `file` at an https `url` the machine fetches,
+/// held to `sha256`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Choice {
     #[serde(default)]
@@ -442,25 +433,10 @@ pub(crate) fn recover_activation(paths: &Paths) -> io::Result<Recovered> {
     };
     let status = latest(paths, pending.status)?;
     match status.state.as_str() {
-        "starting" => {
-            // An activation that moves the pair must find it where the SDK link selects, however
-            // far its publication got (a crash may leave the link unwritten); a binary activation
-            // alone leaves the pair, and its link, as it was.
-            let (from, to) = (&status.from, &status.to);
-            let moves_pair = (&from.runtime, &from.tensorfs, &from.runtime_sha256, &from.tensorfs_sha256)
-                != (&to.runtime, &to.tensorfs, &to.runtime_sha256, &to.tensorfs_sha256);
-            if moves_pair {
-                for distribution in ["cozy_runtime", "tensorfs"] {
-                    if let Err(error) = existing_wheel(&paths.current_sdk_link(), distribution) {
-                        return rollback_pending(paths, &format!("activated SDK unavailable: {error}"));
-                    }
-                }
-            }
-            Ok(match pending.binary.filter(|_| swapped()) {
-                Some(launch) => Recovered::Exec(launch),
-                None => Recovered::Nothing,
-            })
-        },
+        "starting" => Ok(match pending.binary.filter(|_| swapped()) {
+            Some(launch) => Recovered::Exec(launch),
+            None => Recovered::Nothing,
+        }),
         "succeeded" => {
             remove_pending(paths)?;
             Ok(Recovered::Nothing)
@@ -551,9 +527,6 @@ fn latest(paths: &Paths, pending: Status) -> io::Result<Status> {
 
 pub(crate) struct Updates {
     paths: Paths,
-    uv: super::uv::Uv,
-    /// The Python executors run (`PackageSdk::python`): the SDK pair resolves for it.
-    python: String,
     status: Mutex<Option<Status>>,
     /// Updates submitted while another runs, in order (`queued.json`): each starts when the one
     /// before it ends, after the restart that one ends with too. None is ever refused for it.
@@ -566,14 +539,10 @@ pub(crate) struct Updates {
     /// Bumped at each write of an update's record: its log's followers read it again.
     written: tokio::sync::watch::Sender<()>,
     lifecycle: Option<Arc<super::lifecycle::Lifecycle>>,
-    /// The downloader published wheels land through (`pypi::wheel`).
+    /// The downloader signed releases land through (`release::cozy` / `release::strassen`).
     machine: Option<Arc<Machine>>,
     /// The running update's stop: its cancel ends the download in flight.
     stop: Mutex<Stop>,
-    /// The build toolchain as last probed: at start and after each install.
-    toolchain: Mutex<Option<api::machine::Toolchain>>,
-    /// What installs packages here, which holds the machine's PyTorch: set once the service serves.
-    publisher: std::sync::OnceLock<Arc<crate::published::Publisher>>,
     /// Optional restart callback for in-process hosting (replaces `supervise::leave` so an update
     /// never calls `std::process::exit` inside Calcifer).
     on_restart: std::sync::OnceLock<Arc<dyn Fn(i32) + Send + Sync>>,
@@ -587,8 +556,6 @@ pub(crate) struct Updates {
 impl Updates {
     pub(crate) fn open(
         paths: Paths,
-        uv: super::uv::Uv,
-        python: String,
         engine: Arc<crate::execution::Engine>,
         lifecycle: Option<Arc<super::lifecycle::Lifecycle>>,
         machine: Option<Arc<Machine>>,
@@ -609,8 +576,6 @@ impl Updates {
         let ended = read_json(&paths.update("ended.json")).unwrap_or_default();
         Ok(Arc::new(Self {
             paths,
-            uv,
-            python,
             status: Mutex::new(status),
             queued: Mutex::new(queued),
             ended: Mutex::new(ended),
@@ -619,8 +584,6 @@ impl Updates {
             lifecycle,
             machine,
             stop: Mutex::default(),
-            toolchain: Mutex::default(),
-            publisher: std::sync::OnceLock::new(),
             on_restart: std::sync::OnceLock::new(),
             on_retire_native: std::sync::OnceLock::new(),
             strassen_sha256: Mutex::new(None),
@@ -641,61 +604,6 @@ impl Updates {
 
     fn running(&self) -> Vec<String> {
         self.engine.read_journal(|journal| journal.started()).unwrap_or_default()
-    }
-
-    /// The build toolchain, probed once and again after each install.
-    pub(crate) fn toolchain(&self) -> api::machine::Toolchain {
-        let mut held = self.toolchain.lock().unwrap();
-        if held.is_none() {
-            *held = Some(self.probe_toolchain());
-        }
-        let mut toolchain = held.clone().unwrap_or_default();
-        if let Some(status) = self.status.lock().unwrap().as_ref().filter(|s| s.toolchain) {
-            match status.state.as_str() {
-                "failed" => toolchain.detail.clone_from(&status.error),
-                state if !status.terminal() && state != "waiting" => toolchain.state = "installing".into(),
-                _ => {}
-            }
-        }
-        toolchain
-    }
-
-    fn probe_toolchain(&self) -> api::machine::Toolchain {
-        let environment = api::config::environment();
-        let path: Vec<PathBuf> = environment.get("PATH").map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
-        let cuda_home = environment.get("CUDA_HOME").map(PathBuf::from);
-        super::toolchain::probe(&super::toolchain::dir(&self.paths.engine), cuda_home.as_deref(), &path)
-    }
-
-    /// Each kernel's verdict on this machine, as the Runtime keeps them under its kernel store.
-    /// A kernel no prebuilt served (a verdict that failed) is the build toolchain's first need: on
-    /// a machine without one, it is fetched now, once, in the background, as an update of its own.
-    pub(crate) fn kernels(self: &Arc<Self>) -> Vec<api::machine::KernelVerdict> {
-        let verdicts = super::toolchain::verdicts(&self.paths.engine.join("gpu/kernels"));
-        if verdicts.iter().any(|v| !v.ok) && self.toolchain().nvcc.is_empty() {
-            let fetch = Request {
-                operation: "toolchain-on-first-need".into(),
-                pin: None,
-                runtime: None,
-                tensorfs: None,
-                cozy: None,
-                gpu_memory_limit: None,
-                mode: None,
-                binary: None,
-                strassen: None,
-                toolchain: true,
-                torch: None,
-                notes: vec![],
-            };
-            // One already answered (installed, failed or queued) asks nothing.
-            let _ = self.request(fetch, true, |code| super::supervise::leave(code));
-        }
-        verdicts
-    }
-
-    /// Its updates' PyTorch member is installed by `publisher`, as packages' first runs install it.
-    pub(crate) fn installs_with(&self, publisher: Arc<crate::published::Publisher>) {
-        let _ = self.publisher.set(publisher);
     }
 
     /// Registers an in-process restart hook so update activation restarts the in-process local
@@ -763,25 +671,6 @@ impl Updates {
         }
     }
 
-    /// The machine's PyTorch base at `version` (`Publisher::prepare_torch`), its bytes written so far in the status.
-    fn torch(self: &Arc<Self>, version: &str) -> Result<String, crate::published::Failure> {
-        let publisher = self.publisher.get().ok_or(("machine_starting", "this machine installs no packages yet".to_owned()))?;
-        let updates = self.clone();
-        let job = crate::published::Job {
-            observer: Some(Box::new(move |_: &str, written, _| {
-                let _ = updates.set(|s| s.bytes = written);
-            })),
-            stop: Some(self.stop.lock().unwrap().clone()),
-            ..Default::default()
-        };
-        publisher.prepare_torch(version, &job)
-    }
-
-    /// Where the machine's toolchain lives, which executors find through their environment.
-    pub(crate) fn toolchain_dir(&self) -> PathBuf {
-        super::toolchain::dir(&self.paths.engine)
-    }
-
     /// After this process proved readiness: an activation in flight is committed.
     pub(crate) fn commit(&self) -> io::Result<()> {
         let result = self.commit_pending();
@@ -803,7 +692,7 @@ impl Updates {
         if !matches!(status.state.as_str(), "starting" | "succeeded") {
             return Err(invalid("cannot commit an update before software publication finished"));
         }
-        status.to = this_binary(identified(&self.paths.sdk())?);
+        status.to = this_binary(Pair::default());
         status.to.strassen_sha256 = self.strassen_sha256();
         status.error.clear();
         status.enter("succeeded");
@@ -889,12 +778,13 @@ impl Updates {
         Ok(canceled)
     }
 
-    /// The executors' Runtime/TensorFS pair.
+    /// Legacy wire shim: Python Runtime/TensorFS pair is retired (always empty).
     pub(crate) fn software(&self) -> Pair {
-        pair_in(&self.paths.sdk())
+        Pair::default()
     }
 
-    /// PUT /v1/machine/runtime/wheels/{file}: kept as staged/<sha256>/<file>.
+    /// Stage a `cozy` binary or Strassen runtime binary/bundle: kept as `staged/<sha256>/<file>`.
+    /// Legacy Python wheels (`.whl`) are refused unconditionally with `legacy_python_update_retired`.
     pub(crate) fn stage(&self, file: &str, body: &mut dyn Read) -> Result<(String, u64), (u16, String)> {
         if file.contains(['/', '\\', '\0']) || file.contains("..") || platform::release::is_strassen_sidecar_name(file) {
             return Err((
@@ -902,14 +792,14 @@ impl Updates {
                 format!("strassen_sidecar_protected: refusing to stage protected or unsafe path `{file}`"),
             ));
         }
+        refuse_legacy_python_stage(file)?;
         let strassen_file = is_strassen_stage_file(file);
-        if wheel_name(file).is_none() && file != BINARY && !strassen_file {
+        if file != BINARY && !strassen_file {
             return Err((
                 400,
-                format!("stage a cozy_runtime or tensorfs wheel, the {BINARY} binary, or a Strassen binary/bundle"),
+                format!("stage the {BINARY} binary or a Strassen binary/bundle"),
             ));
         }
-        refuse_python_stage_if_strassen_only(file, crate::native_executor::is_strassen_only())?;
         let temp = self.paths.update(&format!(
             "staged/.upload-{}",
             hex(&super::identity::random::<8>().map_err(server)?)
@@ -920,15 +810,14 @@ impl Updates {
         loop {
             let n = body
                 .read(&mut buffer)
-                .map_err(|e| (400, format!("the wheel upload broke: {e}")))?;
+                .map_err(|e| (400, format!("the upload broke: {e}")))?;
             if n == 0 {
                 break;
             }
             length += n as u64;
-            let max = if file == BINARY || strassen_file { MAX_BINARY_BYTES } else { MAX_WHEEL_BYTES };
-            if length > max {
+            if length > MAX_BINARY_BYTES {
                 let _ = fs::remove_file(&temp);
-                return Err((400, format!("{file} exceeds {} MiB", max >> 20)));
+                return Err((400, format!("{file} exceeds {} MiB", MAX_BINARY_BYTES >> 20)));
             }
             hash.update(&buffer[..n]);
             out.write_all(&buffer[..n]).map_err(server)?;
@@ -950,17 +839,17 @@ impl Updates {
         ready: bool,
         exit: fn(i32),
     ) -> Result<Status, (u16, String)> {
+        refuse_legacy_python_update(&request)?;
         let valid = !request.operation.is_empty()
             && request.operation.len() <= 128
             && request
                 .operation
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-            && (request.software() || request.torch.is_some()) != request.toolchain;
+            && request.software();
         if !valid {
-            return Err((400, "an update requires operation and software, machine settings or PyTorch, or the toolchain alone".into()));
+            return Err((400, "an update requires operation and native engine (`--engine`), Strassen runtime (`--strassen`), or machine settings".into()));
         }
-        refuse_python_update_if_strassen_only(&request, crate::native_executor::is_strassen_only())?;
         let mut current = self.status.lock().unwrap();
         if let Some(status) = current.as_ref().filter(|s| s.operation == request.operation) {
             return Ok(status.clone());
@@ -1046,7 +935,7 @@ impl Updates {
         // machine refuses it. Activation then closes admission.
         let holding = self.lifecycle.as_ref().map(|l| l.update()).transpose()
             .map_err(|refused| (503, refused.to_string()))?;
-        let mut from = this_binary(identified(&self.paths.sdk()).map_err(server)?);
+        let mut from = this_binary(Pair::default());
         from.strassen_sha256 = self.strassen_sha256();
         let mut status = Status {
             operation: request.operation.clone(),
@@ -1109,75 +998,25 @@ impl Updates {
     }
 
     fn run(self: &Arc<Self>, request: &Request, exit: fn(i32)) -> io::Result<()> {
-        if let Err((_, message)) =
-            refuse_python_update_if_strassen_only(request, crate::native_executor::is_strassen_only())
-        {
+        if let Err((_, message)) = refuse_legacy_python_update(request) {
             return Err(io::Error::other(Coded {
-                code: "strassen_only_python_update_refused",
+                code: "legacy_python_update_retired",
                 message,
             }));
         }
-        let mut from = this_binary(identified(&self.paths.sdk())?);
+        let mut from = this_binary(Pair::default());
         from.strassen_sha256 = self.strassen_sha256();
-        // This machine's own PyTorch first, beside the software, which keeps running: nothing drains or restarts for it,
-        // and a failure leaves it to the first run, as on a machine with none (cl-1030).
-        if let Some(version) = &request.torch {
-            self.set(|s| s.enter("installing_torch"))?;
-            let alone = !request.software();
-            let note = match self.torch(version) {
-                Ok(held) => format!("this machine's PyTorch: {held}"),
-                Err((code, why)) if alone => {
-                    let message = format!("this machine's PyTorch was not installed: {why}; its first run installs it");
-                    return Err(io::Error::other(Coded { code, message }));
-                }
-                Err((code, why)) => format!("this machine's PyTorch was not installed ({code}): {why}; its first run installs it"),
-            };
-            self.set(|s| {
-                s.bytes = 0;
-                s.notes.push(note);
-                if alone {
-                    s.to = from.clone();
-                    s.enter("succeeded");
-                }
-            })?;
-            if alone {
-                return Ok(());
-            }
-        }
-        // A toolchain is installed beside the software, which keeps running: nothing restarts.
-        if request.toolchain {
-            self.set(|s| {
-                s.to = from.clone();
-                s.enter("installing");
-            })?;
-            let stop = self.stop.lock().unwrap().clone();
-            let installed = super::toolchain::install(&self.toolchain_dir(), &self.uv, &stop);
-            *self.toolchain.lock().unwrap() = Some(self.probe_toolchain());
-            installed?;
-            return self.set(|s| s.enter("succeeded"));
-        }
-        // A named wheel file is compared by its bytes: a rebuilt wheel at the running version
-        // is installed, the very wheel the machine runs is not.
-        let running = |choice: &Option<Choice>, version: &str, sha256: &str| {
-            choice.as_ref().is_none_or(|c| match c.file.is_empty() {
-                true => c.version == version,
-                false => c.sha256 == sha256,
-            })
-        };
         // A binary renamed over the launch path activates too, once it runs and is the release
         // the caller named, and its previous one is kept to roll back to.
         let binary = self.binary(request)?;
-        let pair = !(running(&request.runtime, &from.runtime, &from.runtime_sha256)
-            && running(&request.tensorfs, &from.tensorfs, &from.tensorfs_sha256));
         let strassen_choice = request.strassen.as_ref().filter(|choice| {
             choice.file.is_empty() || choice.sha256 != from.strassen_sha256
         });
-        let needs_restart = pair
-            || binary.is_some()
+        let needs_restart = binary.is_some()
             || request.gpu_memory_limit.is_some()
             || request.mode.is_some();
         if !needs_restart && strassen_choice.is_none() {
-            // Nothing to install: the machine already runs this pair, binary, and Strassen build.
+            // Nothing to install: the machine already runs this binary and Strassen build.
             return self.set(|s| {
                 s.to = from.clone();
                 s.enter("succeeded");
@@ -1241,26 +1080,8 @@ impl Updates {
             let _ = fs::remove_dir_all(&prepared.staging_dir);
             return result;
         }
-        let candidate = match pair {
-            true => {
-                self.set(|s| s.enter("preparing"))?;
-                let sdk = self.paths.engine.join("sdk");
-                fs::create_dir_all(&sdk)?;
-                // On the first update this also created engine/sdk; persist that parent entry.
-                platform::durable::sync_dir(&self.paths.engine)?;
-                // Caller operation IDs are receipt identities, never filesystem paths. Every
-                // attempt prepares a fresh immutable generation, a historical operation's retry too.
-                let candidate = sdk.join(format!("candidate-{}", hex(&super::identity::random::<16>()?)));
-                fs::create_dir(&candidate)?;
-                Some(candidate)
-            }
-            false => None,
-        };
         let prepared = (|| -> io::Result<_> {
-            let mut to = match &candidate {
-                Some(candidate) => self.prepare(request, candidate)?,
-                None => from.clone(),
-            };
+            let mut to = from.clone();
             to.cozy = binary.as_ref().map_or_else(|| from.cozy.clone(), |b| b.version.clone());
             to.strassen_sha256 = prepared_strassen
                 .as_ref()
@@ -1277,10 +1098,6 @@ impl Updates {
             Ok((to, activation))
         })();
         if prepared.is_err() {
-            if let Some(candidate) = &candidate {
-                // Never selected: nothing refers to it.
-                let _ = fs::remove_dir_all(candidate);
-            }
             if let Some(ref ps) = prepared_strassen {
                 let _ = fs::remove_dir_all(&ps.staging_dir);
             }
@@ -1318,16 +1135,13 @@ impl Updates {
             if let (Some(b), Some(staged)) = (&binary, staged) {
                 super::binary::swap(&b.launch, staged)?;
             }
-            if let Some(candidate) = &candidate {
-                relink(&self.paths.current_sdk_link(), Some(candidate))?;
-            }
             self.set(|s| s.enter("starting"))
         })();
         if let Some(ref ps) = prepared_strassen {
             let _ = fs::remove_dir_all(&ps.staging_dir);
         }
         if let Err(error) = publication {
-            // Admission is still closed. Do not leave a partial SDK/binary pair available to
+            // Admission is still closed. Do not leave a partial binary/Strassen pair available to
             // newly accepted work, and do not overwrite a truthful rolled_back outcome.
             match rollback_pending(&self.paths, &format!("software publication failed: {error}")) {
                 Ok(Recovered::Nothing) => {
@@ -1350,9 +1164,9 @@ impl Updates {
             }
             return Err(error);
         }
-        tracing::info!(target: crate::config::MACHINE, 
-            "update {}: restarting on cozy {}, Runtime {} / TensorFS {}",
-            request.operation, to.cozy, to.runtime, to.tensorfs
+        tracing::info!(target: crate::config::MACHINE,
+            "update {}: restarting on cozy {}",
+            request.operation, to.cozy
         );
         // Its end, for the ledger the restarted service opens: a run held for it keeps this machine (cl-1236).
         if let Some(lifecycle) = &self.lifecycle {
@@ -1517,111 +1331,8 @@ impl Updates {
         Ok(activation)
     }
 
-    /// Stages and verifies the pair in `candidate`: what the update's `to` names.
-    fn prepare(&self, request: &Request, candidate: &Path) -> io::Result<Pair> {
-        let tensorfs = request.tensorfs.as_ref().map(|choice| self.resolve("tensorfs", choice)).transpose()?;
-        let runtime = match (&request.runtime, existing_wheel(&self.paths.sdk(), "cozy_runtime"), &tensorfs) {
-            (Some(choice), ..) => self.resolve("cozy_runtime", choice)?,
-            (None, Ok(installed), _) => installed,
-            (None, Err(_), Some(tensorfs)) => self.runtime_for(tensorfs)?,
-            (None, Err(error), None) => return Err(error),
-        };
-        let runtime = stage(candidate, &runtime, "cozy_runtime")?;
-        // A file the caller sent is a development build; a numbered prerelease it named (`url`) is a
-        // release like any other, and a package's floor on it is met as ever. The Runtime kept
-        // (a TensorFS named alone) stays what it was.
-        let development = match &request.runtime {
-            Some(file) if !file.file.is_empty() && file.url.is_empty() => build(&runtime, &file.sha256)?,
-            Some(_) => String::new(),
-            None => development_runtime(&self.paths.sdk()),
-        };
-        if !development.is_empty() {
-            fs::write(candidate.join(RUNTIME_BUILD), development)?;
-        }
-        match tensorfs {
-            None if request.runtime.is_some() => self.pair(candidate, &runtime)?,
-            tensorfs => {
-                let tensorfs = match tensorfs {
-                    Some(tensorfs) => tensorfs,
-                    None => existing_wheel(&self.paths.sdk(), "tensorfs")?,
-                };
-                let tensorfs = stage(candidate, &tensorfs, "tensorfs")?;
-                if let Err(reason) = self.compile(&[runtime, tensorfs])? {
-                    let names: Vec<String> = wheels(candidate).into_iter().map(|(d, v, _)| format!("{d} {v}")).collect();
-                    return Err(invalid(&format!("{} do not install together: {reason}; name ones that do with --runtime <version> and --tensorfs <version>", names.join(" and "))));
-                }
-            }
-        }
-        platform::durable::sync_dir(candidate)?;
-        identified(candidate)
-    }
-
-    /// A Runtime named alone keeps the machine's TensorFS when the two resolve together, else takes
-    /// the TensorFS uv resolves for the Runtime over the index, fetched from PyPI held to its digest.
-    /// One that resolves none names `--tensorfs`.
-    fn pair(&self, candidate: &Path, runtime: &Path) -> io::Result<()> {
-        if let Ok(current) = existing_wheel(&self.paths.sdk(), "tensorfs") {
-            if admits(runtime, &current) && self.compile(&[runtime.to_owned(), current.clone()])?.is_ok() {
-                return stage(candidate, &current, "tensorfs").map(drop);
-            }
-        }
-        let name = runtime.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let unresolved = |why: String| {
-            io::Error::other(Coded {
-                code: "tensorfs_unresolved",
-                message: format!("{name} resolves no TensorFS over the index ({why}); name one with --tensorfs <version>"),
-            })
-        };
-        let resolved = self.compile(&[runtime.to_owned()])?.map_err(unresolved)?;
-        let version = resolved
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("tensorfs=="))
-            .ok_or_else(|| unresolved("it requires none".into()))?;
-        let choice = Choice { version: version.into(), ..Default::default() };
-        stage(candidate, &self.resolve("tensorfs", &choice)?, "tensorfs").map(drop)
-    }
-
-    /// A TensorFS named alone on a machine with no Runtime takes the newest Runtime uv resolves
-    /// for it over the index, fetched from PyPI held to its digest. One that resolves none names
-    /// `--runtime`.
-    fn runtime_for(&self, tensorfs: &Path) -> io::Result<PathBuf> {
-        let name = tensorfs.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let unresolved = |why: String| {
-            io::Error::other(Coded {
-                code: "runtime_unresolved",
-                message: format!("no Runtime is installed and {name} resolves none over the index ({why}); name one with --runtime <version>"),
-            })
-        };
-        let resolved = self.compile_input(&format!("cozy-runtime\n{}\n", tensorfs.display()))?.map_err(unresolved)?;
-        let version = resolved
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("cozy-runtime=="))
-            .ok_or_else(|| unresolved("it resolves none".into()))?;
-        self.resolve("cozy_runtime", &Choice { version: version.into(), ..Default::default() })
-    }
-
-    /// Resolves `wheels` as a package environment installs them (uv, over the index): the pinned
-    /// requirements, or uv's reason they do not resolve. The machine never selects a pair its
-    /// environments would set aside for a release's locked Runtime.
-    fn compile(&self, wheels: &[PathBuf]) -> io::Result<Result<String, String>> {
-        self.compile_input(&wheels.iter().map(|p| p.display().to_string() + "\n").collect::<String>())
-    }
-
-    /// [`compile_sdk`] of requirement lines for the executors' Python.
-    fn compile_input(&self, input: &str) -> io::Result<Result<String, String>> {
-        let stop = self.stop.lock().unwrap().clone();
-        compile_sdk(&self.uv, &self.python, input, &stop, false)
-    }
-
-    /// A {file, sha256} at a URL or staged, or a release {version} the machine fetches: a wheel
-    /// from PyPI, `cozy` from its GitHub release, each held to the digest its source publishes.
+    /// A staged `{file, sha256}`, or a release `{version}` the machine fetches (`cozy` from GitHub Releases).
     fn resolve(&self, distribution: &str, choice: &Choice) -> io::Result<PathBuf> {
-        if !choice.url.is_empty() {
-            let machine = self.machine.as_ref().ok_or_else(|| invalid("this machine fetches nothing"))?;
-            let stop = self.stop.lock().unwrap().clone();
-            let downloads = self.paths.update("downloads");
-            return super::pypi::wheel_at(&choice.url, &choice.sha256, &choice.file, &downloads, machine, crate::origin::priority::SOFTWARE, &stop);
-        }
         if !choice.file.is_empty() {
             let path = self
                 .paths
@@ -1638,14 +1349,17 @@ impl Updates {
             return Ok(path);
         }
         if choice.version.is_empty() {
-            return Err(invalid("a pair member names a staged file or a version"));
+            return Err(invalid("an update member names a staged file or a version"));
         }
         let machine = self.machine.as_ref().ok_or_else(|| invalid("this machine fetches no releases"))?;
         let stop = self.stop.lock().unwrap().clone();
         let downloads = self.paths.update("downloads");
         match distribution {
             "cozy" => super::release::cozy(&choice.version, &downloads, machine, &stop),
-            _ => super::pypi::wheel(distribution, &choice.version, &self.uv, &self.python, &downloads, machine, &stop),
+            other => Err(io::Error::other(Coded {
+                code: "legacy_python_update_retired",
+                message: format!("legacy Python package `{other}` updates are retired; update `--engine` or `--strassen` instead"),
+            })),
         }
     }
 
@@ -1911,210 +1625,7 @@ fn restore_strassen_backups(backups: &[StrassenBackup]) -> io::Result<()> {
     }
 }
 
-/// Resolves SDK requirements for the executors' `python` over uv's configured index, read afresh (`--no-cache`). A
-/// release it doesn't list yet (minutes old: PyPI's CDN lags an upload) is waited for by uv's index rule
-/// (`platform::tools::uv_listed`, on `Backoff::published`), each wait said in the log.
-pub(crate) fn compile_sdk(uv: &super::uv::Uv, python: &str, input: &str, stop: &Stop, wheel_plan: bool) -> io::Result<Result<String, String>> {
-    let mut backoff = tensorfs::fetch::Backoff::published();
-    let compiled = platform::tools::uv_listed(
-        |_| match compile_once(uv, python, input, stop, wheel_plan) {
-            Ok(Ok(plan)) => Ok(plan),
-            Ok(Err(why)) => Err(Ok(why)),
-            Err(e) => Err(Err(e)),
-        },
-        |failed: &Result<String, io::Error>| failed.as_ref().ok().map(String::as_str),
-        || match backoff.again("the index lists no release that meets it yet", false, None) {
-            Some((pause, line)) => {
-                tracing::info!("resolving {}: {line}", input.trim().replace('\n', ", "));
-                stop.sleep(pause)
-            }
-            None => false,
-        },
-    );
-    match compiled {
-        Ok(plan) => Ok(Ok(plan)),
-        Err(Ok(why)) => Ok(Err(why)),
-        Err(Err(e)) => Err(e),
-    }
-}
-
-fn compile_once(uv: &super::uv::Uv, python: &str, input: &str, stop: &Stop, wheel_plan: bool) -> io::Result<Result<String, String>> {
-    let mut command = uv.command()?;
-    command.args(["pip", "compile"]);
-    if wheel_plan { command.args(["--format", "pylock.toml", "--only-binary", ":all:"]); }
-    let mut child = platform::process::own_group(&mut command)
-        .args(["--quiet", "--no-config", "--no-cache", "--no-header", "--no-annotate", "--python", python, "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // uv's own exit says why, should it stop before reading the input.
-    let _ = child.stdin.take().expect("piped stdin").write_all(input.as_bytes());
-    let (stdout, stderr) = (child.stdout.take().expect("piped stdout"), child.stderr.take().expect("piped stderr"));
-    let (ended, out, reason) = std::thread::scope(|scope| {
-        let drain = |mut pipe: Box<dyn Read + Send>| {
-            scope.spawn(move || {
-                let mut text = String::new();
-                let _ = pipe.read_to_string(&mut text);
-                text
-            })
-        };
-        let (out, reason) = (drain(Box::new(stdout)), drain(Box::new(stderr)));
-        let ended = crate::process::supervise_progressing(&mut child, Some(stop));
-        (ended, out.join().unwrap_or_default(), reason.join().unwrap_or_default())
-    });
-    match ended.map_err(|e| io::Error::new(e.kind(), format!("resolving with uv: {e}")))? {
-        Supervised::Exited(status) if status.success() => Ok(Ok(out)),
-        Supervised::Canceled => Err(io::Error::new(io::ErrorKind::Interrupted, "SDK resolution was canceled")),
-        Supervised::Exited(_) => {
-            let reason: Vec<&str> = reason.split_whitespace().filter(|w| !matches!(*w, "×" | "╰─▶")).collect();
-            Ok(Err(reason.join(" ").trim_end_matches('.').to_owned()))
-        }
-    }
-}
-/// Copies a verified `distribution` wheel into `candidate`, durably: where it is now. The copy is
-/// written and flushed through its own handle, since a wheel from the store is read-only (a copy
-/// keeps that) and Windows flushes only through a writable handle.
-fn stage(candidate: &Path, wheel: &Path, distribution: &str) -> io::Result<PathBuf> {
-    let name = wheel.file_name().ok_or_else(|| invalid("wheel name"))?;
-    verify_wheel(wheel, distribution)?;
-    let prepared = candidate.join(name);
-    let mut staged = fs::File::create(&prepared)?;
-    io::copy(&mut fs::File::open(wheel)?, &mut staged)?;
-    staged.sync_all()?;
-    Ok(prepared)
-}
-
-fn existing_wheel(dir: &Path, distribution: &str) -> io::Result<PathBuf> {
-    wheels(dir)
-        .into_iter()
-        .find(|(d, _, path)| d == distribution && path.is_file())
-        .map(|(_, _, path)| path)
-        .ok_or_else(|| invalid(&format!("no installed {distribution} wheel")))
-}
-
-/// Checks the wheel's METADATA names the distribution and version its file name does. A
-/// `engine` a Runtime wheel still bundles is never this machine's: its binary moves only with the
-/// `cozy` release.
-fn verify_wheel(path: &Path, distribution: &str) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let (wheel_distribution, version) =
-        wheel_name(name).ok_or_else(|| invalid("not a Runtime or TensorFS wheel"))?;
-    if wheel_distribution != distribution {
-        return Err(invalid(&format!("{name} is not a {distribution} wheel")));
-    }
-    let mut archive = zip::ZipArchive::new(fs::File::open(path)?).map_err(io::Error::other)?;
-    let metadata = format!("{distribution}-{version}.dist-info/METADATA");
-    let mut text = String::new();
-    archive
-        .by_name(&metadata)
-        .map_err(|_| invalid(&format!("{name} has no {metadata}")))?
-        .read_to_string(&mut text)?;
-    let field = |key: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key))
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    if field("Name:").to_lowercase().replace(['-', '.'], "_") != distribution
-        || field("Version:") != version
-    {
-        return Err(invalid(&format!(
-            "{name} METADATA names another distribution or version"
-        )));
-    }
-    Ok(())
-}
-
-/// The development Runtime of the selected pair in `wheels`; empty for a release.
-pub(crate) fn development_runtime(wheels: &Path) -> String {
-    fs::read_to_string(wheels.join(RUNTIME_BUILD)).unwrap_or_default()
-}
-
-/// A development Runtime wheel's version and build: the source commit it embeds, else its
-/// bytes' digest.
-fn build(path: &Path, sha256: &str) -> io::Result<String> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let (_, version) = wheel_name(name).ok_or_else(|| invalid("not a Runtime wheel"))?;
-    let mut archive = zip::ZipArchive::new(fs::File::open(path)?).map_err(io::Error::other)?;
-    let mut provenance = String::new();
-    if let Ok(mut file) = archive.by_name("cozy_runtime/_build_provenance.py") {
-        file.read_to_string(&mut provenance)?;
-    }
-    let commit = provenance.lines().find_map(|l| l.strip_prefix("COMMIT = ")).map(|c| c.trim().trim_matches('"'));
-    let id = commit.filter(|c| c.len() >= 8 && c.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or(sha256);
-    Ok(format!("{version}+{}", &id[..8]))
-}
-
-/// `cozy_runtime-0.18.102-cp312-…whl` → ("cozy_runtime", "0.18.102").
-/// Whether the Runtime wheel `runtime`'s own requirement on TensorFS admits the TensorFS wheel `tensorfs`. One it refuses
-/// isn't asked of the index, which would wait minutes for a release it doesn't list yet (cl-952: 0.45.0's TensorFS under
-/// Runtime 0.45.2 waited 8 minutes). Unread: asked.
-fn admits(runtime: &Path, tensorfs: &Path) -> bool {
-    let read = || -> Option<bool> {
-        let (_, version) = wheel_name(tensorfs.file_name()?.to_str()?)?;
-        let (distribution, release) = wheel_name(runtime.file_name()?.to_str()?)?;
-        let mut archive = zip::ZipArchive::new(fs::File::open(runtime).ok()?).ok()?;
-        let mut metadata = String::new();
-        archive.by_name(&format!("{distribution}-{release}.dist-info/METADATA")).ok()?.read_to_string(&mut metadata).ok()?;
-        let requires = metadata.lines().filter_map(|line| line.strip_prefix("Requires-Dist:").map(str::trim));
-        Some(api::release::required(requires, "tensorfs")?.contains(&version.parse().ok()?))
-    };
-    read().unwrap_or(true)
-}
-
-fn wheel_name(file: &str) -> Option<(String, String)> {
-    let stem = file.strip_suffix(".whl")?;
-    let mut parts = stem.split('-');
-    let (distribution, version) = (parts.next()?.to_lowercase(), parts.next()?.to_owned());
-    matches!(distribution.as_str(), "cozy_runtime" | "tensorfs").then_some((distribution, version))
-}
-
-fn wheels(dir: &Path) -> Vec<(String, String, PathBuf)> {
-    let mut found: Vec<_> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            let (d, v) = wheel_name(&name)?;
-            Some((d, v, e.path()))
-        })
-        .collect();
-    found.sort();
-    found
-}
-
-pub(crate) fn pair_in(dir: &Path) -> Pair {
-    let mut pair = Pair::default();
-    for (distribution, version, _) in wheels(dir) {
-        match distribution.as_str() {
-            "cozy_runtime" => pair.runtime = version,
-            _ => pair.tensorfs = version,
-        }
-    }
-    pair
-}
-
-/// The pair with each wheel's content digest: what an update compares and reports.
-fn identified(dir: &Path) -> io::Result<Pair> {
-    let mut pair = pair_in(dir);
-    for (distribution, _, path) in wheels(dir) {
-        let mut hash = tensorfs::sha256::Sha256::new();
-        io::copy(&mut fs::File::open(path)?, &mut hash)?;
-        let digest = hex(&hash.finish());
-        match distribution.as_str() {
-            "cozy_runtime" => pair.runtime_sha256 = digest,
-            _ => pair.tensorfs_sha256 = digest,
-        }
-    }
-    Ok(pair)
-}
-
+/// Reads the current target of symlink `link`, or `None` if it does not exist.
 fn previous_link(link: &Path) -> io::Result<Option<PathBuf>> {
     match fs::read_link(link) {
         Ok(target) => Ok(Some(target)),
@@ -2207,62 +1718,51 @@ fn server(error: io::Error) -> (u16, String) {
     (500, error.to_string())
 }
 
-/// Refuses Python wheel (`runtime`/`tensorfs`) and PyTorch (`torch`) update requests when
-/// `COZY_STRASSEN_ONLY=1` is active so zero-Python Strassen pods never silently ignore them and
-/// never invoke `uv`.
-fn refuse_python_update_if_strassen_only(
-    request: &Request,
-    strassen_only: Result<bool, crate::native_executor::NativeRefusal>,
-) -> Result<(), (u16, String)> {
-    match strassen_only {
-        Err(refusal) => Err((500, refusal.to_string())),
-        Ok(false) => Ok(()),
-        Ok(true) => {
-            let mut blocked = Vec::new();
-            if request.runtime.is_some() {
-                blocked.push("runtime");
-            }
-            if request.tensorfs.is_some() {
-                blocked.push("tensorfs");
-            }
-            if request.torch.is_some() {
-                blocked.push("torch");
-            }
-            if blocked.is_empty() {
-                return Ok(());
-            }
-            Err((
-                409,
-                format!(
-                    "strassen_only_python_update_refused: COZY_STRASSEN_ONLY=1 forbids Python wheel/PyTorch updates ({}); \
-                     only native engine (`cozy`), Strassen runtime (`--strassen`), and machine setting updates are permitted on zero-Python Strassen pods",
-                    blocked.join(", ")
-                ),
-            ))
-        }
+/// Unconditionally refuses legacy Python wheel (`runtime`/`tensorfs`), PyTorch (`torch`), and
+/// Python CUDA build `toolchain` update requests (`legacy_python_update_retired`).
+pub(crate) fn refuse_legacy_python_update(request: &Request) -> Result<(), (u16, String)> {
+    let mut blocked = Vec::new();
+    if request.runtime.is_some() {
+        blocked.push("runtime");
     }
+    if request.tensorfs.is_some() {
+        blocked.push("tensorfs");
+    }
+    if request.torch.is_some() {
+        blocked.push("torch");
+    }
+    if request.toolchain {
+        blocked.push("toolchain");
+    }
+    if blocked.is_empty() {
+        return Ok(());
+    }
+    Err((
+        409,
+        format!(
+            "legacy_python_update_retired: Python wheel/PyTorch/toolchain updates ({}) are retired; \
+             use `--engine` (native `cozy` binary) or `--strassen` (native Strassen runtime) instead",
+            blocked.join(", ")
+        ),
+    ))
 }
 
-/// Refuses staging Python wheel files (`cozy_runtime` / `tensorfs`) when `COZY_STRASSEN_ONLY=1`
-/// is active; staging the native `cozy` binary and Strassen runtime binaries/bundles remains permitted.
-fn refuse_python_stage_if_strassen_only(
-    file: &str,
-    strassen_only: Result<bool, crate::native_executor::NativeRefusal>,
-) -> Result<(), (u16, String)> {
+/// Unconditionally refuses staging legacy Python wheel files (`.whl`); staging the native `cozy`
+/// binary and Strassen runtime binaries/bundles remains permitted.
+fn refuse_legacy_python_stage(file: &str) -> Result<(), (u16, String)> {
     if file == BINARY || is_strassen_stage_file(file) {
         return Ok(());
     }
-    match strassen_only {
-        Err(refusal) => Err((500, refusal.to_string())),
-        Ok(false) => Ok(()),
-        Ok(true) => Err((
+    if file.ends_with(".whl") {
+        return Err((
             409,
             format!(
-                "strassen_only_python_update_refused: COZY_STRASSEN_ONLY=1 forbids staging Python wheel `{file}` \
-                 on zero-Python Strassen pods; only the native `{BINARY}` binary and Strassen runtime binaries/bundles may be staged"
+                "legacy_python_update_retired: staging Python wheel `{file}` is retired; \
+                 only the native `{BINARY}` binary and Strassen runtime binaries/bundles may be staged"
             ),
-        )),
+        ));
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2287,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn strassen_only_refuses_python_wheels_and_torch_loudly() {
+    fn legacy_python_updates_are_unconditionally_refused() {
         let choice = || Choice {
             version: "0.49.0".into(),
             ..Default::default()
@@ -2296,24 +1796,31 @@ mod tests {
         // `runtime` wheel update refused loudly.
         let mut req_runtime = empty_request();
         req_runtime.runtime = Some(choice());
-        let (code, msg) = refuse_python_update_if_strassen_only(&req_runtime, Ok(true)).unwrap_err();
+        let (code, msg) = refuse_legacy_python_update(&req_runtime).unwrap_err();
         assert_eq!(code, 409);
-        assert!(msg.contains("strassen_only_python_update_refused"));
+        assert!(msg.contains("legacy_python_update_retired"));
         assert!(msg.contains("runtime"));
 
         // `tensorfs` wheel update refused loudly.
         let mut req_tensorfs = empty_request();
         req_tensorfs.tensorfs = Some(choice());
-        let (code, msg) = refuse_python_update_if_strassen_only(&req_tensorfs, Ok(true)).unwrap_err();
+        let (code, msg) = refuse_legacy_python_update(&req_tensorfs).unwrap_err();
         assert_eq!(code, 409);
         assert!(msg.contains("tensorfs"));
 
         // `torch` update refused loudly.
         let mut req_torch = empty_request();
         req_torch.torch = Some("2.15.0".into());
-        let (code, msg) = refuse_python_update_if_strassen_only(&req_torch, Ok(true)).unwrap_err();
+        let (code, msg) = refuse_legacy_python_update(&req_torch).unwrap_err();
         assert_eq!(code, 409);
         assert!(msg.contains("torch"));
+
+        // `toolchain` update refused loudly.
+        let mut req_toolchain = empty_request();
+        req_toolchain.toolchain = true;
+        let (code, msg) = refuse_legacy_python_update(&req_toolchain).unwrap_err();
+        assert_eq!(code, 409);
+        assert!(msg.contains("toolchain"));
 
         // Mixed `binary` + `runtime` update MUST refuse loudly (never silently drop `runtime`).
         let mut req_mixed = empty_request();
@@ -2323,7 +1830,7 @@ mod tests {
         });
         req_mixed.runtime = Some(choice());
         req_mixed.tensorfs = Some(choice());
-        let (code, msg) = refuse_python_update_if_strassen_only(&req_mixed, Ok(true)).unwrap_err();
+        let (code, msg) = refuse_legacy_python_update(&req_mixed).unwrap_err();
         assert_eq!(code, 409);
         assert!(msg.contains("runtime, tensorfs"));
 
@@ -2333,7 +1840,7 @@ mod tests {
             version: "0.29.0".into(),
             ..Default::default()
         });
-        assert!(refuse_python_update_if_strassen_only(&req_binary, Ok(true)).is_ok());
+        assert!(refuse_legacy_python_update(&req_binary).is_ok());
 
         let mut req_strassen = empty_request();
         req_strassen.strassen = Some(Choice {
@@ -2341,63 +1848,43 @@ mod tests {
             sha256: "a".repeat(64),
             ..Default::default()
         });
-        assert!(refuse_python_update_if_strassen_only(&req_strassen, Ok(true)).is_ok());
+        assert!(refuse_legacy_python_update(&req_strassen).is_ok());
 
         // Mixed `strassen` + `runtime` must still refuse loudly.
         let mut req_strassen_mixed = req_strassen.clone();
         req_strassen_mixed.runtime = Some(choice());
-        let (code, msg) = refuse_python_update_if_strassen_only(&req_strassen_mixed, Ok(true)).unwrap_err();
+        let (code, msg) = refuse_legacy_python_update(&req_strassen_mixed).unwrap_err();
         assert_eq!(code, 409);
-        assert!(msg.contains("strassen_only_python_update_refused"));
+        assert!(msg.contains("legacy_python_update_retired"));
         assert!(msg.contains("runtime"));
 
         let mut req_settings = empty_request();
         req_settings.gpu_memory_limit = Some(0);
-        assert!(refuse_python_update_if_strassen_only(&req_settings, Ok(true)).is_ok());
-
-        // When `COZY_STRASSEN_ONLY` is false, Python wheel and PyTorch updates remain permitted.
-        assert!(refuse_python_update_if_strassen_only(&req_mixed, Ok(false)).is_ok());
-        assert!(refuse_python_update_if_strassen_only(&req_torch, Ok(false)).is_ok());
-
-        // Invalid `COZY_STRASSEN_ONLY` env fails loudly rather than silently permitting Python updates.
-        let invalid_env = Err(crate::native_executor::NativeRefusal {
-            code: "native_executor_config_invalid",
-            detail: "bad bool".into(),
-        });
-        let (code, msg) = refuse_python_update_if_strassen_only(&req_runtime, invalid_env).unwrap_err();
-        assert_eq!(code, 500);
-        assert!(msg.contains("native_executor_config_invalid"));
+        assert!(refuse_legacy_python_update(&req_settings).is_ok());
     }
 
     #[test]
-    fn strassen_only_refuses_staging_python_wheels_but_allows_cozy_and_strassen() {
-        let (code, msg) = refuse_python_stage_if_strassen_only(
+    fn legacy_python_wheel_staging_is_unconditionally_refused_while_cozy_and_strassen_allowed() {
+        let (code, msg) = refuse_legacy_python_stage(
             "cozy_runtime-0.49.0-cp312-cp312-manylinux_2_28_x86_64.whl",
-            Ok(true),
         )
         .unwrap_err();
         assert_eq!(code, 409);
-        assert!(msg.contains("strassen_only_python_update_refused"));
+        assert!(msg.contains("legacy_python_update_retired"));
 
-        let (code, _) = refuse_python_stage_if_strassen_only(
+        let (code, _) = refuse_legacy_python_stage(
             "tensorfs-0.29.0-cp312-cp312-manylinux_2_28_x86_64.whl",
-            Ok(true),
         )
         .unwrap_err();
         assert_eq!(code, 409);
 
-        assert!(refuse_python_stage_if_strassen_only(BINARY, Ok(true)).is_ok());
+        assert!(refuse_legacy_python_stage(BINARY).is_ok());
         for allowed in ["cozy-runtime", "cozy-llama", "cozy-llm", "libvarena.so", "strassen-bundle.tar.gz"] {
             assert!(
-                refuse_python_stage_if_strassen_only(allowed, Ok(true)).is_ok(),
-                "expected {allowed} to be allowed under COZY_STRASSEN_ONLY=1"
+                refuse_legacy_python_stage(allowed).is_ok(),
+                "expected {allowed} to be allowed"
             );
         }
-        assert!(refuse_python_stage_if_strassen_only(
-            "cozy_runtime-0.49.0-cp312-cp312-manylinux_2_28_x86_64.whl",
-            Ok(false)
-        )
-        .is_ok());
     }
 
     fn host_version_binary() -> Option<PathBuf> {
@@ -2436,8 +1923,7 @@ mod tests {
         let store = crate::storage::open(&store_dir).unwrap();
         let engine = crate::execution::Engine::open(&engine_dir, store).unwrap();
         let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
-        let uv = super::super::uv::Uv::of(dir.path(), &engine_dir, false);
-        let updates = Updates::open(paths, uv, "3.12".into(), engine, None, None).unwrap();
+        let updates = Updates::open(paths, engine, None, None).unwrap();
 
         let restarts = Arc::new(AtomicUsize::new(0));
         let retires = Arc::new(AtomicUsize::new(0));

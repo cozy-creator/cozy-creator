@@ -1,11 +1,7 @@
-//! Published packages and their models, prepared from a Hub by name (th-245) and reused: a
+//! Published packages and their models, prepared from a Hub by name (th-245) and reused:
 //! held installations and anonymous model resolutions avoid Hub reads. Capability-backed model
-//! reads verify their current root authority before reusing local bytes. Port of the
-//! Python worker's release-root preparation (package set from the release's locked
-//! requirements with uv; each model's checkpoint as the Hub resolves it for the machine's hardware,
-//! then a TensorFS download) with its `release_root_preparing` progress answers.
-pub(crate) mod environment;
-pub(crate) mod layer;
+//! reads verify their current root authority before reusing local bytes. Every package runs
+//! natively via Strassen (`cozy-runtime`) or `cozy-llama`/`cozy-llm` with zero Python and zero `uv`.
 use crate::{
     stored,
     gpu_service::{Plan, Pool, ModelGrant},
@@ -18,10 +14,9 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs::{self, File},
-    io,
+    fs::{self, File, OpenOptions},
+    io::{self, Write as _},
     path::{Path, PathBuf},
-    str::FromStr as _,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -37,58 +32,6 @@ use tensorfs::{
     fetch::{Hardware, Landed, Progress as Counted},
     format::ObjectRef,
 };
-use crate::catalog::normalized;
-
-/// This machine's Runtime/TensorFS pair: what unlocked code is offered first, and what goes over
-/// a lock whose pair it is a later patch of, or that can't speak this machine's executor protocol
-/// (`Publisher::stands_in`). Empty `requirements`: none.
-#[derive(Clone, Debug)]
-pub(crate) struct PackageSdk {
-    pub uv: crate::machine::uv::Uv,
-    pub python: String,
-    pub requirements: Vec<String>,
-    pub find_links: Option<PathBuf>,
-    /// The development Runtime an update named by its wheel file (`0.24.6+e9baf7a4`), named as such
-    /// to every run on it.
-    pub runtime_build: String,
-    /// Where this machine's PyTorch layer comes from (`layer`).
-    pub torch: layer::Torch,
-}
-
-impl PackageSdk {
-    /// The selected Runtime/TensorFS pair (an update's, else the image's); without a complete
-    /// pair, none.
-    pub(crate) fn selected(wheels: &Path, uv: crate::machine::uv::Uv, torch: layer::Torch) -> Self {
-        // An activation replaces sdk/current, not the immutable candidate directory. Freeze
-        // that selection once: both cache identity and the installer's actual wheel inputs
-        // must name the same build even when filenames/version labels repeat.
-        let wheels = platform::durable::canonical(wheels).unwrap_or_else(|_| wheels.to_path_buf());
-        let found: Vec<PathBuf> = fs::read_dir(&wheels)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|e| e == "whl"))
-            .collect();
-        let named = |prefix: &str| {
-            found.iter().any(|w| w.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix)))
-        };
-        let complete = named("cozy_runtime-") && named("tensorfs-");
-        let mut pair: Vec<String> = found.iter().map(|path| path.display().to_string()).collect();
-        pair.sort();
-        Self {
-            uv,
-            python: "3.12".into(),
-            runtime_build: match complete {
-                true => crate::machine::update::development_runtime(&wheels),
-                false => String::new(),
-            },
-            find_links: complete.then_some(wheels),
-            requirements: if complete { pair } else { vec![] },
-            torch,
-        }
-    }
-}
 
 pub(crate) struct Prepared {
     pub installation: Installation,
@@ -396,33 +339,14 @@ pub(crate) fn patiently<T>(job: &Job, mut prepare: impl FnMut() -> Result<T, Fai
     }
 }
 
-/// What one environment generation is built from: the release's card (its exact pyproject and
-/// uv.lock, its carried wheels, Python and interface), what its lock leaves to this machine, and
-/// where the release lives.
-#[derive(Clone, Copy)]
-struct Environment<'a> {
-    card: &'a Card,
-    locked: &'a Locked,
-    package: &'a str,
-    release: &'a str,
-    source: &'a hub::Source,
-    /// What the person sees while it is built (`install_stage`), its steps counted after it.
-    stage: &'a str,
-}
-
+/// Prepares and caches published native generations and their models from a Hub.
 pub(crate) struct Publisher {
-    pub(crate) sdk: PackageSdk,
-    scope_namespace: String,
     machine: Arc<Machine>,
     store: Arc<Store>,
     /// One maker per source: a second asker waits, then finds it held (runs 5393/5394).
     making: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// The run building each environment identity, which a second run waits for.
+    /// The run preparing each native generation identity, which a second run waits for.
     building: Mutex<HashMap<String, String>>,
-    /// This machine's PyTorch layer once read (`layer`).
-    layer: Mutex<Option<Arc<layer::Layer>>>,
-    /// One ask of the Hub for its PyTorch at a time (`follow`).
-    following: Mutex<()>,
     /// The held names being read again at their Hub (`resolve`).
     refreshing: Arc<Mutex<BTreeSet<String>>>,
 }
@@ -468,140 +392,14 @@ impl Drop for Building<'_> {
 }
 
 impl Publisher {
-    pub(crate) fn new(sdk: PackageSdk, machine: Arc<Machine>, engine: &Path) -> Arc<Self> {
+    pub(crate) fn new(machine: Arc<Machine>) -> Arc<Self> {
         Arc::new(Self {
-            sdk,
-            scope_namespace: platform::contain::namespace(engine),
             store: machine.store().clone(),
             machine,
             making: Mutex::new(HashMap::new()),
             building: Mutex::new(HashMap::new()),
-            layer: Mutex::default(),
-            following: Mutex::default(),
             refreshing: Arc::default(),
         })
-    }
-
-    /// This machine's PyTorch layer: its base's, read once. A machine with no image installs its
-    /// own base the first time a package needs one, at the version `hub` names (`follow`), else
-    /// the newest for its accelerator; none when it cannot (offline), and packages then install
-    /// their own.
-    pub(crate) fn layer(&self, job: &Job, hub: Option<&hub::Source>) -> Result<Option<Arc<layer::Layer>>, Failure> {
-        self.follow(hub);
-        let mut held = self.layer.lock().unwrap();
-        if held.is_none() {
-            let base = match self.base(job) {
-                Ok(base) => base,
-                Err((code, why)) => {
-                    tracing::warn!("this machine's PyTorch could not be installed ({code}): packages install their own: {why}");
-                    return Ok(None);
-                }
-            };
-            *held = base.as_deref().map(Self::read_layer).transpose()?.flatten();
-        }
-        Ok(held.clone())
-    }
-
-    /// An update's PyTorch member (`cozy doctor --fix`, `cozy update`; cl-1030): a machine with no image holds its own
-    /// base at `version`, its Hub's (empty: an older Hub's, the newest held), installed as a package's first run installs
-    /// it, under the same lock. Packages build on it from their next run. Its version; an image's moves with its image.
-    pub(crate) fn prepare_torch(&self, version: &str, job: &Job) -> Result<String, Failure> {
-        if let layer::Torch::Image(_) = self.sdk.torch {
-            return Ok(self.sdk.torch.version());
-        }
-        let mut held = self.layer.lock().unwrap();
-        if !version.is_empty() {
-            self.sdk.torch.want(Some(version.to_owned()));
-            if held.as_ref().is_some_and(|layer| layer.version("torch").map(layer::public) != Some(version)) {
-                *held = None;
-            }
-        }
-        if held.is_none() {
-            *held = self.base(job)?.as_deref().map(Self::read_layer).transpose()?.flatten();
-        }
-        Ok(self.sdk.torch.version())
-    }
-
-    /// The base packages build on now: a machine's own, installed at the version it wants when none holds it.
-    fn base(&self, job: &Job) -> Result<Option<PathBuf>, Failure> {
-        match (self.sdk.torch.base(), &self.sdk.torch) {
-            (Some(base), _) => Ok(Some(base)),
-            (None, layer::Torch::Own { engine, .. }) => self.install_torch(engine, self.sdk.torch.wanted().as_deref(), job).map(Some),
-            (None, layer::Torch::Image(_)) => Ok(None),
-        }
-    }
-
-    fn read_layer(base: &Path) -> Result<Option<Arc<layer::Layer>>, Failure> {
-        let layer = layer::Layer::read(base).map_err(io_failure)?.map(Arc::new);
-        if let Some(layer) = &layer {
-            tracing::info!("this machine's PyTorch layer: {}", layer.pins().join(" "));
-            // Compiled once here, so an environment's imports write nothing into the base.
-            environment::compile_bytecode(&platform::paths::venv_python(base));
-        }
-        Ok(layer)
-    }
-
-    /// A machine's own base, `torch-<version>` under `engine`: staged, then renamed once it
-    /// holds torch.
-    fn install_torch(&self, engine: &Path, wanted: Option<&str>, job: &Job) -> Result<PathBuf, Failure> {
-        job.stage("installing this machine's PyTorch".into());
-        let staging = engine.join(".torch.partial");
-        let _ = fs::remove_dir_all(&staging);
-        let (dir, py) = (staging.to_string_lossy(), platform::paths::venv_python(&staging));
-        let torch = wanted.map_or("torch".into(), |version| format!("torch=={version}"));
-        let made = self.uv(&["venv", "--no-project", "--python", &self.sdk.python, &dir], &[], job)
-            .and_then(|()| self.uv(&["pip", "install", "--python", &py.to_string_lossy(), "--torch-backend", "auto", &torch, "torchvision", "torchaudio"], &[], job))
-            .and_then(|()| {
-                let version = layer::torch_version(&staging).ok_or(("torch_missing", "uv installed no torch".to_string()))?;
-                let base = engine.join(format!("torch-{version}"));
-                let _ = fs::remove_dir_all(&base); // no base: it holds no torch
-                fs::rename(&staging, &base).map_err(io_failure)?;
-                tracing::info!("installed this machine's PyTorch {version}");
-                Ok(base)
-            });
-        if made.is_err() {
-            let _ = fs::remove_dir_all(&staging);
-        }
-        made
-    }
-
-    /// A machine with no image takes the PyTorch its Hub names (`/v1/software`), asked once per
-    /// start, at its first package, unless an update said it first (`prepare_torch`): one built on another goes to it at
-    /// its next use, so a moved Hub moves every machine as it restarts. An older Hub, or none answering, names none.
-    fn follow(&self, hub: Option<&hub::Source>) {
-        let Some(hub) = hub.filter(|_| self.sdk.torch.unasked()) else {
-            return;
-        };
-        let _one = self.following.lock().unwrap();
-        if !self.sdk.torch.unasked() {
-            return;
-        }
-        self.sdk.torch.want(match hub::Catalog::new(hub).map_err(|e| e.0).and_then(|c| c.software().map_err(|e| e.to_string())) {
-            Ok(software) => {
-                tracing::info!("{} names PyTorch {}", hub.origin, software.torch.as_deref().unwrap_or("none: the newest held is used"));
-                software.torch
-            }
-            Err(error) => {
-                tracing::warn!("{} did not name its PyTorch ({error}): the newest held is used", hub.origin);
-                None
-            }
-        });
-    }
-
-    /// The layer's pins an environment is built from: what an installation's identity names. A
-    /// version the Hub names that no base holds yet names an environment none holds either.
-    pub(crate) fn torch_pins(&self, hub: Option<&hub::Source>) -> Vec<String> {
-        self.follow(hub);
-        let read = || layer::Layer::read(&self.sdk.torch.base()?).ok().flatten().map(Arc::new);
-        let mut held = self.layer.lock().unwrap();
-        if held.is_none() {
-            *held = read();
-        }
-        match (held.as_ref(), self.sdk.torch.wanted()) {
-            (Some(layer), _) => layer.pins(),
-            (None, Some(wanted)) => vec![format!("torch=={wanted}")],
-            (None, None) => vec![],
-        }
     }
 
     /// One run's preparation on the calling thread, reported through `observe`: a held
@@ -1052,28 +850,27 @@ impl Publisher {
     /// The installation the request's alias names for this signer, unless the run pinned a release digest other than the one its
     /// files were checked against (xs-196): then none, and the release is read again at its Hub, which must have the pinned files.
     fn held_by_alias(&self, service: &Service, actor: &str, request: &Request) -> io::Result<Option<Installation>> {
-        if request.installed.is_none()
-            && crate::native_executor::NativeDiscovery::from_env()
-                .select(&request.package)
-                .is_err()
-        {
+        let Ok(expected_native) = crate::native_executor::NativeDiscovery::from_env().select(&request.package) else {
             return Ok(None);
-        }
-        let held = service.engine.installation(actor, &self.alias(service, actor, request)?)?;
+        };
+        let alias = self.alias(service, actor, request, &expected_native)?;
+        let held = service.engine.installation(actor, &alias)?;
         let pinned = |held: &Installation| {
             request.installed.is_some() || request.digest.is_empty() || kept_card(&service.catalog.root().join(&held.generation)).is_some_and(|card| card.digest == request.digest)
         };
         Ok(held.filter(pinned))
     }
 
-    fn alias(&self, service: &Service, actor: &str, request: &Request) -> io::Result<String> {
+    fn alias(
+        &self,
+        service: &Service,
+        actor: &str,
+        request: &Request,
+        expected_native: &crate::native_executor::NativeExecutor,
+    ) -> io::Result<String> {
         if let Some(installed) = &request.installed {
             return Ok(installed.alias.clone());
         }
-        let expected_native = match crate::native_executor::NativeDiscovery::from_env().select(&request.package) {
-            Ok(crate::native_executor::ExecutorChoice::Native(native)) => Some(native),
-            Ok(crate::native_executor::ExecutorChoice::Python) | Err(_) => None,
-        };
         if request.release.is_empty() {
             let origin = request.origin();
             let held = service.engine.installations(actor)?;
@@ -1081,20 +878,16 @@ impl Publisher {
                 &held,
                 &request.package,
                 &origin,
-                expected_native.as_ref(),
+                Some(expected_native),
                 &service.catalog,
             ) {
                 return Ok(newest.alias.clone());
             }
         }
-        Ok(match expected_native {
-            Some(native) => self.native_release_alias(request, &request.release, &native),
-            None => self.release_alias(request, &request.release),
-        })
+        Ok(self.native_release_alias(request, &request.release, expected_native))
     }
 
-    /// An earlier environment of this release here, which kept its card beside it (`CARD`): an
-    /// exact release never changes, so its environment for another SDK reads nothing from the Hub.
+    /// An earlier generation of this release here, which kept its card beside it (`CARD`).
     fn earlier(&self, service: &Service, actor: &str, request: &Request, release: &str) -> Option<PathBuf> {
         let origin = request.origin();
         service.engine.installations(actor).ok()?.into_iter()
@@ -1103,35 +896,8 @@ impl Publisher {
             .find(|dir| dir.join(CARD).is_file())
     }
 
-    /// The Runtime and TensorFS versions an environment of `locked` built here holds: this
-    /// machine's own pair's where it stands in for the lock's (`stands_in`), else the lock's (its
-    /// series' newest patch, which only the build reads).
-    fn planned_pair(&self, locked: &Locked) -> BTreeMap<String, String> {
-        match self.stands_in(locked) {
-            true => self.machine_pair(),
-            false => environment::pair_of(&locked.packages),
-        }
-    }
-
-    /// What of this machine's pair an environment of `locked` (none: unlocked code) is built
-    /// from, for its identity; where the lock's own series runs, at its newest patch then.
-    pub(crate) fn pair_key(&self, locked: Option<&Locked>) -> Value {
-        match locked.is_none_or(|locked| self.stands_in(locked)) {
-            true => json!({"sdk": self.sdk.requirements, "links": self.sdk.find_links}),
-            false => json!("newest patch"),
-        }
-    }
-
-    /// The installation of `release` of the request's package at its Hub, by this machine's SDK.
-    fn release_alias(&self, request: &Request, release: &str) -> String {
-        let origin = request.origin();
-        let sdk = format!("{:?}{:?}{:?}", self.sdk.requirements, self.sdk.find_links, self.torch_pins(request.source.as_ref()));
-        let key = format!("{origin}\0{}\0{release}\0{sdk}", request.package);
-        format!("hub-{}", &sha256::hex_digest(key.as_bytes())[..32])
-    }
-
     /// The installation alias of `release` when executed by a native Rust binary (`cozy-runtime` /
-    /// `cozy-llm`): independent of PyTorch / Python SDK pins and keyed by native executor binary.
+    /// `cozy-llama`): keyed by native executor binary.
     fn native_release_alias(
         &self,
         request: &Request,
@@ -1315,7 +1081,7 @@ impl Publisher {
             "release_root_invalid",
             "package must be org/name".to_string(),
         ))?;
-        let choice = crate::native_executor::NativeDiscovery::from_env()
+        let native = crate::native_executor::NativeDiscovery::from_env()
             .select(&request.package)
             .map_err(|refusal| (refusal.code, refusal.detail))?;
         let source = request.hub("a release")?;
@@ -1324,102 +1090,7 @@ impl Publisher {
             true => newest_release(&catalog()?, org, name)?,
             false => request.release.clone(),
         };
-        match choice {
-            crate::native_executor::ExecutorChoice::Native(native) => {
-                return self.install_native(service, actor, request, &release, source, &catalog, native, job);
-            }
-            crate::native_executor::ExecutorChoice::Python => {}
-        }
-        // The layer first: the alias names its pins.
-        let torch = self.layer(job, Some(source))?.map(|layer| layer.pins()).unwrap_or_default();
-        let alias = self.release_alias(request, &release);
-        if let Some(held) = service.engine.installation(actor, &alias).map_err(io_failure)? {
-            // One built from other files than the run pinned is read again at its Hub, which must have the pinned ones.
-            let pinned = || request.digest.is_empty() || kept_card(&service.catalog.root().join(&held.generation)).is_some_and(|card| card.digest == request.digest);
-            if service.catalog.resolve(&held.generation).is_ok() && pinned() {
-                return Ok(held);
-            }
-        }
-        let card = self.card(service, actor, request, &release, &catalog)?;
-        // An earlier environment of this release (another SDK's): the Runtime pair it holds.
-        let earlier = self.earlier(service, actor, request, &release);
-        let mut locked = read_lock(&card.pyproject, &card.lock, Some(source))?;
-        // Sent by its controller (cl-1127): the cozy packages its lock takes from a Hub index come from the store, which it wrote them
-        // to, wherever their URLs point; uv reads none of them.
-        if request.card.is_some() {
-            let indexed: Vec<HubFile> = std::mem::take(&mut locked.indexed);
-            // A lock row from an index that said no size is held by its digest alone.
-            let measured = |mut file: HubFile| {
-                if file.length == 0 {
-                    let path = self.store.path(&ObjectRef { sha256: file.sha256.clone(), length: 0 }).ok();
-                    file.length = path.and_then(|path| fs::metadata(path).ok()).map_or(0, |meta| meta.len());
-                }
-                file
-            };
-            for file in indexed.into_iter().map(measured).filter(|file| self.held_file(file)) {
-                if !locked.hub.iter().any(|held| held.sha256 == file.sha256) {
-                    locked.hub.push(file);
-                }
-            }
-        }
-        let before = earlier.and_then(|dir| fs::read(dir.join("generation.json")).ok())
-            .and_then(|raw| serde_json::from_slice::<crate::catalog::Generation>(&raw).ok())
-            .map(|record| record.dependencies.into_iter().map(|d| (normalized(&d.name), d.version)).collect());
-        let stage = install_stage(&request.package, &release, before.as_ref(), &self.planned_pair(&locked));
-        let wheels: Vec<&str> = card.wheels.iter().map(|wheel| wheel.sha256.as_str()).collect();
-        let identity = sha256::hex_digest(json!({"package":request.package,"release":release,"pyproject":card.pyproject,"lock":card.lock,"wheels":wheels,"python":card.python,"hub":hub::origin_key(&source.origin),"pair":self.pair_key(Some(&locked)),"torch":torch}).to_string().as_bytes())[..32].to_string();
-        let wanted = Environment {
-            card: &card,
-            locked: &locked,
-            package: &request.package,
-            release: &release,
-            source,
-            stage: &stage,
-        };
-        match self.generation(service.catalog.root(), &identity, &wanted, job) {
-            Err((code, detail)) if code == "runtime_protocol_unspoken" => {
-                let hint = environment::newest_hint(&request.package);
-                let onward = || self.onward(&catalog().ok()?, source, &request.package, &release);
-                return Err((code, match detail.strip_suffix(hint.as_str()).zip(onward()) {
-                    Some((said, onward)) => format!("{said}{onward}"),
-                    None => detail,
-                }));
-            }
-            built => built?,
-        }
-        keep_card(&service.catalog.root().join(&identity), &card);
-        let held = service.catalog.resolve(&identity).map_err(io_failure)?;
-        service.installed(&held);
-        let installed = service
-            .engine
-            .bind_installation(Installation {
-                actor: actor.into(),
-                alias,
-                generation: identity,
-                package: request.package.clone(),
-                release,
-                interface: serde_json::to_vec(&held.record.interface)
-                    .map_err(|e| io_failure(io::Error::other(e)))?,
-                hub: request.origin(),
-                manifest: String::new(),
-            })
-            .map_err(io_failure)?;
-        // It replaces this release's installations by another Runtime pair or PyTorch: they go,
-        // and with them what only they held.
-        let unsettled = service.engine.read_journal(|j| j.unsettled_generations()).map_err(io_failure)?;
-        let earlier = |i: &Installation| {
-            i.package == installed.package && i.release == installed.release && i.hub == installed.hub && i.alias != installed.alias
-                && !unsettled.contains(&i.generation)
-        };
-        match service.uninstall(actor, earlier) {
-            Ok((gone, bytes, _)) if !gone.is_empty() => tracing::info!(
-                "package {} {}: replaced {} earlier installation(s), {} freed",
-                installed.package, installed.release, gone.len(), crate::reclaim::size(bytes)
-            ),
-            Ok(_) => {}
-            Err(error) => tracing::warn!("package {} {}: its earlier installations stay: {error}", installed.package, installed.release),
-        }
-        Ok(installed)
+        self.install_native(service, actor, request, &release, source, &catalog, native, job)
     }
 
     /// Zero-`uv`, zero-Python installation fast path for packages served by native Rust executors
@@ -1448,7 +1119,7 @@ impl Publisher {
                 return Ok(held);
             }
         }
-        let card = self.card_for(service, actor, request, release, catalog, false)?;
+        let card = self.card(service, actor, request, release, catalog)?;
         let normalized_interface = match native {
             crate::native_executor::NativeExecutor::Strassen(_) => {
                 promote_native_parent_entrypoint_models(&request.package, &card.interface)
@@ -1569,42 +1240,34 @@ impl Publisher {
         publish_native_generation(generations, identity, package, release, interface, source_digest, native)
     }
 
-    /// `release`'s card: as an earlier environment of it (another SDK's) kept it beside itself, else read at its Hub. A kept
-    /// card whose wheels the store no longer holds is read again: its URLs expire.
+    /// `release`'s card: as an earlier generation kept it beside itself, else read at its Hub.
     fn card(&self, service: &Service, actor: &str, request: &Request, release: &str, catalog: &dyn Fn() -> Result<Catalog, Failure>) -> Result<Card, Failure> {
-        self.card_for(service, actor, request, release, catalog, true)
-    }
-
-    fn card_for(&self, service: &Service, actor: &str, request: &Request, release: &str, catalog: &dyn Fn() -> Result<Catalog, Failure>, need_wheels: bool) -> Result<Card, Failure> {
         let earlier = self.earlier(service, actor, request, release);
         let kept = earlier.as_deref().and_then(kept_card);
         // One checked against other files than the run pinned is read again at its Hub, which must have the pinned ones (xs-196).
         let pinned = |card: &Card| request.digest.is_empty() || card.digest == request.digest;
-        // Its controller's, which holds it (cl-1127): no Hub read, the Hub up or down. Its wheels are objects it wrote here.
+        // Its controller's, which holds it (cl-1127): no Hub read, the Hub up or down.
         if let Some(sent) = &request.card {
             let invalid = |why: String| ("release_card_invalid", format!("the install card of {} {release} its controller sent: {why}", request.package));
-            let mut card: Card = serde_json::from_slice(sent).map_err(|e| invalid(e.to_string()))?;
+            let card: Card = serde_json::from_slice(sent).map_err(|e| invalid(e.to_string()))?;
             if !pinned(&card) {
                 return Err(invalid(format!("its digest is {}, not the {} this run was pinned to", card.digest, request.digest)));
             }
-            if card.python.is_empty() {
-                card.python = self.sdk.python.clone();
-            }
             return Ok(card);
         }
-        match kept.filter(|card| (!need_wheels || card.wheels.iter().all(|wheel| self.held_file(wheel))) && pinned(card)) {
+        match kept.filter(pinned) {
             Some(card) => Ok(card),
-            None => hub_card(&catalog()?, &request.package, release, &self.sdk.python, &request.digest),
+            None => hub_card(&catalog()?, &request.package, release, &request.digest),
         }
     }
 
-    /// The installation of the request's release this signer holds, its environment here; none: one installs.
+    /// The installation of the request's release this signer holds, its generation here; none: one installs.
     pub(crate) fn held_installation(&self, service: &Service, actor: &str, request: &Request) -> io::Result<Option<Installation>> {
         let held = self.held_by_alias(service, actor, request)?;
         Ok(held.filter(|held| service.catalog.resolve(&held.generation).is_ok()))
     }
 
-    /// The installation the request's release will be, before its environment is built (cl-966): its card is its static
+    /// The installation the request's release will be, before its generation is published (cl-966): its card is its static
     /// reading, the interface its installation holds.
     pub(crate) fn reading(&self, service: &Service, actor: &str, request: &Request) -> Result<Installation, Failure> {
         let (org, name) = request.package.split_once('/').ok_or(("release_root_invalid", "package must be org/name".to_string()))?;
@@ -1616,193 +1279,13 @@ impl Publisher {
         };
         let card = self.card(service, actor, request, &release, &catalog)?;
         let raw_interface = match crate::native_executor::NativeDiscovery::from_env().select(&request.package) {
-            Ok(crate::native_executor::ExecutorChoice::Native(
-                crate::native_executor::NativeExecutor::Strassen(_),
-            )) => promote_native_parent_entrypoint_models(&request.package, &card.interface),
+            Ok(crate::native_executor::NativeExecutor::Strassen(_)) => {
+                promote_native_parent_entrypoint_models(&request.package, &card.interface)
+            }
             _ => card.interface.clone(),
         };
         let interface = serde_json::to_vec(&raw_interface).map_err(|e| io_failure(io::Error::other(e)))?;
         Ok(Installation { actor: actor.into(), package: request.package.clone(), release, interface, hub: request.origin(), ..Default::default() })
-    }
-
-    /// Builds one immutable environment at its final path (its interpreter embeds the path);
-    /// only the atomic `generation.json` makes it resolvable. Concurrent preparations of the
-    /// same identity wait for one another.
-    ///
-    /// The release's own uv.lock is the install: `uv sync --frozen` takes every row this
-    /// platform's resolution needs, by the lock's URLs and hashes, so a machine of any platform
-    /// the lock covers installs it. The wheels the release's Hub hosts (its project wheel, its
-    /// carried git dependencies, its org's packages) come through TensorFS's downloader instead
-    /// and install from disk. The pair is the lock's at its series' newest released patch, or this
-    /// machine's where it stands in for the lock's (`Publisher::stands_in`).
-    fn generation(
-        &self,
-        generations: &Path,
-        identity: &str,
-        wanted: &Environment,
-        job: &Job,
-    ) -> Result<(), Failure> {
-        let Environment { card, locked, package, release, source, stage } = *wanted;
-        let locks = generations.join(".locks");
-        fs::create_dir_all(&locks).map_err(io_failure)?;
-        let lock = File::create(locks.join(format!("{identity}.lock"))).map_err(io_failure)?;
-        if lock.try_lock().is_err() {
-            let holder = self.building.lock().unwrap().get(identity).cloned();
-            // A guess building it goes at this run's place in line until it's built (`line::Line::raise`).
-            let _raised = holder.as_deref().and_then(|holder| crate::line::INSTALLS.raise(holder, job.order));
-            // The package is this run's own; the run building it as this run's readers hear it (cl-1223), and the machine's one install
-            // of it, which its run waits on (cl-1218).
-            job.waiting(Some(match crate::others::Others::of(holder.as_deref(), |id| job.reads(id)).said("and") {
-                Some(run) => format!("waiting for {run} to install {package} {release}"),
-                None => format!("waiting for another render to install {package} {release}"),
-            }));
-            let _awaited = job.awaits(package);
-            lock.lock().map_err(io_failure)?;
-        }
-        self.building.lock().unwrap().insert(identity.into(), job.caller.clone());
-        let _building = Building(&self.building, identity.into());
-        let dir = generations.join(identity);
-        if dir.join("generation.json").is_file() {
-            return Ok(());
-        }
-        if dir.exists() {
-            fs::remove_dir_all(&dir).map_err(io_failure)?; // an interrupted, never-published build
-        }
-        let project = dir.join("project");
-        fs::create_dir_all(&project).map_err(io_failure)?;
-        fs::write(project.join("pyproject.toml"), &card.pyproject).map_err(io_failure)?;
-        fs::write(project.join("uv.lock"), &card.lock).map_err(io_failure)?;
-        let files: Vec<HubFile> = card.wheels.iter().chain(&locked.hub).cloned().collect();
-        let fetch = || self.fetch_hub(&files, source, &dir, job).map(drop);
-        let (env, wheels, label) = (dir.join("env"), dir.join("wheels"), format!("{package} {release}"));
-        let built = self.build(&env, &environment::Project {
-            dir: &project,
-            python: &card.python,
-            locked: Some(locked),
-            wheels: (!files.is_empty()).then_some(wheels.as_path()),
-            skip: &locked.git,
-            editable: None,
-            package,
-            label: &label,
-            stage,
-            fetch: (!files.is_empty()).then_some(&fetch as &dyn Fn() -> Result<(), Failure>),
-        }, job)?;
-        environment::hold(&dir)?;
-        // The Hub package each wheel installs: the release's own files are its org's; a lock row from a
-        // Hub index is its name in the namespace that index names (an account's package locks a root
-        // one from `_`, cl-872), whoever fetches its file. Never read from a wheel's URL, whose shape is
-        // the Hub's to change (th-245 did, and every callee became `local/<name>`: run 5234).
-        let org = package.split_once('/').map_or("", |(org, _)| org);
-        let own = files.iter().map(|file| (file.distribution(), format!("{org}/{}", file.distribution())));
-        let rows = locked.namespaces.iter().map(|(name, namespace)| (name.clone(), format!("{namespace}/{name}")));
-        let hub_packages: BTreeMap<String, String> = own.chain(rows).collect();
-        let described = environment::describe_environment(&platform::paths::venv_python(&env), &locked.distribution, &hub_packages, true, job.stop.as_ref())?;
-        let record = built.record((identity, identity), (&locked.distribution, release), &env, &card.interface, &self.sdk.runtime_build, described)?;
-        environment::publish(&dir, &record)
-    }
-
-    /// What a release refused for its lock's Runtime pair names next (cl-863): its newest later release whose lock speaks this
-    /// machine's executor protocol, and the command that puts it on the machine (an unversioned run then takes it); else that no
-    /// later release does yet. None when the Hub said too little to tell.
-    fn onward(&self, catalog: &Catalog, source: &hub::Source, package: &str, release: &str) -> Option<String> {
-        let (org, name) = package.split_once('/')?;
-        let version = |release: &str| pep440_rs::Version::from_str(release).ok();
-        let refused = version(release)?;
-        let card = catalog.package(org, name).ok()?;
-        let mut later: Vec<(pep440_rs::Version, &str)> = card.releases.iter()
-            .filter(|row| row.yanked != Some(true) && row.yanked_at.as_deref().is_none_or(str::is_empty))
-            .filter_map(|row| Some((version(&row.release)?, row.release.as_str())))
-            .filter(|(later, _)| *later > refused)
-            .collect();
-        later.sort_by(|(a, _), (b, _)| b.is_stable().cmp(&a.is_stable()).then_with(|| b.cmp(a)));
-        let mut unread = false;
-        for (_, candidate) in later.iter().take(5) {
-            let Ok(locked) = hub_card(catalog, package, candidate, &self.sdk.python, "")
-                .and_then(|card| read_lock(&card.pyproject, &card.lock, Some(source))) else {
-                unread = true;
-                continue;
-            };
-            if self.speaks(&environment::pair_of(&locked.packages)) {
-                return Some(format!("{package} {candidate} speaks it: `cozy package install {package}@{candidate} --on <machine>`"));
-            }
-        }
-        (!unread).then(|| format!("no later release of {package} speaks it yet: its author relocks it (`uv lock --upgrade-package cozy-runtime`) and publishes one"))
-    }
-
-    /// The release's Hub-hosted wheels through TensorFS's downloader instead of uv's: 1 MiB
-    /// ranged parts side by side, a late one asked again, verified by sha256 into the store.
-    /// uv asks one GET per wheel and waits out every stall of it (run 5107, oczy: the install
-    /// sat in two ~147 s rounds behind the Hub's 302 to R2, while TensorFS moved 51 GiB from
-    /// the same R2 in 91 s). Answers each wheel's path, under its own file name.
-    fn fetch_hub(&self, files: &[HubFile], source: &hub::Source, dir: &Path, job: &Job) -> Result<Vec<PathBuf>, Failure> {
-        if files.is_empty() {
-            return Ok(vec![]);
-        }
-        let wheels = dir.join("wheels");
-        fs::create_dir_all(&wheels).map_err(io_failure)?;
-        // Bytes as each file lands, of all of them: a person sees an install that crawls.
-        let total: u64 = files.iter().map(|file| file.length).sum();
-        let moved = std::sync::atomic::AtomicU64::new(0);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = files
-                .iter()
-                .map(|file| {
-                    scope.spawn(|| -> Result<PathBuf, Failure> {
-                        let path = self.hub_wheel(file, source, &wheels, job.stop.as_ref())?;
-                        let landed = moved.fetch_add(file.length, std::sync::atomic::Ordering::Relaxed);
-                        job.bytes(landed + file.length, total);
-                        Ok(path)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap_or_else(|_| Err(io_failure(io::Error::other("a package file download panicked")))))
-                .collect()
-        })
-    }
-
-    /// Whether the store holds a Hub file (its URL expires; its bytes do not).
-    fn held_file(&self, file: &HubFile) -> bool {
-        file.length > 0 && self.store.holds(&ObjectRef { sha256: file.sha256.clone(), length: file.length })
-    }
-
-    /// One Hub file as software (cl-1001: at its job's order it waited behind that job's 11 GB of weights, lined first).
-    fn hub_wheel(&self, file: &HubFile, source: &hub::Source, wheels: &Path, stop: Option<&Stop>) -> Result<PathBuf, Failure> {
-        let stop = stop.cloned().unwrap_or_default();
-        let trust = source.ca_der.as_deref().map(|der| hub::pem(der).into_bytes());
-        let length = (file.length > 0).then_some(file.length);
-        let blob = crate::machine::pypi::object_at(&self.machine, &file.url, &file.sha256, length, trust, crate::origin::priority::SOFTWARE, &stop)
-            .map_err(|e| match stop.is_cancelled() {
-                true => canceled(),
-                // Named by its file: a plan's URL is presigned, its query a credential.
-                false => (refused("package_file_download_failed", e.clone()).0, format!("{}: {}", file.name, e.to_string().replace(&file.url, &file.name))),
-            })?;
-        let path = wheels.join(&file.name);
-        fs::hard_link(&blob, &path)
-            .or_else(|_| fs::copy(&blob, &path).map(drop))
-            .map_err(io_failure)?;
-        Ok(path)
-    }
-
-    /// The uv cache `reclaim` manages (`Uv::cache`).
-    pub(crate) fn uv_cache(&self) -> PathBuf {
-        self.sdk.uv.cache().to_path_buf()
-    }
-
-    /// Held shared through one environment build, so `reclaim` removes nothing from the cache
-    /// between uv's own per-command holds either.
-    pub(super) fn uv_cache_hold(&self) -> io::Result<File> {
-        // The machine's one uv cache: every project's environments are built from it (cl-984).
-        let cache = self.uv_cache();
-        fs::create_dir_all(&cache)?;
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(cache.join(".lock"))?;
-        lock.lock_shared()?;
-        Ok(lock)
     }
 
     /// The run's plan and its precision warnings, its slots resolved (`grants`) and the plan journaled
@@ -2000,7 +1483,7 @@ impl Publisher {
                 // It adapts a component this call runs (`components=`; none declared: any).
                 let runs = slot_components(slot);
                 if !installation.generation.is_empty() {
-                    opens_views(service, installation, choice)?;
+                    // Native Strassen/LLM executors always support composed adapter views.
                 }
                 warnings.extend(apply_adapters(self, request.source.as_ref(), &resolve, choice, &mut grant, &runs, &request.providers, job)?);
             }
@@ -2585,6 +2068,29 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
     normalized
 }
 
+/// A hold a generation keeps while a run may read it (`catalog`).
+fn hold_generation(dir: &Path) -> Result<(), Failure> {
+    File::create(dir.join(".hold")).map(drop).map_err(io_failure)
+}
+
+/// The generation at `dir` published: its record written last, by rename, so only a whole
+/// generation ever resolves (`catalog`).
+fn publish_generation(dir: &Path, record: &Value) -> Result<(), Failure> {
+    let staged = dir.join(".generation.json.new");
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&staged)
+        .map_err(io_failure)?;
+    file.write_all(record.to_string().as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(io_failure)?;
+    fs::rename(&staged, dir.join("generation.json")).map_err(io_failure)?;
+    platform::durable::sync_dir(dir)
+        .and_then(|()| platform::durable::sync_dir(dir.parent().unwrap_or(dir)))
+        .map_err(|error| io_failure(error.into()))
+}
+
 /// Write an atomic zero-`uv`, zero-Python generation directory for a native Rust executor
 /// (`cozy-runtime` / `cozy-llm`). Only the atomic `generation.json` rename makes it resolvable by
 /// [`crate::catalog::Catalog::resolve`].
@@ -2605,7 +2111,7 @@ pub(crate) fn publish_native_generation(
         fs::remove_dir_all(&dir).map_err(io_failure)?;
     }
     fs::create_dir_all(&dir).map_err(io_failure)?;
-    environment::hold(&dir)?;
+    hold_generation(&dir)?;
     let effective_interface = match native {
         crate::native_executor::NativeExecutor::Strassen(_) => {
             promote_native_parent_entrypoint_models(package, interface)
@@ -2636,35 +2142,7 @@ pub(crate) fn publish_native_generation(
         "callees": [],
         "closures": {},
     });
-    environment::publish(&dir, &record)
-}
-
-/// The oldest Runtime and TensorFS whose executors open an adapter view from Load's bytes
-/// (`tensorfs.view`, cl-683).
-const VIEWS: [(&str, &str, &str); 2] = [("cozy-runtime", "Runtime", "0.35.5"), ("tensorfs", "TensorFS", "0.17.13")];
-
-/// A LoRA'd call runs only where the installation's environment opens adapter views: one on an
-/// older lock's pair does not.
-fn opens_views(service: &Service, installation: &Installation, choice: &stored::ModelChoice) -> Result<(), Failure> {
-    if choice.adapters.is_empty() {
-        return Ok(());
-    }
-    let held = service.catalog.resolve(&installation.generation).map_err(io_failure)?;
-    if held.record.is_native() {
-        return Ok(());
-    }
-    let release = |version: &str| -> Vec<u64> {
-        version.split(['+', '-']).next().unwrap_or_default().split('.').map_while(|part| part.parse().ok()).collect()
-    };
-    let has = |name: &str| (held.record.dependencies.iter()).find(|d| normalized(&d.name) == name).map(|d| d.version.clone()).unwrap_or_default();
-    let pair: Vec<(&str, &str, String)> = VIEWS.iter().map(|(name, label, floor)| (*label, *floor, has(name))).collect();
-    if pair.iter().all(|(_, floor, version)| release(version) >= release(floor)) {
-        return Ok(());
-    }
-    let runs: Vec<String> = pair.iter().map(|(label, _, version)| format!("{label} {}", if version.is_empty() { "none" } else { version })).collect();
-    Err(("model_adapter_refused", format!(
-        "LoRAs need Runtime {0} and TensorFS {1} or newer, and {2} {3} runs on {4}: try its newest release with `cozy package install {2}`",
-        VIEWS[0].2, VIEWS[1].2, installation.package, installation.release, runs.join(" / "))))
+    publish_generation(&dir, &record)
 }
 
 /// A slot's caller adapters applied to its resolved base: each adapter downloaded, then one
@@ -2827,34 +2305,17 @@ fn absent(refusal: ::api::hub::Error, code: &'static str, read: &str, named: imp
     (failed, format!("reading {read}: {why}"))
 }
 
-/// What a person sees while a release's environment is built here: an install, named the first
-/// run of the release on this machine when no environment of it is here yet. The Runtime and
-/// TensorFS are named only when one moves from the version an earlier environment of the
-/// release holds (an update of this machine's pair): linking the pair in is part of the install.
-fn install_stage(package: &str, release: &str, before: Option<&BTreeMap<String, String>>, after: &BTreeMap<String, String>) -> String {
-    let Some(before) = before else {
-        return format!("installing {package} {release} on this machine (first run of this release)");
-    };
-    let moved: Vec<String> = after.iter().filter_map(|(name, version)| {
-        let was = before.get(name).filter(|was| *was != version)?;
-        let label = if name == "cozy-runtime" { "Runtime" } else { "TensorFS" };
-        Some(format!("{label} {was} → {version}"))
-    }).collect();
-    match moved.is_empty() {
-        true => format!("installing {package} {release} on this machine"),
-        false => format!("updating {package} {release} on this machine: {}", moved.join(", ")),
-    }
-}
-
-/// What installing a release reads of it, from its install plan: its interface and Python, its
-/// exact pyproject and uv.lock, and the wheels its Hub hosts for it (its project wheel and carried
-/// dependencies). Kept beside each environment built from it (`CARD`).
+/// What installing a release reads of it, from its install plan: its interface and release digest.
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Card {
     interface: Value,
+    #[serde(default)]
     python: String,
+    #[serde(default)]
     pyproject: String,
+    #[serde(default)]
     lock: String,
+    #[serde(default)]
     wheels: Vec<HubFile>,
     /// The release digest of the files these were checked against (`::api::hub::types::release_digest`); empty from a Hub before
     /// xs-196.
@@ -2888,7 +2349,7 @@ fn kept_card(generation: &Path) -> Option<Card> {
 /// `release`'s install plan, read at its Hub, its files held to `pinned`, a release digest (empty: none; xs-196): the digest of
 /// the files its Hub lists must be that one, and each document and wheel the plan hands over one of those files, or a wheel its
 /// uv.lock pins by hash.
-fn hub_card(catalog: &Catalog, package: &str, release: &str, python: &str, pinned: &str) -> Result<Card, Failure> {
+fn hub_card(catalog: &Catalog, package: &str, release: &str, pinned: &str) -> Result<Card, Failure> {
     let (org, name) = package.split_once('/').unwrap_or_default();
     let read = format!("the install plan of {package}@{release} at {}", catalog.origin());
     let plan = catalog.install_plan(org, name, release, None).map_err(|e| absent(e, "release_absent", &read, || {
@@ -2911,7 +2372,7 @@ fn hub_card(catalog: &Catalog, package: &str, release: &str, python: &str, pinne
     });
     let card = Card {
         interface,
-        python: plan.python_version.clone().filter(|v| !v.is_empty()).unwrap_or_else(|| python.to_string()),
+        python: plan.python_version.clone().unwrap_or_default(),
         pyproject: text("pyproject.toml", &plan.pyproject)?,
         lock: text("uv.lock", &plan.uv_lock)?,
         wheels: wheels.collect::<Result<_, _>>()?,
@@ -2985,6 +2446,7 @@ struct HubFile {
 }
 
 impl HubFile {
+    /// Validates a Hub file reference from a release card.
     fn new(url: &str, sha256: &str, name: &str, length: u64) -> Option<Self> {
         let sha256 = sha256.strip_prefix("sha256:").unwrap_or(sha256);
         let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
@@ -2994,11 +2456,6 @@ impl HubFile {
             && sha256.len() == 64
             && sha256.chars().all(|c| c.is_ascii_hexdigit()))
         .then(|| Self { url: url.into(), sha256: sha256.to_ascii_lowercase(), name: name.into(), length })
-    }
-
-    /// The distribution the wheel installs, from its file name (`<name>-<version>-...whl`).
-    fn distribution(&self) -> String {
-        normalized(self.name.split('-').next().unwrap_or_default())
     }
 }
 
@@ -3093,207 +2550,6 @@ pub(crate) fn declares_models(installation: &Installation, entrypoint: &str) -> 
         .is_some_and(|m| !m.is_empty())
 }
 
-/// What a uv.lock leaves to this machine: its git-sourced packages (a release's are installed from
-/// its carried wheels), its local directories (built again with their changed code), the rows the
-/// run's Hub hosts (each one wheel, moved by TensorFS), and every package it names.
-#[derive(Debug, Default)]
-pub(crate) struct Locked {
-    distribution: String,
-    git: Vec<String>,
-    local: Vec<String>,
-    hub: Vec<HubFile>,
-    /// Every row from a Hub index with one wheel, wherever its URL is: a sent card's rows the store holds (cl-1127).
-    indexed: Vec<HubFile>,
-    /// The Hub namespace each row from a Hub index takes it from (`…/v1/index/<namespace>/simple/`), by name.
-    namespaces: BTreeMap<String, String>,
-    /// Each package it names, at its version.
-    packages: BTreeMap<String, String>,
-    /// The rows only its Torch brings that a machine's layer provides (`layer::provides`): never
-    /// installed on one, whichever CUDA wheels that machine's Torch itself needs.
-    torch: Vec<String>,
-    /// One URL of each host its rows come from (their index, their files, a git remote), by host: what a failed sync asks is
-    /// reachable (`environment::unreachable`).
-    pub(crate) hosts: BTreeMap<String, String>,
-}
-
-/// The Runtime SDK pair: the machine's own, where it has one.
-const SDK: [&str; 2] = ["cozy-runtime", "tensorfs"];
-
-/// A project's pyproject and uv.lock read for what its environment's build hands uv and what it
-/// moves itself: the rows a release's Hub (`source`) hosts (each one wheel; a row with one per
-/// platform is uv's to choose).
-pub(crate) fn read_lock(pyproject: &str, lock: &str, source: Option<&hub::Source>) -> Result<Locked, Failure> {
-    #[derive(serde::Deserialize)]
-    struct Lock {
-        #[serde(default)]
-        package: Vec<Row>,
-        #[serde(default, rename = "supported-markers")]
-        supported: Vec<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Row {
-        name: String,
-        #[serde(default)]
-        version: String,
-        #[serde(default)]
-        source: BTreeMap<String, toml::Value>,
-        #[serde(default)]
-        wheels: Vec<Wheel>,
-        #[serde(default)]
-        dependencies: Vec<Dep>,
-        #[serde(default, rename = "optional-dependencies")]
-        optional: BTreeMap<String, Vec<Dep>>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Dep {
-        name: String,
-        #[serde(default)]
-        extra: Vec<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Wheel {
-        url: Option<String>,
-        hash: Option<String>,
-        #[serde(default)]
-        size: u64,
-    }
-    let project = distribution(pyproject)?;
-    let lock = toml::from_str::<Lock>(lock).map_err(|e| invalid("uv.lock", e))?;
-    // Refused before anything is fetched: a computer of another OS or architecture told at once where it runs.
-    if let Some(there) = elsewhere(&lock.supported, uv_platform(), uv_machines()) {
-        let here = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
-        return Err(("release_platform_unsupported",
-            format!("this package runs on {there}, not this machine ({here}): `--on new` rents a machine for it")));
-    }
-    let rows = lock.package;
-    let mut locked = Locked { distribution: project, ..Default::default() };
-    // What each row needs, extras included (`cuda-toolkit[cublas]`), across a name's platform rows.
-    let optional: HashMap<(String, &str), Vec<String>> = rows.iter().flat_map(|row| row.optional.iter()
-        .map(|(extra, deps)| ((normalized(&row.name), extra.as_str()), deps.iter().map(|d| normalized(&d.name)).collect()))).collect();
-    let mut needs: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut roots = Vec::new();
-    for row in &rows {
-        let name = normalized(&row.name);
-        if row.source.get("editable").or(row.source.get("virtual")).and_then(|e| e.as_str()) == Some(".") {
-            roots.push(name.clone());
-        }
-        for dep in &row.dependencies {
-            let (to, extras) = (normalized(&dep.name), dep.extra.iter());
-            let via: Vec<String> = extras.filter_map(|e| optional.get(&(to.clone(), e.as_str()))).flatten().cloned().collect();
-            needs.entry(name.clone()).or_default().extend(via.into_iter().chain([to]));
-        }
-    }
-    let reach = |from: Vec<String>, stop: &[&str]| {
-        let (mut todo, mut seen) = (from, BTreeSet::new());
-        while let Some(name) = todo.pop() {
-            if !stop.contains(&name.as_str()) && seen.insert(name.clone()) {
-                todo.extend(needs.get(&name).into_iter().flatten().cloned());
-            }
-        }
-        seen
-    };
-    let other = reach(roots, &layer::ROOTS);
-    locked.torch = reach(layer::ROOTS.map(String::from).to_vec(), &[]).into_iter()
-        .filter(|name| layer::provides(name) && !other.contains(name)).collect();
-    for row in rows {
-        let name = normalized(&row.name);
-        let namespace = (row.source.get("registry").and_then(|registry| registry.as_str()))
-            .and_then(|registry| registry.split_once("/v1/index/"))
-            .and_then(|(_, rest)| rest.trim_end_matches('/').strip_suffix("/simple"))
-            .filter(|namespace| !namespace.is_empty() && !namespace.contains('/'));
-        if let Some(namespace) = namespace {
-            locked.namespaces.insert(name.clone(), namespace.to_owned());
-            if let [Wheel { url: Some(url), hash: Some(hash), size }] = row.wheels.as_slice() {
-                locked.indexed.extend(HubFile::new(url, hash, url.rsplit('/').next().unwrap_or_default(), *size));
-            }
-        }
-        let local = ["directory", "editable", "path"].iter().any(|key| row.source.contains_key(*key));
-        if row.source.contains_key("git") {
-            locked.git.push(name.clone());
-        } else if local && row.source.get("editable").and_then(|e| e.as_str()) != Some(".") {
-            locked.local.push(name.clone());
-        } else if let ([Wheel { url: Some(url), hash: Some(hash), size }], Some(source)) = (row.wheels.as_slice(), source) {
-            let file = url.rsplit('/').next().unwrap_or_default();
-            if let Some(file) = HubFile::new(url, hash, file, *size).filter(|_| hub::publishes(source, url)) {
-                locked.hub.push(file);
-            }
-        }
-        let urls = ["registry", "url", "git"].iter().filter_map(|key| row.source.get(*key)?.as_str())
-            .chain(row.wheels.iter().filter_map(|wheel| wheel.url.as_deref()));
-        for url in urls {
-            if let Some(host) = environment::host(url) {
-                locked.hosts.entry(host).or_insert_with(|| url.to_owned());
-            }
-        }
-        locked.packages.insert(name, row.version);
-    }
-    Ok(locked)
-}
-
-/// The distribution a pyproject.toml names (`[project] name`).
-pub(crate) fn distribution(pyproject: &str) -> Result<String, Failure> {
-    #[derive(serde::Deserialize)]
-    struct Pyproject {
-        project: Project,
-    }
-    #[derive(serde::Deserialize)]
-    struct Project {
-        name: String,
-    }
-    Ok(toml::from_str::<Pyproject>(pyproject).map_err(|e| invalid("pyproject.toml", e))?.project.name)
-}
-
-fn invalid(what: &str, e: toml::de::Error) -> Failure {
-    ("package_prepare_lock_invalid", format!("the package's {what} does not parse: {e}"))
-}
-
-/// This machine's `sys_platform`, as a lock's markers spell it.
-fn uv_platform() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "darwin",
-        "windows" => "win32",
-        os => os,
-    }
-}
-
-/// This machine's `platform_machine`, each way a lock's markers spell it (none: any architecture).
-fn uv_machines() -> &'static [&'static str] {
-    match std::env::consts::ARCH {
-        "x86_64" => &["x86_64", "AMD64", "amd64"],
-        "aarch64" => &["aarch64", "arm64", "ARM64"],
-        _ => &[],
-    }
-}
-
-/// Where a lock's `supported-markers` say it runs, when none of them is `here`'s OS and one of `machines`: `Linux
-/// x86_64, Linux aarch64`. A lock without them runs anywhere uv resolves it, and a marker naming no OS (or no
-/// architecture) any OS (or architecture). Every term of a marker counts, and any that names this machine lets it run
-/// (`… and (platform_machine == 'x86_64' or platform_machine == 'aarch64')`): a refusal is never wrong, at worst uv's.
-fn elsewhere(markers: &[String], here: &str, machines: &[&str]) -> Option<String> {
-    let values = |marker: &str, key: &str| -> Vec<String> {
-        marker.split(&format!("{key} == '")).skip(1).filter_map(|rest| Some(rest.split('\'').next()?.to_owned())).collect()
-    };
-    let value = |marker: &str, key: &str| values(marker, key).into_iter().next();
-    let runs_here = |marker: &String| {
-        let (oses, arches) = (values(marker, "sys_platform"), values(marker, "platform_machine"));
-        (oses.is_empty() || oses.iter().any(|os| os == here))
-            && (arches.is_empty() || machines.is_empty() || arches.iter().any(|arch| machines.contains(&arch.as_str())))
-    };
-    if markers.is_empty() || markers.iter().any(runs_here) {
-        return None;
-    }
-    let named = |marker: &String| {
-        let os = match value(marker, "sys_platform").as_deref() {
-            Some("linux") => "Linux".to_owned(),
-            Some("darwin") => "macOS".to_owned(),
-            Some("win32") => "Windows".to_owned(),
-            os => os.unwrap_or_default().to_owned(),
-        };
-        value(marker, "platform_machine").map_or(os.clone(), |arch| format!("{os} {arch}"))
-    };
-    Some(markers.iter().map(named).collect::<Vec<_>>().join(", "))
-}
-
 /// Whether `installation`'s executor supports multi-GPU distributed follower groups (`degree > 1`).
 fn installation_supports_multi_gpu_group(service: &Service, installation: &Installation) -> bool {
     if !installation.generation.is_empty() {
@@ -3302,10 +2558,8 @@ fn installation_supports_multi_gpu_group(service: &Service, installation: &Insta
         }
     }
     match crate::native_executor::NativeDiscovery::from_env().select(&installation.package) {
-        Ok(crate::native_executor::ExecutorChoice::Native(native)) => {
-            native.supports_multi_gpu_group()
-        }
-        _ => true,
+        Ok(native) => native.supports_multi_gpu_group(),
+        Err(_) => true,
     }
 }
 
