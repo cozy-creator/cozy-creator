@@ -1504,6 +1504,44 @@ mod tests {
         assert!(w_down.forward_swiglu_split(&ctx, &gate, &bad_up).is_err());
         let bad_dtype = ctx.alloc([4, 8], DType::Bf16).unwrap();
         assert!(w_down.forward_swiglu_split(&ctx, &gate, &bad_dtype).is_err());
+
+        // Strided 2D [prefix | gate | up] view -> SwiGlu { gate_first: true } & swiglu_into parity
+        let mut wide = Vec::with_capacity(4 * 20);
+        for row in 0..4 {
+            wide.extend_from_slice(&[0.25f32; 4]);
+            wide.extend_from_slice(&gate_f32[row * 8..(row + 1) * 8]);
+            wide.extend_from_slice(&up_f32[row * 8..(row + 1) * 8]);
+        }
+        let wide_t = ctx.from_host_f32(&wide, [4, 20]).unwrap();
+        let strided_gate_up = wide_t.narrow(1, 4, 16).unwrap();
+        assert!(!strided_gate_up.is_contiguous());
+        let strided_out = w_down
+            .forward_with_swiglu_prologue(&ctx, &strided_gate_up, true)
+            .unwrap();
+        let got_strided = ctx.to_host_f32(&strided_out).unwrap();
+        let strided_diff = ref_vals
+            .iter()
+            .zip(got_strided.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            strided_diff < 1e-4,
+            "strided SwiGlu {{ gate_first: true }} max_diff={strided_diff}"
+        );
+
+        let dst_buf = ctx.alloc([4, 12], DType::F32).unwrap();
+        let mut dst_slice = dst_buf.narrow(1, 4, 8).unwrap();
+        assert!(!dst_slice.is_contiguous());
+        crate::v1::nn::ops::swiglu_into(&ctx, &strided_gate_up, true, &mut dst_slice).unwrap();
+        let direct_swiglu = swiglu(&ctx, &x_gate_up, true).unwrap();
+        let got_into = ctx.to_host_f32(&dst_slice.contiguous(&ctx).unwrap()).unwrap();
+        let exp_into = ctx.to_host_f32(&direct_swiglu).unwrap();
+        let into_diff = exp_into
+            .iter()
+            .zip(got_into.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(into_diff < 1e-6, "strided swiglu_into max_diff={into_diff}");
     }
 
     #[test]

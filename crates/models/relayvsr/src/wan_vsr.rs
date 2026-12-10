@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, LayerNorm, Linear,
-    RMSNorm, RMSNorm2d, RopeLayout, RopeTable, UlyssesMode,
+    LinearPrologue, RMSNorm, RMSNorm2d, RopeLayout, RopeTable, UlyssesMode,
 };
 use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
@@ -327,12 +327,30 @@ impl WanAttention {
         q.view([b, n, self.heads, self.head_dim])
     }
 
+    /// Project and full-width RMSNorm self-attention Q/K/V sharing one ConvRot-256 INT8 activation
+    /// quantization across `to_q`, `to_k`, `to_v` (zero overhead on BF16/FP8/CPU).
+    fn qkv(&self, ctx: &StepCtx, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+        let (b, n) = (x.dim(0)?, x.dim(1)?);
+        let prep = Linear::prepare_int8_input(ctx, x, &[&self.to_q, &self.to_k, &self.to_v])?;
+        let q = self.to_q.forward_prepared(ctx, &prep)?;
+        let q = self.norm_q.forward(ctx, &q)?;
+        let k = self.to_k.forward_prepared(ctx, &prep)?;
+        let k = self.norm_k.forward(ctx, &k)?;
+        let v = self.to_v.forward_prepared(ctx, &prep)?;
+        Ok((
+            q.view([b, n, self.heads, self.head_dim])?,
+            k.view([b, n, self.heads, self.head_dim])?,
+            v.view([b, n, self.heads, self.head_dim])?,
+        ))
+    }
+
     /// Project and full-width RMSNorm keys + values -> `([B, N, heads, head_dim], [B, N, heads, head_dim])`.
     fn keys_values(&self, ctx: &StepCtx, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let (b, n) = (x.dim(0)?, x.dim(1)?);
-        let k = self.to_k.forward(ctx, x)?;
+        let prep = Linear::prepare_int8_input(ctx, x, &[&self.to_k, &self.to_v])?;
+        let k = self.to_k.forward_prepared(ctx, &prep)?;
         let k = self.norm_k.forward(ctx, &k)?;
-        let v = self.to_v.forward(ctx, x)?;
+        let v = self.to_v.forward_prepared(ctx, &prep)?;
         Ok((
             k.view([b, n, self.heads, self.head_dim])?,
             v.view([b, n, self.heads, self.head_dim])?,
@@ -629,7 +647,11 @@ impl WanVsr {
                 nn::add_in_place(bs, &mut mod6, &table)?;
                 let chunks = mod6.chunk(6, 1)?;
                 let mod_vec = |idx: usize| -> Result<Tensor> {
-                    nn::contiguous(bs, &chunks[idx])?.view([1, dim])
+                    if chunks[idx].is_contiguous() {
+                        chunks[idx].view([1, dim])
+                    } else {
+                        nn::contiguous(bs, &chunks[idx])?.view([1, dim])
+                    }
                 };
                 let shift = mod_vec(0)?;
                 let scale = mod_vec(1)?;
@@ -638,10 +660,9 @@ impl WanVsr {
                 let c_scale = mod_vec(4)?;
                 let c_gate = mod_vec(5)?;
 
-                // Self-attention with unrotated ring KV cache + 3D RoPE + 2D window attention.
+                // Self-attention with shared QKV pre-quantization + unrotated ring KV cache + 3D RoPE + 2D window attention.
                 let h1 = block.norm1.forward_adaln(bs, &x, &shift, &scale)?;
-                let mut q = block.attn1.query(bs, &h1)?;
-                let (k_cur, v_cur) = block.attn1.keys_values(bs, &h1)?;
+                let (mut q, k_cur, v_cur) = block.attn1.qkv(bs, &h1)?;
                 // Persist unrotated (k_cur, v_cur) before applying RoPE.
                 made.push((persist_tensor(bs, &k_cur)?, persist_tensor(bs, &v_cur)?));
 
@@ -701,11 +722,19 @@ impl WanVsr {
                 let attn2_out = block.attn2.out_proj(bs, &y_cross)?;
                 nn::add_in_place(bs, &mut x, &attn2_out)?;
 
-                // Modulated GELU(tanh) FFN.
-                let h3 = block.norm3.forward_adaln(bs, &x, &c_shift, &c_scale)?;
-                let ff = block.ffn_proj.forward(bs, &h3)?;
-                let ff = nn::gelu_tanh(bs, &ff)?;
-                let ff = block.ffn_out.forward(bs, &ff)?;
+                // Modulated GELU(tanh) FFN (fused AdaLN + GELU(tanh) prologues on quantized lanes).
+                let ff = block.ffn_proj.forward_with_prologue(
+                    bs,
+                    &x,
+                    LinearPrologue::AdaLnLayerNorm {
+                        shift: &c_shift,
+                        scale: &c_scale,
+                        eps: block.norm3.eps,
+                    },
+                )?;
+                let ff = block
+                    .ffn_out
+                    .forward_with_prologue(bs, &ff, LinearPrologue::GeluTanh)?;
                 nn::gate_residual_in_place(bs, &mut x, &ff, Some(&c_gate))?;
                 Ok(())
             })

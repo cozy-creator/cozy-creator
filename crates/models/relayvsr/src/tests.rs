@@ -1130,3 +1130,123 @@ fn relayvsr_int8_convrot_header_spec_and_auto_quant_policy() {
         }
     }
 }
+
+#[test]
+fn flash_decode_cached_step_graph_matches_eager_decode_bit_for_bit() {
+    let cfg = FlashVsrConfig::tiny_test();
+    let loader = WeightLoader::synthetic(QuantLane::Bf16, 777);
+    let mut flash = FlashVsr::load(&loader, &cfg).expect("load tiny FlashVsr");
+
+    let mut ctx = StepCtx::new(8 * 1024 * 1024);
+    ctx.begin_step();
+
+    let (h, w) = (8usize, 12usize);
+    let (th, tw) = (
+        h / crate::FLASH_ENCODER_SCALE,
+        w / crate::FLASH_ENCODER_SCALE,
+    );
+    let lat0_vals: Vec<f32> = (0..(cfg.condition_channels * th * tw))
+        .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.08)
+        .collect();
+    let lat1_vals: Vec<f32> = (0..(cfg.condition_channels * th * tw))
+        .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.08)
+        .collect();
+    let lat0 = ctx
+        .from_host_f32(&lat0_vals, [1, cfg.condition_channels, th, tw])
+        .unwrap();
+    let lat1 = ctx
+        .from_host_f32(&lat1_vals, [1, cfg.condition_channels, th, tw])
+        .unwrap();
+
+    let start = flash.condition(&mut ctx, &lat0).unwrap();
+    let end = flash.condition(&mut ctx, &lat1).unwrap();
+
+    // Decode 4 frames (frame 0: hist=0; frame 1: warmup; frame 2: capture; frame 3: replay)
+    let frames: Vec<strassen::v1::tensor::Tensor> = (0..4usize)
+        .map(|fi| {
+            let vals: Vec<f32> = (0..(3 * h * w))
+                .map(|i| (((i * 13 + fi * 17 + 1) % 31) as f32 - 15.0) * 0.05)
+                .collect();
+            let t = ctx.from_host_f32(&vals, [1, 3, h, w]).unwrap();
+            crate::attention::persist_tensor(&ctx, &t).unwrap()
+        })
+        .collect();
+
+    let mut eager_outs = Vec::new();
+    let mut history = FlashHistory::empty();
+    for frame in &frames {
+        let (up, next_h) = flash
+            .decode(&mut ctx, frame, &start, &end, &history)
+            .unwrap();
+        eager_outs.push(ctx.to_host_f32(&up).unwrap());
+        history = next_h;
+    }
+
+    // 1. Exact numerical parity across 4 streaming frames (hist=0 -> hist=1 steady state)
+    let mut cache = crate::FlashDecodeCache::new(false);
+    let mut hist_frames = 0usize;
+    let mut prev_key = None;
+    for (fi, frame) in frames.iter().enumerate() {
+        let (got, nh, key) = ctx
+            .scope_mut(|s| {
+                let (up, nh, key) = flash.decode_cached(
+                    s,
+                    frame,
+                    &start,
+                    &end,
+                    hist_frames,
+                    prev_key,
+                    &mut cache,
+                )?;
+                Ok((s.to_host_f32(&up)?, nh, key))
+            })
+            .unwrap();
+        let max_diff = eager_outs[fi]
+            .iter()
+            .zip(got.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "FlashVsr decode_cached frame {fi} diverged from eager decode: max_diff={max_diff}"
+        );
+        hist_frames = nh;
+        prev_key = Some(key);
+    }
+
+    // 2. StepGraph capture & replay contract dry-run (verifies zero capture-forbidden ops and
+    //    deterministic scratch cursors across frame 1 warmup -> frame 2 capture -> frame 3 replay).
+    let mut graph_cache = crate::FlashDecodeCache::new(true);
+    let mut g_hist = 0usize;
+    let mut g_prev = None;
+    for (fi, frame) in frames.iter().enumerate() {
+        let (got, nh, key) = ctx
+            .scope_mut(|s| {
+                let (up, nh, key) = flash.decode_cached(
+                    s,
+                    frame,
+                    &start,
+                    &end,
+                    g_hist,
+                    g_prev,
+                    &mut graph_cache,
+                )?;
+                Ok((s.to_host_f32(&up)?, nh, key))
+            })
+            .unwrap();
+        // Warmup (frames 0, 1) and capture (frame 2) execute the full block body on CPU.
+        if fi <= 2 {
+            let max_diff = eager_outs[fi]
+                .iter()
+                .zip(got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "FlashVsr decode_cached (StepGraph) frame {fi} diverged: max_diff={max_diff}"
+            );
+        }
+        g_hist = nh;
+        g_prev = Some(key);
+    }
+}

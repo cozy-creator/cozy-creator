@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn::{
     AdalnTable, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, LayerNorm,
-    LayerScale, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, cat, copy_into, swiglu,
-    to_dtype, to_layout,
+    LayerScale, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, cat, copy_into, to_dtype,
+    to_layout,
 };
 use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader};
@@ -540,9 +540,10 @@ impl H3ViTDecoderBlock {
         let mut h = hidden.contiguous(ctx)?;
         let attn_out = ctx.scoped_out([batch, seq_len, dim], act_dtype, |s, out| {
             let n1 = rms_norm_fp32_preserve_dtype(s, &self.norm1, &h, act_dtype)?;
-            let q_lin = self.to_q.forward(s, &n1)?;
-            let k_lin = self.to_k.forward(s, &n1)?;
-            let v_lin = self.to_v.forward(s, &n1)?;
+            let n1_prep = Linear::prepare_int8_input(s, &n1, &[&self.to_q, &self.to_k, &self.to_v])?;
+            let q_lin = self.to_q.forward_prepared(s, &n1_prep)?;
+            let k_lin = self.to_k.forward_prepared(s, &n1_prep)?;
+            let v_lin = self.to_v.forward_prepared(s, &n1_prep)?;
 
             let q_4d = q_lin.view([batch, seq_len, heads, head_dim])?;
             let k_4d = k_lin.view([batch, seq_len, heads, head_dim])?;
@@ -562,13 +563,14 @@ impl H3ViTDecoderBlock {
         })?;
         self.scale1.apply_residual_in_place(ctx, &mut h, &attn_out)?;
 
-        // 2. Pre-norm value-first SwiGLU FFN + FP32 LayerScale residual.
+        // 2. Pre-norm value-first SwiGLU FFN (fused `SwiGlu { gate_first: false }` prologue on
+        //    quantized lanes, zero-overhead fallback on BF16/CPU) + FP32 LayerScale residual.
         let ff_out = ctx.scoped_out([batch, seq_len, dim], act_dtype, |s, out| {
             let n2 = rms_norm_fp32_preserve_dtype(s, &self.norm2, &h, act_dtype)?;
             let proj = self.ff_proj.forward(s, &n2)?;
             // Diffusers `FeedForward(..., activation_fn="swiglu")` is value-first (`gate_first = false`).
-            let gated = swiglu(s, &proj, false)?;
-            self.ff_down.forward_into(s, &gated, out)
+            self.ff_down
+                .forward_with_swiglu_prologue_into(s, &proj, false, out)
         })?;
         self.scale2.apply_residual_in_place(ctx, &mut h, &ff_out)?;
 
