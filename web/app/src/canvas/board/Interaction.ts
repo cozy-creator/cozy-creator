@@ -101,6 +101,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
 
   const down = (e: FederatedPointerEvent) => {
     if (e.button > 1) return
+    if (o.props().disabled || locked()) return
     const wasWriting = writing(document.activeElement)
     root.focus({ preventScroll: true })
     if (!press) finger = e.pointerType === "touch"
@@ -362,7 +363,12 @@ export function createInteraction(o: InteractionOptions): Interaction {
     if (event.target !== root) return
     const anchor = anchorNode()
     if (event.key === "Enter") {
-      if (anchor) { event.preventDefault(); event.stopImmediatePropagation(); store.openHere(anchor.data.name) }
+      const view = anchor ? store.get(anchor.data.name) : undefined
+      if (anchor && view?.asset && !view.placing && view.draft === undefined) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        store.openHere(anchor.data.name)
+      }
       return
     }
     // The menu key, or Shift+F10, opens the chosen box's menu where it is drawn.
@@ -399,7 +405,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
 
   const menu = (event: MouseEvent) => {
     const props = o.props()
-    if (!props.active || locked() || !under) return
+    if (!props.active || props.disabled || locked() || !under) return
     const node = board.byName(under.name)
     if (node) props.onNodeContextMenu(event, node)
   }

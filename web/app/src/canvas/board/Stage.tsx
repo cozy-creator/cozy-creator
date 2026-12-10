@@ -228,18 +228,19 @@ export function Stage(props: StageProps) {
       if (!visible()) { stop(); return }
       const began = performance.now()
       if (open.read < 0 && store.hasRead) open.read = frames
-      let moving = false
+      let moving = false, fading = false
       try {
         viewport.update(delta)
         // A glide (a zoom step, a fit) runs in real time where frames are slow: the rest of a long frame moves it on, never stretching it
         // out. Coasting keeps the 100 ms step, so a flick never jumps.
         if (took > delta) (viewport.plugins.get("animate") as { update(elapsed: number): void } | null)?.update(took - delta)
         // Focus's fade keeps the move's time: the same frames, the same milliseconds.
+        fading = board.fade.moving
         board.fade.advance(took)
         moving = board.camera.sync()
       } catch (error) { console.error("Camera:", error) }
       if (moving) placeWorld()
-      if (dirty || moving || animating) {
+      if (dirty || moving || animating || fading || board.fade.moving) {
         dirty = false
         try {
           const hidden = new Set<string>()
@@ -269,7 +270,7 @@ export function Stage(props: StageProps) {
         if (open.cards >= 0 && held.pictured >= held.wanting) open.previews = drewMore
       }
       if (!board.camera.hasDrawn && ((store.hasRead && store.empty) || [...scene.views()].length > 0)) board.camera.markDrawn()
-      if (!dirty && !moving && !animating && !board.camera.isMoving) stop()
+      if (!dirty && !moving && !animating && !board.camera.isMoving && !board.fade.moving) stop()
     }
 
     const ready = async () => {

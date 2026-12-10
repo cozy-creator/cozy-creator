@@ -295,6 +295,8 @@ function Canvas({
   const shutNow = useRef(shut)
   shutNow.current = shut
   const focusTravel = useRef<{ owner: NonNullable<CanvasStore["inPlace"]>; body: Box; started?: boolean } | null>(null)
+  const focusFallback = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(focusFallback.current), [])
   const transition = useRef(0)
   /** The canvas as it was before this visit to Focus: kept from its first box through every other opened from it, until the canvas is back there (cl-955). */
   const visit = useRef<Viewport | null>(null)
@@ -330,9 +332,11 @@ function Canvas({
     const travel = focusTravel.current
     if (!travel || travel.started || store.inPlace !== travel.owner || !store.focusEntering.get()) return
     const pane = stage.current?.querySelector(".canvas-root")?.getBoundingClientRect()
-    const others = (ms: number) => flow.fade.hide(flow.byName(travel.owner.name)?.id ?? null, ms)
+    const others = (ms: number) => flow.fade.hide(store.idOf(travel.owner.name) ?? flow.byName(travel.owner.name)?.id ?? null, ms)
     // No room to draw in on: Focus shows where it is, never held hidden.
     if (!room || room.width <= 0 || room.height <= 0 || !pane) {
+      clearTimeout(focusFallback.current)
+      focusFallback.current = undefined
       others(0)
       store.focusEntering.set(false)
       return
@@ -346,7 +350,12 @@ function Canvas({
       y: room.y - pane.top + (room.height - body.h * zoom) / 2 - body.y * zoom,
       zoom,
     }
+    let done = false
     const arrived = () => {
+      if (done) return
+      done = true
+      clearTimeout(focusFallback.current)
+      focusFallback.current = undefined
       if (transition.current !== token || focusTravel.current !== travel || store.inPlace !== travel.owner) return
       if (!sameView(flow.getViewport(), viewport)) void flow.setViewport(viewport)
       store.focusEntering.set(false)
@@ -355,6 +364,8 @@ function Canvas({
     // fade out as it moves (Paul, 11-17), each from where it is.
     const ms = focusMs()
     others(ms)
+    clearTimeout(focusFallback.current)
+    focusFallback.current = setTimeout(arrived, ms + 150)
     glide(flow.setViewport(viewport, { duration: ms }), arrived)
   }
   /** Focus one asset while preserving Wander's camera and palette state. */
@@ -364,13 +375,13 @@ function Canvas({
       closingAddress.current = null
       if (store.inPlace?.name === name) return
       const view = store.get(name)
-      if (!view) return
-      const pose = store.poseOf(name)
-      const frame = pose && bodyBox(view, pose)
+      if (!view?.asset || view.placing || view.draft !== undefined) return
       // Once a visit, at its first box: one opened from another, or again on the way back, keeps it.
       visit.current ??= flow.getViewport()
       store.restZoom = visit.current.zoom
       transition.current += 1
+      clearTimeout(focusFallback.current)
+      focusFallback.current = undefined
       setHoming(false)
       if (store.inPlace) {
         void store.save(store.inPlace.name)
@@ -378,25 +389,31 @@ function Canvas({
       }
       const owner = { name }
       store.inPlace = owner
-      focusTravel.current = frame ? { owner, body: { x: frame.x, y: frame.y + HEAD, w: frame.w, h: frame.w / aspectOf(view) } } : null
       store.view(name)
-      const words = !view.asset?.prefixes?.length && !view.asset?.sha256
+      const words = !view.asset.prefixes?.length && !view.asset.sha256
       if (words) store.focusing = name
       store.patch(name, { here: true, hereWords: words || undefined })
       if (store.writeOnOpen === name) store.writeNext(name, true)
       store.writeOnOpen = null
+      const nextView = store.get(name) ?? view
+      const pose = store.poseOf(name)
+      const frame = pose && bodyBox(nextView, pose)
+      focusTravel.current = frame ? { owner, body: { x: frame.x, y: frame.y + HEAD, w: frame.w, h: frame.w / aspectOf(nextView) } } : null
       if (toolsBeforeFocus.current === null) toolsBeforeFocus.current = shutNow.current
       setShut(true)
       store.focusEntering.set(Boolean(focusTravel.current))
       store.focusedName.set(name)
       // Nowhere to move to: the other boxes go with no move.
-      if (!focusTravel.current) flow.fade.hide(flow.byName(name)?.id ?? null, 0)
+      if (!focusTravel.current) flow.fade.hide(store.idOf(name) ?? flow.byName(name)?.id ?? null, 0)
     },
     [store, flow, setHoming],
   )
   store.openHere = (name: string) => {
-    writeHere(name)
-    navigate(to(`assets/${encodeURIComponent(name)}`))
+    const key = store.resolveName(name)
+    const view = store.get(key)
+    if (!view?.asset || view.placing || view.draft !== undefined) return
+    writeHere(key)
+    navigate(to(`assets/${encodeURIComponent(key)}`))
   }
   const stopWriting = useCallback(() => {
     const held = store.inPlace
@@ -405,6 +422,8 @@ function Canvas({
     if (!held && !store.focusedName.get() && palette === null) return
     const back = visit.current
     const token = ++transition.current
+    clearTimeout(focusFallback.current)
+    focusFallback.current = undefined
     toolsBeforeFocus.current = null
     focusTravel.current = null
     store.inPlace = null
@@ -896,12 +915,13 @@ function Canvas({
   )
   const focusNode = useCallback(
     (name: string) => {
-      const view = store.get(name)
+      const key = store.resolveName(name)
+      const view = store.get(key)
       if (!store.projectId || !view?.asset || view.placing || view.draft !== undefined) return
-      if (store.focusedName.get() === name) return
+      if (store.focusedName.get() === key) return
       flow.replaceNodes(flow.getNodes().map((held) => (held.selected ? { ...held, selected: false } : held)))
-      writeHere(name)
-      navigate(to(`assets/${encodeURIComponent(name)}`))
+      writeHere(key)
+      navigate(to(`assets/${encodeURIComponent(key)}`))
     },
     [store, flow, writeHere, navigate, to],
   )

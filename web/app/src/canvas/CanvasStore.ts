@@ -124,6 +124,8 @@ export interface ElementView {
   drafts?: Record<string, unknown>
   /** What was written and not read back yet, by field. */
   sent?: Record<string, unknown>
+  /** Until when `sent` stands against stale reads: a read begun at or before this can't clear `sent` or run `typedOver`. */
+  sentUntil?: number
   /** The `etag` its own last write left, until a read catches up: a read of an older write of its own isn't news. */
   known?: string
   /** Its render waits for a machine, with its pickup and its take's id. */
@@ -830,7 +832,7 @@ export class CanvasStore {
     const rows = new Map(Object.entries(cards))
     // A rename on its way: Calcifer's row under the old name is this box's, and one under the new name is another's.
     for (const [from, to] of this.renames) {
-      const ours = rows.get(from) ?? this.rows?.get(to)
+      const ours = rows.get(from) ?? rows.get(to) ?? this.rows?.get(to)
       rows.delete(from)
       if (ours) rows.set(to, ours)
       else rows.delete(to)
@@ -1068,8 +1070,9 @@ export class CanvasStore {
           // Read back: what was sent is what it holds, or someone wrote since. A read of a write of its own, older than its last, says neither.
           // What's typed and what's still on its way show over it, field by field: the page's unsent words win, and every other field is what's read.
           const between = asset.etag !== view.known && this.own.get(asset.name)?.has(asset.etag ?? "")
-          if (asset.etag !== view.asset?.etag && !between) {
-            Object.assign(change, { sent: view.writing ? view.sent : undefined, known: undefined, ...this.typedOver(view, asset) })
+          const stale = this.began <= (view.sentUntil ?? -1)
+          if (!stale && !between && (asset.etag !== view.asset?.etag || view.sentUntil !== undefined)) {
+            Object.assign(change, { sent: view.writing ? view.sent : undefined, sentUntil: view.writing ? view.sentUntil : undefined, known: undefined, ...this.typedOver(view, asset) })
             this.own.delete(asset.name)
           }
           // Pinned where it was being looked: there's nothing left to look at.
@@ -2059,9 +2062,27 @@ export class CanvasStore {
 
   private retool(key: string, step: ToolStep, said?: string) {
     const edit = this.step(said ?? `Changed ${key}'s tool`, [key])
+    const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
+    const view = this.views.get(key)
+    if (view?.sent && touched.size) {
+      const left = Object.fromEntries(Object.entries(view.sent).filter(([field]) => !touched.has(field)))
+      const nextSent = Object.keys(left).length ? left : undefined
+      this.patch(key, { sent: nextSent, ...(nextSent ? {} : { sentUntil: view.writing ? view.sentUntil : undefined }) })
+    }
+    const id = this.ids.get(key)
+    const pruneTyped = () => {
+      const from = id ? this.typedFrom.get(id) : undefined
+      if (!from) return
+      for (const field of touched) from.delete(field)
+      if (!from.size) this.typedFrom.delete(id!)
+    }
+    pruneTyped()
     let note = 0
     this.over(key, step.row, (served, write) => this.client.patchAsset(this.projectId!, served, { tool: step.tool, fields: step.fields }, write), "change the tool on", edit, {
-      done: (answer) => answer.warnings?.forEach((line) => say(line)),
+      done: (answer) => {
+        pruneTyped()
+        answer.warnings?.forEach((line) => say(line))
+      },
       refused: () => dismiss(note),
     })
     if (!step.row.tool) this.patch(key, { hereWords: undefined })
@@ -2203,6 +2224,7 @@ export class CanvasStore {
 
   private removeNode(name: string) {
     const id = this.ids.get(name)
+    const focused = this.inPlace?.name === name || this.focusedName.get() === name
     this.unsettled.delete(name)
     this.views.delete(name)
     this.poses.delete(name)
@@ -2214,6 +2236,14 @@ export class CanvasStore {
       this.movingSince.delete(id)
       this.movingEdits.delete(id)
     }
+    this.own.delete(name)
+    this.movedAt.delete(name)
+    this.told.delete(name)
+    if (this.typing?.name === name) this.typing = null
+    if (this.focusing === name) this.focusing = null
+    if (this.writeOnOpen === name) this.writeOnOpen = null
+    if (this.hot === name) this.hot = null
+    if (this.pulling?.name === name) this.pulling = null
     this.masks.delete(name)
     this.shapes.delete(name)
     for (const [alias, target] of [...this.aliases]) if (target === name) this.aliases.delete(alias)
@@ -2223,6 +2253,14 @@ export class CanvasStore {
     this.playbacks.delete(name)
     this.notify(name)
     if (id) this.viewport?.removeNodes([id])
+    if (focused) {
+      this.leaveHere()
+      if (this.inPlace?.name === name) this.inPlace = null
+      if (this.focusedName.get() === name) {
+        this.focusEntering.set(false)
+        this.focusedName.set(null)
+      }
+    }
   }
 
   /** The same node and view under a new name. `ours`: Calcifer doesn't know yet. */
@@ -2240,6 +2278,28 @@ export class CanvasStore {
       this.unsettled.delete(from)
       this.unsettled.set(to, unsettled)
     }
+    const own = this.own.get(from)
+    if (own) {
+      this.own.delete(from)
+      const held = this.own.get(to)
+      if (held) for (const etag of own) held.add(etag)
+      else this.own.set(to, own)
+    }
+    if (this.typing?.name === from) this.typing.name = to
+    if (this.focusing === from) this.focusing = to
+    if (this.writeOnOpen === from) this.writeOnOpen = to
+    const movedAt = this.movedAt.get(from)
+    if (movedAt !== undefined) {
+      this.movedAt.delete(from)
+      this.movedAt.set(to, movedAt)
+    }
+    const told = this.told.get(from)
+    if (told !== undefined) {
+      this.told.delete(from)
+      this.told.set(to, told)
+    }
+    if (this.hot === from) this.hot = to
+    if (this.pulling?.name === from) this.pulling.name = to
     this.views.set(to, { ...view, name: to })
     this.ids.set(to, id)
     this.namesById.set(id, to)
@@ -2325,7 +2385,7 @@ export class CanvasStore {
       const base = from?.get(field)
       const local = view?.sent && field in view.sent ? view.sent[field] : value
       const changed = base && base.sent === undefined && (!heads || heads.join() === base.heads.join()) ? wordsChanged(base.value, local) : null
-      if (base && asking) base.sent = local
+      if (base && asking) base.sent = changed ? local : value
       if (!base || !changed) {
         plain[field] = value
         continue
@@ -2341,13 +2401,21 @@ export class CanvasStore {
   }
 
   /** Calcifer answered a write of box `id`: what each field typed in came to is what typing goes on from, and what was typed meanwhile is moved onto
-   *  it. `whole`: what was typed and went whole, with no read to begin from (`begin`). */
-  private typedAnswered(id: string, answer: AssetPatched, whole?: Record<string, unknown>) {
-    if (!answer.heads?.length) return
+   *  it. `sentFields`: every field this write sent, so omitted/cleared fields still clear `base.sent`. `typed`: whether a field with no prior base starts from `sentFields`. */
+  private typedAnswered(id: string, answer: AssetPatched, sentFields?: Record<string, unknown>, typed = false) {
     const from = this.typedFrom.get(id) ?? new Map<string, { value: unknown; heads: string[]; sent?: unknown }>()
+    const keys = new Set([...Object.keys(answer.fields ?? {}), ...Object.keys(sentFields ?? {})])
+    if (!answer.heads?.length) {
+      for (const field of keys) {
+        const base = from.get(field)
+        if (base) base.sent = undefined
+      }
+      return
+    }
     const name = this.namesById.get(id)
-    for (const [field, merged] of Object.entries(answer.fields ?? {})) {
-      if (!from.has(field) && whole && field in whole) from.set(field, { value: whole[field], heads: answer.heads, sent: whole[field] })
+    for (const field of keys) {
+      const merged = answer.fields && field in answer.fields ? answer.fields[field] : null
+      if (!from.has(field) && typed && sentFields && field in sentFields) from.set(field, { value: sentFields[field], heads: answer.heads, sent: sentFields[field] })
       const base = from.get(field)
       if (!base || base.sent === undefined) continue
       const view = name ? this.views.get(name) : undefined
@@ -2483,7 +2551,7 @@ export class CanvasStore {
     if (!view?.asset || !id) return Promise.resolve(true)
     const edit = opts.edit ?? this.writeStep(key, fields, opts.typed)
     const drafts = Object.fromEntries(Object.entries(view.drafts ?? {}).filter(([field]) => !(field in fields)))
-    this.patch(key, { drafts: Object.keys(drafts).length ? drafts : undefined, sent: { ...view.sent, ...fields }, writing: (view.writing ?? 0) + 1 })
+    this.patch(key, { drafts: Object.keys(drafts).length ? drafts : undefined, sent: { ...view.sent, ...fields }, sentUntil: NOT_YET, writing: (view.writing ?? 0) + 1 })
     this.keepWords(id)
     const now = () => this.views.get(this.namesById.get(id) ?? "")
     let asked: AssetPatch | undefined
@@ -2499,12 +2567,14 @@ export class CanvasStore {
         },
         edit,
         done: (answer) => {
-          this.typedAnswered(id, answer, opts.typed ? fields : undefined)
+          this.typedAnswered(id, answer, fields, Boolean(opts.typed))
           const held = now()
           if (held) {
+            const remaining = (held.writing ?? 1) - 1
             this.wrote(held.name, answer)
-            this.patch(held.name, { writing: (held.writing ?? 1) - 1 || undefined })
+            this.patch(held.name, { writing: remaining || undefined, sentUntil: remaining ? NOT_YET : nextProjectOrder() })
           }
+          this.readAfter([id])
           this.keepWords(id)
           settled(true)
         },
@@ -2512,8 +2582,19 @@ export class CanvasStore {
           for (const field of Object.keys(fields)) delete this.typedFrom.get(id)?.get(field)?.sent
           const held = now()
           if (held) {
-            const sent = Object.fromEntries(Object.entries(held.sent ?? {}).filter(([field]) => !(field in fields)))
-            this.patch(held.name, { drafts: { ...fields, ...held.drafts }, sent, writing: (held.writing ?? 1) - 1 || undefined })
+            const restored: Record<string, unknown> = {}
+            const sent: Record<string, unknown> = { ...held.sent }
+            for (const [field, value] of Object.entries(fields)) {
+              if (held.sent && field in held.sent && same(held.sent[field], value)) {
+                delete sent[field]
+                if (!held.drafts || !(field in held.drafts)) restored[field] = value
+              }
+            }
+            const nextDrafts = Object.keys(restored).length ? { ...restored, ...held.drafts } : held.drafts
+            const nextSent = Object.keys(sent).length ? sent : undefined
+            const remaining = (held.writing ?? 1) - 1
+            const sentUntil = remaining ? NOT_YET : nextSent ? (held.sentUntil === NOT_YET ? nextProjectOrder() : held.sentUntil) : undefined
+            this.patch(held.name, { drafts: nextDrafts, sent: nextSent, sentUntil, writing: remaining || undefined })
             say(`Couldn't ${what}`, error)
           }
           this.keepWords(id)
@@ -3010,7 +3091,20 @@ export class CanvasStore {
         continue
       }
       if (name !== snap.name) {
-        this.renames.set(name, snap.name)
+        let collapsed = false
+        for (const [orig, target] of [...this.renames]) {
+          if (target !== name) continue
+          if (orig === snap.name) {
+            this.renames.delete(orig)
+            this.renamedAt.delete(orig)
+            collapsed = true
+          } else {
+            this.renames.set(orig, snap.name)
+            this.renamedAt.delete(orig)
+          }
+        }
+        const existingId = this.ids.get(name)
+        if (!collapsed || (existingId && this.served.get(existingId) === name)) this.renames.set(name, snap.name)
         this.moveName(name, snap.name, true)
         const id = this.ids.get(snap.name)
         if (id) {
@@ -3019,9 +3113,14 @@ export class CanvasStore {
         }
       }
       if (snap.view.asset && now.asset) {
-        this.patch(snap.name, { sent: undefined })
+        clearTimeout(this.pauses.get(snap.name))
+        this.pauses.delete(snap.name)
+        const id = this.ids.get(snap.name)
+        if (id) this.typedFrom.delete(id)
+        this.patch(snap.name, { drafts: undefined, sent: undefined, sentUntil: undefined })
         overlays.push(this.overlay(snap.name, rowOf(snap.view.asset)))
         this.reshape(snap.name)
+        if (id) this.keepWords(id)
       }
       if (snap.row && !sameCard(snap.row, this.rows?.get(snap.name) ?? snap.row)) {
         this.masks.set(snap.name, snap.row)
@@ -3519,6 +3618,7 @@ export class CanvasStore {
           const now = this.namesById.get(node.id)
           if (!now) return
           const row = this.views.get(now)?.asset
+          if (made.etag) this.own.set(now, (this.own.get(now) ?? new Set()).add(made.etag))
           this.patch(now, { ...(made.etag ? { known: made.etag, asset: row && { ...row, etag: made.etag } } : {}), pending: nextProjectOrder() })
           // What it pushed aside goes with its own row, in one write: one entry of the history.
           if (this.pushedFor(by)) this.move(now, this.rows?.get(now) ?? at, undefined, by)
@@ -3737,14 +3837,31 @@ export class CanvasStore {
     const id = this.ids.get(from)
     if (free === from || !id) return
     const edit = this.step(`Renamed ${from} to ${free}`, [from])
-    this.renames.set(from, free)
+    let collapsed = false
+    for (const [orig, target] of [...this.renames]) {
+      if (target !== from) continue
+      if (orig === free) {
+        this.renames.delete(orig)
+        this.renamedAt.delete(orig)
+        collapsed = true
+      } else {
+        this.renames.set(orig, free)
+        this.renamedAt.delete(orig)
+      }
+    }
+    if (!collapsed || this.served.get(id) === from) this.renames.set(from, free)
     this.moveName(from, free, true)
     this.act(free, {
       send: (served, write) => this.client.rename(this.projectId!, served, free, write),
       edit,
       done: () => {
         this.served.set(id, free)
-        this.renamedAt.set(from, nextProjectOrder())
+        const at = nextProjectOrder()
+        for (const [orig, target] of this.renames) {
+          if (target === free) this.renamedAt.set(orig, at)
+        }
+        const current = this.namesById.get(id)
+        if (current && current !== free && !this.renames.has(free)) this.renames.set(free, current)
         this.keepWords(id)
       },
       // A try whose answer was lost: its first did it.
@@ -3753,6 +3870,17 @@ export class CanvasStore {
         this.history.forget(edit)
         say(`Couldn't rename ${from}`, error)
         this.renames.delete(from)
+        this.renamedAt.delete(from)
+        for (const [orig, target] of [...this.renames]) {
+          if (target !== free) continue
+          if (orig === from) {
+            this.renames.delete(orig)
+            this.renamedAt.delete(orig)
+          } else {
+            this.renames.set(orig, from)
+            this.renamedAt.delete(orig)
+          }
+        }
         const now = this.namesById.get(id)
         if (now) this.moveName(now, from, true)
         // What took the name meanwhile, another writer's, shows now as Calcifer has it.
