@@ -615,20 +615,35 @@ impl<'a> AssetLookup<'a> {
         }
     }
 
-    fn read_first(&self, candidates: &[&str]) -> Result<Option<Vec<u8>>> {
-        for name in candidates {
-            if self.component.assets.contains_key(*name) {
-                return Ok(Some(self.ck.asset(&self.component.name, name)?));
-            }
-        }
-        for fb in &self.fallback_components {
+    /// Read the first available candidate asset across `self.component` and sibling fallback
+    /// components.
+    ///
+    /// When a manifest entry's blob is absent from the local TensorFS store
+    /// (`tensorfs::store::Error::Absent`, e.g. on partial component downloads), records the absent
+    /// blob detail and continues searching remaining candidates rather than failing immediately.
+    /// Genuine I/O or integrity errors are always propagated.
+    fn read_first_lenient(&self, candidates: &[&str]) -> Result<(Option<Vec<u8>>, Option<String>)> {
+        let mut first_absent: Option<String> = None;
+        let components = std::iter::once(self.component).chain(self.fallback_components.iter().copied());
+        for comp in components {
             for name in candidates {
-                if fb.assets.contains_key(*name) {
-                    return Ok(Some(self.ck.asset(&fb.name, name)?));
+                if !comp.assets.contains_key(*name) {
+                    continue;
+                }
+                match self.ck.asset(&comp.name, name) {
+                    Ok(bytes) => return Ok((Some(bytes), None)),
+                    Err(tensorfs::store::Error::Absent(digest)) => {
+                        first_absent.get_or_insert_with(|| format!("{}/{name} ({digest})", comp.name));
+                    }
+                    Err(other) => return Err(other.into()),
                 }
             }
         }
-        Ok(None)
+        Ok((None, first_absent))
+    }
+
+    fn read_first_optional(&self, candidates: &[&str]) -> Result<Option<Vec<u8>>> {
+        Ok(self.read_first_lenient(candidates)?.0)
     }
 
     /// Fallback to a sibling tokenizer/processor component's parsed `config` object when
@@ -918,7 +933,7 @@ fn extract_chat_template(
         }
     }
 
-    if let Some(raw) = assets.read_first(&[
+    if let Some(raw) = assets.read_first_optional(&[
         "processor/chat_template.jinja",
         "chat_template.jinja",
         "tokenizer/chat_template.jinja",
@@ -942,7 +957,7 @@ fn synthesize_tokenizer_kvs(
 ) -> Result<u32> {
     let assets = AssetLookup::new(ck, component);
 
-    let tok_cfg_raw = assets.read_first(&[
+    let tok_cfg_raw = assets.read_first_optional(&[
         "processor/tokenizer_config.json",
         "tokenizer_config.json",
         "tokenizer/tokenizer_config.json",
@@ -957,7 +972,7 @@ fn synthesize_tokenizer_kvs(
         .and_then(Json::as_object)
         .or_else(|| assets.fallback_tokenizer_config());
 
-    let special_map_raw = assets.read_first(&[
+    let special_map_raw = assets.read_first_optional(&[
         "processor/special_tokens_map.json",
         "special_tokens_map.json",
         "tokenizer/special_tokens_map.json",
@@ -972,17 +987,17 @@ fn synthesize_tokenizer_kvs(
     // Prefer `vocab.json` + `merges.txt` when present (exact `minimaxai/minimax-h3` layout),
     // falling back to `tokenizer.json` when `vocab.json` is absent (e.g., Mistral3 / Gemma4 /
     // fast-tokenizer-only HF repos).
-    let vocab_raw = assets.read_first(&[
+    let (vocab_raw, vocab_absent) = assets.read_first_lenient(&[
         "processor/vocab.json",
         "vocab.json",
         "tokenizer/vocab.json",
     ])?;
-    let merges_raw = assets.read_first(&[
+    let (merges_raw, merges_absent) = assets.read_first_lenient(&[
         "processor/merges.txt",
         "merges.txt",
         "tokenizer/merges.txt",
     ])?;
-    let tokenizer_json_raw = assets.read_first(&[
+    let (tokenizer_json_raw, tok_json_absent) = assets.read_first_lenient(&[
         "processor/tokenizer.json",
         "tokenizer.json",
         "tokenizer/tokenizer.json",
@@ -1015,8 +1030,12 @@ fn synthesize_tokenizer_kvs(
             }
             (from_tj.merges, from_tj.detected_qwen35_pre)
         } else {
+            let absent_note = merges_absent
+                .or(tok_json_absent)
+                .map(|d| format!(" (absent blob: {d})"))
+                .unwrap_or_default();
             return Err(LoadError::Metadata(format!(
-                "component `{}` has vocab.json but is missing merges.txt (or tokenizer.json)",
+                "component `{}` has vocab.json but is missing merges.txt (or tokenizer.json){absent_note}",
                 component.name
             )));
         };
@@ -1035,9 +1054,13 @@ fn synthesize_tokenizer_kvs(
         }
         p
     } else {
+        let absent_note = vocab_absent
+            .or(tok_json_absent)
+            .map(|d| format!(" (absent blob: {d})"))
+            .unwrap_or_default();
         return Err(LoadError::Metadata(format!(
             "component `{}` is missing HuggingFace tokenizer assets \
-             (expected processor/vocab.json + processor/merges.txt or tokenizer.json)",
+             (expected processor/vocab.json + processor/merges.txt or tokenizer.json){absent_note}",
             component.name
         )));
     };
@@ -3226,6 +3249,130 @@ mod tests {
             .map(|b| f32::from_le_bytes(*b))
             .collect();
         assert_eq!(vals, vec![1.0, 1.0, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30]);
+    }
+
+    #[test]
+    fn absent_optional_tokenizer_sidecars_succeed_while_absent_required_vocab_fails_loudly() {
+        use tensorfs::format::ObjectRef;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.embed_tokens.weight", vec![8, 32], 0.5);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.input_layernorm.weight", vec![32], 1.0);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.layers.0.self_attn.q_proj.weight", vec![32, 32], 0.25);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.norm.weight", vec![32], 1.0);
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+
+        let mut text_config = Config::new();
+        text_config.insert("architectures".into(), json!(["Qwen3VLForConditionalGeneration"]));
+        text_config.insert("model_type".into(), json!("qwen3_vl"));
+        text_config.insert(
+            "text_config".into(),
+            json!({
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "max_position_embeddings": 1024,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "num_hidden_layers": 1,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 8,
+                "eos_token_id": 1
+            }),
+        );
+
+        let absent_tok_cfg = ObjectRef { sha256: "81".repeat(32), length: 512 };
+        let absent_special = ObjectRef { sha256: "82".repeat(32), length: 128 };
+        let absent_chat_tpl = ObjectRef { sha256: "83".repeat(32), length: 256 };
+        let absent_vocab = ObjectRef { sha256: "84".repeat(32), length: 256 };
+        let tok_json = serde_json::to_vec(&json!({
+            "model": { "vocab": {"<bos>": 0, "<eos>": 1, "hi": 2}, "merges": [] }
+        }))
+        .unwrap();
+        let present_tok_json = store.put_bytes(&tok_json).unwrap();
+
+        // Case 1: Optional sidecars (tokenizer_config.json, special_tokens_map.json, chat_template.jinja)
+        // AND sibling vocab.json are absent from TensorFS, while tokenizer.json is present -> MUST SUCCEED.
+        let mut proc_assets = BTreeMap::new();
+        proc_assets.insert("tokenizer_config.json".into(), absent_tok_cfg.clone());
+        proc_assets.insert("special_tokens_map.json".into(), absent_special.clone());
+        proc_assets.insert("chat_template.jinja".into(), absent_chat_tpl.clone());
+        proc_assets.insert("vocab.json".into(), absent_vocab.clone());
+        proc_assets.insert("tokenizer.json".into(), present_tok_json);
+
+        let header = Header::new(
+            vec![chunk_ref.clone()],
+            None,
+            vec![
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLForConditionalGeneration"),
+                    config: text_config.clone(),
+                    tensors: tensors.clone(),
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "processor".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLProcessor"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: proc_assets,
+                    config_file: Some("processor_config.json".into()),
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck = store.checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap()).unwrap();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("text_encoder"))
+            .expect("absent optional tokenizer_config.json/special_tokens_map/chat_template must not fail plan");
+        assert!(plan.tensor("token_embd.weight").is_some());
+
+        // Case 2: BOTH vocab.json and tokenizer.json blobs are absent -> MUST fail loudly with metadata error.
+        let mut missing_vocab_assets = BTreeMap::new();
+        missing_vocab_assets.insert("tokenizer_config.json".into(), absent_tok_cfg);
+        missing_vocab_assets.insert("vocab.json".into(), absent_vocab);
+        missing_vocab_assets.insert("tokenizer.json".into(), ObjectRef { sha256: "85".repeat(32), length: 256 });
+
+        let broken_header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLForConditionalGeneration"),
+                    config: text_config,
+                    tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "processor".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLProcessor"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: missing_vocab_assets,
+                    config_file: Some("processor_config.json".into()),
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let broken_ck = store
+            .checkpoint(&store.put_bytes(&broken_header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+        let err = GgufMetadataPlan::from_checkpoint(&broken_ck, Some("text_encoder"))
+            .expect_err("absent vocab.json + tokenizer.json must fail loudly")
+            .to_string();
+        assert!(
+            err.contains("missing HuggingFace tokenizer assets") && err.contains("absent blob"),
+            "unexpected error: {err}"
+        );
     }
 }
 

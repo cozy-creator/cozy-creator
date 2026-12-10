@@ -135,11 +135,8 @@ impl MediaSource {
     /// `Invoke.inputs` map (where `PrepareRequest` had an empty map and `Invoke` supplies the
     /// materialized local file paths).
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        if let Self::Path(path) = self
-            && let Some(key) = path.to_str()
-            && let Some(resolved) = inputs_map.get(key)
-        {
-            *path = resolved.clone();
+        if let Self::Path(path) = self {
+            *path = crate::media_io::resolve_media_input_path(path, Some(inputs_map), None);
         }
     }
 }
@@ -223,11 +220,8 @@ impl MinimaxH3Request {
             _ => return Err("minimax-h3 request payload must be a JSON object".into()),
         };
 
-        let prompt = match obj.get("prompt") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(_) => return Err("`prompt` must be a string".into()),
-        };
+        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let prompt = extracted_prompt.text;
 
         // Plate / video-edit mode (`character_swap | head_swap | style_transfer | vfx_edit | motion_transfer`).
         let plate_raw = obj
@@ -579,11 +573,8 @@ impl MinimaxH3Request {
     }
 
     /// Resolve all media/context/adapter asset keys in this request against Engine's
-    /// `Invoke.inputs` path map.
+    /// `Invoke.inputs` path map (and active TensorFS store root for `sha256:<64-hex>` refs).
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        if inputs_map.is_empty() {
-            return;
-        }
         for r in &mut self.references {
             r.source.resolve_inputs(inputs_map);
         }
@@ -2573,15 +2564,17 @@ fn parse_media_source(
     hint: MediaKindHint,
     inputs_map: &BTreeMap<String, PathBuf>,
 ) -> std::result::Result<MediaSource, String> {
-    if let Some(s) = value.as_str() {
-        if s.trim().is_empty() {
-            return Err("media path/asset_ref must not be empty".into());
+        if let Some(s) = value.as_str() {
+            if s.trim().is_empty() {
+                return Err("media path/asset_ref must not be empty".into());
+            }
+            let resolved = crate::media_io::resolve_media_input_path(
+                Path::new(s),
+                Some(inputs_map),
+                None,
+            );
+            return Ok(MediaSource::Path(resolved));
         }
-        if let Some(mapped) = inputs_map.get(s) {
-            return Ok(MediaSource::Path(mapped.clone()));
-        }
-        return Ok(MediaSource::Path(PathBuf::from(s)));
-    }
     let obj = value
         .as_object()
         .ok_or_else(|| "media reference must be a path string or JSON object".to_owned())?;
@@ -2675,20 +2668,24 @@ fn parse_media_source(
     let path_str = obj
         .get("path")
         .or_else(|| obj.get("asset_ref"))
+        .or_else(|| obj.get("sha256"))
+        .or_else(|| obj.get("digest"))
         .or_else(|| obj.get("file"))
         .or_else(|| obj.get("url"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| match hint {
             MediaKindHint::Binary => {
-                "binary source requires `path`, `asset_ref`, or `safetensors_base64`".to_owned()
+                "binary source requires `path`, `asset_ref`, `sha256`, `digest`, or `safetensors_base64`".to_owned()
             }
-            _ => "media object requires `path`, `asset_ref`, `rgb_base64`, or `frames`".to_owned(),
+            _ => "media object requires `path`, `asset_ref`, `sha256`, `digest`, `file`, `rgb_base64`, or `frames`".to_owned(),
         })?;
-    if let Some(mapped) = inputs_map.get(path_str) {
-        return Ok(MediaSource::Path(mapped.clone()));
-    }
-    Ok(MediaSource::Path(PathBuf::from(path_str)))
+    let resolved = crate::media_io::resolve_media_input_path(
+        Path::new(path_str),
+        Some(inputs_map),
+        None,
+    );
+    Ok(MediaSource::Path(resolved))
 }
 
 type StereoPcmF32 = (Vec<f32>, Vec<f32>);
@@ -3533,16 +3530,7 @@ impl MinimaxH3UpscaleRequest {
             .transpose()?;
         let latents = top_latents.or(shot_latents);
 
-        let raw_prompt = match obj.get("prompt") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Object(pobj)) => pobj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            Some(_) => return Err("`prompt` must be a string or `{text}` object".into()),
-        };
+        let raw_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?.text;
 
         let mut warnings = Vec::new();
         let mut prompt = strip_h3_mention_brackets(&raw_prompt);

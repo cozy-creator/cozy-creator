@@ -105,15 +105,11 @@ impl Ltx25Request {
             _ => return Err("LTX-2.5 request payload must be a JSON object".into()),
         };
 
-        let prompt = match obj.get("prompt") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(_) => return Err("`prompt` must be a string".into()),
-        };
+        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let prompt = extracted_prompt.text;
         let negative_prompt = match obj.get("negative_prompt") {
             None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(_) => return Err("`negative_prompt` must be a string".into()),
+            Some(v) => crate::media_io::extract_prompt_value_text(v, "negative_prompt")?,
         };
 
         let resolution = match obj.get("resolution").and_then(Value::as_str) {

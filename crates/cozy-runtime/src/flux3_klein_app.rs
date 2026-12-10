@@ -125,6 +125,18 @@ impl Flux3KleinRequestExtras {
                 )?);
             }
         }
+        if references.is_empty() {
+            let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            if extracted.image_references.len() > FLUX3_MAX_REFERENCES {
+                return Err(format!(
+                    "FLUX.3 Klein supports at most {FLUX3_MAX_REFERENCES} reference images (got {})",
+                    extracted.image_references.len()
+                ));
+            }
+            for (_, src) in extracted.image_references {
+                references.push(src);
+            }
+        }
 
         let init_image = obj
             .get("init_image")

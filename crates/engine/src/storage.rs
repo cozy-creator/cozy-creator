@@ -292,11 +292,61 @@ pub(crate) fn present(store: &Store, id: &str) -> bool {
     tree.is_some_and(|tree| tree.header().is_ok_and(|(_, header)| store.holds(header)))
 }
 
+/// Whether a weightless checkpoint component holds companion tokenizer/processor/scheduler assets
+/// needed when running weighted components of the same checkpoint (e.g. `processor` carrying
+/// `tokenizer.json`/`tokenizer_config.json`/`vocab.json`/`merges.txt`/`chat_template.jinja`
+/// alongside `text_encoder`).
+fn is_companion_asset_component(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "processor"
+            | "tokenizer"
+            | "tokenizer_2"
+            | "tokenizer_3"
+            | "t5_tokenizer"
+            | "tokenizer_config"
+            | "scheduler"
+            | "feature_extractor"
+            | "image_processor"
+    ) || lower.starts_with("tokenizer")
+        || lower.ends_with("_tokenizer")
+        || lower.starts_with("processor")
+        || lower.ends_with("_processor")
+}
+
 /// The chunks and assets `components` of the checkpoint whose header object is `id` read (all components when empty), from its
 /// `header`, as [`chunks`].
+///
+/// When specific `components` are requested (e.g. `["text_encoder"]`), sibling weightless companion
+/// asset-only components (`processor`, `tokenizer`, `t5_tokenizer`, `scheduler`, etc.) are included
+/// so native runtimes (`cozy-llama` / `cozy-runtime`) always have required tokenizer/processor
+/// metadata and vocab assets on disk.
 pub(crate) fn chunks_of(id: &str, header: &tensorfs::format::Header, components: &[String]) -> Vec<ObjectRef> {
     let own: Vec<String> = view(id).map(|v| v.own.iter().map(|o| ObjectRef::of(o).sha256).collect()).unwrap_or_default();
-    let wanted = tensorfs::fetch::wanted(header, (!components.is_empty()).then_some(components)).unwrap_or_default();
+    let expanded: Vec<String>;
+    let query = if components.is_empty() {
+        None
+    } else {
+        expanded = components
+            .iter()
+            .cloned()
+            .chain(
+                header
+                    .components()
+                    .iter()
+                    .filter(|c| {
+                        c.tensors.is_empty()
+                            && !c.assets.is_empty()
+                            && is_companion_asset_component(&c.name)
+                            && !components.iter().any(|existing| existing == &c.name)
+                    })
+                    .map(|c| c.name.clone()),
+            )
+            .collect();
+        Some(expanded.as_slice())
+    };
+    let wanted = tensorfs::fetch::wanted(header, query).unwrap_or_default();
     wanted.into_iter().filter(|o| !own.contains(&o.sha256)).collect()
 }
 
@@ -330,5 +380,90 @@ pub(crate) fn check_digest(what: &str, text: &str, prefixed: bool) -> io::Result
     match hex.is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
         true => Ok(()),
         false => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{what}: {text:?} is not a sha256 digest"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
+
+    fn fake_obj(tag: u8, len: u64) -> ObjectRef {
+        ObjectRef { sha256: format!("{tag:02x}").repeat(32), length: len }
+    }
+
+    #[test]
+    fn chunks_of_includes_weightless_processor_and_tokenizer_assets_for_partial_component_selection() {
+        let te_chunk = fake_obj(0x11, 4096);
+        let dit_chunk = fake_obj(0x22, 8192);
+        let tok_cfg = fake_obj(0x33, 512);
+        let tok_json = fake_obj(0x44, 2048);
+        let vocab_json = fake_obj(0x55, 1024);
+        let merges_txt = fake_obj(0x66, 768);
+        let chat_tpl = fake_obj(0x77, 256);
+
+        let mut proc_assets = BTreeMap::new();
+        proc_assets.insert("tokenizer_config.json".into(), tok_cfg.clone());
+        proc_assets.insert("tokenizer.json".into(), tok_json.clone());
+        proc_assets.insert("vocab.json".into(), vocab_json.clone());
+        proc_assets.insert("merges.txt".into(), merges_txt.clone());
+        proc_assets.insert("chat_template.jinja".into(), chat_tpl.clone());
+
+        let header = Header::new(
+            vec![te_chunk.clone(), dit_chunk.clone()],
+            None,
+            vec![
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLForConditionalGeneration"),
+                    config: Config::new(),
+                    tensors: vec![Tensor {
+                        key: "model.embed_tokens.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 32 }),
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("diffusers", "0", "Transformer2DModel"),
+                    config: Config::new(),
+                    tensors: vec![Tensor {
+                        key: "blocks.0.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location { chunk: 1, offset: 0, length: 32 }),
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "processor".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLProcessor"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: proc_assets,
+                    config_file: Some("processor_config.json".into()),
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let got = chunks_of("test-header", &header, &["text_encoder".to_string()]);
+        assert!(got.contains(&te_chunk), "text_encoder weights must be fetched");
+        assert!(got.contains(&tok_cfg), "processor/tokenizer_config.json must be fetched");
+        assert!(got.contains(&tok_json), "processor/tokenizer.json must be fetched");
+        assert!(got.contains(&vocab_json), "processor/vocab.json must be fetched");
+        assert!(got.contains(&merges_txt), "processor/merges.txt must be fetched");
+        assert!(got.contains(&chat_tpl), "processor/chat_template.jinja must be fetched");
+        assert!(
+            !got.contains(&dit_chunk),
+            "unselected weighted sibling `transformer` must NOT be fetched"
+        );
+        // Unknown component selection still returns empty just as tensorfs::fetch::wanted does.
+        assert!(chunks_of("test-header", &header, &["nonexistent".to_string()]).is_empty());
     }
 }

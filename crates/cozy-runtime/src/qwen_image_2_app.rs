@@ -112,6 +112,18 @@ impl QwenImage2RequestExtras {
                 reference_images.push(src);
             }
         }
+        if reference_images.is_empty() {
+            let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            if extracted.image_references.len() > 8 {
+                return Err(format!(
+                    "Qwen-Image 2.1 supports at most 8 reference images (got {})",
+                    extracted.image_references.len()
+                ));
+            }
+            for (_, src) in extracted.image_references {
+                reference_images.push(src);
+            }
+        }
 
         let init_image = obj
             .get("init_image")
@@ -234,7 +246,9 @@ pub(crate) fn extract_qwen_image_2_adapter_slots<'a>(
             || tf.assets.contains_key("transformer/pdd_config.json");
         let kind = if has_pdd_heads || has_pdd_config {
             QwenImage2AdapterKind::FunAccPdd
-        } else if tf.tensors.iter().any(|t| parse_lora_key(&t.key).is_some()) {
+        } else if !crate::server::is_optional_companion_slot(slot_name)
+            && tf.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
+        {
             QwenImage2AdapterKind::StandardLora
         } else {
             continue;

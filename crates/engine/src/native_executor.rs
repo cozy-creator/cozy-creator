@@ -1807,4 +1807,180 @@ mod tests {
         })));
         let _ended = executor.terminate().expect("clean native executor shutdown");
     }
+
+    #[test]
+    fn promote_native_parent_entrypoint_models_binds_gpu_child_slots_for_moss_and_minimax_h3() {
+        use crate::published::{promote_native_parent_entrypoint_models, publish_native_generation};
+
+        // 1. Real `_/moss-image/generate@0.14.0` shape: CPU parent calling `text_to_image` + `edit` + `depth`.
+        let moss_interface = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "moss_image:app",
+            "entrypoints": [
+                {
+                    "name": "generate",
+                    "accelerator": false,
+                    "models": [],
+                    "calls": [
+                        {
+                            "package": "_/moss-image",
+                            "function": "edit",
+                            "models": [{ "path": "edit.models.model", "class": "MossEdit", "default": "chinoll/moss-image-edit@0.1.0" }]
+                        },
+                        {
+                            "package": "_/moss-image",
+                            "function": "text_to_image",
+                            "models": [
+                                { "path": "text_to_image.models.model", "class": "MossImage", "default": "openmoss-team/moss-image@0.1.0" },
+                                { "path": "text_to_image.models.text_encoder", "class": "MossTE", "default": "pottokao/moss-image-text-encoder-heretic@0.1.0" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "name": "text_to_image",
+                    "internal": true,
+                    "models": [
+                        {
+                            "path": "text_to_image.models.model",
+                            "class": "MossImage",
+                            "default": "openmoss-team/moss-image@0.1.0",
+                            "components": ["transformer", "vae"],
+                            "encoded_leaves": "accept"
+                        },
+                        {
+                            "path": "text_to_image.models.text_encoder",
+                            "class": "MossTE",
+                            "default": "pottokao/moss-image-text-encoder-heretic@0.1.0",
+                            "components": ["text_encoder"]
+                        }
+                    ]
+                },
+                {
+                    "name": "edit",
+                    "internal": true,
+                    "models": [
+                        {
+                            "path": "edit.models.model",
+                            "class": "MossEdit",
+                            "default": "chinoll/moss-image-edit@0.1.0",
+                            "components": ["transformer", "vae"]
+                        }
+                    ]
+                }
+            ]
+        });
+        let promoted_moss = promote_native_parent_entrypoint_models("_/moss-image", &moss_interface);
+        let gen = api::interface::entrypoint(&promoted_moss, "generate").unwrap();
+        assert!(!api::interface::cpu(gen), "promoted native parent must run on GPU");
+        let gen_models = api::interface::models(gen);
+        assert_eq!(gen_models.len(), 3);
+        // Primary `text_to_image` slots come first and stay eager (not on_demand).
+        assert_eq!(gen_models[0]["path"], "generate.models.model");
+        assert_eq!(gen_models[0]["source_path"], "text_to_image.models.model");
+        assert_eq!(gen_models[0]["default"], "openmoss-team/moss-image@0.1.0");
+        assert_ne!(gen_models[0]["on_demand"], true);
+        assert_eq!(gen_models[1]["path"], "generate.models.text_encoder");
+        assert_ne!(gen_models[1]["on_demand"], true);
+        // Secondary `edit` slot is disambiguated and marked `on_demand: true` so plain T2I doesn't download it.
+        assert_eq!(gen_models[2]["path"], "generate.models.edit_model");
+        assert_eq!(gen_models[2]["default"], "chinoll/moss-image-edit@0.1.0");
+        assert_eq!(gen_models[2]["on_demand"], true);
+
+        // 2. Real `_/minimax-h3/upscale@0.17.0` + `generate` shape: CPU parents calling
+        //    `regenerate_shot` (same package) + `_/seedvr2/upscale` (external package ignored!).
+        let h3_interface = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "h3:app",
+            "entrypoints": [
+                {
+                    "name": "upscale",
+                    "accelerator": false,
+                    "models": [],
+                    "calls": [
+                        {
+                            "package": "_/seedvr2",
+                            "function": "upscale",
+                            "models": [{ "path": "upscale.models.model", "class": "SeedVR2", "default": "numz/seedvr2@0.1.0" }]
+                        },
+                        {
+                            "package": "_/minimax-h3",
+                            "function": "regenerate_shot",
+                            "models": []
+                        }
+                    ]
+                },
+                {
+                    "name": "generate",
+                    "accelerator": false,
+                    "models": [],
+                    "calls": [
+                        { "package": "_/minimax-h3", "function": "ref2va_segment", "models": [] },
+                        { "package": "_/minimax-h3", "function": "fl2va_segment", "models": [] },
+                        { "package": "_/minimax-h3", "function": "regenerate_shot", "models": [] }
+                    ]
+                },
+                {
+                    "name": "fl2va_segment",
+                    "internal": true,
+                    "models": [
+                        { "path": "fl2va_segment.models.base_model", "class": "H3TurboBase", "default": "minimaxai/minimax-h3@0.1.0", "components": ["transformer", "text_encoder", "vae", "audio_vae"] }
+                    ]
+                },
+                {
+                    "name": "ref2va_segment",
+                    "internal": true,
+                    "models": [
+                        { "path": "ref2va_segment.models.base_model", "class": "H3TurboBase", "default": "minimaxai/minimax-h3@0.1.0", "components": ["transformer_ref", "text_encoder", "vae", "audio_vae"] }
+                    ]
+                },
+                {
+                    "name": "regenerate_shot",
+                    "internal": true,
+                    "models": [
+                        { "path": "regenerate_shot.models.base_model", "class": "H3TurboBase", "default": "minimaxai/minimax-h3@0.1.0", "components": ["transformer", "text_encoder", "vae", "audio_vae"] },
+                        { "path": "regenerate_shot.models.regenerate_lora", "class": "H3RegenerateLoRA", "default": "efficient-large-model/open-h3-regenerate-2k@0.1.0", "components": ["fl2va_regenerate"] },
+                        { "path": "regenerate_shot.models.latent_upscaler", "class": "H3LatentUpscaler", "default": "lbh-123-ai/h3-latent-upscaler@0.1.0", "components": ["upscaler"] }
+                    ]
+                }
+            ]
+        });
+
+        // Verify `publish_native_generation` applies promotion automatically for Strassen.
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("cozy-runtime");
+        make_fake_exec(&fake_bin);
+        let gen_id = "0123456789abcdef0123456789abcdef";
+        publish_native_generation(
+            dir.path(),
+            gen_id,
+            "_/minimax-h3",
+            "0.17.0",
+            &h3_interface,
+            "sha256:test",
+            &NativeExecutor::Strassen(fake_bin),
+        )
+        .unwrap();
+        let catalog = crate::catalog::Catalog::new(dir.path()).unwrap();
+        let held = catalog.resolve(gen_id).unwrap();
+        let up = api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
+        assert!(!api::interface::cpu(up));
+        let up_models = api::interface::models(up);
+        assert_eq!(up_models.len(), 3, "upscale must promote all 3 regenerate_shot slots and ignore cross-package seedvr2");
+        assert_eq!(up_models[0]["path"], "upscale.models.base_model");
+        assert_eq!(up_models[1]["path"], "upscale.models.regenerate_lora");
+        assert_eq!(up_models[2]["path"], "upscale.models.latent_upscaler");
+        assert!(up_models.iter().all(|m| m["on_demand"] != true));
+
+        let gen_h3 = api::interface::entrypoint(&held.record.interface, "generate").unwrap();
+        assert!(!api::interface::cpu(gen_h3));
+        let gen_h3_models = api::interface::models(gen_h3);
+        assert_eq!(gen_h3_models.len(), 3, "base_model deduplicated; regenerate_lora & latent_upscaler added on_demand");
+        assert_eq!(gen_h3_models[0]["path"], "generate.models.base_model");
+        assert_ne!(gen_h3_models[0]["on_demand"], true);
+        assert_eq!(gen_h3_models[1]["path"], "generate.models.regenerate_lora");
+        assert_eq!(gen_h3_models[1]["on_demand"], true);
+        assert_eq!(gen_h3_models[2]["path"], "generate.models.latent_upscaler");
+        assert_eq!(gen_h3_models[2]["on_demand"], true);
+    }
 }

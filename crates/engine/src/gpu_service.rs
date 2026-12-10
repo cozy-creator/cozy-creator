@@ -2878,7 +2878,7 @@ impl Pool {
             .ok_or_else(|| invalid("declared application absent"))?;
         let models = api::interface::models(entry).to_vec();
         let prefix = format!("{entrypoint}.models.");
-        let slot_of = |model: &serde_json::Value| -> io::Result<(String, String)> {
+        let slot_of = |model: &serde_json::Value| -> io::Result<(String, String, Option<String>)> {
             let path = model
                 .get("path")
                 .and_then(serde_json::Value::as_str)
@@ -2887,12 +2887,18 @@ impl Pool {
                 .strip_prefix(&prefix)
                 .filter(|v| !v.is_empty() && !v.contains('.'))
                 .ok_or_else(|| invalid("declared model path is not a root parameter"))?;
-            Ok((path.to_string(), parameter.to_string()))
+            let source_path = model
+                .get("source_path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Ok((path.to_string(), parameter.to_string(), source_path))
         };
         let slots = models.iter().map(slot_of).collect::<io::Result<Vec<_>>>()?;
         for choice in choices {
-            if !slots.iter().any(|(path, parameter)| {
-                choice.parameter == *path || choice.parameter == *parameter
+            if !slots.iter().any(|(path, parameter, source_path)| {
+                choice.parameter == *path
+                    || choice.parameter == *parameter
+                    || source_path.as_deref().is_some_and(|sp| choice.parameter == sp)
             }) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -2902,7 +2908,7 @@ impl Pool {
         }
         let degree = self.degree(entry, degree);
         let (mut planned, mut sources) = (vec![], vec![]);
-        for (model, (path, parameter)) in models.iter().zip(&slots) {
+        for (model, (path, parameter, source_path)) in models.iter().zip(&slots) {
             if unbound.contains_key(parameter) {
                 continue;
             }
@@ -2910,9 +2916,11 @@ impl Pool {
                 .get("class")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| invalid("declared model class absent"))?;
-            let chosen = choices
-                .iter()
-                .find(|c| c.parameter == *path || c.parameter == *parameter);
+            let chosen = choices.iter().find(|c| {
+                c.parameter == *path
+                    || c.parameter == *parameter
+                    || source_path.as_deref().is_some_and(|sp| c.parameter == sp)
+            });
             let grant = grants
                 .iter()
                 .find(|grant| grant.package == installed.package && grant.slot == *path)

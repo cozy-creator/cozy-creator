@@ -125,12 +125,13 @@ impl OrbitRequest {
             .unwrap_or("subject")
             .to_owned();
 
-        let instructions = obj
-            .get("instructions")
-            .or_else(|| obj.get("prompt"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let instructions = if let Some(v) = obj.get("instructions").filter(|v| !v.is_null()) {
+            crate::media_io::extract_prompt_value_text(v, "instructions")?
+        } else if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
+            crate::media_io::extract_prompt_value_text(v, "prompt")?
+        } else {
+            String::new()
+        };
 
         let loop_mode = match obj.get("loop_mode").and_then(Value::as_str) {
             None | Some("") | Some("pinned") => OrbitLoopMode::Pinned,

@@ -336,7 +336,10 @@ pub(crate) fn extract_fibo2_lora_slots<'a>(
     let primary_sha = &active_dit_checkpoint.id().sha256;
     let mut out = Vec::new();
     for (slot_name, ck) in slots {
-        if Arc::ptr_eq(ck, active_dit_checkpoint) || &ck.id().sha256 == primary_sha {
+        if Arc::ptr_eq(ck, active_dit_checkpoint)
+            || &ck.id().sha256 == primary_sha
+            || crate::server::is_optional_companion_slot(slot_name)
+        {
             continue;
         }
         let Some(tf) = ck.header().component("transformer") else {
