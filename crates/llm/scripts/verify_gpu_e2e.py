@@ -845,10 +845,10 @@ def print_comparison_table(report: JsonObj) -> None:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Real-GPU E2E & parity verification suite for cozy-llm (xs-230)."
+        description="Real-GPU E2E & parity verification suite for cozy-llama (xs-230)."
     )
     p.add_argument("--gguf", required=True, help="Path to source .gguf model file.")
-    p.add_argument("--cozy-llm-bin", default=None, help="Path to cozy-llm executable.")
+    p.add_argument("--cozy-llama-bin", default=None, help="Path to cozy-llama executable.")
     p.add_argument("--tfs-bin", default=None, help="Path to tfs executable (for GGUF ingest).")
     p.add_argument(
         "--store",
@@ -924,7 +924,7 @@ def main(argv: list[str] | None = None) -> int:
     if not gguf_path.is_file():
         fail(f"GGUF file not found: {gguf_path}")
 
-    cozy_llm_bin = discover_binary(args.cozy_llm_bin, "cozy-llm", repo_root)
+    cozy_llm_bin = discover_binary(args.cozy_llama_bin, "cozy-llama", repo_root)
 
     tmp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
     if args.keep_temp:

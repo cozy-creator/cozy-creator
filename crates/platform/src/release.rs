@@ -316,7 +316,7 @@ pub fn parse_sha256sums(sums: &str, asset: &str) -> Option<String> {
 /// Kind of file inside a Strassen runtime hot-swap update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrassenFileKind {
-    /// Native executor binary (`cozy-runtime[.exe]`, `cozy-llama[.exe]`, `cozy-llm[.exe]`).
+    /// Native executor binary (`cozy-runtime[.exe]`, `cozy-llama[.exe]`).
     Executable,
     /// Native shared library (`libvarena.so`/`varena.dll`, or verified release `libllama*`/`libmtmd*`/`libggml*`).
     Library,
@@ -361,7 +361,7 @@ pub fn classify_strassen_file(name: &str, allow_llama_libs: bool) -> Result<Stra
         ));
     }
     match name {
-        "cozy-runtime" | "cozy-runtime.exe" | "cozy-llama" | "cozy-llama.exe" | "cozy-llm" | "cozy-llm.exe" => {
+        "cozy-runtime" | "cozy-runtime.exe" | "cozy-llama" | "cozy-llama.exe" => {
             Ok(StrassenFileKind::Executable)
         }
         "libvarena.so" | "varena.dll" => Ok(StrassenFileKind::Library),
@@ -394,7 +394,7 @@ pub struct ExtractedStrassenEntry {
     pub kind: StrassenFileKind,
     /// Path to the extracted file inside `out_dir` (for regular files).
     pub path: PathBuf,
-    /// Relative sibling target filename when the entry is a safe symlink (e.g. `cozy-llm -> cozy-llama`).
+    /// Relative sibling target filename when the entry is a safe symlink (e.g. `libllama.so -> libllama.so.0`).
     pub symlink_target: Option<String>,
 }
 
@@ -771,7 +771,7 @@ pub fn pack_strassen_dir(dir: &Path, out_path: &Path) -> io::Result<Vec<String>>
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "{} contains no allowed Strassen runtime binaries (cozy-runtime, cozy-llama, cozy-llm, libvarena.so)",
+                "{} contains no allowed Strassen runtime binaries (cozy-runtime, cozy-llama, libvarena.so)",
                 dir.display()
             ),
         ));
@@ -854,7 +854,7 @@ mod tests {
     fn strassen_allowlist_and_sidecar_protection() {
         assert_eq!(classify_strassen_file("cozy-runtime", false).unwrap(), StrassenFileKind::Executable);
         assert_eq!(classify_strassen_file("cozy-llama", false).unwrap(), StrassenFileKind::Executable);
-        assert_eq!(classify_strassen_file("cozy-llm", false).unwrap(), StrassenFileKind::Executable);
+        assert_eq!(classify_strassen_file("cozy-llm", false).unwrap_err().code, "strassen_file_refused");
         assert_eq!(classify_strassen_file("libvarena.so", false).unwrap(), StrassenFileKind::Library);
         assert_eq!(classify_strassen_file("varena.dll", false).unwrap(), StrassenFileKind::Library);
 
@@ -944,7 +944,7 @@ mod tests {
             h.set_entry_type(tar::EntryType::Symlink);
             h.set_size(0);
             h.set_mode(0o755);
-            tar.append_link(&mut h, "cozy-llm", "cozy-llm").unwrap();
+            tar.append_link(&mut h, "libllama.so", "libllama.so").unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert_eq!(
@@ -964,7 +964,7 @@ mod tests {
             h.set_entry_type(tar::EntryType::Symlink);
             h.set_size(0);
             h.set_mode(0o755);
-            tar.append_link(&mut h, "cozy-llm", "cozy-llama").unwrap();
+            tar.append_link(&mut h, "libllama.so", "libllama.so.0").unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert_eq!(
@@ -974,9 +974,34 @@ mod tests {
             "strassen_sidecar_protected"
         );
 
-        // 3. Valid release SONAME symlink (`libllama.so -> libllama.so.0 -> libllama.so.0.1`)
+        // 3. Valid release SONAME symlink (`libllama.so -> libllama.so.0`)
         //    is refused for untrusted dev bundles (`allow_llama_libs=false`), accepted and
-        //    materialized inside `out_dir` for verified releases (`allow_llama_libs=true`).
+        //    materialized inside `out_dir` for verified releases (`allow_llama_libs=true`);
+        //    any symlink between allowed executables in an untrusted dev bundle is refused
+        //    with `strassen_sidecar_protected`.
+        let dev_symlink_tar = dir.path().join("dev-symlink.tar.gz");
+        {
+            let f = fs::File::create(&dev_symlink_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(tar::EntryType::Regular);
+            h1.set_size(6);
+            h1.set_mode(0o755);
+            tar.append_data(&mut h1, "cozy-runtime", &b"binbin"[..]).unwrap();
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Symlink);
+            h2.set_size(0);
+            h2.set_mode(0o755);
+            tar.append_link(&mut h2, "cozy-llama", "cozy-runtime").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            extract_strassen_archive(&dev_symlink_tar, &dir.path().join("out-dev-sym"), false)
+                .unwrap_err()
+                .code,
+            "strassen_sidecar_protected"
+        );
         let release_tar = dir.path().join("release.tar.gz");
         {
             let f = fs::File::create(&release_tar).unwrap();
@@ -986,26 +1011,26 @@ mod tests {
             h1.set_entry_type(tar::EntryType::Regular);
             h1.set_size(6);
             h1.set_mode(0o755);
-            tar.append_data(&mut h1, "cozy-llama", &b"binbin"[..]).unwrap();
+            tar.append_data(&mut h1, "libllama.so.0", &b"binbin"[..]).unwrap();
             let mut h2 = tar::Header::new_gnu();
             h2.set_entry_type(tar::EntryType::Symlink);
             h2.set_size(0);
             h2.set_mode(0o755);
-            tar.append_link(&mut h2, "cozy-llm", "cozy-llama").unwrap();
+            tar.append_link(&mut h2, "libllama.so", "libllama.so.0").unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert_eq!(
             extract_strassen_archive(&release_tar, &dir.path().join("out-dev"), false)
                 .unwrap_err()
                 .code,
-            "strassen_sidecar_protected"
+            "strassen_file_refused"
         );
         let out_rel = dir.path().join("out-rel");
         let entries = extract_strassen_archive(&release_tar, &out_rel, true).unwrap();
         assert_eq!(entries.len(), 2);
-        assert!(out_rel.join("cozy-llama").is_file());
+        assert!(out_rel.join("libllama.so.0").is_file());
         assert!(
-            fs::symlink_metadata(out_rel.join("cozy-llm"))
+            fs::symlink_metadata(out_rel.join("libllama.so"))
                 .unwrap()
                 .file_type()
                 .is_symlink(),
@@ -1022,12 +1047,12 @@ mod tests {
             h1.set_entry_type(tar::EntryType::Regular);
             h1.set_size(4);
             h1.set_mode(0o755);
-            tar.append_data(&mut h1, "cozy-llama", &b"bin1"[..]).unwrap();
+            tar.append_data(&mut h1, "libllama.so.0", &b"bin1"[..]).unwrap();
             let mut h2 = tar::Header::new_gnu();
             h2.set_entry_type(tar::EntryType::Link);
             h2.set_size(0);
             h2.set_mode(0o755);
-            tar.append_link(&mut h2, "cozy-llm", "cozy-llama").unwrap();
+            tar.append_link(&mut h2, "libllama.so", "libllama.so.0").unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert_eq!(
@@ -1043,8 +1068,8 @@ mod tests {
             let f = fs::File::create(&zip_sym).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             zw.add_symlink(
-                "cozy-llm",
-                "cozy-llama",
+                "libllama.so",
+                "libllama.so.0",
                 zip::write::SimpleFileOptions::default(),
             )
             .unwrap();

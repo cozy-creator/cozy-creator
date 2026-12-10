@@ -21,8 +21,8 @@ use std::{
 
 use crate::hub::{Client, Error, types::WorkloadToken};
 
-/// The OAuth client every machine redeems capabilities as (external TensorHub AuthKit `WorkloadClient`).
-pub(crate) const CLIENT: &str = "tensord";
+/// The OAuth client every machine redeems capabilities as (TensorHub AuthKit `WorkloadClient`).
+pub(crate) const CLIENT: &str = "cozy-machine";
 const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
 /// A P-256 key: what a machine's capabilities bind (`cnf.jkt`) and its tokens prove.
@@ -254,7 +254,24 @@ pub(crate) fn jti() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_http_date;
+    use super::{CLIENT, WorkloadKey, parse_http_date};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    #[test]
+    fn workload_oauth2_client_id_is_cozy_machine_not_tensord() {
+        assert_eq!(CLIENT, "cozy-machine");
+        assert_ne!(CLIENT, "tensord");
+
+        let key = WorkloadKey::generate();
+        let jwt = key.assertion("https://hub.example/oauth/token", "cap-token");
+        let claims_b64 = jwt.split('.').nth(1).expect("JWT claims segment");
+        let claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims_b64).expect("base64url claims"))
+                .expect("JSON claims");
+        assert_eq!(claims["iss"], "cozy-machine");
+        assert_ne!(claims["iss"], "tensord");
+        assert_eq!(claims["sub"], key.thumbprint());
+    }
 
     #[test]
     fn parses_rfc9110_http_date_formats() {

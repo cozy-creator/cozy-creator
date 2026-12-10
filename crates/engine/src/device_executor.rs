@@ -35,7 +35,7 @@ pub(crate) struct ExecutorConfig {
     /// Its code is a project's own (cl-984): it runs from its root, in that project.
     pub within: bool,
     pub python: PathBuf,
-    /// Native Rust executor (`cozy-runtime` / `cozy-llm`) when running with zero Python / zero `uv`.
+    /// Native Rust executor (`cozy-runtime` / `cozy-llama`) when running with zero Python / zero `uv`.
     pub native: Option<crate::native_executor::NativeExecutor>,
     pub root: PathBuf,
     pub socket: PathBuf,

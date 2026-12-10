@@ -1,6 +1,6 @@
 //! Native Rust executor discovery and dispatch policy (`xs-235`).
 //!
-//! Locates installed native `cozy-runtime` (Strassen diffusion/video DiT) and `cozy-llm`
+//! Locates installed native `cozy-runtime` (Strassen diffusion/video DiT) and `cozy-llama`
 //! (libllama) binaries and decides whether a package executes via a zero-Python / zero-`uv`
 //! native Rust worker or falls back transparently to the legacy Python `cozy-runtime` venv.
 
@@ -19,7 +19,7 @@ pub(crate) const ENV_BACKEND: &str = "COZY_EXECUTOR_BACKEND";
 pub(crate) const ENV_STRASSEN_ONLY: &str = "COZY_STRASSEN_ONLY";
 /// Environment variable overriding the native `cozy-runtime` binary path.
 pub(crate) const ENV_RUNTIME_BIN: &str = "COZY_NATIVE_RUNTIME_BIN";
-/// Environment variable overriding the native `cozy-llm` binary path.
+/// Environment variable overriding the native `cozy-llama` binary path.
 pub(crate) const ENV_LLM_BIN: &str = "COZY_NATIVE_LLM_BIN";
 
 /// All environment variables read by native executor discovery (registered as known in `config`).
@@ -37,23 +37,12 @@ pub(crate) const RUNTIME_BIN_NAME: &str = "cozy-runtime.exe";
 #[cfg(not(windows))]
 pub(crate) const RUNTIME_BIN_NAME: &str = "cozy-runtime";
 
-/// Primary binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
+/// Binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
 #[cfg(windows)]
 pub(crate) const LLM_BIN_NAME: &str = "cozy-llama.exe";
-/// Primary binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
+/// Binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
 #[cfg(not(windows))]
 pub(crate) const LLM_BIN_NAME: &str = "cozy-llama";
-
-/// Compatibility alias binary filename (`cozy-llm`) on the current target OS.
-#[cfg(windows)]
-pub(crate) const LLM_COMPAT_BIN_NAME: &str = "cozy-llm.exe";
-/// Compatibility alias binary filename (`cozy-llm`) on the current target OS.
-#[cfg(not(windows))]
-pub(crate) const LLM_COMPAT_BIN_NAME: &str = "cozy-llm";
-
-/// Ordered candidate binary filenames for [`NativeFamily::Llm`] (`cozy-llama` preferred,
-/// `cozy-llm` compatibility alias fallback).
-pub(crate) const LLM_BIN_CANDIDATES: &[&str] = &[LLM_BIN_NAME, LLM_COMPAT_BIN_NAME];
 
 /// Configured executor backend dispatch mode (`COZY_EXECUTOR_BACKEND`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,7 +78,7 @@ impl ExecutorBackend {
 pub(crate) enum NativeFamily {
     /// Diffusion / video DiT model family served by `cozy-runtime` (Strassen).
     Strassen,
-    /// Text / chat LLM family served by `cozy-llm` (libllama).
+    /// Text / chat LLM family served by `cozy-llama` (libllama).
     Llm,
 }
 
@@ -99,7 +88,7 @@ pub(crate) enum NativeFamily {
 pub(crate) enum NativeExecutor {
     /// Native Strassen worker (`cozy-runtime`).
     Strassen(PathBuf),
-    /// Native libllama worker (`cozy-llm`).
+    /// Native libllama worker (`cozy-llama`).
     Llm(PathBuf),
 }
 
@@ -115,7 +104,7 @@ impl NativeExecutor {
     pub(crate) fn kind_str(&self) -> &'static str {
         match self {
             Self::Strassen(_) => "cozy-runtime",
-            Self::Llm(_) => "cozy-llm",
+            Self::Llm(_) => "cozy-llama",
         }
     }
 
@@ -134,7 +123,7 @@ impl NativeExecutor {
     /// CLI arguments to dial Engine's listening `executor-api` IPC endpoint.
     ///
     /// - `cozy-runtime` dials with `--connect <endpoint>`.
-    /// - `cozy-llm` dials with `--socket <endpoint> --root <root>`.
+    /// - `cozy-llama` dials with `--socket <endpoint> --root <root>`.
     pub(crate) fn spawn_args(&self, socket: &Path, root: &Path) -> Vec<OsString> {
         match self {
             Self::Strassen(_) => vec![OsString::from("--connect"), socket.as_os_str().to_os_string()],
@@ -196,11 +185,11 @@ impl NativeDiscovery {
             RUNTIME_BIN_NAME,
             ENV_RUNTIME_BIN,
         );
-        let llm_bin = locate_binary_candidates(
+        let llm_bin = locate_binary(
             env::var(ENV_LLM_BIN),
             exe_dir.as_deref(),
             home_dir.as_deref(),
-            LLM_BIN_CANDIDATES,
+            LLM_BIN_NAME,
             ENV_LLM_BIN,
         );
 
@@ -290,7 +279,7 @@ impl NativeDiscovery {
                 code: "native_executor_unsupported",
                 detail: format!(
                     "{ENV_BACKEND}=strassen was requested, but package `{package}` is not a natively supported Strassen/LLM family \
-                     (supported: flux-2, flux-3-klein, sdxl, qwen-image-2, minimax-h3, minimax-h3-image, p-h3-image, orbit, ltx-2.5, krea-2, moss-image, relayvsr, upscale-models, upscale-dat2, birefnet, qwen3, cozy-llm, cozy-llama, llm); \
+                     (supported: flux-2, flux-3-klein, sdxl, qwen-image-2, minimax-h3, minimax-h3-image, p-h3-image, orbit, ltx-2.5, krea-2, moss-image, relayvsr, upscale-models, upscale-dat2, birefnet, qwen3, cozy-llama, llm); \
                      use {ENV_BACKEND}=auto for Python fallback or {ENV_STRASSEN_ONLY}=1 on a Strassen-only worker image"
                 ),
             }),
@@ -420,9 +409,9 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         return Some(NativeFamily::Strassen);
     }
 
-    // Native libllama LLM families (`cozy-llm`): exact `"llm"` or known native LLM slugs/prefixes
-    // (`qwen3`, `qwen3.5`, `qwen3.6`, `qwen-3*`, `cozy-llm*`, `cozy-llama*`).
-    const LLM_PREFIXES: &[&str] = &["qwen3", "qwen-3", "cozy-llm", "cozy-llama"];
+    // Native libllama LLM families (`cozy-llama`): exact `"llm"` or known native LLM slugs/prefixes
+    // (`qwen3`, `qwen3.5`, `qwen3.6`, `qwen-3*`, `cozy-llama*`).
+    const LLM_PREFIXES: &[&str] = &["qwen3", "qwen-3", "cozy-llama"];
     if normalized == "llm"
         || LLM_PREFIXES
             .iter()
@@ -645,7 +634,8 @@ mod tests {
             ]
         );
 
-        let llm = NativeExecutor::Llm(PathBuf::from("/usr/local/bin/cozy-llm"));
+        let llm = NativeExecutor::Llm(PathBuf::from("/usr/local/bin/cozy-llama"));
+        assert_eq!(llm.kind_str(), "cozy-llama");
         assert_eq!(
             llm.spawn_args(socket, root),
             vec![
@@ -716,7 +706,6 @@ mod tests {
             "cozy-creator/qwen3.6",
             "cozy/qwen-3-32b",
             "cozy-creator/llm",
-            "cozy/cozy-llm",
             "cozy/cozy-llama",
         ] {
             assert_eq!(
@@ -972,82 +961,69 @@ mod tests {
     }
 
     #[test]
-    fn llm_binary_discovery_prefers_cozy_llama_and_falls_back_to_cozy_llm() {
+    fn llm_binary_discovery_uses_cozy_llama_and_ignores_removed_cozy_llm_alias() {
         let dir = tempfile::tempdir().unwrap();
         let exe_dir = dir.path().join("exe");
         let home_dir = dir.path().join("home");
         let exe_llama = exe_dir.join(LLM_BIN_NAME);
-        let exe_llm = exe_dir.join(LLM_COMPAT_BIN_NAME);
         let home_llama = home_dir.join(".cozy").join("bin").join(LLM_BIN_NAME);
-        let home_llm = home_dir.join(".cozy").join("bin").join(LLM_COMPAT_BIN_NAME);
+        #[cfg(windows)]
+        let legacy_alias = "cozy-llm.exe";
+        #[cfg(not(windows))]
+        let legacy_alias = "cozy-llm";
 
         // 1. Neither installed -> None.
         assert_eq!(
-            locate_binary_candidates(
+            locate_binary(
                 Err(VarError::NotPresent),
                 Some(&exe_dir),
                 Some(&home_dir),
-                LLM_BIN_CANDIDATES,
+                LLM_BIN_NAME,
                 ENV_LLM_BIN
             )
             .unwrap(),
             None
         );
 
-        // 2. Only compat alias `cozy-llm` in ~/.cozy/bin -> falls back to `cozy-llm`.
-        make_fake_exec(&home_llm);
-        let home_llm_canon = fs::canonicalize(&home_llm).unwrap();
+        // 2. Removed `cozy-llm` compatibility alias in ~/.cozy/bin or exe_dir is ignored.
+        make_fake_exec(&home_dir.join(".cozy").join("bin").join(legacy_alias));
+        make_fake_exec(&exe_dir.join(legacy_alias));
         assert_eq!(
-            locate_binary_candidates(
+            locate_binary(
                 Err(VarError::NotPresent),
                 Some(&exe_dir),
                 Some(&home_dir),
-                LLM_BIN_CANDIDATES,
+                LLM_BIN_NAME,
                 ENV_LLM_BIN
             )
             .unwrap(),
-            Some(home_llm_canon)
+            None
         );
 
-        // 3. Adding primary `cozy-llama` in ~/.cozy/bin wins over compat alias `cozy-llm`.
+        // 3. `cozy-llama` in ~/.cozy/bin is discovered.
         make_fake_exec(&home_llama);
         let home_llama_canon = fs::canonicalize(&home_llama).unwrap();
         assert_eq!(
-            locate_binary_candidates(
+            locate_binary(
                 Err(VarError::NotPresent),
                 Some(&exe_dir),
                 Some(&home_dir),
-                LLM_BIN_CANDIDATES,
+                LLM_BIN_NAME,
                 ENV_LLM_BIN
             )
             .unwrap(),
             Some(home_llama_canon)
         );
 
-        // 4. Sibling `cozy-llm` in exe_dir falls back cleanly when `cozy-llama` is absent there.
-        make_fake_exec(&exe_llm);
-        let exe_llm_canon = fs::canonicalize(&exe_llm).unwrap();
-        assert_eq!(
-            locate_binary_candidates(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_CANDIDATES,
-                ENV_LLM_BIN
-            )
-            .unwrap(),
-            Some(exe_llm_canon)
-        );
-
-        // 5. Sibling `cozy-llama` in exe_dir takes precedence over sibling `cozy-llm`.
+        // 4. Sibling `cozy-llama` in exe_dir takes precedence over ~/.cozy/bin/cozy-llama.
         make_fake_exec(&exe_llama);
         let exe_llama_canon = fs::canonicalize(&exe_llama).unwrap();
         assert_eq!(
-            locate_binary_candidates(
+            locate_binary(
                 Err(VarError::NotPresent),
                 Some(&exe_dir),
                 Some(&home_dir),
-                LLM_BIN_CANDIDATES,
+                LLM_BIN_NAME,
                 ENV_LLM_BIN
             )
             .unwrap(),
@@ -1086,7 +1062,7 @@ mod tests {
     #[test]
     fn discovery_modes_auto_strassen_python_and_strassen_only() {
         let rt = PathBuf::from("/opt/cozy/bin/cozy-runtime");
-        let llm = PathBuf::from("/opt/cozy/bin/cozy-llm");
+        let llm = PathBuf::from("/opt/cozy/bin/cozy-llama");
 
         // 1. auto with both binaries installed
         let auto_both = NativeDiscovery {

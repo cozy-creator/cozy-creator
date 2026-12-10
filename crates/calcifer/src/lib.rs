@@ -35,7 +35,6 @@ pub use tools::{Say, prefetch};
 mod gpu_use;
 mod machines;
 mod machine_client;
-mod old_outputs;
 mod outputs;
 mod owed;
 mod packages_store;
@@ -456,12 +455,6 @@ impl Calcifer {
         let projects = Instant::now();
         project::vault::sweep_runtime(home);
         project::vault::restore_plain_roots(&store);
-        // The old landing folder held for the projects that show it and set aside, before any open (cl-1036).
-        let registered: Vec<(String, PathBuf)> = store.read(|conn| {
-            let mut rows = conn.prepare("SELECT id, path FROM projects")?;
-            Ok(rows.query_map([], |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))))?.collect::<rusqlite::Result<_>>()?)
-        })?;
-        old_outputs::start(home, &registered);
         tracing::info!(target: "cozy.service_health", step = "store_projects", ms = projects.elapsed().as_millis() as u64, "started");
         // A run outside any project stages its inputs here; a project's run in the project (`private_io::input_root`).
         let inputs = home.join("inputs");
@@ -503,9 +496,6 @@ impl Calcifer {
         lock(&calcifer.run_owners).extend(maintenance.into_iter().map(|id| (id, None)));
         calcifer.sweep_inputs()?;
         tracing::info!(target: "cozy.service_health", step = "store_runs", ms = runs.elapsed().as_millis() as u64, "started");
-        // What the legacy cut's copies couldn't let go of in this computer's TensorFS store yet, let go of again, off the start's path.
-        let kept = home.to_owned();
-        std::thread::spawn(move || project::release_kept(&kept));
         Ok(calcifer)
     }
 

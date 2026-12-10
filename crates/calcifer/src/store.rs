@@ -167,9 +167,6 @@ const MEASUREMENTS_DROPPED: &str = "CREATE TABLE IF NOT EXISTS measurements_drop
 /// another host is named again.
 const MACHINE_NAMES: &str =
     "CREATE TABLE IF NOT EXISTS machine_names (name TEXT NOT NULL, rental_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (name, rental_id)) STRICT, WITHOUT ROWID;";
-/// Projects whose files left on a machine were gone before the legacy cut could copy them in (cl-1003), said by `cozy doctor`
-/// and the project's page.
-pub(crate) const LOST: &str = "CREATE TABLE IF NOT EXISTS lost_before_upgrade (path TEXT PRIMARY KEY, files INTEGER NOT NULL) STRICT;";
 /// How long an answer is kept for its write's retries.
 const ANSWER_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -2097,7 +2094,6 @@ impl Store {
         run_list_indexes(&writer)?;
         writer.execute_batch("CREATE INDEX IF NOT EXISTS machines_live ON machines (name) WHERE state <> 'ended';")?;
         writer.execute_batch(ANSWERS)?;
-        writer.execute_batch(LOST)?;
         writer.execute_batch(MEASUREMENTS_DROPPED)?;
         writer.execute_batch(MACHINE_NAMES)?;
         writer.execute_batch(crate::project::journal::PLACEMENTS)?;
@@ -2197,17 +2193,6 @@ impl Store {
             )?;
             Ok(())
         })
-    }
-    /// Projects whose files left on a machine were gone before the legacy cut could copy them in, and how many (cl-1003).
-    pub(crate) fn lost_before_upgrade(&self) -> Result<Vec<(PathBuf, u64)>> {
-        self.read(|conn| {
-            let mut stmt = conn.prepare("SELECT path, files FROM lost_before_upgrade ORDER BY path")?;
-            Ok(stmt.query_map([], |row| Ok((PathBuf::from(row.get::<_, String>(0)?), row.get::<_, i64>(1)?.max(0) as u64)))?.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
-    pub(crate) fn note_lost(&self, root: &Path, files: u64) -> Result<()> {
-        self.write(|tx| { tx.execute("INSERT OR REPLACE INTO lost_before_upgrade (path, files) VALUES (?1, ?2)", params![root.to_string_lossy(), files as i64])?; Ok(()) })
     }
 
     /// Waiting for a reader, loading rows and opening private records may block on I/O.

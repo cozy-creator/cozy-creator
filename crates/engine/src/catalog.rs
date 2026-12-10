@@ -25,7 +25,7 @@ pub(crate) struct Generation {
     pub application: String,
     #[serde(default)]
     pub python: PathBuf,
-    /// Native Rust executor (`cozy-runtime` / `cozy-llm`) when this generation runs with zero
+    /// Native Rust executor (`cozy-runtime` / `cozy-llama`) when this generation runs with zero
     /// Python and zero `uv` (`xs-235`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_executor: Option<crate::native_executor::NativeExecutor>,

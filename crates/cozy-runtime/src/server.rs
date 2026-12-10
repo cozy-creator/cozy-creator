@@ -1,4 +1,4 @@
-//! Drop-in `executor-api` IPC server speaking TensorD's exact 4-byte big-endian length-prefixed
+//! Drop-in `executor-api` IPC server speaking Engine's exact 4-byte big-endian length-prefixed
 //! JSON wire protocol (`executor_api::{read_frame, write_frame, Frame, Hello, Outcome, ...}`) over
 //! cross-platform `platform::ipc` transport (Unix domain sockets on Linux/macOS, overlapped Windows
 //! Named Pipes on Windows).
@@ -80,7 +80,7 @@ use strassen::tokenizer::{EncodeOptions, EncodedSequence, Tokenizer};
 use strassen::weights::{CheckpointResolver, ResolvedModelWeights};
 use strassen::{Error, Result};
 
-/// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
+/// Default consumer-GPU VRAM budget (6 GiB) when Engine does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
 /// Configuration for the `cozy-runtime` executor server process.
@@ -2941,7 +2941,7 @@ impl ExecutorSession {
         };
 
         // Write generated PNG/WebP artifacts into `<spool>/image-{i}` and canonical `result.canonical`
-        // matching TensorD's exact `device_executor::read_result` + `bind` + `runs::read::rewrite_assets` contract.
+        // matching Engine's exact `device_executor::read_result` + `bind` + `runs::read::rewrite_assets` contract.
         Ok(finalize_spool_result(
             write_invoke_outputs_with_format(
                 &invoke,
@@ -4600,7 +4600,7 @@ pub(crate) fn write_spool_file_checked_pub(path: &Path, bytes: &[u8]) -> io::Res
 }
 
 /// Validate `invoke.spool` before creating or writing any artifact: reject empty paths,
-/// `..` parent traversals, and symlinks (matching TensorD's `O_NOFOLLOW` spool custody).
+/// `..` parent traversals, and symlinks (matching Engine's `O_NOFOLLOW` spool custody).
 fn validate_spool_dir(spool: &Path) -> io::Result<()> {
     if spool.as_os_str().is_empty() {
         return Err(io::Error::new(
@@ -4721,7 +4721,7 @@ fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Write PNG/WebP artifact files into `<spool>/image-{i}` and the canonical `result.canonical`
-/// document, returning `(ResultRef, Vec<Output>)` matching TensorD's exact wire & custody rules.
+/// document, returning `(ResultRef, Vec<Output>)` matching Engine's exact wire & custody rules.
 fn write_invoke_outputs_with_format(
     invoke: &executor_api::Invoke,
     schema: &OutputSchema,
@@ -4750,7 +4750,7 @@ fn write_invoke_outputs_with_format(
             ));
         }
 
-        // Exact TensorD spool naming convention (`crates/tensord/src/device_executor.rs::spool_name`):
+        // Exact Engine spool naming convention (`crates/engine/src/device_executor.rs::spool_name`):
         // `attempt:<request_id>/image/<idx>` -> `<spool>/image-<idx>`.
         let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
         let spool_file = invoke.spool.join(format!("image-{idx}"));
@@ -5249,7 +5249,7 @@ fn connect_local_stream(endpoint: &Path) -> io::Result<LocalStream> {
     }
 }
 
-/// Connect to Calcifer/TensorD's listening IPC endpoint (Unix socket on Linux/macOS, Windows Named
+/// Connect to Engine's listening IPC endpoint (Unix socket on Linux/macOS, Windows Named
 /// Pipe via `platform::ipc` on Windows) and serve `executor-api` commands until clean EOF.
 pub fn serve_connect(endpoint: &Path, config: ServerConfig) -> Result<()> {
     let stream = connect_local_stream(endpoint)?;
@@ -6045,7 +6045,7 @@ mod tests {
             Some("succeeded")
         );
 
-        // Verify exact TensorD `device_executor::read_result` contract on `result.canonical`.
+        // Verify exact Engine `device_executor::read_result` contract on `result.canonical`.
         let rref = reply.result_ref.as_ref().expect("result_ref must be set");
         let doc_bytes = fs::read(spool.join(RESULT_DOCUMENT)).unwrap();
         assert_eq!(doc_bytes.len() as u64, rref.length);
