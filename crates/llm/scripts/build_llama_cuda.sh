@@ -206,7 +206,7 @@ cat <<EOF
 ==> Build succeeded! Shared libraries verified in: ${LIB_DIR}
     libmtmd verified at: ${MTMD_LIB}
 
-Export these environment variables and build cozy-llm:
+Export these environment variables and build cozy-llama:
 
   export LLAMA_SRC_DIR="${SRC_DIR}"
   export LLAMA_LIB_DIR="${LIB_DIR}"
@@ -214,18 +214,18 @@ Export these environment variables and build cozy-llm:
   export LD_LIBRARY_PATH="\${LLAMA_LIB_DIR}:\${VARENA_LIB_DIR}:\${LD_LIBRARY_PATH:-}"
 
   RUSTFLAGS="-C prefer-dynamic" cargo build --release -p tensorfs -p varena
-  cargo build --release -p cozy-llm --features cuda,llama
+  cargo build --release -p cozy-llm --bin cozy-llama --features cuda,llama
 
 Run standalone generation / parity benchmark:
 
   # Zero-GGUF TensorFS checkpoint:
-  ./target/release/cozy-llm --generate \\
+  ./target/release/cozy-llama --generate \\
     --store /path/to/tfs-store --header sha256:<digest> \\
     --prompt "Hello, explain why a lighthouse matters in one sentence." \\
     --max-tokens 64 --temperature 0.0 --json
 
   # Optional raw GGUF A/B parity test:
-  ./target/release/cozy-llm --generate \\
+  ./target/release/cozy-llama --generate \\
     --gguf /path/to/model.gguf \\
     --prompt "Hello, explain why a lighthouse matters in one sentence." \\
     --max-tokens 64 --temperature 0.0 --json

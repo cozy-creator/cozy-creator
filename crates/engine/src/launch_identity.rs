@@ -65,7 +65,7 @@ pub(crate) fn trampoline(python: &Path, _scope: Option<&platform::contain::Scope
     interpreter(python)
 }
 
-/// Direct launch command for a native Rust executor (`cozy-runtime` / `cozy-llm`): zero Python
+/// Direct launch command for a native Rust executor (`cozy-runtime` / `cozy-llama`): zero Python
 /// trampoline, clean inherited handle set, and its own process group on Unix so `pgid == pid`
 /// and teardown kills only the executor's group.
 pub(crate) fn native_command(binary: &Path) -> io::Result<Command> {

@@ -463,7 +463,7 @@ fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
             Kind::Validation,
             "strassen_file_refused",
             format!(
-                "`{name}` is not an allowed Strassen binary or archive (expected cozy-runtime, cozy-llama, cozy-llm, libvarena.so, varena.dll, or .tar.gz/.zip)"
+                "`{name}` is not an allowed Strassen binary or archive (expected cozy-runtime, cozy-llama, libvarena.so, varena.dll, or .tar.gz/.zip)"
             ),
         ));
     }

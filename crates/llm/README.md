@@ -1,7 +1,6 @@
 # `cozy-llama` (`crates/llm` — Zero-Python Rust `llama.cpp` + `libmtmd` Executor)
 
-Zero-Python Rust executor (`cozy-llama`, with a temporary `cozy-llm` binary alias kept for
-backward compatibility until release pipelines switch over) wrapping `libllama` + `libmtmd`
+Zero-Python Rust executor (`cozy-llama`) wrapping `libllama` + `libmtmd`
 (`llama.cpp` `b12466`) directly on:
 
 1. **TensorFS `cozytensors`** (`src/loader.rs`) — builds `gguf_context` metadata in memory and
@@ -48,7 +47,7 @@ cargo clippy --locked -p cozy-llm --no-deps --all-targets --all-features -- -D w
    ```bash
    CMAKE_CUDA_ARCHITECTURES=89 crates/llm/scripts/build_llama_cuda.sh
    ```
-2. Build `libvarena.so` and `cozy-llm` with `--features cuda,llama` (using the env vars printed
+2. Build `libvarena.so` and `cozy-llama` with `--features cuda,llama` (using the env vars printed
    by `build_llama_cuda.sh`):
    ```bash
    export LLAMA_SRC_DIR=/w/cozy-llama-b12466/llama.cpp
@@ -57,18 +56,18 @@ cargo clippy --locked -p cozy-llm --no-deps --all-targets --all-features -- -D w
    export LD_LIBRARY_PATH="${LLAMA_LIB_DIR}:${VARENA_LIB_DIR}:${LD_LIBRARY_PATH:-}"
 
    cargo build --release -p varena
-   cargo build --release -p cozy-llm --features cuda,llama
+   cargo build --release -p cozy-llm --bin cozy-llama --features cuda,llama
    ```
 3. Run standalone zero-GGUF generation & tok/s parity benchmark:
    ```bash
    # TensorFS zero-GGUF path (streams chunks directly into varena-backed CUDA buffers):
-   ./target/release/cozy-llm --generate \
+   ./target/release/cozy-llama --generate \
      --store /path/to/tfs-store --header sha256:<digest> \
      --prompt "Explain why lighthouses use Fresnel lenses in two sentences." \
      --max-tokens 64 --temperature 0.0 --json
 
    # Optional raw GGUF A/B parity test (against stock llama-cli):
-   ./target/release/cozy-llm --generate \
+   ./target/release/cozy-llama --generate \
      --gguf /path/to/model.gguf \
      --prompt "Explain why lighthouses use Fresnel lenses in two sentences." \
      --max-tokens 64 --temperature 0.0 --json
@@ -80,5 +79,5 @@ cargo clippy --locked -p cozy-llm --no-deps --all-targets --all-features -- -D w
    python3 crates/llm/scripts/verify_gpu_e2e.py \
      --gguf /path/to/Qwen2.5-1.5B-Instruct-Q8_0.gguf \
      --max-tokens 64 --temperature 0.0 --seed 42 \
-     --output-json /tmp/cozy-llm-e2e-report.json
+     --output-json /tmp/cozy-llama-e2e-report.json
    ```

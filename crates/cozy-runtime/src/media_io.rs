@@ -333,7 +333,7 @@ impl ImageFormat {
     }
 }
 
-/// Image input source supporting TensorD `Invoke.inputs` paths, inline RGB24, inline RGBA32,
+/// Image input source supporting Engine `Invoke.inputs` paths, inline RGB24, inline RGBA32,
 /// and base64 / data-URI encoded image files (PNG/JPEG/WebP/PPM).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageInputSource {
@@ -690,7 +690,7 @@ pub fn encode_rgba_with_format(
     }
 }
 
-/// Bridge `strassen::model::RunCallbacks` to TensorD `Event::Progress` IPC frames + cooperative
+/// Bridge `strassen::model::RunCallbacks` to Engine `Event::Progress` IPC frames + cooperative
 /// cancellation.
 pub(crate) struct IpcStepCallbacks<'a, W: Write + Send> {
     request_id: String,

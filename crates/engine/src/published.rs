@@ -1131,7 +1131,7 @@ impl Publisher {
     }
 
     /// The installation alias of `release` when executed by a native Rust binary (`cozy-runtime` /
-    /// `cozy-llm`): independent of PyTorch / Python SDK pins and keyed by native executor binary.
+    /// `cozy-llama`): independent of PyTorch / Python SDK pins and keyed by native executor binary.
     fn native_release_alias(
         &self,
         request: &Request,
@@ -1423,7 +1423,7 @@ impl Publisher {
     }
 
     /// Zero-`uv`, zero-Python installation fast path for packages served by native Rust executors
-    /// (`cozy-runtime` / `cozy-llm`). Skips PyTorch base installation, wheel downloads, `uv venv`,
+    /// (`cozy-runtime` / `cozy-llama`). Skips PyTorch base installation, wheel downloads, `uv venv`,
     /// `uv sync`, and Python runtime description completely.
     #[allow(clippy::too_many_arguments)]
     fn install_native(
@@ -2586,7 +2586,7 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
 }
 
 /// Write an atomic zero-`uv`, zero-Python generation directory for a native Rust executor
-/// (`cozy-runtime` / `cozy-llm`). Only the atomic `generation.json` rename makes it resolvable by
+/// (`cozy-runtime` / `cozy-llama`). Only the atomic `generation.json` rename makes it resolvable by
 /// [`crate::catalog::Catalog::resolve`].
 pub(crate) fn publish_native_generation(
     generations: &Path,
@@ -3309,7 +3309,7 @@ fn installation_supports_multi_gpu_group(service: &Service, installation: &Insta
     }
 }
 
-/// Installation alias for a native Rust executor (`cozy-runtime` / `cozy-llm`) at `(origin, package, release)`.
+/// Installation alias for a native Rust executor (`cozy-runtime` / `cozy-llama`) at `(origin, package, release)`.
 /// Versioned as `native-v3:` so pre-fix cached native installations (both unpromoted `native:` and
 /// `native-v2:` where CPU parents with optional/adapter slots were skipped, or multi-GPU plans were
 /// cached for Strassen) are invalidated for both pinned and unpinned requests.

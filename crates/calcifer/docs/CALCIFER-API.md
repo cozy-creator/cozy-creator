@@ -204,7 +204,6 @@ media-src 'self' blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; fo
   (`calcifer/report-id`); never its inputs, outputs, names, paths, keys or messages. Reports wait in memory and go 64 at once or 10 min
   after the first; a batch the Hub doesn't take is dropped. Off: nothing waits or goes, and the install ID is deleted, so on again
   makes a new one.
-- `GET /v1/cut`: `{lost, held_projects, held_bytes, kept}`, what the legacy cut (cl-1003) keeps for projects here: `lost` lists `{path, files}`, each project whose files left on a machine were gone before the cut could copy them in; `held_projects` and `held_bytes` count the old files it holds for projects not opened since at the folder they had then, in `kept` (deleting it lets them go). `cozy doctor` says both.
 
 ### Runs
 A run is asked for unbound (`RunRequest`); Calcifer resolves its target, binds it against the function's

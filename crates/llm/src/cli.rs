@@ -1,5 +1,4 @@
-//! Native zero-Python `cozy-llama` executor binary (also shipped under the temporary `cozy-llm`
-//! compatibility alias).
+//! Native zero-Python `cozy-llama` executor binary.
 //!
 //! Modes:
 //! 1. **Engine executor-api IPC seam**: `cozy-llama --connect <ENDPOINT> --root <dir>` (or `--socket <path> --root <dir>`, or `--listen <path> --root <dir>`)

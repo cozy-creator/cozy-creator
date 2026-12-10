@@ -88,7 +88,7 @@ pub(crate) fn check_native_header(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Verifies a staged Strassen executable (`cozy-runtime`, `cozy-llama`, `cozy-llm`) before drain:
+/// Verifies a staged Strassen executable (`cozy-runtime`, `cozy-llama`) before drain:
 /// host OS/arch + glibc compatibility, then `<staged> --version` with `Stdio::null()` stdin and a
 /// 5-second timeout. `lib_dirs` are prepended to the dynamic loader path so single-binary updates
 /// can resolve already-installed sibling libraries (e.g. `libvarena.so`, `libllama.so`).

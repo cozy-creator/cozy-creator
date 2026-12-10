@@ -342,7 +342,7 @@ impl Paths {
                 if self.strassen_bin.is_none() {
                     let override_env = match name {
                         "cozy-runtime" | "cozy-runtime.exe" => Some(crate::native_executor::ENV_RUNTIME_BIN),
-                        "cozy-llama" | "cozy-llama.exe" | "cozy-llm" | "cozy-llm.exe" => {
+                        "cozy-llama" | "cozy-llama.exe" => {
                             Some(crate::native_executor::ENV_LLM_BIN)
                         }
                         _ => None,
@@ -2387,7 +2387,7 @@ mod tests {
         assert_eq!(code, 409);
 
         assert!(refuse_python_stage_if_strassen_only(BINARY, Ok(true)).is_ok());
-        for allowed in ["cozy-runtime", "cozy-llama", "cozy-llm", "libvarena.so", "strassen-bundle.tar.gz"] {
+        for allowed in ["cozy-runtime", "cozy-llama", "libvarena.so", "strassen-bundle.tar.gz"] {
             assert!(
                 refuse_python_stage_if_strassen_only(allowed, Ok(true)).is_ok(),
                 "expected {allowed} to be allowed under COZY_STRASSEN_ONLY=1"

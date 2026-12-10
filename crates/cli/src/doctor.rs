@@ -153,30 +153,12 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
 async fn folders(ctx: &Context) -> Vec<Check> {
     let Ok(client) = ctx.calcifer().await else { return vec![] };
     let Ok(listed) = client.get::<api::calcifer::project::Projects>("/v1/projects?limit=1000").await else { return vec![] };
-    // What the legacy cut keeps for projects (cl-1003): files gone before it could copy them in (said, nothing to fix), and the files
-    // it holds for projects not opened since, with how to let them go.
-    let cut = client.get::<api::calcifer::CutFiles>("/v1/cut").await.unwrap_or_default();
-    let mut lost: Vec<Check> = cut.lost.into_iter()
-        .map(|lost| Check::ok("project files", format!("warning: {} files of {} were lost before this upgrade", lost.files, lost.path.display()))).collect();
-    if cut.held_projects > 0 {
-        lost.push(Check::ok("project files", format!(
-            "{} of old files are held on this computer for {} projects not opened since the upgrade (moved, deleted or still locked): \
-             open or unlock each at the folder it had then to copy them in, or delete {} to let them go (an encrypted project not \
-             unlocked since loses its old files kept on this computer too)",
-            crate::output::bytes(cut.held_bytes), cut.held_projects, cut.kept.display())));
-    }
-    if cut.old_outputs_waiting > 0 {
-        lost.push(Check::ok("project files", format!(
-            "the old landing folder {} stays for {} projects not opened since the upgrade (still locked, or unreadable), which may show \
-             files in it: open or unlock each, or delete {} to let it go",
-            cut.old_outputs.display(), cut.old_outputs_waiting, cut.old_outputs.display())));
-    }
     let loosened = listed.projects.into_iter().filter(|project| platform::durable::open_to_others(&project.path).unwrap_or(false));
     loosened.filter_map(|project| {
         let e = platform::durable::shut_to_others(&project.path).err()?;
         // A warning: the project still opens, as it did.
         Some(Check::ok("project folder", format!("warning: other accounts on this computer can open {}, and it couldn't be shut to them: {e}", project.path.display())))
-    }).chain(lost).collect()
+    }).collect()
 }
 
 /// Calcifer's lock record and whether it answers, running the installed cozy: each problem found,

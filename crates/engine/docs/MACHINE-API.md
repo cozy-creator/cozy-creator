@@ -163,7 +163,7 @@ for the machine's **workload key**, a P-256 key Engine makes at its start and ho
 - **Refused**: everything else: other commits and repositories, publishing a release, deleting,
   packages, rentals, billing. The Hub answers 403 `capability.operation_forbidden`.
 - **Renewal**: Engine redeems it at the Hub's token endpoint (RFC 7523 jwt-bearer, client
-  `engine`, with a DPoP proof of the key) for a 15-minute token bound to the key, and again two
+  `cozy-machine`, with a DPoP proof of the key) for a 15-minute token bound to the key, and again two
   thirds into each while a run it serves is not over, with no further word from the computer. The
   Hub decides every redemption: it refuses once the rental the capability names has ended, and a
   revoked device key ends it too. A capability lasts a day at most.

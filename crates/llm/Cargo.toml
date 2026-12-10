@@ -13,12 +13,6 @@ publish.workspace = true
 name = "cozy-llama"
 path = "src/main.rs"
 
-# Temporary compatibility alias kept until strassen-publish.yaml & engine's native_executor.rs
-# finish switching to `cozy-llama` in a dedicated follow-up cleanup PR.
-[[bin]]
-name = "cozy-llm"
-path = "src/bin/cozy_llm.rs"
-
 [features]
 default = []
 # Link libvarena via varena-client for live CUDA device allocations under varena's unified budget.

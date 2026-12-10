@@ -260,7 +260,6 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/openai/models", get(crate::responses::models))
         .route("/v1/down", post(down))
         .route("/v1/status", get(status))
-        .route("/v1/cut", get(cut))
         .route("/v1/settings", get(crate::reports::show).put(crate::reports::change))
         .route("/v1/appearance", get(appearance).put(set_appearance))
         .route("/v1/activity", get(activity))
@@ -809,18 +808,6 @@ async fn status(State(api): State<Arc<Api>>) -> Result<Json<CalciferStatus>, Ref
         home: api.machines.user_home.clone(),
         os_user: crate::loopback::own().map(ToString::to_string).unwrap_or_default(),
     }))
-}
-
-/// `GET /v1/cut`: what the legacy cut (cl-1003) still keeps for projects here, for `cozy doctor`: files gone before it could copy them
-/// in, and the files it holds for projects not opened since.
-async fn cut(State(api): State<Arc<Api>>) -> Result<Json<::api::calcifer::CutFiles>, Refusal> {
-    let calcifer = api.machines.hubs.home().calcifer();
-    let (lost, (held_projects, held_bytes)) = tokio::task::block_in_place(|| {
-        Ok::<_, crate::store::StoreError>((api.calcifer.store().lost_before_upgrade()?, crate::project::held(&calcifer)))
-    })?;
-    let lost = lost.into_iter().map(|(path, files)| ::api::calcifer::LostFiles { path, files }).collect();
-    let (old_outputs_waiting, old_outputs) = crate::old_outputs::waiting(&calcifer);
-    Ok(Json(::api::calcifer::CutFiles { lost, held_projects, held_bytes, kept: calcifer.join("kept"), old_outputs_waiting, old_outputs }))
 }
 
 /// Who uses this Calcifer now (cl-962): a `cozy` of another version restarts it only when no page, run or other client does.

@@ -993,8 +993,7 @@ pub struct ReportedModel {
 pub struct ReportedSoftware {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cozy: String,
-    /// External TensorHub `/v1/reports` JSON key (kept on the wire until Hub renames `ReportedSoftware`).
-    #[serde(rename = "tensord", skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub runtime: String,
@@ -1176,5 +1175,24 @@ mod model_representation_tests {
         assert_eq!(wire_some["image"], "strassen-cu132-linux-x86");
         let parsed_some: RentalRequest = serde_json::from_value(wire_some).unwrap();
         assert_eq!(parsed_some.image.as_deref(), Some("strassen-cu132-linux-x86"));
+    }
+
+    #[test]
+    fn run_report_serializes_engine_field_not_tensord() {
+        let report = RunReport {
+            function: "cozy/flux-2/generate".into(),
+            release: "1.0.0".into(),
+            software: ReportedSoftware {
+                cozy: "0.29.0".into(),
+                engine: "0.29.0".into(),
+                ..Default::default()
+            },
+            outcome: "completed".into(),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&report).unwrap();
+        let software = wire["software"].as_object().expect("software object");
+        assert_eq!(software.get("engine").and_then(|v| v.as_str()), Some("0.29.0"));
+        assert!(!software.contains_key("tensord"), "RunReport software must not emit legacy `tensord` key: {wire}");
     }
 }

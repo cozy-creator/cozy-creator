@@ -1,5 +1,5 @@
 name: strassen-publish
-# Native 3-OS Rust Strassen runtime (cozy-runtime, cozy-llm, libvarena) and per-SM CUDA sidecar
+# Native 3-OS Rust Strassen runtime (cozy-runtime, cozy-llama, libvarena) and per-SM CUDA sidecar
 # shared libraries (libstrassen_kernels_sm*.so / strassen_kernels_sm*.dll) with zero Python,
 # zero PyTorch, and zero Triton dependencies (xs-235).
 #
@@ -626,12 +626,11 @@ jobs:
 
           if [ "$HAS_LLAMA_BUNDLE" = "true" ]; then
             # Unpack prebuilt CUDA cozy-llama + libllama/libmtmd/libggml* from build-llama-linux
-            # (built and ldd-verified under Ubuntu 24.04 + CUDA 13.2) and symlink cozy-llm -> cozy-llama.
+            # (built and ldd-verified under Ubuntu 24.04 + CUDA 13.2).
             bundle="llama-bundle/cozy-llama-bundle-$TARGET.tar.gz"
             [ -f "$bundle" ] || { echo "::error::missing prebuilt cozy-llama bundle at $bundle"; exit 1; }
             tar -xzf "$bundle" -C "$stage"
             [ -x "$stage/cozy-llama" ] || { echo "::error::$bundle did not provide executable cozy-llama"; exit 1; }
-            ln -s cozy-llama "$stage/cozy-llm"
 
             # Verify cozy-runtime and libvarena.so under manylinux ldd.
             for bin in "$stage/cozy-runtime" "$stage/libvarena.so"; do
@@ -678,21 +677,18 @@ jobs:
             done
           else
             # Fallback (linux-aarch64, or linux-x86_64 when build_llama=false):
-            # build cozy-llm with varena CUDA allocator bridge (--features cuda).
+            # build cozy-llama with varena CUDA allocator bridge (--features cuda).
             # Pass rpath flags via `cargo rustc --` rather than RUSTFLAGS so Cargo does not
             # recompile shared workspace/crates.io dependencies from steps 1-2.
             export VARENA_LIB_DIR="$PWD/target/$TARGET/release"
-            cargo rustc --release --locked --target "$TARGET" -p cozy-llm --bin cozy-llm --features cuda -- \
+            cargo rustc --release --locked --target "$TARGET" -p cozy-llm --bin cozy-llama --features cuda -- \
               -C 'link-arg=-Wl,-rpath,$ORIGIN' \
               -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen'
-            cp "target/$TARGET/release/cozy-llm" "$stage/cozy-llm"
-            chmod 0755 "$stage/cozy-llm"
-            if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
-              ln -s cozy-llm "$stage/cozy-llama"
-            fi
+            cp "target/$TARGET/release/cozy-llama" "$stage/cozy-llama"
+            chmod 0755 "$stage/cozy-llama"
 
             # Verify dynamic linkage (must not depend on Python or libtorch).
-            for bin in "$stage/cozy-runtime" "$stage/cozy-llm" "$stage/libvarena.so"; do
+            for bin in "$stage/cozy-runtime" "$stage/cozy-llama" "$stage/libvarena.so"; do
               echo "=== ldd $bin ==="
               bin_ldd="$(LD_LIBRARY_PATH="$stage" ldd "$bin")"
               printf '%s\n' "$bin_ldd"
@@ -727,11 +723,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # 2. Build self-contained varena.dll (+ varena.dll.lib) via cdylib (statically linking std)
-          #    for cozy-llm linkage without a missing std-*.dll runtime dependency.
+          #    for cozy-llama linkage without a missing std-*.dll runtime dependency.
           cargo rustc --release --locked --target $env:TARGET -p varena --lib --features cuda --crate-type cdylib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # 3. Build cozy-llm.exe linked against varena.
+          # 3. Build cozy-llama.exe linked against varena.
           #    On MSVC, `varena` (`--crate-type cdylib`) emits `varena.dll` + `varena.dll.lib`, whereas
           #    `varena-client` links `#[link(name = "varena")]` (`varena.lib`). Copy the import lib
           #    so MSVC's linker resolves `varena.lib` directly.
@@ -742,14 +738,14 @@ jobs:
           }
           Copy-Item -LiteralPath $VarenaDllLib -Destination (Join-Path $VarenaDir "varena.lib") -Force
           $env:VARENA_LIB_DIR = $VarenaDir
-          cargo build --release --locked --target $env:TARGET -p cozy-llm --bin cozy-llm --features cuda
+          cargo build --release --locked --target $env:TARGET -p cozy-llm --bin cozy-llama --features cuda
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # 4. Stage archive: strassen-runtime-x86_64-pc-windows-msvc.zip
           $StageDir = Join-Path $PWD "dist\strassen-runtime-$($env:TARGET)"
           New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
           Copy-Item "target\$($env:TARGET)\release\cozy-runtime.exe" $StageDir
-          Copy-Item "target\$($env:TARGET)\release\cozy-llm.exe" $StageDir
+          Copy-Item "target\$($env:TARGET)\release\cozy-llama.exe" $StageDir
           Copy-Item "target\$($env:TARGET)\release\varena.dll" $StageDir
 
           $ZipName = "strassen-runtime-$($env:TARGET).zip"
@@ -1285,7 +1281,7 @@ jobs:
           set -euo pipefail
           cd release-assets
           if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            notes="Native zero-Python Rust Strassen runtime (cozy-runtime, cozy-llm, libvarena) and per-SM CUDA sidecars built from $GITHUB_SHA (xs-235)."
+            notes="Native zero-Python Rust Strassen runtime (cozy-runtime, cozy-llama, libvarena) and per-SM CUDA sidecars built from $GITHUB_SHA (xs-235)."
             if [ -n "${REUSE_TAG:-}" ]; then
               notes="$notes CUDA sidecars reused (Sigstore + SHA-256 verified) from $REUSE_TAG."
             fi

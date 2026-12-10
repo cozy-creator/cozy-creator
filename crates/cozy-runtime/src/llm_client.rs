@@ -40,7 +40,7 @@ pub const ENV_COZY_LLAMA_MODEL_STORE: &str = "COZY_LLAMA_MODEL_STORE";
 /// Optional environment variable specifying the checkpoint component name (e.g. `"text_encoder"`)
 /// passed in `Binding.components` to `cozy-llama`.
 pub const ENV_COZY_LLAMA_MODEL_COMPONENT: &str = "COZY_LLAMA_MODEL_COMPONENT";
-/// Environment variable overriding the native `cozy-llama` / `cozy-llm` companion binary path.
+/// Environment variable overriding the native `cozy-llama` companion binary path.
 pub const ENV_COZY_NATIVE_LLM_BIN: &str = "COZY_NATIVE_LLM_BIN";
 
 /// Default maximum wait for an auto-spawned companion `cozy-llama` process to open its IPC socket.
@@ -50,9 +50,9 @@ const DEFAULT_AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 90;
 
 #[cfg(windows)]
-const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama.exe", "cozy-llm.exe"];
+const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama.exe"];
 #[cfg(not(windows))]
-const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama", "cozy-llm"];
+const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama"];
 
 /// Canonical MiniMax-H3 Qwen3-VL target layer (`l_out-49`, i.e., `outputs.hidden_states[50]`,
 /// pre-final-norm `[1, S, 5120]`).
@@ -1371,7 +1371,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
 
             let start = self.send_and_recv(&Command::Start(Start {
                 devices: self.devices.clone(),
-                application: "cozy-llm".into(),
+                application: "cozy-llama".into(),
                 package_interface: PathBuf::new(),
                 sequence_parallel_degree: 1,
                 import_only: false,
@@ -3251,14 +3251,13 @@ fn home_directory() -> Option<PathBuf> {
     }
 }
 
-/// Locate the companion `cozy-llama` (or `cozy-llm` alias) binary using explicit inputs for
-/// deterministic testing.
+/// Locate the companion `cozy-llama` binary using explicit inputs for deterministic testing.
 ///
 /// Search order:
 /// 1. `explicit_bin` (`LlmClientConfig::companion_bin`),
 /// 2. `env_bin` (`COZY_NATIVE_LLM_BIN`),
-/// 3. sibling `cozy-llama` -> sibling `cozy-llm` next to `current_exe()`,
-/// 4. `~/.cozy/bin/cozy-llama` -> `~/.cozy/bin/cozy-llm`.
+/// 3. sibling `cozy-llama` next to `current_exe()`,
+/// 4. `~/.cozy/bin/cozy-llama`.
 pub(crate) fn discover_companion_llama_binary_with(
     explicit_bin: Option<&Path>,
     env_bin: Option<&Path>,
@@ -4414,12 +4413,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn companion_llama_binary_discovery_prefers_env_then_cozy_llama_over_cozy_llm_and_refuses_missing()
+    fn companion_llama_binary_discovery_prefers_env_then_sibling_over_home_and_ignores_removed_cozy_llm_alias()
     {
         let dir = tempfile::tempdir().unwrap();
         let exe_dir = dir.path().join("bin");
         let home_dir = dir.path().join("home");
-        let names = &["cozy-llama", "cozy-llm"];
+        let names = &["cozy-llama"];
 
         // 1. Nothing installed -> loud refusal naming COZY_NATIVE_LLM_BIN and every searched path.
         let err = discover_companion_llama_binary_with(
@@ -4433,13 +4432,12 @@ pub(crate) mod tests {
         let msg = err.to_string();
         assert!(msg.contains(ENV_COZY_NATIVE_LLM_BIN), "msg={msg}");
         assert!(msg.contains("cozy-llama"), "msg={msg}");
-        assert!(msg.contains("cozy-llm"), "msg={msg}");
         assert!(msg.contains("refusing silent fallback"), "msg={msg}");
 
-        // 2. ~/.cozy/bin/cozy-llm found when it is the only binary.
-        let home_llm = home_dir.join(".cozy").join("bin").join("cozy-llm");
-        make_fake_exec(&home_llm, "#!/bin/sh\n");
-        assert_eq!(
+        // 2. Removed `cozy-llm` compatibility alias in ~/.cozy/bin or exe_dir is ignored.
+        make_fake_exec(&home_dir.join(".cozy").join("bin").join("cozy-llm"), "#!/bin/sh\n");
+        make_fake_exec(&exe_dir.join("cozy-llm"), "#!/bin/sh\n");
+        assert!(
             discover_companion_llama_binary_with(
                 None,
                 None,
@@ -4447,11 +4445,10 @@ pub(crate) mod tests {
                 Some(&home_dir),
                 names,
             )
-            .unwrap(),
-            home_llm
+            .is_err()
         );
 
-        // 3. ~/.cozy/bin/cozy-llama takes precedence over ~/.cozy/bin/cozy-llm.
+        // 3. ~/.cozy/bin/cozy-llama is discovered.
         let home_llama = home_dir.join(".cozy").join("bin").join("cozy-llama");
         make_fake_exec(&home_llama, "#!/bin/sh\n");
         assert_eq!(
@@ -4466,22 +4463,7 @@ pub(crate) mod tests {
             home_llama
         );
 
-        // 4. Sibling cozy-llm next to current_exe() takes precedence over ~/.cozy/bin/cozy-llama.
-        let sib_llm = exe_dir.join("cozy-llm");
-        make_fake_exec(&sib_llm, "#!/bin/sh\n");
-        assert_eq!(
-            discover_companion_llama_binary_with(
-                None,
-                None,
-                Some(&exe_dir),
-                Some(&home_dir),
-                names,
-            )
-            .unwrap(),
-            sib_llm
-        );
-
-        // 5. Sibling cozy-llama takes precedence over sibling cozy-llm.
+        // 4. Sibling cozy-llama next to current_exe() takes precedence over ~/.cozy/bin/cozy-llama.
         let sib_llama = exe_dir.join("cozy-llama");
         make_fake_exec(&sib_llama, "#!/bin/sh\n");
         assert_eq!(
@@ -4496,7 +4478,7 @@ pub(crate) mod tests {
             sib_llama
         );
 
-        // 6. COZY_NATIVE_LLM_BIN overrides sibling; invalid COZY_NATIVE_LLM_BIN fails loudly!
+        // 5. COZY_NATIVE_LLM_BIN overrides sibling; invalid COZY_NATIVE_LLM_BIN fails loudly!
         let missing_env = dir.path().join("does-not-exist");
         let env_err = discover_companion_llama_binary_with(
             None,
