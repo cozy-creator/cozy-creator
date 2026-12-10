@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen_components::fixture::convert_bytes_to_f32;
+use strassen_components::fixture::{
+    DeterministicNormalRng, convert_bytes_to_f32, f32_to_bf16_bytes,
+};
 pub(crate) use strassen_components::fixture::deterministic_bf16_vec;
 pub use strassen_components::fixture::{noise_start_latent_bf16, noise_start_latent_f32_to_bf16};
 pub use strassen_components::rope::{
@@ -1770,10 +1772,9 @@ impl Pipeline for Flux2Pipeline {
             req.steps.max(1),
         );
 
-        let noise_bytes = deterministic_bf16_vec(
+        let noise_bytes = deterministic_gaussian_bf16_vec(
             req.seed ^ 0x464c_5558_3200_0001,
             img_tokens * (cfg.in_channels as usize),
-            0.5,
         );
         let init_latent_bytes = if let Some(sm) = start_media {
             let denoise = self
@@ -1927,6 +1928,50 @@ impl Pipeline for Flux2Pipeline {
             out = out.with_image(img_tensor);
         }
         Ok(out)
+    }
+}
+
+pub(crate) fn deterministic_gaussian_bf16_vec(seed: u64, elems: usize) -> Vec<u8> {
+    let vals = DeterministicNormalRng::new(seed).next_gaussian_vec(elems);
+    f32_to_bf16_bytes(&vals)
+}
+
+#[cfg(test)]
+mod noise_unit_tests {
+    use strassen_components::fixture::bf16_bytes_to_f32;
+
+    use super::*;
+
+    #[test]
+    fn initial_latent_noise_is_standard_normal_gaussian_not_uniform_half() {
+        let count = 16_384;
+        let bytes = deterministic_gaussian_bf16_vec(42, count);
+        assert_eq!(bytes.len(), count * 2);
+        assert_eq!(bytes, deterministic_gaussian_bf16_vec(42, count));
+        assert_ne!(bytes, deterministic_gaussian_bf16_vec(43, count));
+
+        let vals: Vec<f64> = bf16_bytes_to_f32(&bytes)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        let mean = vals.iter().sum::<f64>() / (vals.len() as f64);
+        let var = vals
+            .iter()
+            .map(|&v| (v - mean) * (v - mean))
+            .sum::<f64>()
+            / (vals.len() as f64);
+        let std = var.sqrt();
+        let max_abs = vals.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+
+        assert!(mean.abs() < 0.05, "expected N(0, 1) mean near 0, got {mean}");
+        assert!(
+            (std - 1.0).abs() < 0.05,
+            "expected N(0, 1) std near 1.0 (not Uniform[-0.5, 0.5] std=0.289), got {std}"
+        );
+        assert!(
+            max_abs > 2.0,
+            "expected Gaussian tails > 2.0 (not bounded to [-0.5, 0.5]), got max_abs={max_abs}"
+        );
     }
 }
 
