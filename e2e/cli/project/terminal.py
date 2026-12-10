@@ -1,4 +1,4 @@
-"""A command on a real terminal, its screen kept as text: what `cozy run ls` and `cozy machine ls` draw.
+"""A command on a real terminal, its screen kept as text (such as `cozy top`).
 
 terminal.py <screen file> <command…>: the screen goes to the file each time it changes. SIGTERM presses q, SIGUSR1 Enter, and this
 exits as the command did.

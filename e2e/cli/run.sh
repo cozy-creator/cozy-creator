@@ -355,8 +355,8 @@ for _ in $(seq 240); do n=$(grep -m1 -oE '"number": *[0-9]+' "$OUT/watched-run.n
 # Its number names a run of its project: watched from there.
 (cd "$RUN_PROJECT" && timeout 600 cozy --json run watch "$n") > "$OUT/watch.ndjson" 2> "$OUT/watch.err" & watcher=$!
 for _ in $(seq 60); do [ -s "$OUT/watch.ndjson" ] && break; sleep 0.5; done
-(cd "$RUN_PROJECT" && exec python3 "$here/project/terminal.py" "$OUT/watch-ls.screen" "$COZY" run ls) > /dev/null 2>&1 & lister=$!
-soon screen_says "$OUT/watch-ls.screen" 'TARGET' || check "watch restart: cozy run ls drew nothing"
+(cd "$RUN_PROJECT" && exec python3 "$here/project/terminal.py" "$OUT/watch-top.screen" "$COZY" top --project) > /dev/null 2>&1 & lister=$!
+soon screen_says "$OUT/watch-top.screen" 'TARGET' || check "watch restart: cozy top drew nothing"
 for slow in yes no; do
   pid=$(jq -r .pid "$holder")
   if [ "$slow" = yes ]; then
@@ -378,17 +378,11 @@ once=$(in_project "$RUN_PROJECT" --json run watch "$n" --once) && J '.status == 
 jq -se --argjson got "${once:-null}" 'map(select(.run)) | length > 0 and all(.run.project_id == $got.project_id and .run.project == $got.project)' \
   "$OUT/watch.ndjson" > /dev/null && J '.project_id' <<< "$once" \
   || check "watch restart: the stream's run records don't name run $n's project as GET does ($(jq -c '{project_id, project}' <<< "${once:-null}")): $(jq -sc 'map(select(.run) | .run | {project_id, project}) | unique' "$OUT/watch.ndjson")"
-# Enter on the newest row, run $n, opens it as `cozy run watch` does; q goes back, and q again quits.
-soon screen_says "$OUT/watch-ls.screen" "^ *[A-Z][A-Z0-9]*-$n .* completed" || check "watch restart: cozy run ls past the restarts doesn't list run $n completed: $(head -5 "$OUT/watch-ls.screen")"
-kill -USR1 "$lister" 2> /dev/null || true
-soon screen_says "$OUT/watch-ls.screen" "cozy run watch [A-Z][A-Z0-9]*-$n " && soon screen_says "$OUT/watch-ls.screen" 'completed' \
-  && ! screen_says "$OUT/watch-ls.screen" 'no such run|run_not_found' \
-  || check "watch restart: cozy run ls didn't open run $n: $(head -8 "$OUT/watch-ls.screen")"
-kill "$lister" 2> /dev/null || true
-soon screen_says "$OUT/watch-ls.screen" 'TARGET' || true
+# Past the restarts, `cozy top --project` resynced and shows run $n completed; q quits cleanly.
+soon screen_says "$OUT/watch-top.screen" "^│? *[A-Z][A-Z0-9]*-$n +completed" || check "watch restart: cozy top past the restarts doesn't list run $n completed: $(cat "$OUT/watch-top.screen")"
 kill "$lister" 2> /dev/null || true
 code=0; wait "$lister" || code=$?
-[ "$code" = 0 ] || check "watch restart: cozy run ls exited $code on q"
+[ "$code" = 0 ] || check "watch restart: cozy top exited $code on q"
 wait "$submitter" || true
 }
 

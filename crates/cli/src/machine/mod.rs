@@ -14,7 +14,7 @@ use crate::{Context, output};
 mod end;
 mod history;
 pub(crate) mod list;
-pub(crate) mod live;
+mod live;
 mod local;
 pub(crate) use end::{activate, torch};
 pub(crate) use local::{Adopted, adopt};

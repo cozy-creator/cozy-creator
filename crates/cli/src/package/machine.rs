@@ -93,7 +93,7 @@ async fn held(ctx: &Context, on: Option<&On>) -> Result<Vec<HeldPackage>, Error>
 }
 
 /// The machine `--on` names, whose packages can be read.
-pub(crate) fn named(on: &On) -> Result<&str, Error> {
+fn named(on: &On) -> Result<&str, Error> {
     match on {
         On::Machine(name) => Ok(name),
         _ => Err(Error::new(
@@ -105,23 +105,18 @@ pub(crate) fn named(on: &On) -> Result<&str, Error> {
     }
 }
 
-pub(crate) const HEADERS: [&str; 6] = ["MACHINE", "PACKAGE", "RELEASE", "RUNTIME", "LEVEL", "SOURCE"];
+const HEADERS: [&str; 6] = ["MACHINE", "PACKAGE", "RELEASE", "RUNTIME", "LEVEL", "SOURCE"];
 
 /// Each package `machines` hold.
-pub(crate) fn rows<'a>(ctx: &Context, machines: impl IntoIterator<Item = &'a Machine>) -> Vec<HeldPackage> {
+fn rows<'a>(ctx: &Context, machines: impl IntoIterator<Item = &'a Machine>) -> Vec<HeldPackage> {
     machines.into_iter().flat_map(|machine| machine.packages(ctx.hub().as_str()).packages).collect()
 }
 
-pub(crate) fn cells(row: &HeldPackage) -> Vec<String> {
+fn cells(row: &HeldPackage) -> Vec<String> {
     vec![row.machine.clone(), row.package.clone(), row.release.clone(), row.runtime.clone(), row.level.clone(), row.source.clone()]
 }
 
 pub(crate) async fn list(ctx: &Context, on: Option<On>, words: &[String]) -> Result<ExitCode, Error> {
-    if !ctx.json && ctx.term.stdout && words.is_empty() {
-        let view = super::live::Packages::open(ctx, on).await?;
-        crate::tui::show(ctx, crate::tui::Screen::Packages(view)).await?;
-        return Ok(ExitCode::SUCCESS);
-    }
     let mut rows = held(ctx, on.as_ref()).await?;
     rows.retain(|row| output::names(&row.package, words));
     if ctx.json {

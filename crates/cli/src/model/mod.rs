@@ -1,5 +1,5 @@
 //! `cozy model`: the Hub's model catalog, and models on machines.
-use std::{io::IsTerminal as _, process::ExitCode};
+use std::process::ExitCode;
 
 use clap::Subcommand;
 use api::error::Error;
@@ -8,7 +8,7 @@ use crate::{Context, output};
 
 mod catalog;
 mod machine;
-pub(crate) mod live;
+mod live;
 mod quantize;
 mod releases;
 mod show;
@@ -333,11 +333,7 @@ async fn list(ctx: &Context, mut args: Ls, role: &str) -> Result<ExitCode, Error
                 args.tags.clear();
                 args.no_tags.clear();
             }
-            if on == "local" && !ctx.json && ctx.term.stdout && std::io::stdin().is_terminal() {
-                catalog::local(ctx, args, role).await
-            } else {
-                machine::list(ctx, (on != "all").then_some(on), &args.query, role, args.limit, args.offset).await
-            }
+            machine::list(ctx, (on != "all").then_some(on), &args.query, role, args.limit, args.offset).await
         }
         None => catalog::search(ctx, args, role).await,
     }

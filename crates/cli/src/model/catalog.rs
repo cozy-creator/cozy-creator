@@ -1,9 +1,9 @@
 //! `cozy model ls|edit`: the Hub's model catalog, through Calcifer (CALCIFER-API.md
 //! "Models"). Signed in, `ls` also lists the user's own unreleased (private) models.
-use std::{io::IsTerminal as _, process::ExitCode};
+use std::process::ExitCode;
 
 use api::error::{Error, Kind};
-use api::calcifer::hub::{ModelDetail, ModelEdit, ModelEdited, ModelSearch};
+use api::calcifer::hub::{ModelEdit, ModelEdited, ModelSearch};
 use serde::Serialize;
 
 use api::model_ref::ModelId;
@@ -47,9 +47,6 @@ pub(crate) async fn search(ctx: &Context, args: Ls, role: &str) -> Result<ExitCo
         output::json(&browser.document());
         return Ok(ExitCode::SUCCESS);
     }
-    if ctx.term.stdout && std::io::stdin().is_terminal() {
-        return crate::tui::show(ctx, crate::tui::Screen::Models(browser)).await;
-    }
     for (title, rows) in browser.tables() {
         let mut table = Table::new(ctx, ["model", "family", "size", "local"]);
         for row in rows { table = table.row(row); }
@@ -62,22 +59,8 @@ pub(crate) async fn search(ctx: &Context, args: Ls, role: &str) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
-pub(super) async fn local(ctx: &Context, args: Ls, role: &str) -> Result<ExitCode, Error> {
-    let query = Searching { hub: ctx.hub().to_string(), q: args.query.join(" "), family: None, tag: String::new(), no_tag: String::new(), limit: output::at_most("--limit", args.limit, 100), offset: args.offset, role: role.into() };
-    let inventory: api::calcifer::MachineModels = ctx.calcifer().await?.get("/v1/machines/local/models").await?;
-    if inventory.silent {
-        return Err(Error::new(Kind::Unavailable, "local_inventory_unavailable", "The local machine has not reported its model inventory yet").next("cozy machine ls"));
-    }
-    crate::tui::show(ctx, crate::tui::Screen::Models(super::live::Catalog::from_local(query, inventory.models))).await
-}
-
 pub(super) async fn read(ctx: &Context, ask: &Searching) -> Result<ModelSearch, Error> {
     ctx.calcifer().await?.get_query("/v1/models", ask).await
-}
-
-pub(super) async fn detail(ctx: &Context, model: &str) -> Result<ModelDetail, Error> {
-    let model_id = ModelId::hub(model)?;
-    ctx.calcifer().await?.get_query(&path(&["v1", "models", &model_id.org, &model_id.name]), &[("hub", ctx.hub().to_string())]).await
 }
 
 pub(crate) async fn edit(ctx: &Context, args: Edit) -> Result<ExitCode, Error> {

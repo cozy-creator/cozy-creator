@@ -421,45 +421,57 @@ for route in runs machines "projects/$id"; do
 done
 }
 
-# running <screen>: what the local machine's row of `cozy machine ls` says under RUNNING.
-running() { awk '!at { at = index($0, "RUNNING") } at && $1 == "local" { print substr($0, at, 7) + 0; exit }' "$1"; }
+# running <screen>: what the local machine's row of `cozy top` says under JOBS (R/Q).
+running() {
+  python3 -c 'import re, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    if re.match(r"^│?\s*local\b", line):
+        m = re.search(r"\b(\d+)/(\d+)\b", line)
+        if m:
+            print(int(m.group(1)))
+            break' "$1" 2> /dev/null
+}
 screen_says() { grep -qE "$2" "$1" 2> /dev/null; }
 running_above() { [ "$(running "$1")" -gt "$2" ] 2> /dev/null; }
 running_back() { [ "$(running "$1")" -le "$2" ] 2> /dev/null; }
 
-# `cozy run ls` and `cozy machine ls` on a terminal: a change reaches them, and (when Calcifer here is this suite's) across a restart.
+# `cozy run ls` and `cozy machine ls` exit immediately under a PTY; `cozy top` is the live dashboard following streams across a restart.
 live_views() {
-step "a project: the live views follow the stream"
+step "a project: ls commands are non-interactive under a PTY and cozy top follows the stream"
 local R=$OUT/live term n before code follower
 starter_project "$R" > /dev/null || check "live: project new"
-python3 "$here/project/terminal.py" "$OUT/runs.screen" "$COZY" run ls --all > /dev/null & term=$!
-soon screen_says "$OUT/runs.screen" 'TARGET' || check "live: cozy run ls drew nothing"
+
+timeout 30 python3 "$here/project/terminal.py" "$OUT/run-ls-pty.screen" "$COZY" run ls --all > /dev/null \
+  || check "live: cozy run ls --all did not exit cleanly under a PTY"
+timeout 30 python3 "$here/project/terminal.py" "$OUT/machine-ls-pty.screen" "$COZY" machine ls > /dev/null \
+  || check "live: cozy machine ls did not exit cleanly under a PTY"
+
+python3 "$here/project/terminal.py" "$OUT/top.screen" "$COZY" top > /dev/null & term=$!
+soon screen_says "$OUT/top.screen" 'TARGET' || check "live: cozy top drew no runs pane"
+soon screen_says "$OUT/top.screen" '^│? *local ' || check "live: cozy top shows no local: $(head -10 "$OUT/top.screen")"
+
 (cd "$R" && in_project "$R" run "$here/project/draw.py" instructions=live) > "$OUT/live-run.txt" 2>&1 || check "live: a run: $(tail -c 300 "$OUT/live-run.txt")"
 n=$(cd "$R" && in_project "$R" --json run ls --limit 1 | jq -r '.runs[0].number') || check "live: run ls in the project failed"
-soon screen_says "$OUT/runs.screen" "^ *[A-Z][A-Z0-9]*-$n .* completed" || check "live: cozy run ls does not show run $n completed: $(head -5 "$OUT/runs.screen")"
+soon screen_says "$OUT/top.screen" "^│? *[A-Z][A-Z0-9]*-$n +completed" || check "live: cozy top does not show run $n completed: $(cat "$OUT/top.screen")"
 
 if [ -z "${ALONE:-}" ] && [ "$RUNNER_OS" = Linux ]; then
-  step "a project: a live view across a Calcifer restart, the branch resync takes"
+  step "a project: cozy top across a Calcifer restart, the branch resync takes"
   systemctl --user restart cozy-calcifer || check "live: systemctl --user restart cozy-calcifer failed"
   (cd "$R" && in_project "$R" run "$here/project/draw.py" instructions=restarted) > "$OUT/live-restarted.txt" 2>&1 || check "live: a run after the restart: $(tail -c 300 "$OUT/live-restarted.txt")"
   n=$(cd "$R" && in_project "$R" --json run ls --limit 1 | jq -r '.runs[0].number') || check "live: run ls after the restart failed"
-  soon screen_says "$OUT/runs.screen" "^ *[A-Z][A-Z0-9]*-$n .* completed" || check "live: past a restart, cozy run ls does not show run $n: $(head -5 "$OUT/runs.screen")"
+  soon screen_says "$OUT/top.screen" "^│? *[A-Z][A-Z0-9]*-$n +completed" || check "live: past a restart, cozy top does not show run $n: $(cat "$OUT/top.screen")"
   ADDR=$(jq -r .address "$HOME/.cozy/calcifer/calcifer.lock.holder") TOKEN=$(jq -r .token "$HOME/.cozy/calcifer/calcifer.lock.holder")
 fi
-code=0; kill "$term" 2> /dev/null || true; wait "$term" || code=$?
-[ "$code" = 0 ] || check "live: cozy run ls exited $code on q"
 
-python3 "$here/project/terminal.py" "$OUT/machines.screen" "$COZY" machine ls > /dev/null & term=$!
-soon screen_says "$OUT/machines.screen" '^ *local ' || check "live: cozy machine ls shows no local: $(head -5 "$OUT/machines.screen")"
-before=$(running "$OUT/machines.screen")
+before=$(running "$OUT/top.screen")
 (cd "$here" && in_project "$R" run "$here/weightless/wait" seconds:=8 --on local > "$OUT/live-wait.txt" 2>&1) & follower=$!
 # Its first run here may install first: it's judged while its follower lives.
-until running_above "$OUT/machines.screen" "$before" || ! kill -0 "$follower" 2> /dev/null; do sleep 0.2; done
-running_above "$OUT/machines.screen" "$before" || check "live: cozy machine ls never showed the run on local: $(head -5 "$OUT/machines.screen")"
+until running_above "$OUT/top.screen" "$before" || ! kill -0 "$follower" 2> /dev/null; do sleep 0.2; done
+running_above "$OUT/top.screen" "$before" || check "live: cozy top never showed the run on local: $(head -15 "$OUT/top.screen")"
 wait "$follower" || check "live: the run on local failed: $(tail -c 300 "$OUT/live-wait.txt")"
-soon running_back "$OUT/machines.screen" "$before" || check "live: cozy machine ls still shows the ended run: $(head -5 "$OUT/machines.screen")"
+soon running_back "$OUT/top.screen" "$before" || check "live: cozy top still shows the ended run: $(head -15 "$OUT/top.screen")"
 code=0; kill "$term" 2> /dev/null || true; wait "$term" || code=$?
-[ "$code" = 0 ] || check "live: cozy machine ls exited $code on q"
+[ "$code" = 0 ] || check "live: cozy top exited $code on q"
 }
 
 # The standalone CLI check covers the retained project and run entrypoints.
