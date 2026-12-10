@@ -11,7 +11,6 @@ import {
   hasMore,
   held,
   markAllViewed,
-  markViewed,
   type Note,
   notes,
   openHistory,
@@ -79,15 +78,21 @@ function Line({
       onPointerEnter={live ? () => held.add(note.id) : undefined}
       onPointerLeave={live ? () => held.delete(note.id) : undefined}
       onClick={(event) => {
-        if (event.target instanceof Element && event.target.closest("button")) return
+        if (!opens || (event.target instanceof Element && event.target.closest("button"))) return
         // Words selected to copy, not a click.
         const selected = window.getSelection()
         if (selected && !selected.isCollapsed && event.currentTarget.contains(selected.anchorNode)) return
-        if (opens) open()
-        else if (!live && isUnviewed) markViewed(note.id)
+        open()
       }}
     >
-      {!live && <span className={isUnviewed ? "note-dot" : "note-dot note-dot-read"} aria-label={isUnviewed ? "Unread" : undefined} aria-hidden={!isUnviewed || undefined} />}
+      {!live && (
+        <span
+          className={isUnviewed ? "note-dot" : "note-dot note-dot-read"}
+          role={isUnviewed ? "img" : undefined}
+          aria-label={isUnviewed ? "Unread" : undefined}
+          aria-hidden={!isUnviewed || undefined}
+        />
+      )}
       {note.picture && <NotePicture picture={note.picture} />}
       <span ref={words} className="line">
         {note.message}
@@ -140,7 +145,7 @@ function Opened({ note, live, back }: { note: Note; live: boolean; back: () => v
     <div ref={shell} className="note-open" role="dialog" aria-label="Notification" tabIndex={-1} onKeyDown={(event) => event.stopPropagation()}>
       <div className="note-open-head">
         <p className="note-open-message">{note.message}</p>
-        <CopyError text={note.copy ?? note.message} />
+        <CopyError text={note.copy ?? note.message} title={note.copy ? "Copy the whole error" : "Copy notification"} />
         <button type="button" className="iconb" aria-label="Close" title="Close" onClick={back}>
           <Icon name="close" />
         </button>
@@ -174,33 +179,60 @@ function Opened({ note, live, back }: { note: Note; live: boolean; back: () => v
 /** Every note this page has said, newest first, each on its line as it was said; one opens in full as a note does. */
 function History({ said, unviewedIds, count }: { said: Note[]; unviewedIds: ReadonlySet<number>; count: number }) {
   const shell = useRef<HTMLDivElement>(null)
+  const nextFocus = useRef<string | null>(null)
+  const ordered = [...said].reverse()
   useLayoutEffect(() => shell.current?.focus({ preventScroll: true }), [])
+  useLayoutEffect(() => {
+    const selector = nextFocus.current
+    if (!selector) return
+    nextFocus.current = null
+    const target = selector === ".notes-log" ? shell.current : shell.current?.querySelector<HTMLElement>(selector)
+    ;(target ?? shell.current)?.focus({ preventScroll: true })
+  })
   return (
     <div ref={shell} className="note-open notes-log" role="dialog" aria-label="Notifications" tabIndex={-1} onKeyDown={(event) => event.stopPropagation()}>
-      {said.length ? (
+      {ordered.length ? (
         <>
           <div className="notes-log-head">
             <span className="notes-log-title">Notifications</span>
             <div className="notes-log-actions">
               {count > 0 && (
-                <button type="button" className="notes-log-action" onClick={markAllViewed}>
+                <button
+                  type="button"
+                  className="notes-log-action"
+                  onClick={() => {
+                    nextFocus.current = ".notes-log-clear"
+                    markAllViewed()
+                  }}
+                >
                   Mark all read
                 </button>
               )}
-              <button type="button" className="notes-log-action" onClick={clearHistory}>
+              <button
+                type="button"
+                className="notes-log-action notes-log-clear"
+                onClick={() => {
+                  nextFocus.current = ".notes-log"
+                  clearHistory()
+                }}
+              >
                 Clear all
               </button>
             </div>
           </div>
           <ul>
-            {[...said].reverse().map((note) => (
+            {ordered.map((note, index) => (
               <li key={note.id}>
                 <Line
                   note={note}
                   live={false}
                   isUnviewed={unviewedIds.has(note.id)}
                   open={() => openNote(note.id, true)}
-                  onRemove={() => removePast(note.id)}
+                  onRemove={() => {
+                    const neighbor = ordered[index + 1] ?? ordered[index - 1]
+                    nextFocus.current = neighbor ? `[data-note="${neighbor.id}"] .note-remove` : ".notes-log"
+                    removePast(note.id)
+                  }}
                 />
               </li>
             ))}

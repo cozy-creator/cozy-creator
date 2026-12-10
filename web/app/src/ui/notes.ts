@@ -57,7 +57,15 @@ export function say(message: string, error?: unknown, offer?: { action?: NonNull
   const id = ++last
   const copy = error === undefined ? undefined : body ? bodyText({ ...body, message: text }) : errorText({ message: text })
   const note = { id, message: text, remedy: body?.remedy ?? undefined, action: offer?.action, copy, picture: offer?.picture }
-  notes.set([...notes.get().slice(-7), note])
+  const live = notes.get()
+  const overflow = live.length - 7
+  if (overflow > 0) {
+    for (const evicted of live.slice(0, overflow)) {
+      clearTimer(evicted.id)
+      held.delete(evicted.id)
+    }
+  }
+  notes.set([...live.slice(-7), note])
   const nextPast = [...past.get().slice(1 - KEPT), note]
   past.set(nextPast)
   const kept = new Set(nextPast.map((item) => item.id))

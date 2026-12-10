@@ -51,7 +51,7 @@
 .note:not([data-opens]) .line {
   cursor: text;
 }
-/* Copy, ⌃ and × as icons big enough to hit, what it offers in words. */
+/* ⌃ and × as icons big enough to hit, what it offers in words. */
 .note > .iconb {
   width: 28px;
   height: 28px;
@@ -218,7 +218,7 @@
   color: var(--mute);
 }
 
-/* The history's button, as the zoom control is at the other corner: what came since it was last open, counted on it. */
+/* The history's button, as the zoom control is at the other corner: unviewed notifications counted on it. */
 .notes-bell {
   position: relative;
   flex: none;

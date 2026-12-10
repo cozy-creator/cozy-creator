@@ -231,3 +231,18 @@ test("hasMore() allows error notes with copy text to expand for copying", () => 
   assert.equal(mod.hasMore(err), true)
   assert.ok(err.copy)
 })
+
+test("evicting live toasts beyond 8 cleans up held state while keeping them in past and unviewed", () => {
+  const firstId = mod.say("Burst 0")
+  mod.held.add(firstId)
+  for (let i = 1; i <= 9; i++) {
+    mod.say(`Burst ${i}`)
+  }
+
+  assert.equal(mod.notes.get().length, 8)
+  assert.equal(mod.notes.get().some((n) => n.id === firstId), false)
+  assert.equal(mod.held.has(firstId), false)
+  assert.equal(mod.past.get().some((n) => n.id === firstId), true)
+  assert.equal(mod.isUnviewed(firstId), true)
+  assert.equal(mod.unread.get(), 10)
+})

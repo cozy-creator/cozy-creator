@@ -24,6 +24,6 @@ export const runText = (run: Run, reason: Reason) =>
   errorText({ message: reason.message, code: reason.code, run: run.name || run.number || run.id, machine: run.machine, detail: reason.detail })
 
 /** Copy: the error, whole, on the clipboard as plain text (Paul, 11-12: "so I can post them here to you"), by the usual copy icon. */
-export function CopyError({ text }: { text: string }) {
-  return <CopyButton text={text} title="Copy the whole error" />
+export function CopyError({ text, title = "Copy the whole error" }: { text: string; title?: string }) {
+  return <CopyButton text={text} title={title} />
 }
