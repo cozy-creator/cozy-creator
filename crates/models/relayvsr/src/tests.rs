@@ -1214,39 +1214,68 @@ fn flash_decode_cached_step_graph_matches_eager_decode_bit_for_bit() {
         prev_key = Some(key);
     }
 
-    // 2. StepGraph capture & replay contract dry-run (verifies zero capture-forbidden ops and
-    //    deterministic scratch cursors across frame 1 warmup -> frame 2 capture -> frame 3 replay).
+    // 2. StepGraph capture & replay contract dry-run across TWO streaming windows so BOTH
+    //    `hist_frames = 0` (window start) and `hist_frames = 1` (steady-state frames) warm up,
+    //    capture, and replay simultaneously with distinct `slot_namespace()` values (no slot collision).
     let mut graph_cache = crate::FlashDecodeCache::new(true);
-    let mut g_hist = 0usize;
-    let mut g_prev = None;
-    for (fi, frame) in frames.iter().enumerate() {
-        let (got, nh, key) = ctx
-            .scope_mut(|s| {
-                let (up, nh, key) = flash.decode_cached(
-                    s,
-                    frame,
-                    &start,
-                    &end,
-                    g_hist,
-                    g_prev,
-                    &mut graph_cache,
-                )?;
-                Ok((s.to_host_f32(&up)?, nh, key))
-            })
-            .unwrap();
-        // Warmup (frames 0, 1) and capture (frame 2) execute the full block body on CPU.
-        if fi <= 2 {
-            let max_diff = eager_outs[fi]
-                .iter()
-                .zip(got.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                max_diff < 1e-5,
-                "FlashVsr decode_cached (StepGraph) frame {fi} diverged: max_diff={max_diff}"
-            );
+    let mut key_hist0 = None;
+    let mut key_hist1 = None;
+    for win in 0..2usize {
+        let mut g_hist = 0usize;
+        let mut g_prev = None;
+        for (fi, frame) in frames.iter().enumerate() {
+            let (got, nh, key) = ctx
+                .scope_mut(|s| {
+                    let (up, nh, key) = flash.decode_cached(
+                        s,
+                        frame,
+                        &start,
+                        &end,
+                        g_hist,
+                        g_prev,
+                        &mut graph_cache,
+                    )?;
+                    Ok((s.to_host_f32(&up)?, nh, key))
+                })
+                .unwrap();
+            if g_hist == 0 {
+                key_hist0 = Some(key);
+            } else {
+                key_hist1 = Some(key);
+            }
+            // Window 0 frames 0..=2 and Window 1 frame 0 (capture of `hist_frames = 0`) execute
+            // the full block body on CPU and must match eager bit-for-bit.
+            if (win == 0 && fi <= 2) || (win == 1 && fi == 0) {
+                let max_diff = eager_outs[fi]
+                    .iter()
+                    .zip(got.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-5,
+                    "FlashVsr decode_cached (StepGraph) win={win} frame={fi} diverged: max_diff={max_diff}"
+                );
+            }
+            g_hist = nh;
+            g_prev = Some(key);
         }
-        g_hist = nh;
-        g_prev = Some(key);
     }
+    let k0 = key_hist0.expect("hist_frames=0 key recorded");
+    let k1 = key_hist1.expect("hist_frames=1 key recorded");
+    let ns0 = graph_cache.slot_namespace(&k0).expect("hist_frames=0 slot namespace");
+    let ns1 = graph_cache.slot_namespace(&k1).expect("hist_frames=1 slot namespace");
+    assert_ne!(
+        ns0, ns1,
+        "distinct FlashDecodeCache states must own distinct StepGraph slot namespaces"
+    );
+    let stats0 = graph_cache.graph_stats(&k0).expect("hist_frames=0 graph stats");
+    let stats1 = graph_cache.graph_stats(&k1).expect("hist_frames=1 graph stats");
+    assert!(
+        stats0.captures >= cfg.depth as u64,
+        "expected Window 1 Frame 0 to capture hist_frames=0 blocks, got {stats0:?}"
+    );
+    assert!(
+        stats1.captures >= cfg.depth as u64 && stats1.replays >= cfg.depth as u64,
+        "expected hist_frames=1 blocks to capture and replay, got {stats1:?}"
+    );
 }

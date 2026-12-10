@@ -124,9 +124,6 @@ pub(crate) fn gelu_erf_scalar(x: f32) -> f32 {
     (0.5 * xf * (1.0 + erf_f64(xf * std::f64::consts::FRAC_1_SQRT_2))) as f32
 }
 
-/// Fused SwiGLU activation over `[..., 2 * inner_dim] -> [..., inner_dim]`.
-///
-/// - When `gate_first == true`: `silu(x[..., :inner]) * x[..., inner:]`.
 /// Fused SwiGLU activation along the last dimension (`2 * inner -> inner`).
 ///
 /// - When `gate_first == true`: `silu(x[..., :inner]) * x[..., inner:]`.
@@ -2645,6 +2642,8 @@ pub fn interpolate_2d_bicubic(
     // and StepGraph-capture safe once warmed up!).
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda()
+        && b > 0
+        && c > 0
         && matches!(x.dtype(), DType::Bf16 | DType::F32)
         && in_w.saturating_mul(out_w) <= 16_000_000
         && in_h.saturating_mul(out_h) <= 16_000_000

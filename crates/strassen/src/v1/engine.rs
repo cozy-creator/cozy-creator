@@ -1411,24 +1411,17 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
-                if cuda
+                let _ = cuda
                     .conv_im2col_buf
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .is_some()
-                {
-                    cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                }
-                if cuda
+                    .take();
+                let _ = cuda
                     .conv_out_buf
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .is_some()
-                {
-                    cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                }
+                    .take();
+                cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                 cuda.conv_slabs_unmapped.store(false, Ordering::Release);
                 cuda.weight_regions
                     .lock()

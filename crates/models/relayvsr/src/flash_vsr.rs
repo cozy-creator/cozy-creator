@@ -980,6 +980,7 @@ struct FlashDecodeState {
 pub struct FlashDecodeCache {
     states: HashMap<FlashDecodeKey, FlashDecodeState>,
     use_graphs: bool,
+    next_slot_namespace: u16,
 }
 
 impl FlashDecodeCache {
@@ -988,7 +989,18 @@ impl FlashDecodeCache {
         Self {
             states: HashMap::new(),
             use_graphs,
+            next_slot_namespace: 0,
         }
+    }
+
+    /// Return the unique `StepGraph` slot namespace assigned to `key`, if allocated.
+    pub fn slot_namespace(&self, key: &FlashDecodeKey) -> Option<u16> {
+        self.states.get(key).map(|st| st.graph.slot_namespace())
+    }
+
+    /// Return aggregate `StepGraph` statistics for `key`, if allocated.
+    pub fn graph_stats(&self, key: &FlashDecodeKey) -> Option<strassen::v1::graph::GraphStats> {
+        self.states.get(key).map(|st| st.graph.stats())
     }
 
     fn ensure_state(
@@ -1068,6 +1080,11 @@ impl FlashDecodeCache {
             Ok((qr_p, kr_p))
         })?;
 
+        let ns = self.next_slot_namespace;
+        self.next_slot_namespace = ns.checked_add(1).ok_or_else(|| {
+            Error::Schedule("FlashDecodeCache exhausted u16 StepGraph slot namespaces".into())
+        })?;
+
         self.states.insert(
             key,
             FlashDecodeState {
@@ -1079,7 +1096,7 @@ impl FlashDecodeCache {
                 q_rope,
                 k_rope,
                 loaded_cond_ids: None,
-                graph: StepGraph::new(self.use_graphs),
+                graph: StepGraph::with_slot_namespace(self.use_graphs, ns),
             },
         );
         Ok(())
