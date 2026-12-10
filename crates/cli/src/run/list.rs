@@ -120,12 +120,14 @@ pub(crate) async fn runs_with(calcifer: &Client, query: &Query) -> Result<RunLis
       let began = out.runs.len();
       loop {
         let list = match calcifer.runs(&project, &page).await {
-            Err(error) if query.project.is_none() && matches!(error.code.as_str(), "project_locked" | "project_busy" | "project_unknown") => continue_list(&mut out, error),
+            Err(error) if query.project.is_none() && skippable_project_error(&error.code) => continue_list(&mut out, error),
             other => other?,
         };
         let last = list.runs.last().map(|r| r.number);
         let more = list.older > 0;
-        out.machine = list.machine;
+        if list.machine.is_some() {
+            out.machine = list.machine;
+        }
         out.unreadable.extend(list.unreadable);
         out.runs.extend(list.runs);
         out.others.extend(list.others);
@@ -146,6 +148,56 @@ pub(crate) async fn runs_with(calcifer: &Client, query: &Query) -> Result<RunLis
     Ok(out)
 }
 
+/// Per-project storage, lock, or schema-version refusals that must not abort a cross-project
+/// (`--all` / global `cozy top`) run listing. Global errors (unreachable daemon, unknown
+/// `--machine` filter, bad query, `state.db` failure) still propagate loudly.
+fn skippable_project_error(code: &str) -> bool {
+    matches!(
+        code,
+        "project_locked"
+            | "project_busy"
+            | "project_unknown"
+            | "project_acting"
+            | "project_transition"
+            | "project_not_open"
+            | "project_view_changed"
+            | "project_view_unavailable"
+            | "project_storage_pending"
+            | "project_db_version"
+            | "project_db_invalid"
+            | "project_db"
+            | "project_format_unsupported"
+            | "project_crdt"
+            | "project_journal"
+            | "project_io"
+            | "project_identity"
+            | "project_not_found"
+            | "project_gone"
+            | "project_folder_private"
+            | "project_permission"
+            | "project_path"
+            | "project_ownership_unavailable"
+            | "file_held"
+            | "vault_locked"
+            | "vault_busy"
+            | "vault_database"
+            | "vault_identity"
+            | "vault_io"
+            | "vault_journal"
+            | "vault_key"
+            | "vault_verify"
+            | "vault_copy"
+            | "vault_root"
+            | "vault_symlink"
+            | "vault_file_type"
+            | "vault_nested_project"
+            | "vault_provider"
+            | "vault_runtime"
+            | "vault_dependency_missing"
+            | "vault_cleanup_pending"
+    )
+}
+
 /// Every project Calcifer knows, page by page: its index answers at most 1000 at once.
 async fn known_projects(calcifer: &crate::calcifer_client::Client) -> Result<Vec<String>, Error> {
     let mut ids: Vec<String> = vec![];
@@ -161,7 +213,8 @@ async fn known_projects(calcifer: &crate::calcifer_client::Client) -> Result<Vec
     }
 }
 
-/// A locked scope is reported transiently, without rebuilding an outside run mapping.
+/// A locked, missing, or unreadable project scope is reported in `unreadable` without aborting
+/// the cross-project listing.
 fn continue_list(out: &mut RunList, error: Error) -> RunList {
     out.unreadable.push(error.into_message());
     RunList { runs: vec![], older: 0, machine: None, unreadable: vec![], others: vec![] }

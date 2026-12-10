@@ -672,7 +672,7 @@ pub(crate) async fn find_scoped(api: &Arc<Api>, project: Option<&str>, key: &str
     Ok(row)
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct Listing {
     status: Option<Status>,
     /// A prefix of the runs' target (`org/pkg`).
@@ -698,7 +698,12 @@ pub(crate) async fn project_list(State(api): State<Arc<Api>>, Path(project): Pat
 }
 
 async fn list_scoped(api: &Arc<Api>, project: &str, listing: Listing) -> Result<Json<RunList>, Refusal> {
-    let journal = crate::store::RunStore::Project(api.projects.store(api, project).await.map_err(Refusal)?);
+    let journal = crate::store::RunStore::Project(api.projects.store(api, project).await.map_err(|error| {
+        if !matches!(error.code.as_str(), "project_locked" | "project_busy" | "project_unknown") {
+            warn!(project = %project, code = %error.code, "cannot open project for run listing: {}", error.message);
+        }
+        Refusal(error)
+    })?);
     let named = match &listing.machine {
         Some(text) => match api.machines.named(text).map_err(Refusal)? {
             Some(row) => Some(row),

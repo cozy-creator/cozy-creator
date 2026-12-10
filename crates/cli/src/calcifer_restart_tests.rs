@@ -647,3 +647,126 @@ async fn events_times_out_and_reconnects_when_stream_wedges() {
     release.store(true, Ordering::Release);
     server.join().unwrap();
 }
+
+#[tokio::test]
+async fn global_run_list_skips_unreadable_and_old_schema_projects() {
+    let fixture = Fixture::new(|request, _, _| {
+        let path = request.path.split('?').next().unwrap_or(&request.path);
+        match path {
+            "/v1/projects" => Some(Reply::json(serde_json::json!({
+                "projects": [
+                    { "id": "old-schema", "name": "OldSchema", "path": "/tmp/old-schema", "used_at_ms": 100 },
+                    { "id": "healthy", "name": "Healthy", "path": "/tmp/healthy", "used_at_ms": 99 },
+                    { "id": "corrupt-db", "name": "CorruptDb", "path": "/tmp/corrupt-db", "used_at_ms": 98 },
+                    { "id": "locked", "name": "Locked", "path": "/tmp/locked", "used_at_ms": 97 },
+                ],
+                "older": 0
+            }))),
+            "/v1/projects/old-schema/runs" => Some(Reply {
+                status: "400 Bad Request",
+                body: serde_json::json!({
+                    "error": {
+                        "kind": "validation",
+                        "code": "project_db_version",
+                        "message": "/tmp/old-schema/project.db uses schema 1, which this Cozy can't open (it opens up to schema 7)."
+                    }
+                })
+                .to_string(),
+                content_type: "application/json",
+                headers: vec![],
+            }),
+            "/v1/projects/healthy/runs" => {
+                if request.path.contains("machine=bogus") {
+                    return Some(Reply {
+                        status: "404 Not Found",
+                        body: serde_json::json!({
+                            "error": {
+                                "kind": "not_found",
+                                "code": "machine_not_found",
+                                "message": "There's no machine named \"bogus\"."
+                            }
+                        })
+                        .to_string(),
+                        content_type: "application/json",
+                        headers: vec![],
+                    });
+                }
+                Some(Reply::json(serde_json::json!({
+                    "runs": [{
+                        "id": "run-healthy-1",
+                        "number": 1,
+                        "kind": "call",
+                        "target": "test/echo",
+                        "hub": "https://example.test",
+                        "project": "Healthy",
+                        "project_id": "healthy",
+                        "machine": "ryuk",
+                        "status": "completed",
+                        "created_at_ms": 1_700_000_000_000_i64
+                    }],
+                    "older": 0,
+                    "machine": "ryuk",
+                    "unreadable": [],
+                    "others": []
+                })))
+            }
+            "/v1/projects/corrupt-db/runs" => Some(Reply {
+                status: "503 Service Unavailable",
+                body: serde_json::json!({
+                    "error": {
+                        "kind": "unavailable",
+                        "code": "project_db",
+                        "message": "Cozy couldn't use /tmp/corrupt-db/project.db: file is not a database."
+                    }
+                })
+                .to_string(),
+                content_type: "application/json",
+                headers: vec![],
+            }),
+            "/v1/projects/locked/runs" => Some(Reply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": {
+                        "kind": "conflict",
+                        "code": "project_locked",
+                        "message": "The project is locked. Unlock it to see its run history."
+                    }
+                })
+                .to_string(),
+                content_type: "application/json",
+                headers: vec![],
+            }),
+            _ => None,
+        }
+    });
+
+    // Global cross-project listing (cozy run ls --all / global cozy top) skips unreadable & old-schema projects.
+    let listed = crate::run::list::runs_with(&fixture.client, &crate::run::list::Query::default())
+        .await
+        .expect("global listing must succeed when healthy projects exist alongside old-schema/corrupt/locked ones");
+    assert_eq!(listed.runs.len(), 1);
+    assert_eq!(listed.runs[0].id.as_str(), "run-healthy-1");
+    assert_eq!(listed.machine.as_deref(), Some("ryuk"), "later skipped projects must not clear resolved machine");
+    assert_eq!(listed.unreadable.len(), 3);
+    assert!(listed.unreadable.iter().any(|msg| msg.contains("uses schema 1")));
+    assert!(listed.unreadable.iter().any(|msg| msg.contains("file is not a database")));
+    assert!(listed.unreadable.iter().any(|msg| msg.contains("locked")));
+
+    // Direct single-project access to the old-schema project still fails loudly with project_db_version.
+    let direct = crate::run::list::runs_with(
+        &fixture.client,
+        &crate::run::list::Query { project: Some("old-schema".into()), ..Default::default() },
+    )
+    .await
+    .expect_err("direct single-project query must still fail loudly");
+    assert_eq!(direct.code, "project_db_version");
+
+    // Non-project errors (like an unknown --machine filter) still fail loudly on global listing.
+    let bad_machine = crate::run::list::runs_with(
+        &fixture.client,
+        &crate::run::list::Query { machine: Some("bogus".into()), ..Default::default() },
+    )
+    .await
+    .expect_err("unknown --machine filter must still propagate loudly");
+    assert_eq!(bad_machine.code, "machine_not_found");
+}
