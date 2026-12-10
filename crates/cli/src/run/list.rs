@@ -1,5 +1,4 @@
-//! `cozy run ls`: every run, newest first: a live view on a terminal, else a short table or
-//! JSON (`--full`: every column and field).
+//! `cozy run ls`: every run, newest first: a short table or JSON (`--full`: every column and field).
 use std::process::ExitCode;
 
 use api::{
@@ -8,10 +7,10 @@ use api::{
 };
 use serde::Serialize;
 
-use super::{follow, live};
-use crate::{Context, output, tui};
+use super::follow;
+use crate::{Context, calcifer_client::Client, output};
 
-pub(crate) const HEADERS: [&str; 7] = ["RUN", "TARGET", "PROJECT", "MACHINE", "STATUS", "PROGRESS", "TIME"];
+const HEADERS: [&str; 7] = ["RUN", "TARGET", "PROJECT", "MACHINE", "STATUS", "PROGRESS", "TIME"];
 /// The newest runs a list shows unless `--limit` says otherwise.
 const SHOWN: u64 = 20;
 /// What `--json` keeps of a run in a list (`--full`: all of it): the table's facts, by the record's names.
@@ -47,11 +46,6 @@ pub(crate) struct Query {
 pub(crate) async fn exec(ctx: &Context, mut query: Query) -> Result<ExitCode, Error> {
     let limit = query.limit.unwrap_or(SHOWN);
     query.limit = (limit > 0).then_some(limit);
-    if !ctx.json && ctx.term.stdout {
-        let view = live::Runs::open(ctx, query, limit).await?;
-        tui::show(ctx, tui::Screen::Runs(view)).await?;
-        return Ok(ExitCode::SUCCESS);
-    }
     let list = runs(ctx, &query).await?;
     if ctx.json {
         output::view(ctx, &list, FIELDS)?;
@@ -100,10 +94,15 @@ pub(crate) fn table(ctx: &Context, runs: &[&Run], projects: bool) -> output::Tab
 /// The runs `query` asks for, page by page.
 pub(crate) async fn runs(ctx: &Context, query: &Query) -> Result<RunList, Error> {
     let calcifer = ctx.calcifer().await?;
+    runs_with(&calcifer, query).await
+}
+
+/// The runs `query` asks for, page by page, using an existing Calcifer client.
+pub(crate) async fn runs_with(calcifer: &Client, query: &Query) -> Result<RunList, Error> {
     // Every run is a project's (cl-1028): `--all` is every project's.
     let projects = match &query.project {
         Some(project) => vec![project.clone()],
-        None => known_projects(&calcifer).await?,
+        None => known_projects(calcifer).await?,
     };
     let mut out = RunList {
         runs: vec![],
@@ -204,15 +203,6 @@ fn clip_target(target: String) -> String {
     let version = &target[at..];
     let keep = CELL.saturating_sub(version.chars().count() + 1);
     format!("{}…{version}", target[..at].chars().take(keep).collect::<String>())
-}
-
-/// The runs as rows of the table and the live view: # · TARGET · PROJECT · MACHINE · STATUS · PROGRESS ·
-/// TIME. A queued run's STATUS is its place in its machine's line (`queue: 1` is next: only the
-/// running work is ahead of it). PROGRESS is the stage while it runs, after its attempt past its first
-/// (`attempt 2 of 3: stand-r shut down`), and a failed or canceled run's reason in one line; `cozy run
-/// watch` has it whole. TIME is its own, never its queue's.
-pub(crate) fn rows(runs: &[Run]) -> Vec<Vec<String>> {
-    runs.iter().map(row).collect()
 }
 
 fn row(run: &Run) -> Vec<String> {

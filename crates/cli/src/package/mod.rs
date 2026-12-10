@@ -13,8 +13,7 @@ use api::target::Published;
 
 pub(crate) mod author;
 mod catalog;
-pub(crate) mod live;
-pub(crate) mod browse;
+mod browse;
 mod machine;
 
 #[derive(clap::Args, Debug)]

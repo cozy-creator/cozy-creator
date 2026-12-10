@@ -26,10 +26,11 @@ mod progress;
 mod project;
 mod render;
 mod run;
+mod schema;
 mod send;
 mod settings;
 mod tools;
-mod tui;
+mod top;
 mod update;
 mod util;
 
@@ -96,6 +97,10 @@ enum Command {
     Lora(model::LoraArgs),
     /// Browse and install packages.
     Package(package::Args),
+    /// Live interactive dashboard of machines, GPUs, and runs.
+    Top(top::Args),
+    /// Print the CLI command, flag, and exit-code manifest as JSON.
+    Schema(schema::Args),
     /// Replace this binary with the newest release.
     Update(update::Args),
     /// Diagnose this computer's Cozy installation and machines.
@@ -154,7 +159,10 @@ pub fn main() -> ExitCode {
             );
         }
     };
-    let offered = !matches!(command, Command::Update(_) | Command::Completion(_));
+    let offered = !matches!(
+        command,
+        Command::Update(_) | Command::Completion(_) | Command::Schema(_) | Command::Top(_)
+    );
     let run = async {
         if offered {
             update::offer(&ctx).await;
@@ -208,6 +216,8 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Delete(args) => node::delete(ctx, args).await,
         Command::Machine(args) => machine::exec(ctx, args).await,
         Command::Package(args) => package::exec(ctx, args).await,
+        Command::Top(args) => top::exec(ctx, args).await,
+        Command::Schema(args) => schema::exec(ctx, args).await,
         Command::Model(args) => model::exec(ctx, args).await,
         Command::Lora(args) => model::lora_exec(ctx, args).await,
         Command::New(args) => project::create(ctx, args).await,

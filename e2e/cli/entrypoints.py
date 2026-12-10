@@ -31,6 +31,8 @@ PUBLIC = {
     "model",
     "lora",
     "package",
+    "top",
+    "schema",
     "update",
     "restart",
     "doctor",
@@ -176,6 +178,20 @@ def main() -> None:
         run("local port option", ["open", "--port", "8818", "--help"])
         run("bash completion", ["completion", "bash"])
 
+        schema_doc = json.loads(run("schema manifest", ["schema"]).stdout)
+        assert schema_doc["schema_version"] == "1" and schema_doc["name"] == "cozy", schema_doc
+        assert {cmd["name"] for cmd in schema_doc["commands"]} == PUBLIC, schema_doc["commands"]
+        assert [entry["code"] for entry in schema_doc["exit_codes"]] == list(range(8)), schema_doc["exit_codes"]
+        rent_schema = json.loads(run("schema machine rent", ["schema", "machine", "rent"]).stdout)
+        assert len(rent_schema["commands"]) == 1 and rent_schema["commands"][0]["path"] == "cozy machine rent"
+        assert rent_schema["commands"][0]["mutability"] == "mutates_cloud"
+        assert rent_schema["commands"][0]["cost"] == "incurs_cloud_spend"
+        unknown_schema = json.loads(run("schema unknown command", ["--json", "schema", "nonexistent"], code=4).stdout)["error"]
+        assert unknown_schema["code"] == "unknown_command", unknown_schema
+        top_non_tty = run("top requires tty", ["top"], code=2)
+        assert "not_a_tty" in (top_non_tty.stdout + top_non_tty.stderr), top_non_tty.stdout + top_non_tty.stderr
+        assert not (empty / "project.db").exists(), "schema or top created a project"
+
         assert "Usage: cozy new [OPTIONS] <DIRECTORY>" in run("new help", ["new", "--help"]).stdout
         omitted = json.loads(run("new requires a directory", ["--json", "new"], code=2).stdout)["error"]
         assert omitted["code"] == "usage" and "<DIRECTORY>" in omitted["message"], omitted
@@ -244,6 +260,8 @@ def main() -> None:
         assert "not_in_a_project" in refusal_text and "cozy new" in refusal_text
 
         status = json.loads(run("project status", ["--json", "status"], project).stdout)
+        top_json = json.loads(run("top json snapshot", ["--json", "top"], project).stdout)
+        assert {"rentals", "machines", "gpu_use", "runs"} <= set(top_json.keys()), top_json
         listed = json.loads(run("empty project runs", ["--json", "run", "ls"], project).stdout)
         assert listed["runs"] == [], "a new project has unexpected runs"
         assert Path(status["project"]["path"]).resolve() == project

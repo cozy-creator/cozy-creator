@@ -408,14 +408,9 @@ impl Record {
     }
 
     /// The lines `print` writes, unstyled: keys aligned, then the notes.
+    #[cfg(test)]
     pub(crate) fn lines(&self) -> Vec<String> {
         self.styled(Style::new(), Style::new(), Style::new())
-    }
-
-    /// `lines`, each with whether it is an alarm.
-    pub(crate) fn marked(&self) -> Vec<(String, bool)> {
-        let alarms = self.fields.iter().map(|(.., alarm)| *alarm).chain(self.notes.iter().map(|_| false));
-        self.lines().into_iter().zip(alarms).collect()
     }
 
     fn styled(&self, key: Style, note: Style, alarm: Style) -> Vec<String> {

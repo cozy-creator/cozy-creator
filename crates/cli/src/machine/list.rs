@@ -7,7 +7,7 @@ use api::{
 };
 
 use super::{Notices, clock, now_ms, reader, usd};
-use crate::{Context, output, run, tui};
+use crate::{Context, output, run};
 
 const IDLE_RULE: &str = "Rentals end themselves after 15 minutes idle (no queued or running work).";
 
@@ -30,11 +30,6 @@ pub(crate) const FIELDS: &[&str] = &[
 const SHOWN: [usize; 8] = [0, 1, 2, 4, 5, 6, 8, 10];
 
 pub(crate) async fn list(ctx: &Context) -> Result<ExitCode, Error> {
-    if !ctx.json && ctx.term.stdout {
-        let view = super::live::Machines::open(ctx).await?;
-        crate::tui::show(ctx, crate::tui::Screen::Machines(view)).await?;
-        return Ok(ExitCode::SUCCESS);
-    }
     let mut query = reader(ctx).await;
     query.push(("refresh", "true".into()));
     let list: MachineList = ctx.calcifer().await?.get_query("/v1/machines", &query).await?;
@@ -135,14 +130,9 @@ pub(crate) fn rows(ctx: &Context, list: &MachineList) -> Vec<Vec<String>> {
     .collect()
 }
 
-/// One machine: a live view on a terminal while it lives, else its record once (or JSON), with its GPUs' use now (cl-1191).
+/// One machine: its record once (or JSON), with its GPUs' use now (cl-1191).
 pub(crate) async fn show(ctx: &Context, name: &str) -> Result<ExitCode, Error> {
     let m: Machine = ctx.calcifer().await?.get_query(&super::route(name)?, &reader(ctx).await).await?;
-    if !ctx.json && ctx.term.stdout && m.state != MachineState::Ended {
-        let view = super::live::Shown::open(ctx, name).await?;
-        tui::show(ctx, tui::Screen::Machine(Box::new(view))).await?;
-        return Ok(ExitCode::SUCCESS);
-    }
     let gpus = gpu_use_now(ctx, &m).await;
     if ctx.json {
         let mut document = serde_json::to_value(&m).expect("a machine serializes");
@@ -374,7 +364,7 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
 
 /// A download or install the machine does for runs, once however many wait on it (cl-1205): what it fetches, how far it is, at what
 /// rate and how long it has left, and the runs waiting on it.
-fn operation_line(operation: &Operation) -> (String, String) {
+pub(crate) fn operation_line(operation: &Operation) -> (String, String) {
     let mut cells = vec![];
     let what = match (operation.release.is_empty(), operation.components.is_empty()) {
         (true, true) => String::new(),
@@ -700,7 +690,7 @@ fn held(m: &Machine) -> Option<String> {
 }
 
 /// The GPUs as the machine reports them, else as the rental was bought.
-fn gpus_cell(m: &Machine) -> String {
+pub(crate) fn gpus_cell(m: &Machine) -> String {
     match (&m.status, &m.rental) {
         (Some(status), _) if !status.gpus.is_empty() => {
             format!("{}× {}", status.gpus.len(), status.gpus[0].name)
@@ -732,7 +722,7 @@ fn family_cell(status: Option<&MachineStatus>) -> String {
     }
 }
 
-fn spent(r: &Rental) -> String {
+pub(crate) fn spent(r: &Rental) -> String {
     match (r.spend_usd_micros, r.spend_basis.as_deref()) {
         (Some(micros), Some("charged")) => usd(micros),
         (Some(micros), Some("unmetered")) => format!("{} unmetered", usd(micros)),
@@ -742,7 +732,7 @@ fn spent(r: &Rental) -> String {
 }
 
 /// The rentals' accrued total, on its weakest basis; one whose Hub said nothing makes it a floor.
-fn accrued(rentals: &LiveRentals) -> String {
+pub(crate) fn accrued(rentals: &LiveRentals) -> String {
     let Some(total) = rentals.accrued_usd_micros else {
         return String::new();
     };
@@ -765,7 +755,7 @@ fn uptime(m: &Machine) -> String {
 }
 
 /// When an idle machine ends itself: a rental with work names no deadline and ends after it.
-fn ends_cell(m: &Machine) -> String {
+pub(crate) fn ends_cell(m: &Machine) -> String {
     match (m.status.as_ref().map(|s| s.idle_deadline_ms), m.kind) {
         (Some(Some(at)), _) if at > now_ms() => format!("in {}{}", clock(at - now_ms()), holds(m)),
         (Some(Some(_)), _) => "now".into(),
@@ -796,7 +786,7 @@ fn end_failed(m: &Machine) -> Option<String> {
 }
 
 /// Why nothing runs on it, and what becomes of it (cl-977).
-fn broken(m: &Machine) -> Option<String> {
+pub(crate) fn broken(m: &Machine) -> Option<String> {
     let broken = m.broken.as_ref().filter(|_| m.state != MachineState::Ended)?;
     let then = match m.kind {
         MachineKind::Rental if m.status.as_ref().is_some_and(|s| s.phase == "releasing") => "it is releasing itself",

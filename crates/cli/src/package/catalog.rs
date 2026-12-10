@@ -1,6 +1,6 @@
 //! `cozy package ls`: the Hub's catalog, as this computer's account sees it (anonymous when
 //! signed out), through Calcifer (CALCIFER-API.md "Packages").
-use std::{io::IsTerminal as _, process::ExitCode};
+use std::process::ExitCode;
 
 use api::{
     calcifer::hub::{PackageDetail, PackageSearch},
@@ -22,9 +22,6 @@ pub(crate) async fn search(ctx: &Context, query: &str, limit: u32, offset: u32) 
         return Ok(ExitCode::SUCCESS);
     }
     let view = super::browse::Catalog::new(request, result, super::browse::local_inventory(ctx).await);
-    if ctx.term.stdout && std::io::stdin().is_terminal() {
-        return crate::tui::show(ctx, crate::tui::Screen::PackageCatalog(view)).await;
-    }
     let mut table = Table::new(ctx, super::browse::HEADERS);
     for row in view.rows() { table = table.row(row); }
     table.note(view.title()).print();
