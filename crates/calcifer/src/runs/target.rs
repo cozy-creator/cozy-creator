@@ -37,6 +37,10 @@ pub(crate) enum Resolved {
         /// Locally installed (`~/.cozy/packages/<sha256>/`) or direct-file `.wasm` package metadata,
         /// when resolved locally rather than from Hub wheels.
         wasm: Option<crate::packages_store::InstalledWasm>,
+        /// Set strictly when resolved via built-in Strassen fallback because the Hub has no
+        /// package for it yet (e.g. `_/ideogram-4-6`). Drives local install-card staging without
+        /// heuristics and suppresses `keep_behind` Hub cache writes.
+        builtin_card: Option<&'static api::builtins::BuiltinPackage>,
     },
     Local {
         local: Box<crate::local_code::Prepared>,
@@ -153,6 +157,7 @@ fn resolve_local_wasm_with(
         moved: None,
         cozy: None,
         wasm: Some(installed),
+        builtin_card: None,
     }))
 }
 
@@ -380,6 +385,7 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
                 moved: None,
                 cozy: None,
                 wasm: Some(installed),
+                builtin_card: None,
             });
         }
     }
@@ -390,14 +396,34 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
     let holds = |package: &str| held.as_ref().is_some_and(|held| !held.releases(package).is_empty());
     if let Some(owned) = owned.as_ref().filter(|owned| release.is_none() && holds(owned) && !holds(&package)) {
         let Found { card, from, moved, cozy } = release_of(api, hub, owned, None, held.as_ref()).await?;
-        return Ok(Resolved::Release { package: owned.clone(), function: None, card, release, from, moved, cozy, wasm: None });
+        return Ok(Resolved::Release { package: owned.clone(), function: None, card, release, from, moved, cozy, wasm: None, builtin_card: None });
     }
     let root = crate::stages::stage("release card", release_of(api, hub, &package, release.as_deref(), held.as_ref())).await;
-    let (package, function, Found { card, from, moved, cozy }) = match (root, owned) {
-        (Ok(found), _) => (package, function, found),
-        (Err(e), Some(owned)) if matches!(e.kind, Kind::NotFound | Kind::Usage) => {
+    let (package, function, Found { card, from, moved, cozy }, builtin_card) = match (root, owned) {
+        (Ok(found), _) => (package, function, found, None),
+        (Err(root_err), Some(owned)) if matches!(root_err.kind, Kind::NotFound | Kind::Usage) => {
             match release_of(api, hub, &owned, release.as_deref(), held.as_ref()).await {
-                Ok(found) => (owned, None, found),
+                Ok(found) => (owned, None, found, None),
+                Err(owned_err)
+                    if matches!(owned_err.kind, Kind::NotFound | Kind::Usage | Kind::Validation)
+                        && root_err.code == "package_not_found" =>
+                {
+                    if let Some((pkg, fn_name, found, builtin)) =
+                        builtin_fallback_for(&package, function, release.as_deref())
+                    {
+                        (pkg, fn_name, found, Some(builtin))
+                    } else if owned_err.kind == Kind::NotFound {
+                        let first = package.trim_start_matches("_/");
+                        return Err(Error::new(
+                            Kind::NotFound,
+                            "package_not_found",
+                            format!("The Hub has no package {first} or {owned}."),
+                        )
+                        .next(format!("cozy package ls {first}")));
+                    } else {
+                        return Err(owned_err);
+                    }
+                }
                 Err(e) if e.kind == Kind::NotFound => {
                     let first = package.trim_start_matches("_/");
                     return Err(Error::new(
@@ -410,13 +436,72 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
                 Err(e) => return Err(e),
             }
         }
+        (Err(e), None) if e.kind == Kind::NotFound && e.code == "package_not_found" => {
+            if let Some((pkg, fn_name, found, builtin)) =
+                builtin_fallback_for(&package, function, release.as_deref())
+            {
+                (pkg, fn_name, found, Some(builtin))
+            } else {
+                return Err(e);
+            }
+        }
         (Err(e), _) => return Err(e),
     };
     // What a machine runs, this computer holds for any other (cl-1127).
-    if on.is_some() {
+    if on.is_some() && builtin_card.is_none() {
         crate::hub::held::keep_behind(api, hub, &package, &card.release);
     }
-    Ok(Resolved::Release { package, function, card, release, from, moved, cozy, wasm: None })
+    Ok(Resolved::Release { package, function, card, release, from, moved, cozy, wasm: None, builtin_card })
+}
+
+fn builtin_fallback_for(
+    package: &str,
+    function: Option<String>,
+    wanted_release: Option<&str>,
+) -> Option<(String, Option<String>, Found, &'static api::builtins::BuiltinPackage)> {
+    let builtin = api::builtins::find(package)?;
+    if let Some(wanted) = wanted_release {
+        if wanted.trim_start_matches('v') != builtin.release.trim_start_matches('v') {
+            return None;
+        }
+    }
+    Some((
+        builtin.package.to_owned(),
+        function,
+        Found {
+            card: Card::from_builtin(builtin),
+            from: ReleaseFrom::Installed,
+            moved: None,
+            cozy: None,
+        },
+        builtin,
+    ))
+}
+
+/// Hold Engine's install card JSON for a built-in Strassen package that has no Hub release yet,
+/// returning `(card_digest, staged_input)` so local and remote machines can install its interface
+/// without consulting the Hub.
+pub(crate) fn stage_builtin_card(
+    builtin: &api::builtins::BuiltinPackage,
+) -> Result<(String, crate::runs::StagedInput), Error> {
+    let card_doc = serde_json::json!({
+        "interface": builtin.interface_value(),
+        "digest": "",
+    });
+    let card_bytes = serde_json::to_vec(&card_doc)
+        .map_err(|e| Error::internal("builtin_card_encode", e.to_string()))?;
+    let card_digest = crate::runs::files::hold(&card_bytes)?;
+    let card_path = crate::runs::files::held(&card_digest).ok_or_else(|| {
+        Error::internal("builtin_card_unheld", "held builtin install card disappeared".to_owned())
+    })?;
+    Ok((
+        card_digest.to_string(),
+        crate::runs::StagedInput {
+            path: card_path,
+            digest: card_digest,
+            length: card_bytes.len() as u64,
+        },
+    ))
 }
 
 /// What the machine a run goes to holds and runs.
@@ -722,5 +807,30 @@ mod wasm_target_tests {
             }
             _ => panic!("expected Resolved::Release with wasm"),
         }
+    }
+
+    #[test]
+    fn builtin_fallback_for_matches_version_aliases_and_rejects_mismatch() {
+        // Unpinned and alias resolution succeed and carry explicit builtin reference.
+        let (pkg, fn_name, found, builtin) =
+            builtin_fallback_for("_/ideogram-4.6", Some("image".into()), None)
+                .expect("alias _/ideogram-4.6 resolves");
+        assert_eq!(pkg, "_/ideogram-4-6");
+        assert_eq!(fn_name.as_deref(), Some("image"));
+        assert_eq!(found.card.release, "0.1.0");
+        assert_eq!(found.card.digest(), None);
+        assert_eq!(builtin.package, "_/ideogram-4-6");
+        assert!(
+            found.card.interface.callables.iter().any(|c| c.name == "quantize"),
+            "ideogram-4-6 builtin card must expose quantize entrypoint"
+        );
+
+        // Exact release and `v`-prefixed release both succeed.
+        assert!(builtin_fallback_for("_/ideogram-4-6", None, Some("0.1.0")).is_some());
+        assert!(builtin_fallback_for("_/ideogram-4-6", None, Some("v0.1.0")).is_some());
+
+        // Mismatched release and non-builtin packages must return None.
+        assert!(builtin_fallback_for("_/ideogram-4-6", None, Some("9.9.9")).is_none());
+        assert!(builtin_fallback_for("alice/custom-pkg", None, None).is_none());
     }
 }

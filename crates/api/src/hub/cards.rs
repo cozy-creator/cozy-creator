@@ -109,6 +109,27 @@ impl Card {
             document,
         }
     }
+
+    /// Build a card for a built-in Strassen / LLM package (`crates/api/builtins/*.json`)
+    /// when the Hub does not yet publish a package release for it (e.g. `_/ideogram-4-6`).
+    pub fn from_builtin(builtin: &crate::builtins::BuiltinPackage) -> Self {
+        let interface_doc = builtin.interface_value();
+        let interface = Interface::parse(&interface_doc)
+            .expect("built-in package manifest must parse as cozy.package.interface/1");
+        let release = builtin.release.to_owned();
+        let document = serde_json::json!({
+            "release": {
+                "release": release,
+            },
+            "summary": builtin.summary,
+            "package_interface": interface_doc,
+        });
+        Self {
+            release,
+            interface,
+            document,
+        }
+    }
 }
 
 /// Where `hub`'s cards live under `root`, the cozy home (`~/.cozy/cache/hub-cards/<host>/`,

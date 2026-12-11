@@ -1100,7 +1100,8 @@ impl Publisher {
             Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0))
         };
         let release = match request.release.is_empty() {
-            true => newest_release(&catalog()?, org, name)?,
+            true => newest_release(&catalog()?, org, name)
+                .or_else(|err| builtin_fallback_release(&request.package, err))?,
             false => request.release.clone(),
         };
         if sent_card.as_ref().is_some_and(|card| card.wasm.is_some()) {
@@ -1478,7 +1479,8 @@ impl Publisher {
         }
         match kept.filter(pinned) {
             Some(card) => Ok(card),
-            None => hub_card(&catalog()?, &request.package, release, &request.digest),
+            None => hub_card(&catalog()?, &request.package, release, &request.digest)
+                .or_else(|err| builtin_fallback_card(&request.package, release, &request.digest, err)),
         }
     }
 
@@ -1497,7 +1499,8 @@ impl Publisher {
             Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0))
         };
         let release = match request.release.is_empty() {
-            true => newest_release(&catalog()?, org, name)?,
+            true => newest_release(&catalog()?, org, name)
+                .or_else(|err| builtin_fallback_release(&request.package, err))?,
             false => request.release.clone(),
         };
         let card = self.card(service, actor, request, &release, &catalog)?;
@@ -2561,6 +2564,47 @@ struct Card {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wasm: Option<::api::hub::types::WasmArtifact>,
 }
+
+/// Fall back to a built-in Strassen package's embedded release string strictly when the Hub
+/// reports the package does not exist (`package_absent`), never on transient errors or yanked
+/// Hub releases (`release_absent`).
+fn builtin_fallback_release(package: &str, err: Failure) -> Result<String, Failure> {
+    if err.0 == "package_absent" {
+        if let Some(builtin) = api::builtins::find(package) {
+            return Ok(builtin.release.to_owned());
+        }
+    }
+    Err(err)
+}
+
+/// Fall back to a built-in Strassen package's embedded interface card strictly when:
+/// - Hub reports the package/release is absent (`package_absent` or `release_absent`),
+/// - no release digest is pinned (`digest.is_empty()`), and
+/// - `release` matches the embedded `builtin.release` (modulo leading `'v'`).
+/// Never swallows transient Hub/network errors or `release_changed` integrity refusals.
+fn builtin_fallback_card(
+    package: &str,
+    release: &str,
+    digest: &str,
+    err: Failure,
+) -> Result<Card, Failure> {
+    if matches!(err.0, "package_absent" | "release_absent") && digest.is_empty() {
+        if let Some(builtin) = api::builtins::find(package) {
+            if release.trim_start_matches('v') == builtin.release.trim_start_matches('v') {
+                return Ok(Card {
+                    interface: builtin.interface_value(),
+                    python: String::new(),
+                    pyproject: String::new(),
+                    lock: String::new(),
+                    wheels: Vec::new(),
+                    digest: String::new(),
+                    wasm: None,
+                });
+            }
+        }
+    }
+    Err(err)
+}
 const CARD: &str = "release.json";
 
 /// Extract the lowercase 64-hex `.wasm` SHA-256 declared inside an install card JSON document, if any.
@@ -3106,5 +3150,30 @@ mod tests {
             held.record.native_executor.as_ref().unwrap().wasm_module().unwrap().1,
             wasm_sha
         );
+    }
+
+    #[test]
+    fn builtin_fallback_strictly_gates_error_codes_release_version_and_digest() {
+        // Release fallback only triggers on `package_absent`, never on yanked `release_absent` or network errors.
+        assert_eq!(
+            builtin_fallback_release("_/ideogram-4-6", ("package_absent", "no pkg".into())).unwrap(),
+            "0.1.0"
+        );
+        assert!(builtin_fallback_release("_/ideogram-4-6", ("release_absent", "yanked".into())).is_err());
+        assert!(builtin_fallback_release("_/ideogram-4-6", ("catalog_read_failed", "503".into())).is_err());
+        assert!(builtin_fallback_release("alice/unknown", ("package_absent", "no pkg".into())).is_err());
+
+        // Card fallback requires absent package/release, empty digest, and matching release version.
+        let ok = builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("package_absent", "no pkg".into()))
+            .expect("matching builtin card fallback");
+        assert!(ok.wasm.is_none());
+        assert!(builtin_fallback_card("_/ideogram-4-6", "v0.1.0", "", ("release_absent", "no rel".into())).is_ok());
+        // Mismatched version must fail loudly (never poison cache under 9.9.9).
+        assert!(builtin_fallback_card("_/ideogram-4-6", "9.9.9", "", ("release_absent", "no rel".into())).is_err());
+        // Non-empty pinned digest must never be bypassed.
+        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "sha256:abc", ("package_absent", "no pkg".into())).is_err());
+        // Transient errors & integrity refusals must never be swallowed.
+        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("release_changed", "tampered".into())).is_err());
+        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("catalog_read_failed", "timeout".into())).is_err());
     }
 }

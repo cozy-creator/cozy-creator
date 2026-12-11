@@ -511,16 +511,20 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         Resolved::Release { cozy: Some(wanted), .. } => Some(Note { level: NoteLevel::Info, message: wanted.said() }),
         _ => None,
     };
-    let wasm_staged: Option<(String, Vec<StagedInput>)> = match &resolved {
+    let staged_card: Option<(String, Vec<StagedInput>)> = match &resolved {
         Resolved::Release { wasm: Some(installed), .. } if purpose == For::Run => {
             Some(installed.stage_card()?)
+        }
+        Resolved::Release { builtin_card: Some(builtin), .. } if purpose == For::Run => {
+            let (digest, input) = target::stage_builtin_card(builtin)?;
+            Some((digest, vec![input]))
         }
         _ => None,
     };
     let (package, function, code) = match &resolved {
         Resolved::Release { package, function, card, release, wasm, .. } => {
-            let card_ref = wasm_staged.as_ref().map(|(digest, _)| digest.as_str());
-            let extra_files: &[StagedInput] = wasm_staged
+            let card_ref = staged_card.as_ref().map(|(digest, _)| digest.as_str());
+            let extra_files: &[StagedInput] = staged_card
                 .as_ref()
                 .map_or(&[], |(_, files)| files.as_slice());
             let code = Code {

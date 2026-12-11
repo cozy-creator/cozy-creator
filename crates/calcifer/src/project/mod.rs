@@ -6383,6 +6383,16 @@ impl Walk {
                         digest: format!("sha256:{}", installed.sha256),
                         card: card_digest,
                     })
+                } else if let Some(builtin) = renderer.builtin_card {
+                    let (card_digest, card_input) =
+                        crate::runs::target::stage_builtin_card(builtin).map_err(named)?;
+                    staged.push(card_input);
+                    v1::Source::Release(v1::Release {
+                        package: renderer.package.clone(),
+                        release: renderer.release.clone(),
+                        digest: String::new(),
+                        card: card_digest,
+                    })
                 } else {
                     v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: self.pinned(&hub, &renderer).map_err(named)?, ..Default::default() })
                 }
