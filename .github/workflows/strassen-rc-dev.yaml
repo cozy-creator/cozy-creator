@@ -639,7 +639,7 @@ jobs:
             if [ -n "$prev_bundles" ]; then
               printf '%s\n' "$prev_bundles"
             fi
-          } | awk 'NF' | head -n "$KEEP_BUNDLES" > strassen-rc-dev-manifest.json.sigstore.jsonl
+          } | awk -v keep="$KEEP_BUNDLES" 'NF && ++c <= keep' > strassen-rc-dev-manifest.json.sigstore.jsonl
 
           asset_id() { gh api "repos/$REPO/releases/tags/$RELEASE_TAG" --jq ".assets[] | select(.name == \"$1\") | .id"; }
           rename_asset() { gh api -X PATCH "repos/$REPO/releases/assets/$1" -f name="$2" >/dev/null; }
