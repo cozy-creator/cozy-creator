@@ -32,6 +32,9 @@ param(
     [string]$Out = "",
     [string]$CozyRuntimeDir = $(if ($env:COZY_RUNTIME_DIR) { $env:COZY_RUNTIME_DIR } elseif ($env:COZY_RUNTIME_KERNELS) { $env:COZY_RUNTIME_KERNELS } else { "" }),
     [string]$CutlassDir = $(if ($env:CUTLASS_DIR) { $env:CUTLASS_DIR } elseif ($env:CUTLASS) { $env:CUTLASS } else { "" }),
+    [string]$ComfyKitchenDir = $(if ($env:COMFY_KITCHEN_DIR) { $env:COMFY_KITCHEN_DIR } else { "" }),
+    [string]$Sage3Dir = $(if ($env:SAGE3_DIR) { $env:SAGE3_DIR } else { "" }),
+    [string]$Sage3GenDir = $(if ($env:SAGE3_GEN_DIR) { $env:SAGE3_GEN_DIR } else { "" }),
     [string]$Nvcc = $(if ($env:NVCC) { $env:NVCC } else { "nvcc" })
 )
 
@@ -133,6 +136,14 @@ try {
     $ObjAudioF32 = Join-Path $BuildTmp "strassen_audio_f32.obj"
     Invoke-Nvcc ($CommonFlags + @("-c", (Join-Path $CsrcDir "strassen_audio_f32.cu"), "-o", $ObjAudioF32))
     $Objs.Add($ObjAudioF32)
+
+    $AttnSolSrc = Join-Path $CsrcDir "strassen_attn_sol.cu"
+    if (Test-Path -LiteralPath $AttnSolSrc) {
+        Write-Host "[strassen-kernels] compiling strassen_attn_sol.cu for sm_$NormArch (Category B Sol/INT8/FP8 attention, exact IEEE fp32)..."
+        $ObjAttnSol = Join-Path $BuildTmp "strassen_attn_sol.obj"
+        Invoke-Nvcc ($CommonFlags + @("-c", $AttnSolSrc, "-o", $ObjAttnSol))
+        $Objs.Add($ObjAttnSol)
+    }
 
     $EnableCozyKernels = if ($env:STRASSEN_INCLUDE_COZY_KERNELS) { $env:STRASSEN_INCLUDE_COZY_KERNELS } else { "auto" }
     if (-not [string]::IsNullOrWhiteSpace($CozyRuntimeDir) -and $EnableCozyKernels -ne "0") {
@@ -238,6 +249,84 @@ try {
             ))
             $Objs.Add($ObjW4a8)
             $ShimFlags.Add("-DSTRASSEN_HAVE_W4A8")
+        }
+
+        # attn4 targets Ampere/Ada INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).
+        # Requires explicit `-ComfyKitchenDir` / `COMFY_KITCHEN_DIR` providing `qk_int_sv_i8_cuda.cuh` and `quant_v_int8.cu`.
+        $Attn4QuantSrc = Join-Path $CozyCsrc "attn4\quant.cu"
+        $Attn4FwdSrc = Join-Path $CozyCsrc "attn4\fwd.cu"
+        $KitchenCudaDir = if (-not [string]::IsNullOrWhiteSpace($ComfyKitchenDir)) { Join-Path $ComfyKitchenDir "comfy_kitchen\backends\cuda" } else { "" }
+        $KitchenSageDir = if (-not [string]::IsNullOrWhiteSpace($KitchenCudaDir)) { Join-Path $KitchenCudaDir "sage_attention" } else { "" }
+        $KitchenQuantVSrc = if (-not [string]::IsNullOrWhiteSpace($KitchenSageDir)) { Join-Path $KitchenSageDir "quant_v_int8.cu" } else { "" }
+        $KitchenHeader = if (-not [string]::IsNullOrWhiteSpace($KitchenSageDir)) { Join-Path $KitchenSageDir "qk_int_sv_i8_cuda.cuh" } else { "" }
+        if (@("80", "86", "89") -contains $NormArch -and -not [string]::IsNullOrWhiteSpace($ComfyKitchenDir) -and (Test-Path -LiteralPath $KitchenHeader -PathType Leaf) -and (Test-Path -LiteralPath $KitchenQuantVSrc -PathType Leaf) -and (Test-Path -LiteralPath $Attn4QuantSrc -PathType Leaf) -and (Test-Path -LiteralPath $Attn4FwdSrc -PathType Leaf)) {
+            Write-Host "[strassen-kernels] compiling cozy-runtime attn4\{quant,fwd}.cu + quant_v_int8.cu (INT4 QK^T attention) for sm_$NormArch..."
+            $ObjAttn4Quant = Join-Path $BuildTmp "attn4_quant.obj"
+            $ObjAttn4Fwd = Join-Path $BuildTmp "attn4_fwd.obj"
+            $ObjAttn4QuantV = Join-Path $BuildTmp "attn4_quant_v_int8.obj"
+            $Attn4Flags = @(
+                "--use_fast_math",
+                "--expt-relaxed-constexpr",
+                "--expt-extended-lambda",
+                "-Xcompiler", "/Zc:__cplusplus",
+                "-Xcompiler", "/Zc:preprocessor",
+                "-I$CozyCsrc",
+                "-I$(Join-Path $CozyCsrc 'attn4')",
+                "-I$KitchenSageDir",
+                "-I$KitchenCudaDir"
+            )
+            Invoke-Nvcc ($CommonFlags + $Attn4Flags + @("-c", $Attn4QuantSrc, "-o", $ObjAttn4Quant))
+            Invoke-Nvcc ($CommonFlags + $Attn4Flags + @("-c", $Attn4FwdSrc, "-o", $ObjAttn4Fwd))
+            Invoke-Nvcc ($CommonFlags + $Attn4Flags + @("-c", $KitchenQuantVSrc, "-o", $ObjAttn4QuantV))
+            $Objs.Add($ObjAttn4Quant)
+            $Objs.Add($ObjAttn4Fwd)
+            $Objs.Add($ObjAttn4QuantV)
+            $ShimFlags.Add("-DSTRASSEN_HAVE_ATTN4")
+        }
+
+        # sage3 targets Blackwell consumer/prosumer NVFP4 attention (`sm_120a`/`sm_121a`, per_block_mean forced false).
+        # Requires explicit `SAGE3_DIR`, `CUTLASS_DIR`, and `SAGE3_GEN_DIR\quant_kernels.cuh` + C++20.
+        $Sage3QuantSrc = Join-Path $CozyCsrc "sage3\quant.cu"
+        $Sage3FwdSrc = Join-Path $CozyCsrc "sage3\fwd.cu"
+        $Sage3GenHeader = if (-not [string]::IsNullOrWhiteSpace($Sage3GenDir)) { Join-Path $Sage3GenDir "quant_kernels.cuh" } else { "" }
+        if (@("120", "121") -contains $NormArch -and -not [string]::IsNullOrWhiteSpace($Sage3Dir) -and (Test-Path -LiteralPath (Join-Path $Sage3Dir "blackwell") -PathType Container) -and -not [string]::IsNullOrWhiteSpace($CutlassDir) -and (Test-Path -LiteralPath (Join-Path $CutlassDir "include\cutlass\cutlass.h") -PathType Leaf) -and -not [string]::IsNullOrWhiteSpace($Sage3GenDir) -and (Test-Path -LiteralPath $Sage3GenHeader -PathType Leaf) -and (Test-Path -LiteralPath $Sage3QuantSrc -PathType Leaf) -and (Test-Path -LiteralPath $Sage3FwdSrc -PathType Leaf)) {
+            Write-Host "[strassen-kernels] compiling cozy-runtime sage3\{quant,fwd}.cu (Blackwell FP4 attention, C++20) for sm_${NormArch}a..."
+            $ObjSage3Quant = Join-Path $BuildTmp "sage3_quant.obj"
+            $ObjSage3Fwd = Join-Path $BuildTmp "sage3_fwd.obj"
+            $Sage3Flags = @(
+                "-gencode=arch=compute_${NormArch}a,code=sm_${NormArch}a",
+                "-std=c++20",
+                "-O3",
+                "-Xcompiler", "/MD",
+                "-Xcompiler", "/EHsc",
+                "-Xcompiler", "/Zc:__cplusplus",
+                "--use_fast_math",
+                "--expt-relaxed-constexpr",
+                "--expt-extended-lambda",
+                "-D__CUDA_NO_HALF2_OPERATORS__",
+                "-DCUTLASS_DEBUG_TRACE_LEVEL=0",
+                "-DNDEBUG",
+                "-DQBLKSIZE=128",
+                "-DKBLKSIZE=128",
+                "-DCTA256",
+                "-DDQINRMEM",
+                "-DEXECMODE=0",
+                "-D_USE_MATH_DEFINES",
+                "-I$(Join-Path $CozyCsrc 'sage3\shim')",
+                "-I$(Join-Path $CozyCsrc 'sage3')",
+                "-I$CozyCsrc",
+                "-I$(Join-Path $Sage3Dir 'blackwell')",
+                "-I$(Join-Path $Sage3Dir 'quantization')",
+                "-I$Sage3Dir",
+                "-I$Sage3GenDir",
+                "-I$(Join-Path $CutlassDir 'include')",
+                "-I$(Join-Path $CutlassDir 'tools\util\include')"
+            )
+            Invoke-Nvcc ($Sage3Flags + @("-c", $Sage3QuantSrc, "-o", $ObjSage3Quant))
+            Invoke-Nvcc ($Sage3Flags + @("-c", $Sage3FwdSrc, "-o", $ObjSage3Fwd))
+            $Objs.Add($ObjSage3Quant)
+            $Objs.Add($ObjSage3Fwd)
+            $ShimFlags.Add("-DSTRASSEN_HAVE_SAGE3")
         }
 
         if (-not [string]::IsNullOrWhiteSpace($CutlassDir) -and (Test-Path -LiteralPath (Join-Path $CutlassDir "include\cutlass\cutlass.h") -PathType Leaf)) {

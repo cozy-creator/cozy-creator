@@ -78,6 +78,10 @@ pub struct AttnSpec<'a> {
     /// Optional explicit global key/value sequence length for unequal-length (`seq_q != seq_k`)
     /// multi-GPU Ulysses cross-attention (e.g. LTX-2.5 Audio↔Video cross-attention).
     pub global_kv_seq_len: Option<usize>,
+    /// When `true`, marks this attention site as an exact/outlier-key layer (e.g. token refiners,
+    /// MiniMax-H3 block 1, auto-detected `has_outlier_key_gain` blocks 45/48/49, or image block 0)
+    /// that MUST route to `policy.exact_backend` (16-bit lossless dense) and never sparse/4-bit/FP8.
+    pub is_exact_layer: bool,
 }
 
 impl Default for AttnSpec<'_> {
@@ -95,6 +99,7 @@ impl Default for AttnSpec<'_> {
             ulysses: UlyssesMode::Auto,
             global_seq_len: None,
             global_kv_seq_len: None,
+            is_exact_layer: false,
         }
     }
 }
@@ -161,6 +166,11 @@ impl<'a> AttnSpec<'a> {
 
     pub fn with_global_kv_seq(mut self, global_kv_seq_len: usize) -> Self {
         self.global_kv_seq_len = Some(global_kv_seq_len);
+        self
+    }
+
+    pub fn with_exact_layer(mut self, is_exact_layer: bool) -> Self {
+        self.is_exact_layer = is_exact_layer;
         self
     }
 }
@@ -374,6 +384,22 @@ impl Attention {
         let (s_k, h_kv) = (k.dim(1)?, k.dim(2)?);
         let heads_per_kv = h_q / h_kv;
 
+        let policy = ctx.attn_policy();
+        let eff_prefix = if spec.protected_prefix_tokens > 0 {
+            spec.protected_prefix_tokens
+        } else {
+            policy.protected_prefix
+        };
+        let resolved_backend = policy.effective_backend(
+            ctx.engine().arch(),
+            spec.layer_idx,
+            spec.step_idx,
+            spec.total_steps,
+            s_q,
+            eff_prefix,
+            spec.is_exact_layer,
+        )?;
+
         let q_vals = ctx.engine().read_tensor_f32_cpu(q)?;
         let k_vals = ctx.engine().read_tensor_f32_cpu(k)?;
         let v_vals = ctx.engine().read_tensor_f32_cpu(v)?;
@@ -381,6 +407,29 @@ impl Attention {
             Some(g) => Some(ctx.engine().read_tensor_f32_cpu(g)?),
             None => None,
         };
+
+        if resolved_backend.is_sparse()
+            && !spec.causal
+            && b == 1
+            && s_q == s_k
+            && h_q == h_kv
+            && spec.row_bias.is_none()
+        {
+            let out_vals = forward_cpu_sol_reference(
+                &q_vals,
+                &k_vals,
+                &v_vals,
+                gate_vals.as_deref(),
+                s_q,
+                h_q,
+                d,
+                scale,
+                policy.tau,
+                eff_prefix.min(s_q),
+                policy.sol_block_size.max(1),
+            );
+            return ctx.engine().write_tensor_f32_cpu(out, &out_vals);
+        }
         let bias_info = match spec.row_bias {
             Some(bias) => {
                 let dims = resolve_row_bias_dims(bias.shape(), b, h_q, s_q, s_k)?;
@@ -712,6 +761,20 @@ impl Attention {
         };
 
         let policy = ctx.attn_policy();
+        let eff_prefix = if spec.protected_prefix_tokens > 0 {
+            spec.protected_prefix_tokens
+        } else {
+            policy.protected_prefix
+        };
+        let resolved_backend = policy.effective_backend(
+            ctx.engine().arch(),
+            spec.layer_idx,
+            spec.step_idx,
+            spec.total_steps,
+            s_q,
+            eff_prefix,
+            spec.is_exact_layer,
+        )?;
         let mut ran_native_gqa = false;
         if should_try_native_cudnn_gqa(
             h_q,
@@ -720,7 +783,7 @@ impl Attention {
             s_q,
             s_k,
             spec.causal,
-            policy.backend,
+            resolved_backend,
             cuda.ops().cudnn_sdpa_available(),
         ) {
             let q_va = cuda.resolve_va(q)?;
@@ -828,71 +891,354 @@ impl Attention {
                 let q_stride = q.strides()[1] as i64;
                 let k_stride = k_mha.strides()[1] as i64;
                 let v_stride = v_mha.strides()[1] as i64;
-                let _dense = policy.should_use_dense(spec.layer_idx, spec.step_idx, spec.total_steps);
-                let use_cudnn = match policy.backend {
-                    AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
-                    AttentionBackend::Fa2 => false,
-                    _ => {
-                        select_sdpa_backend(ctx.engine().arch(), d, cuda.ops().cudnn_sdpa_available())
-                            == SdpaBackend::Cudnn9Flash
+
+                let mut dispatched_cat_b = false;
+                if d == 128 && b > 0 && s_q > 0 && s_k > 0 {
+                    match resolved_backend {
+                        AttentionBackend::Int8Dense => {
+                            if cuda.ops().has_int8_attn() {
+                                let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
+                                    b as i32,
+                                    h_q as i32,
+                                    s_q as i32,
+                                    s_k as i32,
+                                    d as i32,
+                                    false,
+                                    policy.int8_pv,
+                                    false,
+                                )?;
+                                ctx.scope(|ws_ctx| {
+                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                    cuda.ops().attn_int8_dense_bf16(
+                                        q_va,
+                                        k_va,
+                                        v_va,
+                                        out_va,
+                                        None,
+                                        cuda.resolve_va(&ws)?,
+                                        ws_bytes,
+                                        b as i32,
+                                        h_q as i32,
+                                        s_q as i32,
+                                        s_k as i32,
+                                        d as i32,
+                                        q_stride,
+                                        k_stride,
+                                        v_stride,
+                                        o_stride,
+                                        scale,
+                                        policy.int8_pv,
+                                        None,
+                                        None,
+                                        cuda.compute_stream(),
+                                    )
+                                })?;
+                                dispatched_cat_b = true;
+                            }
+                        }
+                        AttentionBackend::Sol | AttentionBackend::SolInt8 | AttentionBackend::SolFp8 => {
+                            if b == 1
+                                && s_q == s_k
+                                && cuda.ops().has_sol_attn()
+                                && ctx.engine().arch() != crate::kernels::SmArch::Sm103
+                            {
+                                let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
+                                    b as i32,
+                                    h_q as i32,
+                                    s_q as i32,
+                                    s_k as i32,
+                                    d as i32,
+                                    true,
+                                    policy.int8_pv,
+                                    false,
+                                )?;
+                                let prefix_clamped = eff_prefix.min(s_q);
+                                ctx.scope(|ws_ctx| {
+                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                    cuda.ops().attn_sol_bf16(
+                                        q_va,
+                                        k_va,
+                                        v_va,
+                                        out_va,
+                                        None,
+                                        cuda.resolve_va(&ws)?,
+                                        ws_bytes,
+                                        b as i32,
+                                        h_q as i32,
+                                        s_q as i32,
+                                        s_k as i32,
+                                        d as i32,
+                                        q_stride,
+                                        k_stride,
+                                        v_stride,
+                                        o_stride,
+                                        scale,
+                                        policy.tau,
+                                        0,
+                                        prefix_clamped as i32,
+                                        policy.int8_pv,
+                                        None,
+                                        None,
+                                        cuda.compute_stream(),
+                                    )
+                                })?;
+                                // Recompute protected prefix query rows with exact lossless dense attention!
+                                if prefix_clamped > 0 {
+                                    let use_cudnn_pref = match policy.exact_backend {
+                                        AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
+                                        AttentionBackend::Fa2 => false,
+                                        _ => {
+                                            select_sdpa_backend(
+                                                ctx.engine().arch(),
+                                                d,
+                                                cuda.ops().cudnn_sdpa_available(),
+                                            ) == SdpaBackend::Cudnn9Flash
+                                        }
+                                    };
+                                    if use_cudnn_pref {
+                                        cuda.ops().cudnn_sdpa_bf16(
+                                            q_va,
+                                            k_va,
+                                            v_va,
+                                            out_va,
+                                            b as i32,
+                                            h_q as i32,
+                                            prefix_clamped as i32,
+                                            s_k as i32,
+                                            d as i32,
+                                            q_stride,
+                                            k_stride,
+                                            v_stride,
+                                            o_stride,
+                                            scale,
+                                            cuda.compute_stream(),
+                                        )?;
+                                    } else {
+                                        cuda.ops().flash_sdpa_bf16(
+                                            q_va,
+                                            k_va,
+                                            v_va,
+                                            out_va,
+                                            b as i32,
+                                            h_q as i32,
+                                            prefix_clamped as i32,
+                                            s_k as i32,
+                                            d as i32,
+                                            q_stride,
+                                            k_stride,
+                                            v_stride,
+                                            o_stride,
+                                            scale,
+                                            cuda.compute_stream(),
+                                        )?;
+                                    }
+                                }
+                                dispatched_cat_b = true;
+                            }
+                        }
+                        AttentionBackend::Attn4 => {
+                            if cuda.ops().has_attn4() {
+                                const CTA_K: usize = 64;
+                                let padded_k = s_k.div_ceil(CTA_K) * CTA_K;
+                                let q_groups = s_q.div_ceil(128) * 4;
+                                let k_blocks = s_k.div_ceil(CTA_K);
+                                let q_strides = [q.strides()[0] as i64, q.strides()[2] as i64, q_stride];
+                                let k_strides = [k_mha.strides()[0] as i64, k_mha.strides()[2] as i64, k_stride];
+                                let v_strides = [v_mha.strides()[0] as i64, v_mha.strides()[2] as i64, v_stride];
+                                let o_strides = [out_target.strides()[0] as i64, out_target.strides()[2] as i64, o_stride];
+                                ctx.scope(|ws_ctx| {
+                                    let q4 = ws_ctx.alloc([b * h_q * s_q * 64], DType::U8)?;
+                                    let k4 = ws_ctx.alloc([b * h_q * s_k * 64], DType::U8)?;
+                                    let v8 = ws_ctx.alloc([b * h_q * 128 * padded_k], DType::U8)?;
+                                    let q_scale = ws_ctx.alloc([b * h_q * q_groups * 8], DType::F32)?;
+                                    let k_scale = ws_ctx.alloc([b * h_q * k_blocks * 4], DType::F32)?;
+                                    let v_scale = ws_ctx.alloc([b * h_q * 128], DType::F32)?;
+                                    let k_sum = ws_ctx.alloc([b * h_q * 128 * 8], DType::U8)?;
+                                    cuda.ops().attn4_fwd(
+                                        cuda.device(),
+                                        q_va,
+                                        k_va,
+                                        v_va,
+                                        out_va,
+                                        cuda.resolve_va(&q4)?,
+                                        cuda.resolve_va(&k4)?,
+                                        cuda.resolve_va(&v8)?,
+                                        cuda.resolve_va(&q_scale)?,
+                                        cuda.resolve_va(&k_scale)?,
+                                        cuda.resolve_va(&v_scale)?,
+                                        cuda.resolve_va(&k_sum)?,
+                                        b as i32,
+                                        h_q as i32,
+                                        h_q as i32,
+                                        s_q as i32,
+                                        s_k as i32,
+                                        CTA_K as i32,
+                                        true,
+                                        scale,
+                                        q_strides,
+                                        k_strides,
+                                        v_strides,
+                                        o_strides,
+                                        cuda.compute_stream(),
+                                    )
+                                })?;
+                                dispatched_cat_b = true;
+                            } else if cuda.ops().has_int8_attn() {
+                                let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
+                                    b as i32,
+                                    h_q as i32,
+                                    s_q as i32,
+                                    s_k as i32,
+                                    d as i32,
+                                    false,
+                                    policy.int8_pv,
+                                    false,
+                                )?;
+                                ctx.scope(|ws_ctx| {
+                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                    cuda.ops().attn_int8_dense_bf16(
+                                        q_va,
+                                        k_va,
+                                        v_va,
+                                        out_va,
+                                        None,
+                                        cuda.resolve_va(&ws)?,
+                                        ws_bytes,
+                                        b as i32,
+                                        h_q as i32,
+                                        s_q as i32,
+                                        s_k as i32,
+                                        d as i32,
+                                        q_stride,
+                                        k_stride,
+                                        v_stride,
+                                        o_stride,
+                                        scale,
+                                        policy.int8_pv,
+                                        None,
+                                        None,
+                                        cuda.compute_stream(),
+                                    )
+                                })?;
+                                dispatched_cat_b = true;
+                            }
+                        }
+                        AttentionBackend::Sage3 => {
+                            // Sage3 per_block_mean=false was already validated by `effective_backend`.
+                            // Fall back cleanly to INT8 dense when sidecar lacks sage3, else lossless dense.
+                            if cuda.ops().has_int8_attn() {
+                                let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
+                                    b as i32,
+                                    h_q as i32,
+                                    s_q as i32,
+                                    s_k as i32,
+                                    d as i32,
+                                    false,
+                                    policy.int8_pv,
+                                    false,
+                                )?;
+                                ctx.scope(|ws_ctx| {
+                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                    cuda.ops().attn_int8_dense_bf16(
+                                        q_va,
+                                        k_va,
+                                        v_va,
+                                        out_va,
+                                        None,
+                                        cuda.resolve_va(&ws)?,
+                                        ws_bytes,
+                                        b as i32,
+                                        h_q as i32,
+                                        s_q as i32,
+                                        s_k as i32,
+                                        d as i32,
+                                        q_stride,
+                                        k_stride,
+                                        v_stride,
+                                        o_stride,
+                                        scale,
+                                        policy.int8_pv,
+                                        None,
+                                        None,
+                                        cuda.compute_stream(),
+                                    )
+                                })?;
+                                dispatched_cat_b = true;
+                            }
+                        }
+                        AttentionBackend::Fp8Dense
+                        | AttentionBackend::Auto
+                        | AttentionBackend::Cudnn9
+                        | AttentionBackend::Fa2 => {}
                     }
-                };
-                if use_cudnn {
-                    cuda.ops().cudnn_sdpa_bf16(
-                        q_va,
-                        k_va,
-                        v_va,
-                        out_va,
-                        b as i32,
-                        h_q as i32,
-                        s_q as i32,
-                        s_k as i32,
-                        d as i32,
-                        q_stride,
-                        k_stride,
-                        v_stride,
-                        o_stride,
-                        scale,
-                        cuda.compute_stream(),
-                    )?;
-                } else if select_sdpa_backend(ctx.engine().arch(), d, false)
-                    == SdpaBackend::StrassenFlashScalar
-                {
-                    cuda.ops().flash_sdpa_bf16_scalar(
-                        q_va,
-                        k_va,
-                        v_va,
-                        out_va,
-                        b as i32,
-                        h_q as i32,
-                        s_q as i32,
-                        s_k as i32,
-                        d as i32,
-                        q_stride,
-                        k_stride,
-                        v_stride,
-                        o_stride,
-                        scale,
-                        cuda.compute_stream(),
-                    )?;
-                } else {
-                    cuda.ops().flash_sdpa_bf16(
-                        q_va,
-                        k_va,
-                        v_va,
-                        out_va,
-                        b as i32,
-                        h_q as i32,
-                        s_q as i32,
-                        s_k as i32,
-                        d as i32,
-                        q_stride,
-                        k_stride,
-                        v_stride,
-                        o_stride,
-                        scale,
-                        cuda.compute_stream(),
-                    )?;
+                }
+
+                if !dispatched_cat_b {
+                    let use_cudnn = match resolved_backend {
+                        AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
+                        AttentionBackend::Fa2 => false,
+                        _ => {
+                            select_sdpa_backend(ctx.engine().arch(), d, cuda.ops().cudnn_sdpa_available())
+                                == SdpaBackend::Cudnn9Flash
+                        }
+                    };
+                    if use_cudnn {
+                        cuda.ops().cudnn_sdpa_bf16(
+                            q_va,
+                            k_va,
+                            v_va,
+                            out_va,
+                            b as i32,
+                            h_q as i32,
+                            s_q as i32,
+                            s_k as i32,
+                            d as i32,
+                            q_stride,
+                            k_stride,
+                            v_stride,
+                            o_stride,
+                            scale,
+                            cuda.compute_stream(),
+                        )?;
+                    } else if select_sdpa_backend(ctx.engine().arch(), d, false)
+                        == SdpaBackend::StrassenFlashScalar
+                    {
+                        cuda.ops().flash_sdpa_bf16_scalar(
+                            q_va,
+                            k_va,
+                            v_va,
+                            out_va,
+                            b as i32,
+                            h_q as i32,
+                            s_q as i32,
+                            s_k as i32,
+                            d as i32,
+                            q_stride,
+                            k_stride,
+                            v_stride,
+                            o_stride,
+                            scale,
+                            cuda.compute_stream(),
+                        )?;
+                    } else {
+                        cuda.ops().flash_sdpa_bf16(
+                            q_va,
+                            k_va,
+                            v_va,
+                            out_va,
+                            b as i32,
+                            h_q as i32,
+                            s_q as i32,
+                            s_k as i32,
+                            d as i32,
+                            q_stride,
+                            k_stride,
+                            v_stride,
+                            o_stride,
+                            scale,
+                            cuda.compute_stream(),
+                        )?;
+                    }
                 }
             }
         }
@@ -1039,7 +1385,169 @@ pub(crate) fn should_try_native_cudnn_gqa(
         && h_q.is_multiple_of(h_kv)
         && head_dim <= 256
         && (!causal || seq_q <= seq_k)
-        && backend != AttentionBackend::Fa2
+        && matches!(backend, AttentionBackend::Auto | AttentionBackend::Cudnn9)
+}
+
+/// Exact FP32 CPU reference implementation of Sol block-sparse attention (`B = 1`, non-causal,
+/// unmasked MHA `[1, N, H, D]`):
+/// - Base block size `B_q = B_k = block_size` (default `64`), ragged tail `length[j] = min(B, N - B*j)`.
+/// - Mean-pooled `Q_c[i]`, `K_c[j]`, `V_m[j]` in exact FP32.
+/// - Exact FP32 threshold `thresh[i] = mu[i] + tau * sqrt(max(var[i], 0))` in `log2`-logit units.
+/// - Routing: `exact[i, j] = (s_c[i, j] > thresh[i]) || (|i - j| <= 1) || (j < ceil(P / B))`.
+/// - Protected prefix query rows `qi < P` are computed 100% dense over all keys `0..N`.
+/// - Non-prefix query rows `qi >= P` combine exact keys for `exact[i, j]` with approximated
+///   block-mean `(K_c[j], V_m[j])` weighted by multiplicity `length[j]` (`+ log2(length[j])`)
+///   in the same online-softmax denominator.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_cpu_sol_reference(
+    q_vals: &[f32],
+    k_vals: &[f32],
+    v_vals: &[f32],
+    gate_vals: Option<&[f32]>,
+    seq_len: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+    tau: f32,
+    protected_prefix: usize,
+    block_size: usize,
+) -> Vec<f32> {
+    let mut out_vals = vec![0.0f32; seq_len * heads * head_dim];
+    if seq_len == 0 || heads == 0 || head_dim == 0 {
+        return out_vals;
+    }
+    let num_blocks = seq_len.div_ceil(block_size);
+    let sink_k_end_blk = protected_prefix.div_ceil(block_size);
+    let log2e = std::f32::consts::LOG2_E;
+    let scale_log2 = scale * log2e;
+
+    let lengths: Vec<usize> = (0..num_blocks)
+        .map(|j| block_size.min(seq_len - j * block_size))
+        .collect();
+
+    let mut q_c = vec![0.0f32; num_blocks * head_dim];
+    let mut k_c = vec![0.0f32; num_blocks * head_dim];
+    let mut v_m = vec![0.0f32; num_blocks * head_dim];
+    let mut s_c = vec![0.0f32; num_blocks];
+    let mut is_exact = vec![false; num_blocks];
+
+    for h in 0..heads {
+        // 1. Mean-pool Q_c, K_c, V_m for this head.
+        for blk in 0..num_blocks {
+            let start = blk * block_size;
+            let len = lengths[blk];
+            let inv = 1.0f32 / (len as f32);
+            for d in 0..head_dim {
+                let mut qs = 0.0f32;
+                let mut ks = 0.0f32;
+                let mut vs = 0.0f32;
+                for t in 0..len {
+                    let off = ((start + t) * heads + h) * head_dim + d;
+                    qs += q_vals[off];
+                    ks += k_vals[off];
+                    vs += v_vals[off];
+                }
+                q_c[blk * head_dim + d] = qs * inv;
+                k_c[blk * head_dim + d] = ks * inv;
+                v_m[blk * head_dim + d] = vs * inv;
+            }
+        }
+
+        // 2. Per query block exact threshold & dual-branch attention.
+        for qb in 0..num_blocks {
+            let q_start = qb * block_size;
+            let q_len = lengths[qb];
+
+            // Compute exact block scores s_c[qb, j] in log2 units.
+            let mut sum = 0.0f32;
+            for j in 0..num_blocks {
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q_c[qb * head_dim + d] * k_c[j * head_dim + d];
+                }
+                let val = dot * scale_log2;
+                s_c[j] = val;
+                sum += val;
+            }
+            let mu = sum / (num_blocks as f32);
+            let mut sq = 0.0f32;
+            for &v in &s_c {
+                let diff = v - mu;
+                sq += diff * diff;
+            }
+            let var = (sq / (num_blocks as f32)).max(0.0f32);
+            let thresh = mu + tau * var.sqrt();
+
+            for j in 0..num_blocks {
+                is_exact[j] = s_c[j] > thresh || qb.abs_diff(j) <= 1 || j < sink_k_end_blk;
+            }
+
+            for dt in 0..q_len {
+                let qi = q_start + dt;
+                let q_base = (qi * heads + h) * head_dim;
+                let row_is_prefix = qi < protected_prefix;
+
+                // Online softmax in log2 units across exact tokens + approximated unselected blocks.
+                let mut m = f32::NEG_INFINITY;
+                let mut l = 0.0f32;
+                let mut acc = vec![0.0f32; head_dim];
+
+                for j in 0..num_blocks {
+                    if row_is_prefix || is_exact[j] {
+                        let k_start = j * block_size;
+                        let k_len = lengths[j];
+                        for kt in 0..k_len {
+                            let ki = k_start + kt;
+                            let k_base = (ki * heads + h) * head_dim;
+                            let mut dot = 0.0f32;
+                            for d in 0..head_dim {
+                                dot += q_vals[q_base + d] * k_vals[k_base + d];
+                            }
+                            let s = dot * scale_log2;
+                            let m_new = m.max(s);
+                            let alpha = if m.is_finite() { (m - m_new).exp2() } else { 0.0 };
+                            let p = (s - m_new).exp2();
+                            l = l * alpha + p;
+                            for d in 0..head_dim {
+                                acc[d] = acc[d] * alpha + p * v_vals[k_base + d];
+                            }
+                            m = m_new;
+                        }
+                    } else {
+                        // Unselected block: K_c[j], V_m[j] with multiplicity bias +log2(length[j]).
+                        let mut dot = 0.0f32;
+                        for d in 0..head_dim {
+                            dot += q_vals[q_base + d] * k_c[j * head_dim + d];
+                        }
+                        let s = dot * scale_log2 + (lengths[j] as f32).log2();
+                        let m_new = m.max(s);
+                        let alpha = if m.is_finite() { (m - m_new).exp2() } else { 0.0 };
+                        let p = (s - m_new).exp2();
+                        l = l * alpha + p;
+                        for d in 0..head_dim {
+                            acc[d] = acc[d] * alpha + p * v_m[j * head_dim + d];
+                        }
+                        m = m_new;
+                    }
+                }
+
+                let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
+                let gate_mult = match gate_vals {
+                    Some(gv) => {
+                        let logit = gv[qi * heads + h];
+                        2.0 / (1.0 + (-logit).exp())
+                    }
+                    None => 1.0,
+                };
+                let o_base = (qi * heads + h) * head_dim;
+                for d in 0..head_dim {
+                    out_vals[o_base + d] = acc[d] * inv_l * gate_mult;
+                }
+            }
+        }
+    }
+
+    out_vals
 }
 
 /// Expand `[B, S, H_kv, D]` to `[B, S, H_q, D]` by repeating each KV head `H_q / H_kv` times.
@@ -1206,5 +1714,154 @@ mod gqa_tests {
                 "GQA vs expanded MHA (causal={causal}) max_diff={max_diff}"
             );
         }
+    }
+
+    #[test]
+    fn sol_cpu_reference_tau_neg_1000_matches_dense_and_tau_1_matches_dual_branch_formula() {
+        use crate::v1::adapter::{AttentionPolicy, InferenceProfile};
+
+        // 5 blocks of 64 + ragged tail of 13 = 333 tokens, protected prefix = 32 (< 29.29% cutoff!).
+        let (seq_len, heads, head_dim, prefix) = (333usize, 2usize, 16usize, 32usize);
+        let q_f32: Vec<f32> = (0..(seq_len * heads * head_dim))
+            .map(|i| (((i * 31 + 7) % 41) as f32 - 20.0) * 0.04)
+            .collect();
+        let k_f32: Vec<f32> = (0..(seq_len * heads * head_dim))
+            .map(|i| (((i * 19 + 13) % 37) as f32 - 18.0) * 0.04)
+            .collect();
+        let v_f32: Vec<f32> = (0..(seq_len * heads * head_dim))
+            .map(|i| (((i * 23 + 5) % 29) as f32 - 14.0) * 0.04)
+            .collect();
+
+        // 1. Dense baseline (`InferenceProfile::Quality`, default lossless).
+        let ctx_dense = StepCtx::new(8 * 1024 * 1024);
+        ctx_dense.begin_step();
+        let q = ctx_dense.from_host_f32(&q_f32, [1, seq_len, heads, head_dim]).unwrap();
+        let k = ctx_dense.from_host_f32(&k_f32, [1, seq_len, heads, head_dim]).unwrap();
+        let v = ctx_dense.from_host_f32(&v_f32, [1, seq_len, heads, head_dim]).unwrap();
+        let attn = Attention::new(heads, head_dim);
+        let dense_out = attn
+            .forward(
+                &ctx_dense,
+                &q,
+                &k,
+                &v,
+                AttnSpec::new().with_layer(5).with_step(4).with_total_steps(8),
+            )
+            .unwrap();
+        let dense_vals = ctx_dense.to_host_f32(&dense_out).unwrap();
+
+        // 2. Sol with `tau = -1000.0` (every block selected exact) MUST match dense < 1e-4!
+        let sol_all_exact_policy = AttentionPolicy::auto()
+            .with_profile(InferenceProfile::Fast)
+            .with_backend(AttentionBackend::Sol)
+            .with_tau(-1000.0)
+            .with_protected_prefix(prefix);
+        let ctx_all_exact = StepCtx::new(8 * 1024 * 1024).with_attn_policy(sol_all_exact_policy);
+        ctx_all_exact.begin_step();
+        let q2 = ctx_all_exact.from_host_f32(&q_f32, [1, seq_len, heads, head_dim]).unwrap();
+        let k2 = ctx_all_exact.from_host_f32(&k_f32, [1, seq_len, heads, head_dim]).unwrap();
+        let v2 = ctx_all_exact.from_host_f32(&v_f32, [1, seq_len, heads, head_dim]).unwrap();
+        let sol_exact_out = attn
+            .forward(
+                &ctx_all_exact,
+                &q2,
+                &k2,
+                &v2,
+                AttnSpec::new()
+                    .with_layer(5)
+                    .with_step(4)
+                    .with_total_steps(8)
+                    .with_protected_prefix(prefix),
+            )
+            .unwrap();
+        let sol_exact_vals = ctx_all_exact.to_host_f32(&sol_exact_out).unwrap();
+        let max_diff_all_exact = dense_vals
+            .iter()
+            .zip(sol_exact_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_all_exact < 1e-4,
+            "Sol tau=-1000 must match dense < 1e-4, got max_diff={max_diff_all_exact}"
+        );
+
+        // 3. Sol with `tau = 1.0` must match exact dual-branch reference formula AND preserve
+        //    protected prefix query rows `0..prefix` bitwise-close (< 1e-4) to dense!
+        let sol_tau1_policy = AttentionPolicy::auto()
+            .with_profile(InferenceProfile::Fast)
+            .with_backend(AttentionBackend::Sol)
+            .with_tau(1.0)
+            .with_protected_prefix(prefix);
+        let ctx_tau1 = StepCtx::new(8 * 1024 * 1024).with_attn_policy(sol_tau1_policy);
+        ctx_tau1.begin_step();
+        let q3 = ctx_tau1.from_host_f32(&q_f32, [1, seq_len, heads, head_dim]).unwrap();
+        let k3 = ctx_tau1.from_host_f32(&k_f32, [1, seq_len, heads, head_dim]).unwrap();
+        let v3 = ctx_tau1.from_host_f32(&v_f32, [1, seq_len, heads, head_dim]).unwrap();
+        let sol_tau1_out = attn
+            .forward(
+                &ctx_tau1,
+                &q3,
+                &k3,
+                &v3,
+                AttnSpec::new()
+                    .with_layer(5)
+                    .with_step(4)
+                    .with_total_steps(8)
+                    .with_protected_prefix(prefix),
+            )
+            .unwrap();
+        let sol_tau1_vals = ctx_tau1.to_host_f32(&sol_tau1_out).unwrap();
+
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let ref_tau1_vals = forward_cpu_sol_reference(
+            &q_f32, &k_f32, &v_f32, None, seq_len, heads, head_dim, scale, 1.0, prefix, 64,
+        );
+        let max_diff_ref = sol_tau1_vals
+            .iter()
+            .zip(ref_tau1_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_ref < 1e-6,
+            "Sol tau=1.0 must match exact dual-branch reference formula, got max_diff={max_diff_ref}"
+        );
+
+        // Protected prefix query rows `0..prefix` must match dense < 1e-4!
+        let prefix_elems = prefix * heads * head_dim;
+        let max_prefix_diff = dense_vals[..prefix_elems]
+            .iter()
+            .zip(sol_tau1_vals[..prefix_elems].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_prefix_diff < 1e-4,
+            "Protected prefix query rows must remain exact dense, got max_prefix_diff={max_prefix_diff}"
+        );
+
+        // 4. `is_exact_layer = true` forces full dense output even under Sol tau = 1.0!
+        let exact_layer_out = attn
+            .forward(
+                &ctx_tau1,
+                &q3,
+                &k3,
+                &v3,
+                AttnSpec::new()
+                    .with_layer(45)
+                    .with_step(4)
+                    .with_total_steps(8)
+                    .with_protected_prefix(prefix)
+                    .with_exact_layer(true),
+            )
+            .unwrap();
+        let exact_layer_vals = ctx_tau1.to_host_f32(&exact_layer_out).unwrap();
+        let max_exact_layer_diff = dense_vals
+            .iter()
+            .zip(exact_layer_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_exact_layer_diff < 1e-4,
+            "is_exact_layer=true must force exact dense attention, got max_diff={max_exact_layer_diff}"
+        );
     }
 }

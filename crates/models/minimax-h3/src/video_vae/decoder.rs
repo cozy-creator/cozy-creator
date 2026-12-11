@@ -12,6 +12,8 @@
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
+use strassen::adapter::{InferenceProfile, QuantPolicy};
+use strassen::kernels::{QuantLane, SmArch};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn::{
     AdalnTable, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, LayerNorm,
@@ -33,6 +35,70 @@ use crate::{MinimaxH3Error, Result};
 /// Fixed rotary temporal coordinate used by `p-h3-image` (`PH3ImageViTDecoder`):
 /// `2.0 * (0.5 / 7.0) - 1.0 = -6.0 / 7.0`.
 pub const PH3_IMAGE_FRAME_POSITION: f64 = 2.0 * (0.5 / 7.0) - 1.0;
+
+/// Minimum tile token count required to engage consumer INT8 H3 Video VAE (`h3a-096`).
+///
+/// Video3d tiles carry `1,797` tokens (`7 × 16 × 16 + 5 >= 1024`), where `int8.convrot` on the
+/// 216 block linears delivers `1.91×` speedup on RTX 4090 at `56.9–59.8 dB` PSNR. Image2d and
+/// PH3Image3d tiles carry only `261` tokens (`1 × 16 × 16 + 5 < 1024`) and MUST stay 16-bit.
+pub const H3_VAE_INT8_MIN_TILE_TOKENS: usize = 1024;
+
+/// Whether `arch` is a consumer/prosumer GPU architecture eligible for opt-in INT8 H3 Video VAE
+/// (`sm_80`, `sm_86`, `sm_89`, `sm_120`, `sm_121`). Datacenter GPUs (`sm_90`, `sm_100`, `sm_103`)
+/// ALWAYS stay 16-bit.
+#[inline]
+pub const fn is_consumer_int8_vae_arch(arch: SmArch) -> bool {
+    matches!(
+        arch,
+        SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 | SmArch::Sm121
+    )
+}
+
+/// Resolve the [`QuantPolicy`] for H3 ViT decoder transformer blocks (`h3a-096` gating):
+/// - `Video3d` tiles with `seq_len >= H3_VAE_INT8_MIN_TILE_TOKENS` (`1024`) on consumer GPUs
+///   (`is_consumer_int8_vae_arch(arch)`) when `profile` is `Fast | Aggressive` -> [`QuantPolicy::auto()`]
+///   (`int8.convrot` on the 216 block linears).
+/// - Every other combination (default `Quality`, `Exact`, `Image2d`, `PH3Image3d`, `< 1024`-token
+///   tiles, and datacenter `Sm90`/`Sm100`/`Sm103`) -> [`QuantPolicy::force_bf16()`] (100% lossless 16-bit).
+#[inline]
+pub fn resolve_h3_vae_quant_policy(
+    mode: H3DecoderMode,
+    seq_len: usize,
+    profile: InferenceProfile,
+    arch: SmArch,
+) -> QuantPolicy {
+    if mode == H3DecoderMode::Video3d
+        && seq_len >= H3_VAE_INT8_MIN_TILE_TOKENS
+        && is_consumer_int8_vae_arch(arch)
+        && profile.allows_consumer_int8_vae()
+    {
+        QuantPolicy::auto()
+    } else {
+        QuantPolicy::force_bf16()
+    }
+}
+
+/// Resolve the per-chunk runtime [`QuantPolicy`] for an already-loaded [`H3ViTDecoder`].
+///
+/// When `weights_are_int8` is `true` (the 216 `Video3d` block linears were loaded into VRAM as
+/// `QuantLane::Int8ConvRot` / `DType::I8` with no BF16 copy), every chunk of that video —
+/// including short temporal tail chunks (`T <= 3` -> `seq_len < 1024`) — MUST keep
+/// [`QuantPolicy::auto()`] so `Linear::forward_cuda_into` never tries to pass `DType::I8` weights
+/// into `linear_bf16` and fail at runtime.
+#[inline]
+pub fn resolve_h3_vae_block_quant_policy(
+    mode: H3DecoderMode,
+    seq_len: usize,
+    profile: InferenceProfile,
+    arch: SmArch,
+    weights_are_int8: bool,
+) -> QuantPolicy {
+    if weights_are_int8 {
+        QuantPolicy::auto()
+    } else {
+        resolve_h3_vae_quant_policy(mode, seq_len, profile, arch)
+    }
+}
 
 /// Operating mode of the 4-for-1 parameterized [`H3ViTDecoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -492,17 +558,29 @@ impl H3ViTDecoderBlock {
         let eps = cfg.norm_eps;
 
         let norm1 = loader.rms_norm_dtype("norm1", dim, eps, DType::F32)?;
+        // Enforce the h3a-096 consumer INT8 VAE gate at load time too: `Image2d`, `PH3Image3d`,
+        // and datacenter arches (`Sm90`/`Sm100`/`Sm103`) ALWAYS load 16-bit lossless weights even
+        // if a caller supplies a permissive `WeightLoader`.
+        let allow_int8_blocks = cfg.mode == H3DecoderMode::Video3d
+            && is_consumer_int8_vae_arch(loader.target_arch());
+        let load_linear = |l: &WeightLoader, name: &str, in_f: usize, out_f: usize| {
+            if allow_int8_blocks {
+                l.linear_bias(name, in_f, out_f)
+            } else {
+                l.linear_bias_no_quant(name, in_f, out_f)
+            }
+        };
         let attn_l = loader.pp("attn");
-        let to_q = attn_l.linear_bias("to_q", dim, dim)?;
-        let to_k = attn_l.linear_bias("to_k", dim, dim)?;
-        let to_v = attn_l.linear_bias("to_v", dim, dim)?;
-        let to_out = attn_l.pp("to_out").linear_bias("0", dim, dim)?;
+        let to_q = load_linear(&attn_l, "to_q", dim, dim)?;
+        let to_k = load_linear(&attn_l, "to_k", dim, dim)?;
+        let to_v = load_linear(&attn_l, "to_v", dim, dim)?;
+        let to_out = load_linear(&attn_l.pp("to_out"), "0", dim, dim)?;
         let scale1 = loader.layer_scale_dtype("scale1", dim, DType::F32)?;
 
         let norm2 = loader.rms_norm_dtype("norm2", dim, eps, DType::F32)?;
         let ff_l = loader.pp("ff.net");
-        let ff_proj = ff_l.pp("0").linear_bias("proj", dim, 2 * ffn_dim)?;
-        let ff_down = ff_l.linear_bias("2", ffn_dim, dim)?;
+        let ff_proj = load_linear(&ff_l.pp("0"), "proj", dim, 2 * ffn_dim)?;
+        let ff_down = load_linear(&ff_l, "2", ffn_dim, dim)?;
         let scale2 = loader.layer_scale_dtype("scale2", dim, DType::F32)?;
 
         Ok(Self {
@@ -602,6 +680,14 @@ impl H3ViTDecoder {
     #[inline]
     pub fn weight_dtype(&self) -> DType {
         self.pinned.proj_in.weight.dtype
+    }
+
+    /// Whether the loaded transformer block weights reside in `QuantLane::Int8ConvRot` (`DType::I8`).
+    #[inline]
+    pub fn has_int8_block_weights(&self) -> bool {
+        self.blocks.get(0).is_some_and(|b| {
+            b.to_q.weight.lane == QuantLane::Int8ConvRot || b.to_q.weight.dtype == DType::I8
+        })
     }
 
     /// Declare and load all `post_quant_conv` + `decoder.*` weights on `loader`.
@@ -880,7 +966,15 @@ impl H3ViTDecoder {
         } else {
             self.config.tile_batch_size
         };
-        self.blocks.for_each(ctx, None, |c, layer_idx, block| {
+        let block_quant_policy = resolve_h3_vae_block_quant_policy(
+            self.config.mode,
+            seq_len,
+            ctx.attn_policy().profile,
+            ctx.engine().arch(),
+            self.has_int8_block_weights(),
+        );
+        let prev_quant_policy = ctx.replace_quant_policy(block_quant_policy);
+        let blocks_res = self.blocks.for_each(ctx, None, |c, layer_idx, block| {
             let mut start = 0usize;
             while start < tiles {
                 let len = (tiles - start).min(tile_batch_size);
@@ -895,7 +989,9 @@ impl H3ViTDecoder {
                 start += len;
             }
             Ok(())
-        })?;
+        });
+        ctx.replace_quant_policy(prev_quant_policy);
+        blocks_res?;
 
         // 4. `norm_out` -> `proj_out` -> drop trailing `num_suffix` tokens -> unpatchify.
         let patch_tokens = self.pinned.with_pinned(ctx, |p| {

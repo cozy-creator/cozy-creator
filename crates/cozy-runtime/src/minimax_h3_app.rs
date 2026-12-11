@@ -81,7 +81,7 @@ use steppe_h3_video::{
 use steppe_h3_video::{
     SteppeH3VideoConfig, SteppeH3VideoTransformer, looks_like_steppe_h3_video_component,
 };
-use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
+use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 #[cfg(feature = "cuda")]
@@ -215,6 +215,10 @@ pub struct MinimaxH3Request {
     /// Optional Steppe-H3-Video latent 2× spatial / 2× temporal upscaling applied directly to
     /// normalized `[1, 24, T, H, W]` video latents right before `H3ViTDecoder`.
     pub steppe_upscale: Option<SteppeUpscaleOptions>,
+    /// Opt-in quality-to-speed inference profile (`exact | quality [default] | fast | aggressive`).
+    pub profile: InferenceProfile,
+    /// Optional explicit attention backend override (validated against GPU arch; retired keys fail loudly).
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl MinimaxH3Request {
@@ -511,6 +515,8 @@ impl MinimaxH3Request {
             .transpose()?
             .flatten();
 
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+
         Ok(Self {
             prompt,
             effective_prompt,
@@ -536,7 +542,23 @@ impl MinimaxH3Request {
             successor_carry_audio,
             precomputed_hidden_states,
             steppe_upscale,
+            profile,
+            attention_backend,
         })
+    }
+
+    /// Resolve the effective MiniMax-H3 [`AttentionPolicy`] for `arch` from `profile` + optional
+    /// explicit `attention_backend` override (defaulting strictly to lossless `Quality`).
+    pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
+        let base = if self.turbo {
+            AttentionPolicy::for_h3_turbo(self.profile, arch)
+        } else {
+            AttentionPolicy::for_h3_regular(self.profile, arch)
+        };
+        match self.attention_backend {
+            Some(backend) => base.with_validated_backend(backend, arch),
+            None => Ok(base),
+        }
     }
 
     /// Which Qwen3-VL prompt presentation mode this request uses.
@@ -573,6 +595,10 @@ impl MinimaxH3Request {
         f.insert("steps".into(), json!(self.steps));
         f.insert("seed".into(), json!(self.seed));
         f.insert("turbo".into(), json!(self.turbo));
+        f.insert("profile".into(), json!(self.profile.as_str()));
+        if let Some(backend) = self.attention_backend {
+            f.insert("attention_backend".into(), json!(backend.as_str()));
+        }
         f.insert("qwen3vl_mode".into(), json!(self.qwen3vl_mode().as_str()));
         f.insert("trunk".into(), json!(self.target_trunk().component_name()));
         f.insert("num_references".into(), json!(self.references.len()));
@@ -1886,13 +1912,14 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     }
     let mut cb = IpcStepCallbacks::new(request_id, Arc::clone(&cancel_flag), writer);
     let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
+    let attn_policy = req.resolve_attention_policy(engine.arch())?;
     let denoise_res = pipeline.denoise_ref2va(
         &mut plan,
         clips_opt,
         &schedule,
         &hs.hidden_states_bf16,
         QuantPolicy::auto(),
-        AttentionPolicy::auto(),
+        attn_policy,
         &mut cb,
     );
     // Clear per-request adapters cleanly so they never leak to a subsequent request on the same pipeline.
@@ -2040,7 +2067,8 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         .map_err(|e| Error::Config(format!("Mp4StreamWriter::start failed: {e}")))?;
 
     if let Some(ref mut vdec) = video_decoder {
-        let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?;
+        let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?
+            .with_attn_policy(AttentionPolicy::auto().with_profile(req.profile));
         let z_tensor = if engine.is_cuda() {
             dec_ctx.from_host_f32_as_bf16(
                 decode_video_ref,
@@ -2377,7 +2405,15 @@ pub(crate) fn build_minimax_h3_warm_key(
     .with_companion("video_vae_comp", video_vae_comp_name)
     .with_companion("audio_vae", audio_vae_sha256)
     .with_flag("trunk_name", trunk_name)
-    .with_flag("effective_trunk", format!("{effective_trunk:?}"));
+    .with_flag("effective_trunk", format!("{effective_trunk:?}"))
+    .with_flag(
+        "vae_int8",
+        if _req.profile.allows_consumer_int8_vae() {
+            "1"
+        } else {
+            "0"
+        },
+    );
 
     if let Some((rank, world_size)) = dist_tag {
         key = key.with_flag("dist", format!("{rank}/{world_size}"));
@@ -2434,6 +2470,7 @@ pub(crate) struct WarmMinimaxH3Runner {
     audio_ctx: StepCtx,
     audio_vae: H3AudioVae,
     active_turbo: bool,
+    active_vae_quant_policy: QuantPolicy,
     active_adapters: Vec<WarmAdapterKey>,
     adapters: CachedH3Adapters,
 }
@@ -2644,6 +2681,24 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
                     "MiniMax-H3 hot-swapped runtime adapters/PDD-8 on warm base runner (0 base weight reload)"
                 );
             }
+            let desired_vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
+                minimax_h3::video_vae::H3DecoderMode::Video3d,
+                minimax_h3::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
+                req.profile,
+                runner.engine.arch(),
+            );
+            if runner.active_vae_quant_policy != desired_vae_quant_policy {
+                let v_dec_loader = WeightLoader::from_checkpoint_live(
+                    Arc::clone(&runner.engine),
+                    Arc::clone(vae_ck),
+                    vae_comp_name,
+                    desired_vae_quant_policy.clone(),
+                )?;
+                runner.video_decoder =
+                    H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
+                        .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
+                runner.active_vae_quant_policy = desired_vae_quant_policy;
+            }
             *runner
         }
         _ => {
@@ -2677,11 +2732,17 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
                 pipeline = pipeline.with_dist(Arc::clone(pg));
             }
 
+            let vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
+                minimax_h3::video_vae::H3DecoderMode::Video3d,
+                minimax_h3::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
+                req.profile,
+                engine.arch(),
+            );
             let v_dec_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
                 Arc::clone(vae_ck),
                 vae_comp_name,
-                QuantPolicy::force_bf16(),
+                vae_quant_policy.clone(),
             )?;
             let video_decoder = H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
                 .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
@@ -2698,6 +2759,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
                 audio_ctx,
                 audio_vae,
                 active_turbo: req.turbo,
+                active_vae_quant_policy: vae_quant_policy,
                 active_adapters: requested_adapters.clone(),
                 adapters: CachedH3Adapters::from_built(pre_adapters),
             }
@@ -3877,6 +3939,10 @@ pub struct MinimaxH3UpscaleRequest {
     pub warnings: Vec<String>,
     pub precomputed_hidden_states: Option<PathBuf>,
     pub regenerate_lora_path: Option<PathBuf>,
+    /// Opt-in quality-to-speed inference profile (`exact | quality [default] | fast | aggressive`).
+    pub profile: InferenceProfile,
+    /// Optional explicit attention backend override (validated against GPU arch; retired keys fail loudly).
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl MinimaxH3UpscaleRequest {
@@ -4013,6 +4079,8 @@ impl MinimaxH3UpscaleRequest {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+
         Ok(Self {
             video,
             latents,
@@ -4024,7 +4092,19 @@ impl MinimaxH3UpscaleRequest {
             warnings,
             precomputed_hidden_states,
             regenerate_lora_path,
+            profile,
+            attention_backend,
         })
+    }
+
+    /// Resolve the Regenerate-2K [`AttentionPolicy`] for `arch` (`1+rest` under `Fast`,
+    /// `0+all tau=1.75` under `Aggressive`, 100% lossless under default `Quality`/`Exact`).
+    pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
+        let base = AttentionPolicy::for_h3_regenerate(self.profile, arch);
+        match self.attention_backend {
+            Some(backend) => base.with_validated_backend(backend, arch),
+            None => Ok(base),
+        }
     }
 
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
@@ -4823,13 +4903,14 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
             .build_timestep_plan(&schedule)
             .map_err(|e| Error::Config(format!("build_timestep_plan failed: {e}")))?;
 
+        let attn_policy = req.resolve_attention_policy(engine.arch())?;
         let out = pipeline.denoise_ref2va(
             &mut packed_plan,
             None,
             &schedule,
             &hs.hidden_states_bf16,
             QuantPolicy::auto(),
-            AttentionPolicy::auto(),
+            attn_policy,
             &mut cbs,
         )?;
         if let Some(io_err) = cbs.take_io_error() {
@@ -4872,13 +4953,14 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
                     .map_err(|e| Error::Config(format!("window build_timestep_plan: {e}")))?;
 
                 let mut noop = strassen::model::NoopCallbacks::new();
+                let attn_policy = req.resolve_attention_policy(engine.arch())?;
                 let out = pipeline.denoise_ref2va(
                     &mut packed_plan,
                     None,
                     &step_sched,
                     &hs.hidden_states_bf16,
                     QuantPolicy::auto(),
-                    AttentionPolicy::auto(),
+                    attn_policy,
                     &mut noop,
                 )?;
                 let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
@@ -4942,7 +5024,8 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         {
             drop(cache.take());
         }
-        let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?;
+        let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?
+            .with_attn_policy(AttentionPolicy::auto().with_profile(req.profile));
         let z_tensor = if engine.is_cuda() {
             dec_ctx.from_host_f32_as_bf16(
                 &refined_ncthw,
@@ -5350,11 +5433,17 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         minimax_h3::video_vae::decoder::H3DecoderMode::Video3d,
     )
     .map_err(|e| Error::Config(format!("upscale H3ViTDecoder config failed: {e}")))?;
+    let vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
+        minimax_h3::video_vae::H3DecoderMode::Video3d,
+        minimax_h3::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
+        req.profile,
+        engine.arch(),
+    );
     let vae_dec_loader = WeightLoader::from_checkpoint_live(
         Arc::clone(&engine),
         Arc::clone(vae_ck),
         vae_comp_name,
-        QuantPolicy::force_bf16(),
+        vae_quant_policy,
     )?;
     let mut video_decoder = H3ViTDecoder::load(vae_dec_cfg, &vae_dec_loader)
         .map_err(|e| Error::Config(format!("upscale H3ViTDecoder init failed: {e}")))?;
@@ -6861,6 +6950,8 @@ mod tests {
             warnings: Vec::new(),
             precomputed_hidden_states: None,
             regenerate_lora_path: None,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         };
 
         let mut progress_buf = Vec::new();
@@ -7318,5 +7409,105 @@ mod tests {
         assert_eq!(probed.width, 128);
         assert_eq!(probed.height, 128);
         assert!(probed.has_audio, "Steppe temporal 2x mux must preserve the stereo audio track");
+    }
+
+    #[test]
+    fn opt_in_profile_and_attention_backend_request_parsing_and_loud_refusals() {
+        let inputs = BTreeMap::new();
+
+        // 1. Default MiniMax-H3 request stays strictly lossless `InferenceProfile::Quality`.
+        let default_req =
+            MinimaxH3Request::from_payload(&json!({"prompt": "cinematic neon"}), "generate", &inputs)
+                .unwrap();
+        assert_eq!(default_req.profile, InferenceProfile::Quality);
+        assert_eq!(default_req.attention_backend, None);
+        let default_pol = default_req.resolve_attention_policy(SmArch::Sm89).unwrap();
+        assert_eq!(default_pol.backend, AttentionBackend::Auto);
+
+        // 2. Opt-in `profile: "fast"` on turbo resolves Sol 4+4 on SM89 and SolFp8 on SM103.
+        let fast_turbo = MinimaxH3Request::from_payload(
+            &json!({"prompt": "neon", "turbo": true, "profile": "fast"}),
+            "generate_turbo",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(fast_turbo.profile, InferenceProfile::Fast);
+        let pol_4090 = fast_turbo.resolve_attention_policy(SmArch::Sm89).unwrap();
+        assert_eq!(pol_4090.backend, AttentionBackend::SolInt8);
+        assert_eq!(pol_4090.dense_first_steps, 4);
+        let pol_b300 = fast_turbo.resolve_attention_policy(SmArch::Sm103).unwrap();
+        assert_eq!(pol_b300.backend, AttentionBackend::SolFp8);
+
+        // 3. Explicit `int8-dense` on Sm103 (B300) is refused loudly at policy resolution.
+        let int8_pin = MinimaxH3Request::from_payload(
+            &json!({"prompt": "neon", "attention_backend": "int8-dense"}),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert!(int8_pin.resolve_attention_policy(SmArch::Sm103).is_err());
+        assert!(int8_pin.resolve_attention_policy(SmArch::Sm89).is_ok());
+
+        // 4. Retired backend names and unknown profiles fail loudly at `from_payload`.
+        for retired in [
+            "flash-attn3-fp8",
+            "sageattention-fp16pv",
+            "flashinfer-bf16-fp8",
+        ] {
+            let err = MinimaxH3Request::from_payload(
+                &json!({"prompt": "neon", "attention_backend": retired}),
+                "generate",
+                &inputs,
+            )
+            .expect_err("retired attention_backend must be refused loudly");
+            assert!(err.contains("retired"), "expected retired error for {retired}: {err}");
+        }
+        assert!(
+            MinimaxH3Request::from_payload(
+                &json!({"prompt": "neon", "profile": "ultra"}),
+                "generate",
+                &inputs,
+            )
+            .is_err()
+        );
+
+        // 5. Image apps (`flux3_klein`, `qwen_image_2`, `moss_image`) default to Quality,
+        //    accept opt-in `fast`/`aggressive`, and refuse retired backends loudly.
+        let fk_def = crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
+            &json!({}),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(fk_def.profile, InferenceProfile::Quality);
+        assert!(
+            crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
+                &json!({"attention_backend": "flash-attn3-fp8"}),
+                "generate",
+                &inputs,
+            )
+            .is_err()
+        );
+        let qi_fast = crate::qwen_image_2_app::QwenImage2RequestExtras::from_payload(
+            &json!({"profile": "fast"}),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(qi_fast.profile, InferenceProfile::Fast);
+        let moss_agg = crate::moss_image_app::MossImageRequestExtras::from_payload(
+            &json!({"profile": "aggressive"}),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(moss_agg.profile, InferenceProfile::Aggressive);
+        let img_pol = crate::resolve_image_attention_policy(
+            moss_agg.profile,
+            moss_agg.attention_backend,
+            SmArch::Sm89,
+        )
+        .unwrap();
+        assert_eq!(img_pol.backend, AttentionBackend::Attn4);
+        assert_eq!(img_pol.outlier_layers, vec![0]);
     }
 }

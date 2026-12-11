@@ -19,8 +19,10 @@ pub mod tiling;
 use strassen::v1::weights::{WeightLoader, WeightManifest};
 
 pub use decoder::{
-    H3DecoderMode, H3ViTDecoder, H3ViTDecoderBlock, H3ViTDecoderConfig, H3ViTDecoderPinned,
-    PH3_IMAGE_FRAME_POSITION, PostQuantConv, Rgb8FrameChunk,
+    H3_VAE_INT8_MIN_TILE_TOKENS, H3DecoderMode, H3ViTDecoder, H3ViTDecoderBlock,
+    H3ViTDecoderConfig, H3ViTDecoderPinned, PH3_IMAGE_FRAME_POSITION, PostQuantConv,
+    Rgb8FrameChunk, is_consumer_int8_vae_arch, resolve_h3_vae_block_quant_policy,
+    resolve_h3_vae_quant_policy,
 };
 pub use encoder::{
     H3CausalConv3d, H3DownBlock3d, H3Downsample3d, H3ResnetBlock3d, H3VaeEncoder,
@@ -1035,5 +1037,151 @@ mod tests {
         assert_eq!(cfg_1024.num_layers, 12);
         assert_eq!(cfg_1024.num_register_tokens, 2);
         assert_eq!(cfg_1024.ffn_mult, 2);
+    }
+
+    #[test]
+    fn consumer_int8_h3_video_vae_gating_respects_tokens_mode_arch_and_profile() {
+        use strassen::adapter::{InferenceProfile, QuantPolicy, QuantPreference};
+        use strassen::kernels::SmArch;
+
+        assert_eq!(H3_VAE_INT8_MIN_TILE_TOKENS, 1024);
+
+        // Consumer/prosumer arches: Sm80, Sm86, Sm89, Sm120, Sm121.
+        for arch in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ] {
+            assert!(is_consumer_int8_vae_arch(arch));
+            // 1,797-token Video3d tile under Fast/Aggressive engages QuantPolicy::auto() (int8.convrot).
+            assert_eq!(
+                resolve_h3_vae_quant_policy(
+                    H3DecoderMode::Video3d,
+                    1797,
+                    InferenceProfile::Fast,
+                    arch
+                )
+                .preference,
+                QuantPreference::Auto
+            );
+            assert_eq!(
+                resolve_h3_vae_quant_policy(
+                    H3DecoderMode::Video3d,
+                    1797,
+                    InferenceProfile::Aggressive,
+                    arch
+                )
+                .preference,
+                QuantPreference::Auto
+            );
+            // Default Quality & Exact MUST stay 16-bit lossless even on 1,797-token Video3d tiles!
+            assert_eq!(
+                resolve_h3_vae_quant_policy(
+                    H3DecoderMode::Video3d,
+                    1797,
+                    InferenceProfile::Quality,
+                    arch
+                ),
+                QuantPolicy::force_bf16()
+            );
+            assert_eq!(
+                resolve_h3_vae_quant_policy(
+                    H3DecoderMode::Video3d,
+                    1797,
+                    InferenceProfile::Exact,
+                    arch
+                ),
+                QuantPolicy::force_bf16()
+            );
+            // 261-token Image2d / PH3Image3d tiles ALWAYS stay 16-bit even under Fast/Aggressive!
+            assert_eq!(
+                resolve_h3_vae_quant_policy(
+                    H3DecoderMode::Image2d,
+                    261,
+                    InferenceProfile::Fast,
+                    arch
+                ),
+                QuantPolicy::force_bf16()
+            );
+            assert_eq!(
+                resolve_h3_vae_quant_policy(
+                    H3DecoderMode::PH3Image3d,
+                    261,
+                    InferenceProfile::Aggressive,
+                    arch
+                ),
+                QuantPolicy::force_bf16()
+            );
+            // Small Video3d tiles (< 1024 tokens) stay 16-bit when weights are BF16...
+            assert_eq!(
+                resolve_h3_vae_quant_policy(
+                    H3DecoderMode::Video3d,
+                    1023,
+                    InferenceProfile::Fast,
+                    arch
+                ),
+                QuantPolicy::force_bf16()
+            );
+            assert_eq!(
+                resolve_h3_vae_block_quant_policy(
+                    H3DecoderMode::Video3d,
+                    517,
+                    InferenceProfile::Fast,
+                    arch,
+                    false
+                ),
+                QuantPolicy::force_bf16()
+            );
+            // ...but when a Video3d decoder was loaded as `Int8ConvRot` (`DType::I8`, no BF16
+            // copy), short temporal tail chunks (`T <= 3` -> `seq_len = 517 < 1024`) MUST keep
+            // `QuantPolicy::auto()` so `Linear` never routes `DType::I8` weights into `linear_bf16`!
+            assert_eq!(
+                resolve_h3_vae_block_quant_policy(
+                    H3DecoderMode::Video3d,
+                    517,
+                    InferenceProfile::Fast,
+                    arch,
+                    true
+                )
+                .preference,
+                QuantPreference::Auto
+            );
+            assert_eq!(
+                resolve_h3_vae_block_quant_policy(
+                    H3DecoderMode::Video3d,
+                    261,
+                    InferenceProfile::Aggressive,
+                    arch,
+                    true
+                )
+                .preference,
+                QuantPreference::Auto
+            );
+        }
+
+        // Datacenter arches (Sm90, Sm100, Sm103) ALWAYS stay 16-bit even for 1,797-token Video3d!
+        for arch in [SmArch::Sm90, SmArch::Sm100, SmArch::Sm103] {
+            assert!(!is_consumer_int8_vae_arch(arch));
+            assert_eq!(
+                resolve_h3_vae_quant_policy(
+                    H3DecoderMode::Video3d,
+                    1797,
+                    InferenceProfile::Fast,
+                    arch
+                ),
+                QuantPolicy::force_bf16()
+            );
+            assert_eq!(
+                resolve_h3_vae_quant_policy(
+                    H3DecoderMode::Video3d,
+                    1797,
+                    InferenceProfile::Aggressive,
+                    arch
+                ),
+                QuantPolicy::force_bf16()
+            );
+        }
     }
 }

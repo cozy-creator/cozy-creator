@@ -41,3 +41,65 @@ pub mod server;
 pub mod upscale_dat2_app;
 pub mod warm_cache;
 pub mod wasm_host;
+
+/// Parse optional `"profile"` (`exact | quality [default] | fast | aggressive`) and
+/// `"attention_backend"` (or alias `"attention_kernel"`) from a JSON request payload.
+///
+/// Defaults strictly to lossless [`strassen::adapter::InferenceProfile::Quality`] with no
+/// explicit backend override. Fails loudly on retired backend names (`flash-attn3-fp8`,
+/// `sageattention-fp16pv`, `flashinfer-bf16-fp8`) and unknown profile/backend strings.
+pub fn parse_inference_profile_and_attention(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<
+    (
+        strassen::adapter::InferenceProfile,
+        Option<strassen::adapter::AttentionBackend>,
+    ),
+    String,
+> {
+    let profile = match obj.get("profile").filter(|v| !v.is_null()) {
+        None => strassen::adapter::InferenceProfile::Quality,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => {
+            strassen::adapter::InferenceProfile::Quality
+        }
+        Some(serde_json::Value::String(s)) => {
+            strassen::adapter::InferenceProfile::parse(s).map_err(|e| e.to_string())?
+        }
+        Some(_) => {
+            return Err(
+                "`profile` must be a string (exact | quality | fast | aggressive)".to_owned(),
+            );
+        }
+    };
+
+    let attention_backend = match obj
+        .get("attention_backend")
+        .or_else(|| obj.get("attention_kernel"))
+        .filter(|v| !v.is_null())
+    {
+        None => None,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => None,
+        Some(serde_json::Value::String(s)) => {
+            Some(strassen::adapter::AttentionBackend::parse(s).map_err(|e| e.to_string())?)
+        }
+        Some(_) => {
+            return Err("`attention_backend` must be a string".to_owned());
+        }
+    };
+
+    Ok((profile, attention_backend))
+}
+
+/// Resolve an image-model [`strassen::adapter::AttentionPolicy`] (with block-0 16-bit guard)
+/// from `(profile, explicit_backend, arch)`, validating arch compatibility loudly.
+pub fn resolve_image_attention_policy(
+    profile: strassen::adapter::InferenceProfile,
+    explicit_backend: Option<strassen::adapter::AttentionBackend>,
+    arch: strassen::kernels::SmArch,
+) -> strassen::Result<strassen::adapter::AttentionPolicy> {
+    let policy = strassen::adapter::AttentionPolicy::for_image_model(profile, arch);
+    match explicit_backend {
+        Some(backend) => policy.with_validated_backend(backend, arch),
+        None => Ok(policy),
+    }
+}

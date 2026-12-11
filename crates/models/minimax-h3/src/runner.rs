@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
+use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy, has_outlier_key_gain};
 use strassen::ctx::StepCtx;
 use strassen::dist::UlyssesPlan;
 use strassen::engine::{Engine, ProcessGroup};
@@ -269,7 +269,9 @@ impl MinimaxH3RefinerBlock {
                     &q,
                     &k,
                     &v,
-                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                    AttnSpec::new()
+                        .with_ulysses(UlyssesMode::Disabled)
+                        .with_exact_layer(true),
                 )?
                 .view([s_len, self.inner_dim])?;
             let o = self.to_out.forward(s, &ao)?;
@@ -316,6 +318,10 @@ pub struct H3AttnPhase {
     pub to_v: Linear,
     pub to_out: Linear,
     pub attn: Attention,
+    /// Automatically detected at load time via `has_outlier_key_gain(&norm_k.weight)`
+    /// (`KEY_GAIN_CREST = 3.0`, catching H3 blocks `45, 48, 49` automatically so they always
+    /// stay on exact dense attention).
+    pub has_outlier_keys: bool,
 }
 
 /// Sub-phase 3 of a main MiniMax-H3 block (`ffn`).
@@ -490,6 +496,7 @@ impl MinimaxH3Block {
         step_idx: usize,
         total_steps: usize,
         global_seq_len: usize,
+        protected_prefix: usize,
         packed_hidden: &mut Tensor,
         temb_silu: &Tensor,
         adaln_table_row: Option<&Tensor>,
@@ -565,6 +572,8 @@ impl MinimaxH3Block {
                     )
                 })?;
 
+                // Always-dense/exact paths: blocks 0, 1 + auto-detected outlier-key blocks (45/48/49).
+                let is_exact_layer = idx <= 1 || self.attn.has_outlier_keys;
                 // Transparent 1x-8x Ulysses SP on CUDA (via breakable CUDA graph `no_graph` when
                 // world_size > 1); on single-GPU or CPU simulated ranks run inline inside graph!
                 let attn_out = if let Some(ub) = ulysses_bufs {
@@ -587,6 +596,8 @@ impl MinimaxH3Block {
                                     .with_step(live_step)
                                     .with_total_steps(total_steps)
                                     .with_global_seq(global_seq_len)
+                                    .with_protected_prefix(protected_prefix)
+                                    .with_exact_layer(is_exact_layer)
                                     .with_ulysses(UlyssesMode::Auto),
                                 &mut dst,
                             )
@@ -606,6 +617,8 @@ impl MinimaxH3Block {
                                 .with_step(step_idx)
                                 .with_total_steps(total_steps)
                                 .with_global_seq(global_seq_len)
+                                .with_protected_prefix(protected_prefix)
+                                .with_exact_layer(is_exact_layer)
                                 .with_ulysses(UlyssesMode::Disabled),
                         )?
                         .view([s_r, self.inner_dim])?
@@ -789,15 +802,22 @@ impl MinimaxH3Weights {
                 })?;
                 let attn = b.sub_phase("attn", |p| {
                     let a = p.pp("attn");
+                    let norm_k = a.rms_norm("norm_k", hd, cfg.qk_norm_eps)?;
+                    let has_outlier_keys = norm_k
+                        .weight
+                        .as_ref()
+                        .and_then(|w| p.read_weight_f32(w))
+                        .is_some_and(|vals| has_outlier_key_gain(&vals));
                     Ok(H3AttnPhase {
                         norm1: p.rms_norm("norm1", h, cfg.norm_eps)?,
                         norm_q: a.rms_norm("norm_q", hd, cfg.qk_norm_eps)?,
-                        norm_k: a.rms_norm("norm_k", hd, cfg.qk_norm_eps)?,
+                        norm_k,
                         to_q: a.linear("to_q", h, inner)?,
                         to_k: a.linear("to_k", h, inner)?,
                         to_v: a.linear("to_v", h, inner)?,
                         to_out: a.linear("to_out.0", inner, h)?,
                         attn: Attention::new(heads, hd),
+                        has_outlier_keys,
                     })
                 })?;
                 let ffn = b.sub_phase("ffn", |p| {
@@ -1093,14 +1113,31 @@ impl MinimaxH3Pipeline {
         };
 
         let mut step_graph = StepGraph::new(self.use_graphs);
-        let gh = geometry_hash(&[geom.total_tokens, s_r, h, eff_chunk, world_size]);
         let num_steps = schedule.num_evaluations();
+        let protected_prefix =
+            geom.text_tokens + geom.condition_video_tokens + geom.audio_tokens;
         let mut per_step_ms = Vec::with_capacity(num_steps);
 
         for step_idx in 0..num_steps {
             ctx.check_cancelled()?;
             let step_t0 = Instant::now();
             ctx.begin_step();
+            let (sparse_regime, dense_step) = h3_step_attention_regime(
+                ctx.attn_policy(),
+                step_idx,
+                num_steps,
+                geom.total_tokens,
+                protected_prefix,
+            );
+            let gh = h3_denoise_step_geometry_hash(
+                geom.total_tokens,
+                s_r,
+                h,
+                eff_chunk,
+                world_size,
+                sparse_regime,
+                dense_step,
+            );
 
             let t_video = schedule.video.timesteps[step_idx];
             let t_audio = schedule.audio.timesteps[step_idx];
@@ -1205,6 +1242,7 @@ impl MinimaxH3Pipeline {
                         step_idx,
                         num_steps,
                         geom.total_tokens,
+                        protected_prefix,
                         &mut active_hidden,
                         &temb_silu,
                         adaln_row.as_ref(),
@@ -1610,16 +1648,28 @@ impl MinimaxH3Pipeline {
             );
             // Keep fixed 4-slot AdaLN/timestep tensor shapes across all steps (`temb_silu [4, te_dim]`
             // and `adaln_row [12, 6, h]`) so CUDA Graph geometry only varies if segment boundaries
-            // actually shift, enabling StepGraph replay cleanly across Steps 1..N!
+            // or the dense↔sparse attention regime actually shift, enabling StepGraph replay cleanly
+            // across steps within the same regime and fresh capture at the Sol dense↔sparse boundary!
             const FIXED_TIMESTEP_SLOTS: usize = 4;
+            let global_seq = plan.total_tokens();
+            let protected_prefix = plan.protected_prefix();
+            let (sparse_regime, dense_step) = h3_step_attention_regime(
+                ctx.attn_policy(),
+                step_idx,
+                num_steps,
+                global_seq,
+                protected_prefix,
+            );
             let gh = ref2va_step_geometry_hash(
-                plan.total_tokens(),
+                global_seq,
                 stage.s_len,
                 h,
                 stage.eff_chunk,
                 world_size,
                 FIXED_TIMESTEP_SLOTS,
                 &segments,
+                sparse_regime,
+                dense_step,
             );
 
             let mut temb_silu = temb_silu_backing.clone();
@@ -1730,7 +1780,6 @@ impl MinimaxH3Pipeline {
 
             // 3. Execute all 50 main DiT blocks via StreamedBlocks + StepGraph + StepCtx::chunked!
             let mut active_hidden = stage.packed_hidden.narrow(0, 0, stage.s_len)?;
-            let global_seq = plan.total_tokens();
             self.weights.blocks.for_each_with_geometry(
                 &mut ctx,
                 gh,
@@ -1746,6 +1795,7 @@ impl MinimaxH3Pipeline {
                         step_idx,
                         num_steps,
                         global_seq,
+                        protected_prefix,
                         &mut active_hidden,
                         &temb_silu,
                         adaln_row.as_ref(),
@@ -1985,6 +2035,50 @@ fn same_modality_coverage(a: &[PackedRun], b: &[PackedRun]) -> bool {
     flat_a == flat_b
 }
 
+/// Evaluate the per-step dense vs. sparse attention regime for `StepGraph` cache keying using a
+/// representative non-outlier main DiT block (`layer = 2`). Including both `sparse_regime` and
+/// `dense_step` in the geometry hash guarantees `StepGraph` invalidates and captures a fresh CUDA
+/// Graph at the Sol dense↔sparse boundary (e.g. Step 3 -> Step 4 under `4+4` Turbo) instead of
+/// replaying a dense Step-1 graph across sparse steps.
+fn h3_step_attention_regime(
+    policy: &AttentionPolicy,
+    step_idx: usize,
+    num_steps: usize,
+    global_seq: usize,
+    protected_prefix: usize,
+) -> (usize, usize) {
+    let sparse_regime = usize::from(policy.is_sparse_call(
+        2,
+        step_idx,
+        num_steps,
+        global_seq,
+        protected_prefix,
+        false,
+    ));
+    let dense_step = usize::from(policy.should_use_dense(2, step_idx, num_steps));
+    (sparse_regime, dense_step)
+}
+
+fn h3_denoise_step_geometry_hash(
+    total_tokens: usize,
+    s_r: usize,
+    h: usize,
+    eff_chunk: usize,
+    world_size: usize,
+    sparse_regime: usize,
+    dense_step: usize,
+) -> u64 {
+    geometry_hash(&[
+        total_tokens,
+        s_r,
+        h,
+        eff_chunk,
+        world_size,
+        sparse_regime,
+        dense_step,
+    ])
+}
+
 fn ref2va_step_geometry_hash(
     total_tokens: usize,
     s_len: usize,
@@ -1993,8 +2087,10 @@ fn ref2va_step_geometry_hash(
     world_size: usize,
     num_slots: usize,
     segments: &[PackedSegment],
+    sparse_regime: usize,
+    dense_step: usize,
 ) -> u64 {
-    let mut dims = Vec::with_capacity(7 + segments.len() * 4);
+    let mut dims = Vec::with_capacity(9 + segments.len() * 4);
     dims.extend_from_slice(&[
         total_tokens,
         s_len,
@@ -2003,6 +2099,8 @@ fn ref2va_step_geometry_hash(
         world_size,
         num_slots,
         segments.len(),
+        sparse_regime,
+        dense_step,
     ]);
     for seg in segments {
         dims.push(seg.start);
@@ -3380,8 +3478,8 @@ mod tests {
             PackedSegment { start: 22, len: 28, t_slot: 0, tag: H3_VIDEO_TAG },
         ];
         assert_eq!(segs_before.len(), segs_swapped.len());
-        let gh_before = ref2va_step_geometry_hash(50, 50, 16, 50, 1, 4, &segs_before);
-        let gh_swapped = ref2va_step_geometry_hash(50, 50, 16, 50, 1, 4, &segs_swapped);
+        let gh_before = ref2va_step_geometry_hash(50, 50, 16, 50, 1, 4, &segs_before, 0, 1);
+        let gh_swapped = ref2va_step_geometry_hash(50, 50, 16, 50, 1, 4, &segs_swapped, 0, 1);
         assert_ne!(
             gh_before, gh_swapped,
             "StepGraph geometry_hash must invalidate when segment t_slot ordering changes"
@@ -3711,6 +3809,109 @@ mod tests {
         assert_eq!(
             out_audio, init_audio_f32,
             "Regenerate-2K target_audio (sigma=0.0) must remain bit-exact unchanged"
+        );
+    }
+
+    #[test]
+    fn minimax_h3_load_auto_detects_outlier_key_blocks_via_norm_k_crest() {
+        let mut cfg = mini_h3_config();
+        cfg.num_layers = 4;
+        cfg.attention_head_dim = 16;
+        cfg.num_attention_heads = 2;
+        let hd = cfg.attention_head_dim as usize;
+
+        // Build a synthetic HostMap where ONLY block 2's `norm_k.weight` has an H3-style
+        // outlier channel spike (6.5x vs 1.0x -> crest ~ 4.1 >= KEY_GAIN_CREST = 3.0).
+        let mut host_map = std::collections::BTreeMap::new();
+        for blk in 0..cfg.num_layers {
+            let mut nk = vec![1.0f32; hd];
+            if blk == 2 {
+                nk[5] = 6.5;
+            }
+            host_map.insert(
+                format!("transformer_blocks.{blk}.attn.norm_k.weight"),
+                f32_slice_to_bf16_bytes(&nk),
+            );
+        }
+
+        let loader = WeightLoader::from_host_bytes_map(host_map, 123);
+        let weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
+        assert_eq!(weights.blocks.len(), 4);
+        assert!(!weights.blocks.get(0).unwrap().attn.has_outlier_keys);
+        assert!(!weights.blocks.get(1).unwrap().attn.has_outlier_keys);
+        assert!(
+            weights.blocks.get(2).unwrap().attn.has_outlier_keys,
+            "block 2 with 6.5x norm_k outlier spike must be automatically flagged"
+        );
+        assert!(!weights.blocks.get(3).unwrap().attn.has_outlier_keys);
+    }
+
+    #[test]
+    fn step_graph_geometry_hash_invalidates_at_sol_dense_to_sparse_boundary() {
+        use strassen::adapter::InferenceProfile;
+        use strassen::kernels::SmArch;
+
+        // 4+4 Turbo Fast policy on RTX 4090: Steps 0..3 dense, Steps 4..7 Sol sparse.
+        let policy = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm89);
+        let total_tokens = 20_000usize;
+        let protected_prefix = 2_000usize; // 10% < 29.29% prefix-heavy cutoff
+        let num_steps = 8usize;
+
+        let gh_for = |step_idx: usize| {
+            let (sparse_regime, dense_step) =
+                h3_step_attention_regime(&policy, step_idx, num_steps, total_tokens, protected_prefix);
+            h3_denoise_step_geometry_hash(
+                total_tokens,
+                total_tokens,
+                3072,
+                total_tokens,
+                1,
+                sparse_regime,
+                dense_step,
+            )
+        };
+
+        // Steps 0..=3 share the dense CUDA Graph hash.
+        let gh_step0 = gh_for(0);
+        for s in 1..=3 {
+            assert_eq!(
+                gh_for(s),
+                gh_step0,
+                "dense steps 0..=3 must share one StepGraph hash for replay"
+            );
+        }
+        // Step 3 (dense) -> Step 4 (Sol sparse) MUST produce a distinct geometry hash!
+        let gh_step3 = gh_for(3);
+        let gh_step4 = gh_for(4);
+        assert_ne!(
+            gh_step3, gh_step4,
+            "StepGraph geometry hash MUST invalidate between Step 3 (dense) and Step 4 (Sol sparse)"
+        );
+        // Steps 4..=7 share the sparse CUDA Graph hash.
+        for s in 5..=7 {
+            assert_eq!(
+                gh_for(s),
+                gh_step4,
+                "Sol sparse steps 4..=7 must share one StepGraph hash for replay"
+            );
+        }
+
+        // Same invariant for `ref2va_step_geometry_hash`.
+        let segs = [PackedSegment {
+            start: 0,
+            len: total_tokens,
+            t_slot: 0,
+            tag: H3_VIDEO_TAG,
+        }];
+        let (sp3, dn3) = h3_step_attention_regime(&policy, 3, num_steps, total_tokens, protected_prefix);
+        let (sp4, dn4) = h3_step_attention_regime(&policy, 4, num_steps, total_tokens, protected_prefix);
+        let ref_gh3 =
+            ref2va_step_geometry_hash(total_tokens, total_tokens, 3072, total_tokens, 1, 4, &segs, sp3, dn3);
+        let ref_gh4 =
+            ref2va_step_geometry_hash(total_tokens, total_tokens, 3072, total_tokens, 1, 4, &segs, sp4, dn4);
+        assert_ne!(
+            ref_gh3, ref_gh4,
+            "ref2va StepGraph geometry hash MUST invalidate between Step 3 (dense) and Step 4 (Sol sparse)"
         );
     }
 }

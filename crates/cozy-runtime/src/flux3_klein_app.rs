@@ -21,7 +21,7 @@ use flux_3_klein::{
     FLUX3_TURBO_DEFAULT_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE, Flux3KleinPipeline,
 };
 use serde_json::Value;
-use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, TaskKind};
@@ -62,6 +62,8 @@ pub struct Flux3KleinRequestExtras {
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
     pub negative_hidden_states_path: Option<PathBuf>,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl Default for Flux3KleinRequestExtras {
@@ -74,6 +76,8 @@ impl Default for Flux3KleinRequestExtras {
             output_format: ImageFormat::Png,
             hidden_states_path: None,
             negative_hidden_states_path: None,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         }
     }
 }
@@ -186,6 +190,8 @@ impl Flux3KleinRequestExtras {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+
         Ok(Self {
             references,
             init_image,
@@ -194,6 +200,8 @@ impl Flux3KleinRequestExtras {
             output_format,
             hidden_states_path,
             negative_hidden_states_path,
+            profile,
+            attention_backend,
         })
     }
 
@@ -351,7 +359,11 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
         gen_req.prompt_embeds = Some(pos_t.clone());
         gen_req.neg_prompt_embeds = neg_t.clone();
         gen_req.quant_policy = QuantPolicy::auto();
-        gen_req.attn_policy = AttentionPolicy::auto();
+        gen_req.attn_policy = crate::resolve_image_attention_policy(
+            extras.profile,
+            extras.attention_backend,
+            engine.arch(),
+        )?;
 
         let mut cbs = IpcStepCallbacks::new(
             request_id,

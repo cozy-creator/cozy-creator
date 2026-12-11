@@ -500,9 +500,19 @@ impl StepCtx {
         self
     }
 
+    /// Replace the active [`QuantPolicy`] in-place on this [`StepCtx`], returning the previous policy.
+    pub fn replace_quant_policy(&mut self, policy: QuantPolicy) -> QuantPolicy {
+        std::mem::replace(&mut self.quant_policy, policy)
+    }
+
     pub fn with_attn_policy(mut self, policy: AttentionPolicy) -> Self {
         self.attn_policy = policy;
         self
+    }
+
+    /// Replace the active [`AttentionPolicy`] in-place on this [`StepCtx`], returning the previous policy.
+    pub fn replace_attn_policy(&mut self, policy: AttentionPolicy) -> AttentionPolicy {
+        std::mem::replace(&mut self.attn_policy, policy)
     }
 
     pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
