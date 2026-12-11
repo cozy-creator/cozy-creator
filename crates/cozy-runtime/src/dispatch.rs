@@ -114,6 +114,11 @@ fn try_resolve_dit_component(
             .map_err(|e| Error::Config(e.to_string()))?;
         return Ok(Some(Box::new(model)));
     }
+    if hy_nomas::looks_like_hy_nomas_component(comp) {
+        let model = hy_nomas::HyNomasModel::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
     if minimax_h3::looks_like_minimax_h3_component(comp) {
         // `p-h3-image` shares the 638-tensor `MiniMaxH3Transformer3DModel` (including
         // `audio_proj_in.weight` for 4 dummy audio rows). Disambiguate when the checkpoint carries

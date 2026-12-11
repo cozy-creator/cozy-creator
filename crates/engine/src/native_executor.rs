@@ -392,6 +392,8 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         "hidream-o1",
         "kandinsky-6",
         "kandinsky6",
+        "hy-nomas",
+        "hynomas",
     ];
     if STRASSEN_PREFIXES
         .iter()

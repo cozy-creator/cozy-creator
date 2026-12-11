@@ -36,6 +36,7 @@ cuda = [
     "flux-3-klein/cuda",
     "hidream-o1/cuda",
     "hunyuan-image-3/cuda",
+    "hy-nomas/cuda",
     "ideogram-4-6/cuda",
     "kandinsky-6/cuda",
     "krea-2/cuda",
@@ -64,6 +65,7 @@ flux-2 = { path = "../models/flux-2" }
 flux-3-klein = { path = "../models/flux-3-klein" }
 hidream-o1 = { path = "../models/hidream-o1" }
 hunyuan-image-3 = { path = "../models/hunyuan-image-3" }
+hy-nomas = { path = "../models/hy-nomas" }
 ideogram-4-6 = { path = "../models/ideogram-4-6" }
 kandinsky-6 = { path = "../models/kandinsky-6" }
 krea-2 = { path = "../models/krea-2" }

@@ -24,7 +24,7 @@ macro_rules! family {
 }
 
 /// The built-in families.
-pub(crate) const FAMILIES: [&str; 19] = [
+pub(crate) const FAMILIES: &[&str] = &[
     family!("minimax-h3"),
     family!("sdxl"),
     family!("anima"),
@@ -34,6 +34,7 @@ pub(crate) const FAMILIES: [&str; 19] = [
     family!("moss"),
     family!("ideogram-4"),
     family!("ideogram-4-6"),
+    family!("hy-nomas"),
     family!("seedvr2"),
     family!("flux-2"),
     family!("flux-3-klein"),
@@ -945,6 +946,66 @@ mod tests {
         let fused_record = Record::of(&fused_header).expect("ideogram-4-6 fused record");
         assert_eq!(fused_record.name, "ideogram-4-6");
         assert_eq!(fused_record.form, "fused");
+    }
+
+    #[test]
+    fn hy_nomas_detects_canonical_2268_dit_dcae_v_and_opt_in_pixelumm() {
+        let fam = named("hy-nomas").expect("hy-nomas family");
+        let dit_keys = fam.components["transformer"].keys.clone();
+        let vae_keys = fam.components["vae"].keys.clone();
+        let te_keys = fam.components["text_encoder"].keys.clone();
+        let px_keys = fam.components["decoder"].keys.clone();
+        assert_eq!(dit_keys.len(), 2268);
+        assert_eq!(vae_keys.len(), 340);
+        assert_eq!(te_keys.len(), 338);
+        assert_eq!(px_keys.len(), 476);
+
+        let clean_header = make_header(
+            ("diffusers", "0.42.0.dev0", "HyNomasPipeline"),
+            vec![
+                make_component(
+                    "transformer",
+                    ("diffusers", "0.42.0.dev0", "HyNomasTransformer3DModel"),
+                    dit_keys.clone(),
+                ),
+                make_component("vae", ("hy_nomas", "1.0.0", "AutoencoderDCAEV"), vae_keys),
+                make_component(
+                    "text_encoder",
+                    ("transformers", "5.20.2", "Qwen2_5_VLTextModel"),
+                    te_keys.clone(),
+                ),
+            ],
+        );
+        let clean_facts = Facts::of(&clean_header).expect("hy-nomas clean facts");
+        assert!(!clean_facts.lora);
+        assert_eq!(clean_facts.family.as_deref(), Some("hy-nomas"));
+        let clean_record = Record::of(&clean_header).expect("hy-nomas clean record");
+        assert_eq!(clean_record.name, "hy-nomas");
+        assert_eq!(clean_record.form, CANONICAL);
+
+        let px_header = make_header(
+            ("diffusers", "0.42.0.dev0", "HyNomasPipeline"),
+            vec![
+                make_component(
+                    "transformer",
+                    ("diffusers", "0.42.0.dev0", "HyNomasTransformer3DModel"),
+                    dit_keys,
+                ),
+                make_component(
+                    "decoder",
+                    ("diffusers", "0.42.0.dev0", "PixelUMMDecoder"),
+                    px_keys,
+                ),
+                make_component(
+                    "text_encoder",
+                    ("transformers", "5.20.2", "Qwen2_5_VLTextModel"),
+                    te_keys,
+                ),
+            ],
+        );
+        let px_record = Record::of(&px_header).expect("hy-nomas pixelumm record");
+        assert_eq!(px_record.name, "hy-nomas");
+        assert_eq!(px_record.form, CANONICAL);
     }
 
     #[test]

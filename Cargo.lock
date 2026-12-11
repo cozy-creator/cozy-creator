@@ -850,6 +850,7 @@ dependencies = [
  "flux-3-klein",
  "hidream-o1",
  "hunyuan-image-3",
+ "hy-nomas",
  "ideogram-4-6",
  "kandinsky-6",
  "krea-2",
@@ -2230,6 +2231,19 @@ dependencies = [
  "strassen-media",
  "tensorfs",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "hy-nomas"
+version = "0.29.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "tracing",
 ]
 
 [[package]]

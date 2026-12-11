@@ -1,0 +1,1005 @@
+//! Real prompt-conditioned Hy-Nomas (`ModelFamily::HyNomas`) interactive world-model handler.
+//!
+//! Wires `cozy-runtime`'s `ModelFamily::HyNomas` execution (`generate` canvas tool) to:
+//! - Live `cozy-llama` IPC `Qwen2.5-VL-7B` (`hidden_states[-3]` = `l_out-25`, 3584-dim, NO final
+//!   norm, `PROMPT_TEMPLATE_ENCODE_VIDEO_JSON`) via [`crate::llm_client::resolve_hy_nomas_hidden_states_cached`].
+//! - [`hy_nomas::HyNomasPipeline`]: 8.553B 54-layer `MMDoubleStreamBlock` + 54 `ActionModule`
+//!   DiT, 8-step distilled Euler (`shift = 5.0, CFG = 1.0`), post-segment noised KV write
+//!   (`cache_noise_sigma = 0.206897, t = 206.897`), persistent per-`session_id` multi-turn
+//!   [`hy_nomas::HyNomasSession`] KV cache (with INT8 option, `temporal_context(18, 2.0)` SWA
+//!   eviction, and CPU archive rollback).
+//! - **Default Apache/MIT-clean `DC-AE-V` (`DecoderKind::DcAeV`)** encoder (I2V 120× repeated
+//!   reference seeding) and decoder; **explicit opt-in `PixelUMM` (`DecoderKind::PixelUmm`)**
+//!   36-layer 1-step DMD2 decoder (clearly marked NVIDIA One-Way Noncommercial).
+//! - 24 fps H.264 MP4 muxing via `hy_nomas::encode_rgb_frames_to_mp4` (`strassen-media`).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
+use hy_nomas::{
+    CameraExtrinsics, CameraPreset, CameraTrajectory, DecoderKind, HY_NOMAS_DEFAULT_FRAMES,
+    HY_NOMAS_DEFAULT_HEIGHT, HY_NOMAS_DEFAULT_STEPS, HY_NOMAS_DEFAULT_WIDTH, HY_NOMAS_FLOW_SHIFT,
+    HY_NOMAS_FPS, HY_NOMAS_SPATIAL_COMPRESSION, HY_NOMAS_TEMPORAL_COMPRESSION,
+    HY_NOMAS_TEXT_EMBED_DIM, HyNomasCallback, HyNomasConditioning, HyNomasTurnParams,
+    KvStorageDtype, WasdCameraInput, encode_rgb_frames_to_mp4,
+};
+#[cfg(feature = "cuda")]
+use hy_nomas::{
+    DcaeV, DcaeVConfig, HyNomasConfig, HyNomasDiT, HyNomasPipeline, HyNomasSession,
+    HyNomasVideoDecoder, PixelUmmConfig, PixelUmmDecoder,
+};
+use serde_json::{Value, json};
+use strassen::adapter::QuantPolicy;
+use strassen::models::ModelFamily;
+use strassen::{Error, Result};
+use tensorfs::sha256::hex_digest;
+
+use crate::llm_client::{
+    LlmClientConfig, SharedLlmClientCache, resolve_hy_nomas_hidden_states_cached,
+};
+use crate::media_io::ImageInputSource;
+#[cfg(feature = "cuda")]
+use crate::minimax_h3_app::resize_rgb8;
+use crate::server::{
+    send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
+};
+use crate::warm_cache::WarmRunnerKey;
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+
+#[cfg(feature = "cuda")]
+use strassen::engine::{Engine, EngineConfig};
+#[cfg(feature = "cuda")]
+use strassen::v1::weights::WeightLoader;
+#[cfg(feature = "cuda")]
+use tensorfs::store::Checkpoint;
+
+/// Validated Hy-Nomas generation / continuation request parsed during `PrepareRequest` / `Invoke`.
+#[derive(Debug, Clone)]
+pub struct HyNomasRequest {
+    pub prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub num_frames: u32,
+    pub fps: f64,
+    pub steps: usize,
+    pub flow_shift: f64,
+    pub seed: u64,
+    pub session_id: String,
+    pub reset_session: bool,
+    pub rollback_turn: bool,
+    pub camera: CameraTrajectory,
+    /// Video decoder backend (`DcAeV` default Apache/MIT; `PixelUmm` explicit opt-in non-commercial).
+    pub decoder: DecoderKind,
+    pub kv_storage: KvStorageDtype,
+    pub first_frame: Option<ImageInputSource>,
+    pub hidden_states_path: Option<PathBuf>,
+}
+
+impl HyNomasRequest {
+    /// Parse a Hy-Nomas request payload from `PrepareRequest` / `Invoke`.
+    pub fn from_payload(
+        payload: &Value,
+        _entrypoint: &str,
+        inputs_map: &BTreeMap<String, PathBuf>,
+    ) -> std::result::Result<Self, String> {
+        let empty = serde_json::Map::new();
+        let obj = match payload {
+            Value::Object(m) => m,
+            Value::Null => &empty,
+            _ => return Err("Hy-Nomas request payload must be a JSON object".into()),
+        };
+
+        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let prompt = extracted_prompt.text;
+
+        let width_raw = obj
+            .get("width")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .unwrap_or(HY_NOMAS_DEFAULT_WIDTH);
+        let height_raw = obj
+            .get("height")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .unwrap_or(HY_NOMAS_DEFAULT_HEIGHT);
+        let width = snap_multiple(width_raw.max(64), HY_NOMAS_SPATIAL_COMPRESSION);
+        let height = snap_multiple(height_raw.max(64), HY_NOMAS_SPATIAL_COMPRESSION);
+
+        let fps = obj
+            .get("fps")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(HY_NOMAS_FPS);
+
+        let num_frames_raw = if let Some(nf) = obj.get("num_frames").and_then(Value::as_u64) {
+            nf as u32
+        } else if let Some(dur) = obj.get("duration_s").and_then(Value::as_f64) {
+            ((dur.clamp(0.5, 20.0)) * fps).round() as u32
+        } else {
+            HY_NOMAS_DEFAULT_FRAMES
+        };
+        let num_frames = snap_multiple(num_frames_raw.max(4), HY_NOMAS_TEMPORAL_COMPRESSION);
+
+        let steps = obj
+            .get("steps")
+            .and_then(Value::as_u64)
+            .map(|v| (v as usize).clamp(1, 50))
+            .unwrap_or(HY_NOMAS_DEFAULT_STEPS);
+        let flow_shift = obj
+            .get("flow_shift")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(HY_NOMAS_FLOW_SHIFT);
+
+        let seed = obj
+            .get("seed")
+            .and_then(Value::as_u64)
+            .unwrap_or(42);
+
+        let session_id = obj
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let reset_session = obj
+            .get("reset_session")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rollback_turn = obj
+            .get("rollback_turn")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let decoder = match obj.get("decoder").and_then(Value::as_str) {
+            None => DecoderKind::DcAeV,
+            Some(raw) => DecoderKind::parse_str(raw).map_err(|e| e.to_string())?,
+        };
+
+        let kv_storage = match obj.get("kv_precision").and_then(Value::as_str) {
+            None | Some("") | Some("float") | Some("bf16") | Some("fp16") => KvStorageDtype::Float,
+            Some("int8") => KvStorageDtype::Int8,
+            Some(other) => {
+                return Err(format!(
+                    "unsupported Hy-Nomas `kv_precision` {other:?} (expected `float` or `int8`)"
+                ));
+            }
+        };
+
+        let camera = parse_camera_trajectory(obj)?;
+
+        let first_frame = match obj
+            .get("first_frame")
+            .or_else(|| obj.get("image"))
+            .filter(|v| !v.is_null())
+        {
+            Some(v) => Some(ImageInputSource::from_json(v, inputs_map, "first_frame")?),
+            None => inputs_map
+                .get("first_frame")
+                .or_else(|| inputs_map.get("image"))
+                .cloned()
+                .map(ImageInputSource::Path),
+        };
+
+        let hidden_states_path = obj
+            .get("hidden_states_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        Ok(Self {
+            prompt,
+            width,
+            height,
+            num_frames,
+            fps,
+            steps,
+            flow_shift,
+            seed,
+            session_id,
+            reset_session,
+            rollback_turn,
+            camera,
+            decoder,
+            kv_storage,
+            first_frame,
+            hidden_states_path,
+        })
+    }
+
+    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+        if let Some(ref mut ff) = self.first_frame
+            && let ImageInputSource::Path(p) = ff
+            && let Some(resolved) = inputs_map.get(&p.to_string_lossy().into_owned())
+        {
+            *p = resolved.clone();
+        }
+    }
+
+    pub fn summary_features(&self) -> BTreeMap<String, Value> {
+        let mut m = BTreeMap::new();
+        m.insert("width".into(), Value::from(self.width));
+        m.insert("height".into(), Value::from(self.height));
+        m.insert("num_frames".into(), Value::from(self.num_frames));
+        m.insert("fps".into(), Value::from(self.fps));
+        m.insert("steps".into(), Value::from(self.steps));
+        m.insert("session_id".into(), Value::from(self.session_id.clone()));
+        m.insert("decoder".into(), Value::from(self.decoder.as_str()));
+        m.insert(
+            "decoder_commercial_clean".into(),
+            Value::from(self.decoder.is_commercial_clean()),
+        );
+        m.insert(
+            "kv_precision".into(),
+            Value::from(match self.kv_storage {
+                KvStorageDtype::Float => "float",
+                KvStorageDtype::Int8 => "int8",
+            }),
+        );
+        m.insert("i2v".into(), Value::from(self.first_frame.is_some()));
+        m.insert("has_camera".into(), Value::from(self.camera.is_active()));
+        m
+    }
+}
+
+fn snap_multiple(val: u32, mult: u32) -> u32 {
+    if mult <= 1 {
+        return val;
+    }
+    val.div_ceil(mult) * mult
+}
+
+fn parse_camera_trajectory(
+    obj: &serde_json::Map<String, Value>,
+) -> std::result::Result<CameraTrajectory, String> {
+    if let Some(ext_val) = obj.get("camera_extrinsics").filter(|v| !v.is_null()) {
+        let poses: Vec<CameraExtrinsics> = serde_json::from_value(ext_val.clone())
+            .map_err(|e| format!("invalid `camera_extrinsics`: {e}"))?;
+        return Ok(CameraTrajectory::Extrinsics { poses });
+    }
+    if let Some(wasd_val) = obj.get("camera_wasd").filter(|v| !v.is_null()) {
+        let input: WasdCameraInput = serde_json::from_value(wasd_val.clone())
+            .map_err(|e| format!("invalid `camera_wasd`: {e}"))?;
+        return Ok(CameraTrajectory::Wasd { input });
+    }
+    if let Some(preset_raw) = obj.get("camera_preset").and_then(Value::as_str) {
+        let trimmed = preset_raw.trim().to_ascii_lowercase();
+        if trimmed.is_empty() || trimmed == "none" {
+            return Ok(CameraTrajectory::None);
+        }
+        let preset = CameraPreset::parse_str(&trimmed).map_err(|e| e.to_string())?;
+        return Ok(CameraTrajectory::Preset { preset });
+    }
+    Ok(CameraTrajectory::None)
+}
+
+/// Completed Hy-Nomas generation output ready for spooling.
+#[derive(Debug, Clone)]
+pub struct HyNomasOutput {
+    pub mp4_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub num_frames: u32,
+    pub fps: f64,
+    pub seed: u64,
+    pub prompt: String,
+    pub session_id: String,
+    pub turn_index: usize,
+    pub global_frame_start: usize,
+    pub global_frame_end: usize,
+    pub decoder: DecoderKind,
+    pub cancelled: bool,
+    pub peak_vram_bytes: u64,
+}
+
+/// Build the [`WarmRunnerKey`] for Hy-Nomas (keyed on DiT SHA, codec SHA, decoder kind, KV precision, QuantPolicy).
+pub fn build_hy_nomas_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    dit_sha256: &str,
+    codec_tag: &str,
+    decoder: DecoderKind,
+    kv_storage: KvStorageDtype,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    let kv_tag = match kv_storage {
+        KvStorageDtype::Float => "kv_float",
+        KvStorageDtype::Int8 => "kv_int8",
+    };
+    let variant_tag = format!("{}:{}:{kv_tag}", decoder.as_str(), codec_tag);
+    WarmRunnerKey::new(
+        ModelFamily::HyNomas,
+        device,
+        vram_budget_bytes,
+        dit_sha256,
+        variant_tag,
+        quant_policy,
+    )
+}
+
+/// Maximum number of concurrent warm Hy-Nomas interactive sessions retained per runner
+/// (LRU eviction prevents unbounded VRAM growth across distinct `session_id`s).
+pub const HY_NOMAS_MAX_WARM_SESSIONS: usize = 4;
+
+/// Bounded LRU map used by [`WarmHyNomasRunner`] to cap concurrent interactive KV sessions.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) struct BoundedSessionPool<V> {
+    cap: usize,
+    entries: HashMap<String, V>,
+    lru: VecDeque<String>,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl<V> BoundedSessionPool<V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn take(&mut self, key: &str) -> Option<V> {
+        let val = self.entries.remove(key)?;
+        if let Some(pos) = self.lru.iter().position(|k| k == key) {
+            self.lru.remove(pos);
+        }
+        Some(val)
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> Option<V> {
+        self.take(key)
+    }
+
+    /// Insert `key -> value`, evicting the least-recently-used entry if at capacity.
+    pub(crate) fn insert(&mut self, key: String, value: V) -> Option<(String, V)> {
+        let _ = self.take(&key);
+        let mut evicted = None;
+        while self.entries.len() >= self.cap {
+            if let Some(oldest) = self.lru.pop_front()
+                && let Some(old_val) = self.entries.remove(&oldest)
+            {
+                evicted = Some((oldest, old_val));
+                break;
+            }
+        }
+        self.lru.push_back(key.clone());
+        self.entries.insert(key, value);
+        evicted
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.entries.values_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+}
+
+/// Resident GPU runner for `ModelFamily::HyNomas` cached across warm invokes on
+/// `LoadedConstruction`, preserving a bounded LRU pool of per-`session_id` multi-turn KV caches!
+///
+/// Field declaration order is safety-critical: `sessions` and `pipeline` drop BEFORE `engine`.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmHyNomasRunner {
+    sessions: BoundedSessionPool<HyNomasSession>,
+    pipeline: HyNomasPipeline,
+    engine: Arc<Engine>,
+}
+
+#[cfg(feature = "cuda")]
+impl WarmHyNomasRunner {
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        // Release active GPU KV buffers on every cached session while preserving CPU archives so
+        // the next turn lazily rebuilds GPU buffers transparently on resume.
+        for session in self.sessions.values_mut() {
+            session.kv_cache.release_gpu_active();
+        }
+        self.pipeline.release_gpu_ephemera();
+        self.engine.release_ephemeral_buffers();
+    }
+}
+
+struct RuntimeProgressCb<'a, W: Write + Send> {
+    request_id: &'a str,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &'a mut W,
+    started: Instant,
+}
+
+impl<W: Write + Send> HyNomasCallback for RuntimeProgressCb<'_, W> {
+    fn on_step(&mut self, step: usize, total_steps: usize) {
+        let _ = send_progress_frame(
+            self.writer,
+            self.request_id,
+            "denoising",
+            step as u64,
+            total_steps as u64,
+            self.started.elapsed().as_secs_f64() * 1000.0,
+            1,
+        );
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Acquire)
+    }
+}
+
+/// CPU smoke / synthetic pipeline for `--smoke` and offline integration tests.
+pub fn run_hy_nomas_synthetic_pipeline<W: Write + Send>(
+    request_id: &str,
+    req: &HyNomasRequest,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&SharedLlmClientCache>,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<HyNomasOutput> {
+    let started = Instant::now();
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(HyNomasOutput {
+            mp4_bytes: Vec::new(),
+            width: req.width,
+            height: req.height,
+            num_frames: req.num_frames,
+            fps: req.fps,
+            seed: req.seed,
+            prompt: req.prompt.clone(),
+            session_id: req.session_id.clone(),
+            turn_index: 0,
+            global_frame_start: 0,
+            global_frame_end: 0,
+            decoder: req.decoder,
+            cancelled: true,
+            peak_vram_bytes: 0,
+        });
+    }
+
+    // Exercise the Qwen2.5-VL-7B hidden-state resolution path (or synthetic fallback when allowed).
+    let _hs = resolve_hy_nomas_hidden_states_cached(
+        llm_cfg,
+        llm_cache,
+        req.hidden_states_path.as_deref(),
+        &req.prompt,
+        0,
+        HY_NOMAS_TEXT_EMBED_DIM,
+    )?;
+
+    let w = req.width.min(128).max(32);
+    let h = req.height.min(128).max(32);
+    let nf = req.num_frames.min(16).max(4);
+    for step in 1..=req.steps.min(8) {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(HyNomasOutput {
+                mp4_bytes: Vec::new(),
+                width: w,
+                height: h,
+                num_frames: nf,
+                fps: req.fps,
+                seed: req.seed,
+                prompt: req.prompt.clone(),
+                session_id: req.session_id.clone(),
+                turn_index: 0,
+                global_frame_start: 0,
+                global_frame_end: 0,
+                decoder: req.decoder,
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+        let _ = send_progress_frame(
+            writer,
+            request_id,
+            "denoising",
+            step as u64,
+            req.steps.min(8) as u64,
+            started.elapsed().as_secs_f64() * 1000.0,
+            1,
+        );
+    }
+
+    let mut rgb = vec![0u8; (nf as usize) * (h as usize) * (w as usize) * 3];
+    for t in 0..nf as usize {
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = ((t * (h as usize) + y) * (w as usize) + x) * 3;
+                rgb[idx] = ((x * 4 + t * 11 + (req.seed as usize)) % 256) as u8;
+                rgb[idx + 1] = ((y * 4 + t * 7) % 256) as u8;
+                rgb[idx + 2] = (((x + y) * 2 + t * 5) % 256) as u8;
+            }
+        }
+    }
+    let mp4_path = work_dir.join("hy_nomas_out.mp4");
+    encode_rgb_frames_to_mp4(&mp4_path, w, h, req.fps, nf, &rgb)?;
+    let mp4_bytes = fs::read(&mp4_path)?;
+
+    let lat_t = (nf / HY_NOMAS_TEMPORAL_COMPRESSION).max(1) as usize;
+    Ok(HyNomasOutput {
+        mp4_bytes,
+        width: w,
+        height: h,
+        num_frames: nf,
+        fps: req.fps,
+        seed: req.seed,
+        prompt: req.prompt.clone(),
+        session_id: req.session_id.clone(),
+        turn_index: 0,
+        global_frame_start: 0,
+        global_frame_end: lat_t,
+        decoder: req.decoder,
+        cancelled: false,
+        peak_vram_bytes: 0,
+    })
+}
+
+/// Live CUDA GPU execution for `ModelFamily::HyNomas` with persistent multi-turn KV session
+/// caching on [`ConstructionWarmCache`].
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
+    request_id: &str,
+    dit_checkpoint: Arc<Checkpoint>,
+    vae_checkpoint: Option<Arc<Checkpoint>>,
+    decoder_checkpoint: Option<Arc<Checkpoint>>,
+    warm_cache: &ConstructionWarmCache,
+    device: i32,
+    vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    sidecar_path: &Path,
+    req: &HyNomasRequest,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&SharedLlmClientCache>,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<HyNomasOutput> {
+    let started = Instant::now();
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(HyNomasOutput {
+            mp4_bytes: Vec::new(),
+            width: req.width,
+            height: req.height,
+            num_frames: req.num_frames,
+            fps: req.fps,
+            seed: req.seed,
+            prompt: req.prompt.clone(),
+            session_id: req.session_id.clone(),
+            turn_index: 0,
+            global_frame_start: 0,
+            global_frame_end: 0,
+            decoder: req.decoder,
+            cancelled: true,
+            peak_vram_bytes: 0,
+        });
+    }
+
+    let quant_policy = QuantPolicy::auto();
+    let codec_sha = match req.decoder {
+        DecoderKind::DcAeV => vae_checkpoint
+            .as_ref()
+            .map_or_else(|| dit_checkpoint.id().sha256.clone(), |c| c.id().sha256.clone()),
+        DecoderKind::PixelUmm => decoder_checkpoint
+            .as_ref()
+            .map_or_else(|| dit_checkpoint.id().sha256.clone(), |c| c.id().sha256.clone()),
+    };
+
+    let warm_key = build_hy_nomas_warm_key(
+        device,
+        vram_budget_bytes,
+        &dit_checkpoint.id().sha256,
+        &codec_sha,
+        req.decoder,
+        req.kv_storage,
+        quant_policy.clone(),
+    );
+
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+    }
+
+    let mut warm = match cached {
+        Some(WarmRunner::HyNomas(runner)) => *runner,
+        _ => {
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(true)
+                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+            )?;
+
+            let dit_comp = dit_checkpoint
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let mut dit_cfg = HyNomasConfig::from_component(dit_comp)?;
+            dit_cfg.decoder_kind = req.decoder;
+
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&dit_checkpoint),
+                "transformer",
+                quant_policy.clone(),
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let dit = HyNomasDiT::load(&dit_cfg, &dit_loader)?;
+
+            let vae_src = vae_checkpoint.or_else(|| {
+                dit_checkpoint
+                    .header()
+                    .component("vae")
+                    .is_some()
+                    .then(|| Arc::clone(&dit_checkpoint))
+            });
+
+            let (video_decoder, dcae_encoder) = match req.decoder {
+                DecoderKind::DcAeV => {
+                    let src = vae_src.ok_or_else(|| {
+                        Error::Config(
+                            "Hy-Nomas default Apache/MIT DC-AE-V decoder requires a `vae` component"
+                                .into(),
+                        )
+                    })?;
+                    let loader = WeightLoader::from_checkpoint_live(
+                        Arc::clone(&engine),
+                        src,
+                        "vae",
+                        QuantPolicy::force_bf16(),
+                    )?;
+                    let vae = DcaeV::load_full(&DcaeVConfig::f32t4c32(), &loader)?;
+                    (
+                        HyNomasVideoDecoder::DcAeV(vae.decoder.expect("full DcaeV has decoder")),
+                        vae.encoder,
+                    )
+                }
+                DecoderKind::PixelUmm => {
+                    tracing::warn!(
+                        "Hy-Nomas opt-in PixelUMM decoder enabled: upstream PixelUMM weights carry NVIDIA One-Way Noncommercial terms (research/evaluation only)"
+                    );
+                    let px_src = decoder_checkpoint
+                        .or_else(|| {
+                            dit_checkpoint
+                                .header()
+                                .component("decoder")
+                                .is_some()
+                                .then(|| Arc::clone(&dit_checkpoint))
+                        })
+                        .ok_or_else(|| {
+                            Error::Config(
+                                "Hy-Nomas opt-in PixelUMM decoder requires a `decoder` component"
+                                    .into(),
+                            )
+                        })?;
+                    let px_loader = WeightLoader::from_checkpoint_live(
+                        Arc::clone(&engine),
+                        px_src,
+                        "decoder",
+                        quant_policy.clone(),
+                    )?;
+                    let px_dec = PixelUmmDecoder::load(&PixelUmmConfig::qwen3_8b(), &px_loader)?;
+                    let enc = if let Some(src) = vae_src {
+                        let enc_loader = WeightLoader::from_checkpoint_live(
+                            Arc::clone(&engine),
+                            src,
+                            "vae",
+                            QuantPolicy::force_bf16(),
+                        )?;
+                        DcaeV::load_encoder_only(&DcaeVConfig::f32t4c32(), &enc_loader)?.encoder
+                    } else {
+                        None
+                    };
+                    (HyNomasVideoDecoder::PixelUmm(px_dec), enc)
+                }
+            };
+
+            let pipeline = HyNomasPipeline::new(
+                Arc::clone(&engine),
+                dit,
+                video_decoder,
+                dcae_encoder,
+            )
+            .with_kv_storage(req.kv_storage)
+            .with_quant_policy(quant_policy);
+
+            WarmHyNomasRunner {
+                sessions: BoundedSessionPool::new(HY_NOMAS_MAX_WARM_SESSIONS),
+                pipeline,
+                engine,
+            }
+        }
+    };
+
+    // Retrieve or create persistent multi-turn KV session for `req.session_id`.
+    if req.reset_session {
+        warm.sessions.remove(&req.session_id);
+    }
+    let mut session = match warm.sessions.take(&req.session_id) {
+        Some(s) => s,
+        None => warm.pipeline.new_session()?,
+    };
+    if req.rollback_turn {
+        let _ = warm.pipeline.rollback_last_turn(&mut session)?;
+    }
+
+    let turn_idx = session.committed_turns();
+    let text_hs = resolve_hy_nomas_hidden_states_cached(
+        llm_cfg,
+        llm_cache,
+        req.hidden_states_path.as_deref(),
+        &req.prompt,
+        turn_idx,
+        warm.pipeline.dit.config.text_embed_dim,
+    )?;
+    let hs_f32: Vec<f32> = text_hs
+        .hidden_states_bf16
+        .chunks_exact(2)
+        .map(|b| strassen::scheduler::bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
+        .collect();
+    let cond = HyNomasConditioning::new(hs_f32, text_hs.seq_len, text_hs.hidden_dim)?;
+
+    // Optional I2V repeated-frame reference seeding on turn 0 when `first_frame` is provided.
+    if turn_idx == 0
+        && let Some(ref src) = req.first_frame
+    {
+        let (iw, ih, irgb) = src.decode_rgb()?;
+        let resized = resize_rgb8(&irgb, iw, ih, req.width, req.height);
+        let _ = warm.pipeline.seed_reference_image(
+            &mut session,
+            &resized,
+            req.width,
+            req.height,
+            req.num_frames,
+            &cond,
+            req.seed,
+        )?;
+    }
+
+    let turn_params = HyNomasTurnParams {
+        width: req.width,
+        height: req.height,
+        num_frames: req.num_frames,
+        fps: req.fps,
+        steps: req.steps,
+        flow_shift: req.flow_shift,
+        seed: req.seed,
+        camera: req.camera.clone(),
+        update_kv_cache: true,
+    };
+
+    let mut cb = RuntimeProgressCb {
+        request_id,
+        cancel_flag: Arc::clone(&cancel_flag),
+        writer,
+        started,
+    };
+    let turn_res = warm
+        .pipeline
+        .generate_turn(&mut session, &turn_params, &cond, Some(&mut cb));
+
+    // Re-insert session and warm runner even on success so multi-turn KV history persists!
+    warm.sessions.insert(req.session_id.clone(), session);
+    let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
+    match turn_res {
+        Ok(res) => {
+            warm_cache.insert(warm_key, WarmRunner::HyNomas(Box::new(warm)));
+            let mp4_path = work_dir.join("hy_nomas_out.mp4");
+            encode_rgb_frames_to_mp4(
+                &mp4_path,
+                res.width,
+                res.height,
+                res.fps,
+                res.num_frames,
+                &res.rgb_frames,
+            )?;
+            let mp4_bytes = fs::read(&mp4_path)?;
+            Ok(HyNomasOutput {
+                mp4_bytes,
+                width: res.width,
+                height: res.height,
+                num_frames: res.num_frames,
+                fps: res.fps,
+                seed: req.seed,
+                prompt: req.prompt.clone(),
+                session_id: req.session_id.clone(),
+                turn_index: res.turn_index,
+                global_frame_start: res.global_frame_start,
+                global_frame_end: res.global_frame_end,
+                decoder: res.decoder_kind,
+                cancelled: false,
+                peak_vram_bytes,
+            })
+        }
+        Err(err) if cancel_flag.load(Ordering::Acquire) => {
+            warm_cache.insert(warm_key, WarmRunner::HyNomas(Box::new(warm)));
+            let _ = err;
+            Ok(HyNomasOutput {
+                mp4_bytes: Vec::new(),
+                width: req.width,
+                height: req.height,
+                num_frames: req.num_frames,
+                fps: req.fps,
+                seed: req.seed,
+                prompt: req.prompt.clone(),
+                session_id: req.session_id.clone(),
+                turn_index: turn_idx,
+                global_frame_start: 0,
+                global_frame_end: 0,
+                decoder: req.decoder,
+                cancelled: true,
+                peak_vram_bytes,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Spool Hy-Nomas MP4 video + canonical `result.canonical` JSON document into `invoke.spool`.
+pub fn write_hy_nomas_spool_outputs(
+    invoke: &executor_api::Invoke,
+    variant_name: &str,
+    out: &HyNomasOutput,
+) -> io::Result<(ResultRef, Vec<Output>)> {
+    validate_spool_dir_pub(&invoke.spool)?;
+    let size_bytes = out.mp4_bytes.len() as u64;
+    if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Hy-Nomas MP4 bytes ({size_bytes}) exceed max_output_bytes ({})",
+                invoke.max_output_bytes
+            ),
+        ));
+    }
+
+    let asset_ref = format!("attempt:{}/video/0", invoke.request_id);
+    let spool_file = invoke.spool.join("video-0");
+    write_spool_file_checked_pub(&spool_file, &out.mp4_bytes)?;
+
+    let mp4_digest = format!("sha256:{}", hex_digest(&out.mp4_bytes));
+    let outputs = vec![Output {
+        output_id: "video".into(),
+        asset_ref: asset_ref.clone(),
+        kind: "video".into(),
+        media_type: "video/mp4".into(),
+        size_bytes: Some(size_bytes),
+    }];
+
+    let doc = json!({
+        "video": {
+            "asset_ref": asset_ref,
+            "kind": "video",
+            "media_type": "video/mp4",
+            "width": out.width,
+            "height": out.height,
+            "frame_count": out.num_frames,
+            "fps": out.fps,
+            "digest": mp4_digest,
+            "length": size_bytes,
+            "seed": out.seed,
+        },
+        "model": variant_name,
+        "width": out.width,
+        "height": out.height,
+        "fps": out.fps,
+        "frame_count": out.num_frames,
+        "seed": out.seed,
+        "prompt": out.prompt,
+        "session_id": out.session_id,
+        "turn_index": out.turn_index,
+        "global_frame_start": out.global_frame_start,
+        "global_frame_end": out.global_frame_end,
+        "decoder": out.decoder.as_str(),
+    });
+    let doc_bytes = serde_json::to_vec(&doc)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    write_spool_file_checked_pub(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
+
+    let result_ref = ResultRef {
+        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+        length: doc_bytes.len() as u64,
+    };
+    Ok((result_ref, outputs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm_client::LlmHiddenStateQuery;
+
+    #[test]
+    fn hy_nomas_request_defaults_to_clean_dcae_v_and_parses_camera_and_optin_pixelumm() {
+        let req = HyNomasRequest::from_payload(
+            &json!({
+                "prompt": "A neon-lit Tokyo alley at midnight",
+                "camera_preset": "dolly_in",
+                "kv_precision": "int8",
+                "session_id": "world-1",
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(req.decoder, DecoderKind::DcAeV);
+        assert!(req.decoder.is_commercial_clean());
+        assert_eq!(req.kv_storage, KvStorageDtype::Int8);
+        assert_eq!(req.session_id, "world-1");
+        assert_eq!(req.width, 1280);
+        assert_eq!(req.height, 704);
+        assert_eq!(req.num_frames, 120);
+        assert_eq!(req.steps, 8);
+        assert_eq!(
+            req.camera,
+            CameraTrajectory::Preset {
+                preset: CameraPreset::DollyIn
+            }
+        );
+
+        let opt_in = HyNomasRequest::from_payload(
+            &json!({
+                "prompt": "Continue forward",
+                "decoder": "pixelumm",
+                "rollback_turn": true,
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(opt_in.decoder, DecoderKind::PixelUmm);
+        assert!(!opt_in.decoder.is_commercial_clean());
+        assert!(opt_in.rollback_turn);
+    }
+
+    #[test]
+    fn hy_nomas_llm_query_targets_qwen25_vl_l_out_25_without_final_norm() {
+        let q = LlmHiddenStateQuery::hy_nomas("A mountain lake", 0, Some(3584));
+        assert_eq!(q.layers, vec![25]);
+        assert_eq!(q.max_layer, Some(26), "max_layer is an exclusive count cap (l_out-25 -> 26)");
+        assert_eq!(q.drop_idx, 108, "must drop exact 108-token Qwen2.5-VL system prompt prefix");
+        assert_eq!(q.max_length, Some(1280 + 108));
+        assert!(!q.include_final_norm);
+        assert!(!q.hf_hidden_state_index);
+        assert_eq!(q.expected_hidden_dim, Some(3584));
+        assert!(q.prompt.contains("<|im_start|>user\n"));
+        assert!(q.prompt.contains("visual_description_long"));
+
+        let q2 = LlmHiddenStateQuery::hy_nomas("Camera pans left", 1, Some(3584));
+        assert_eq!(q2.max_layer, Some(26));
+        assert_eq!(q2.drop_idx, 108);
+        assert!(q2.prompt.contains("description_change"));
+    }
+
+    #[test]
+    fn bounded_session_pool_enforces_lru_cap() {
+        let mut pool = BoundedSessionPool::new(2);
+        assert!(pool.insert("s1".into(), 1u32).is_none());
+        assert!(pool.insert("s2".into(), 2u32).is_none());
+        assert_eq!(pool.len(), 2);
+        // Touch s1 so s2 becomes LRU.
+        let v1 = pool.take("s1").unwrap();
+        assert_eq!(v1, 1);
+        assert!(pool.insert("s1".into(), 10).is_none());
+        // Inserting s3 must evict s2, keeping s1 and s3.
+        let evicted = pool.insert("s3".into(), 3).unwrap();
+        assert_eq!(evicted, ("s2".into(), 2));
+        assert_eq!(pool.len(), 2);
+        assert!(pool.contains_key("s1"));
+        assert!(pool.contains_key("s3"));
+        assert!(!pool.contains_key("s2"));
+    }
+}
