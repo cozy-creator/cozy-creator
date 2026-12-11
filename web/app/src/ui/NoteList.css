@@ -18,6 +18,9 @@
   flex-direction: column;
   gap: 6px;
 }
+.note-stack:empty {
+  display: none;
+}
 /* One line each (Paul, 11-16): never wraps or grows, its words cut short with an ellipsis, its buttons on the line. */
 .note {
   display: flex;
@@ -30,7 +33,6 @@
   box-shadow: 0 8px 24px var(--shadow);
   font-size: var(--body);
   pointer-events: auto;
-  animation: open-up 140ms ease-out;
 }
 .note[data-opens] {
   cursor: pointer;
@@ -89,7 +91,6 @@
   font-size: var(--body);
   pointer-events: auto;
   outline: none;
-  animation: open-up 90ms ease-out;
 }
 .note-open-head {
   display: flex;

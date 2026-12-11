@@ -1,5 +1,7 @@
+import { motion } from "framer-motion"
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { POPOVER_TRANSITION } from "./motion"
 
 /** A right click's menu at the pointer, over everything: a click off it or Esc shuts it. The keys go to its first item, the arrows,
  *  Home and End move between its items, and shut, it gives the keys back to what had them when it opened (cl-1052). */
@@ -37,9 +39,18 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
   const left = Math.max(8, Math.min(x, window.innerWidth - 300))
   const top = Math.max(8, Math.min(y, window.innerHeight - 340))
   return createPortal(
-    <div ref={shell} className="asset-menu" role="menu" aria-label={label} style={{ left, top }}>
+    <motion.div
+      ref={shell}
+      className="asset-menu"
+      role="menu"
+      aria-label={label}
+      initial={{ opacity: 0, y: -4, scale: 0.96 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={POPOVER_TRANSITION}
+      style={{ left, top, transformOrigin: "top left" }}
+    >
       {children}
-    </div>,
+    </motion.div>,
     document.body,
   )
 }

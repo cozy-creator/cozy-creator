@@ -1,8 +1,10 @@
 import { useQuery } from "@tanstack/react-query"
+import { AnimatePresence, motion } from "framer-motion"
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from "react"
 import { ApiError } from "../api/client"
 import { statusQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
+import { ACCORDION_TRANSITION } from "../ui/motion"
 
 /** A refusal as Calcifer said it: its message and its remedy. Never `next`: the page shows no commands to paste (Paul, 11-16). */
 /** With `plain`, only what went wrong. */
@@ -115,26 +117,38 @@ export function Confirm({
       <button type="button" className={`tb ${danger ? "danger" : ""}`} disabled={disabled} aria-expanded={asking} onClick={() => setAsking(!asking)}>
         {label}
       </button>
-      {asking && (
-        <div className="confirm">
-          <div className="says">{says}</div>
-          <div className="row end">
-            <button type="button" className="tb" onClick={() => setAsking(false)}>
-              Not now
-            </button>
-            <button
-              type="button"
-              className={`tb ${danger ? "danger" : "primary"}`}
-              onClick={() => {
-                setAsking(false)
-                onYes()
-              }}
-            >
-              {yes}
-            </button>
-          </div>
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {asking && (
+          <motion.div
+            key="confirm"
+            className="confirm-wrap"
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={ACCORDION_TRANSITION}
+            style={{ overflow: "hidden" }}
+          >
+            <div className="confirm">
+              <div className="says">{says}</div>
+              <div className="row end">
+                <button type="button" className="tb" onClick={() => setAsking(false)}>
+                  Not now
+                </button>
+                <button
+                  type="button"
+                  className={`tb ${danger ? "danger" : "primary"}`}
+                  onClick={() => {
+                    setAsking(false)
+                    onYes()
+                  }}
+                >
+                  {yes}
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </>
   )
 }

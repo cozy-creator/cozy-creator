@@ -260,6 +260,42 @@ function Canvas({
     if (saveViewport(id, viewport)) keepView({ viewport })
   }, [keepView])
   const focusedName = useSignal(store.focusedName)
+  useSignal(store.servedRevision)
+  const servedBoxName = focusedName ? store.servedName(focusedName) : null
+  const sentFocus = useRef<{ id: string; name: string } | null>(null)
+  const focusSeq = useRef(0)
+  const focusAbort = useRef<AbortController | null>(null)
+  const focusChain = useRef<Promise<void>>(Promise.resolve())
+  // Tell Calcifer which box is focused (or none), so predictive prefetch warms only that box's model.
+  useEffect(() => {
+    const id = projectId ?? store.projectId
+    const target = id && active ? servedBoxName : null
+    const prev = sentFocus.current
+    const clearPrev = prev && (prev.id !== id || prev.name !== target) && (prev.id !== id || !target) ? prev.id : null
+    const setNext = id && target && (prev?.id !== id || prev?.name !== target) ? { id, name: target } : null
+    if (!clearPrev && !setNext) return
+    sentFocus.current = setNext
+    const seq = ++focusSeq.current
+    focusAbort.current?.abort()
+    const controller = new AbortController()
+    focusAbort.current = controller
+    focusChain.current = focusChain.current.then(async () => {
+      if (focusSeq.current !== seq) return
+      if (clearPrev) await client.focus(clearPrev, null, controller.signal).catch(() => {})
+      if (focusSeq.current !== seq) return
+      if (setNext) await client.focus(setNext.id, setNext.name, controller.signal).catch(() => {})
+    })
+  }, [client, store, projectId, active, servedBoxName])
+  useEffect(() => () => {
+    const prev = sentFocus.current
+    focusSeq.current++
+    focusAbort.current?.abort()
+    focusAbort.current = null
+    if (prev) {
+      sentFocus.current = null
+      void focusChain.current.then(() => client.focus(prev.id, null).catch(() => {}))
+    }
+  }, [client])
   // A canvas's first box makes its project: kept from then on.
   useEffect(() => {
     if (store.projectId) canvases.set(store.projectId, store)

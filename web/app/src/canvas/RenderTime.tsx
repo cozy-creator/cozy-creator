@@ -1,5 +1,7 @@
+import { AnimatePresence, motion } from "framer-motion"
 import { useEffect, useRef } from "react"
 import { Icon } from "../ui/Icon"
+import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
 import type { ElementView } from "./CanvasStore"
 import { useCanvasStore } from "./context"
@@ -77,13 +79,26 @@ export function SlowNotice({ name, view }: { name: string; view: ElementView }) 
   const open = Boolean(view.slowOpen && faster)
   const close = () => store.patch(store.resolveName(name), { slowOpen: undefined })
   useClosesInPlace(open, (element) => Boolean(own.current?.contains(element) || element.closest(".slow-here")?.getAttribute("data-box") === name), close)
-  if (!open || !faster) return null
   return (
-    <div ref={own} className="status slow-notice canvas-control" role="group" aria-label="Slow here">
-      <p>{faster.line}</p>
-      <p>{faster.rent.line}</p>
-      <RenderOnNew name={name} sku={faster.rent.sku} onDone={close} />
-      <CloseInPlace onClose={close} />
-    </div>
+    <AnimatePresence>
+      {open && faster && (
+        <motion.div
+          key="slow-notice"
+          ref={own}
+          className="status slow-notice canvas-control"
+          role="group"
+          aria-label="Slow here"
+          initial={{ opacity: 0, y: -6, scale: 0.98 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: -4, scale: 0.98 }}
+          transition={POPOVER_TRANSITION}
+        >
+          <p>{faster.line}</p>
+          <p>{faster.rent.line}</p>
+          <RenderOnNew name={name} sku={faster.rent.sku} onDone={close} />
+          <CloseInPlace onClose={close} />
+        </motion.div>
+      )}
+    </AnimatePresence>
   )
 }

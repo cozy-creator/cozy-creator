@@ -1,4 +1,5 @@
 import type { ElementView } from "./CanvasStore"
+import { AnimatePresence } from "framer-motion"
 import { type CSSProperties, useState } from "react"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
@@ -24,13 +25,13 @@ function ToolName({ name }: { name: string }) {
   )
 }
 
-/** Models & LoRAs, the same for every tool with model slots: it opens the one picker, in place under the tool, and closes it. */
+/** Overrides (models & LoRAs), the same for every tool with model slots: it opens the one picker, in place under the tool, and closes it. */
 function ModelsButton({ name, open, onToggle }: { name: string; open: boolean; onToggle(): void }) {
   const store = useCanvasStore()
   const view = useElement(name)
   const tools = useSignal(store.tools)
   if (!slotsOf(tools.get(view?.asset?.tool ?? "")).length) return null
-  return <button type="button" className="image-models" aria-label="Models and LoRAs" aria-expanded={open} onClick={onToggle}>Models &amp; LoRAs</button>
+  return <button type="button" className="image-models" aria-label="Overrides" aria-expanded={open} onClick={onToggle}>Overrides</button>
 }
 
 /** Beneath every node with a tool, the same for every tool and kind (Paul, 11-12: "We should make this a standard type of interface"): its
@@ -44,7 +45,9 @@ export function ToolLine({ name, view, width }: { name: string; view: ElementVie
         <ToolName name={name} />
         <ModelsButton name={name} open={picking} onToggle={() => setPicking((now) => !now)} />
       </div>
-      {picking && <ModelPicker name={name} onClose={() => setPicking(false)} />}
+      <AnimatePresence>
+        {picking && <ModelPicker key="picker" name={name} onClose={() => setPicking(false)} />}
+      </AnimatePresence>
       <ModelConfig name={name} />
     </div>
   )

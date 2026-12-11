@@ -334,6 +334,8 @@ export class CanvasStore {
   readonly viewing = signal<string | null>(null)
   /** The one asset shown in the viewport-sized Focus surface. */
   readonly focusedName = signal<string | null>(null)
+  /** Bumped whenever Calcifer's known (`served`) name for any box changes, e.g. when a rename lands. */
+  readonly servedRevision = signal(0)
   readonly focusEntering = signal(false)
   /** Aligns the canvas media with the measured Focus viewer before revealing its controls. */
   enterFocus: (room: { x: number; y: number; width: number; height: number } | null) => void = () => {}
@@ -581,6 +583,12 @@ export class CanvasStore {
   resolveName(name: string): string {
     if (this.views.has(name)) return name
     return this.aliases.get(name) ?? name
+  }
+
+  private setServed(id: string, name: string) {
+    if (this.served.get(id) === name) return
+    this.served.set(id, name)
+    this.servedRevision.set(this.servedRevision.get() + 1)
   }
 
   /** What Calcifer calls it: a rename on its way says the name it had until it lands. */
@@ -1225,7 +1233,7 @@ export class CanvasStore {
     this.ids.set(name, id)
     this.namesById.set(id, name)
     // Drawn again, a box keeps what Calcifer calls it: a rename on its way hasn't reached it.
-    if (!this.served.has(id)) this.served.set(id, name)
+    if (!this.served.has(id)) this.setServed(id, name)
     const view = this.views.get(name)!
     const width = row.w ?? widthFor(view)
     this.rememberPose(name, { ...row, w: width })
@@ -2271,7 +2279,7 @@ export class CanvasStore {
     const view = this.views.get(from)
     const id = this.ids.get(from)
     if (!view || !id) return
-    if (!ours) this.served.set(id, to)
+    if (!ours) this.setServed(id, to)
     this.views.delete(from)
     this.ids.delete(from)
     if (this.dragging.delete(from)) this.dragging.add(to)
@@ -3141,7 +3149,7 @@ export class CanvasStore {
         if (hidden.filter((name) => this.heldBack.delete(name)).length) this.readWhole()
         for (const name of back) {
           const id = this.ids.get(name)
-          if (id) this.served.set(id, name)
+          if (id) this.setServed(id, name)
           this.patch(name, { pending: at })
         }
         for (const { from } of renamed) if (this.renames.has(from)) this.renamedAt.set(from, at)
@@ -3613,7 +3621,7 @@ export class CanvasStore {
           const made: Partial<T> | undefined = answer.made ? answer.made[i] : {}
           if (!made) return
           if (made.name) {
-            this.served.set(node.id, made.name)
+            this.setServed(node.id, made.name)
             // Another writer took the name, unless a rename has moved it on since.
             if (made.name !== name && this.namesById.get(node.id) === name) this.moveName(name, made.name)
           }
@@ -3857,7 +3865,7 @@ export class CanvasStore {
       send: (served, write) => this.client.rename(this.projectId!, served, free, write),
       edit,
       done: () => {
-        this.served.set(id, free)
+        this.setServed(id, free)
         const at = nextProjectOrder()
         for (const [orig, target] of this.renames) {
           if (target === free) this.renamedAt.set(orig, at)

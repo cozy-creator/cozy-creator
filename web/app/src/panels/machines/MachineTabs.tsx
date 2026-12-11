@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
+import { AnimatePresence, motion, useIsPresent } from "framer-motion"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { Link } from "react-router-dom"
@@ -6,6 +7,7 @@ import { machinesQuery, projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import type { Machine, Operation } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
+import { POPOVER_TRANSITION } from "../../ui/motion"
 import { Bar } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, waitWords, workWords } from "../runs/words"
@@ -162,6 +164,7 @@ function Row({ doing, boxes, to, activity }: { doing: Doing; boxes: Map<number, 
  *  until a press elsewhere or Escape. */
 function Activity({ machine, doing, boxes, to, chip, projectId, readable, locked, close }: { machine: Machine; doing: Doing[]; boxes: Map<number, string>; to: (rest?: string) => string; chip: HTMLElement; projectId: string | null; readable: boolean; locked: boolean; close: () => void }) {
   const held = useRef<HTMLDivElement>(null)
+  const isPresent = useIsPresent()
   const [at, setAt] = useState<{ top: number; right: number } | null>(null)
   useLayoutEffect(() => {
     const place = () => {
@@ -173,6 +176,7 @@ function Activity({ machine, doing, boxes, to, chip, projectId, readable, locked
     return () => window.removeEventListener("resize", place)
   }, [chip])
   useEffect(() => {
+    if (!isPresent) return
     const away = (event: PointerEvent) => {
       const target = event.target as globalThis.Node
       if (!held.current?.contains(target) && !chip.contains(target)) close()
@@ -186,14 +190,29 @@ function Activity({ machine, doing, boxes, to, chip, projectId, readable, locked
       window.removeEventListener("pointerdown", away)
       window.removeEventListener("keydown", key)
     }
-  }, [chip, close])
+  }, [chip, close, isPresent])
   const details = (
     <Link className="more" to={to(`machines/${encodeURIComponent(stableName(machine))}`)} onClick={close}>
       Details
     </Link>
   )
   return (
-    <div className="activity" ref={held} role="dialog" aria-label={`What ${called(machine)} is doing`} style={at ? { top: at.top, right: at.right } : { visibility: "hidden" }}>
+    <motion.div
+      className="activity"
+      data-exiting={isPresent ? undefined : ""}
+      ref={held}
+      role="dialog"
+      aria-label={`What ${called(machine)} is doing`}
+      initial={{ opacity: 0, y: -6, scale: 0.97 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: -4, scale: 0.97 }}
+      transition={POPOVER_TRANSITION}
+      style={{
+        ...(at ? { top: at.top, right: at.right } : { visibility: "hidden" }),
+        transformOrigin: "top right",
+        pointerEvents: isPresent ? undefined : "none",
+      }}
+    >
       <header>
         <Spec machine={machine} now={Date.now()} />
       </header>
@@ -214,7 +233,7 @@ function Activity({ machine, doing, boxes, to, chip, projectId, readable, locked
       <footer>
         {readable ? <Checks machine={machine}>{details}</Checks> : <div className="checks">{locked && <span className="said">This project is locked. Unlock it to render here.</span>}{details}</div>}
       </footer>
-    </div>
+    </motion.div>
   )
 }
 
@@ -327,7 +346,9 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
           {renting && <span className="ptab add">+</span>}
         </div>
       </div>
-      {open && shown && <Activity machine={shown} doing={doing(shown)} boxes={boxes} to={to} chip={open.chip} projectId={projectId} readable={readable} locked={locked} close={() => setOpen(null)} />}
+      <AnimatePresence>
+        {open && shown && <Activity key={shown.name} machine={shown} doing={doing(shown)} boxes={boxes} to={to} chip={open.chip} projectId={projectId} readable={readable} locked={locked} close={() => setOpen(null)} />}
+      </AnimatePresence>
     </>
   )
 }

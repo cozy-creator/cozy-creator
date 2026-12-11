@@ -1,9 +1,13 @@
 //! A project's guesses (cl-1104, Paul 11-16: "when a user attaches a tool, like the qwen image 2.1 tool, we could figure out what
 //! machine, if we got a request, that request would land on. On that machine, we can pre-emptively install packages + models"): what
-//! a render of each of its boxes would run, on the machine a render of it would go to now, for `prefetch::Lists` to have that machine
-//! get ready in the background. Guessed while a page shows the project: as it opens, as its boxes change (a tool put on a box, a
-//! box's request edited, a box deleted), each settled a moment, and as a machine comes up or the one guessed on goes. Closed, its
-//! guesses end.
+//! a render of the active box would run, on the machine a render of it would go to now, for `prefetch::Lists` to have that machine
+//! get ready in the background.
+//!
+//! Owner decision (2026-12-11, Paul): Never prefetch untouched/historical boxes across the whole project when a project opens
+//! (`"shown"`) or a server starts (`"a machine came"`). Skip already-rendered boxes whose latest/approved version already matches
+//! current inputs (`not_a_draft` without requiring `pin.is_some()`). Prefetch ONLY the 1 currently focused box with a tool attached
+//! (`POST /v1/projects/{id}/focus`), or else the 1 most-recently-edited active draft in this open session (`MAX_ACTIVE_GUESSES = 1`).
+//! Unfocusing, switching focus, rendering, or deleting the active box drops its guess immediately. Closed, its guesses end.
 //!
 //! A box's machine is the one placement would send its render to (`placement::soonest`, by what each machine has of it), of the
 //! machines that serve now: nothing is started, rented or waited for to hold a guess. It stays where it is guessed unless another
@@ -37,8 +41,9 @@ use crate::{api::Api, placement, plan, prefetch::Guess, store::now_ms};
 const SETTLE: Duration = Duration::from_millis(300);
 /// What machines said settles this long: a load that moved needs no guess sooner.
 const LOADS: Duration = Duration::from_millis(800);
-/// The most boxes a project guesses for: its first, in its order.
-const BOXES: usize = 64;
+/// The most active boxes a project guesses for at once: only the single focused box with a tool attached, or the single
+/// most-recently-edited active draft in this open session (Owner decision 2026-12-11, Paul).
+const MAX_ACTIVE_GUESSES: usize = 1;
 /// A box's guess waits this long for its package and its models' cards, as its estimate does (`fit`).
 const READ: Duration = Duration::from_secs(20);
 /// The most guess rounds of a project that go at once: an edit made while one reads starts its own, and the newest stands.
@@ -89,22 +94,112 @@ fn kept(api: &Api, project: &Project, folder: &str, (name, with, kind, made): (&
     (request_key(with, kind, made, project.draft_seed(name), request.as_ref()) == memo.key).then_some(guess)
 }
 
-/// Each box as it is written (`draft` of its tool and `Doc::authoring_fields`) and when that was last new to a round, by project folder
-/// and box (cl-1278): the box touched last (made, a tool put on it, its words or models edited) is the likeliest rendered next, so its
-/// machine's prepare list has it first (`Lists::send`).
-static TOUCHED: LazyLock<Mutex<std::collections::HashMap<(String, String), (u64, Instant)>>> = LazyLock::new(Mutex::default);
+/// Per-open-session record of each box's draft hash (`draft` of its tool and `Doc::authoring_fields`) and when that draft was last
+/// changed by the user in this session (`None` for boxes already present at project open that haven't been edited since).
+/// Owner decision (2026-12-11, Paul): baseline existing boxes on `"shown"` without prefetching them; prefetch ONLY the 1 currently
+/// focused box with a tool attached or the 1 most-recently-edited active draft in this session (`MAX_ACTIVE_GUESSES`).
+#[derive(Default)]
+struct Touched {
+    baselined: bool,
+    round: u64,
+    boxes: std::collections::HashMap<String, (u64, Option<Instant>)>,
+}
 
-/// When box `name`, its tool `with` and its `fields` as written, was last new to a round: `now`, this round's, if it is. Its words
-/// count: `made` holds only its models and LoRAs, and an edit of words alone tied with every box in 44393630046. A round begun before
-/// the one that last found it new changes nothing (`ROUNDS`).
-fn touched(folder: &str, name: &str, with: &str, fields: &Map<String, Value>, now: Instant) -> Instant {
-    let draft = draft(with, fields);
-    let mut held = lock(&TOUCHED);
-    let at = held.entry((folder.to_owned(), name.to_owned())).or_insert((draft, now));
-    if at.0 != draft && now >= at.1 {
-        *at = (draft, now);
+impl Touched {
+    /// Update this open session's baseline/edit state from `asking` and select at most `MAX_ACTIVE_GUESSES` boxes to prefetch.
+    /// Returns `None` if a newer round has already observed this session.
+    fn observe(
+        &mut self,
+        asking: &Asking,
+        round: u64,
+        now: Instant,
+        baseline: bool,
+        focused: Option<&(String, Instant)>,
+    ) -> Option<(Vec<Boxed>, Vec<(String, &'static str)>)> {
+        if round < self.round {
+            return None;
+        }
+        self.round = round;
+        let is_baseline = baseline || !self.baselined;
+        let mut skipped: Vec<(String, &'static str)> = vec![];
+        let mut focused_box: Option<Boxed> = None;
+        let mut edited_candidates: Vec<(usize, Boxed)> = vec![];
+
+        if is_baseline {
+            self.baselined = true;
+            self.boxes.clear();
+        }
+
+        let doc = &asking.doc;
+        for (pos, &i) in doc.order.iter().enumerate() {
+            let name = &doc.assets[i].name;
+            let with = doc.target(i);
+            let key = draft(&with, &doc.authoring_fields(i));
+            let is_focused = focused.is_some_and(|(held, _)| held == name);
+            let draft_skip = not_a_draft(asking, i);
+
+            let edited_at = if is_baseline {
+                self.boxes.insert(name.clone(), (key, None));
+                None
+            } else {
+                match self.boxes.get_mut(name) {
+                    Some(entry) => {
+                        if draft_skip.is_some() {
+                            *entry = (key, None);
+                        } else if entry.0 != key && entry.1.is_none_or(|prev| now >= prev) {
+                            *entry = (key, Some(now));
+                        }
+                        entry.1
+                    }
+                    None => {
+                        let at = draft_skip.is_none().then_some(now);
+                        self.boxes.insert(name.clone(), (key, at));
+                        at
+                    }
+                }
+            };
+
+            if is_focused {
+                if let Some(why) = no_model_tool(asking, i) {
+                    skipped.push((name.clone(), why));
+                } else {
+                    let at = focused.map(|(_, at)| *at).unwrap_or(now);
+                    let at = edited_at.map_or(at, |edited| edited.max(at));
+                    focused_box = Some((name.clone(), with, doc.assets[i].kind.clone(), doc.assets[i].made.clone(), doc.media_read(i), at));
+                }
+                continue;
+            }
+
+            if let Some(why) = draft_skip {
+                skipped.push((name.clone(), why));
+                continue;
+            }
+
+            let Some(touched) = edited_at else {
+                skipped.push((name.clone(), "it wasn't edited in this session"));
+                continue;
+            };
+
+            edited_candidates.push((pos, (name.clone(), with, doc.assets[i].kind.clone(), doc.assets[i].made.clone(), doc.media_read(i), touched)));
+        }
+
+        // Deleted boxes vanish immediately from the session record.
+        self.boxes.retain(|name, _| doc.assets.iter().any(|asset| asset.name == *name));
+
+        if let Some(focused_box) = focused_box {
+            for (_, boxed) in edited_candidates {
+                skipped.push((boxed.0, "only the focused box is prefetched"));
+            }
+            return Some((vec![focused_box], skipped));
+        }
+
+        edited_candidates.sort_by(|(pos_a, box_a), (pos_b, box_b)| box_b.5.cmp(&box_a.5).then_with(|| pos_a.cmp(pos_b)));
+        for (_, boxed) in edited_candidates.drain(MAX_ACTIVE_GUESSES.min(edited_candidates.len())..) {
+            skipped.push((boxed.0, "only the most recently edited draft is prefetched"));
+        }
+        let boxes = edited_candidates.into_iter().map(|(_, boxed)| boxed).collect();
+        Some((boxes, skipped))
     }
-    at.1
 }
 
 /// Why each box isn't guessed, by project folder and box ("" for the project), said once until it changes (cl-1123: Paul's picture box
@@ -131,20 +226,29 @@ fn guessed(folder: &str, name: &str) {
     said.remove(&(folder.to_owned(), name.to_owned()));
 }
 
-/// Why box `i` isn't a draft its Render would make, if it isn't: it has no tool, Cozy makes it itself, or it approves a take of what
-/// it asks now. One with a tool approving anything else is one (cl-1123; Paul, 11-17: "I just attached qwen image 2.1, to an image,
-/// and typed up a prompt, but it didn't pre-fetch the iTi prompt-enhancer until I pushed render"): the picture put on it, or a take
-/// of what it asked before, is what its Render edits or makes again.
-fn not_a_draft(asking: &Asking, i: usize) -> Option<&'static str> {
-    let (doc, stand) = (&asking.doc, &asking.stand[i]);
+/// Why box `i` has no model to prefetch regardless of focus: it has no tool, or Cozy runs it itself.
+fn no_model_tool(asking: &Asking, i: usize) -> Option<&'static str> {
+    let doc = &asking.doc;
     if !doc.makes(i) {
         return Some("it has no tool");
     }
     if doc.tool(i).is_some() {
         return Some("Cozy makes it itself, with no model");
     }
+    None
+}
+
+/// Why box `i` isn't a draft its Render would make, if it isn't: it has no tool, Cozy makes it itself, or it already has a take
+/// (approved or current) of what it asks now (Owner decision 2026-12-11, Paul: skip already-rendered boxes regardless of `pin`).
+/// One with a tool whose picture is a raw file or a take of what it asked before is still a draft (cl-1123; Paul, 11-17: "I just
+/// attached qwen image 2.1, to an image, and typed up a prompt, but it didn't pre-fetch the iTi prompt-enhancer until I pushed render").
+fn not_a_draft(asking: &Asking, i: usize) -> Option<&'static str> {
+    if let Some(why) = no_model_tool(asking, i) {
+        return Some(why);
+    }
+    let (doc, stand) = (&asking.doc, &asking.stand[i]);
     let take = |(number, now): (u32, &String)| asking.lock.asset(&doc.assets[i].name).and_then(|held| held.version(number)).is_some_and(|version| version.inputs == *now);
-    (doc.assets[i].pin.is_some() && stand.version().zip(stand.inputs.as_ref()).is_some_and(take)).then_some("it approves a take of what it asks now")
+    stand.version().zip(stand.inputs.as_ref()).is_some_and(take).then_some("it already has a take of what it asks now")
 }
 
 /// Local code carried to a machine by a guess (`item`), by machine and its package's manifest: written there once, its source as staged.
@@ -169,7 +273,7 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
     if project.guessing.swap(true, Ordering::AcqRel) {
         return;
     }
-    let (api, open, folder) = (api.clone(), Arc::downgrade(project), project.folder.dir.to_string_lossy().into_owned());
+    let (api, open, folder, mut focused) = (api.clone(), Arc::downgrade(project), project.folder.dir.to_string_lossy().into_owned(), project.focused.subscribe());
     runtime.spawn(async move {
         let (mut edits, mut closed) = (crate::events::edits(), CLOSED.subscribe());
         let (mut arrivals, mut machines) = (api.machines.arrivals.subscribe(), api.calcifer.machines_changed());
@@ -181,16 +285,17 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
         // typed edit waited behind in 44199938129) starts its own as it settles. The newest round to finish stands (`applied`); an
         // older one finishing after it changes nothing, and none does once the project closes.
         let applied = Arc::new(Mutex::new(0_u64));
+        let touched = Arc::new(Mutex::new(Touched::default()));
         let (ended, mut ending) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let (mut started, mut going, mut began) = (0_u64, 0_usize, None::<Instant>);
+        let (mut started, mut going, mut began, mut baselined) = (0_u64, 0_usize, None::<Instant>, false);
         loop {
-            if stale && going < ROUNDS {
+            if stale && going < if baselined { ROUNDS } else { 1 } {
                 // An edit that came while it guessed settles as an edit, whatever else moved (44068453992: one waited 800 ms).
-                if edits.has_changed().unwrap_or(false) && open.upgrade().is_some_and(|project| super::revision(&project.folder.dir) != read) {
+                if started > 0 && edits.has_changed().unwrap_or(false) && open.upgrade().is_some_and(|project| super::revision(&project.folder.dir) != read) {
                     why = Cow::Borrowed("edited");
                 }
                 match why.as_ref() {
-                    "shown" => {}
+                    "shown" | "focused" => {}
                     "edited" if began.is_some_and(|at: Instant| at.elapsed() < SETTLE) => tokio::time::sleep(SETTLE).await,
                     "edited" => {}
                     _ => tokio::time::sleep(LOADS).await,
@@ -200,22 +305,25 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
                 edits.borrow_and_update();
                 arrivals.borrow_and_update();
                 machines.borrow_and_update();
+                focused.borrow_and_update();
                 read = super::revision(&project.folder.dir);
                 load = loads();
-                (started, going, began) = (started + 1, going + 1, Some(Instant::now()));
-                let (api, folder, why, applied, ended, round) = (api.clone(), folder.clone(), why.clone(), applied.clone(), ended.clone(), started);
+                let now = Instant::now();
+                (started, going, began) = (started + 1, going + 1, Some(now));
+                let (api, folder, why, applied, touched, ended, round) = (api.clone(), folder.clone(), why.clone(), applied.clone(), touched.clone(), ended.clone(), started);
+                let baseline = why == "shown";
                 tokio::spawn(async move {
                     let began = std::time::Instant::now();
-                    let guesses = guesses(&api, &project).await;
+                    let guesses = guesses(&api, &project, &touched, round, now, baseline).await;
                     drop(project);
                     let mut newest = lock(&*applied);
-                    match round > *newest {
-                        true => {
+                    match guesses.filter(|_| round > *newest) {
+                        Some(guesses) => {
                             *newest = round;
                             crate::prefetch::say(&folder, || format!("{folder}: {} guesses in {} ms ({why})", guesses.len(), began.elapsed().as_millis()));
                             api.machines.lists.guess(&api.machines, &folder, guesses);
                         }
-                        false => crate::prefetch::say(&folder, || format!("{folder}: a newer round's guesses stand over these, {} ms ({why})", began.elapsed().as_millis())),
+                        None => crate::prefetch::say(&folder, || format!("{folder}: a newer round's guesses stand over these, {} ms ({why})", began.elapsed().as_millis())),
                     }
                     drop(newest);
                     let _ = ended.send(());
@@ -223,12 +331,19 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
                 stale = false;
             }
             tokio::select! {
-                Some(()) = ending.recv() => going -= 1,
+                Some(()) = ending.recv() => {
+                    going -= 1;
+                    baselined = true;
+                }
                 changed = closed.changed() => {
                     if changed.is_err() || open.strong_count() == 0 {
                         break;
                     }
                 }
+                changed = focused.changed() => match changed {
+                    Ok(()) => (stale, why) = (true, Cow::Borrowed("focused")),
+                    Err(_) => break,
+                },
                 changed = edits.changed() => match (changed, open.upgrade()) {
                     (Ok(()), Some(project)) => {
                         if super::revision(&project.folder.dir) != read {
@@ -260,66 +375,53 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
         *lock(&*applied) = u64::MAX;
         api.machines.lists.guess_closed(&api.machines, &folder);
         lock(&MADE).retain(|(at, _), _| *at != folder);
-        lock(&TOUCHED).retain(|(at, _), _| *at != folder);
         lock(&UNGUESSED).retain(|(at, _), _| *at != folder);
     });
 }
 
-/// `project`'s guesses as it stands: one for each box a render would make, where a machine that serves could run it. Why a box has
-/// none is said (`unguessed`).
-async fn guesses(api: &Arc<Api>, project: &Arc<Project>) -> Vec<Guess> {
+/// `project`'s guesses as it stands: at most `MAX_ACTIVE_GUESSES` (focused box with a tool, or the most-recently-edited active draft),
+/// where a machine that serves could run it. Returns `None` if a newer round already superseded this one.
+async fn guesses(api: &Arc<Api>, project: &Arc<Project>, touched: &Mutex<Touched>, round: u64, now: Instant, baseline: bool) -> Option<Vec<Guess>> {
     // Its runs, which its times on each machine stand on, are its own: read in its storage, as its estimates are (`fit`).
     let scope = match crate::private_io::of_path(&project.folder.dir) {
         Ok(scope) => scope,
         Err(e) => {
             unguessed(&project.folder.dir.to_string_lossy(), "", &format!("its storage can't be read: {}", e.message));
-            return vec![];
+            return Some(vec![]);
         }
     };
-    crate::private_io::context(scope, guesses_in(api, project)).await
+    crate::private_io::context(scope, guesses_in(api, project, touched, round, now, baseline)).await
 }
 
-async fn guesses_in(api: &Arc<Api>, project: &Arc<Project>) -> Vec<Guess> {
+async fn guesses_in(api: &Arc<Api>, project: &Arc<Project>, touched: &Mutex<Touched>, round: u64, now: Instant, baseline: bool) -> Option<Vec<Guess>> {
     let folder = project.folder.dir.to_string_lossy().into_owned();
     if let Err(e) = project.require_view() {
         unguessed(&folder, "", &format!("its view isn't open: {}", e.message));
-        return vec![];
+        return Some(vec![]);
     }
     // What each box's render would send, which its function's needs rules read (cl-1103).
     let Some(asking) = Asking::of(&project.folder) else {
         unguessed(&folder, "", "its boxes can't be read");
-        return vec![];
+        return Some(vec![]);
     };
-    // What a render of each box would make: each draft with a tool of a package (`not_a_draft`), the first `BOXES`.
-    let (mut drafts, now) = (0, Instant::now());
-    let mut boxes: Vec<Boxed> = vec![];
-    for &i in &asking.doc.order {
-        let (doc, name) = (&asking.doc, &asking.doc.assets[i].name);
-        match not_a_draft(&asking, i) {
-            Some(why) => unguessed(&folder, name, why),
-            None if drafts == BOXES => unguessed(&folder, name, &format!("a project guesses its first {BOXES} drafts")),
-            None => {
-                drafts += 1;
-                let (with, made) = (doc.target(i), doc.assets[i].made.clone());
-                let touched = touched(&folder, name, &with, &doc.authoring_fields(i), now);
-                boxes.push((name.clone(), with, doc.assets[i].kind.clone(), made, doc.media_read(i), touched));
-            }
-        }
+    let focused = project.focused.borrow().clone();
+    let (boxes, skipped) = lock(touched).observe(&asking, round, now, baseline, focused.as_ref())?;
+    for (name, why) in skipped {
+        unguessed(&folder, &name, why);
     }
-    lock(&TOUCHED).retain(|(at, name), _| *at != folder || boxes.iter().any(|(held, ..)| held == name));
+    lock(&MADE).retain(|(at, name), _| *at != folder || boxes.iter().any(|(held, ..)| held == name));
     if boxes.is_empty() {
-        return vec![];
+        return Some(vec![]);
     }
     let on = match crate::runs::unnamed_set(api, Some(&project.id)).await {
         Ok(on) => on,
         Err(e) => {
             unguessed(&folder, "", &format!("its machines can't be read: {}", e.message));
-            return vec![];
+            return Some(vec![]);
         }
     };
     let (hub, host) = (api.machines.hubs.default_origin(), Host::new(api));
     // A box an edit didn't change keeps its guess: only the others are guessed again. The guesses stay in the boxes' order.
-    lock(&MADE).retain(|(at, name), _| *at != folder || boxes.iter().any(|(held, ..)| held == name));
     let order: Vec<String> = boxes.iter().map(|(name, ..)| name.clone()).collect();
     let (mut kept_now, mut fresh) = (vec![], vec![]);
     for boxed in boxes {
@@ -363,7 +465,7 @@ async fn guesses_in(api: &Arc<Api>, project: &Arc<Project>) -> Vec<Guess> {
         .collect();
     let mut all: Vec<Guess> = kept_now.into_iter().chain(made).collect();
     all.sort_by_key(|guess| order.iter().position(|name| *name == guess.asset));
-    all
+    Some(all)
 }
 
 /// What a box's guess came to: made; nothing, and why (its package makes nothing of its kind, it is an encrypted project's own
@@ -586,4 +688,253 @@ fn recorded(api: &Arc<Api>, project: &Project, hub: &str, renderer: &Renderer) -
     let hub = crate::runs::hub(api, hub);
     let key = format!("{}@{} {hub}", renderer.package, renderer.release);
     Ok(project.folder.reading_lock(|lock| lock.releases.get(&key).cloned())?.unwrap_or_else(|| renderer.digest.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{
+        folder::{Files, Folder, Lock, Version},
+        format::Doc,
+        written::{Boxed as WrittenBox, Written},
+    };
+    use serde_json::json;
+
+    fn image_box(name: &str, tool: Option<&str>, prompt: &str, approved: Option<&str>) -> WrittenBox {
+        let mut fields = vec![("node_kind".to_owned(), json!("image"))];
+        if let Some(tool) = tool {
+            fields.push(("tool".to_owned(), json!(tool)));
+        }
+        if !prompt.is_empty() {
+            fields.push(("prompt".to_owned(), json!(prompt)));
+        }
+        if let Some(sha) = approved {
+            fields.push(("approved".to_owned(), json!(sha)));
+        }
+        WrittenBox { name: name.to_owned(), fields, ..Default::default() }
+    }
+
+    fn asking_of(dir: &std::path::Path, boxes: Vec<WrittenBox>, mut lock: Lock) -> Asking {
+        let written = Written { head: vec![], boxes };
+        let doc = Doc::of(&Folder::at(dir), &written, &lock).expect("doc");
+        // Stamp matching inputs onto any version whose `inputs` marker is `"<match>"`.
+        let initial_stand = doc.stand(&lock);
+        for (i, asset) in doc.assets.iter().enumerate() {
+            let Some(now_inputs) = initial_stand[i].inputs.clone() else { continue };
+            if lock.asset(&asset.name).is_some() {
+                for version in &mut lock.asset_mut(&asset.name, "").versions {
+                    if version.inputs == "<match>" {
+                        version.inputs = now_inputs.clone();
+                    }
+                }
+            }
+        }
+        let doc = Doc::of(&Folder::at(dir), &written, &lock).expect("doc");
+        let stand = doc.stand(&lock);
+        Asking { doc, lock, stand }
+    }
+
+    fn with_version(lock: &mut Lock, name: &str, number: u32, sha: &str, inputs: &str) {
+        lock.files.entry(sha.to_owned()).or_insert_with(|| crate::project::folder::File {
+            sha256: sha.to_owned(),
+            path: format!("files/{name}.png"),
+            here: true,
+            ..Default::default()
+        });
+        let asset = lock.asset_mut(name, "image");
+        asset.versions.push(Version {
+            number,
+            inputs: inputs.to_owned(),
+            files: Files::from([("image".to_owned(), sha.to_owned())]),
+            ..Default::default()
+        });
+    }
+
+    fn names(boxes: &[Boxed]) -> Vec<&str> {
+        boxes.iter().map(|b| b.0.as_str()).collect()
+    }
+
+    #[test]
+    fn not_a_draft_skips_already_rendered_unpinned_and_pinned_boxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = format!("sha256:{}", "a".repeat(64));
+        let mut lock = Lock::default();
+        with_version(&mut lock, "rendered_unpinned", 12, &sha, "<match>");
+        with_version(&mut lock, "rendered_pinned", 2, &sha, "<match>");
+        with_version(&mut lock, "edited_after_render", 1, &sha, "old-inputs");
+
+        let asking = asking_of(
+            dir.path(),
+            vec![
+                image_box("rendered_unpinned", Some("gen/qwen-image-2.1"), "a cat", None),
+                image_box("rendered_pinned", Some("gen/fibo-2"), "a dog", Some(&sha)),
+                image_box("edited_after_render", Some("gen/flux-2-dev"), "new prompt", None),
+                image_box("raw_pic_with_tool", Some("gen/qwen-image-2.1"), "edit this", Some(&sha)),
+                image_box("no_tool", None, "", Some(&sha)),
+                image_box("builtin_tool", Some("cozy/edit"), "", None),
+            ],
+            lock,
+        );
+
+        let idx = |name: &str| asking.doc.find(name).unwrap();
+        assert_eq!(not_a_draft(&asking, idx("rendered_unpinned")), Some("it already has a take of what it asks now"));
+        assert_eq!(not_a_draft(&asking, idx("rendered_pinned")), Some("it already has a take of what it asks now"));
+        assert_eq!(not_a_draft(&asking, idx("edited_after_render")), None);
+        assert_eq!(not_a_draft(&asking, idx("raw_pic_with_tool")), None);
+        assert_eq!(not_a_draft(&asking, idx("no_tool")), Some("it has no tool"));
+        assert_eq!(not_a_draft(&asking, idx("builtin_tool")), Some("Cozy makes it itself, with no model"));
+    }
+
+    #[test]
+    fn untouched_historical_boxes_are_not_prefetched_on_open_or_machine_arrival() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = format!("sha256:{}", "b".repeat(64));
+        let mut lock = Lock::default();
+        with_version(&mut lock, "qwen_image_2", 12, &sha, "<match>");
+        with_version(&mut lock, "flux_2", 2, &sha, "<match>");
+
+        let asking = asking_of(
+            dir.path(),
+            vec![
+                image_box("qwen_image_2", Some("gen/qwen-image-2.1"), "cat", None),
+                image_box("flux_2", Some("gen/flux-2-dev"), "dog", Some(&sha)),
+                image_box("old_unrendered_draft", Some("gen/minimax-h3"), "sunset", None),
+            ],
+            lock,
+        );
+
+        let mut touched = Touched::default();
+        let t0 = Instant::now();
+        // Round 1 ("shown"): records baseline without prefetching any historical boxes.
+        let (boxes, _) = touched.observe(&asking, 1, t0, true, None).unwrap();
+        assert!(boxes.is_empty(), "project open must not prefetch untouched historical boxes");
+
+        // Round 2 ("a machine came"): still 0 guesses while nothing was focused or edited.
+        let (boxes, _) = touched.observe(&asking, 2, t0 + Duration::from_secs(1), false, None).unwrap();
+        assert!(boxes.is_empty(), "machine arrival must not prefetch untouched historical boxes");
+    }
+
+    #[test]
+    fn adding_or_editing_prefetches_only_single_most_recently_edited_draft_and_delete_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = asking_of(
+            dir.path(),
+            vec![
+                image_box("old_a", Some("gen/qwen-image-2.1"), "cat", None),
+                image_box("old_b", Some("gen/flux-2-dev"), "dog", None),
+            ],
+            Lock::default(),
+        );
+
+        let mut touched = Touched::default();
+        let t0 = Instant::now();
+        let (boxes, _) = touched.observe(&initial, 1, t0, true, None).unwrap();
+        assert!(boxes.is_empty());
+
+        // User creates a brand-new box after "shown": prefetches ONLY that new box.
+        let added = asking_of(
+            dir.path(),
+            vec![
+                image_box("old_a", Some("gen/qwen-image-2.1"), "cat", None),
+                image_box("old_b", Some("gen/flux-2-dev"), "dog", None),
+                image_box("new_c", Some("gen/minimax-h3"), "ocean", None),
+            ],
+            Lock::default(),
+        );
+        let (boxes, _) = touched.observe(&added, 2, t0 + Duration::from_secs(1), false, None).unwrap();
+        assert_eq!(names(&boxes), vec!["new_c"]);
+
+        // User edits old_a later: ONLY old_a (the 1 most recently edited draft) is prefetched.
+        let edited = asking_of(
+            dir.path(),
+            vec![
+                image_box("old_a", Some("gen/qwen-image-2.1"), "cat in space", None),
+                image_box("old_b", Some("gen/flux-2-dev"), "dog", None),
+                image_box("new_c", Some("gen/minimax-h3"), "ocean", None),
+            ],
+            Lock::default(),
+        );
+        let (boxes, _) = touched.observe(&edited, 3, t0 + Duration::from_secs(2), false, None).unwrap();
+        assert_eq!(names(&boxes), vec!["old_a"]);
+
+        // A machine comes online: still prefetches ONLY old_a (never untouched old_b or older new_c).
+        let (boxes, _) = touched.observe(&edited, 4, t0 + Duration::from_secs(3), false, None).unwrap();
+        assert_eq!(names(&boxes), vec!["old_a"]);
+
+        // Deleting both edited boxes leaves 0 guesses immediately (old_b stays untouched).
+        let deleted = asking_of(
+            dir.path(),
+            vec![image_box("old_b", Some("gen/flux-2-dev"), "dog", None)],
+            Lock::default(),
+        );
+        let (boxes, _) = touched.observe(&deleted, 5, t0 + Duration::from_secs(4), false, None).unwrap();
+        assert!(boxes.is_empty(), "deleting edited boxes must immediately clear guesses");
+        assert!(!touched.boxes.contains_key("old_a"));
+        assert!(!touched.boxes.contains_key("new_c"));
+    }
+
+    #[test]
+    fn focusing_box_with_tool_prefetches_only_focused_box_and_unfocusing_or_deleting_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = format!("sha256:{}", "c".repeat(64));
+        let mut lock = Lock::default();
+        with_version(&mut lock, "qwen_image_2", 12, &sha, "<match>");
+
+        let asking = asking_of(
+            dir.path(),
+            vec![
+                image_box("qwen_image_2", Some("gen/qwen-image-2.1"), "cat", None),
+                image_box("flux_2", Some("gen/flux-2-dev"), "dog", None),
+                image_box("plain_pic", None, "", Some(&sha)),
+            ],
+            lock,
+        );
+
+        let mut touched = Touched::default();
+        let t0 = Instant::now();
+        let (boxes, _) = touched.observe(&asking, 1, t0, true, None).unwrap();
+        assert!(boxes.is_empty());
+
+        // Focusing a box with a tool attached immediately prefetches ONLY that box (even if previously rendered).
+        let focus_qwen = ("qwen_image_2".to_owned(), t0 + Duration::from_secs(1));
+        let (boxes, _) = touched.observe(&asking, 2, t0 + Duration::from_secs(1), false, Some(&focus_qwen)).unwrap();
+        assert_eq!(names(&boxes), vec!["qwen_image_2"]);
+
+        // Switching focus to another box with a tool drops qwen_image_2 and prefetches ONLY flux_2.
+        let focus_flux = ("flux_2".to_owned(), t0 + Duration::from_secs(2));
+        let (boxes, _) = touched.observe(&asking, 3, t0 + Duration::from_secs(2), false, Some(&focus_flux)).unwrap();
+        assert_eq!(names(&boxes), vec!["flux_2"]);
+
+        // Unfocusing drops flux_2 immediately (it wasn't edited in this session).
+        let (boxes, _) = touched.observe(&asking, 4, t0 + Duration::from_secs(3), false, None).unwrap();
+        assert!(boxes.is_empty());
+
+        // Focusing a box without a tool attached prefetches nothing.
+        let focus_plain = ("plain_pic".to_owned(), t0 + Duration::from_secs(4));
+        let (boxes, _) = touched.observe(&asking, 5, t0 + Duration::from_secs(4), false, Some(&focus_plain)).unwrap();
+        assert!(boxes.is_empty());
+
+        // Deleting the focused box drops its guess immediately even before focus clears.
+        let without_flux = asking_of(
+            dir.path(),
+            vec![
+                image_box("qwen_image_2", Some("gen/qwen-image-2.1"), "cat", None),
+                image_box("plain_pic", None, "", Some(&sha)),
+            ],
+            Lock::default(),
+        );
+        let (boxes, _) = touched.observe(&without_flux, 6, t0 + Duration::from_secs(5), false, Some(&focus_flux)).unwrap();
+        assert!(boxes.is_empty());
+    }
+
+    #[test]
+    fn stale_round_is_ignored_when_newer_round_already_observed() {
+        let dir = tempfile::tempdir().unwrap();
+        let asking = asking_of(dir.path(), vec![image_box("a", Some("gen/qwen-image-2.1"), "cat", None)], Lock::default());
+        let mut touched = Touched::default();
+        let t0 = Instant::now();
+        assert!(touched.observe(&asking, 1, t0, true, None).is_some());
+        assert!(touched.observe(&asking, 3, t0 + Duration::from_secs(2), false, None).is_some());
+        assert!(touched.observe(&asking, 2, t0 + Duration::from_secs(1), false, None).is_none());
+    }
 }
