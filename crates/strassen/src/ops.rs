@@ -259,7 +259,8 @@ impl QuantKernelCapabilities {
     }
 }
 
-/// Selected FP8 rowwise Tensor Core GEMM family exported by `strassen_fp8_gemm` (`gemm/gemm_fp8.cu`).
+/// Selected FP8 rowwise Tensor Core GEMM family exported by `strassen_fp8_gemm` (`gemm/gemm_fp8.cu`)
+/// or runtime cuBLASLt `OUTER_VEC_32F` (`try_linear_fp8_e4m3_rowwise`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fp8GemmFamily {
@@ -269,6 +270,35 @@ pub enum Fp8GemmFamily {
     Tcgen05,
     /// Consumer Blackwell `sm_120a`/`sm_121a` TMA `mma.sync` FP8 GEMM (`cozy_int8::mma_sync::fp8_gemm`).
     MmaSyncSm120,
+    /// cuBLASLt rowwise `OUTER_VEC_32F` FP8 fast-accum GEMM (`sm_89` Ada RTX 4090/L40S, and Hopper
+    /// `sm_90` for shapes `M >= 4096 && N >= 2048` where cuBLASLt beats CUTLASS WGMMA by 3–23%).
+    CublasLtRowwise,
+}
+
+/// Hopper (`sm_90`) minimum `(M, N)` dimensions from which cuBLASLt rowwise FP8 (`OUTER_VEC_32F`,
+/// `use_fast_accum=true`) beats CUTLASS WGMMA FP8 by 3–23% (mirrors `cozy-runtime` `FP8_CUBLASLT`).
+pub const HOPPER_FP8_CUBLASLT_MIN_M: usize = 4096;
+pub const HOPPER_FP8_CUBLASLT_MIN_N: usize = 2048;
+
+/// Explicit W4A8 config code requesting weight unpack to INT8 followed by the arch's native INT8 GEMM
+/// (mirrors `cozy-runtime` `prebuilt.UNPACK = 3`).
+pub const W4A8_UNPACK_CONFIG: i32 = 3;
+/// Minimum rows `M` from which unpacking W4A8 to INT8 beats the fused `mma.sync` kernel on
+/// Ampere/Ada/consumer-Blackwell (`mma.sync` family; mirrors `cozy-runtime` `UNPACK_ROWS`).
+pub const W4A8_UNPACK_ROWS_MMA_SYNC: usize = 2048;
+/// Minimum rows `M` from which unpacking W4A8 to INT8 beats fused `mma.sync` on Hopper (`wgmma`, 2× faster).
+pub const W4A8_UNPACK_ROWS_WGMMA: usize = 32;
+/// Minimum rows `M` from which unpacking W4A8 to INT8 beats fused `mma.sync` on datacenter Blackwell (`tcgen05`).
+pub const W4A8_UNPACK_ROWS_TCGEN05: usize = 32;
+
+/// Selected execution strategy for a group-16 W4A8 ConvRot-256 linear projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum W4a8ExecPath {
+    /// Fused register-unpack `mma.sync` W4A8 kernel (`strassen_w4a8_gemm`).
+    FusedMmaSync,
+    /// Unpack weights once to INT8 (`strassen_w4a8_unpack`) and run the family's native INT8 GEMM.
+    UnpackToInt8(Int8GemmBackend),
 }
 
 /// Selected INT8 ConvRot linear backend for `linear_int8_best`.
@@ -299,6 +329,95 @@ pub fn select_fp8_gemm_family(arch: SmArch, has_fp8_gemm: bool) -> Option<Fp8Gem
         SmArch::Sm100 | SmArch::Sm103 => Some(Fp8GemmFamily::Tcgen05),
         SmArch::Sm120 | SmArch::Sm121 => Some(Fp8GemmFamily::MmaSyncSm120),
         SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 => None,
+    }
+}
+
+/// Select the shape-aware FP8 rowwise GEMM family for `(arch, has_fp8_gemm, m, n)`, including
+/// cuBLASLt `OUTER_VEC_32F` rowwise fast-accum dispatch:
+/// - Hopper (`Sm90`): dispatches `M >= 4096 && N >= 2048` to [`Fp8GemmFamily::CublasLtRowwise`]
+///   (3–23% faster than CUTLASS WGMMA FP8 on H100 SXM; falls back to `Wgmma` if runtime cuBLASLt
+///   declines `OUTER_VEC_32F`), and uses `Wgmma` for smaller shapes (or `CublasLtRowwise` if
+///   `!has_fp8_gemm`).
+/// - Ada (`Sm89`, RTX 4090 / L40S): dispatches to [`Fp8GemmFamily::CublasLtRowwise`] (sidecar
+///   exports `strassen_fp8_quantize` without `gemm_fp8.cu`).
+/// - Datacenter Blackwell (`Sm100`/`Sm103`) and consumer Blackwell (`Sm120`/`Sm121`): uses
+///   [`Fp8GemmFamily::Tcgen05`] / [`Fp8GemmFamily::MmaSyncSm120`] when `has_fp8_gemm` is true.
+/// - Ampere (`Sm80`/`Sm86`): `None` (no hardware FP8 Tensor Cores).
+pub fn select_fp8_gemm_family_for_shape(
+    arch: SmArch,
+    has_fp8_gemm: bool,
+    m: usize,
+    n: usize,
+) -> Option<Fp8GemmFamily> {
+    match arch {
+        SmArch::Sm89 => Some(Fp8GemmFamily::CublasLtRowwise),
+        SmArch::Sm90 => {
+            if m >= HOPPER_FP8_CUBLASLT_MIN_M && n >= HOPPER_FP8_CUBLASLT_MIN_N {
+                Some(Fp8GemmFamily::CublasLtRowwise)
+            } else if has_fp8_gemm {
+                Some(Fp8GemmFamily::Wgmma)
+            } else {
+                Some(Fp8GemmFamily::CublasLtRowwise)
+            }
+        }
+        SmArch::Sm100 | SmArch::Sm103 if has_fp8_gemm => Some(Fp8GemmFamily::Tcgen05),
+        SmArch::Sm120 | SmArch::Sm121 if has_fp8_gemm => Some(Fp8GemmFamily::MmaSyncSm120),
+        _ => None,
+    }
+}
+
+/// Minimum row count `M` at which unpacking group-16 W4A8 weights to INT8 and calling the arch's
+/// native INT8 GEMM outperforms the fused `mma.sync` W4A8 kernel (`None` on `Sm103` B300 which
+/// lacks hardware INT8 Tensor Cores).
+#[inline]
+pub const fn w4a8_unpack_rows_threshold(arch: SmArch) -> Option<usize> {
+    match arch {
+        SmArch::Sm90 => Some(W4A8_UNPACK_ROWS_WGMMA),
+        SmArch::Sm100 => Some(W4A8_UNPACK_ROWS_TCGEN05),
+        SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 | SmArch::Sm121 => {
+            Some(W4A8_UNPACK_ROWS_MMA_SYNC)
+        }
+        SmArch::Sm103 => None,
+    }
+}
+
+/// Select the fastest execution path for group-16 W4A8 ConvRot-256 given `(arch, m, k, config,
+/// has_w4a8_unpack, caps)`:
+/// - Returns `None` on `Sm103` (no INT8 Tensor Cores), invalid `(m, k)`, or when neither fused
+///   `w4a8_gemm` nor unpack is available.
+/// - Selects [`W4a8ExecPath::UnpackToInt8`] when `has_w4a8_unpack` is true, a native INT8 GEMM
+///   backend is available, and either `config == W4A8_UNPACK_CONFIG` (`3`) or `config < 0` with
+///   `m >= w4a8_unpack_rows_threshold(arch)` (`32` on Hopper/B200, `2048` on Ampere/Ada/RTX 50).
+/// - Otherwise selects [`W4a8ExecPath::FusedMmaSync`].
+pub fn select_w4a8_exec_path(
+    arch: SmArch,
+    m: usize,
+    k: usize,
+    config: i32,
+    has_w4a8_unpack: bool,
+    caps: QuantKernelCapabilities,
+) -> Option<W4a8ExecPath> {
+    if matches!(arch, SmArch::Sm103) || m == 0 || k == 0 || k > 32_768 || !k.is_multiple_of(256) {
+        return None;
+    }
+    let wants_unpack = config == W4A8_UNPACK_CONFIG
+        || (config < 0 && w4a8_unpack_rows_threshold(arch).is_some_and(|thr| m >= thr));
+    if wants_unpack && has_w4a8_unpack {
+        let int8_caps = QuantKernelCapabilities {
+            has_int8_gemv: false,
+            ..caps
+        };
+        if let Some(int8_backend) = select_int8_gemm_backend(arch, m, k, true, true, int8_caps) {
+            return Some(W4a8ExecPath::UnpackToInt8(int8_backend));
+        }
+    }
+    if config == W4A8_UNPACK_CONFIG {
+        return None;
+    }
+    if caps.has_w4a8 {
+        Some(W4a8ExecPath::FusedMmaSync)
+    } else {
+        None
     }
 }
 
@@ -1017,13 +1136,17 @@ pub fn validate_svdq_shapes(
 /// and [`crate::cuda_ffi::StrassenKernelOps`].
 #[cfg(feature = "cuda")]
 pub mod gpu {
-    use crate::cuda_ffi::{CozyInt8Prologue, CublasLt, DeviceBuf, StrassenKernelOps, StreamHandle};
+    use crate::cuda_ffi::{
+        CozyInt8Prologue, CublasLt, CublasLtRowwiseFp8Status, DeviceBuf, StrassenKernelOps,
+        StreamHandle,
+    };
     use crate::kernels::SmArch;
     use crate::ops::{
         Fp8GemmFamily, Int8GemmBackend, QuantKernelCapabilities, SdpaBackend, select_conv8_config,
-        select_fp8_gemm_family, select_int8_gemm_backend, select_sdpa_backend,
-        validate_conv8_3d_shapes, validate_nvfp4_shapes, validate_prepared_int8_linear_shapes,
-        validate_quant_linear_shapes, validate_svdq_shapes, validate_w4a8_shapes,
+        select_fp8_gemm_family, select_fp8_gemm_family_for_shape, select_int8_gemm_backend,
+        select_sdpa_backend, validate_conv8_3d_shapes, validate_nvfp4_shapes,
+        validate_prepared_int8_linear_shapes, validate_quant_linear_shapes, validate_svdq_shapes,
+        validate_w4a8_shapes,
     };
     use crate::tensor::{DType, TensorView};
     use crate::{Error, Result};
@@ -1581,13 +1704,124 @@ pub mod gpu {
         }
     }
 
+    /// Dispatch the FP8 rowwise GEMM half given pre-quantized `(q_act, act_scales)` and validated
+    /// dimensions `(m, n, k)`. Routes Ada (`sm_89`) and Hopper (`sm_90`, `M >= 4096 && N >= 2048`)
+    /// to cuBLASLt `OUTER_VEC_32F` with transparent fallback to sidecar `strassen_fp8_gemm` if
+    /// runtime cuBLASLt returns `CUBLAS_STATUS_NOT_SUPPORTED`.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_fp8_gemm(
+        cublas: &CublasLt,
+        ops: &StrassenKernelOps,
+        arch: SmArch,
+        q_act: &TensorView,
+        act_scales: &TensorView,
+        w: &TensorView,
+        w_scale: &TensorView,
+        bias: Option<&TensorView>,
+        out: &TensorView,
+        out_half: bool,
+        m_i32: i32,
+        n_i32: i32,
+        k_i32: i32,
+        sms: i32,
+        config: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<Fp8GemmFamily> {
+        let (m, n, k) = (m_i32 as usize, n_i32 as usize, k_i32 as usize);
+        let family =
+            select_fp8_gemm_family_for_shape(arch, ops.has_fp8_gemm(), m, n).ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "linear_fp8 unavailable on {arch:?} for [{m},{k}]->[{m},{n}] (sidecar has_fp8_gemm={})",
+                    ops.has_fp8_gemm()
+                ))
+            })?;
+
+        if family == Fp8GemmFamily::CublasLtRowwise {
+            match cublas.try_linear_fp8_e4m3_rowwise(
+                q_act.ptr(),
+                w.ptr(),
+                out.ptr(),
+                act_scales.ptr(),
+                w_scale.ptr(),
+                bias.map(TensorView::ptr),
+                out_half,
+                m,
+                n,
+                k,
+                true,
+                workspace,
+                stream,
+            )? {
+                CublasLtRowwiseFp8Status::Executed => {
+                    return Ok(Fp8GemmFamily::CublasLtRowwise);
+                }
+                CublasLtRowwiseFp8Status::ExecutedNeedsBias => {
+                    if let Some(b) = bias {
+                        if !out_half {
+                            ops.add_bias_bf16(out.ptr(), b.ptr(), m as i64, n as i32, stream)?;
+                            return Ok(Fp8GemmFamily::CublasLtRowwise);
+                        }
+                    } else {
+                        return Ok(Fp8GemmFamily::CublasLtRowwise);
+                    }
+                }
+                CublasLtRowwiseFp8Status::Unsupported => {}
+            }
+            // Runtime cuBLASLt declined `OUTER_VEC_32F` (e.g. CUDA < 12.9): fall back cleanly to
+            // sidecar CUTLASS `strassen_fp8_gemm` when available (e.g. Hopper `Sm90` WGMMA).
+            let fallback = select_fp8_gemm_family(arch, ops.has_fp8_gemm()).ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "cuBLASLt rowwise FP8 OUTER_VEC_32F unsupported on {arch:?} for [{m},{k}]->[{m},{n}] and no sidecar strassen_fp8_gemm fallback is available"
+                ))
+            })?;
+            ops.fp8_gemm(
+                q_act.ptr(),
+                w.ptr(),
+                act_scales.ptr(),
+                w_scale.ptr(),
+                bias.map(TensorView::ptr),
+                out.ptr(),
+                i64::from(n_i32),
+                out_half,
+                m_i32,
+                n_i32,
+                k_i32,
+                sms,
+                config,
+                stream,
+            )?;
+            return Ok(fallback);
+        }
+
+        ops.fp8_gemm(
+            q_act.ptr(),
+            w.ptr(),
+            act_scales.ptr(),
+            w_scale.ptr(),
+            bias.map(TensorView::ptr),
+            out.ptr(),
+            i64::from(n_i32),
+            out_half,
+            m_i32,
+            n_i32,
+            k_i32,
+            sms,
+            config,
+            stream,
+        )?;
+        Ok(family)
+    }
+
     /// Execute `SmArch`-aware FP8 E4M3 rowwise linear projection:
     /// `out[m, n] = (fp8_quant(prologue(x))[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]?`.
     ///
-    /// Dispatches `sm_90a` WGMMA, `sm_100a`/`sm_103a` `tcgen05` (2.5–2.9 PF), or `sm_120a`/`sm_121a`
-    /// TMA `mma.sync` via `strassen_fp8_quantize` + `strassen_fp8_gemm`.
+    /// Dispatches shape-aware cuBLASLt `OUTER_VEC_32F` (Ada `sm_89` and Hopper `sm_90`
+    /// `M >= 4096 && N >= 2048`), `sm_90a` WGMMA, `sm_100a`/`sm_103a` `tcgen05` (2.5–2.9 PF), or
+    /// `sm_120a`/`sm_121a` TMA `mma.sync`.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_fp8(
+        cublas: &CublasLt,
         ops: &StrassenKernelOps,
         arch: SmArch,
         x: &TensorView,
@@ -1600,14 +1834,14 @@ pub mod gpu {
         prologue: Option<&CozyInt8Prologue>,
         sms: i32,
         config: i32,
+        workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<Fp8GemmFamily> {
-        let family = select_fp8_gemm_family(arch, ops.has_fp8_gemm()).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "linear_fp8 unavailable on {arch:?} (sidecar has_fp8_gemm={})",
-                ops.has_fp8_gemm()
-            ))
-        })?;
+        if !ops.has_fp8_quantize() {
+            return Err(Error::Unsupported(format!(
+                "linear_fp8 unavailable on {arch:?} (sidecar has_fp8_quantize=false)"
+            )));
+        }
         let x_half = is_half_dtype(x.dtype())?;
         let out_half = is_half_dtype(out.dtype())?;
         if !matches!(q_act.dtype(), DType::Fp8E4m3 | DType::U8)
@@ -1637,7 +1871,14 @@ pub mod gpu {
             16,
             prologue,
         )?;
-        let n = n_i32 as usize;
+        let (m, n) = (m_i32 as usize, n_i32 as usize);
+        if select_fp8_gemm_family_for_shape(arch, ops.has_fp8_gemm(), m, n).is_none() {
+            return Err(Error::Unsupported(format!(
+                "linear_fp8 unavailable on {arch:?} for [{m},{}]->[{m},{n}] (sidecar has_fp8_gemm={})",
+                k_i32,
+                ops.has_fp8_gemm()
+            )));
+        }
         if let Some(b) = bias
             && (b.dtype() != out.dtype() || b.numel() != n)
         {
@@ -1658,23 +1899,94 @@ pub mod gpu {
             prologue,
             stream,
         )?;
-        ops.fp8_gemm(
-            q_act.ptr(),
-            w.ptr(),
-            act_scales.ptr(),
-            w_scale.ptr(),
-            bias.map(TensorView::ptr),
-            out.ptr(),
-            i64::from(n_i32),
-            out_half,
-            m_i32,
-            n_i32,
-            k_i32,
-            sms,
-            config,
-            stream,
-        )?;
-        Ok(family)
+        dispatch_fp8_gemm(
+            cublas, ops, arch, q_act, act_scales, w, w_scale, bias, out, out_half, m_i32, n_i32,
+            k_i32, sms, config, workspace, stream,
+        )
+    }
+
+    /// Execute `SmArch`-aware FP8 E4M3 rowwise GEMM reusing a pre-quantized `(q_act, act_scales)`
+    /// pair (`PreparedFp8Input`, `quantize_once` across sibling Q/K/V or gate/up projections).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_prepared(
+        cublas: &CublasLt,
+        ops: &StrassenKernelOps,
+        arch: SmArch,
+        q_act: &TensorView,
+        act_scales: &TensorView,
+        w: &TensorView,
+        w_scale: &TensorView,
+        bias: Option<&TensorView>,
+        out: &TensorView,
+        sms: i32,
+        config: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<Fp8GemmFamily> {
+        let out_half = is_half_dtype(out.dtype())?;
+        if !matches!(q_act.dtype(), DType::Fp8E4m3 | DType::U8)
+            || !matches!(w.dtype(), DType::Fp8E4m3 | DType::U8)
+        {
+            return Err(Error::Config(format!(
+                "linear_fp8_prepared requires FP8 E4M3/U8 q_act and w (got q_act={}, w={})",
+                q_act.dtype(),
+                w.dtype()
+            )));
+        }
+        if act_scales.dtype() != DType::F32 || w_scale.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "linear_fp8_prepared requires F32 scales (got act_scales={}, w_scale={})",
+                act_scales.dtype(),
+                w_scale.dtype()
+            )));
+        }
+        if q_act.dims().len() != 2 || w.dims().len() != 2 || out.dims().len() != 2 {
+            return Err(Error::Config(format!(
+                "linear_fp8_prepared expects 2D q_act/w/out views (got q_act={:?}, w={:?}, out={:?})",
+                q_act.dims(),
+                w.dims(),
+                out.dims()
+            )));
+        }
+        let (m, k) = (q_act.dims()[0], q_act.dims()[1]);
+        let (n, wk) = (w.dims()[0], w.dims()[1]);
+        if m == 0
+            || n == 0
+            || k == 0
+            || wk != k
+            || out.dims() != [m, n]
+            || !k.is_multiple_of(16)
+            || k > 32_768
+            || act_scales.numel() < m
+            || w_scale.numel() < n
+        {
+            return Err(Error::Config(format!(
+                "linear_fp8_prepared invalid shapes: q_act=[{m},{k}], w=[{n},{wk}], out={:?}, act_scales={}, w_scale={}",
+                out.dims(),
+                act_scales.numel(),
+                w_scale.numel()
+            )));
+        }
+        let m_i32 = i32::try_from(m)
+            .map_err(|_| Error::Config(format!("linear_fp8_prepared m={m} exceeds i32::MAX")))?;
+        let n_i32 = i32::try_from(n)
+            .map_err(|_| Error::Config(format!("linear_fp8_prepared n={n} exceeds i32::MAX")))?;
+        let k_i32 = i32::try_from(k)
+            .map_err(|_| Error::Config(format!("linear_fp8_prepared k={k} exceeds i32::MAX")))?;
+        if let Some(b) = bias
+            && (b.dtype() != out.dtype() || b.numel() != n)
+        {
+            return Err(Error::Config(format!(
+                "linear_fp8_prepared bias mismatch: expected {n} {} elements, got {:?} ({})",
+                out.dtype(),
+                b.dims(),
+                b.dtype()
+            )));
+        }
+        dispatch_fp8_gemm(
+            cublas, ops, arch, q_act, act_scales, w, w_scale, bias, out, out_half, m_i32, n_i32,
+            k_i32, sms, config, workspace, stream,
+        )
     }
 
     /// Execute `SmArch`-aware INT8 ConvRot linear projection choosing the fastest compiled kernel:
@@ -4132,6 +4444,200 @@ mod tests {
                 expected_fp8_rowwise,
                 "select_linear_backend({sm:?}, Fp8Rowwise)"
             );
+        }
+    }
+
+    #[test]
+    fn parity_cat_a_part3_fp8_shape_dispatch_hopper_and_ada() {
+        // Hopper Sm90: CUTLASS WGMMA below (4096, 2048), cuBLASLt OUTER_VEC_32F at/above (4096, 2048).
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm90, true, 2048, 4096),
+            Some(Fp8GemmFamily::Wgmma)
+        );
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(
+                SmArch::Sm90,
+                true,
+                HOPPER_FP8_CUBLASLT_MIN_M - 1,
+                HOPPER_FP8_CUBLASLT_MIN_N,
+            ),
+            Some(Fp8GemmFamily::Wgmma)
+        );
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(
+                SmArch::Sm90,
+                true,
+                HOPPER_FP8_CUBLASLT_MIN_M,
+                HOPPER_FP8_CUBLASLT_MIN_N - 1,
+            ),
+            Some(Fp8GemmFamily::Wgmma)
+        );
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(
+                SmArch::Sm90,
+                true,
+                HOPPER_FP8_CUBLASLT_MIN_M,
+                HOPPER_FP8_CUBLASLT_MIN_N,
+            ),
+            Some(Fp8GemmFamily::CublasLtRowwise)
+        );
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm90, true, 8192, 3072),
+            Some(Fp8GemmFamily::CublasLtRowwise)
+        );
+        // Hopper without sidecar CUTLASS FP8 still uses cuBLASLt rowwise FP8.
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm90, false, 1024, 1024),
+            Some(Fp8GemmFamily::CublasLtRowwise)
+        );
+
+        // Ada Sm89 (RTX 4090 / L40S): rowwise FP8 via cuBLASLt even with has_fp8_gemm=false.
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm89, false, 1024, 3072),
+            Some(Fp8GemmFamily::CublasLtRowwise)
+        );
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm89, true, 4096, 4096),
+            Some(Fp8GemmFamily::CublasLtRowwise)
+        );
+
+        // Datacenter & consumer Blackwell keep native tcgen05 / mma.sync FP8.
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm100, true, 8192, 4096),
+            Some(Fp8GemmFamily::Tcgen05)
+        );
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm103, true, 8192, 4096),
+            Some(Fp8GemmFamily::Tcgen05)
+        );
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm120, true, 8192, 4096),
+            Some(Fp8GemmFamily::MmaSyncSm120)
+        );
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm121, true, 8192, 4096),
+            Some(Fp8GemmFamily::MmaSyncSm120)
+        );
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm100, false, 8192, 4096),
+            None
+        );
+
+        // Ampere lacks hardware FP8 tensor cores.
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm80, true, 8192, 4096),
+            None
+        );
+        assert_eq!(
+            select_fp8_gemm_family_for_shape(SmArch::Sm86, true, 8192, 4096),
+            None
+        );
+    }
+
+    #[test]
+    fn parity_cat_a_part3_w4a8_unpack_rows_and_blackwell_fp4_audit() {
+        let all_caps = QuantKernelCapabilities {
+            has_int8_convrot: true,
+            has_int8_tma_gemm: true,
+            has_int8_gemv: true,
+            has_fp8_gemm: true,
+            has_svdq: true,
+            has_w4a8: true,
+            has_nvfp4: true,
+            has_conv8: true,
+            has_rotate_prologue: true,
+            has_rms_rope: true,
+        };
+
+        // Exact UNPACK_ROWS thresholds matching cozy-runtime prebuilt.py:
+        // mma.sync: 2048, wgmma: 32, tcgen05: 32, sm_103 (no INT8): None.
+        assert_eq!(w4a8_unpack_rows_threshold(SmArch::Sm90), Some(32));
+        assert_eq!(w4a8_unpack_rows_threshold(SmArch::Sm100), Some(32));
+        assert_eq!(w4a8_unpack_rows_threshold(SmArch::Sm103), None);
+        for sm in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ] {
+            assert_eq!(w4a8_unpack_rows_threshold(sm), Some(2048));
+        }
+
+        // Hopper Sm90: M < 32 fused, M >= 32 unpack -> TmaWgmma.
+        assert_eq!(
+            select_w4a8_exec_path(SmArch::Sm90, 31, 3072, -1, true, all_caps),
+            Some(W4a8ExecPath::FusedMmaSync)
+        );
+        assert_eq!(
+            select_w4a8_exec_path(SmArch::Sm90, 32, 3072, -1, true, all_caps),
+            Some(W4a8ExecPath::UnpackToInt8(Int8GemmBackend::TmaWgmma))
+        );
+        // Without sidecar w4a8_unpack symbol, auto falls back cleanly to FusedMmaSync.
+        assert_eq!(
+            select_w4a8_exec_path(SmArch::Sm90, 4096, 3072, -1, false, all_caps),
+            Some(W4a8ExecPath::FusedMmaSync)
+        );
+        // Explicit UNPACK config (3) forces unpack when available and refuses when absent.
+        assert_eq!(
+            select_w4a8_exec_path(SmArch::Sm90, 8, 3072, W4A8_UNPACK_CONFIG, true, all_caps),
+            Some(W4a8ExecPath::UnpackToInt8(Int8GemmBackend::TmaWgmma))
+        );
+        assert_eq!(
+            select_w4a8_exec_path(SmArch::Sm90, 8, 3072, W4A8_UNPACK_CONFIG, false, all_caps),
+            None
+        );
+
+        // Datacenter Blackwell B200 (Sm100): M >= 32 unpack -> TmaTcgen05.
+        assert_eq!(
+            select_w4a8_exec_path(SmArch::Sm100, 31, 3072, -1, true, all_caps),
+            Some(W4a8ExecPath::FusedMmaSync)
+        );
+        assert_eq!(
+            select_w4a8_exec_path(SmArch::Sm100, 32, 3072, -1, true, all_caps),
+            Some(W4a8ExecPath::UnpackToInt8(Int8GemmBackend::TmaTcgen05))
+        );
+
+        // B300 (Sm103) lacks INT8 Tensor Cores -> None.
+        assert_eq!(
+            select_w4a8_exec_path(SmArch::Sm103, 4096, 3072, -1, true, all_caps),
+            None
+        );
+
+        // Ampere / Ada / RTX 50: M < 2048 fused, M >= 2048 unpack -> MmaSyncSm80.
+        for sm in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ] {
+            assert_eq!(
+                select_w4a8_exec_path(sm, 2047, 3072, -1, true, all_caps),
+                Some(W4a8ExecPath::FusedMmaSync),
+                "{sm:?} M=2047"
+            );
+            assert_eq!(
+                select_w4a8_exec_path(sm, 2048, 3072, -1, true, all_caps),
+                Some(W4a8ExecPath::UnpackToInt8(Int8GemmBackend::MmaSyncSm80)),
+                "{sm:?} M=2048"
+            );
+        }
+
+        // Blackwell FP4 capability audit: Sm100 | Sm103 | Sm120 | Sm121 all support NVFP4 & SVDQ.
+        for sm in [SmArch::Sm100, SmArch::Sm103, SmArch::Sm120, SmArch::Sm121] {
+            assert!(sm.supports_blackwell_fp4(), "{sm:?} must support FP4");
+            assert_eq!(
+                select_quant_linear_backend(sm, QuantLane::Nvfp4, all_caps),
+                LinearBackend::Nvfp4
+            );
+            assert_eq!(
+                select_quant_linear_backend(sm, QuantLane::SvdqNvfp4, all_caps),
+                LinearBackend::SvdqNvfp4
+            );
+        }
+        for sm in [SmArch::Sm80, SmArch::Sm86, SmArch::Sm89, SmArch::Sm90] {
+            assert!(!sm.supports_blackwell_fp4(), "{sm:?} must not support FP4");
         }
     }
 }

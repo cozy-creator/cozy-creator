@@ -22,7 +22,7 @@ pub use crate::kernels::abi::{
     FnStrassenFusedTanhGateResidualBf16, FnStrassenInt8TmaGemm,
     FnStrassenLayerScaleResidualBf16F32, FnStrassenNvfp4Gemm, FnStrassenRmsNormFp32,
     FnStrassenRmsRope, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32, FnStrassenVitRopeNdF32Bf16,
-    FnStrassenW4A8Gemm, KernelSidecarBundle,
+    FnStrassenW4A8Gemm, FnStrassenW4A8Unpack, KernelSidecarBundle,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -1795,6 +1795,103 @@ impl Drop for PinnedHostBuf {
     }
 }
 
+/// RAII non-blocking CUDA stream (`CU_STREAM_NON_BLOCKING`) for overlapping multi-GPU
+/// Ulysses communication with attention compute on a separate stream without `unsafe` in callers.
+pub struct OwnedStream {
+    driver: Arc<CudaDriver>,
+    context: ContextHandle,
+    stream: CuStream,
+}
+
+// SAFETY: `CUstream` is an opaque CUDA driver handle owned exclusively by `OwnedStream`;
+// `ContextHandle` is `Send + Sync` and pushed/popped on drop.
+unsafe impl Send for OwnedStream {}
+
+impl OwnedStream {
+    pub fn new(driver: Arc<CudaDriver>, context: ContextHandle) -> Result<Self> {
+        let stream = {
+            let _ctx = driver.push_context(context)?;
+            driver.stream_create(CU_STREAM_NON_BLOCKING)?
+        };
+        Ok(Self {
+            driver,
+            context,
+            stream,
+        })
+    }
+
+    #[inline]
+    pub fn handle(&self) -> StreamHandle {
+        StreamHandle(self.stream)
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        let _ctx = self.driver.push_context(self.context)?;
+        // SAFETY: `self.stream` is a live `CUstream` owned by `self` on `self.context`.
+        unsafe { self.driver.stream_synchronize(self.stream) }
+    }
+}
+
+impl Drop for OwnedStream {
+    fn drop(&mut self) {
+        if !self.stream.is_null() {
+            let _ctx = self.driver.push_context(self.context).ok();
+            // SAFETY: `self.stream` is owned exclusively by `self` on `self.context`.
+            let _ = unsafe { self.driver.stream_destroy(self.stream) };
+            self.stream = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII lightweight CUDA synchronization event (`CU_EVENT_DISABLE_TIMING`) for zero-host-stall
+/// cross-stream GPU ordering (`cuEventRecord` + `cuStreamWaitEvent`).
+pub struct SyncEvent {
+    driver: Arc<CudaDriver>,
+    context: ContextHandle,
+    event: CuEvent,
+}
+
+// SAFETY: `CUevent` is an opaque CUDA driver handle owned exclusively by `SyncEvent`;
+// `ContextHandle` is `Send + Sync` and pushed/popped on drop.
+unsafe impl Send for SyncEvent {}
+
+impl SyncEvent {
+    pub fn new(driver: Arc<CudaDriver>, context: ContextHandle) -> Result<Self> {
+        let event = {
+            let _ctx = driver.push_context(context)?;
+            driver.event_create(CU_EVENT_DISABLE_TIMING)?
+        };
+        Ok(Self {
+            driver,
+            context,
+            event,
+        })
+    }
+
+    /// Record this event on `stream`.
+    pub fn record(&self, stream: StreamHandle) -> Result<()> {
+        // SAFETY: `self.event` is owned by `self` and `stream` belongs to the active context.
+        unsafe { self.driver.event_record(self.event, stream.raw()) }
+    }
+
+    /// Order `stream` behind the most recent `record` of this event on the GPU.
+    pub fn wait_on(&self, stream: StreamHandle) -> Result<()> {
+        // SAFETY: `self.event` is owned by `self` and `stream` belongs to the active context.
+        unsafe { self.driver.stream_wait_event(stream.raw(), self.event) }
+    }
+}
+
+impl Drop for SyncEvent {
+    fn drop(&mut self) {
+        if !self.event.is_null() {
+            let _ctx = self.driver.push_context(self.context).ok();
+            // SAFETY: `self.event` is owned exclusively by `self` on `self.context`.
+            let _ = unsafe { self.driver.event_destroy(self.event) };
+            self.event = std::ptr::null_mut();
+        }
+    }
+}
+
 /// RAII CUDA timing event (`CU_EVENT_DEFAULT`) for accurate GPU kernel/block/step measurements.
 pub struct TimingEvent {
     driver: Arc<CudaDriver>,
@@ -1960,6 +2057,18 @@ impl CudaBlockGraphRuntime {
         TimingEvent::new(Arc::clone(&self.driver))
     }
 
+    /// Create a dedicated non-blocking CUDA stream bound to this runtime's primary CUDA context.
+    pub fn create_non_blocking_stream(&self) -> Result<OwnedStream> {
+        self.make_current()?;
+        OwnedStream::new(Arc::clone(&self.driver), ContextHandle(self.context))
+    }
+
+    /// Create a lightweight non-timing CUDA event bound to this runtime's primary CUDA context.
+    pub fn create_sync_event(&self) -> Result<SyncEvent> {
+        self.make_current()?;
+        SyncEvent::new(Arc::clone(&self.driver), ContextHandle(self.context))
+    }
+
     /// Query `(free_bytes, total_bytes)` on the active GPU.
     pub fn mem_info(&self) -> Result<(usize, usize)> {
         self.driver.mem_info()
@@ -2059,6 +2168,45 @@ impl CudaBlockGraphRuntime {
         unsafe {
             self.driver
                 .memcpy_dtod_async(dst, src, bytes, self.compute_stream)
+        }
+    }
+
+    /// Strided 2D device-to-device async copy on an explicit `stream` (used for pipelined
+    /// multi-GPU Ulysses head-slice packing and unpacking on a dedicated comm stream).
+    #[allow(clippy::too_many_arguments)]
+    pub fn memcpy_2d_dtod_on_stream(
+        &self,
+        stream: StreamHandle,
+        dst: CuDevicePtr,
+        dst_pitch: usize,
+        dst_x_bytes: usize,
+        src: CuDevicePtr,
+        src_pitch: usize,
+        src_x_bytes: usize,
+        width_bytes: usize,
+        height: usize,
+    ) -> Result<()> {
+        if width_bytes == 0 || height == 0 {
+            return Ok(());
+        }
+        if dst == 0 || src == 0 {
+            return Err(Error::Kernel(
+                "null device pointer in memcpy_2d_dtod_on_stream".into(),
+            ));
+        }
+        // SAFETY: Non-null device addresses supplied by owned `DeviceBuf`s on this runtime's context.
+        unsafe {
+            self.driver.memcpy_2d_dtod_async(
+                dst,
+                dst_pitch,
+                dst_x_bytes,
+                src,
+                src_pitch,
+                src_x_bytes,
+                width_bytes,
+                height,
+                stream.raw(),
+            )
         }
     }
 
@@ -2321,9 +2469,29 @@ const CUBLASLT_MATMUL_DESC_EPILOGUE: c_int = 7;
 const CUBLASLT_MATMUL_DESC_BIAS_POINTER: c_int = 8;
 const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
 const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
+const CUBLASLT_MATMUL_DESC_FAST_ACCUM: c_int = 25;
+const CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE: c_int = 26;
+const CUBLASLT_MATMUL_DESC_A_SCALE_MODE: c_int = 31;
+const CUBLASLT_MATMUL_DESC_B_SCALE_MODE: c_int = 32;
+#[allow(dead_code)]
+const CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F: c_int = 0;
+const CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F: c_int = 3;
 const CUBLASLT_EPILOGUE_BIAS: c_uint = 4;
+const CUBLAS_STATUS_INVALID_VALUE: c_int = 7;
 const CUBLAS_STATUS_NOT_SUPPORTED: c_int = 15;
 const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+
+/// Outcome of attempting rowwise (`OUTER_VEC_32F`) FP8 E4M3 matmul via cuBLASLt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CublasLtRowwiseFp8Status {
+    /// Matmul executed (including fused bias epilogue when a bias pointer was supplied).
+    Executed,
+    /// Matmul executed without bias epilogue; caller must add `bias` onto `y`.
+    ExecutedNeedsBias,
+    /// Runtime `libcublasLt` does not support `OUTER_VEC_32F` (e.g. CUDA < 12.9 or declined
+    /// heuristic for this shape/arch); caller should fall back cleanly.
+    Unsupported,
+}
 
 /// Exact C-ABI layout of `cublasLtMatmulAlgo_t` (64 bytes).
 #[repr(C)]
@@ -2873,6 +3041,338 @@ impl CublasLt {
             workspace,
             stream,
         )
+    }
+
+    /// Attempt row-major rowwise FP8 (`E4M3`) linear projection using cuBLASLt `OUTER_VEC_32F`
+    /// scaling (`CUDA 12.9+` / `13.x`, matching PyTorch `torch._scaled_mm(..., use_fast_accum=True)`):
+    /// `Y[M, N] = (X_fp8[M, K] @ W_fp8[N, K]^T) * x_scale[M] * w_scale[N] (+ bias[N])`.
+    ///
+    /// Returns [`CublasLtRowwiseFp8Status::Unsupported`] cleanly (never panicking or poisoning the
+    /// handle) when the host `libcublasLt` rejects `A_SCALE_MODE`/`B_SCALE_MODE = OUTER_VEC_32F`,
+    /// returns `CUBLAS_STATUS_NOT_SUPPORTED` / `CUBLAS_STATUS_INVALID_VALUE`, or finds no viable
+    /// heuristic algorithm — enabling transparent fallback to sidecar `strassen_fp8_gemm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_linear_fp8_e4m3_rowwise(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        x_scale: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out_half: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        fast_accum: bool,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<CublasLtRowwiseFp8Status> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(CublasLtRowwiseFp8Status::Executed);
+        }
+        if x == 0 || w == 0 || y == 0 || x_scale == 0 || w_scale == 0 {
+            return Err(Error::Kernel(
+                "null device pointer in try_linear_fp8_e4m3_rowwise".into(),
+            ));
+        }
+        // cuBLASLt FP8 E4M3 requires 16-byte aligned matrix pointers and K divisible by 16.
+        if !k.is_multiple_of(16) || !x.is_multiple_of(16) || !w.is_multiple_of(16) || !y.is_multiple_of(16) {
+            return Ok(CublasLtRowwiseFp8Status::Unsupported);
+        }
+
+        let out_type = if out_half {
+            CublasDataType::F16
+        } else {
+            CublasDataType::Bf16
+        };
+
+        struct Guard<T: Copy> {
+            raw: T,
+            destroy: unsafe extern "C" fn(T) -> c_int,
+        }
+        impl<T: Copy> Drop for Guard<T> {
+            fn drop(&mut self) {
+                // SAFETY: Descriptor was created by the matching cuBLASLt create function.
+                let _ = unsafe { (self.destroy)(self.raw) };
+            }
+        }
+
+        let is_unsupported_rc =
+            |rc: c_int| rc == CUBLAS_STATUS_NOT_SUPPORTED || rc == CUBLAS_STATUS_INVALID_VALUE;
+
+        let mut a_layout: CublasLtMatrixLayout = std::ptr::null_mut();
+        // Column-major identity: Y^T[N, M] = op_T(W^T[K, N]) @ op_N(X^T[K, M]).
+        // SAFETY: Valid layout parameters for row-major W[N, K] viewed as col-major [K, N].
+        check_cublas("cublasLtMatrixLayoutCreate(A_fp8)", unsafe {
+            (self.layout_create)(
+                &mut a_layout,
+                CublasDataType::Fp8E4M3 as c_int,
+                k as u64,
+                n as u64,
+                k as i64,
+            )
+        })?;
+        let a_guard = Guard {
+            raw: a_layout,
+            destroy: self.layout_destroy,
+        };
+
+        let mut b_layout: CublasLtMatrixLayout = std::ptr::null_mut();
+        // SAFETY: Valid layout parameters for row-major X[M, K] viewed as col-major [K, M].
+        check_cublas("cublasLtMatrixLayoutCreate(B_fp8)", unsafe {
+            (self.layout_create)(
+                &mut b_layout,
+                CublasDataType::Fp8E4M3 as c_int,
+                k as u64,
+                m as u64,
+                k as i64,
+            )
+        })?;
+        let b_guard = Guard {
+            raw: b_layout,
+            destroy: self.layout_destroy,
+        };
+
+        let mut c_layout: CublasLtMatrixLayout = std::ptr::null_mut();
+        // SAFETY: Valid layout parameters for row-major Y[M, N] viewed as col-major [N, M].
+        check_cublas("cublasLtMatrixLayoutCreate(C_fp8)", unsafe {
+            (self.layout_create)(&mut c_layout, out_type as c_int, n as u64, m as u64, n as i64)
+        })?;
+        let c_guard = Guard {
+            raw: c_layout,
+            destroy: self.layout_destroy,
+        };
+
+        let mut pref: CublasLtMatmulPreference = std::ptr::null_mut();
+        // SAFETY: Valid preference out-pointer.
+        check_cublas("cublasLtMatmulPreferenceCreate(fp8_rowwise)", unsafe {
+            (self.pref_create)(&mut pref)
+        })?;
+        let pref_guard = Guard {
+            raw: pref,
+            destroy: self.pref_destroy,
+        };
+        let max_ws = workspace.bytes() as u64;
+        // SAFETY: `max_ws` is a valid u64 workspace byte limit.
+        check_cublas(
+            "cublasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE_fp8_rowwise)",
+            unsafe {
+                (self.pref_set_attr)(
+                    pref_guard.raw,
+                    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                    (&max_ws as *const u64).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            },
+        )?;
+
+        // Try fused bias epilogue first when a 16-byte aligned bias pointer is supplied; if the
+        // cuBLASLt heuristic declines fused bias + OUTER_VEC_32F (e.g. certain shapes), retry
+        // without bias epilogue for BF16 so the caller can add bias via `ops.add_bias_bf16`.
+        let bias_attempts: [Option<CuDevicePtr>; 2] = match bias {
+            Some(b_ptr) if b_ptr != 0 && b_ptr.is_multiple_of(16) => {
+                if out_half {
+                    [Some(b_ptr), None]
+                } else {
+                    [Some(b_ptr), Some(0)]
+                }
+            }
+            Some(_) if !out_half => [Some(0), None],
+            Some(_) => return Ok(CublasLtRowwiseFp8Status::Unsupported),
+            None => [Some(0), None],
+        };
+
+        let ws_ptr = if workspace.bytes() > 0 {
+            workspace.ptr() as *mut c_void
+        } else {
+            std::ptr::null_mut()
+        };
+        let alpha_f32: f32 = 1.0;
+        let beta_f32: f32 = 0.0;
+
+        for attempt in bias_attempts {
+            let Some(epilogue_bias_ptr) = attempt else {
+                break;
+            };
+            let fuse_bias = epilogue_bias_ptr != 0;
+
+            let mut desc: CublasLtMatmulDesc = std::ptr::null_mut();
+            // SAFETY: Valid out-pointer and ABI enum codes.
+            check_cublas("cublasLtMatmulDescCreate(fp8_rowwise)", unsafe {
+                (self.desc_create)(
+                    &mut desc,
+                    CublasComputeType::F32 as c_int,
+                    CublasDataType::F32 as c_int,
+                )
+            })?;
+            let desc_guard = Guard {
+                raw: desc,
+                destroy: self.desc_destroy,
+            };
+
+            let trans_a: c_int = CUBLAS_OP_T;
+            let trans_b: c_int = CUBLAS_OP_N;
+            let scale_mode: c_int = CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+            let fast_acc: i8 = i8::from(fast_accum);
+            let a_sc_ptr = w_scale as *const c_void;
+            let b_sc_ptr = x_scale as *const c_void;
+
+            // SAFETY: Valid descriptor and properly sized cuBLASLt attribute pointers.
+            let set_rc = unsafe {
+                let mut rc = (self.desc_set_attr)(
+                    desc_guard.raw,
+                    CUBLASLT_MATMUL_DESC_TRANSA,
+                    (&trans_a as *const c_int).cast(),
+                    std::mem::size_of::<c_int>(),
+                );
+                if rc == 0 {
+                    rc = (self.desc_set_attr)(
+                        desc_guard.raw,
+                        CUBLASLT_MATMUL_DESC_TRANSB,
+                        (&trans_b as *const c_int).cast(),
+                        std::mem::size_of::<c_int>(),
+                    );
+                }
+                if rc == 0 {
+                    rc = (self.desc_set_attr)(
+                        desc_guard.raw,
+                        CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                        (&fast_acc as *const i8).cast(),
+                        std::mem::size_of::<i8>(),
+                    );
+                }
+                if rc == 0 {
+                    rc = (self.desc_set_attr)(
+                        desc_guard.raw,
+                        CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                        (&scale_mode as *const c_int).cast(),
+                        std::mem::size_of::<c_int>(),
+                    );
+                }
+                if rc == 0 {
+                    rc = (self.desc_set_attr)(
+                        desc_guard.raw,
+                        CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                        (&scale_mode as *const c_int).cast(),
+                        std::mem::size_of::<c_int>(),
+                    );
+                }
+                if rc == 0 {
+                    rc = (self.desc_set_attr)(
+                        desc_guard.raw,
+                        CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                        (&a_sc_ptr as *const *const c_void).cast(),
+                        std::mem::size_of::<*const c_void>(),
+                    );
+                }
+                if rc == 0 {
+                    rc = (self.desc_set_attr)(
+                        desc_guard.raw,
+                        CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                        (&b_sc_ptr as *const *const c_void).cast(),
+                        std::mem::size_of::<*const c_void>(),
+                    );
+                }
+                if rc == 0 && fuse_bias {
+                    let epilogue: c_uint = CUBLASLT_EPILOGUE_BIAS;
+                    let bias_dt: c_int = out_type as c_int;
+                    let b_ptr_val = epilogue_bias_ptr as *const c_void;
+                    rc = (self.desc_set_attr)(
+                        desc_guard.raw,
+                        CUBLASLT_MATMUL_DESC_EPILOGUE,
+                        (&epilogue as *const c_uint).cast(),
+                        std::mem::size_of::<c_uint>(),
+                    );
+                    if rc == 0 {
+                        rc = (self.desc_set_attr)(
+                            desc_guard.raw,
+                            CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                            (&bias_dt as *const c_int).cast(),
+                            std::mem::size_of::<c_int>(),
+                        );
+                    }
+                    if rc == 0 {
+                        rc = (self.desc_set_attr)(
+                            desc_guard.raw,
+                            CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                            (&b_ptr_val as *const *const c_void).cast(),
+                            std::mem::size_of::<*const c_void>(),
+                        );
+                    }
+                }
+                rc
+            };
+            if is_unsupported_rc(set_rc) {
+                if fuse_bias {
+                    continue;
+                }
+                return Ok(CublasLtRowwiseFp8Status::Unsupported);
+            }
+            check_cublas("cublasLtMatmulDescSetAttribute(fp8_rowwise)", set_rc)?;
+
+            let mut heuristic = CublasLtMatmulHeuristicResult::default();
+            let mut returned_count: c_int = 0;
+            // SAFETY: All descriptors and heuristic result out-buffer are valid.
+            let heur_rc = unsafe {
+                (self.algo_get_heuristic)(
+                    self.handle,
+                    desc_guard.raw,
+                    a_guard.raw,
+                    b_guard.raw,
+                    c_guard.raw,
+                    c_guard.raw,
+                    pref_guard.raw,
+                    1,
+                    &mut heuristic,
+                    &mut returned_count,
+                )
+            };
+            if is_unsupported_rc(heur_rc) || returned_count <= 0 || heuristic.state != 0 {
+                if fuse_bias {
+                    continue;
+                }
+                return Ok(CublasLtRowwiseFp8Status::Unsupported);
+            }
+            check_cublas("cublasLtMatmulAlgoGetHeuristic(fp8_rowwise)", heur_rc)?;
+
+            // SAFETY: Valid descriptors, device pointers, workspace, and stream.
+            let matmul_rc = unsafe {
+                (self.matmul)(
+                    self.handle,
+                    desc_guard.raw,
+                    (&alpha_f32 as *const f32).cast(),
+                    w as *const c_void,
+                    a_guard.raw,
+                    x as *const c_void,
+                    b_guard.raw,
+                    (&beta_f32 as *const f32).cast(),
+                    y as *const c_void,
+                    c_guard.raw,
+                    y as *mut c_void,
+                    c_guard.raw,
+                    &heuristic.algo,
+                    ws_ptr,
+                    workspace.bytes(),
+                    stream.raw(),
+                )
+            };
+            if is_unsupported_rc(matmul_rc) {
+                if fuse_bias {
+                    continue;
+                }
+                return Ok(CublasLtRowwiseFp8Status::Unsupported);
+            }
+            check_cublas("cublasLtMatmul(fp8_rowwise)", matmul_rc)?;
+
+            return Ok(if bias.is_some() && !fuse_bias {
+                CublasLtRowwiseFp8Status::ExecutedNeedsBias
+            } else {
+                CublasLtRowwiseFp8Status::Executed
+            });
+        }
+
+        Ok(CublasLtRowwiseFp8Status::Unsupported)
     }
 
     /// Row-major INT8 linear projection `Y_i32[M, N] = X_i8[M, K] @ W_i8[N, K]^T` (`CUBLAS_COMPUTE_32I`).
@@ -3679,6 +4179,12 @@ impl StrassenKernelOps {
         self.has_int8_convrot()
     }
 
+    /// Whether the loaded sidecar exports FP8 rowwise activation quantization (`strassen_fp8_quantize`).
+    #[inline]
+    pub fn has_fp8_quantize(&self) -> bool {
+        self.sidecar.has_fp8_quantize()
+    }
+
     /// Whether the loaded sidecar exports FP8 rowwise quantization + GEMM (`strassen_fp8_quantize` + `strassen_fp8_gemm`).
     #[inline]
     pub fn has_fp8_gemm(&self) -> bool {
@@ -3707,6 +4213,12 @@ impl StrassenKernelOps {
     #[inline]
     pub fn has_w4a8(&self) -> bool {
         self.sidecar.has_w4a8()
+    }
+
+    /// Whether the loaded sidecar exports W4A8-to-INT8 weight unpack (`strassen_w4a8_unpack`).
+    #[inline]
+    pub fn has_w4a8_unpack(&self) -> bool {
+        self.sidecar.has_w4a8_unpack()
     }
 
     /// Whether the loaded sidecar exports plain block-scaled NVFP4 GEMM (`strassen_nvfp4_gemm`).
@@ -5001,6 +5513,42 @@ impl StrassenKernelOps {
                 n,
                 k,
                 config,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Unpack group-16 W4A8 ConvRot-256 weights to INT8 `[n, k]` (`strassen_w4a8_unpack`) so
+    /// large-M projections can dispatch to the architecture's fastest INT8 Tensor Core GEMM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4a8_unpack(
+        &self,
+        w: CuDevicePtr,
+        group_scale: CuDevicePtr,
+        codebook: Option<CuDevicePtr>,
+        out_i8: CuDevicePtr,
+        n: i32,
+        k: i32,
+        sms: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().w4a8_unpack.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_w4a8_unpack/cozy_w4a8_unpack; rebuild with COZY_RUNTIME_DIR"
+                    .into(),
+            )
+        })?;
+        let cb_ptr = codebook.map_or(std::ptr::null(), |p| p as *const f32);
+        // SAFETY: Caller supplies valid U8/F32/I8 device pointers matching `(n, k)` on `stream`.
+        check_cu("strassen_w4a8_unpack", unsafe {
+            func(
+                w as *const u8,
+                group_scale as *const u8,
+                cb_ptr,
+                out_i8 as *mut i8,
+                n,
+                k,
+                sms,
                 stream.raw(),
             )
         })
@@ -10207,6 +10755,7 @@ const CUDNN_UID_O: i64 = 5;
 const CUDNN_UID_NEG_INF: i64 = 6;
 const CUDNN_UID_SEQ_K: i64 = 7;
 const CUDNN_UID_SEQ_Q: i64 = 8;
+const CUDNN_UID_BIAS: i64 = 9;
 const CUDNN_UID_BMM1_OUT: i64 = 100;
 const CUDNN_UID_SCALED_OUT: i64 = 101;
 const CUDNN_UID_MAX_OUT: i64 = 102;
@@ -10222,6 +10771,7 @@ const CUDNN_UID_ROW_PLUS_SK: i64 = 111;
 const CUDNN_UID_ROW_SHIFTED: i64 = 112;
 const CUDNN_UID_CAUSAL_MASK: i64 = 113;
 const CUDNN_UID_MASKED_OUT: i64 = 114;
+const CUDNN_UID_BIASED_OUT: i64 = 115;
 
 type FnCudnnGetVersion = unsafe extern "C" fn() -> usize;
 type FnCudnnCreate = unsafe extern "C" fn(*mut CudnnHandle) -> c_int;
@@ -10235,6 +10785,14 @@ type FnCudnnBackendGetAttr =
 type FnCudnnBackendFinalize = unsafe extern "C" fn(CudnnBackendDesc) -> c_int;
 type FnCudnnBackendExecute =
     unsafe extern "C" fn(CudnnHandle, CudnnBackendDesc, CudnnBackendDesc) -> c_int;
+
+/// Optional additive attention logit bias descriptor for cuDNN 9 Composite Flash SDPA
+/// (`[bb, hb, qb, sk]` contiguous tensor in `F32` or `BF16`, broadcast across `[B, H_q, S_q, S_k]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CudnnSdpaBiasKey {
+    pub dims: [i32; 4],
+    pub is_f32: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CudnnGqaSdpaPlanKey {
@@ -10254,6 +10812,7 @@ pub(crate) struct CudnnGqaSdpaPlanKey {
     pub o_batch_stride: i64,
     pub o_seq_stride: i64,
     pub causal: bool,
+    pub bias: Option<CudnnSdpaBiasKey>,
 }
 
 #[derive(Clone, Copy)]
@@ -10944,6 +11503,54 @@ fn build_cudnn_gqa_sdpa_plan(
     ops.push(op_scale);
 
     let mut t_softmax_in = t_scaled;
+    if let Some(bias) = key.bias {
+        let [bb, hb, qb, kb] = [
+            i64::from(bias.dims[0]),
+            i64::from(bias.dims[1]),
+            i64::from(bias.dims[2]),
+            i64::from(bias.dims[3]),
+        ];
+        if bb <= 0 || hb <= 0 || qb <= 0 || kb != sk {
+            return unsupported;
+        }
+        let bias_dims = [bb, hb, qb, kb];
+        let bias_strides = [hb * qb * kb, qb * kb, kb, 1];
+        let bias_dt = if bias.is_f32 {
+            CUDNN_DATA_FLOAT
+        } else {
+            CUDNN_DATA_BFLOAT16
+        };
+        let bias_align = cudnn_sdpa_bias_required_alignment(bias.dims[3], bias.is_f32) as i64;
+        let Some(t_bias) = scope.make_tensor(
+            CUDNN_UID_BIAS,
+            bias_dt,
+            bias_dims,
+            bias_strides,
+            bias_align,
+            false,
+            false,
+        ) else {
+            return unsupported;
+        };
+        let Some(t_biased) = scope.make_tensor(
+            CUDNN_UID_BIASED_OUT,
+            CUDNN_DATA_FLOAT,
+            s_dims,
+            s_strides,
+            16,
+            true,
+            false,
+        ) else {
+            return unsupported;
+        };
+        let Some(op_bias) =
+            scope.make_pointwise(CUDNN_POINTWISE_ADD, t_softmax_in, Some(t_bias), t_biased)
+        else {
+            return unsupported;
+        };
+        ops.push(op_bias);
+        t_softmax_in = t_biased;
+    }
     if key.causal {
         let Some(t_neg_inf) = scope.make_tensor(
             CUDNN_UID_NEG_INF,
@@ -11112,7 +11719,7 @@ fn build_cudnn_gqa_sdpa_plan(
             CUDNN_POINTWISE_BINARY_SELECT,
             CUDNN_DATA_FLOAT,
             -1,
-            t_scaled,
+            t_softmax_in,
             Some(t_neg_inf),
             Some(t_mask),
             t_masked,
@@ -11306,6 +11913,18 @@ fn build_cudnn_gqa_sdpa_plan(
     unsupported
 }
 
+/// Required byte alignment for a cuDNN 9 SDPA additive `row_bias` tensor of inner dimension
+/// `seq_k`: 16 bytes whenever a row's byte length is a multiple of 16, else element-size aligned.
+#[inline]
+pub(crate) const fn cudnn_sdpa_bias_required_alignment(seq_k: i32, is_f32: bool) -> u64 {
+    let elem_bytes = if is_f32 { 4u64 } else { 2u64 };
+    if seq_k > 0 && ((seq_k as u64) * elem_bytes).is_multiple_of(16) {
+        16
+    } else {
+        elem_bytes
+    }
+}
+
 /// Validate 16-byte pointer alignment and 8-BF16-element stride alignment required by cuDNN 9 GQA SDPA.
 #[inline]
 pub(crate) fn validate_cudnn_gqa_alignment(
@@ -11379,6 +11998,66 @@ pub(crate) fn try_cudnn_gqa_sdpa_bf16(
     workspace: &DeviceBuf,
     stream: StreamHandle,
 ) -> Result<bool> {
+    try_cudnn_sdpa_bf16_ex(
+        device,
+        q,
+        k,
+        v,
+        out,
+        batch,
+        h_q,
+        h_kv,
+        seq_q,
+        seq_k,
+        head_dim,
+        q_batch_stride,
+        q_seq_stride,
+        k_batch_stride,
+        k_seq_stride,
+        v_batch_stride,
+        v_seq_stride,
+        o_batch_stride,
+        o_seq_stride,
+        scale,
+        causal,
+        None,
+        capturing,
+        workspace,
+        stream,
+    )
+}
+
+/// Execute native cuDNN 9 Composite Flash SDPA (`H_q == H_kv` MHA or `H_q % H_kv == 0` GQA) with
+/// optional additive logit `row_bias` (`[bb, hb, qb, sk]` in `F32` or `BF16`) and optional causal
+/// masking. Returns `Ok(true)` if cuDNN 9 executed the plan natively, or `Ok(false)` if declined.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_cudnn_sdpa_bf16_ex(
+    device: CuDevice,
+    q: CuDevicePtr,
+    k: CuDevicePtr,
+    v: CuDevicePtr,
+    out: CuDevicePtr,
+    batch: i32,
+    h_q: i32,
+    h_kv: i32,
+    seq_q: i32,
+    seq_k: i32,
+    head_dim: i32,
+    q_batch_stride: i64,
+    q_seq_stride: i64,
+    k_batch_stride: i64,
+    k_seq_stride: i64,
+    v_batch_stride: i64,
+    v_seq_stride: i64,
+    o_batch_stride: i64,
+    o_seq_stride: i64,
+    scale: f32,
+    causal: bool,
+    bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
+    capturing: bool,
+    workspace: &DeviceBuf,
+    stream: StreamHandle,
+) -> Result<bool> {
     if batch <= 0
         || h_q <= 0
         || h_kv <= 0
@@ -11389,6 +12068,12 @@ pub(crate) fn try_cudnn_gqa_sdpa_bf16(
         || (causal && seq_q > seq_k)
     {
         return Ok(false);
+    }
+    if let Some((b_ptr, b_key)) = bias {
+        let req_align = cudnn_sdpa_bias_required_alignment(b_key.dims[3], b_key.is_f32);
+        if b_ptr == 0 || !b_ptr.is_multiple_of(req_align) || b_key.dims[3] != seq_k {
+            return Ok(false);
+        }
     }
     if !validate_cudnn_gqa_alignment(
         q,
@@ -11436,6 +12121,7 @@ pub(crate) fn try_cudnn_gqa_sdpa_bf16(
         o_batch_stride,
         o_seq_stride,
         causal,
+        bias: bias.map(|(_, k)| k),
     };
 
     let mut guard = rt.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -11507,8 +12193,9 @@ pub(crate) fn try_cudnn_gqa_sdpa_bf16(
         0,
         0,
         0,
+        0,
     ];
-    let mut ptrs: [*mut c_void; 8] = [
+    let mut ptrs: [*mut c_void; 9] = [
         q as *mut c_void,
         k as *mut c_void,
         v as *mut c_void,
@@ -11517,8 +12204,14 @@ pub(crate) fn try_cudnn_gqa_sdpa_bf16(
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null_mut(),
+        std::ptr::null_mut(),
     ];
     let mut num_ptrs: usize = 5;
+    if let Some((b_ptr, _)) = bias {
+        uids[num_ptrs] = CUDNN_UID_BIAS;
+        ptrs[num_ptrs] = b_ptr as *mut c_void;
+        num_ptrs += 1;
+    }
     if causal {
         uids[num_ptrs] = CUDNN_UID_NEG_INF;
         ptrs[num_ptrs] = (&mut neg_inf as *mut f32).cast();
@@ -11580,8 +12273,65 @@ mod perf_fuse_ffi_tests {
         assert_eq!(CUBLASLT_MATMUL_DESC_TRANSB, 4);
         assert_eq!(CUBLASLT_MATMUL_DESC_EPILOGUE, 7);
         assert_eq!(CUBLASLT_MATMUL_DESC_BIAS_POINTER, 8);
+        assert_eq!(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, 17);
+        assert_eq!(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, 18);
+        assert_eq!(CUBLASLT_MATMUL_DESC_FAST_ACCUM, 25);
+        assert_eq!(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, 26);
+        assert_eq!(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, 31);
+        assert_eq!(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, 32);
+        assert_eq!(CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F, 0);
+        assert_eq!(CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F, 3);
         assert_eq!(CUBLASLT_EPILOGUE_BIAS, 4);
+        assert_eq!(CUBLAS_STATUS_INVALID_VALUE, 7);
         assert_eq!(CUBLAS_STATUS_NOT_SUPPORTED, 15);
+    }
+
+    #[test]
+    fn cudnn_sdpa_plan_key_distinguishes_row_bias_shapes_and_dtypes() {
+        let base = CudnnGqaSdpaPlanKey {
+            device: 0,
+            batch: 1,
+            h_q: 48,
+            h_kv: 12,
+            seq_q: 4096,
+            seq_k: 4096,
+            head_dim: 128,
+            q_batch_stride: 4096 * 6144,
+            q_seq_stride: 6144,
+            k_batch_stride: 4096 * 1536,
+            k_seq_stride: 1536,
+            v_batch_stride: 4096 * 1536,
+            v_seq_stride: 1536,
+            o_batch_stride: 4096 * 6144,
+            o_seq_stride: 6144,
+            causal: false,
+            bias: None,
+        };
+        let bias_f32 = CudnnGqaSdpaPlanKey {
+            bias: Some(CudnnSdpaBiasKey {
+                dims: [1, 1, 4096, 4096],
+                is_f32: true,
+            }),
+            ..base
+        };
+        let bias_bf16 = CudnnGqaSdpaPlanKey {
+            bias: Some(CudnnSdpaBiasKey {
+                dims: [1, 1, 4096, 4096],
+                is_f32: false,
+            }),
+            ..base
+        };
+        assert_ne!(base, bias_f32);
+        assert_ne!(bias_f32, bias_bf16);
+
+        // Alignment contract shared by `build_cudnn_gqa_sdpa_plan` and `try_cudnn_sdpa_bf16_ex`:
+        assert_eq!(cudnn_sdpa_bias_required_alignment(4096, true), 16);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(4096, false), 16);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(4, true), 16);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(4, false), 2);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(8, false), 16);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(3, true), 4);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(3, false), 2);
     }
 
     #[test]

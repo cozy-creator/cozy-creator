@@ -442,7 +442,7 @@ impl Ltx25Block {
                     idx,
                     step_idx,
                     total_steps,
-                    UlyssesMode::Disabled,
+                    UlyssesMode::Auto,
                 )?;
                 // Compute v2a BEFORE mutating video_hidden? Wait: canonical LTX-2.5 updates
                 // video_hidden after a2v, and v2a reads the ORIGINAL pre-a2v normalized states
@@ -460,7 +460,7 @@ impl Ltx25Block {
                     idx,
                     step_idx,
                     total_steps,
-                    UlyssesMode::Disabled,
+                    UlyssesMode::Auto,
                 )?;
                 gate_residual_in_place(sub, video_hidden, &a2v_out, Some(&v_gate))?;
                 gate_residual_in_place(sub, audio_hidden, &v2a_out, Some(&a_gate))

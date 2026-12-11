@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dist::UlyssesPlan;
+use crate::dist::{UlyssesCrossPlan, UlyssesPlan};
 use crate::kernels::SmArch;
 use crate::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
@@ -2639,7 +2639,7 @@ impl std::ops::Deref for CliqueWorldHandle {
 }
 
 #[cfg(feature = "cuda")]
-type RankWorkspaceMap = HashMap<(usize, usize, usize, usize), UlyssesRankWorkspace>;
+type RankWorkspaceMap = HashMap<(usize, usize, usize, usize, usize), UlyssesRankWorkspace>;
 
 /// Shared multi-GPU NCCL clique state owned jointly by ALL ranks' [`ProcessGroup`] handles.
 ///
@@ -2654,9 +2654,29 @@ type RankWorkspaceMap = HashMap<(usize, usize, usize, usize), UlyssesRankWorkspa
 ///    communicators and workspace device buffers have been freed.
 #[cfg(feature = "cuda")]
 struct NcclCliqueState {
-    world: CliqueWorldHandle,
+    world: Option<CliqueWorldHandle>,
     workspaces: Vec<Mutex<RankWorkspaceMap>>,
     engines: Vec<Mutex<Option<Arc<Engine>>>>,
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for NcclCliqueState {
+    fn drop(&mut self) {
+        // 1. Close every rank's NCCL communicator FIRST while all workspace buffers & contexts live.
+        drop(self.world.take());
+        // 2. Drop each rank's workspace (`DeviceBuf`, `OwnedStream`, `SyncEvent`) with that rank's
+        //    retained CUDA primary context pushed onto the calling thread so `cuMemFree_v2`,
+        //    `cuStreamDestroy_v2`, and `cuEventDestroy_v2` always target the owning GPU context.
+        for (ws_lock, eng_lock) in self.workspaces.iter().zip(self.engines.iter()) {
+            let eng_guard = eng_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ctx = eng_guard
+                .as_ref()
+                .and_then(|e| e.cuda_inner().ok())
+                .and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
+            ws_lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        // 3. `self.engines` drops LAST, releasing each rank's retained CUDA primary context.
+    }
 }
 
 /// Multi-GPU process group powering transparent 1×–8× Ulysses Sequence Parallelism inside
@@ -2735,7 +2755,7 @@ impl ProcessGroup {
             let world = NcclWorld::new(devices)?;
             let world_size = world.world_size();
             let clique = Arc::new(NcclCliqueState {
-                world: CliqueWorldHandle::Owned(Box::new(world)),
+                world: Some(CliqueWorldHandle::Owned(Box::new(world))),
                 workspaces: (0..world_size)
                     .map(|_| Mutex::new(HashMap::new()))
                     .collect(),
@@ -2771,7 +2791,7 @@ impl ProcessGroup {
             )));
         }
         let clique = Arc::new(NcclCliqueState {
-            world: CliqueWorldHandle::Shared(world),
+            world: Some(CliqueWorldHandle::Shared(world)),
             workspaces: (0..world_size)
                 .map(|_| Mutex::new(HashMap::new()))
                 .collect(),
@@ -2789,10 +2809,10 @@ impl ProcessGroup {
     /// never hit page faults / Xid errors when aborting mid-All-to-All. No-op on single-GPU or CPU.
     pub fn revoke_on_cancel(&self, #[allow(unused_variables)] timeout: Duration) -> Result<()> {
         #[cfg(feature = "cuda")]
-        if let Some(ref clique) = self.clique {
-            return clique
-                .world
-                .revoke_and_wait_for_rank(Some(self.rank), timeout);
+        if let Some(ref clique) = self.clique
+            && let Some(ref world) = clique.world
+        {
+            return world.revoke_and_wait_for_rank(Some(self.rank), timeout);
         }
         Ok(())
     }
@@ -2801,7 +2821,7 @@ impl ProcessGroup {
     pub fn nccl_version(&self) -> Option<i32> {
         #[cfg(feature = "cuda")]
         if let Some(ref clique) = self.clique {
-            return Some(clique.world.version());
+            return clique.world.as_ref().map(|w| w.version());
         }
         None
     }
@@ -2832,18 +2852,32 @@ impl ProcessGroup {
         UlyssesPlan::new(self.world_size, seq_len, num_heads, head_dim)
     }
 
-    /// Execute transparent 1×–8× Ulysses BF16 Flash Attention on CUDA:
-    /// `all_to_all_qkv_seq_to_heads` -> local `flash_sdpa` on `H_rank` heads -> `all_to_all_heads_to_seq`.
+    /// Build a validated unequal-length [`UlyssesCrossPlan`] for global query length `seq_q`,
+    /// global key/value length `seq_kv`, total attention heads `num_heads`, and `head_dim`.
+    pub fn ulysses_cross_plan(
+        &self,
+        seq_q: usize,
+        seq_kv: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<UlyssesCrossPlan> {
+        UlyssesCrossPlan::new(self.world_size, seq_q, seq_kv, num_heads, head_dim)
+    }
+
+    /// Execute transparent 1×–8× equal or unequal-length (`seq_q != seq_kv`) Ulysses BF16 Flash
+    /// Attention on CUDA, automatically activating `>= 4`-stage head-group pipelining when the
+    /// exchange is bandwidth-bound.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn ulysses_sdpa_bf16(
+    pub(crate) fn ulysses_cross_sdpa_bf16(
         &self,
         engine: &Arc<Engine>,
         q_seq_va: CuDevicePtr,
         k_seq_va: CuDevicePtr,
         v_seq_va: CuDevicePtr,
         o_seq_va: CuDevicePtr,
-        global_seq_len: usize,
+        global_seq_q: usize,
+        global_seq_kv: usize,
         num_heads: usize,
         head_dim: usize,
         scale: f32,
@@ -2854,8 +2888,12 @@ impl ProcessGroup {
                 "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
             )
         })?;
-        let comm = clique.world.rank(self.rank)?;
-        let key = (global_seq_len, num_heads, head_dim, 2usize);
+        let comm = clique
+            .world
+            .as_ref()
+            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?
+            .rank(self.rank)?;
+        let key = (global_seq_q, global_seq_kv, num_heads, head_dim, 2usize);
         let rt = cuda.runtime.try_lock().map_err(|_| {
             Error::Schedule(
                 "cannot execute Ulysses NCCL All-to-All while CUDA graph capture holds runtime lock"
@@ -2874,8 +2912,14 @@ impl ProcessGroup {
                     *eng_slot = Some(Arc::clone(engine));
                 }
             }
-            let plan = UlyssesPlan::new(self.world_size, global_seq_len, num_heads, head_dim)?;
-            let ws = UlyssesRankWorkspace::new(&rt, plan, self.rank, 2)?;
+            let cross_plan = UlyssesCrossPlan::new(
+                self.world_size,
+                global_seq_q,
+                global_seq_kv,
+                num_heads,
+                head_dim,
+            )?;
+            let ws = UlyssesRankWorkspace::new_cross(&rt, cross_plan, self.rank, 2)?;
             ws.prepare_cudnn_sdpa_bf16(cuda.ops());
             e.insert(ws);
         }
@@ -2907,7 +2951,11 @@ impl ProcessGroup {
                 "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
             )
         })?;
-        let comm = clique.world.rank(self.rank)?;
+        let comm = clique
+            .world
+            .as_ref()
+            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?
+            .rank(self.rank)?;
         comm.all_gather(
             send_va,
             recv_va,

@@ -312,6 +312,24 @@ STRASSEN_EXPORT int strassen_w4a8_gemm(
     return static_cast<int>(cozy_int8::w4a8_gemm(
         q, w, s, codebook, scales, w_scale, bias, out, out_half, m, n, k, config, stream));
 }
+
+STRASSEN_EXPORT int strassen_w4a8_unpack(
+    const uint8_t* w,
+    const uint8_t* s,
+    const float* codebook,
+    int8_t* out,
+    int n,
+    int k,
+    int sms,
+    cudaStream_t stream) {
+    if (n < 8 || (n % 8) != 0 || k < 256 || (k % 256) != 0 || k > 32768 ||
+        (reinterpret_cast<uintptr_t>(w) % 16) != 0 ||
+        (reinterpret_cast<uintptr_t>(s) % 4) != 0 ||
+        (reinterpret_cast<uintptr_t>(out) % 16) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    return static_cast<int>(cozy_int8::w4a8_unpack(w, s, codebook, out, n, k, sms, stream));
+}
 #endif
 
 #ifdef STRASSEN_HAVE_CONV8

@@ -23,7 +23,10 @@ use crate::cuda_ffi::CozyInt8Prologue;
 #[cfg(feature = "cuda")]
 use crate::ops::gpu as gpu_ops;
 #[cfg(feature = "cuda")]
-use crate::ops::{Int8GemmBackend, QuantKernelCapabilities, select_int8_gemm_backend};
+use crate::ops::{
+    Int8GemmBackend, QuantKernelCapabilities, W4a8ExecPath, select_fp8_gemm_family_for_shape,
+    select_int8_gemm_backend, select_w4a8_exec_path,
+};
 #[cfg(feature = "cuda")]
 use crate::tensor::TensorView;
 #[cfg(feature = "cuda")]
@@ -69,12 +72,12 @@ pub enum LinearPrologue<'a> {
 }
 
 /// Reusable pre-quantized ConvRot-256 INT8 activation (`q_act [M, K] I8`, `act_scales [M] F32`)
-/// shared across multiple sibling `Int8ConvRot` / `W4A8ConvRot` [`Linear`] projections that read
-/// the exact same input activation `x` (e.g. `to_q`/`to_k`/`to_v` or `gate_proj`/`up_proj`),
-/// running Hadamard-256 rotation + INT8 quantization **once** instead of 2–4×.
+/// — and automatically FP8 E4M3 (`fp8`) when sibling linears execute on `Fp8Rowwise` — shared
+/// across multiple sibling [`Linear`] projections reading the exact same input activation `x`
+/// (e.g. `to_q`/`to_k`/`to_v` or `gate_proj`/`up_proj`), quantizing **once** instead of 2–4×.
 ///
-/// On CPU, BF16, FP8, NVFP4, SVDQ, `Sm103`, or low-batch `M <= 4` GEMV shapes, this transparently
-/// holds `x` without allocating INT8 scratch so sibling [`Linear::forward_prepared`] calls incur
+/// On CPU, BF16, NVFP4, SVDQ, or low-batch `M <= 4` INT8 GEMV shapes, this transparently holds
+/// `x` without allocating quantized scratch so sibling [`Linear::forward_prepared`] calls incur
 /// zero overhead.
 #[derive(Debug, Clone)]
 pub struct PreparedInt8Input {
@@ -84,6 +87,8 @@ pub struct PreparedInt8Input {
     q_act: Option<Tensor>,
     #[cfg(feature = "cuda")]
     act_scales: Option<Tensor>,
+    #[cfg(feature = "cuda")]
+    fp8: Option<PreparedFp8Input>,
 }
 
 impl PreparedInt8Input {
@@ -136,6 +141,7 @@ impl PreparedInt8Input {
                     k,
                     q_act: Some(q_act),
                     act_scales: Some(act_scales),
+                    fp8: None,
                 });
             }
             return Ok(Self {
@@ -143,6 +149,7 @@ impl PreparedInt8Input {
                 k,
                 q_act: None,
                 act_scales: None,
+                fp8: None,
             });
         }
 
@@ -154,13 +161,15 @@ impl PreparedInt8Input {
             q_act: None,
             #[cfg(feature = "cuda")]
             act_scales: None,
+            #[cfg(feature = "cuda")]
+            fp8: None,
         })
     }
 
     /// Pre-quantize `x` once if and only if at least two sibling `linears` will execute on a
-    /// ConvRot-256 INT8 activation lane (`Int8ConvRot` or `W4A8ConvRot`) on CUDA. When fewer than
-    /// two siblings use ConvRot-256 (e.g. BF16, FP8, NVFP4, `Sm103`, or CPU), avoids all scratch
-    /// allocation and quantization work.
+    /// ConvRot-256 INT8 activation lane (`Int8ConvRot` or `W4A8ConvRot`) or FP8 rowwise lane
+    /// (`Fp8Rowwise`) on CUDA. When fewer than two siblings share an 8-bit activation lane
+    /// (e.g. BF16, NVFP4, or CPU), avoids all scratch allocation and quantization work.
     pub fn for_linears(ctx: &StepCtx, x: &Tensor, linears: &[&Linear]) -> Result<Self> {
         x.validate_live()?;
         if x.ndim() == 0 {
@@ -186,6 +195,198 @@ impl PreparedInt8Input {
                 })
                 .count();
             if convrot_siblings >= 2 {
+                return Self::prepare(ctx, x);
+            }
+            let fp8_siblings = linears
+                .iter()
+                .filter(|lin| {
+                    lin.quantizable
+                        && lin.in_features == k
+                        && policy.resolve_lane(lin.weight_key(), lin.weight.lane, arch)
+                            == QuantLane::Fp8Rowwise
+                })
+                .count();
+            if fp8_siblings >= 2 {
+                let fp8_prep = PreparedFp8Input::for_linears(ctx, x, linears)?;
+                let x_kept = fp8_prep.tensor().clone();
+                return Ok(Self {
+                    x: x_kept,
+                    k,
+                    q_act: None,
+                    act_scales: None,
+                    fp8: if fp8_prep.is_prequantized() {
+                        Some(fp8_prep)
+                    } else {
+                        None
+                    },
+                });
+            }
+            return Ok(Self {
+                x: x.clone(),
+                k,
+                q_act: None,
+                act_scales: None,
+                fp8: None,
+            });
+        }
+
+        let _ = (ctx, linears);
+        Ok(Self {
+            x: x.clone(),
+            k,
+            #[cfg(feature = "cuda")]
+            q_act: None,
+            #[cfg(feature = "cuda")]
+            act_scales: None,
+            #[cfg(feature = "cuda")]
+            fp8: None,
+        })
+    }
+
+    /// Underlying activation tensor `[..., K]`.
+    #[inline]
+    pub fn tensor(&self) -> &Tensor {
+        &self.x
+    }
+
+    /// Input feature width `K`.
+    #[inline]
+    pub fn in_features(&self) -> usize {
+        self.k
+    }
+
+    /// Whether pre-quantized INT8 or FP8 `(q_act, act_scales)` buffers were materialized for reuse.
+    #[inline]
+    pub fn is_prequantized(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            (self.q_act.is_some() && self.act_scales.is_some())
+                || self.fp8.as_ref().is_some_and(PreparedFp8Input::is_prequantized)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+}
+
+/// Reusable pre-quantized rowwise FP8 E4M3 activation (`q_act [M, K] Fp8E4m3`,
+/// `act_scales [M] F32`) shared across multiple sibling `Fp8Rowwise` [`Linear`] projections
+/// reading the same input activation `x` (e.g. `to_q`/`to_k`/`to_v` or `gate_proj`/`up_proj`),
+/// running per-row E4M3 quantization **once** instead of 2–4× (`quantize_once`).
+///
+/// On CPU, non-FP8 lanes, or unsupported shapes (`K % 16 != 0` / `K > 32768`), transparently holds
+/// `x` without allocating FP8 scratch so sibling [`Linear::forward_prepared_fp8`] calls incur zero
+/// overhead.
+#[derive(Debug, Clone)]
+pub struct PreparedFp8Input {
+    x: Tensor,
+    k: usize,
+    #[cfg(feature = "cuda")]
+    q_act: Option<Tensor>,
+    #[cfg(feature = "cuda")]
+    act_scales: Option<Tensor>,
+}
+
+impl PreparedFp8Input {
+    /// Pre-quantize `x` to rowwise FP8 E4M3 once when executing on CUDA with an FP8-capable
+    /// architecture (`Sm89`/`Sm90`/`Sm100`/`Sm103`/`Sm120`/`Sm121`), `strassen_fp8_quantize`
+    /// exported by the sidecar, `K % 16 == 0`, `K <= 32768`, and BF16/FP16 input.
+    pub fn prepare(ctx: &StepCtx, x: &Tensor) -> Result<Self> {
+        x.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(Error::Config(
+                "PreparedFp8Input requires rank >= 1 input tensor".into(),
+            ));
+        }
+        let k = x.dim(-1)?;
+        let m = x.numel() / k;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let cuda = ctx.engine().cuda_inner()?;
+            let arch = ctx.engine().arch();
+            let is_half_or_bf16 = matches!(x.dtype(), DType::Bf16 | DType::Fp16);
+            let fp8_supported =
+                select_fp8_gemm_family_for_shape(arch, cuda.ops().has_fp8_gemm(), m.max(1), 2048)
+                    .is_some();
+            let use_prequant = is_half_or_bf16
+                && fp8_supported
+                && cuda.ops().has_fp8_quantize()
+                && m > 0
+                && k > 0
+                && k.is_multiple_of(16)
+                && k <= 32_768;
+            if use_prequant {
+                let x_c = contiguous(ctx, x)?;
+                let q_act = ctx.alloc([m, k], DType::Fp8E4m3)?;
+                let act_scales = ctx.alloc([m], DType::F32)?;
+                let x_half = x_c.dtype() == DType::Fp16;
+                let m_i32 = i32::try_from(m)
+                    .map_err(|_| Error::Config(format!("PreparedFp8Input m={m} exceeds i32::MAX")))?;
+                let k_i32 = i32::try_from(k)
+                    .map_err(|_| Error::Config(format!("PreparedFp8Input k={k} exceeds i32::MAX")))?;
+                cuda.ops().fp8_quantize(
+                    cuda.resolve_va(&x_c)?,
+                    x_half,
+                    cuda.resolve_va(&q_act)?,
+                    cuda.resolve_va(&act_scales)?,
+                    m_i32,
+                    k_i32,
+                    None,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(Self {
+                    x: x_c,
+                    k,
+                    q_act: Some(q_act),
+                    act_scales: Some(act_scales),
+                });
+            }
+            return Ok(Self {
+                x: x.clone(),
+                k,
+                q_act: None,
+                act_scales: None,
+            });
+        }
+
+        let _ = (ctx, m);
+        Ok(Self {
+            x: x.clone(),
+            k,
+            #[cfg(feature = "cuda")]
+            q_act: None,
+            #[cfg(feature = "cuda")]
+            act_scales: None,
+        })
+    }
+
+    /// Pre-quantize `x` once to FP8 E4M3 if and only if at least two sibling `linears` will
+    /// execute on `QuantLane::Fp8Rowwise` on CUDA.
+    pub fn for_linears(ctx: &StepCtx, x: &Tensor, linears: &[&Linear]) -> Result<Self> {
+        x.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(Error::Config(
+                "PreparedFp8Input::for_linears requires rank >= 1 input tensor".into(),
+            ));
+        }
+        let k = x.dim(-1)?;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let arch = ctx.engine().arch();
+            let policy = ctx.quant_policy();
+            let fp8_siblings = linears
+                .iter()
+                .filter(|lin| {
+                    lin.quantizable
+                        && lin.in_features == k
+                        && policy.resolve_lane(lin.weight_key(), lin.weight.lane, arch)
+                            == QuantLane::Fp8Rowwise
+                })
+                .count();
+            if fp8_siblings >= 2 {
                 return Self::prepare(ctx, x);
             }
             return Ok(Self {
@@ -219,7 +420,7 @@ impl PreparedInt8Input {
         self.k
     }
 
-    /// Whether ConvRot-256 INT8 `(q_act, act_scales)` buffers were materialized for reuse.
+    /// Whether FP8 E4M3 `(q_act, act_scales)` buffers were materialized for reuse.
     #[inline]
     pub fn is_prequantized(&self) -> bool {
         #[cfg(feature = "cuda")]
@@ -278,8 +479,86 @@ impl Linear {
         PreparedInt8Input::for_linears(ctx, x, siblings)
     }
 
+    /// Prepare a shared rowwise FP8 E4M3 activation once for multiple sibling `Fp8Rowwise`
+    /// [`Linear`] layers reading the same input `x` (e.g. `to_q`/`to_k`/`to_v` or `gate`/`up`).
+    pub fn prepare_fp8_input(
+        ctx: &StepCtx,
+        x: &Tensor,
+        siblings: &[&Linear],
+    ) -> Result<PreparedFp8Input> {
+        PreparedFp8Input::for_linears(ctx, x, siblings)
+    }
+
+    /// Execute `[..., in_features] -> [..., out_features]` reusing a [`PreparedFp8Input`]
+    /// (skipping redundant per-row E4M3 quantization on `Fp8Rowwise`).
+    pub fn forward_prepared_fp8(
+        &self,
+        ctx: &StepCtx,
+        prepared: &PreparedFp8Input,
+    ) -> Result<Tensor> {
+        prepared.x.validate_live()?;
+        let out_shape = self.validated_out_shape(&prepared.x, &LinearPrologue::None)?;
+        ctx.scoped_out(out_shape, prepared.x.dtype(), |s, out| {
+            self.forward_prepared_fp8_into(s, prepared, out)
+        })
+    }
+
+    /// Execute `[..., in_features] -> [..., out_features]` into caller-provided `out`, reusing a
+    /// [`PreparedFp8Input`] when available.
+    pub fn forward_prepared_fp8_into(
+        &self,
+        ctx: &StepCtx,
+        prepared: &PreparedFp8Input,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        prepared.x.validate_live()?;
+        out.validate_live()?;
+        let expected_out = self.validated_out_shape(&prepared.x, &LinearPrologue::None)?;
+        if out.shape() != expected_out.as_slice() {
+            return Err(Error::Config(format!(
+                "Linear {:?} forward_prepared_fp8_into output shape mismatch: expected {:?}, got {:?}",
+                self.name(),
+                expected_out.as_slice(),
+                out.shape()
+            )));
+        }
+        if out.dtype() != prepared.x.dtype() {
+            return Err(Error::Config(format!(
+                "Linear {:?} dtype mismatch: x={}, out={}",
+                self.name(),
+                prepared.x.dtype(),
+                out.dtype()
+            )));
+        }
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda()
+            && let (Some(q_act), Some(act_scales)) = (&prepared.q_act, &prepared.act_scales)
+        {
+            let arch = ctx.engine().arch();
+            let effective_lane = if self.quantizable {
+                ctx.quant_policy()
+                    .resolve_lane(self.weight_key(), self.weight.lane, arch)
+            } else {
+                QuantLane::Bf16
+            };
+            if effective_lane == QuantLane::Fp8Rowwise {
+                return self.forward_prepared_fp8_cuda_into(
+                    ctx,
+                    &prepared.x,
+                    q_act,
+                    act_scales,
+                    out,
+                );
+            }
+        }
+
+        self.forward_into(ctx, &prepared.x, out)
+    }
+
     /// Execute `[..., in_features] -> [..., out_features]` reusing a [`PreparedInt8Input`]
-    /// (skipping redundant ConvRot-256 FWHT + INT8 quantization on `Int8ConvRot`/`W4A8ConvRot`).
+    /// (skipping redundant ConvRot-256 FWHT + INT8 quantization on `Int8ConvRot`/`W4A8ConvRot`
+    /// and redundant rowwise FP8 quantization on `Fp8Rowwise`).
     pub fn forward_prepared(
         &self,
         ctx: &StepCtx,
@@ -321,28 +600,31 @@ impl Linear {
         }
 
         #[cfg(feature = "cuda")]
-        if ctx.engine().is_cuda()
-            && let (Some(q_act), Some(act_scales)) = (&prepared.q_act, &prepared.act_scales)
-        {
-            let arch = ctx.engine().arch();
-            let effective_lane = if self.quantizable {
-                ctx.quant_policy()
-                    .resolve_lane(self.weight_key(), self.weight.lane, arch)
-            } else {
-                QuantLane::Bf16
-            };
-            if matches!(
-                effective_lane,
-                QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot
-            ) {
-                return self.forward_prepared_cuda_into(
-                    ctx,
-                    &prepared.x,
-                    q_act,
-                    act_scales,
+        if ctx.engine().is_cuda() {
+            if let Some(fp8_prep) = &prepared.fp8 {
+                return self.forward_prepared_fp8_into(ctx, fp8_prep, out);
+            }
+            if let (Some(q_act), Some(act_scales)) = (&prepared.q_act, &prepared.act_scales) {
+                let arch = ctx.engine().arch();
+                let effective_lane = if self.quantizable {
+                    ctx.quant_policy()
+                        .resolve_lane(self.weight_key(), self.weight.lane, arch)
+                } else {
+                    QuantLane::Bf16
+                };
+                if matches!(
                     effective_lane,
-                    out,
-                );
+                    QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot
+                ) {
+                    return self.forward_prepared_cuda_into(
+                        ctx,
+                        &prepared.x,
+                        q_act,
+                        act_scales,
+                        effective_lane,
+                        out,
+                    );
+                }
             }
         }
 
@@ -683,6 +965,7 @@ impl Linear {
                     let w_view = TensorView::new(w_va, DType::Fp8E4m3, vec![n, k])?;
                     let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
                     gpu_ops::linear_fp8(
+                        cuda.cublas(),
                         cuda.ops(),
                         arch,
                         &x_view,
@@ -695,6 +978,7 @@ impl Linear {
                         quant_prologue_opt.as_ref().map(|p| &p.c),
                         s.engine().sm_count(),
                         DEFAULT_AUTO_GEMM_CONFIG,
+                        cuda.cublas_workspace(),
                         cuda.compute_stream(),
                     )?;
                 }
@@ -767,26 +1051,82 @@ impl Linear {
                     let w_va = cuda.resolve_va(self.weight.as_tensor())?;
                     let gs_va = cuda.resolve_weight_part_va(&self.weight, "group_scale")?;
                     let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
-                    let cb_view = match cuda.resolve_weight_part_va(&self.weight, "codebook") {
-                        Ok(va) => Some(TensorView::new(va, DType::F32, vec![16])?),
-                        Err(_) => None,
+                    let cb_va = cuda.resolve_weight_part_va(&self.weight, "codebook").ok();
+                    let cb_view = match cb_va {
+                        Some(va) => Some(TensorView::new(va, DType::F32, vec![16])?),
+                        None => None,
                     };
-                    gpu_ops::linear_w4a8(
-                        cuda.ops(),
-                        arch,
-                        &x_view,
-                        &q_view,
-                        &as_view,
-                        &TensorView::new(w_va, DType::U8, vec![n, k / 2])?,
-                        &TensorView::new(gs_va, DType::U8, vec![n, k / 16])?,
-                        &TensorView::new(ws_va, DType::F32, vec![n])?,
-                        cb_view.as_ref(),
-                        bias_view.as_ref(),
-                        &out_view,
-                        quant_prologue_opt.as_ref().map(|p| &p.c),
-                        DEFAULT_AUTO_GEMM_CONFIG,
-                        cuda.compute_stream(),
-                    )?;
+                    let caps = QuantKernelCapabilities::from_ops(cuda.ops());
+                    if matches!(
+                        select_w4a8_exec_path(
+                            arch,
+                            m,
+                            k,
+                            DEFAULT_AUTO_GEMM_CONFIG,
+                            cuda.ops().has_w4a8_unpack(),
+                            caps,
+                        ),
+                        Some(W4a8ExecPath::UnpackToInt8(_))
+                    ) {
+                        gpu_ops::quantize_int8_convrot(
+                            cuda.ops(),
+                            arch,
+                            &x_view,
+                            &q_view,
+                            &as_view,
+                            quant_prologue_opt.as_ref().map(|p| &p.c),
+                            cuda.compute_stream(),
+                        )?;
+                        let levels = s.alloc([n, k], DType::I8)?;
+                        let levels_va = cuda.resolve_va(&levels)?;
+                        let n_i32 = i32::try_from(n)
+                            .map_err(|_| Error::Config(format!("n={n} exceeds i32::MAX")))?;
+                        let k_i32 = i32::try_from(k)
+                            .map_err(|_| Error::Config(format!("k={k} exceeds i32::MAX")))?;
+                        cuda.ops().w4a8_unpack(
+                            w_va,
+                            gs_va,
+                            cb_va,
+                            levels_va,
+                            n_i32,
+                            k_i32,
+                            s.engine().sm_count(),
+                            cuda.compute_stream(),
+                        )?;
+                        let levels_view = TensorView::new(levels_va, DType::I8, vec![n, k])?;
+                        let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
+                        gpu_ops::linear_int8_prepared(
+                            cuda.ops(),
+                            arch,
+                            &q_view,
+                            &as_view,
+                            &levels_view,
+                            &ws_view,
+                            bias_view.as_ref(),
+                            &out_view,
+                            s.engine().sm_count(),
+                            DEFAULT_AUTO_GEMM_CONFIG,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )?;
+                    } else {
+                        gpu_ops::linear_w4a8(
+                            cuda.ops(),
+                            arch,
+                            &x_view,
+                            &q_view,
+                            &as_view,
+                            &TensorView::new(w_va, DType::U8, vec![n, k / 2])?,
+                            &TensorView::new(gs_va, DType::U8, vec![n, k / 16])?,
+                            &TensorView::new(ws_va, DType::F32, vec![n])?,
+                            cb_view.as_ref(),
+                            bias_view.as_ref(),
+                            &out_view,
+                            quant_prologue_opt.as_ref().map(|p| &p.c),
+                            DEFAULT_AUTO_GEMM_CONFIG,
+                            cuda.compute_stream(),
+                        )?;
+                    }
                 }
                 QuantLane::Nvfp4 => {
                     if !k.is_multiple_of(16) {
@@ -953,25 +1293,70 @@ impl Linear {
                             )));
                         }
                     };
-                    cuda.ops().w4a8_gemm(
-                        q_view.ptr(),
-                        w_va,
-                        gs_va,
-                        cb_va,
-                        as_view.ptr(),
-                        ws_va,
-                        bias_view.as_ref().map(TensorView::ptr),
-                        out_view.ptr(),
-                        out_half,
-                        i32::try_from(m)
-                            .map_err(|_| Error::Config(format!("m={m} exceeds i32::MAX")))?,
-                        i32::try_from(n)
-                            .map_err(|_| Error::Config(format!("n={n} exceeds i32::MAX")))?,
-                        i32::try_from(k)
-                            .map_err(|_| Error::Config(format!("k={k} exceeds i32::MAX")))?,
-                        DEFAULT_AUTO_GEMM_CONFIG,
-                        cuda.compute_stream(),
-                    )?;
+                    let caps = QuantKernelCapabilities::from_ops(cuda.ops());
+                    if matches!(
+                        select_w4a8_exec_path(
+                            arch,
+                            m,
+                            k,
+                            DEFAULT_AUTO_GEMM_CONFIG,
+                            cuda.ops().has_w4a8_unpack(),
+                            caps,
+                        ),
+                        Some(W4a8ExecPath::UnpackToInt8(_))
+                    ) {
+                        let levels = s.alloc([n, k], DType::I8)?;
+                        let levels_va = cuda.resolve_va(&levels)?;
+                        let n_i32 = i32::try_from(n)
+                            .map_err(|_| Error::Config(format!("n={n} exceeds i32::MAX")))?;
+                        let k_i32 = i32::try_from(k)
+                            .map_err(|_| Error::Config(format!("k={k} exceeds i32::MAX")))?;
+                        cuda.ops().w4a8_unpack(
+                            w_va,
+                            gs_va,
+                            cb_va,
+                            levels_va,
+                            n_i32,
+                            k_i32,
+                            s.engine().sm_count(),
+                            cuda.compute_stream(),
+                        )?;
+                        let levels_view = TensorView::new(levels_va, DType::I8, vec![n, k])?;
+                        gpu_ops::linear_int8_prepared(
+                            cuda.ops(),
+                            arch,
+                            &q_view,
+                            &as_view,
+                            &levels_view,
+                            &ws_view,
+                            bias_view.as_ref(),
+                            &out_view,
+                            s.engine().sm_count(),
+                            DEFAULT_AUTO_GEMM_CONFIG,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )?;
+                    } else {
+                        cuda.ops().w4a8_gemm(
+                            q_view.ptr(),
+                            w_va,
+                            gs_va,
+                            cb_va,
+                            as_view.ptr(),
+                            ws_va,
+                            bias_view.as_ref().map(TensorView::ptr),
+                            out_view.ptr(),
+                            out_half,
+                            i32::try_from(m)
+                                .map_err(|_| Error::Config(format!("m={m} exceeds i32::MAX")))?,
+                            i32::try_from(n)
+                                .map_err(|_| Error::Config(format!("n={n} exceeds i32::MAX")))?,
+                            i32::try_from(k)
+                                .map_err(|_| Error::Config(format!("k={k} exceeds i32::MAX")))?,
+                            DEFAULT_AUTO_GEMM_CONFIG,
+                            cuda.compute_stream(),
+                        )?;
+                    }
                 }
                 other => {
                     return Err(Error::Unsupported(format!(
@@ -980,6 +1365,69 @@ impl Linear {
                     )));
                 }
             }
+
+            if !s.loras().deltas_for(self.name()).is_empty() {
+                let x_lora = contiguous(s, x_raw)?;
+                self.apply_runtime_loras_cuda(s, cuda, &x_lora, out, m, n, k)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn forward_prepared_fp8_cuda_into(
+        &self,
+        ctx: &StepCtx,
+        x_raw: &Tensor,
+        q_act: &Tensor,
+        act_scales: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        if !out.is_contiguous() {
+            return Err(Error::Config(format!(
+                "CUDA Linear {:?} requires contiguous output tensor",
+                self.name()
+            )));
+        }
+        q_act.validate_live()?;
+        act_scales.validate_live()?;
+        let cuda = ctx.engine().cuda_inner()?;
+        let arch = ctx.engine().arch();
+        let k = self.in_features;
+        let n = self.out_features;
+        let m = out.numel() / n;
+        let bias_view = match &self.bias {
+            Some(b) => Some(TensorView::new(
+                cuda.resolve_va(b.as_tensor())?,
+                b.dtype,
+                vec![n],
+            )?),
+            None => None,
+        };
+
+        ctx.scope(|s| {
+            let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
+            let q_view = TensorView::new(cuda.resolve_va(q_act)?, DType::Fp8E4m3, vec![m, k])?;
+            let as_view = TensorView::new(cuda.resolve_va(act_scales)?, DType::F32, vec![m])?;
+            let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+            let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
+            let w_view = TensorView::new(w_va, DType::Fp8E4m3, vec![n, k])?;
+            let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
+            gpu_ops::linear_fp8_prepared(
+                cuda.cublas(),
+                cuda.ops(),
+                arch,
+                &q_view,
+                &as_view,
+                &w_view,
+                &ws_view,
+                bias_view.as_ref(),
+                &out_view,
+                s.engine().sm_count(),
+                DEFAULT_AUTO_GEMM_CONFIG,
+                cuda.cublas_workspace(),
+                cuda.compute_stream(),
+            )?;
 
             if !s.loras().deltas_for(self.name()).is_empty() {
                 let x_lora = contiguous(s, x_raw)?;
@@ -1357,7 +1805,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        DEFAULT_AUTO_GEMM_CONFIG, Linear, LinearPrologue, PreparedInt8Input,
+        DEFAULT_AUTO_GEMM_CONFIG, Linear, LinearPrologue, PreparedFp8Input, PreparedInt8Input,
         can_fuse_quant_prologue_for_lane,
     };
     use crate::kernels::QuantLane;
@@ -1594,5 +2042,65 @@ mod tests {
         assert!(to_k.forward_prepared_into(&ctx, &prep, &mut bad_out).is_err());
         let mut bad_dtype_out = ctx.alloc([2, 5, 8], DType::Bf16).unwrap();
         assert!(to_k.forward_prepared_into(&ctx, &prep, &mut bad_dtype_out).is_err());
+    }
+
+    #[test]
+    fn prepared_fp8_input_matches_separate_sibling_linears_on_cpu() {
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 107);
+        let to_q = loader.linear_bias("attn.to_q", 16, 16).unwrap();
+        let to_k = loader.linear("attn.to_k", 16, 8).unwrap();
+        let to_v = loader.linear_bias("attn.to_v", 16, 8).unwrap();
+
+        let ctx = StepCtx::new(1024 * 1024);
+        ctx.begin_step();
+        let x_f32: Vec<f32> = (0..(2 * 5 * 16))
+            .map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let x = ctx.from_host_f32(&x_f32, [2, 5, 16]).unwrap();
+
+        let prep = Linear::prepare_fp8_input(&ctx, &x, &[&to_q, &to_k, &to_v]).unwrap();
+        assert_eq!(prep.in_features(), 16);
+        assert_eq!(prep.tensor().shape(), x.shape());
+        assert!(!prep.is_prequantized());
+
+        let prep_direct = PreparedFp8Input::prepare(&ctx, &x).unwrap();
+        assert_eq!(prep_direct.in_features(), 16);
+
+        let q_ref = to_q.forward(&ctx, &x).unwrap();
+        let k_ref = to_k.forward(&ctx, &x).unwrap();
+        let v_ref = to_v.forward(&ctx, &x).unwrap();
+
+        let q_prep = to_q.forward_prepared_fp8(&ctx, &prep).unwrap();
+        let mut k_prep = ctx.alloc([2, 5, 8], DType::F32).unwrap();
+        to_k.forward_prepared_fp8_into(&ctx, &prep, &mut k_prep)
+            .unwrap();
+        let v_prep = to_v.forward_prepared_fp8(&ctx, &prep_direct).unwrap();
+
+        for (name, r, g) in [
+            ("to_q", &q_ref, &q_prep),
+            ("to_k", &k_ref, &k_prep),
+            ("to_v", &v_ref, &v_prep),
+        ] {
+            let rv = ctx.to_host_f32(r).unwrap();
+            let gv = ctx.to_host_f32(g).unwrap();
+            let max_diff = rv
+                .iter()
+                .zip(gv.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "prepared fp8 {name} max_diff={max_diff}");
+        }
+
+        // Shape & dtype mismatch guards on forward_prepared_fp8_into
+        let mut bad_out = ctx.alloc([2, 5, 16], DType::F32).unwrap();
+        assert!(
+            to_k.forward_prepared_fp8_into(&ctx, &prep, &mut bad_out)
+                .is_err()
+        );
+        let mut bad_dtype_out = ctx.alloc([2, 5, 8], DType::Bf16).unwrap();
+        assert!(
+            to_k.forward_prepared_fp8_into(&ctx, &prep, &mut bad_dtype_out)
+                .is_err()
+        );
     }
 }

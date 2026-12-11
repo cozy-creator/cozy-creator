@@ -30,7 +30,7 @@ pub use conv::{
     CausalConvCache, Conv1d, Conv1dConfig, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose1dConfig,
     PadMode1d, SpatialTileConfig,
 };
-pub use linear::{Linear, LinearPrologue};
+pub use linear::{Linear, LinearPrologue, PreparedFp8Input, PreparedInt8Input};
 pub use moe::{
     MoeRouting, embedding_lookup, moe_combine_scatter_add, moe_gather_rows, moe_route_topk,
     scatter_rows_in_place,

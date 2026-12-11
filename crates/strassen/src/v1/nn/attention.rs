@@ -9,7 +9,7 @@
 use crate::v1::ctx::StepCtx;
 use crate::v1::nn::ops::cat;
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ops::contiguous;
+use crate::v1::nn::ops::{contiguous, to_dtype};
 #[cfg(feature = "cuda")]
 use crate::v1::tensor::DType;
 use crate::v1::tensor::{Layout, Tensor};
@@ -24,7 +24,7 @@ use crate::v1::adapter::AttentionBackend;
 #[non_exhaustive]
 pub enum UlyssesMode {
     /// Automatically execute 1×–8× Ulysses All-to-All SP whenever `ctx.world_size() > 1`
-    /// and self-attention geometry applies (`batch == 1`, `seq_q == seq_k`).
+    /// and non-causal MHA geometry applies (`batch == 1`, equal or unequal `seq_q`/`seq_k`).
     #[default]
     Auto,
     /// Disable Ulysses SP and execute strictly local SDPA (e.g. cross-attention against
@@ -72,9 +72,12 @@ pub struct AttnSpec<'a> {
     /// e.g. Krea 2 per-query-range `RowBias`).
     pub row_bias: Option<&'a Tensor>,
     pub ulysses: UlyssesMode,
-    /// Optional explicit global sequence length for multi-GPU Ulysses SP with uneven shards
+    /// Optional explicit global query sequence length for multi-GPU Ulysses SP with uneven shards
     /// (required when `global_seq_len` is not divisible by `world_size` to prevent NCCL deadlock).
     pub global_seq_len: Option<usize>,
+    /// Optional explicit global key/value sequence length for unequal-length (`seq_q != seq_k`)
+    /// multi-GPU Ulysses cross-attention (e.g. LTX-2.5 Audio↔Video cross-attention).
+    pub global_kv_seq_len: Option<usize>,
 }
 
 impl Default for AttnSpec<'_> {
@@ -91,6 +94,7 @@ impl Default for AttnSpec<'_> {
             row_bias: None,
             ulysses: UlyssesMode::Auto,
             global_seq_len: None,
+            global_kv_seq_len: None,
         }
     }
 }
@@ -152,6 +156,11 @@ impl<'a> AttnSpec<'a> {
 
     pub fn with_global_seq(mut self, global_seq_len: usize) -> Self {
         self.global_seq_len = Some(global_seq_len);
+        self
+    }
+
+    pub fn with_global_kv_seq(mut self, global_kv_seq_len: usize) -> Self {
+        self.global_kv_seq_len = Some(global_kv_seq_len);
         self
     }
 }
@@ -298,12 +307,6 @@ impl Attention {
                     bias.dtype(),
                     q.dtype()
                 )));
-            }
-            #[cfg(feature = "cuda")]
-            if ctx.engine().is_cuda() {
-                return Err(Error::Unsupported(
-                    "CUDA Attention with AttnSpec::row_bias requires a bias-aware sidecar SDPA kernel (not yet exported by sidecar)".into(),
-                ));
             }
         }
 
@@ -481,10 +484,132 @@ impl Attention {
         let (s_k, h_kv) = (k.dim(1)?, k.dim(2)?);
 
         if let Some(bias) = spec.row_bias {
-            resolve_row_bias_dims(bias.shape(), b, h_q, s_q, s_k)?;
-            return Err(Error::Unsupported(
-                "CUDA Attention with AttnSpec::row_bias requires a bias-aware sidecar SDPA kernel (not yet exported by sidecar)".into(),
-            ));
+            if spec.ulysses == UlyssesMode::Auto
+                && ctx.dist().is_some_and(|pg| pg.is_distributed())
+            {
+                return Err(Error::Unsupported(
+                    "CUDA Ulysses SP does not support AttnSpec::row_bias".into(),
+                ));
+            }
+            let (bb, hb, qb, kb) = resolve_row_bias_dims(bias.shape(), b, h_q, s_q, s_k)?;
+            if h_kv == 0 || !h_q.is_multiple_of(h_kv) {
+                return Err(Error::Config(format!(
+                    "CUDA GQA requires heads ({h_q}) to be a positive multiple of kv_heads ({h_kv})"
+                )));
+            }
+            let need_contiguous_out = spec.head_gate.is_some();
+            let (out_target, needs_copy_back) = if !need_contiguous_out || out.is_contiguous() {
+                (out.clone(), false)
+            } else {
+                (ctx.alloc([b, s_q, h_q, d], out.dtype())?, true)
+            };
+            let q_va = cuda.resolve_va(q)?;
+            let k_va = cuda.resolve_va(k)?;
+            let v_va = cuda.resolve_va(v)?;
+            let out_va = cuda.resolve_va(&out_target)?;
+            let mut bias_c = contiguous(ctx, bias)?;
+            let bias_dims = [
+                i32::try_from(bb).map_err(|_| Error::Config("row_bias batch dim overflows i32".into()))?,
+                i32::try_from(hb).map_err(|_| Error::Config("row_bias head dim overflows i32".into()))?,
+                i32::try_from(qb).map_err(|_| Error::Config("row_bias seq_q dim overflows i32".into()))?,
+                i32::try_from(kb).map_err(|_| Error::Config("row_bias seq_k dim overflows i32".into()))?,
+            ];
+            let bias_is_f32 = bias_c.dtype() == DType::F32;
+            let req_align =
+                crate::cuda_ffi::cudnn_sdpa_bias_required_alignment(bias_dims[3], bias_is_f32);
+            if !cuda.resolve_va(&bias_c)?.is_multiple_of(req_align) {
+                let mut aligned = ctx.alloc(bias_c.shape().to_vec(), bias_c.dtype())?;
+                copy_tensor_into(ctx, &bias_c, &mut aligned)?;
+                bias_c = aligned;
+            }
+            let bias_key = crate::cuda_ffi::CudnnSdpaBiasKey {
+                dims: bias_dims,
+                is_f32: bias_is_f32,
+            };
+            let mut executed = crate::cuda_ffi::try_cudnn_sdpa_bf16_ex(
+                cuda.device(),
+                q_va,
+                k_va,
+                v_va,
+                out_va,
+                b as i32,
+                h_q as i32,
+                h_kv as i32,
+                s_q as i32,
+                s_k as i32,
+                d as i32,
+                q.strides()[0] as i64,
+                q.strides()[1] as i64,
+                k.strides()[0] as i64,
+                k.strides()[1] as i64,
+                v.strides()[0] as i64,
+                v.strides()[1] as i64,
+                out_target.strides()[0] as i64,
+                out_target.strides()[1] as i64,
+                scale,
+                spec.causal,
+                Some((cuda.resolve_va(&bias_c)?, bias_key)),
+                ctx.is_capturing(),
+                cuda.cublas_workspace(),
+                cuda.compute_stream(),
+            )?;
+            if !executed && bias_is_f32 {
+                // Some cuDNN 9.x builds only fuse BF16 bias into BF16 Flash SDPA; retry in BF16.
+                let bias_bf16 = to_dtype(ctx, &bias_c, DType::Bf16)?;
+                let bf16_key = crate::cuda_ffi::CudnnSdpaBiasKey {
+                    dims: bias_dims,
+                    is_f32: false,
+                };
+                executed = crate::cuda_ffi::try_cudnn_sdpa_bf16_ex(
+                    cuda.device(),
+                    q_va,
+                    k_va,
+                    v_va,
+                    out_va,
+                    b as i32,
+                    h_q as i32,
+                    h_kv as i32,
+                    s_q as i32,
+                    s_k as i32,
+                    d as i32,
+                    q.strides()[0] as i64,
+                    q.strides()[1] as i64,
+                    k.strides()[0] as i64,
+                    k.strides()[1] as i64,
+                    v.strides()[0] as i64,
+                    v.strides()[1] as i64,
+                    out_target.strides()[0] as i64,
+                    out_target.strides()[1] as i64,
+                    scale,
+                    spec.causal,
+                    Some((cuda.resolve_va(&bias_bf16)?, bf16_key)),
+                    ctx.is_capturing(),
+                    cuda.cublas_workspace(),
+                    cuda.compute_stream(),
+                )?;
+            }
+            if !executed {
+                return Err(Error::Unsupported(format!(
+                    "CUDA Attention with AttnSpec::row_bias {:?} requires cuDNN 9 Composite Flash SDPA support (B={b}, H_q={h_q}, H_kv={h_kv}, S_q={s_q}, S_k={s_k}, D={d}, causal={})",
+                    bias.shape(),
+                    spec.causal
+                )));
+            }
+            if let Some(gate) = spec.head_gate {
+                let g_c = contiguous(ctx, gate)?;
+                cuda.ops().attn_head_gate_bf16(
+                    cuda.resolve_va(&out_target)?,
+                    cuda.resolve_va(&g_c)?,
+                    (b * s_q) as i64,
+                    h_q as i32,
+                    d as i32,
+                    cuda.compute_stream(),
+                )?;
+            }
+            if needs_copy_back {
+                copy_tensor_into(ctx, &out_target, out)?;
+            }
+            return Ok(());
         }
 
         // Transparent 1x..8x Ulysses Sequence Parallelism inside `nn::Attention`!
@@ -497,21 +622,35 @@ impl Attention {
                     "Ulysses NCCL All-to-All cannot execute inside a CUDA graph capture segment; wrap attention in ctx.no_graph(...)".into(),
                 ));
             }
-            if b != 1 || s_q != s_k || h_q != h_kv || spec.causal {
+            if b != 1 || h_q != h_kv || spec.causal {
                 return Err(Error::Unsupported(format!(
-                    "Ulysses SP currently supports batch=1 non-causal MHA self-attention (got B={b}, S_q={s_q}, S_k={s_k}, H={h_q}, H_kv={h_kv}, causal={})",
+                    "Ulysses SP currently supports batch=1 non-causal MHA attention (got B={b}, S_q={s_q}, S_k={s_k}, H={h_q}, H_kv={h_kv}, causal={})",
                     spec.causal
                 )));
             }
-            let global_seq = spec
+            let global_seq_q = spec
                 .global_seq_len
                 .unwrap_or_else(|| s_q.saturating_mul(pg.world_size()));
-            let plan = pg.ulysses_plan(global_seq, h_q, d)?;
-            if plan.seq_count(pg.rank()) != s_q {
+            let global_seq_kv = spec.global_kv_seq_len.unwrap_or_else(|| {
+                if s_k == s_q && spec.global_seq_len.is_some() {
+                    global_seq_q
+                } else {
+                    s_k.saturating_mul(pg.world_size())
+                }
+            });
+            let cross_plan = pg.ulysses_cross_plan(global_seq_q, global_seq_kv, h_q, d)?;
+            if cross_plan.q_seq_count(pg.rank()) != s_q {
                 return Err(Error::Config(format!(
-                    "Ulysses SP rank {} local seq_len {s_q} does not match UlyssesPlan expected {} for global_seq_len={global_seq} (pass AttnSpec::with_global_seq for uneven shards)",
+                    "Ulysses SP rank {} local seq_q {s_q} does not match UlyssesCrossPlan expected {} for global_seq_q={global_seq_q} (pass AttnSpec::with_global_seq for uneven shards)",
                     pg.rank(),
-                    plan.seq_count(pg.rank())
+                    cross_plan.q_seq_count(pg.rank())
+                )));
+            }
+            if cross_plan.kv_seq_count(pg.rank()) != s_k {
+                return Err(Error::Config(format!(
+                    "Ulysses SP rank {} local seq_k {s_k} does not match UlyssesCrossPlan expected {} for global_seq_kv={global_seq_kv} (pass AttnSpec::with_global_kv_seq for uneven cross-attn shards)",
+                    pg.rank(),
+                    cross_plan.kv_seq_count(pg.rank())
                 )));
             }
             let q_c = contiguous(ctx, q)?;
@@ -523,13 +662,14 @@ impl Attention {
                 (ctx.alloc([b, s_q, h_q, d], out.dtype())?, true)
             };
             let out_t_va = cuda.resolve_va(&out_target)?;
-            pg.ulysses_sdpa_bf16(
+            pg.ulysses_cross_sdpa_bf16(
                 ctx.engine(),
                 cuda.resolve_va(&q_c)?,
                 cuda.resolve_va(&k_c)?,
                 cuda.resolve_va(&v_c)?,
                 out_t_va,
-                global_seq,
+                global_seq_q,
+                global_seq_kv,
                 h_q,
                 d,
                 scale,

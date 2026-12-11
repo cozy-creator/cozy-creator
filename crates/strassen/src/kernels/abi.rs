@@ -175,6 +175,20 @@ pub type FnStrassenW4A8Gemm = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// Category A parity (#4305): Unpack group-16 W4A8 ConvRot-256 weights to INT8 `[N, K]`
+/// (`strassen_w4a8_unpack` / `cozy_w4a8_unpack`, wrapping `cozy_int8::w4a8_unpack`) so large-M
+/// projections can run the family's native INT8 GEMM (`WGMMA`/`tcgen05`/`mma.sync`).
+pub type FnStrassenW4A8Unpack = unsafe extern "C" fn(
+    w: *const u8,
+    s: *const u8,
+    codebook: *const f32,
+    out: *mut i8,
+    n: c_int,
+    k: c_int,
+    sms: c_int,
+    stream: CuStream,
+) -> CuResult;
+
 /// xs-238: Block-scaled plain NVFP4 GEMM (`strassen_nvfp4_gemm` / `cozy_nvfp4_gemm`, optional
 /// sidecar entrypoint for plain `nvfp4` weights without SVDQ low-rank factors).
 pub type FnStrassenNvfp4Gemm = unsafe extern "C" fn(
@@ -1984,6 +1998,7 @@ pub(crate) struct StrassenQuantOpsBundle {
     pub(crate) svdq_quantize: Option<FnCozySvdqQuantize>,
     pub(crate) svdq_gemm: Option<FnCozySvdqGemm>,
     pub(crate) w4a8_gemm: Option<FnStrassenW4A8Gemm>,
+    pub(crate) w4a8_unpack: Option<FnStrassenW4A8Unpack>,
     pub(crate) nvfp4_gemm: Option<FnStrassenNvfp4Gemm>,
     pub(crate) conv8: Option<FnStrassenConv8>,
     pub(crate) conv8_quant: Option<FnStrassenConv8Quant>,
@@ -2049,6 +2064,15 @@ impl StrassenQuantOpsBundle {
                         .ok()
                         .map(|s| *s)
                 });
+            let w4a8_unpack = lib
+                .get::<FnStrassenW4A8Unpack>(b"strassen_w4a8_unpack\0")
+                .ok()
+                .map(|s| *s)
+                .or_else(|| {
+                    lib.get::<FnStrassenW4A8Unpack>(b"cozy_w4a8_unpack\0")
+                        .ok()
+                        .map(|s| *s)
+                });
             let nvfp4_gemm = lib
                 .get::<FnStrassenNvfp4Gemm>(b"strassen_nvfp4_gemm\0")
                 .ok()
@@ -2100,6 +2124,7 @@ impl StrassenQuantOpsBundle {
                 svdq_quantize,
                 svdq_gemm,
                 w4a8_gemm,
+                w4a8_unpack,
                 nvfp4_gemm,
                 conv8,
                 conv8_quant,
@@ -2340,6 +2365,13 @@ impl KernelSidecarBundle {
         self.quant.int8_rotate_quantize.is_some() && self.quant.int8_mma_sync_gemm.is_some()
     }
 
+    /// Whether the loaded sidecar exports FP8 rowwise activation quantization (`strassen_fp8_quantize` / `cozy_fp8_quantize`).
+    /// Exported unconditionally on Ada (`sm_89`) and newer so cuBLASLt `OUTER_VEC_32F` FP8 works even when CUTLASS `fp8_gemm` is absent.
+    #[inline]
+    pub fn has_fp8_quantize(&self) -> bool {
+        self.quant.fp8_quantize.is_some()
+    }
+
     /// Whether the loaded sidecar exports FP8 rowwise quantization + GEMM (`strassen_fp8_quantize` + `strassen_fp8_gemm`).
     #[inline]
     pub fn has_fp8_gemm(&self) -> bool {
@@ -2368,6 +2400,12 @@ impl KernelSidecarBundle {
     #[inline]
     pub fn has_w4a8(&self) -> bool {
         self.quant.int8_rotate_quantize.is_some() && self.quant.w4a8_gemm.is_some()
+    }
+
+    /// Whether the loaded sidecar exports W4A8-to-INT8 weight unpack (`strassen_w4a8_unpack`).
+    #[inline]
+    pub fn has_w4a8_unpack(&self) -> bool {
+        self.quant.w4a8_unpack.is_some()
     }
 
     /// Whether the loaded sidecar exports plain block-scaled NVFP4 GEMM (`strassen_nvfp4_gemm`).
@@ -2991,6 +3029,7 @@ mod tests {
             assert!(quant.svdq_quantize.is_none());
             assert!(quant.svdq_gemm.is_none());
             assert!(quant.w4a8_gemm.is_none());
+            assert!(quant.w4a8_unpack.is_none());
             assert!(quant.nvfp4_gemm.is_none());
             assert!(quant.conv8.is_none());
             assert!(quant.conv8_quant.is_none());
@@ -3019,11 +3058,13 @@ mod tests {
             assert!(!bundle.has_cudnn_scratch_generation());
             assert!(!bundle.has_cudnn_sdpa_causal());
             assert!(!bundle.has_int8_convrot());
+            assert!(!bundle.has_fp8_quantize());
             assert!(!bundle.has_fp8_gemm());
             assert!(!bundle.has_int8_tma_gemm());
             assert!(!bundle.has_int8_gemv());
             assert!(!bundle.has_svdq());
             assert!(!bundle.has_w4a8());
+            assert!(!bundle.has_w4a8_unpack());
             assert!(!bundle.has_nvfp4());
             assert!(!bundle.has_conv8());
             assert!(!bundle.has_rotate_prologue());
