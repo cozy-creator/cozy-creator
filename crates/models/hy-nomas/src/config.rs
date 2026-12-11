@@ -207,6 +207,11 @@ pub struct HyNomasConfig {
     pub use_global_camera_rope_offset: bool,
     pub cross_segment_text_head_only: bool,
     pub decoder_kind: DecoderKind,
+    /// When `true`, attention projections live directly under `double_blocks.{i}.img_attn_*` and
+    /// `txt_in.individual_token_refiner.blocks.{i}.self_attn_*` (real upstream `tencent/Hy-Nomas`
+    /// checkpoint layout); when `false`, they live under `.attn.*`.
+    #[serde(default)]
+    pub flat_attn_keys: bool,
 }
 
 impl Default for HyNomasConfig {
@@ -251,6 +256,7 @@ impl HyNomasConfig {
             use_global_camera_rope_offset: false,
             cross_segment_text_head_only: true,
             decoder_kind: DecoderKind::DcAeV,
+            flat_attn_keys: false,
         }
     }
 
@@ -287,6 +293,7 @@ impl HyNomasConfig {
             use_global_camera_rope_offset: false,
             cross_segment_text_head_only: true,
             decoder_kind: DecoderKind::DcAeV,
+            flat_attn_keys: false,
         }
     }
 
@@ -369,7 +376,18 @@ impl HyNomasConfig {
         let final_lin = req_shape("final_layer.linear.weight")?;
         let out_channels = final_lin[0] as usize;
 
-        let q_norm = req_shape("double_blocks.0.attn.img_attn_q_norm.weight")?;
+        let flat_attn_keys = insp
+            .tensor_shape("double_blocks.0.attn.img_attn_q_norm.weight")
+            .is_none()
+            && insp
+                .tensor_shape("double_blocks.0.img_attn_q_norm.weight")
+                .is_some();
+        let q_norm_key = if flat_attn_keys {
+            "double_blocks.0.img_attn_q_norm.weight"
+        } else {
+            "double_blocks.0.attn.img_attn_q_norm.weight"
+        };
+        let q_norm = req_shape(q_norm_key)?;
         let head_dim = q_norm[0] as usize;
         if head_dim == 0 || !hidden_size.is_multiple_of(head_dim) {
             return Err(Error::Config(format!(
@@ -450,6 +468,7 @@ impl HyNomasConfig {
             c
         };
         cfg.refiner_depth = refiner_depth.max(1);
+        cfg.flat_attn_keys = flat_attn_keys;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -459,11 +478,15 @@ impl HyNomasConfig {
 /// component inside a `cozytensors/1` checkpoint.
 pub fn looks_like_hy_nomas_component(comp: &Component) -> bool {
     let has = |k: &str| comp.tensors.iter().any(|t| t.key == k);
+    let has_double_attn = has("double_blocks.0.attn.img_attn_q.weight")
+        || has("double_blocks.0.img_attn_q.weight");
+    let has_refiner_attn = has("txt_in.individual_token_refiner.blocks.0.attn.self_attn_qkv.weight")
+        || has("txt_in.individual_token_refiner.blocks.0.self_attn_qkv.weight");
     has("img_in.proj.weight")
         && has("extrinsics_embedding_camctrl.weight")
-        && has("double_blocks.0.attn.img_attn_q.weight")
+        && has_double_attn
         && has("action_modules.0.keyboard_attn_kv.weight")
-        && has("txt_in.individual_token_refiner.blocks.0.attn.self_attn_qkv.weight")
+        && has_refiner_attn
 }
 
 /// Compute Hy-Nomas SD3-shifted Euler sigma schedule (`length = steps + 1`, ending at `0.0`).
@@ -637,22 +660,31 @@ pub fn hy_nomas_tensor_lane(requested: QuantLane, key: &str) -> QuantLane {
 #[derive(Debug, Clone)]
 pub struct HyNomasModel {
     pub config: HyNomasConfig,
+    component: &'static str,
 }
 
 impl HyNomasModel {
     pub fn new(config: HyNomasConfig) -> Result<Self> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            component: "transformer",
+        })
     }
 
     pub fn canonical() -> Self {
         Self {
             config: HyNomasConfig::canonical(),
+            component: "transformer",
         }
     }
 
     pub fn from_component(comp: &Component) -> Result<Self> {
-        Self::new(HyNomasConfig::from_component(comp)?)
+        let mut model = Self::new(HyNomasConfig::from_component(comp)?)?;
+        if comp.name == "model" {
+            model.component = "model";
+        }
+        Ok(model)
     }
 
     /// Generate the exact tensor manifest and block-group partition via `WeightLoader::manifest`.
@@ -681,7 +713,7 @@ impl DitArchitecture for HyNomasModel {
     }
 
     fn component_name(&self) -> &'static str {
-        "transformer"
+        self.component
     }
 
     fn class_names(&self) -> &'static [&'static str] {
@@ -754,18 +786,24 @@ impl DitArchitecture for HyNomasModel {
             }
         };
 
+        let attn_prefix = if self.config.flat_attn_keys {
+            block_name.clone()
+        } else {
+            format!("{block_name}.attn")
+        };
+
         let ops = vec![
             BlockKernelOp::ModulatedNorm {
                 label: "img_norm1_adaln".into(),
                 hidden_dim: d,
                 fused_with_quant: fused_norm,
             },
-            lin("img_attn_q", format!("{block_name}.attn.img_attn_q.weight"), d, d, blk_lane),
-            lin("img_attn_k", format!("{block_name}.attn.img_attn_k.weight"), d, d, blk_lane),
-            lin("img_attn_v", format!("{block_name}.attn.img_attn_v.weight"), d, d, blk_lane),
-            lin("txt_attn_q", format!("{block_name}.attn.txt_attn_q.weight"), d, d, blk_lane),
-            lin("txt_attn_k", format!("{block_name}.attn.txt_attn_k.weight"), d, d, blk_lane),
-            lin("txt_attn_v", format!("{block_name}.attn.txt_attn_v.weight"), d, d, blk_lane),
+            lin("img_attn_q", format!("{attn_prefix}.img_attn_q.weight"), d, d, blk_lane),
+            lin("img_attn_k", format!("{attn_prefix}.img_attn_k.weight"), d, d, blk_lane),
+            lin("img_attn_v", format!("{attn_prefix}.img_attn_v.weight"), d, d, blk_lane),
+            lin("txt_attn_q", format!("{attn_prefix}.txt_attn_q.weight"), d, d, blk_lane),
+            lin("txt_attn_k", format!("{attn_prefix}.txt_attn_k.weight"), d, d, blk_lane),
+            lin("txt_attn_v", format!("{attn_prefix}.txt_attn_v.weight"), d, d, blk_lane),
             BlockKernelOp::QkRmsNormRope {
                 label: "img_qk_rms_rope3d".into(),
                 heads,
@@ -778,8 +816,8 @@ impl DitArchitecture for HyNomasModel {
                 head_dim,
                 seq_len,
             },
-            lin("img_attn_proj", format!("{block_name}.attn.img_attn_proj.weight"), d, d, blk_lane),
-            lin("txt_attn_proj", format!("{block_name}.attn.txt_attn_proj.weight"), d, d, blk_lane),
+            lin("img_attn_proj", format!("{attn_prefix}.img_attn_proj.weight"), d, d, blk_lane),
+            lin("txt_attn_proj", format!("{attn_prefix}.txt_attn_proj.weight"), d, d, blk_lane),
             lin("img_mlp_fc1", format!("{block_name}.img_mlp.fc1.weight"), d, ff, blk_lane),
             lin("img_mlp_fc2", format!("{block_name}.img_mlp.fc2.weight"), ff, d, blk_lane),
             lin("txt_mlp_fc1", format!("{block_name}.txt_mlp.fc1.weight"), d, ff, blk_lane),

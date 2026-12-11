@@ -247,6 +247,7 @@ type FnCuMemCreate = unsafe extern "system" fn(
     *const CuMemAllocationProp,
     u64,
 ) -> CuResult;
+type FnCuCtxGetDevice = unsafe extern "system" fn(*mut CuDevice) -> CuResult;
 type FnCuMemMap = unsafe extern "system" fn(
     CuDevicePtr,
     usize,
@@ -285,6 +286,7 @@ pub struct CudaDriver {
     cu_ctx_set_current: FnCuCtxSetCurrent,
     cu_ctx_push_current: FnCuCtxPushCurrent,
     cu_ctx_pop_current: FnCuCtxPopCurrent,
+    cu_ctx_get_device: Option<FnCuCtxGetDevice>,
     cu_mem_alloc: FnCuMemAlloc,
     cu_mem_free: FnCuMemFree,
     cu_mem_host_alloc: FnCuMemHostAlloc,
@@ -418,6 +420,12 @@ impl CudaDriver {
             cu_ctx_set_current: sym!(b"cuCtxSetCurrent\0", FnCuCtxSetCurrent),
             cu_ctx_push_current: sym!(b"cuCtxPushCurrent_v2\0", FnCuCtxPushCurrent),
             cu_ctx_pop_current: sym!(b"cuCtxPopCurrent_v2\0", FnCuCtxPopCurrent),
+            // SAFETY: Optional CUDA Driver API symbol with exact documented signature.
+            cu_ctx_get_device: unsafe {
+                lib.get::<FnCuCtxGetDevice>(b"cuCtxGetDevice\0")
+                    .ok()
+                    .map(|s| *s)
+            },
             cu_mem_alloc: sym!(b"cuMemAlloc_v2\0", FnCuMemAlloc),
             cu_mem_free: sym!(b"cuMemFree_v2\0", FnCuMemFree),
             cu_mem_host_alloc: sym!(b"cuMemHostAlloc\0", FnCuMemHostAlloc),
@@ -598,14 +606,49 @@ impl CudaDriver {
         unsafe { self.ctx_push_current(ctx.raw()) }.map(Some)
     }
 
-    /// Allocate `bytes` of device memory on the current CUDA context (`cuMemAlloc_v2`).
+    fn current_device(&self) -> Option<CuDevice> {
+        let f = self.cu_ctx_get_device?;
+        let mut dev: CuDevice = 0;
+        // SAFETY: `dev` is a valid out-pointer on the active CUDA context.
+        if unsafe { f(&mut dev) } == 0 {
+            Some(dev)
+        } else {
+            None
+        }
+    }
+
+    fn reclaim_for_cuda_oom(device: CuDevice, needed_bytes: usize, blocking: bool) {
+        let _ = varena::reclaim_idle(device, blocking);
+        let _ = varena::make_driver_room(device);
+        #[cfg(target_os = "linux")]
+        {
+            let target = (needed_bytes as u64).max(512 * 1024 * 1024);
+            let _ = varena::ensure_free_from_idle_peers(device, target);
+        }
+    }
+
+    /// Allocate `bytes` of device memory on the current CUDA context (`cuMemAlloc_v2`),
+    /// cooperatively reclaiming local `varena` idle pages, `LlmSidecarVramDonor`, and idle
+    /// cross-process peers before failing with `CUDA_ERROR_OUT_OF_MEMORY`.
     pub fn mem_alloc(&self, bytes: usize) -> Result<CuDevicePtr> {
         if bytes == 0 {
             return Ok(0);
         }
         let mut ptr: CuDevicePtr = 0;
         // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
-        check_cu("cuMemAlloc_v2", unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) })?;
+        let mut code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
+        if code == 2 {
+            let dev = self.current_device().unwrap_or(0);
+            Self::reclaim_for_cuda_oom(dev, bytes, false);
+            // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
+            code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
+            if code == 2 {
+                Self::reclaim_for_cuda_oom(dev, bytes.saturating_add(1024 * 1024 * 1024), true);
+                // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
+                code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
+            }
+        }
+        check_cu("cuMemAlloc_v2", code)?;
         Ok(ptr)
     }
 
@@ -1214,15 +1257,26 @@ impl CudaDriver {
         })
     }
 
-    /// Allocate `size` bytes of physical device memory (`cuMemCreate`) on `device`.
+    /// Allocate `size` bytes of physical device memory (`cuMemCreate`) on `device`,
+    /// cooperatively reclaiming local `varena` idle pages, `LlmSidecarVramDonor`, and idle
+    /// cross-process peers before failing with `CUDA_ERROR_OUT_OF_MEMORY`.
     pub fn vmm_create(&self, device: CuDevice, size: usize) -> Result<CuMemGenericAllocationHandle> {
         let vmm = self.vmm_fns()?;
         let prop = Self::vmm_device_prop(device);
         let mut handle: CuMemGenericAllocationHandle = 0;
         // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
-        check_cu("cuMemCreate", unsafe {
-            (vmm.cu_mem_create)(&mut handle, size, &prop, 0)
-        })?;
+        let mut code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
+        if code == 2 {
+            Self::reclaim_for_cuda_oom(device, size, false);
+            // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
+            code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
+            if code == 2 {
+                Self::reclaim_for_cuda_oom(device, size.saturating_add(1024 * 1024 * 1024), true);
+                // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
+                code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
+            }
+        }
+        check_cu("cuMemCreate", code)?;
         Ok(handle)
     }
 

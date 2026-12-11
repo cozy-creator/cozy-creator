@@ -17,28 +17,34 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+pub use moss_image::rewrite_moss_prompt_mentions;
 use moss_image::{
-    LayoutRegion, MOSS_DEFAULT_GUIDANCE, MOSS_DEFAULT_STEPS, MOSS_MAX_REFERENCES,
-    MossImagePipeline, compile_layout_prompt,
+    LayoutRegion, MOSS_DEFAULT_GUIDANCE, MOSS_DEFAULT_STEPS, MOSS_EDIT_DEFAULT_GUIDANCE,
+    MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES, MossImagePipeline, compile_layout_prompt,
+    load_moss_loras_from_checkpoint, resolve_moss_edit_dimensions,
 };
 use serde_json::Value;
-use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
+use strassen::adapter::{
+    AttentionBackend, InferenceProfile, LoraSet, QuantPolicy, parse_lora_key,
+};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, TaskKind};
 use strassen::models::ModelFamily;
 use strassen::v1::tensor::DType;
+use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::{Error, Result};
+use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig,
+    ExtractedHiddenStates, LlmClientConfig, SharedLlmClientCache,
     resolve_moss_image_hidden_states_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
 };
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
-use crate::warm_cache::WarmRunnerKey;
+use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, canonical_f32_bits};
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
@@ -48,13 +54,13 @@ use moss_image::{MOSSImageTransformer, MossImageConfig, MossVae};
 use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
 use strassen::v1::weights::WeightLoader;
-#[cfg(feature = "cuda")]
-use tensorfs::store::Checkpoint;
 
 /// MOSS-Image request extensions parsed alongside [`GenerationParams`].
 #[derive(Debug, Clone)]
 pub struct MossImageRequestExtras {
-    pub references: Vec<ImageInputSource>,
+    /// Ordered `(key, source)` reference conditioning images (up to [`MOSS_MAX_REFERENCES`] = 4).
+    /// Preserves each reference's `<key>` identifier for [`rewrite_moss_prompt_mentions`].
+    pub references: Vec<(String, ImageInputSource)>,
     pub init_image: Option<ImageInputSource>,
     pub denoise: f64,
     pub upscale: bool,
@@ -64,6 +70,15 @@ pub struct MossImageRequestExtras {
     pub negative_hidden_states_path: Option<PathBuf>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
+    /// Optional target output area in binary megapixels (`1024²`, default `1.0`) used when edit
+    /// output dimensions are omitted.
+    pub megapixels: Option<f64>,
+    /// Whether the request explicitly provided `steps` / `num_inference_steps`.
+    pub explicit_steps: bool,
+    /// Whether the request explicitly provided `guidance` / `guidance_scale`.
+    pub explicit_guidance: bool,
+    /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
+    pub explicit_dimensions: bool,
 }
 
 impl Default for MossImageRequestExtras {
@@ -79,6 +94,10 @@ impl Default for MossImageRequestExtras {
             negative_hidden_states_path: None,
             profile: InferenceProfile::Quality,
             attention_backend: None,
+            megapixels: None,
+            explicit_steps: true,
+            explicit_guidance: true,
+            explicit_dimensions: true,
         }
     }
 }
@@ -99,11 +118,14 @@ impl MossImageRequestExtras {
         let Some(obj) = payload.as_object() else {
             return Ok(Self {
                 upscale,
+                explicit_steps: false,
+                explicit_guidance: false,
+                explicit_dimensions: false,
                 ..Self::default()
             });
         };
 
-        let mut references = Vec::new();
+        let mut references: Vec<(String, ImageInputSource)> = Vec::new();
         if let Some(arr_val) = obj
             .get("references")
             .or_else(|| obj.get("reference_images"))
@@ -120,11 +142,22 @@ impl MossImageRequestExtras {
                 ));
             }
             for (i, item) in arr.iter().enumerate() {
-                references.push(ImageInputSource::from_json(
-                    item,
-                    inputs_map,
-                    &format!("references[{i}]"),
-                )?);
+                let key = item
+                    .as_object()
+                    .and_then(|o| o.get("key"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("image_{}", i + 1));
+                let src_val = item
+                    .as_object()
+                    .and_then(|o| o.get("file"))
+                    .filter(|v| !v.is_null())
+                    .unwrap_or(item);
+                let src =
+                    ImageInputSource::from_json(src_val, inputs_map, &format!("references[{i}]"))?;
+                references.push((key, src));
             }
         }
         if references.is_empty() {
@@ -135,8 +168,8 @@ impl MossImageRequestExtras {
                     extracted.image_references.len()
                 ));
             }
-            for (_, src) in extracted.image_references {
-                references.push(src);
+            for (key, src) in extracted.image_references {
+                references.push((key, src));
             }
         }
 
@@ -186,6 +219,35 @@ impl MossImageRequestExtras {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
+        let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let mp = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .ok_or_else(|| "`megapixels` must be a positive number".to_owned())?;
+                if !mp.is_finite() || mp <= 0.0 {
+                    return Err(format!("`megapixels` ({mp}) must be finite and positive"));
+                }
+                Some(mp)
+            }
+        };
+
+        let explicit_steps = obj
+            .get("num_inference_steps")
+            .or_else(|| obj.get("steps"))
+            .is_some_and(|v| !v.is_null());
+        let explicit_guidance = obj
+            .get("guidance_scale")
+            .or_else(|| obj.get("guidance"))
+            .is_some_and(|v| !v.is_null());
+        let explicit_dimensions = obj.get("width").is_some_and(|v| !v.is_null())
+            || obj.get("height").is_some_and(|v| !v.is_null())
+            || obj
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
@@ -199,11 +261,15 @@ impl MossImageRequestExtras {
             negative_hidden_states_path,
             profile,
             attention_backend,
+            megapixels,
+            explicit_steps,
+            explicit_guidance,
+            explicit_dimensions,
         })
     }
 
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        for r in &mut self.references {
+        for (_, r) in &mut self.references {
             r.resolve_inputs(inputs_map);
         }
         if let Some(ref mut src) = self.init_image {
@@ -211,13 +277,190 @@ impl MossImageRequestExtras {
         }
     }
 
+    /// Returns `true` when this invocation carries reference images (MOSS-Image-Edit mode).
+    #[inline]
+    pub fn is_edit(&self) -> bool {
+        !self.references.is_empty()
+    }
+
+    /// Default text-to-image step count (`50`).
     pub const fn default_steps() -> usize {
         MOSS_DEFAULT_STEPS
     }
 
+    /// Default MOSS-Image-Edit step count (`30`).
+    pub const fn default_edit_steps() -> usize {
+        MOSS_EDIT_DEFAULT_STEPS
+    }
+
+    /// Mode-aware default step count (`30` for edit with references, `50` for text-to-image).
+    pub const fn default_steps_for_mode(is_edit: bool) -> usize {
+        if is_edit {
+            MOSS_EDIT_DEFAULT_STEPS
+        } else {
+            MOSS_DEFAULT_STEPS
+        }
+    }
+
+    /// Default text-to-image CFG guidance scale (`3.0`).
     pub const fn default_guidance() -> f32 {
         MOSS_DEFAULT_GUIDANCE
     }
+
+    /// Default MOSS-Image-Edit CFG guidance scale (`4.0`).
+    pub const fn default_edit_guidance() -> f32 {
+        MOSS_EDIT_DEFAULT_GUIDANCE
+    }
+
+    /// Mode-aware default CFG guidance scale (`4.0` for edit with references, `3.0` for T2I).
+    pub const fn default_guidance_for_mode(is_edit: bool) -> f32 {
+        if is_edit {
+            MOSS_EDIT_DEFAULT_GUIDANCE
+        } else {
+            MOSS_DEFAULT_GUIDANCE
+        }
+    }
+
+    /// Default step count for this request (`30` when `references` is non-empty, else `50`).
+    pub fn resolved_default_steps(&self) -> usize {
+        Self::default_steps_for_mode(self.is_edit())
+    }
+
+    /// Default CFG guidance scale for this request (`4.0` when `references` is non-empty, else `3.0`).
+    pub fn resolved_default_guidance(&self) -> f32 {
+        Self::default_guidance_for_mode(self.is_edit())
+    }
+
+    /// Fit the first reference image's aspect ratio `(ref0_w, ref0_h)` to `megapixels` (default
+    /// `1.0` binary megapixel = `1024²`) snapped onto MOSS-Image's `16`-pixel patch grid.
+    pub fn resolve_edit_dimensions(
+        ref0_w: u32,
+        ref0_h: u32,
+        megapixels: Option<f64>,
+    ) -> Result<(u32, u32)> {
+        resolve_moss_edit_dimensions(ref0_w, ref0_h, megapixels)
+    }
+}
+
+#[inline]
+fn is_edit_lora_slot(slot_name: &str) -> bool {
+    let leaf = slot_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(slot_name)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    leaf == "edit_lora"
+}
+
+/// Extract active MOSS-Image LoRA checkpoint slots `(slot_name, checkpoint, strength)` from
+/// `primary_checkpoint` (when it is a Cozy composed `--lora` adapter view carrying
+/// `transformer/model_adapters.json`) and bound `Load.models` slots.
+///
+/// - Explicitly selects `"edit_lora"` (`chinoll/moss-image-edit`) when `is_edit == true`
+///   (`!extras.references.is_empty()`), even though [`crate::server::is_optional_companion_slot`]
+///   returns `true` for `"edit_lora"`, and excludes `"edit_lora"` when `is_edit == false`.
+/// - Includes any non-optional caller LoRA slot whose `"transformer"` component holds PEFT/Diffusers
+///   LoRA factors (or `model_adapters.json`), skipping the primary checkpoint and other optional
+///   companion slots.
+///
+/// Callers in `server.rs` should filter out unbound slots (`!is_slot_unbound(invoke, k)`) before
+/// passing `slots`.
+pub fn extract_moss_image_lora_slots<'a>(
+    primary_checkpoint: &Arc<Checkpoint>,
+    is_edit: bool,
+    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
+) -> Vec<(String, Arc<Checkpoint>, f32)> {
+    let primary_sha = &primary_checkpoint.id().sha256;
+    let mut out: Vec<(String, Arc<Checkpoint>, f32)> = Vec::new();
+
+    if primary_checkpoint
+        .header()
+        .component("transformer")
+        .is_some_and(|tf| tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+    {
+        out.push((
+            "__composed_view__".to_owned(),
+            Arc::clone(primary_checkpoint),
+            1.0,
+        ));
+    }
+
+    for (slot_name, ck) in slots {
+        if Arc::ptr_eq(ck, primary_checkpoint) || &ck.id().sha256 == primary_sha {
+            continue;
+        }
+        if is_edit_lora_slot(slot_name) {
+            if !is_edit {
+                continue;
+            }
+        } else if crate::server::is_optional_companion_slot(slot_name) {
+            continue;
+        }
+
+        let Some(tf) = ck.header().component("transformer") else {
+            continue;
+        };
+        let has_lora = tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
+            || tf.tensors.iter().any(|t| parse_lora_key(&t.key).is_some());
+        if !has_lora {
+            continue;
+        }
+        out.push((slot_name.to_owned(), Arc::clone(ck), 1.0));
+    }
+
+    out.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.id().sha256.cmp(&b.1.id().sha256))
+            .then_with(|| canonical_f32_bits(a.2).cmp(&canonical_f32_bits(b.2)))
+    });
+    out
+}
+
+/// Build deterministic [`WarmAdapterKey`] fingerprints for hot-swapping `Arc<LoraSet>` on a warm
+/// [`WarmMossImageRunner`] without invalidating base DiT / VAE weights.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn moss_image_adapter_keys(
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
+) -> Vec<WarmAdapterKey> {
+    lora_slots
+        .iter()
+        .map(|(slot_name, ck, strength)| {
+            WarmAdapterKey::new(slot_name.clone(), ck.id().sha256.clone(), "lora", *strength)
+        })
+        .collect()
+}
+
+/// Load all active MOSS-Image TensorFS LoRA slots (standalone PEFT/Diffusers LoRAs such as
+/// `edit_lora` and/or Cozy `model_adapters.json` composed views) into a runtime `Arc<LoraSet>`.
+pub fn load_moss_image_lora_set(
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
+) -> Result<Arc<LoraSet>> {
+    if lora_slots.is_empty() {
+        return Ok(LoraSet::empty_arc());
+    }
+    let mut set = LoraSet::empty();
+    for (slot_name, ck, strength) in lora_slots {
+        let sha = &ck.id().sha256;
+        let adapters = load_moss_loras_from_checkpoint(ck, slot_name.as_str(), *strength)
+            .map_err(|e| {
+                Error::Weights(format!(
+                    "failed to load MOSS-Image LoRA slot {slot_name:?} ({sha}): {e}"
+                ))
+            })?;
+        for (idx, mut adapter) in adapters.into_iter().enumerate() {
+            // Ensure every bound LoRA gets a globally distinct `adapter.name` so
+            // `Engine::lora_cache` (keyed by `"{adapter_name}::{target_module}"`) never collides.
+            adapter.name = if idx == 0 && !adapter.name.starts_with("composed:") {
+                format!("{slot_name}:{sha}")
+            } else {
+                format!("{slot_name}:{sha}:{idx}:{}", adapter.name)
+            };
+            set.push(adapter);
+        }
+    }
+    Ok(Arc::new(set))
 }
 
 /// Fetch and validate real MOSS-Image Qwen3.5-9B `FinalNorm` hidden states via `cozy-llama` IPC
@@ -262,10 +505,65 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
     let cfg = pipeline.transformer().config.clone();
     let expected_dim = cfg.text_dim;
 
-    let compiled_prompt =
-        compile_layout_prompt(&params.prompt, &extras.regions, params.width, params.height)?;
+    // 1. Decode optional StartFrame & reference images first so edit-mode dimension defaults
+    //    can fit the first reference's aspect ratio cleanly on the 16px grid.
+    let mut ref_media: Vec<ReferenceMedia> = Vec::with_capacity(
+        extras.references.len() + usize::from(extras.init_image.is_some()),
+    );
+    if let Some(ref init_src) = extras.init_image {
+        let (w, h, rgb) = init_src.decode_rgb()?;
+        let mut media = ReferenceMedia::image(ReferenceRole::StartFrame, rgb, w, h);
+        media.weight = extras.denoise as f32;
+        ref_media.push(media);
+    }
+    let mut first_ref_dims: Option<(u32, u32)> = None;
+    for (_, src) in &extras.references {
+        let (w, h, rgb) = src.decode_rgb()?;
+        if first_ref_dims.is_none() {
+            first_ref_dims = Some((w, h));
+        }
+        ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
+    }
 
-    // 1. Extract positive (and optional negative for CFG) Qwen3.5-9B conditioning.
+    let is_edit = extras.is_edit();
+    let (effective_width, effective_height) = if is_edit && !extras.explicit_dimensions {
+        let (ref0_w, ref0_h) = first_ref_dims.ok_or_else(|| {
+            Error::Config("MOSS-Image edit mode requires at least one reference image".into())
+        })?;
+        MossImageRequestExtras::resolve_edit_dimensions(ref0_w, ref0_h, extras.megapixels)?
+    } else {
+        (params.width, params.height)
+    };
+    let effective_steps = if is_edit && !extras.explicit_steps {
+        MossImageRequestExtras::default_edit_steps()
+    } else {
+        params.steps
+    };
+    let effective_guidance = if is_edit && !extras.explicit_guidance {
+        MossImageRequestExtras::default_edit_guidance()
+    } else {
+        params.guidance_scale
+    };
+
+    // 2. Rewrite `<key>` mention tags in edit mode (and ignore layout `regions`), or compile
+    //    structured layout JSON in text-to-image mode.
+    let compiled_prompt = if is_edit {
+        let ref_keys: Vec<String> = extras
+            .references
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect();
+        rewrite_moss_prompt_mentions(&params.prompt, &ref_keys)
+    } else {
+        compile_layout_prompt(
+            &params.prompt,
+            &extras.regions,
+            effective_width,
+            effective_height,
+        )?
+    };
+
+    // 3. Extract positive (and optional negative for CFG) Qwen3.5-9B conditioning.
     let pos_hs = prepare_moss_image_conditioning_cached(
         &compiled_prompt,
         expected_dim,
@@ -273,7 +571,7 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         llm_cache,
         extras.hidden_states_path.as_deref(),
     )?;
-    let use_cfg = params.guidance_scale > 1.0;
+    let use_cfg = effective_guidance > 1.0;
     let neg_hs = if use_cfg {
         Some(prepare_moss_image_conditioning_cached(
             &params.negative_prompt,
@@ -285,21 +583,6 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
     } else {
         None
     };
-
-    // 2. Decode optional reference images & StartFrame.
-    let mut ref_media: Vec<ReferenceMedia> = Vec::with_capacity(
-        extras.references.len() + usize::from(extras.init_image.is_some()),
-    );
-    if let Some(ref init_src) = extras.init_image {
-        let (w, h, rgb) = init_src.decode_rgb()?;
-        let mut media = ReferenceMedia::image(ReferenceRole::StartFrame, rgb, w, h);
-        media.weight = extras.denoise as f32;
-        ref_media.push(media);
-    }
-    for src in &extras.references {
-        let (w, h, rgb) = src.decode_rgb()?;
-        ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
-    }
 
     let task = if extras.upscale {
         TaskKind::Upscale
@@ -325,7 +608,7 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
     };
 
     let num_images = params.num_images.max(1);
-    let steps_per_img = params.steps.max(1) as u64;
+    let steps_per_img = effective_steps.max(1) as u64;
     let total_steps_all = steps_per_img * u64::from(num_images);
     let mut images = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;
@@ -336,15 +619,15 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let mut gen_req = GenerateRequest::text_to_image(
-            params.width,
-            params.height,
-            params.steps.max(1),
+            effective_width,
+            effective_height,
+            effective_steps.max(1),
         );
         gen_req.task = task;
         gen_req.prompt = Some(compiled_prompt.clone());
         gen_req.neg_prompt = (!params.negative_prompt.is_empty())
             .then(|| params.negative_prompt.clone());
-        gen_req.guidance = params.guidance_scale.max(1.0);
+        gen_req.guidance = effective_guidance.max(1.0);
         gen_req.seed = img_seed;
         gen_req.turbo = params.turbo;
         gen_req.references = ref_media.clone();
@@ -442,6 +725,7 @@ pub(crate) fn build_moss_image_warm_key(
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmMossImageRunner {
     pipeline: MossImagePipeline,
+    active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
 
@@ -460,6 +744,7 @@ pub(crate) fn run_moss_image_real_gpu_pipeline<W: Write + Send>(
     request_id: &str,
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
     warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
@@ -488,6 +773,7 @@ pub(crate) fn run_moss_image_real_gpu_pipeline<W: Write + Send>(
         })?;
 
     let quant_policy = QuantPolicy::auto();
+    let requested_adapters = moss_image_adapter_keys(lora_slots);
     let warm_key = build_moss_image_warm_key(
         device,
         vram_budget_bytes,
@@ -501,7 +787,20 @@ pub(crate) fn run_moss_image_real_gpu_pipeline<W: Write + Send>(
         let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
-        Some(WarmRunner::MossImage(runner)) => *runner,
+        Some(WarmRunner::MossImage(mut runner)) => {
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set = load_moss_image_lora_set(lora_slots)?;
+                runner.pipeline.set_loras(lora_set);
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "MOSS-Image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+            *runner
+        }
         _ => {
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -528,8 +827,22 @@ pub(crate) fn run_moss_image_real_gpu_pipeline<W: Write + Send>(
 
             // Leave `start_denoise_override` unset so each request's `StartFrame` `ReferenceMedia.weight`
             // supplies its exact `extras.denoise` without leaking across cached invocations.
-            let pipeline = MossImagePipeline::new(Arc::clone(&engine), transformer, true).with_vae(vae);
-            WarmMossImageRunner { pipeline, engine }
+            let mut pipeline =
+                MossImagePipeline::new(Arc::clone(&engine), transformer, true).with_vae(vae);
+            let lora_set = load_moss_image_lora_set(lora_slots)?;
+            if !lora_set.is_empty() {
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    adapters = lora_set.len(),
+                    "MOSS-Image attaching runtime LoraSet to MossImagePipeline"
+                );
+                pipeline = pipeline.with_loras(lora_set);
+            }
+            WarmMossImageRunner {
+                pipeline,
+                active_adapters: requested_adapters.clone(),
+                engine,
+            }
         }
     };
 
@@ -677,6 +990,260 @@ mod tests {
                 None,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn extract_moss_image_lora_slots_handles_edit_lora_caller_lora_and_composed_views() {
+        use strassen_components::fixture::f32_to_bf16_bytes;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+            Tensor as TfTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let (d, r) = (8usize, 2usize);
+        let mut chunk = Vec::new();
+        let mut push_bf16 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            let raw = f32_to_bf16_bytes(vals);
+            chunk.extend_from_slice(&raw);
+            (off, raw.len() as u64)
+        };
+        let (base_off, base_len) = push_bf16(&vec![0.1_f32; d * d]);
+        let (a_off, a_len) = push_bf16(&vec![0.5_f32; r * d]);
+        let (b_off, b_len) = push_bf16(&vec![-0.25_f32; d * r]);
+        let obj = store.put_bytes(&chunk).unwrap();
+
+        let make_ck = |comp: Component| -> Arc<Checkpoint> {
+            let hdr = Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let r = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&r.sha256).unwrap())
+        };
+
+        let primary_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("moss.dit", "1", "MOSSImageTransformer"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "layers.0.proj.q.weight".into(),
+                dtype: TfDtype::BF16,
+                shape: vec![d as u64, d as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: base_off,
+                    length: base_len,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        let mut edit_cfg = Config::new();
+        edit_cfg.insert("lora_alpha".into(), json!(8.0));
+        let edit_lora_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("moss.lora", "1", "MossEditLora"),
+            config: edit_cfg,
+            tensors: vec![
+                TfTensor {
+                    key: "layers.0.proj.q.lora_A.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![r as u64, d as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: a_off,
+                        length: a_len,
+                    }),
+                },
+                TfTensor {
+                    key: "layers.0.proj.q.lora_B.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![d as u64, r as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: b_off,
+                        length: b_len,
+                    }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        let caller_lora_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("moss.lora", "1", "CallerLora"),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "layers.0.proj.k.lora_A.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![r as u64, d as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: a_off,
+                        length: a_len,
+                    }),
+                },
+                TfTensor {
+                    key: "layers.0.proj.k.lora_B.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![d as u64, r as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: b_off,
+                        length: b_len,
+                    }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        // Verify `is_optional_companion_slot("edit_lora")` is indeed `true`, and yet
+        // `extract_moss_image_lora_slots` explicitly selects it ONLY when `is_edit == true`.
+        assert!(crate::server::is_optional_companion_slot("edit_lora"));
+
+        let bound = [
+            ("model", &primary_ck),
+            ("generate.models.edit_lora", &edit_lora_ck),
+            ("style_lora", &caller_lora_ck),
+            ("control_canny", &caller_lora_ck),
+        ];
+
+        // Plain T2I (`is_edit == false`): excludes `edit_lora` and `control_canny`, keeps `style_lora`.
+        let t2i_slots = extract_moss_image_lora_slots(&primary_ck, false, bound);
+        assert_eq!(t2i_slots.len(), 1);
+        assert_eq!(t2i_slots[0].0, "style_lora");
+        assert!((t2i_slots[0].2 - 1.0).abs() < 1e-6);
+
+        // Edit mode (`is_edit == true`): includes BOTH `edit_lora` AND `style_lora`, skips `control_canny`.
+        let edit_slots = extract_moss_image_lora_slots(&primary_ck, true, bound);
+        assert_eq!(edit_slots.len(), 2);
+        assert_eq!(edit_slots[0].0, "generate.models.edit_lora");
+        assert_eq!(edit_slots[1].0, "style_lora");
+
+        let edit_set = load_moss_image_lora_set(&edit_slots).unwrap();
+        assert_eq!(edit_set.len(), 2);
+        assert_eq!(edit_set.deltas_for("layers.0.proj.q").len(), 1);
+        assert_eq!(edit_set.deltas_for("layers.0.proj.k").len(), 1);
+        assert!(load_moss_image_lora_set(&[]).unwrap().is_empty());
+
+        // Composed adapter view (`model_adapters.json`) on `primary_checkpoint` is detected too.
+        let graph = json!({
+            "adapters": [{"ref": "user/composed", "scale": 0.75, "component": "transformer"}],
+            "layers": [{
+                "component": "transformer",
+                "target": "layers.0.proj.v",
+                "adapter": "adapter_0",
+                "rank": r,
+                "alpha": 4.0,
+                "strength": 0.75
+            }]
+        });
+        let graph_obj = store.put_bytes(&serde_json::to_vec(&graph).unwrap()).unwrap();
+        let mut comp_assets = BTreeMap::new();
+        comp_assets.insert(COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(), graph_obj);
+        let composed_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("moss.dit", "1", "MOSSImageTransformer"),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "layers.0.proj.v.lora_A.adapter_0.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![r as u64, d as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: a_off,
+                        length: a_len,
+                    }),
+                },
+                TfTensor {
+                    key: "layers.0.proj.v.lora_B.adapter_0.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![d as u64, r as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: b_off,
+                        length: b_len,
+                    }),
+                },
+            ],
+            assets: comp_assets,
+            ..Default::default()
+        });
+        let composed_slots = extract_moss_image_lora_slots(
+            &composed_ck,
+            true,
+            [("model", &composed_ck), ("edit_lora", &edit_lora_ck)],
+        );
+        assert_eq!(composed_slots.len(), 2);
+        assert_eq!(composed_slots[0].0, "__composed_view__");
+        assert_eq!(composed_slots[1].0, "edit_lora");
+        let composed_set = load_moss_image_lora_set(&composed_slots).unwrap();
+        assert_eq!(composed_set.len(), 2);
+        assert_eq!(composed_set.deltas_for("layers.0.proj.v").len(), 1);
+        assert_eq!(composed_set.deltas_for("layers.0.proj.q").len(), 1);
+    }
+
+    #[test]
+    fn moss_image_edit_extras_preserves_keys_defaults_and_max_references() {
+        let extras = MossImageRequestExtras::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "Put <cat.1> on <sofa.2>",
+                    "references": [
+                        {"key": "cat.1", "type": "image", "data_uri": "data:image/png;base64,AA=="},
+                        {"key": "sofa.2", "type": "image", "data_uri": "data:image/png;base64,AA=="}
+                    ]
+                },
+                "megapixels": "1.5"
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(extras.is_edit());
+        assert_eq!(extras.references.len(), 2);
+        assert_eq!(extras.references[0].0, "cat.1");
+        assert_eq!(extras.references[1].0, "sofa.2");
+        assert!(!extras.explicit_steps);
+        assert!(!extras.explicit_guidance);
+        assert!(!extras.explicit_dimensions);
+        assert_eq!(extras.megapixels, Some(1.5));
+        assert_eq!(extras.resolved_default_steps(), 30);
+        assert_eq!(extras.resolved_default_guidance(), 4.0);
+        assert_eq!(
+            MossImageRequestExtras::resolve_edit_dimensions(1920, 1080, None).unwrap(),
+            (1360, 768)
+        );
+        let keys: Vec<String> = extras.references.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(
+            rewrite_moss_prompt_mentions("Put <cat.1> on <sofa.2>", &keys),
+            "Put image 1 on image 2"
+        );
+
+        // Exceeding MOSS_MAX_REFERENCES (4) is rejected loudly.
+        let five_refs = json!({
+            "references": [
+                {"data_uri": "data:image/png;base64,AA=="},
+                {"data_uri": "data:image/png;base64,AA=="},
+                {"data_uri": "data:image/png;base64,AA=="},
+                {"data_uri": "data:image/png;base64,AA=="},
+                {"data_uri": "data:image/png;base64,AA=="}
+            ]
+        });
+        assert!(
+            MossImageRequestExtras::from_payload(&five_refs, "generate", &BTreeMap::new()).is_err()
         );
     }
 }

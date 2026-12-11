@@ -26,18 +26,20 @@ use hy_nomas::{
     CameraExtrinsics, CameraPreset, CameraTrajectory, DecoderKind, HY_NOMAS_DEFAULT_FRAMES,
     HY_NOMAS_DEFAULT_HEIGHT, HY_NOMAS_DEFAULT_STEPS, HY_NOMAS_DEFAULT_WIDTH, HY_NOMAS_FLOW_SHIFT,
     HY_NOMAS_FPS, HY_NOMAS_SPATIAL_COMPRESSION, HY_NOMAS_TEMPORAL_COMPRESSION,
-    HY_NOMAS_TEXT_EMBED_DIM, HyNomasCallback, HyNomasConditioning, HyNomasTurnParams,
-    KvStorageDtype, WasdCameraInput, encode_rgb_frames_to_mp4,
+    HY_NOMAS_TEXT_EMBED_DIM, KvStorageDtype, WasdCameraInput, encode_rgb_frames_to_mp4,
 };
 #[cfg(feature = "cuda")]
 use hy_nomas::{
-    DcaeV, DcaeVConfig, HyNomasConfig, HyNomasDiT, HyNomasPipeline, HyNomasSession,
-    HyNomasVideoDecoder, PixelUmmConfig, PixelUmmDecoder,
+    DcaeV, DcaeVConfig, HyNomasCallback, HyNomasConditioning, HyNomasConfig, HyNomasDiT,
+    HyNomasPipeline, HyNomasSession, HyNomasTurnParams, HyNomasVideoDecoder, PixelUmmConfig,
+    PixelUmmDecoder,
 };
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
 use strassen::models::ModelFamily;
-use strassen::{Error, Result};
+#[cfg(feature = "cuda")]
+use strassen::Error;
+use strassen::Result;
 use tensorfs::sha256::hex_digest;
 
 use crate::llm_client::{
@@ -416,6 +418,7 @@ impl WarmHyNomasRunner {
     }
 }
 
+#[cfg(feature = "cuda")]
 struct RuntimeProgressCb<'a, W: Write + Send> {
     request_id: &'a str,
     cancel_flag: Arc<AtomicBool>,
@@ -423,6 +426,7 @@ struct RuntimeProgressCb<'a, W: Write + Send> {
     started: Instant,
 }
 
+#[cfg(feature = "cuda")]
 impl<W: Write + Send> HyNomasCallback for RuntimeProgressCb<'_, W> {
     fn on_step(&mut self, step: usize, total_steps: usize) {
         let _ = send_progress_frame(
@@ -625,8 +629,13 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                     .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
 
+            let dit_comp_name = if dit_checkpoint.header().component("transformer").is_some() {
+                "transformer"
+            } else {
+                "model"
+            };
             let dit_comp = dit_checkpoint
-                .component("transformer")
+                .component(dit_comp_name)
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let mut dit_cfg = HyNomasConfig::from_component(dit_comp)?;
             dit_cfg.decoder_kind = req.decoder;
@@ -634,7 +643,7 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
             let dit_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
                 Arc::clone(&dit_checkpoint),
-                "transformer",
+                dit_comp_name,
                 quant_policy.clone(),
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
@@ -648,6 +657,14 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                     .then(|| Arc::clone(&dit_checkpoint))
             });
 
+            let resolve_comp_name = |ck: &Checkpoint, preferred: &[&str]| -> Option<String> {
+                preferred
+                    .iter()
+                    .find(|&&name| ck.header().component(name).is_some())
+                    .map(|&s| s.to_owned())
+                    .or_else(|| ck.header().components().first().map(|c| c.name.clone()))
+            };
+
             let (video_decoder, dcae_encoder) = match req.decoder {
                 DecoderKind::DcAeV => {
                     let src = vae_src.ok_or_else(|| {
@@ -656,10 +673,13 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                                 .into(),
                         )
                     })?;
+                    let vae_comp = resolve_comp_name(&src, &["vae", "model"]).ok_or_else(|| {
+                        Error::Config("Hy-Nomas `vae` checkpoint has no components".into())
+                    })?;
                     let loader = WeightLoader::from_checkpoint_live(
                         Arc::clone(&engine),
                         src,
-                        "vae",
+                        &vae_comp,
                         QuantPolicy::force_bf16(),
                     )?;
                     let vae = DcaeV::load_full(&DcaeVConfig::f32t4c32(), &loader)?;
@@ -674,6 +694,15 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                     );
                     let px_src = decoder_checkpoint
                         .or_else(|| {
+                            vae_src.as_ref().and_then(|v| {
+                                v.header()
+                                    .components()
+                                    .iter()
+                                    .any(|c| c.tensors.iter().any(|t| t.key == "decoder.cond_proj.weight"))
+                                    .then(|| Arc::clone(v))
+                            })
+                        })
+                        .or_else(|| {
                             dit_checkpoint
                                 .header()
                                 .component("decoder")
@@ -686,18 +715,30 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                                     .into(),
                             )
                         })?;
+                    let px_comp = resolve_comp_name(&px_src, &["decoder", "vae", "model"])
+                        .ok_or_else(|| {
+                            Error::Config("Hy-Nomas PixelUMM checkpoint has no components".into())
+                        })?;
                     let px_loader = WeightLoader::from_checkpoint_live(
                         Arc::clone(&engine),
-                        px_src,
-                        "decoder",
+                        Arc::clone(&px_src),
+                        &px_comp,
                         quant_policy.clone(),
                     )?;
                     let px_dec = PixelUmmDecoder::load(&PixelUmmConfig::qwen3_8b(), &px_loader)?;
-                    let enc = if let Some(src) = vae_src {
+                    let enc = if let Some(src) = vae_src.filter(|s| {
+                        s.header().components().iter().any(|c| {
+                            c.tensors
+                                .iter()
+                                .any(|t| t.key == "encoder.project_in.conv.conv.weight")
+                        })
+                    }) {
+                        let enc_comp = resolve_comp_name(&src, &["vae", "model"])
+                            .unwrap_or_else(|| "vae".to_owned());
                         let enc_loader = WeightLoader::from_checkpoint_live(
                             Arc::clone(&engine),
                             src,
-                            "vae",
+                            &enc_comp,
                             QuantPolicy::force_bf16(),
                         )?;
                         DcaeV::load_encoder_only(&DcaeVConfig::f32t4c32(), &enc_loader)?.encoder

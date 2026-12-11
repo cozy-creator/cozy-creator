@@ -152,14 +152,14 @@ impl HunyuanVideoVaeConfig {
 
     /// Exact Diffusers `HunyuanVideoDecoder3D` per-level upsample factors:
     /// for canonical `[128, 256, 512, 512]` (`spatial=8, temporal=4`):
-    /// `up[0]=(2,2,2), up[1]=(2,2,2), up[2]=(1,2,2), up[3]=None`.
+    /// `up[0]=(1,2,2), up[1]=(2,2,2), up[2]=(2,2,2), up[3]=None`.
     pub fn upsample_factors(&self, level: usize) -> Option<(usize, usize, usize)> {
         let n = self.block_out_channels.len();
         let is_final = level + 1 == n;
         let num_sp = self.spatial_compression_ratio.trailing_zeros() as usize;
         let num_t = self.temporal_compression_ratio.trailing_zeros() as usize;
         let add_sp = level < num_sp;
-        let add_t = level < num_t && !is_final;
+        let add_t = level >= n.saturating_sub(1 + num_t) && !is_final;
         if add_sp || add_t {
             Some((
                 if add_t { 2 } else { 1 },
@@ -184,36 +184,45 @@ fn replicate_pad_5d(
     if pad_t_left == 0 && pad_h == 0 && pad_w == 0 {
         return x.contiguous(ctx);
     }
-    let (b, c, t, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
-    let t_out = t + pad_t_left;
-    let h_out = h + 2 * pad_h;
-    let w_out = w + 2 * pad_w;
-    let dtype = x.dtype();
-    let src = ctx.to_host_f32(x)?;
-    let mut dst = vec![0.0f32; b * c * t_out * h_out * w_out];
-
-    for bi in 0..b {
-        for ci in 0..c {
-            let src_bc = (bi * c + ci) * t * h * w;
-            let dst_bc = (bi * c + ci) * t_out * h_out * w_out;
-            for ot in 0..t_out {
-                let it = ot.saturating_sub(pad_t_left).min(t - 1);
-                for oh in 0..h_out {
-                    let ih = oh.saturating_sub(pad_h).min(h - 1);
-                    let src_row = src_bc + (it * h + ih) * w;
-                    let dst_row = dst_bc + (ot * h_out + oh) * w_out;
-                    for ow in 0..w_out {
-                        let iw = ow.saturating_sub(pad_w).min(w - 1);
-                        dst[dst_row + ow] = src[src_row + iw];
-                    }
-                }
-            }
+    let mut cur = x.contiguous(ctx)?;
+    if pad_t_left > 0 {
+        let first_t = cur.narrow(2, 0, 1)?;
+        let mut parts: Vec<&Tensor> = Vec::with_capacity(pad_t_left + 1);
+        for _ in 0..pad_t_left {
+            parts.push(&first_t);
         }
+        parts.push(&cur);
+        cur = nn::cat(ctx, &parts, 2)?;
     }
-    match dtype {
-        DType::Bf16 => ctx.from_host_f32_as_bf16(&dst, [b, c, t_out, h_out, w_out]),
-        _ => ctx.from_host_f32(&dst, [b, c, t_out, h_out, w_out]),
+    if pad_h > 0 {
+        let h = cur.dim(3)?;
+        let top = cur.narrow(3, 0, 1)?;
+        let bot = cur.narrow(3, h - 1, 1)?;
+        let mut parts: Vec<&Tensor> = Vec::with_capacity(2 * pad_h + 1);
+        for _ in 0..pad_h {
+            parts.push(&top);
+        }
+        parts.push(&cur);
+        for _ in 0..pad_h {
+            parts.push(&bot);
+        }
+        cur = nn::cat(ctx, &parts, 3)?;
     }
+    if pad_w > 0 {
+        let w = cur.dim(4)?;
+        let left = cur.narrow(4, 0, 1)?;
+        let right = cur.narrow(4, w - 1, 1)?;
+        let mut parts: Vec<&Tensor> = Vec::with_capacity(2 * pad_w + 1);
+        for _ in 0..pad_w {
+            parts.push(&left);
+        }
+        parts.push(&cur);
+        for _ in 0..pad_w {
+            parts.push(&right);
+        }
+        cur = nn::cat(ctx, &parts, 4)?;
+    }
+    Ok(cur)
 }
 
 /// First-frame-split nearest 3D upsampling (`HunyuanVideoUpsampleCausal3D`):
@@ -228,35 +237,24 @@ fn causal_upsample_nearest_5d(
         return x.contiguous(ctx);
     }
     let (b, c, t, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
-    let t_out = if t > 1 { 1 + (t - 1) * st } else { 1 };
     let h_out = h * sh;
     let w_out = w * sw;
-    let dtype = x.dtype();
-    let src = ctx.to_host_f32(x)?;
-    let mut dst = vec![0.0f32; b * c * t_out * h_out * w_out];
-
-    for bi in 0..b {
-        for ci in 0..c {
-            let src_bc = (bi * c + ci) * t * h * w;
-            let dst_bc = (bi * c + ci) * t_out * h_out * w_out;
-            for ot in 0..t_out {
-                let it = if ot == 0 { 0 } else { 1 + (ot - 1) / st };
-                for oh in 0..h_out {
-                    let ih = oh / sh;
-                    let src_row = src_bc + (it * h + ih) * w;
-                    let dst_row = dst_bc + (ot * h_out + oh) * w_out;
-                    for ow in 0..w_out {
-                        let iw = ow / sw;
-                        dst[dst_row + ow] = src[src_row + iw];
-                    }
-                }
-            }
-        }
+    let mut cur = x.contiguous(ctx)?;
+    if sh > 1 || sw > 1 {
+        let flat = cur.view([b * c, t, h, w])?;
+        let up_hw = nn::upsample_nearest_2d_hw(ctx, &flat, sh, sw)?;
+        cur = up_hw.view([b, c, t, h_out, w_out])?;
     }
-    match dtype {
-        DType::Bf16 => ctx.from_host_f32_as_bf16(&dst, [b, c, t_out, h_out, w_out]),
-        _ => ctx.from_host_f32(&dst, [b, c, t_out, h_out, w_out]),
+    if st > 1 && t > 1 {
+        let t_tail = t - 1;
+        let frame0 = cur.narrow(2, 0, 1)?.contiguous(ctx)?;
+        let tail = cur.narrow(2, 1, t_tail)?.contiguous(ctx)?;
+        let tail_4d = tail.view([b * c, 1, t_tail, h_out * w_out])?;
+        let tail_up = nn::upsample_nearest_2d_hw(ctx, &tail_4d, st, 1)?;
+        let tail_5d = tail_up.view([b, c, t_tail * st, h_out, w_out])?;
+        cur = nn::cat(ctx, &[&frame0, &tail_5d], 2)?;
     }
+    Ok(cur)
 }
 
 /// `HunyuanVideoCausalConv3d` wrapper (`<name>.conv.{weight,bias}`) with replicate padding.
@@ -573,11 +571,32 @@ impl UpBlock3D {
     fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
         let mut h = x.contiguous(ctx)?;
         for r in &self.resnets {
-            h = r.forward(ctx, &h)?;
+            let next_shape = [
+                h.dim(0)?,
+                r.conv2.conv.config.out_channels,
+                h.dim(2)?,
+                h.dim(3)?,
+                h.dim(4)?,
+            ];
+            let dtype = h.dtype();
+            h = ctx.scoped_out(next_shape, dtype, |s, out| {
+                let y = r.forward(s, &h)?;
+                nn::copy_into(s, &y, out)
+            })?;
         }
         if let (Some(factor), Some(up)) = (self.upsample_factor, &self.upsampler) {
-            h = causal_upsample_nearest_5d(ctx, &h, factor)?;
-            h = up.forward(ctx, &h)?;
+            let (b, c, t, hh, ww) = (h.dim(0)?, h.dim(1)?, h.dim(2)?, h.dim(3)?, h.dim(4)?);
+            let out_t = if factor.0 > 1 && t > 1 {
+                1 + (t - 1) * factor.0
+            } else {
+                t
+            };
+            let dtype = h.dtype();
+            h = ctx.scoped_out([b, c, out_t, hh * factor.1, ww * factor.2], dtype, |s, out| {
+                let u = causal_upsample_nearest_5d(s, &h, factor)?;
+                let y = up.forward(s, &u)?;
+                nn::copy_into(s, &y, out)
+            })?;
         }
         Ok(h)
     }
@@ -885,7 +904,7 @@ impl AutoencoderKLHunyuanVideo {
     /// clamped to `[-1.0, 1.0]` (`T = (T_lat - 1) * 4 + 1`), using automatic temporal & spatial
     /// tiling when latents exceed 24 GB VRAM tile bounds.
     pub fn decode(&self, ctx: &StepCtx, latents_ncthw: &Tensor) -> Result<Tensor> {
-        self.decode_tiled(ctx, latents_ncthw, 8, 2, 32, 8)
+        self.decode_tiled(ctx, latents_ncthw, 8, 2, 32, 4)
     }
 
     /// Decode scaled video latents with explicit latent-space temporal/spatial tile & overlap sizes.

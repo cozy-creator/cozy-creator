@@ -302,6 +302,15 @@ impl Gpu {
         })?;
         Ok(result)
     }
+    /// Return all idle, unpinned VMM physical pages on this GPU back to the CUDA driver,
+    /// returning the number of bytes released.
+    pub fn reclaim_idle(&self, wait_retired: bool) -> Result<u64> {
+        let mut freed = 0u64;
+        check(unsafe {
+            ffi::vr_v1_reclaim_idle(self.0.handle, i32::from(wait_retired), &mut freed)
+        })?;
+        Ok(freed)
+    }
 }
 
 #[derive(Clone)]
@@ -723,6 +732,7 @@ mod ffi {
         pub fn vr_v1_phase_leave(plan: u64, completed: i32) -> i32;
         pub fn vr_v1_stats(gpu: u64, out: *mut Stats, size: usize) -> i32;
         pub fn vr_v1_room(gpu: u64, out: *mut Room, size: usize) -> i32;
+        pub fn vr_v1_reclaim_idle(gpu: u64, wait_retired: i32, out_freed: *mut u64) -> i32;
         pub fn vr_v1_region_set_priority(region: u64, priority: i32) -> i32;
         pub fn vr_v1_split_select(gpu: u64, key: *const c_char, choices: *const SplitChoice, n: usize,
             stream: u64, out: *mut SplitSelection, size: usize) -> i32;

@@ -760,6 +760,14 @@ pub fn nvml_process_used_bytes(device: i32, pid: u32) -> Option<u64> {
 
 #[cfg(feature = "cuda")]
 #[cfg(target_os = "linux")]
+/// Query total free GPU VRAM on `device` via NVML (GPU-wide, safe across Docker PID namespaces
+/// where `nvml_process_used_bytes` returns `None`).
+pub fn device_free_bytes(device: i32) -> Option<u64> {
+    cooperative::card_free(device).map(|n| n as u64)
+}
+
+#[cfg(feature = "cuda")]
+#[cfg(target_os = "linux")]
 /// Ask idle peer processes on `device` to release VRAM until at least `needed_bytes` are free
 /// (or no idle peers have reclaimable memory left). Used before spawning external CUDA children
 /// such as `cozy-llama` that allocate outside `varena`.

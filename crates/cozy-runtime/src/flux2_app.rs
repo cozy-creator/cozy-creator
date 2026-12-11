@@ -100,54 +100,139 @@ pub fn default_flux2_guidance(variant_name: &str, turbo: bool) -> f32 {
 }
 
 /// FLUX.2 request extensions parsed alongside [`crate::server::GenerationParams`]
-/// (multi-reference edit images `image`/`images`/`references` and optional precomputed hidden states).
+/// (multi-reference edit images `image`/`images`/`references`, preserved `reference_keys` for
+/// `<key>` -> `image N` mention rewriting, `upscale`/`denoise`, and optional precomputed hidden states).
 #[derive(Debug, Clone, Default)]
 pub struct Flux2RequestExtras {
     pub references: Vec<ImageInputSource>,
+    pub reference_keys: Vec<String>,
+    pub denoise: Option<f64>,
+    pub upscale: bool,
     pub hidden_states_path: Option<PathBuf>,
+}
+
+/// Resolve the effective FLUX.2 prompt text:
+/// - When `extras.upscale` is true and `prompt` is empty, substitutes [`flux_2::UPSCALE_PROMPT`].
+/// - Otherwise, when `extras.reference_keys` is non-empty, rewrites `<key>` mentions into
+///   1-based `image N` labels via [`flux_2::rewrite_prompt_mentions`].
+pub fn resolve_flux2_effective_prompt(prompt: &str, extras: &Flux2RequestExtras) -> String {
+    if extras.upscale && prompt.trim().is_empty() {
+        return flux_2::UPSCALE_PROMPT.to_owned();
+    }
+    if extras.reference_keys.is_empty() {
+        return prompt.to_owned();
+    }
+    let rewritten = flux_2::rewrite_prompt_mentions(prompt, &extras.reference_keys);
+    for warn in &rewritten.warnings {
+        tracing::warn!("FLUX.2 prompt mention rewrite: {warn}");
+    }
+    rewritten.prompt
 }
 
 impl Flux2RequestExtras {
     /// Parse FLUX.2 edit references (`image`, `images`, `references`, `reference_images`,
-    /// `pictures`) and optional `hidden_states_path` from a request payload.
+    /// `pictures`), `denoise`, and optional `hidden_states_path` from a request payload.
     pub fn from_payload(
         payload: &Value,
         inputs_map: &BTreeMap<String, PathBuf>,
     ) -> std::result::Result<Self, String> {
+        Self::from_payload_with_entrypoint(payload, "", inputs_map)
+    }
+
+    /// Parse FLUX.2 extensions honoring the invoked entrypoint (`upscale` defaults `denoise` to
+    /// [`flux_2::FLUX2_UPSCALE_DEFAULT_DENOISE`] and falls back to [`flux_2::UPSCALE_PROMPT`]).
+    pub fn from_payload_with_entrypoint(
+        payload: &Value,
+        entrypoint: &str,
+        inputs_map: &BTreeMap<String, PathBuf>,
+    ) -> std::result::Result<Self, String> {
+        let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
         let Some(obj) = payload.as_object() else {
-            return Ok(Self::default());
+            return Ok(Self {
+                denoise: ep_upscale.then_some(flux_2::FLUX2_UPSCALE_DEFAULT_DENOISE),
+                upscale: ep_upscale,
+                ..Self::default()
+            });
         };
+        let upscale = ep_upscale
+            || obj
+                .get("upscale")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let denoise = match obj
+            .get("denoise")
+            .or_else(|| obj.get("strength"))
+            .filter(|v| !v.is_null())
+        {
+            Some(v) => {
+                let d = v
+                    .as_f64()
+                    .ok_or_else(|| "FLUX.2 `denoise` must be a finite number in (0.0, 1.0]".to_owned())?;
+                if !d.is_finite() || d <= 0.0 || d > 1.0 {
+                    return Err(format!(
+                        "FLUX.2 `denoise` ({d}) must be finite and in (0.0, 1.0]"
+                    ));
+                }
+                Some(d)
+            }
+            None if upscale => Some(flux_2::FLUX2_UPSCALE_DEFAULT_DENOISE),
+            None => None,
+        };
+
         let mut references = Vec::new();
+        let mut reference_keys = Vec::new();
         for key in ["images", "references", "reference_images", "pictures"] {
             if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
                 let arr = val
                     .as_array()
                     .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
                 for (i, item) in arr.iter().enumerate() {
+                    let ref_key = item
+                        .as_object()
+                        .and_then(|m| {
+                            m.get("key")
+                                .or_else(|| m.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("")
+                        .to_owned();
                     references.push(ImageInputSource::from_json(
                         item,
                         inputs_map,
                         &format!("{key}[{i}]"),
                     )?);
+                    reference_keys.push(ref_key);
                 }
             }
         }
         if let Some(img_val) = obj.get("image").filter(|v| !v.is_null()) {
             if let Some(arr) = img_val.as_array() {
                 for (i, item) in arr.iter().enumerate() {
+                    let ref_key = item
+                        .as_object()
+                        .and_then(|m| {
+                            m.get("key")
+                                .or_else(|| m.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("")
+                        .to_owned();
                     references.push(ImageInputSource::from_json(
                         item,
                         inputs_map,
                         &format!("image[{i}]"),
                     )?);
+                    reference_keys.push(ref_key);
                 }
             } else {
                 references.push(ImageInputSource::from_json(img_val, inputs_map, "image")?);
+                reference_keys.push(String::new());
             }
         }
         if references.is_empty() {
             let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
-            for (_, src) in extracted.image_references {
+            for (k, src) in extracted.image_references {
+                reference_keys.push(k);
                 references.push(src);
             }
         }
@@ -161,6 +246,9 @@ impl Flux2RequestExtras {
         let hidden_states_path = parse_flux2_precomputed_path(payload);
         Ok(Self {
             references,
+            reference_keys,
+            denoise,
+            upscale,
             hidden_states_path,
         })
     }
@@ -421,11 +509,13 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         ));
     };
 
-    // Phase 0: Extract real prompt conditioning via `cozy-llama` (`[9, 19, 29]` for Dev,
-    // `[8, 17, 26]` for Klein) or precomputed `.safetensors` override — refusing silent fake fallback!
+    // Phase 0: Rewrite `<key>` prompt mentions (or apply canonical `UPSCALE_PROMPT` when invoked as
+    // `upscale` with empty prompt) and extract real prompt conditioning via `cozy-llama`
+    // (`[9, 19, 29]` for Dev, `[8, 17, 26]` for Klein) or precomputed `.safetensors` override.
+    let effective_prompt = resolve_flux2_effective_prompt(&params.prompt, extras);
     let (_profile, text_hs) = prepare_flux2_conditioning_cached(
         variant_name,
-        &params.prompt,
+        &effective_prompt,
         llm_cfg,
         llm_cache,
         precomputed_override,
@@ -480,12 +570,20 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         Ok(runner)
     };
 
+    let active_denoise = extras.denoise.filter(|&d| d < 1.0);
+    if active_denoise.is_some() && extras.references.is_empty() {
+        return Err(Error::Config(
+            "FLUX.2 `denoise < 1.0` (img2img / upscale) requires an input `image` or reference"
+                .into(),
+        ));
+    }
+
     let encode_refs_with = |vae_engine: &Arc<Engine>,
                             flux2_vae: &flux_2::Flux2Vae,
                             decoded_refs: &[(u32, u32, Vec<u8>)],
                             peak: &mut u64|
-     -> Result<flux_2::EncodedReferences> {
-        let enc_ctx = StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?;
+     -> Result<(flux_2::EncodedReferences, Option<Vec<u8>>)> {
+        let mut enc_ctx = StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?;
         let ref_slices: Vec<(&[u8], u32, u32)> = decoded_refs
             .iter()
             .map(|(w, h, rgb)| (rgb.as_slice(), *w, *h))
@@ -500,24 +598,41 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 ref_stats.non_finite
             )));
         }
+        let start_latent_bf16 = if active_denoise.is_some() {
+            let (rw, rh, ref0_rgb) = &decoded_refs[0];
+            let canvas_rgb = if *rw == params.width && *rh == params.height {
+                ref0_rgb.clone()
+            } else {
+                crate::minimax_h3_app::resize_rgb8(ref0_rgb, *rw, *rh, params.width, params.height)
+            };
+            enc_ctx.begin_step();
+            let (toks, _, _) = flux2_vae
+                .encode_rgb8_to_tokens(&enc_ctx, &canvas_rgb, params.width, params.height)
+                .map_err(|e| Error::Config(format!("FLUX.2 start-frame VAE encode: {e}")))?;
+            Some(toks)
+        } else {
+            None
+        };
         tracing::info!(
             num_refs = decoded_refs.len(),
             ref_tokens = encoded.total_tokens,
             grids = ?encoded.per_ref_grids,
             mean = ref_stats.mean,
             l2_norm = ref_stats.l2_norm,
+            has_start_latent = start_latent_bf16.is_some(),
             "FLUX.2 encoded reference images"
         );
         if let Some((used, _)) = vae_engine.mem_info() {
             *peak = (*peak).max(used);
         }
-        Ok(encoded)
+        Ok((encoded, start_latent_bf16))
     };
 
     type DenoisedLatentBatch = (Vec<(u64, Vec<f32>)>, u64, bool);
 
     let run_denoise_batch = |runner: &mut Flux2GpuRunner,
                              encoded_refs: Option<&flux_2::EncodedReferences>,
+                             start_latent_bf16: Option<&[u8]>,
                              peak: &mut u64,
                              writer: &mut W|
      -> Result<DenoisedLatentBatch> {
@@ -538,12 +653,20 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 )));
             }
 
-            // Exact Box-Muller unit Gaussian `N(0, 1)` initial latent noise.
-            let latent_bf16 = deterministic_gaussian_bf16(
+            // Exact Box-Muller unit Gaussian `N(0, 1)` initial latent noise (blended with the
+            // VAE-encoded start latent at `t = denoise` when `denoise < 1.0`).
+            let noise_bf16 = deterministic_gaussian_bf16(
                 img_seed ^ 0x464c_5558_3200_0001,
                 img_tokens * (in_c as usize),
                 1.0,
             );
+            let latent_bf16 = match (active_denoise, start_latent_bf16) {
+                (Some(d), Some(start_bf16)) => {
+                    flux_2::noise_start_latent_bf16(start_bf16, &noise_bf16, d)
+                        .map_err(|e| Error::Config(format!("FLUX.2 start-latent blend: {e}")))?
+                }
+                _ => noise_bf16,
+            };
             if let Some(enc) = encoded_refs {
                 runner
                     .set_inputs_with_references_bf16(
@@ -561,7 +684,11 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
 
             let mut io_err: Option<std::io::Error> = None;
             let denoise = runner
-                .run_with_progress(&cfg, Some(cancel_flag), |step, per_img_total, step_ms| {
+                .run_with_progress_and_denoise(
+                    &cfg,
+                    active_denoise,
+                    Some(cancel_flag),
+                    |step, per_img_total, step_ms| {
                     actual_per_img_steps = per_img_total.max(1) as u64;
                     let total_steps_all = actual_per_img_steps * u64::from(num_images);
                     let global_step = u64::from(img_idx) * actual_per_img_steps + (step as u64);
@@ -689,7 +816,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
             // Phase 0b (flux2_edit): Reuse weight-hash-keyed shared `Flux2Vae` across
             // `flux-2`, `fibo-2`, and `flux-3-klein` (0s VAE reload when weights match).
-            let encoded_refs = if !extras.references.is_empty() {
+            let (encoded_refs, start_latent_bf16) = if !extras.references.is_empty() {
                 let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> =
                     Vec::with_capacity(extras.references.len());
                 for src in &extras.references {
@@ -729,20 +856,22 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                     .shared_vae
                     .as_ref()
                     .expect("FLUX.2 shared_vae initialized above");
-                Some(encode_refs_with(
+                let (enc, start_lat) = encode_refs_with(
                     &shared.engine,
                     &shared.vae,
                     &decoded_refs,
                     &mut peak_vram_bytes,
-                )?)
+                )?;
+                (Some(enc), start_lat)
             } else {
-                None
+                (None, None)
             };
 
             // Phase 1: Denoise all batch images on the warm `Flux2GpuRunner`.
             let (denoised_latents, actual_per_img_steps, cancelled) = run_denoise_batch(
                 &mut warm.runner,
                 encoded_refs.as_ref(),
+                start_latent_bf16.as_deref(),
                 &mut peak_vram_bytes,
                 writer,
             )?;
@@ -830,41 +959,43 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
 
-    let encoded_refs: Option<flux_2::EncodedReferences> = if !extras.references.is_empty() {
-        let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> =
-            Vec::with_capacity(extras.references.len());
-        for src in &extras.references {
-            decoded_refs.push(src.decode_rgb()?);
-        }
-        let vae_enc_engine = Engine::cuda(
-            EngineConfig::new()
-                .with_device(device)
-                .with_sidecar_path(sidecar_path)
-                .with_vmm_streaming(false),
-        )?;
-        let flux2_vae = flux_2::Flux2Vae::encoder_from_checkpoint(
-            Arc::clone(&vae_enc_engine),
-            Arc::clone(&vae_source_ck),
-        )
-        .map_err(|e| Error::Config(format!("FLUX.2 reference VAE encoder init: {e}")))?;
-        let encoded = encode_refs_with(
-            &vae_enc_engine,
-            &flux2_vae,
-            &decoded_refs,
-            &mut peak_vram_bytes,
-        )?;
-        drop(flux2_vae);
-        drop(vae_enc_engine);
-        let _ = strassen::alloc::reclaim_idle(device, true);
-        Some(encoded)
-    } else {
-        None
-    };
+    let (encoded_refs, start_latent_bf16): (Option<flux_2::EncodedReferences>, Option<Vec<u8>>) =
+        if !extras.references.is_empty() {
+            let mut decoded_refs: Vec<(u32, u32, Vec<u8>)> =
+                Vec::with_capacity(extras.references.len());
+            for src in &extras.references {
+                decoded_refs.push(src.decode_rgb()?);
+            }
+            let vae_enc_engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(false),
+            )?;
+            let flux2_vae = flux_2::Flux2Vae::encoder_from_checkpoint(
+                Arc::clone(&vae_enc_engine),
+                Arc::clone(&vae_source_ck),
+            )
+            .map_err(|e| Error::Config(format!("FLUX.2 reference VAE encoder init: {e}")))?;
+            let (encoded, start_lat) = encode_refs_with(
+                &vae_enc_engine,
+                &flux2_vae,
+                &decoded_refs,
+                &mut peak_vram_bytes,
+            )?;
+            drop(flux2_vae);
+            drop(vae_enc_engine);
+            let _ = strassen::alloc::reclaim_idle(device, true);
+            (Some(encoded), start_lat)
+        } else {
+            (None, None)
+        };
 
     let mut runner = build_flux2_runner()?;
     let (denoised_latents, actual_per_img_steps, cancelled) = run_denoise_batch(
         &mut runner,
         encoded_refs.as_ref(),
+        start_latent_bf16.as_deref(),
         &mut peak_vram_bytes,
         writer,
     )?;
@@ -1219,6 +1350,67 @@ mod tests {
         assert_ne!(names[0], names[1]);
         assert_eq!(names[0], format!("style_lora:{}", lora_ck.id().sha256));
         assert_eq!(names[1], format!("turbo_lora:{}", lora_ck.id().sha256));
+    }
+
+    #[test]
+    fn flux2_rewrites_prompt_mentions_and_handles_upscale_denoise() {
+        use serde_json::json;
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("in0".into(), PathBuf::from("/tmp/cat.png"));
+        inputs.insert("in1".into(), PathBuf::from("/tmp/sofa.png"));
+
+        // 1. Prompt references preserve keys and rewrite `<key>` -> `image N` via `flux_2::rewrite_prompt_mentions`.
+        let extras = Flux2RequestExtras::from_payload_with_entrypoint(
+            &json!({
+                "instructions": {
+                    "text": "place <cat.1> sleeping on <sofa>",
+                    "references": [
+                        {"key": "cat.1", "type": "image", "input": "in0"},
+                        {"key": "sofa", "type": "image", "input": "in1"}
+                    ]
+                }
+            }),
+            "image",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(extras.reference_keys, vec!["cat.1", "sofa"]);
+        assert_eq!(
+            resolve_flux2_effective_prompt("place <cat.1> sleeping on <sofa>", &extras),
+            "place image 1 sleeping on image 2"
+        );
+
+        // 2. `upscale` entrypoint defaults `denoise` to 0.6 and substitutes `UPSCALE_PROMPT` for empty prompt.
+        let up_extras = Flux2RequestExtras::from_payload_with_entrypoint(
+            &json!({"image": {"file": "in0"}}),
+            "upscale",
+            &inputs,
+        )
+        .unwrap();
+        assert!(up_extras.upscale);
+        assert_eq!(up_extras.denoise, Some(flux_2::FLUX2_UPSCALE_DEFAULT_DENOISE));
+        assert_eq!(
+            resolve_flux2_effective_prompt("", &up_extras),
+            flux_2::UPSCALE_PROMPT
+        );
+
+        // 3. Explicit `denoise` overrides default and validates (0.0, 1.0].
+        let up_custom = Flux2RequestExtras::from_payload_with_entrypoint(
+            &json!({"image": {"file": "in0"}, "denoise": 0.45}),
+            "upscale",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(up_custom.denoise, Some(0.45));
+        assert!(
+            Flux2RequestExtras::from_payload_with_entrypoint(
+                &json!({"denoise": 0.0}),
+                "upscale",
+                &inputs
+            )
+            .is_err()
+        );
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {

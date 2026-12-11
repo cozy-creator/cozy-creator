@@ -750,7 +750,7 @@ impl HannUpSample1d {
         })
     }
 
-    fn get_or_bind_conv(&self, ctx: &StepCtx) -> Result<&ConvTranspose1d> {
+    fn get_or_bind_conv(&self, ctx: &StepCtx) -> Result<&PinnedModule<ConvTranspose1d>> {
         if let Some(pinned) = self.bound_conv.get() {
             return Ok(pinned);
         }
@@ -798,14 +798,16 @@ impl HannUpSample1d {
             .checked_mul(self.ratio)
             .ok_or_else(|| Ltx25Error::Config("HannUpSample1d output length overflow".into()))?;
         let conv = self.get_or_bind_conv(ctx)?;
-        ctx.scoped_out([b, c, l_out], DType::F32, |s, out| {
-            let padded = pad_1d_replicate(s, x, self.pad, self.pad)?;
-            let mut up = conv.forward(s, &padded)?;
-            scale_in_place(s, &mut up, self.ratio as f32)?;
-            let full_len = up.dim(2)?;
-            let keep = full_len.saturating_sub(self.pad_left + self.pad_right);
-            let trimmed = up.narrow(2, self.pad_left, keep)?.contiguous(s)?;
-            copy_into(s, &trimmed, out)
+        conv.with_pinned(ctx, |conv_inner| {
+            ctx.scoped_out([b, c, l_out], DType::F32, |s, out| {
+                let padded = pad_1d_replicate(s, x, self.pad, self.pad)?;
+                let mut up = conv_inner.forward(s, &padded)?;
+                scale_in_place(s, &mut up, self.ratio as f32)?;
+                let full_len = up.dim(2)?;
+                let keep = full_len.saturating_sub(self.pad_left + self.pad_right);
+                let trimmed = up.narrow(2, self.pad_left, keep)?.contiguous(s)?;
+                copy_into(s, &trimmed, out)
+            })
         })
         .map_err(Ltx25Error::from)
     }
@@ -1455,7 +1457,9 @@ impl LTX2VocoderWithBWE {
 
     /// Run only stage-1 base vocoder (`[B, 2, T_mel, 64]` -> `[B, 2, T_mel * 160]` at 16 kHz).
     pub fn forward_base(&self, ctx: &StepCtx, mel_spec: &Tensor) -> Result<Tensor> {
-        self.weights.vocoder.forward(ctx, mel_spec, false)
+        self.weights
+            .with_pinned(ctx, |w| w.vocoder.forward(ctx, mel_spec, false).map_err(to_strassen_err))
+            .map_err(Ltx25Error::from)
     }
 
     /// Full LTX-2.5 vocoder + bandwidth extension pipeline:
@@ -1501,62 +1505,66 @@ impl LTX2VocoderWithBWE {
             .checked_mul(ratio)
             .ok_or_else(|| Ltx25Error::Config("LTX2VocoderWithBWE output_samples overflow".into()))?;
 
-        ctx.scoped_out([batch, num_channels, output_samples], DType::F32, |s, out| {
-            // 1. Stage-1 vocoder -> low sampling rate waveform [B, C, num_samples] (16 kHz),
-            // scoped inside `s` so stage-1 PCM does not persist in caller scratch.
-            let x = self
-                .weights
-                .vocoder
-                .forward(s, mel_spec, false)
-                .map_err(to_strassen_err)?;
+        self.weights
+            .with_pinned(ctx, |w| {
+                ctx.scoped_out([batch, num_channels, output_samples], DType::F32, |s, out| {
+                    // 1. Stage-1 vocoder -> low sampling rate waveform [B, C, num_samples] (16 kHz),
+                    // scoped inside `s` so stage-1 PCM does not persist in caller scratch.
+                    let x = w
+                        .vocoder
+                        .forward(s, mel_spec, false)
+                        .map_err(to_strassen_err)?;
 
-            // Right-zero-pad to an exact multiple of `hop_length` (80) for exact mel frame alignment.
-            let rem = num_samples % self.config.hop_length;
-            let x_padded = if rem != 0 {
-                let pad_r = self.config.hop_length - rem;
-                let z_len = batch
-                    .checked_mul(num_channels)
-                    .and_then(|v| v.checked_mul(pad_r))
-                    .ok_or_else(|| {
-                        strassen::Error::Config("vocoder hop padding overflow".into())
-                    })?;
-                let zeros = s.from_host_f32(&vec![0.0f32; z_len], [batch, num_channels, pad_r])?;
-                cat(s, &[&x, &zeros], 2)?
-            } else {
-                x
-            };
-            let padded_samples = x_padded.dim(2)?;
+                    // Right-zero-pad to an exact multiple of `hop_length` (80) for exact mel frame alignment.
+                    let rem = num_samples % self.config.hop_length;
+                    let x_padded = if rem != 0 {
+                        let pad_r = self.config.hop_length - rem;
+                        let z_len = batch
+                            .checked_mul(num_channels)
+                            .and_then(|v| v.checked_mul(pad_r))
+                            .ok_or_else(|| {
+                                strassen::Error::Config("vocoder hop padding overflow".into())
+                            })?;
+                        let zeros =
+                            s.from_host_f32(&vec![0.0f32; z_len], [batch, num_channels, pad_r])?;
+                        cat(s, &[&x, &zeros], 2)?
+                    } else {
+                        x
+                    };
+                    let padded_samples = x_padded.dim(2)?;
 
-            // 2. Causal MelSTFT over flattened [B * C, 1, padded_samples] -> [B, C, num_mels, frames].
-            let x_mono = x_padded.view([batch * num_channels, 1, padded_samples])?;
-            let mel_flat = self
-                .weights
-                .mel_stft
-                .forward_log_mel(s, &x_mono)
-                .map_err(to_strassen_err)?;
-            let bwe_frames = mel_flat.dim(2)?;
-            let mel_4d = mel_flat.view([
-                batch,
-                num_channels,
-                self.config.num_mel_channels,
-                bwe_frames,
-            ])?;
+                    // 2. Causal MelSTFT over flattened [B * C, 1, padded_samples] -> [B, C, num_mels, frames].
+                    let x_mono = x_padded.view([batch * num_channels, 1, padded_samples])?;
+                    let mel_flat = w
+                        .mel_stft
+                        .forward_log_mel(s, &x_mono)
+                        .map_err(to_strassen_err)?;
+                    let bwe_frames = mel_flat.dim(2)?;
+                    let mel_4d = mel_flat.view([
+                        batch,
+                        num_channels,
+                        self.config.num_mel_channels,
+                        bwe_frames,
+                    ])?;
 
-            // 3. Stage-2 BWE generator residual [B, C, padded_samples * ratio] (48 kHz).
-            let mut residual = self
-                .weights
-                .bwe_generator
-                .forward(s, &mel_4d, true)
-                .map_err(to_strassen_err)?;
+                    // 3. Stage-2 BWE generator residual [B, C, padded_samples * ratio] (48 kHz).
+                    let mut residual = w
+                        .bwe_generator
+                        .forward(s, &mel_4d, true)
+                        .map_err(to_strassen_err)?;
 
-            // 4. Residual skip via 3× Hann-windowed sinc resampler -> clamp[-1, 1] -> trim.
-            let skip = self.resampler.forward(s, &x_padded).map_err(to_strassen_err)?;
-            add_in_place(s, &mut residual, &skip)?;
-            clamp_in_place(s, &mut residual, -1.0, 1.0)?;
-            let trimmed = residual.narrow(2, 0, output_samples)?.contiguous(s)?;
-            copy_into(s, &trimmed, out)
-        })
-        .map_err(Ltx25Error::from)
+                    // 4. Residual skip via 3× Hann-windowed sinc resampler -> clamp[-1, 1] -> trim.
+                    let skip = self
+                        .resampler
+                        .forward(s, &x_padded)
+                        .map_err(to_strassen_err)?;
+                    add_in_place(s, &mut residual, &skip)?;
+                    clamp_in_place(s, &mut residual, -1.0, 1.0)?;
+                    let trimmed = residual.narrow(2, 0, output_samples)?.contiguous(s)?;
+                    copy_into(s, &trimmed, out)
+                })
+            })
+            .map_err(Ltx25Error::from)
     }
 }
 

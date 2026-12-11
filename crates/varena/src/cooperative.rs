@@ -403,7 +403,7 @@ fn nvml_device<'a>(nvml: &'a Nvml, b: &[u8; 16]) -> Option<nvml_wrapper::Device<
 static NVML: std::sync::OnceLock<Option<Nvml>> = std::sync::OnceLock::new();
 
 /// The card's free bytes as NVML reads them, which needs no context of ours. None where it can't.
-fn card_free(device: i32) -> Option<usize> {
+pub(crate) fn card_free(device: i32) -> Option<usize> {
     let uuid = cuda::device_uuid(device).ok()?;
     let nvml = NVML.get_or_init(|| Nvml::init().ok()).as_ref()?;
     Some(nvml_device(nvml, &uuid)?.memory_info().ok()?.free as usize)

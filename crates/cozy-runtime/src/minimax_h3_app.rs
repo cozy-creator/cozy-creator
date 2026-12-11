@@ -236,7 +236,158 @@ impl MinimaxH3Request {
         };
 
         let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
-        let prompt = extracted_prompt.text;
+        let mut prompt = extracted_prompt.text;
+        let mut beats_duration_s: Option<u32> = None;
+
+        // Official `minimax-h3.json` `generate` schema passes `summary`, `beats: [{duration,
+        // description}]`, `soundscape`, and `music` instead of flat `prompt` / `duration_s`.
+        let mut beat_ref_entries: Vec<H3ReferenceInput> = Vec::new();
+        if prompt.trim().is_empty()
+            && (obj.get("beats").is_some()
+                || obj.get("summary").is_some()
+                || obj.get("soundscape").is_some()
+                || obj.get("music").is_some())
+        {
+            let extract_text_field = |val: &Value| -> String {
+                match val {
+                    Value::String(s) => s.trim().to_owned(),
+                    Value::Object(m) => m
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_owned(),
+                    _ => String::new(),
+                }
+            };
+            let mut collect_prompt_refs =
+                |val: &Value, prefix: &str| -> std::result::Result<(), String> {
+                    if let Some(refs) = val
+                        .as_object()
+                        .and_then(|m| m.get("references"))
+                        .and_then(Value::as_array)
+                    {
+                        for (idx, item) in refs.iter().enumerate() {
+                            let Some(rmap) = item.as_object() else {
+                                continue;
+                            };
+                            let kind_str = rmap
+                                .get("type")
+                                .or_else(|| rmap.get("kind"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("image");
+                            let (kind, hint) = match kind_str.to_ascii_lowercase().as_str() {
+                                "video" | "clip" => (RefKind::Video, MediaKindHint::Video),
+                                "audio" | "sound" => (RefKind::Audio, MediaKindHint::Audio),
+                                _ => (RefKind::Image, MediaKindHint::Image),
+                            };
+                            let has_audio = rmap.get("has_audio").and_then(Value::as_bool);
+                            let field_key = format!("{prefix}.references.{idx}.file");
+                            let source = if let Some(path) = inputs_map.get(&field_key) {
+                                MediaSource::Path(path.clone())
+                            } else {
+                                parse_media_source(item, hint, inputs_map)?
+                            };
+                            beat_ref_entries.push(H3ReferenceInput {
+                                kind,
+                                source,
+                                has_audio,
+                            });
+                        }
+                    }
+                    Ok(())
+                };
+
+            let summary_txt = match obj.get("summary") {
+                Some(v) if !v.is_null() => {
+                    collect_prompt_refs(v, "summary")?;
+                    extract_text_field(v)
+                }
+                _ => String::new(),
+            };
+            let soundscape_txt = match obj.get("soundscape") {
+                Some(v) if !v.is_null() => {
+                    collect_prompt_refs(v, "soundscape")?;
+                    extract_text_field(v)
+                }
+                _ => String::new(),
+            };
+            let music_txt = match obj.get("music") {
+                Some(v) if !v.is_null() => {
+                    collect_prompt_refs(v, "music")?;
+                    extract_text_field(v)
+                }
+                _ => String::new(),
+            };
+
+            let mut beat_lines: Vec<String> = Vec::new();
+            let mut total_dur_s: u32 = 0;
+            let mut raw_single_beat: Option<String> = None;
+            if let Some(beats) = obj.get("beats").and_then(Value::as_array) {
+                for (bidx, beat) in beats.iter().enumerate() {
+                    let Some(bmap) = beat.as_object() else {
+                        continue;
+                    };
+                    let dur_s = bmap
+                        .get("duration")
+                        .and_then(|v| {
+                            v.as_u64().or_else(|| {
+                                v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64)
+                            })
+                        })
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&d| d > 0)
+                        .unwrap_or(5);
+                    if let Some(desc) = bmap.get("description") {
+                        collect_prompt_refs(desc, &format!("beats.{bidx}.description"))?;
+                        let txt = extract_text_field(desc);
+                        if !txt.is_empty() {
+                            if beats.len() == 1 && summary_txt.is_empty() {
+                                raw_single_beat = Some(txt.clone());
+                            }
+                            let prefix = if beat_lines.is_empty() { "[Shot 1] " } else { "" };
+                            if total_dur_s > 0 {
+                                let mins = total_dur_s / 60;
+                                let secs = total_dur_s % 60;
+                                beat_lines.push(format!("{prefix}At {mins:02}:{secs:02}.000, {txt}"));
+                            } else {
+                                beat_lines.push(format!("{prefix}{txt}"));
+                            }
+                        }
+                    }
+                    total_dur_s = total_dur_s.saturating_add(dur_s);
+                }
+            }
+            if total_dur_s > 0 {
+                beats_duration_s = Some(total_dur_s.clamp(1, 60));
+            }
+
+            let mut body = if let Some(single) = raw_single_beat {
+                single
+            } else {
+                let mut sections = Vec::new();
+                if !summary_txt.is_empty() {
+                    sections.push(format!("summary:\n{summary_txt}"));
+                }
+                if !beat_lines.is_empty() {
+                    sections.push(format!("detailed_description:\n{}", beat_lines.join("\n")));
+                }
+                sections.join("\n\n")
+            };
+            if !body.is_empty() {
+                let lower = body.to_ascii_lowercase();
+                if !soundscape_txt.is_empty()
+                    && !lower.contains("audio:")
+                    && !lower.contains("overall_soundscape:")
+                {
+                    body.push_str(&format!("\n\naudio: {soundscape_txt}"));
+                }
+                if !music_txt.is_empty() && !lower.contains("non_diegetic_music") {
+                    body.push_str(&format!("\n\nnon_diegetic_music: {music_txt}"));
+                }
+                prompt = body;
+            }
+        }
 
         // Plate / video-edit mode (`character_swap | head_swap | style_transfer | vfx_edit | motion_transfer`).
         let plate_raw = obj
@@ -274,8 +425,9 @@ impl MinimaxH3Request {
             None => prompt.clone(),
         };
 
-        // Ordered references: either unified `references` array or flat `images`/`videos`/`audios`.
-        let mut references = Vec::new();
+        // Ordered references: either unified `references` array, embedded `beats`/`summary` refs,
+        // or flat `images`/`videos`/`audios`.
+        let mut references = beat_ref_entries;
         if let Some(refs_val) = obj.get("references").filter(|v| !v.is_null()) {
             let arr = refs_val
                 .as_array()
@@ -416,7 +568,7 @@ impl MinimaxH3Request {
             (dur, aligned)
         } else {
             let dur = match obj.get("duration_s").or_else(|| obj.get("duration")) {
-                None | Some(Value::Null) => H3_DEFAULT_DURATION_S,
+                None | Some(Value::Null) => beats_duration_s.unwrap_or(H3_DEFAULT_DURATION_S),
                 Some(v) => {
                     let d = v
                         .as_u64()
@@ -2786,7 +2938,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
                 "Steppe-H3-Video upscaling requested, but no `latent_upscaler` checkpoint containing `steppe-h3-video` weights is loaded".into(),
             )
         })?;
-        let steppe_comp_name = ["upscaler", "transformer", "latent_upscaler"]
+        let steppe_comp_name = ["upscaler", "transformer", "latent_upscaler", "model"]
             .into_iter()
             .find(|name| {
                 steppe_ck
@@ -2794,20 +2946,29 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
                     .component(name)
                     .is_some_and(looks_like_steppe_h3_video_component)
             })
+            .map(str::to_owned)
+            .or_else(|| {
+                steppe_ck
+                    .header()
+                    .components()
+                    .iter()
+                    .find(|c| looks_like_steppe_h3_video_component(c))
+                    .map(|c| c.name.clone())
+            })
             .ok_or_else(|| {
                 Error::Config(
                     "loaded `latent_upscaler` checkpoint does not contain a `steppe-h3-video` component".into(),
                 )
             })?;
         let steppe_comp = steppe_ck
-            .component(steppe_comp_name)
+            .component(&steppe_comp_name)
             .map_err(|e| Error::Weights(e.to_string()))?;
         let steppe_cfg = SteppeH3VideoConfig::from_component(steppe_comp)
             .map_err(|e| Error::Config(format!("SteppeH3VideoConfig::from_component failed: {e}")))?;
         let steppe_loader = WeightLoader::from_checkpoint_live(
             Arc::clone(&warm.engine),
             Arc::clone(steppe_ck),
-            steppe_comp_name,
+            &steppe_comp_name,
             QuantPolicy::force_bf16(),
         )?;
         let steppe_model = SteppeH3VideoTransformer::load(steppe_cfg, &steppe_loader)
@@ -2995,7 +3156,9 @@ fn resolve_h3_aspect_ratio(raw: &str) -> std::result::Result<(u32, u32), String>
         .trim()
         .parse()
         .map_err(|_| format!("invalid `aspect_ratio` height in {raw:?}"))?;
-    resolve_canvas_size(w, h).map_err(|e| e.to_string())
+    // `resolve_canvas_size(aspect_w, aspect_h)` returns `(height, width)`; swap to `(width, height)`.
+    let (rh, rw) = resolve_canvas_size(w, h).map_err(|e| e.to_string())?;
+    Ok((rw, rh))
 }
 
 fn parse_unified_reference(
@@ -7509,5 +7672,49 @@ mod tests {
         .unwrap();
         assert_eq!(img_pol.backend, AttentionBackend::Attn4);
         assert_eq!(img_pol.outlier_layers, vec![0]);
+    }
+
+    #[test]
+    fn minimax_h3_aspect_ratio_is_not_transposed_and_parses_beats_schema() {
+        let inputs = BTreeMap::new();
+        let req_16_9 = MinimaxH3Request::from_payload(
+            &json!({
+                "beats": [
+                    {"duration": 5, "description": {"text": "Barista pouring latte art"}}
+                ],
+                "soundscape": {"text": "Soft cafe ambience"},
+                "music": {"text": "Acoustic jazz guitar"},
+                "aspect_ratio": "16:9",
+                "turbo": true,
+                "seed": 801
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!((req_16_9.width, req_16_9.height), (1344, 768));
+        assert_eq!(req_16_9.duration_s, 5);
+        assert!(req_16_9.prompt.contains("Barista pouring latte art"));
+        assert!(req_16_9.prompt.contains("audio: Soft cafe ambience"));
+        assert!(req_16_9.prompt.contains("non_diegetic_music: Acoustic jazz guitar"));
+
+        let req_9_16 = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": {"text": "Neon rain in Tokyo"},
+                "beats": [
+                    {"duration": 4, "description": {"text": "Wide shot of wet crosswalk"}},
+                    {"duration": 3, "description": {"text": "Close-up of ripples in a puddle"}}
+                ],
+                "aspect_ratio": "9:16"
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!((req_9_16.width, req_9_16.height), (768, 1344));
+        assert_eq!(req_9_16.duration_s, 7);
+        assert!(req_9_16.prompt.contains("summary:\nNeon rain in Tokyo"));
+        assert!(req_9_16.prompt.contains("[Shot 1] Wide shot of wet crosswalk"));
+        assert!(req_9_16.prompt.contains("At 00:04.000, Close-up of ripples in a puddle"));
     }
 }

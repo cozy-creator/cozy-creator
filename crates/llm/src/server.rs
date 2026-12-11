@@ -788,9 +788,24 @@ impl ExecutorServer {
             let fp = loaded.weights_fingerprint.clone();
             drop(loaded);
             self.prune_unreferenced_weight(&fp);
+            self.reclaim_varena_idle();
             true
         } else {
             false
+        }
+    }
+
+    fn reclaim_varena_idle(&self) {
+        #[cfg(all(feature = "cuda", feature = "llama"))]
+        if let Some(device) = self.installed_cuda_device {
+            let freed = self.allocator.reclaim_idle(device);
+            if freed > 0 {
+                tracing::info!(
+                    device,
+                    freed_mib = freed / (1024 * 1024),
+                    "reclaimed idle varena VRAM pages back to CUDA after LLM unload"
+                );
+            }
         }
     }
 
@@ -800,6 +815,7 @@ impl ExecutorServer {
         self.lru_order.clear();
         self.resident_weights.clear();
         self.weight_lru_order.clear();
+        self.reclaim_varena_idle();
         count
     }
 
@@ -821,6 +837,7 @@ impl ExecutorServer {
                 }
             }
             if self.resident_weights.remove(&victim_fp).is_some() {
+                self.reclaim_varena_idle();
                 tracing::info!(
                     weights_fingerprint = %victim_fp,
                     evicted_constructions = ?victim_constructions,

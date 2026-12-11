@@ -2311,8 +2311,7 @@ impl AutoencoderKLLTX2Video {
                 latents.shape()
             )));
         }
-        let (b, c, f, h, w) = (
-            latents.dim(0)?,
+        let (c, f, h, w) = (
             latents.dim(1)?,
             latents.dim(2)?,
             latents.dim(3)?,
@@ -2329,37 +2328,54 @@ impl AutoencoderKLLTX2Video {
                 "decoder latent grid [F={f}, H={h}, W={w}] must be positive"
             )));
         }
+        let use_causal = causal.unwrap_or(self.config.decoder_causal);
+
+        Ok(self.decoder.with_pinned(ctx, |dec| {
+            self.decode_denormalized_untiled_pinned(ctx, dec, latents, use_causal)
+        })?)
+    }
+
+    fn decode_denormalized_untiled_pinned(
+        &self,
+        ctx: &StepCtx,
+        dec: &VideoDecoderInner,
+        latents: &Tensor,
+        use_causal: bool,
+    ) -> strassen::Result<Tensor> {
+        let (b, f, h, w) = (
+            latents.dim(0)?,
+            latents.dim(2)?,
+            latents.dim(3)?,
+            latents.dim(4)?,
+        );
         let s_ratio = self.config.spatial_compression_ratio();
         let t_ratio = self.config.temporal_compression_ratio();
         let out_t = (f - 1) * t_ratio + 1;
         let out_h = h * s_ratio;
         let out_w = w * s_ratio;
-        let use_causal = causal.unwrap_or(self.config.decoder_causal);
         let dtype = latents.dtype();
-
-        Ok(self.decoder.with_pinned(ctx, |dec| {
-            ctx.scoped_out(
-                [b, self.config.out_channels, out_t, out_h, out_w],
-                dtype,
-                |s, out| {
-                    let mut h_t = dec.conv_in.forward(s, latents, use_causal)?;
-                    h_t = run_resnet_chain_constant_scratch(s, &dec.mid_resnets, &h_t, use_causal)
+        ctx.scoped_out(
+            [b, self.config.out_channels, out_t, out_h, out_w],
+            dtype,
+            |s, out| {
+                let lat_contig = latents.contiguous(s)?;
+                let mut h_t = dec.conv_in.forward(s, &lat_contig, use_causal)?;
+                h_t = run_resnet_chain_constant_scratch(s, &dec.mid_resnets, &h_t, use_causal)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                for up in &dec.up_blocks {
+                    h_t = up
+                        .forward(s, &h_t, use_causal)
                         .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                    for up in &dec.up_blocks {
-                        h_t = up
-                            .forward(s, &h_t, use_causal)
-                            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                    }
-                    h_t = per_channel_rms_norm_3d(s, &h_t, self.config.rms_norm_eps, true)
+                }
+                h_t = per_channel_rms_norm_3d(s, &h_t, self.config.rms_norm_eps, true)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                let patched = dec.conv_out.forward(s, &h_t, use_causal)?;
+                let pixels =
+                    unpatchify_3d(s, &patched, self.config.patch_size, self.config.patch_size_t)
                         .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                    let patched = dec.conv_out.forward(s, &h_t, use_causal)?;
-                    let pixels =
-                        unpatchify_3d(s, &patched, self.config.patch_size, self.config.patch_size_t)
-                            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                    copy_into(s, &pixels, out)
-                },
-            )
-        })?)
+                copy_into(s, &pixels, out)
+            },
+        )
     }
 
     /// Conservative peak VRAM estimate (bytes) for an untiled 3D causal decode of a single-batch
@@ -2563,7 +2579,8 @@ impl AutoencoderKLLTX2Video {
         let sample_w = lat_w * s_ratio;
         let dtype = latents.dtype();
 
-        Ok(self.decoder.with_pinned(ctx, |_| {
+        let use_causal = causal.unwrap_or(self.config.decoder_causal);
+        Ok(self.decoder.with_pinned(ctx, |dec| {
             ctx.scoped_out(
                 [b, self.config.out_channels, out_t, sample_h, sample_w],
                 dtype,
@@ -2614,11 +2631,16 @@ impl AutoencoderKLLTX2Video {
                             };
 
                             s.scope(|ts| {
-                                let z_tile =
-                                    latents.narrow(3, i, tile_lh)?.narrow(4, j, tile_lw)?;
-                                let mut tile = self
-                                    .decode_denormalized_untiled(ts, &z_tile, causal)
-                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                let z_tile = latents
+                                    .narrow(3, i, tile_lh)?
+                                    .narrow(4, j, tile_lw)?
+                                    .contiguous(ts)?;
+                                let mut tile = self.decode_denormalized_untiled_pinned(
+                                    ts,
+                                    dec,
+                                    &z_tile,
+                                    use_causal,
+                                )?;
 
                                 if !above_strips.is_empty() {
                                     tile = blend_v(ts, &above_strips[col], &tile, blend_rows)
@@ -2630,16 +2652,18 @@ impl AutoencoderKLLTX2Video {
                                 }
 
                                 if let Some(ref mut dst) = below_strip {
-                                    copy_into(ts, &tile.narrow(3, th - bh, bh)?, dst)?;
+                                    let src = tile.narrow(3, th - bh, bh)?.contiguous(ts)?;
+                                    copy_into(ts, &src, dst)?;
                                 }
                                 if let Some(ref mut dst) = next_left {
-                                    copy_into(ts, &tile.narrow(4, tw - bw, bw)?, dst)?;
+                                    let src = tile.narrow(4, tw - bw, bw)?.contiguous(ts)?;
+                                    copy_into(ts, &src, dst)?;
                                 }
-                                copy_into(
-                                    ts,
-                                    &tile.narrow(3, 0, crop_h)?.narrow(4, 0, crop_w)?,
-                                    &mut crop,
-                                )
+                                let crop_src = tile
+                                    .narrow(3, 0, crop_h)?
+                                    .narrow(4, 0, crop_w)?
+                                    .contiguous(ts)?;
+                                copy_into(ts, &crop_src, &mut crop)
                             })?;
 
                             if let Some(strip) = below_strip {

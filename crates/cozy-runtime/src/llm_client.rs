@@ -900,6 +900,60 @@ impl LlmHiddenStateQuery {
         }
     }
 
+    /// Build a multimodal `krea-2` Qwen3-VL-4B hidden-state request with inline reference/control
+    /// pictures (`<__media__>` markers, optionally prefixed with `Picture N: ` when `labels == true`
+    /// for ai-toolkit control adapters, or bare `<__media__>` when `labels == false` for Identity Edit).
+    ///
+    /// When `images` is empty, returns the exact same query as [`Self::krea2_qwen3_vl`].
+    pub fn krea2_qwen3_vl_with_pictures(
+        prompt: impl Into<String>,
+        images: Vec<LlmRgbImage>,
+        labels: bool,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        if images.is_empty() {
+            return Self::krea2_qwen3_vl(prompt, expected_hidden_dim);
+        }
+        let mut heads = String::new();
+        for idx in 1..=images.len() {
+            if labels {
+                heads.push_str(&format!("Picture {idx}: <__media__>"));
+            } else {
+                heads.push_str("<__media__>");
+            }
+        }
+        let formatted = format!(
+            "{}{}{}{}",
+            krea_2::KREA2_PROMPT_PREFIX,
+            heads,
+            prompt.into(),
+            krea_2::KREA2_PROMPT_SUFFIX
+        );
+        Self {
+            prompt: formatted,
+            layers: krea_2::KREA2_TEXT_LAYER_OUT_INDICES.to_vec(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            // Multimodal VLM sequences include visual tokens before prompt text; do not truncate
+            // at text-only 546 tokens.
+            max_length: None,
+            drop_idx: krea_2::KREA2_PREFIX_TOKENS,
+            return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images,
+            expected_hidden_dim,
+        }
+    }
+
     /// Build a Kandinsky 6.0 Qwen2.5-VL-7B `FinalNorm` (`hidden_states[-1]`, `[S, 3584]`)
     /// hidden-state request using Kandinsky 6.0's exact prompt template
     /// (`kandinsky_6::format_kandinsky6_qwen_prompt`, cropping the first `129` system/header tokens,
@@ -1700,7 +1754,7 @@ impl CozyLlamaClient<LocalStream> {
 /// reconnect on demand to unload LLM weights when a peer needs VRAM.
 /// Maximum acceptable NVML VRAM left in a shared `cozy-llama` process after `Map(Level::Ram)`
 /// soft unload before falling back to process termination to release `ggml-cuda`/`varena` pools.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 pub(crate) const SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES: u64 = 1536 * 1024 * 1024;
 
 /// Consumer-GPU VRAM ceiling (`<= 40 GiB`, covering RTX 4090 24 GiB and RTX 5090 32 GiB) below
@@ -1710,9 +1764,34 @@ pub(crate) const CONSUMER_GPU_VRAM_CEILING_BYTES: u64 = 40 * 1024 * 1024 * 1024;
 
 /// Text-encoder VRAM threshold above which a consumer GPU (`<= 40 GiB`) proactively reclaims
 /// `cozy-llama` right after prompt encoding so the DiT has full VRAM headroom while keeping
-/// compact <=4B text encoders (`~4.4–6.0 GiB`) resident across warm repeats.
+/// compact <=8B text encoders (`~4.4–10 GiB`, including `qwen-image-2.1` 8B) resident across
+/// warm repeats on 32 GiB consumer GPUs, while 12B–32B TEs and FP16/BF16 VLMs (`Qwen2.5-VL-7B`,
+/// `Mistral-24B`) still auto-reclaim.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-pub(crate) const CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES: u64 = 7500 * 1024 * 1024;
+pub(crate) const CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES: u64 = 12288 * 1024 * 1024;
+
+/// Minimum GPU-wide free-VRAM increase required to trust `unload_to_ram()` inside containers where
+/// NVML per-PID queries return `None` (nested Docker PID namespaces on RunPod/Vast).
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) const DOCKER_SOFT_UNLOAD_MIN_FREED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Returns `true` when `unload_to_ram()` is verified to have returned VRAM to CUDA (either per-PID
+/// NVML confirms residual `<= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES`, or — inside container PID
+/// namespaces where per-PID NVML returns `None` — GPU-wide free memory jumped by at least 512 MiB).
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn soft_unload_verified_freed(
+    after_nvml: Option<u64>,
+    free_before: Option<u64>,
+    free_after: Option<u64>,
+) -> bool {
+    match after_nvml {
+        Some(after) => after <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
+        None => match (free_before, free_after) {
+            (Some(b), Some(a)) => a.saturating_sub(b) >= DOCKER_SOFT_UNLOAD_MIN_FREED_BYTES,
+            _ => false,
+        },
+    }
+}
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 #[cfg(target_os = "linux")]
@@ -1866,7 +1945,16 @@ impl SharedLlmClientCache {
         if pid == 0 {
             return 0;
         }
-        let before_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
+        let before_nvml = varena::nvml_process_used_bytes(device, pid);
+        let free_before = varena::device_free_bytes(device);
+        let total_vram = self.vram_budget_bytes.load(Ordering::Acquire);
+        let before_bytes = match before_nvml {
+            Some(bytes) => bytes,
+            None => match free_before {
+                Some(free) if total_vram > 0 => total_vram.saturating_sub(free),
+                _ => 0,
+            },
+        };
         if !force && before_bytes <= threshold_bytes {
             return 0;
         }
@@ -1892,8 +1980,12 @@ impl SharedLlmClientCache {
             let pid = client.daemon_pid().unwrap_or(pid);
             let is_shared = client.is_shared_daemon();
             let soft_ok = client.unload_to_ram().is_ok();
-            let after_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
-            if soft_ok && is_shared && after_bytes <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES {
+            let after_nvml = varena::nvml_process_used_bytes(device, pid);
+            let free_after = varena::device_free_bytes(device);
+            if soft_ok
+                && is_shared
+                && soft_unload_verified_freed(after_nvml, free_before, free_after)
+            {
                 let mut restore = self.slot.lock().unwrap_or_else(|e| e.into_inner());
                 if self.in_flight.load(Ordering::Acquire) == 0 && restore.is_none() {
                     self.child_pid.store(pid, Ordering::Release);
@@ -1902,7 +1994,13 @@ impl SharedLlmClientCache {
                     drop(restore);
                     drop(client);
                 }
-                return before_bytes.saturating_sub(after_bytes);
+                return match (before_nvml, after_nvml) {
+                    (Some(b), Some(a)) => b.saturating_sub(a),
+                    _ => match (free_before, free_after) {
+                        (Some(fb), Some(fa)) => fa.saturating_sub(fb),
+                        _ => 0,
+                    },
+                };
             }
             drop(client);
             if is_shared && self.in_flight.load(Ordering::Acquire) == 0 {
@@ -1912,8 +2010,15 @@ impl SharedLlmClientCache {
                     *sg = None;
                 }
             }
-            let final_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
-            return before_bytes.saturating_sub(final_bytes);
+            let final_nvml = varena::nvml_process_used_bytes(device, pid);
+            let free_final = varena::device_free_bytes(device);
+            return match (before_nvml, final_nvml) {
+                (Some(b), Some(f)) => b.saturating_sub(f),
+                _ => match (free_before, free_final) {
+                    (Some(fb), Some(ff)) => ff.saturating_sub(fb),
+                    _ => before_bytes,
+                },
+            };
         }
 
         // Detached shared daemon path.
@@ -1923,18 +2028,23 @@ impl SharedLlmClientCache {
         if self.in_flight.load(Ordering::Acquire) > 0 {
             return 0;
         }
-        let before_shared_bytes = if shared_pid == pid {
-            before_bytes
+        let before_shared_nvml = if shared_pid == pid {
+            before_nvml
         } else {
-            varena::nvml_process_used_bytes(device, shared_pid).unwrap_or(0)
+            varena::nvml_process_used_bytes(device, shared_pid)
+        };
+        let before_shared_bytes = match before_shared_nvml {
+            Some(bytes) => bytes,
+            None => before_bytes,
         };
         if !force && before_shared_bytes <= threshold_bytes {
             return 0;
         }
         let dev_spec = format!("cuda:{device}");
-        let _ = Self::unload_detached_shared_daemon(&self.shared_daemon, &dev_spec);
-        let after_bytes = varena::nvml_process_used_bytes(device, shared_pid).unwrap_or(0);
-        if after_bytes > SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
+        let soft_ok = Self::unload_detached_shared_daemon(&self.shared_daemon, &dev_spec);
+        let after_nvml = varena::nvml_process_used_bytes(device, shared_pid);
+        let free_after = varena::device_free_bytes(device);
+        if (!soft_ok || !soft_unload_verified_freed(after_nvml, free_before, free_after))
             && self.in_flight.load(Ordering::Acquire) == 0
         {
             terminate_shared_daemon_pid(shared_pid, Some(ep.as_path()));
@@ -1943,8 +2053,15 @@ impl SharedLlmClientCache {
                 *sg = None;
             }
         }
-        let final_bytes = varena::nvml_process_used_bytes(device, shared_pid).unwrap_or(0);
-        before_shared_bytes.saturating_sub(final_bytes)
+        let final_nvml = varena::nvml_process_used_bytes(device, shared_pid);
+        let free_final = varena::device_free_bytes(device);
+        match (before_shared_nvml, final_nvml) {
+            (Some(b), Some(f)) => b.saturating_sub(f),
+            _ => match (free_before, free_final) {
+                (Some(fb), Some(ff)) => ff.saturating_sub(fb),
+                _ => before_shared_bytes,
+            },
+        }
     }
 
     pub(crate) fn record_shared_daemon(
@@ -3452,12 +3569,40 @@ pub fn resolve_krea2_hidden_states_cached(
     prompt: &str,
     expected_hidden_dim: usize,
 ) -> Result<ExtractedHiddenStates> {
+    resolve_krea2_hidden_states_with_pictures_cached(
+        config,
+        client_cache,
+        precomputed_override,
+        prompt,
+        Vec::new(),
+        false,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve multimodal `krea-2` Qwen3-VL-4B 12-layer tapped hidden states with optional grounded
+/// reference/control RGB images via `cozy-llama` or precomputed `.safetensors` override.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_krea2_hidden_states_with_pictures_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    images: Vec<LlmRgbImage>,
+    labels: bool,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
     let eff = config.with_env_defaults();
     if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
         return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
     }
     if eff.endpoint.is_some() || eff.auto_spawn {
-        let query = LlmHiddenStateQuery::krea2_qwen3_vl(prompt, Some(expected_hidden_dim));
+        let query = LlmHiddenStateQuery::krea2_qwen3_vl_with_pictures(
+            prompt,
+            images,
+            labels,
+            Some(expected_hidden_dim),
+        );
         return match client_cache {
             Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
             None => {
@@ -4673,18 +4818,11 @@ fn shared_daemon_socket_path_with_env(
             return candidate;
         }
     }
-    if let Some(root) = config.companion_root.as_deref() {
-        let candidate = root.join("run").join(&file_name);
-        if fits_unix_limit(&candidate) {
-            return candidate;
-        }
-    }
-    if let Some(spool) = config.spool_root.as_deref() {
-        let candidate = spool.join(&file_name);
-        if fits_unix_limit(&candidate) {
-            return candidate;
-        }
-    }
+    // Never place the shared per-GPU socket under per-package `companion_root` or per-run
+    // `spool_root`: each model package runs in its own `cozy-runtime` process with a distinct
+    // `--root`, so using `companion_root`/`spool_root` causes every package (`_/flux-2`,
+    // `_/fibo-2`, `_/qwen-image-2`, `_/minimax-h3-image`, etc.) to spawn its own isolated
+    // 10–30 GiB `cozy-llama` daemon on the same GPU and OOM even 94 GiB H100 NVLs!
     let user_tag = user_env
         .unwrap_or("cozy")
         .chars()
@@ -6417,6 +6555,49 @@ pub(crate) mod tests {
         assert!(k2.prompt.ends_with(krea_2::KREA2_PROMPT_SUFFIX));
         assert!(k2.prompt.contains("alpine lake"));
 
+        let k2_empty_pics =
+            LlmHiddenStateQuery::krea2_qwen3_vl_with_pictures("alpine lake", vec![], false, Some(30_720));
+        assert_eq!(k2_empty_pics.prompt, k2.prompt);
+        assert_eq!(k2_empty_pics.max_length, Some(546));
+
+        let k2_edit_pics = LlmHiddenStateQuery::krea2_qwen3_vl_with_pictures(
+            "change sky to sunset",
+            vec![
+                LlmRgbImage::new(8, 8, vec![128; 8 * 8 * 3]).unwrap(),
+                LlmRgbImage::new(8, 8, vec![64; 8 * 8 * 3]).unwrap(),
+            ],
+            false,
+            Some(30_720),
+        );
+        assert_eq!(k2_edit_pics.images.len(), 2);
+        assert_eq!(k2_edit_pics.drop_idx, 34);
+        assert_eq!(k2_edit_pics.max_length, None);
+        assert_eq!(
+            k2_edit_pics.prompt,
+            format!(
+                "{}<__media__><__media__>change sky to sunset{}",
+                krea_2::KREA2_PROMPT_PREFIX,
+                krea_2::KREA2_PROMPT_SUFFIX
+            )
+        );
+
+        let k2_ctrl_pics = LlmHiddenStateQuery::krea2_qwen3_vl_with_pictures(
+            "marble statue",
+            vec![LlmRgbImage::new(8, 8, vec![32; 8 * 8 * 3]).unwrap()],
+            true,
+            Some(30_720),
+        );
+        assert_eq!(k2_ctrl_pics.images.len(), 1);
+        assert_eq!(k2_ctrl_pics.max_length, None);
+        assert_eq!(
+            k2_ctrl_pics.prompt,
+            format!(
+                "{}Picture 1: <__media__>marble statue{}",
+                krea_2::KREA2_PROMPT_PREFIX,
+                krea_2::KREA2_PROMPT_SUFFIX
+            )
+        );
+
         // 4. moss-image Qwen3.5-9B: FinalNorm (layers=[]), chat template, max_length=4096.
         let moss = LlmHiddenStateQuery::moss_image_qwen35("ceramic vase", Some(4096));
         assert!(moss.layers.is_empty());
@@ -6841,6 +7022,78 @@ pub(crate) mod tests {
             PathBuf::from("/run/user/1000/cozy-llama-alice/cozy-llama-gpu0.ipc")
         );
         assert!(xdg_path.to_string_lossy().contains("alice"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_daemon_socket_path_shares_across_distinct_package_roots_and_spools() {
+        let pkg_a = LlmClientConfig {
+            devices: "cuda:0".into(),
+            shared_daemon_dir: None,
+            companion_root: Some(PathBuf::from("/var/lib/cozy/env/hub-flux-2")),
+            spool_root: Some(PathBuf::from("/var/lib/cozy/runs/run-1")),
+            ..LlmClientConfig::default()
+        };
+        let pkg_b = LlmClientConfig {
+            devices: "cuda:0".into(),
+            shared_daemon_dir: None,
+            companion_root: Some(PathBuf::from("/var/lib/cozy/env/hub-fibo-2")),
+            spool_root: Some(PathBuf::from("/var/lib/cozy/runs/run-2")),
+            ..LlmClientConfig::default()
+        };
+        let path_a = shared_daemon_socket_path_with_env(
+            &pkg_a,
+            Some("1"),
+            Path::new("/tmp"),
+            None,
+            Some("root"),
+        );
+        let path_b = shared_daemon_socket_path_with_env(
+            &pkg_b,
+            Some("1"),
+            Path::new("/tmp"),
+            None,
+            Some("root"),
+        );
+        assert_eq!(path_a, path_b, "sibling packages on the same GPU must share one cozy-llama socket");
+        assert_eq!(path_a, PathBuf::from("/tmp/cozy-llama-root/cozy-llama-gpu1.ipc"));
+    }
+
+    #[test]
+    fn soft_unload_verified_freed_handles_docker_pid_namespace_nvml_none() {
+        // Native NVML PID match: honors residual limit directly.
+        assert!(soft_unload_verified_freed(Some(300 << 20), None, None));
+        assert!(!soft_unload_verified_freed(Some(4 << 30), None, None));
+        // Docker nested PID namespace (`after_nvml == None`): must NOT trust soft unload when
+        // GPU-wide free VRAM barely moved (e.g. +66 MiB while varena held 16 GiB).
+        assert!(!soft_unload_verified_freed(
+            None,
+            Some(10 << 30),
+            Some((10 << 30) + (66 << 20))
+        ));
+        // Docker nested PID namespace: trusts soft unload when GPU-wide free VRAM jumped >= 512 MiB.
+        assert!(soft_unload_verified_freed(
+            None,
+            Some(10 << 30),
+            Some(25 << 30)
+        ));
+        // Missing telemetry on both channels: fails safe (false -> escalate to terminate).
+        assert!(!soft_unload_verified_freed(None, None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_daemon_socket_path_falls_back_to_xdg_and_user_scoped_tmp_when_tmpdir_too_long_part2() {
+        let long_tmp = PathBuf::from(
+            "/var/lib/cozy/engine/gpu/jit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/tmp",
+        );
+        let cfg = LlmClientConfig {
+            devices: "cuda:0".into(),
+            shared_daemon_dir: None,
+            companion_root: None,
+            spool_root: Some(long_tmp.clone()),
+            ..LlmClientConfig::default()
+        };
 
         // 2. Fall back to user-scoped `/tmp/cozy-llama-{user_tag}` when XDG_RUNTIME_DIR is unset
         //    and TMPDIR exceeds MAX_UNIX_SOCKET_PATH_BYTES (never userless `/tmp/{file}`).

@@ -64,7 +64,8 @@ use crate::llm_client::CozyLlamaClient;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use crate::llm_client::{
     CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES, CONSUMER_GPU_VRAM_CEILING_BYTES,
-    SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, terminate_shared_daemon_pid,
+    SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, shared_daemon_socket_path, soft_unload_verified_freed,
+    terminate_shared_daemon_pid,
 };
 use crate::ltx25_app::{
     Ltx25Request, run_ltx25_synthetic_pipeline, write_ltx25_spool_outputs,
@@ -585,26 +586,87 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         drop(guard);
 
         let Some(mut client) = taken else {
-            // No open local socket (e.g. closed by `Map(Level::Ram)`), but a detached shared
-            // daemon may still hold 8–24 GiB on this GPU: reconnect on demand and unload it so
-            // non-LLM peers (SDXL, BiRefNet, RelayVSR, etc.) never OOM.
-            let target = self
+            // No open local socket (e.g. closed by `Map(Level::Ram)` or this is a non-LLM / sibling
+            // package process on the same GPU), so probe either our recorded detached shared daemon
+            // OR the deterministic machine-wide per-GPU shared socket.
+            let recorded = self
                 .shared_daemon
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let Some((endpoint, pid)) = target else {
-                return 0;
-            };
-            let before_nvml = varena::nvml_process_used_bytes(self.device, pid);
             let dev_spec = format!("cuda:{}", self.device);
+            let free_before = varena::device_free_bytes(self.device);
+
+            let Some((endpoint, pid)) = recorded else {
+                // Cross-process shared daemon fallback: a sibling package (`_/flux-2`,
+                // `_/qwen-image-2`, etc.) may have left an idle 10–30 GiB `cozy-llama` on this GPU.
+                let probe_cfg = LlmClientConfig {
+                    devices: dev_spec.clone(),
+                    shared_daemon: true,
+                    ..LlmClientConfig::from_env()
+                };
+                let ep = shared_daemon_socket_path(&probe_cfg);
+                if !ep.exists() {
+                    return 0;
+                }
+                let Ok(Some(mut probed)) =
+                    CozyLlamaClient::try_connect_existing_shared_llama(&probe_cfg)
+                else {
+                    return 0;
+                };
+                let pid = probed.daemon_pid().unwrap_or(0);
+                let before_nvml = if pid != 0 {
+                    varena::nvml_process_used_bytes(self.device, pid)
+                } else {
+                    None
+                };
+                let unload_ok = probed.unload_to_ram().is_ok();
+                let mut after_nvml = if pid != 0 {
+                    varena::nvml_process_used_bytes(self.device, pid)
+                } else {
+                    None
+                };
+                let free_after = varena::device_free_bytes(self.device);
+                drop(probed);
+                let mut terminated = false;
+                if (!unload_ok || !soft_unload_verified_freed(after_nvml, free_before, free_after))
+                    && pid != 0
+                    && self.in_flight.load(Ordering::Acquire) == 0
+                {
+                    terminated = terminate_shared_daemon_pid(pid, Some(&ep));
+                    after_nvml = varena::nvml_process_used_bytes(self.device, pid);
+                }
+                let free_final = varena::device_free_bytes(self.device);
+                let freed = match (before_nvml, after_nvml) {
+                    (Some(b), Some(a)) => b.saturating_sub(a),
+                    _ => match (free_before, free_final) {
+                        (Some(fb), Some(ff)) => ff.saturating_sub(fb),
+                        _ if unload_ok || terminated => FALLBACK_LLM_SIDECAR_VRAM_BYTES,
+                        _ => 0,
+                    },
+                };
+                tracing::info!(
+                    device = self.device,
+                    pid,
+                    endpoint = %ep.display(),
+                    unload_ok,
+                    terminated,
+                    freed_mib = freed / (1024 * 1024),
+                    wanted_mib = wanted_bytes / (1024 * 1024),
+                    "reclaimed cross-process shared cozy-llama VRAM on varena reclaim"
+                );
+                return freed;
+            };
+
+            let before_nvml = varena::nvml_process_used_bytes(self.device, pid);
             let unload_ok = SharedLlmClientCache::unload_detached_shared_daemon(
                 &self.shared_daemon,
                 &dev_spec,
             );
             let mut after_nvml = varena::nvml_process_used_bytes(self.device, pid);
+            let free_after = varena::device_free_bytes(self.device);
             let mut terminated = false;
-            if after_nvml.unwrap_or(0) > SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
+            if (!unload_ok || !soft_unload_verified_freed(after_nvml, free_before, free_after))
                 && self.in_flight.load(Ordering::Acquire) == 0
             {
                 terminated = terminate_shared_daemon_pid(pid, Some(&endpoint));
@@ -617,13 +679,17 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 }
                 after_nvml = varena::nvml_process_used_bytes(self.device, pid);
             }
+            let free_final = varena::device_free_bytes(self.device);
             let after_bytes = after_nvml.unwrap_or(0);
-            let freed = match before_nvml {
-                Some(before_bytes) => before_bytes.saturating_sub(after_bytes),
-                None if unload_ok || terminated => {
-                    FALLBACK_LLM_SIDECAR_VRAM_BYTES.saturating_sub(after_bytes)
-                }
-                None => 0,
+            let freed = match (before_nvml, after_nvml) {
+                (Some(before_bytes), Some(a)) => before_bytes.saturating_sub(a),
+                _ => match (free_before, free_final) {
+                    (Some(fb), Some(ff)) => ff.saturating_sub(fb),
+                    _ if unload_ok || terminated => {
+                        FALLBACK_LLM_SIDECAR_VRAM_BYTES.saturating_sub(after_bytes)
+                    }
+                    _ => 0,
+                },
             };
             tracing::info!(
                 device = self.device,
@@ -647,6 +713,7 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         } else {
             None
         };
+        let free_before = varena::device_free_bytes(self.device);
         let before_bytes = if pid != 0 {
             before_nvml.unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES)
         } else {
@@ -656,17 +723,27 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         // First attempt a fast synchronous in-process unload (`Map(Level::Ram)` on `"*"`)
         // outside the lock: frees 8–24 GiB of LLM weights while keeping the shared `cozy-llama`
         // daemon + CUDA context warm (~0.3 GiB) so the next text encode avoids a 2–4s cold spawn.
-        // If `ggml-cuda`/`varena` still holds >1.5 GiB after soft unload, fall through and
-        // terminate the bloated shared daemon so VRAM is guaranteed returned to the CUDA driver.
+        // If `ggml-cuda`/`varena` still holds >1.5 GiB after soft unload (or inside Docker
+        // containers where per-PID NVML returns `None`, GPU-wide free memory did not jump by at
+        // least 512 MiB), fall through and terminate the bloated shared daemon so VRAM is
+        // guaranteed returned to the CUDA driver.
         let soft_unload_ok = client.unload_to_ram().is_ok();
         if soft_unload_ok && is_shared {
-            let after_bytes = if pid != 0 {
-                varena::nvml_process_used_bytes(self.device, pid).unwrap_or(0)
+            let after_nvml = if pid != 0 {
+                varena::nvml_process_used_bytes(self.device, pid)
             } else {
-                0
+                None
             };
-            if after_bytes <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES {
-                let freed = before_bytes.saturating_sub(after_bytes);
+            let free_after = varena::device_free_bytes(self.device);
+            if soft_unload_verified_freed(after_nvml, free_before, free_after) {
+                let after_bytes = after_nvml.unwrap_or(0);
+                let freed = match (before_nvml, after_nvml) {
+                    (Some(b), Some(a)) => b.saturating_sub(a),
+                    _ => match (free_before, free_after) {
+                        (Some(fb), Some(fa)) => fa.saturating_sub(fb),
+                        _ => before_bytes.saturating_sub(after_bytes),
+                    },
+                };
                 tracing::info!(
                     device = self.device,
                     pid,
@@ -702,17 +779,22 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 *sg = None;
             }
         }
-        let after_bytes = if pid != 0 {
-            varena::nvml_process_used_bytes(self.device, pid).unwrap_or(0)
+        let after_nvml = if pid != 0 {
+            varena::nvml_process_used_bytes(self.device, pid)
         } else {
-            0
+            None
         };
-        let freed = match before_nvml {
-            Some(before) => before.saturating_sub(after_bytes),
-            None if pid != 0 && (soft_unload_ok || terminated) => {
-                FALLBACK_LLM_SIDECAR_VRAM_BYTES.saturating_sub(after_bytes)
-            }
-            None => 0,
+        let free_final = varena::device_free_bytes(self.device);
+        let after_bytes = after_nvml.unwrap_or(0);
+        let freed = match (before_nvml, after_nvml) {
+            (Some(before), Some(after)) => before.saturating_sub(after),
+            _ => match (free_before, free_final) {
+                (Some(fb), Some(ff)) => ff.saturating_sub(fb),
+                _ if pid != 0 && (soft_unload_ok || terminated) => {
+                    FALLBACK_LLM_SIDECAR_VRAM_BYTES.saturating_sub(after_bytes)
+                }
+                _ => 0,
+            },
         };
         tracing::info!(
             device = self.device,
@@ -1948,7 +2030,8 @@ impl ExecutorSession {
             let has_vae_comp = ck.header().component("vae").is_some()
                 || ck.header().component("video_vae").is_some()
                 || ck.header().component("vae_decoder").is_some()
-                || ck.header().component("vae_encoder").is_some();
+                || ck.header().component("vae_encoder").is_some()
+                || (is_explicit_vae_slot && ck.header().component("model").is_some());
             if has_vae_comp {
                 if is_explicit_vae_slot {
                     vae_checkpoint = Some(Arc::clone(&ck));
@@ -2041,7 +2124,12 @@ impl ExecutorSession {
                     .header()
                     .components()
                     .iter()
-                    .any(ltx_2_5::looks_like_ltx25_latent_upsampler_component);
+                    .any(ltx_2_5::looks_like_ltx25_latent_upsampler_component)
+                || ck
+                    .header()
+                    .components()
+                    .iter()
+                    .any(steppe_h3_video::looks_like_steppe_h3_video_component);
             if has_latent_upsampler_comp {
                 if is_explicit_latent_upsampler_slot {
                     latent_upsampler_checkpoint = Some(Arc::clone(&ck));
@@ -3392,7 +3480,11 @@ impl ExecutorSession {
         }
 
         let flux2_extras = if family == ModelFamily::Flux2 {
-            match Flux2RequestExtras::from_payload(&prep.payload.0, &BTreeMap::new()) {
+            match Flux2RequestExtras::from_payload_with_entrypoint(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             }
@@ -3400,7 +3492,11 @@ impl ExecutorSession {
             Flux2RequestExtras::default()
         };
         let sdxl_extras = if family == ModelFamily::Sdxl {
-            match SdxlRequestExtras::from_payload(&prep.payload.0, &BTreeMap::new()) {
+            match SdxlRequestExtras::from_payload_with_entrypoint(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             }
@@ -5729,6 +5825,16 @@ impl ExecutorSession {
             });
         }
 
+        if family == ModelFamily::MossImage && moss_image_extras.is_edit() {
+            if !moss_image_extras.explicit_steps {
+                params.steps = crate::moss_image_app::MossImageRequestExtras::default_edit_steps();
+            }
+            if !moss_image_extras.explicit_guidance {
+                params.guidance_scale =
+                    crate::moss_image_app::MossImageRequestExtras::default_edit_guidance();
+            }
+        }
+
         let exec_result = if cpu_smoke_mode {
             run_cpu_smoke_pipeline(
                 &invoke.request_id,
@@ -6719,25 +6825,30 @@ fn run_hy_nomas_gpu_dispatch<W: Write + Send>(
         target_arch_explicit,
         sidecar_override,
     )?;
+    let has_pixelumm = |ck: &Checkpoint| {
+        ck.header().component("decoder").is_some()
+            || ck.header().components().iter().any(|c| {
+                c.tensors
+                    .iter()
+                    .any(|t| t.key == "decoder.cond_proj.weight")
+            })
+    };
     let decoder_ckpt = loaded
         .slots
-        .values()
-        .find(|slot| slot.checkpoint.header().component("decoder").is_some())
+        .iter()
+        .filter(|(k, _)| !is_slot_unbound(invoke, k))
+        .map(|(_, slot)| slot)
+        .find(|slot| has_pixelumm(&slot.checkpoint))
         .map(|slot| Arc::clone(&slot.checkpoint))
         .or_else(|| {
             loaded
                 .vae_checkpoint
                 .as_ref()
-                .filter(|c| c.header().component("decoder").is_some())
+                .filter(|c| has_pixelumm(c))
                 .cloned()
         })
         .or_else(|| {
-            loaded
-                .primary_checkpoint
-                .header()
-                .component("decoder")
-                .is_some()
-                .then(|| Arc::clone(&loaded.primary_checkpoint))
+            has_pixelumm(&loaded.primary_checkpoint).then(|| Arc::clone(&loaded.primary_checkpoint))
         });
     crate::hy_nomas_app::run_hy_nomas_real_gpu_pipeline(
         &invoke.request_id,
@@ -7242,8 +7353,10 @@ fn run_gpu_pipeline<W: Write + Send>(
         }
         ModelFamily::Sdxl => {
             let mut all_checkpoints = vec![Arc::clone(&loaded.primary_checkpoint)];
-            for slot in loaded.slots.values() {
-                all_checkpoints.push(Arc::clone(&slot.checkpoint));
+            for (slot_name, slot) in &loaded.slots {
+                if !is_slot_unbound(invoke, slot_name) {
+                    all_checkpoints.push(Arc::clone(&slot.checkpoint));
+                }
             }
             let (images, cancelled, peak_vram_bytes) = crate::sdxl_app::run_sdxl_real_gpu_pipeline(
                 &invoke.request_id,
@@ -7420,11 +7533,21 @@ fn run_gpu_pipeline<W: Write + Send>(
         ModelFamily::Krea2 => {
             let (active_dit, active_vae) =
                 select_active_dit_and_vae(loaded, invoke, params.turbo);
+            let adapter_slots = crate::krea2_app::extract_krea2_adapter_slots(
+                &active_dit,
+                loaded
+                    .slots
+                    .iter()
+                    .filter(|(k, _)| !is_slot_unbound(invoke, k))
+                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+                krea2_extras,
+            );
             let (images, cancelled, peak_vram_bytes) =
                 crate::krea2_app::run_krea2_real_gpu_pipeline(
                     &invoke.request_id,
                     active_dit,
                     active_vae,
+                    &adapter_slots,
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
@@ -7446,11 +7569,21 @@ fn run_gpu_pipeline<W: Write + Send>(
             })
         }
         ModelFamily::MossImage => {
+            let lora_slots = crate::moss_image_app::extract_moss_image_lora_slots(
+                &loaded.primary_checkpoint,
+                moss_image_extras.is_edit(),
+                loaded
+                    .slots
+                    .iter()
+                    .filter(|(k, _)| !is_slot_unbound(invoke, k))
+                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+            );
             let (images, cancelled, peak_vram_bytes) =
                 crate::moss_image_app::run_moss_image_real_gpu_pipeline(
                     &invoke.request_id,
                     Arc::clone(&loaded.primary_checkpoint),
                     loaded.vae_checkpoint.clone(),
+                    &lora_slots,
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,

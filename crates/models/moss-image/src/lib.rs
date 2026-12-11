@@ -17,6 +17,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod config;
+pub mod lora;
 pub mod model;
 
 #[cfg(test)]
@@ -28,12 +29,15 @@ pub use config::{
     ManifestBijectionReport, MossImageConfig, MossImageModel, looks_like_moss_image_component,
     moss_tensor_lane,
 };
+pub use lora::{
+    load_moss_composed_view_loras, load_moss_lora_from_checkpoint, load_moss_loras_from_checkpoint,
+};
 pub use model::{
     MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossImagePipeline,
     MossPinnedModules, MossRefKvCache, MossStepState, MossVae, TextBlock, TextProjection,
     build_moss_rope_table, moss_cfg_geometry_hash, moss_image_positions, moss_joint_positions,
     moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
-    moss_timestep_sinusoidal_bf16, moss_vae_config,
+    moss_timestep_sinusoidal_bf16, moss_vae_config, prepare_moss_reference_rgb,
 };
 pub use strassen::scheduler::{
     MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS, MOSS_DEFAULT_TRAINING_SHIFT,
@@ -50,13 +54,21 @@ pub const MOSS_DEFAULT_EPS: f32 = 1e-6;
 pub const MOSS_DEFAULT_ROPE_BASE: f64 = 10_000.0;
 /// Upstream default guidance: negative CFG branch skips zero-based DiT block 22.
 pub const MOSS_DEFAULT_UNCOND_SKIP: [usize; 1] = [22];
-/// Default inference step count (`50`, valid range `1..=200`).
+/// Default inference step count for text-to-image (`50`, valid range `1..=200`).
 pub const MOSS_DEFAULT_STEPS: usize = 50;
+/// Default inference step count for MOSS-Image-Edit (`30`).
+pub const MOSS_EDIT_DEFAULT_STEPS: usize = 30;
 pub const MOSS_MAX_STEPS: usize = 200;
-/// Default CFG guidance scale (`3.0`).
+/// Default CFG guidance scale for text-to-image (`3.0`).
 pub const MOSS_DEFAULT_GUIDANCE: f32 = 3.0;
-/// Maximum number of reference conditioning images packed into `MossRefKvCache`.
-pub const MOSS_MAX_REFERENCES: usize = 10;
+/// Default CFG guidance scale for MOSS-Image-Edit (`4.0`).
+pub const MOSS_EDIT_DEFAULT_GUIDANCE: f32 = 4.0;
+/// Default target area in binary megapixels (`1024²`) when MOSS-Image-Edit dimensions are omitted.
+pub const MOSS_EDIT_DEFAULT_MEGAPIXELS: f64 = 1.0;
+/// Maximum longest-edge dimension (pixels) for MOSS-Image-Edit reference preprocessing.
+pub const MOSS_REFERENCE_EDGE: u32 = 512;
+/// Maximum number of reference conditioning images packed into `MossRefKvCache` (MOSS-Image-Edit).
+pub const MOSS_MAX_REFERENCES: usize = 4;
 /// Upstream text encoder identifier and final output norm weight key (`result_norm`).
 pub const MOSS_TEXT_ENCODER_MODEL: &str = "Qwen3.5-9B";
 pub const MOSS_TEXT_ENCODER_NORM_KEY: &str = "language_model.norm.weight";
@@ -139,4 +151,65 @@ pub fn compile_layout_prompt(
         "bbox_format": "yxyx",
     });
     Ok(serde_json::to_string(&layout)?)
+}
+
+/// Rewrite `<key>` mention tags in a MOSS-Image edit prompt, matching Python `said()`:
+/// - When `keys.is_empty()`: returns `prompt` unchanged.
+/// - When `keys.len() == 1`: replaces `<key>` with `key.replace('.', " ")`.
+/// - When `keys.len() >= 2`: replaces `<key>` with `format!("image {}", idx + 1)` (1-based).
+pub fn rewrite_moss_prompt_mentions(prompt: &str, keys: &[String]) -> String {
+    if keys.is_empty() {
+        return prompt.to_owned();
+    }
+    let mut out = prompt.to_owned();
+    if keys.len() == 1 {
+        let key = &keys[0];
+        if !key.is_empty() {
+            let tag = format!("<{key}>");
+            let replacement = key.replace('.', " ");
+            out = out.replace(&tag, &replacement);
+        }
+    } else {
+        for (idx, key) in keys.iter().enumerate() {
+            if !key.is_empty() {
+                let tag = format!("<{key}>");
+                let replacement = format!("image {}", idx + 1);
+                out = out.replace(&tag, &replacement);
+            }
+        }
+    }
+    out
+}
+
+/// Fit the first reference image's aspect ratio `(ref0_w, ref0_h)` to `megapixels` (default `1.0`,
+/// binary megapixel = `1024²`) snapped onto MOSS-Image's `16`-pixel patch grid (`64..=4096`).
+pub fn resolve_moss_edit_dimensions(
+    ref0_w: u32,
+    ref0_h: u32,
+    megapixels: Option<f64>,
+) -> strassen::Result<(u32, u32)> {
+    const MIN_SIDE: u32 = 64;
+    const MAX_SIDE: u32 = 4096;
+    if ref0_w == 0 || ref0_h == 0 {
+        return Err(strassen::Error::Config(format!(
+            "MOSS-Image edit reference dimensions must be non-zero, got {ref0_w}x{ref0_h}"
+        )));
+    }
+    let mp = megapixels.unwrap_or(MOSS_EDIT_DEFAULT_MEGAPIXELS);
+    if !mp.is_finite() || mp <= 0.0 {
+        return Err(strassen::Error::Config(format!(
+            "MOSS-Image edit megapixels must be finite and positive, got {mp}"
+        )));
+    }
+    let area = mp * f64::from(1u32 << 20);
+    let ratio = f64::from(ref0_w) / f64::from(ref0_h);
+    let grid = f64::from(MOSS_PATCH_PX);
+    let snap = |ideal: f64| -> u32 {
+        let clamped = ideal.clamp(f64::from(MIN_SIDE), f64::from(MAX_SIDE));
+        let snapped = ((clamped / grid).round() as u32) * MOSS_PATCH_PX;
+        snapped.clamp(MIN_SIDE, MAX_SIDE)
+    };
+    let out_w = snap((area * ratio).sqrt());
+    let out_h = snap((area / ratio).sqrt());
+    Ok((out_w, out_h))
 }

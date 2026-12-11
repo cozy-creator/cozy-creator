@@ -76,6 +76,7 @@ pub struct PH3ImageRequest {
     pub prompt: String,
     pub width: u32,
     pub height: u32,
+    pub explicit_dimensions: bool,
     pub megapixels: f64,
     pub aspect_ratio: Option<String>,
     pub references: Vec<ImageInputSource>,
@@ -85,6 +86,69 @@ pub struct PH3ImageRequest {
     pub num_images: u32,
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
+}
+
+/// Rewrite `<key>` prompt mentions into 1-based `<Picture N>` tags in a single pass so Qwen3-VL
+/// `Ref2va` binds each reference picture cleanly without key collisions.
+pub fn rewrite_picture_mentions(prompt: &str, reference_keys: &[String]) -> String {
+    if reference_keys.is_empty() || !prompt.contains('<') {
+        return prompt.to_owned();
+    }
+    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
+    for (idx, key) in reference_keys.iter().enumerate() {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        replacements
+            .entry(trimmed)
+            .or_insert_with(|| format!("<Picture {}>", idx + 1));
+    }
+    if replacements.is_empty() {
+        return prompt.to_owned();
+    }
+
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let candidate = &after_open[..close];
+            if let Some(replacement) = replacements.get(candidate) {
+                out.push_str(replacement);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Resolve the effective output canvas `(width, height)` for `p-h3-image`:
+/// when `aspect_ratio` is `None` and explicit `width`/`height` were not specified, inherit
+/// Picture 1's aspect ratio snapped to `PH3_IMAGE_GRID` at `req.megapixels` (preventing
+/// stretched non-square `upscale` and default-aspect edits!).
+pub fn resolve_ph3_target_canvas(
+    req: &PH3ImageRequest,
+    first_ref_wh: Option<(u32, u32)>,
+    vae_grid: u32,
+) -> Result<(u32, u32)> {
+    if req.aspect_ratio.is_none()
+        && !req.explicit_dimensions
+        && vae_grid == PH3_IMAGE_GRID
+        && let Some((rw, rh)) = first_ref_wh
+        && rw > 0
+        && rh > 0
+    {
+        return PH3ImageConfig::canonical()
+            .snap_canvas(f64::from(rw), f64::from(rh), req.megapixels)
+            .map_err(|e| Error::Config(e.to_string()));
+    }
+    Ok((req.width, req.height))
 }
 
 impl PH3ImageRequest {
@@ -106,7 +170,7 @@ impl PH3ImageRequest {
             || obj.get("upscale").and_then(Value::as_bool).unwrap_or(false);
 
         let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
-        let prompt = if upscale && extracted_prompt.text.trim().is_empty() {
+        let raw_prompt = if upscale && extracted_prompt.text.trim().is_empty() {
             PH3_IMAGE_UPSCALE_PROMPT.to_owned()
         } else {
             extracted_prompt.text
@@ -155,7 +219,7 @@ impl PH3ImageRequest {
             Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\"".into()),
         };
 
-        let (width, height) = match (
+        let (width, height, explicit_dimensions) = match (
             obj.get("width").filter(|v| !v.is_null()),
             obj.get("height").filter(|v| !v.is_null()),
         ) {
@@ -180,7 +244,7 @@ impl PH3ImageRequest {
                         "p-h3-image dimensions ({w}x{h}) must be multiples of {PH3_IMAGE_GRID}"
                     ));
                 }
-                (w, h)
+                (w, h, true)
             }
             (None, None) => {
                 let (aw, ah) = match aspect_ratio.as_deref() {
@@ -188,9 +252,10 @@ impl PH3ImageRequest {
                         .map_err(|e| e.to_string())?,
                     None => (1.0, 1.0),
                 };
-                canonical
+                let (w, h) = canonical
                     .snap_canvas(aw, ah, megapixels)
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                (w, h, false)
             }
             _ => {
                 return Err(
@@ -201,6 +266,7 @@ impl PH3ImageRequest {
         };
 
         let mut references = Vec::new();
+        let mut reference_keys = Vec::new();
         if let Some(arr_val) = obj
             .get("pictures")
             .or_else(|| obj.get("references"))
@@ -217,11 +283,21 @@ impl PH3ImageRequest {
                 ));
             }
             for (i, item) in arr.iter().enumerate() {
+                let key = item
+                    .as_object()
+                    .and_then(|m| {
+                        m.get("key")
+                            .or_else(|| m.get("name"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .to_owned();
                 references.push(ImageInputSource::from_json(
                     item,
                     inputs_map,
                     &format!("pictures[{i}]"),
                 )?);
+                reference_keys.push(key);
             }
         } else if let Some(single) = obj
             .get("image")
@@ -230,10 +306,19 @@ impl PH3ImageRequest {
         {
             references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
         } else if !extracted_prompt.image_references.is_empty() {
-            for (_, src) in extracted_prompt.image_references {
+            if extracted_prompt.image_references.len() > PH3_IMAGE_MAX_PICTURES {
+                return Err(format!(
+                    "p-h3-image accepts at most {PH3_IMAGE_MAX_PICTURES} reference pictures (got {})",
+                    extracted_prompt.image_references.len()
+                ));
+            }
+            for (key, src) in extracted_prompt.image_references {
+                reference_keys.push(key);
                 references.push(src);
             }
         }
+
+        let prompt = rewrite_picture_mentions(&raw_prompt, &reference_keys);
 
         if upscale && references.is_empty() {
             return Err("p-h3-image `upscale` requires an input picture (`image` or `pictures[0]`)".into());
@@ -275,6 +360,7 @@ impl PH3ImageRequest {
             prompt,
             width,
             height,
+            explicit_dimensions,
             megapixels,
             aspect_ratio,
             references,
@@ -503,9 +589,28 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         )));
     }
 
+    if req.upscale && req.references.is_empty() {
+        return Err(Error::Config(
+            "p-h3-image `upscale` requires Picture 1 in `references`".into(),
+        ));
+    }
+
+    // 1. Decode optional reference pictures FIRST so when `aspect_ratio` is `None` (and explicit
+    //    `width`/`height` were not set), we inherit Picture 1's aspect ratio before sizing!
     let ratio = vae_bridge.spatial_compression_ratio() as u32;
-    let target_lat_h = req.height / ratio;
-    let target_lat_w = req.width / ratio;
+    let vae_grid = ratio * 2;
+    let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
+    for src in &req.references {
+        ref_decoded.push(src.decode_rgb()?);
+    }
+
+    let (target_width, target_height) = resolve_ph3_target_canvas(
+        req,
+        ref_decoded.first().map(|&(w, h, _)| (w, h)),
+        vae_grid,
+    )?;
+    let target_lat_h = target_height / ratio;
+    let target_lat_w = target_width / ratio;
     if target_lat_h == 0
         || target_lat_w == 0
         || !target_lat_h.is_multiple_of(2)
@@ -516,36 +621,26 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         )));
     }
 
-    if req.upscale && req.references.is_empty() {
-        return Err(Error::Config(
-            "p-h3-image `upscale` requires Picture 1 in `references`".into(),
-        ));
-    }
-
-    // 1. Decode optional reference pictures and size for VAE / Vision encoders.
-    //    For `upscale`, Picture 1 is resized ONCE to `(req.width, req.height)` so it can be
-    //    VAE-encoded once into `conditions[0]` and reused as `start`.
-    let vae_grid = ratio * 2;
-    let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
-    let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
-    for (ref_idx, src) in req.references.iter().enumerate() {
-        let (w, h, rgb) = src.decode_rgb()?;
+    // Size reference pictures for the VAE encoder. For `upscale`, Picture 1 is resized ONCE to
+    // `(target_width, target_height)` so it can be VAE-encoded once into `conditions[0]` and
+    // reused directly as `start`.
+    let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(ref_decoded.len());
+    for (ref_idx, (w, h, rgb)) in ref_decoded.iter().enumerate() {
         let (vw, vh) = resolve_ph3_reference_vae_size(
             req.upscale,
             ref_idx,
-            w,
-            h,
-            req.width,
-            req.height,
+            *w,
+            *h,
+            target_width,
+            target_height,
             vae_grid,
         )?;
-        let vae_rgb = if vw == w && vh == h {
+        let vae_rgb = if vw == *w && vh == *h {
             rgb.clone()
         } else {
-            resize_rgb8(&rgb, w, h, vw, vh)
+            resize_rgb8(rgb, *w, *h, vw, vh)
         };
         ref_vae_resized.push((vw, vh, vae_rgb));
-        ref_decoded.push((w, h, rgb));
     }
 
     let engine = Arc::clone(pipeline.engine());
@@ -563,19 +658,21 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         req.hidden_states_path.as_deref(),
     )?;
 
-    // 3. Encode reference pictures via shared `H3VaeEncoder` (`ENCODE_SEED = 42`, FP16 round-trip).
-    //    For `upscale`, Picture 1 was already resized to `(req.width, req.height)` above, so it
-    //    is encoded ONCE into `ref_latents_owned[0]` (`conditions[0]`).
+    // 3. Encode reference pictures via shared `H3VaeEncoder` (`ENCODE_SEED = 42`, FP16 round-trip),
+    //    wrapping each encode inside `vae_ctx.scope(...)` so scratch never leaks across references!
     let mut ref_latents_owned: Vec<(u32, u32, Vec<f32>)> =
         Vec::with_capacity(ref_vae_resized.len());
     let mut ref_grids: Vec<(u32, u32)> = Vec::with_capacity(ref_vae_resized.len());
     for (vw, vh, vae_rgb) in &ref_vae_resized {
-        let lat_t = vae_bridge
-            .encode_picture_rgb8(&vae_ctx, vae_rgb, *vw as usize, *vh as usize, true)
-            .map_err(|e| Error::Kernel(format!("p-h3-image ref VAE encode: {e}")))?;
-        let lh = lat_t.dim(3)? as u32;
-        let lw = lat_t.dim(4)? as u32;
-        let vals = vae_ctx.to_host_f32(&lat_t.contiguous(&vae_ctx)?)?;
+        let (lh, lw, vals) = vae_ctx.scope(|s| {
+            let lat_t = vae_bridge
+                .encode_picture_rgb8(s, vae_rgb, *vw as usize, *vh as usize, true)
+                .map_err(|e| Error::Kernel(format!("p-h3-image ref VAE encode: {e}")))?;
+            let lh = lat_t.dim(3)? as u32;
+            let lw = lat_t.dim(4)? as u32;
+            let vals = s.to_host_f32(&lat_t.contiguous(s)?)?;
+            Ok((lh, lw, vals))
+        })?;
         ref_grids.push((lh, lw));
         ref_latents_owned.push((lh, lw, vals));
     }
@@ -656,8 +753,8 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         .map_err(|e| Error::Config(e.to_string()))?;
 
         let mut plan = Ref2VaPackedPlan {
-            width: req.width,
-            height: req.height,
+            width: target_width,
+            height: target_height,
             num_frames: 1,
             num_latent_frames: 1,
             latent_height: target_lat_h,
@@ -1145,6 +1242,7 @@ mod tests {
             prompt: "emerald glass lantern".into(),
             width: 8,
             height: 8,
+            explicit_dimensions: true,
             megapixels: 8.0,
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
@@ -1334,6 +1432,7 @@ mod tests {
             prompt: PH3_IMAGE_UPSCALE_PROMPT.into(),
             width: 8,
             height: 8,
+            explicit_dimensions: true,
             megapixels: 16.0,
             aspect_ratio: Some("1:1".into()),
             references: vec![ImageInputSource::Path(src_webp_path)],
@@ -1473,6 +1572,7 @@ mod tests {
             prompt: "sunlit moss on river stones".into(),
             width: 8,
             height: 8,
+            explicit_dimensions: true,
             megapixels: 1.0,
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
@@ -1518,5 +1618,75 @@ mod tests {
         let lat = bridge.encode_picture_rgb8(&ctx, &ref_rgb, 8, 8, false).unwrap();
         assert_eq!(lat.shape(), &[1, 24, 1, 2, 2]);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn ph3_image_rewrites_mentions_enforces_max_pictures_and_inherits_aspect_ratio() {
+        let mut inputs = BTreeMap::new();
+        for i in 0..9 {
+            inputs.insert(format!("in{i}"), PathBuf::from(format!("/tmp/ref_{i}.png")));
+        }
+
+        // 1. `<key>` mentions rewrite cleanly in a single pass to 1-based `<Picture N>`.
+        let req = PH3ImageRequest::from_payload(
+            &json!({
+                "instructions": {
+                    "text": "put <hero.1> next to <castle> while keeping <hero.1> smiling",
+                    "references": [
+                        {"key": "hero.1", "type": "image", "input": "in0"},
+                        {"key": "castle", "type": "image", "input": "in1"}
+                    ]
+                },
+                "megapixels": 8.0
+            }),
+            "image",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            req.prompt,
+            "put <Picture 1> next to <Picture 2> while keeping <Picture 1> smiling"
+        );
+        assert_eq!(req.references.len(), 2);
+        assert!(req.aspect_ratio.is_none());
+        assert!(!req.explicit_dimensions);
+
+        // 2. Inheriting Picture 1's 16:9 aspect ratio when `aspect_ratio` is `None` produces 16:9!
+        let (tw, th) = resolve_ph3_target_canvas(&req, Some((1920, 1080)), PH3_IMAGE_GRID).unwrap();
+        assert!(tw > th, "expected landscape 16:9 canvas, got {tw}x{th}");
+        assert_eq!((tw, th), (3872, 2176));
+
+        // 3. Explicit `aspect_ratio` overrides Picture 1's aspect ratio.
+        let req_explicit_ar = PH3ImageRequest::from_payload(
+            &json!({
+                "image": {"file": "in0"},
+                "aspect_ratio": "1:1",
+                "megapixels": 8.0
+            }),
+            "upscale",
+            &inputs,
+        )
+        .unwrap();
+        let (sw, sh) =
+            resolve_ph3_target_canvas(&req_explicit_ar, Some((1920, 1080)), PH3_IMAGE_GRID)
+                .unwrap();
+        assert_eq!(sw, sh);
+
+        // 4. `> PH3_IMAGE_MAX_PICTURES` (9) via `prompt.references` fails loudly!
+        let too_many_refs: Vec<Value> = (0..=PH3_IMAGE_MAX_PICTURES)
+            .map(|i| json!({"key": format!("k{i}"), "type": "image", "input": format!("in{i}")}))
+            .collect();
+        let err = PH3ImageRequest::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "collage",
+                    "references": too_many_refs
+                }
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap_err();
+        assert!(err.contains("at most"), "unexpected error: {err}");
     }
 }

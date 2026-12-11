@@ -27,8 +27,14 @@ use crate::model::{
     MossStepState, MossVae, build_moss_rope_table, deterministic_bf16_vec, moss_cfg_geometry_hash,
     moss_image_positions, moss_joint_positions, moss_reference_positions, moss_step_geometry_hash,
     moss_text_positions, moss_timestep_sinusoidal_bf16, moss_vae_config,
+    prepare_moss_reference_rgb,
 };
-use crate::{LayoutRegion, MOSS_MAX_TEXT_TOKENS, compile_layout_prompt, pixel_box};
+use crate::{
+    LayoutRegion, MOSS_EDIT_DEFAULT_GUIDANCE, MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES,
+    MOSS_MAX_TEXT_TOKENS, compile_layout_prompt, load_moss_composed_view_loras,
+    load_moss_lora_from_checkpoint, load_moss_loras_from_checkpoint, pixel_box,
+    resolve_moss_edit_dimensions, rewrite_moss_prompt_mentions,
+};
 
 const MOSS_FAMILY_JSON: &str = include_str!("../../../tensorfs/families/moss.json");
 
@@ -1689,4 +1695,375 @@ fn moss_pipeline_warm_step_graph_cache_hit_and_geometry_invalidation() {
     let _ = pipe.generate(&req5, &mut cb).unwrap();
     assert_eq!(pipe.graph_cache_hits(), 2);
     assert_eq!(pipe.graph_cache_misses(), 4);
+}
+
+#[test]
+fn prepare_moss_reference_rgb_scales_to_512_without_upscaling_or_cropping() {
+    // 1. Exact dimensions across landscape, portrait, square, small, tiny, and extreme aspect ratios.
+    let cases = [
+        (1024u32, 1024u32, 512u32, 512u32),
+        (1920, 1080, 512, 288),
+        (768, 1024, 384, 512),
+        (512, 384, 512, 384),
+        (300, 200, 304, 208),
+        (10, 5, 16, 16),
+        (4096, 64, 512, 16),
+    ];
+    for (in_w, in_h, exp_w, exp_h) in cases {
+        let rgb = vec![123u8; (in_w as usize) * (in_h as usize) * 3];
+        let (out, ow, oh) = prepare_moss_reference_rgb(&rgb, in_w, in_h).expect("prepare ref");
+        assert_eq!(
+            (ow, oh),
+            (exp_w, exp_h),
+            "unexpected prepared dims for {in_w}x{in_h}"
+        );
+        assert_eq!(out.len(), (exp_w as usize) * (exp_h as usize) * 3);
+        assert!(ow % 16 == 0 && oh % 16 == 0);
+        // Constant-color image stays constant across Lanczos-3 resampling.
+        assert!(
+            out.iter().all(|&b| b.abs_diff(123) <= 1),
+            "constant color drifted for {in_w}x{in_h}"
+        );
+    }
+
+    // 2. Pass-through when already <= 512 and 16px-aligned returns bit-identical bytes.
+    let exact: Vec<u8> = (0..(64 * 48 * 3)).map(|i| (i % 251) as u8).collect();
+    let (out_exact, ow, oh) = prepare_moss_reference_rgb(&exact, 64, 48).expect("exact");
+    assert_eq!((ow, oh), (64, 48));
+    assert_eq!(out_exact, exact);
+
+    // 3. NO center-cropping: mark left edge pure red and right edge pure blue on a wide 1024x512
+    //    canvas; both extreme edges MUST survive into the resized 512x256 output.
+    let (w, h) = (1024usize, 512usize);
+    let mut striped = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 3;
+            if x < 64 {
+                striped[off] = 250;
+            } else if x >= w - 64 {
+                striped[off + 2] = 250;
+            } else {
+                striped[off + 1] = 200;
+            }
+        }
+    }
+    let (resized, rw, rh) =
+        prepare_moss_reference_rgb(&striped, w as u32, h as u32).expect("striped");
+    assert_eq!((rw, rh), (512, 256));
+    let mid_y = (rh as usize) / 2;
+    let left_px = &resized[(mid_y * (rw as usize) + 2) * 3..][..3];
+    let right_px = &resized[(mid_y * (rw as usize) + (rw as usize - 3)) * 3..][..3];
+    assert!(
+        left_px[0] > 200 && left_px[1] < 30 && left_px[2] < 30,
+        "left edge must not be cropped: got {left_px:?}"
+    );
+    assert!(
+        right_px[2] > 200 && right_px[0] < 30 && right_px[1] < 30,
+        "right edge must not be cropped: got {right_px:?}"
+    );
+
+    // 4. Rejects zero dims and wrong RGB byte length.
+    assert!(matches!(
+        prepare_moss_reference_rgb(&[], 0, 64),
+        Err(strassen::Error::Config(_))
+    ));
+    assert!(matches!(
+        prepare_moss_reference_rgb(&[], 64, 0),
+        Err(strassen::Error::Config(_))
+    ));
+    assert!(matches!(
+        prepare_moss_reference_rgb(&[0u8; 10], 16, 16),
+        Err(strassen::Error::Config(_))
+    ));
+}
+
+#[test]
+fn rewrite_moss_prompt_mentions_matches_python_said_parity() {
+    assert_eq!(MOSS_MAX_REFERENCES, 4);
+    assert_eq!(MOSS_EDIT_DEFAULT_STEPS, 30);
+    assert_eq!(MOSS_EDIT_DEFAULT_GUIDANCE, 4.0);
+
+    // 0 references -> unchanged.
+    assert_eq!(
+        rewrite_moss_prompt_mentions("a red <lantern>", &[]),
+        "a red <lantern>"
+    );
+
+    // 1 reference -> replace `<key>` with `key.replace('.', " ")`.
+    assert_eq!(
+        rewrite_moss_prompt_mentions("Put a party hat on <cat.1>", &["cat.1".into()]),
+        "Put a party hat on cat 1"
+    );
+    assert_eq!(
+        rewrite_moss_prompt_mentions(
+            "Make <my.pet.fox> jump over <my.pet.fox>'s shadow",
+            &["my.pet.fox".into()]
+        ),
+        "Make my pet fox jump over my pet fox's shadow"
+    );
+    assert_eq!(
+        rewrite_moss_prompt_mentions("Keep <other> untouched for <fox>", &["fox".into()]),
+        "Keep <other> untouched for fox"
+    );
+
+    // 2+ references -> replace `<key>` with 1-based `image {idx + 1}`.
+    assert_eq!(
+        rewrite_moss_prompt_mentions(
+            "Place <cat.1> onto <sofa.2> in sunlight",
+            &["cat.1".into(), "sofa.2".into()]
+        ),
+        "Place image 1 onto image 2 in sunlight"
+    );
+    assert_eq!(
+        rewrite_moss_prompt_mentions(
+            "Blend <a>, <b>, and <c> (leave <d>)",
+            &["a".into(), "b".into(), "c".into()]
+        ),
+        "Blend image 1, image 2, and image 3 (leave <d>)"
+    );
+}
+
+#[test]
+fn resolve_moss_edit_dimensions_preserves_aspect_on_16px_grid() {
+    assert_eq!(resolve_moss_edit_dimensions(1024, 1024, None).unwrap(), (1024, 1024));
+    assert_eq!(resolve_moss_edit_dimensions(1920, 1080, None).unwrap(), (1360, 768));
+    assert_eq!(resolve_moss_edit_dimensions(768, 1024, None).unwrap(), (880, 1184));
+    let (w2, h2) = resolve_moss_edit_dimensions(1024, 1024, Some(2.0)).unwrap();
+    assert_eq!((w2, h2), (1456, 1456));
+    assert!(w2 % 16 == 0 && h2 % 16 == 0);
+
+    assert!(resolve_moss_edit_dimensions(0, 512, None).is_err());
+    assert!(resolve_moss_edit_dimensions(512, 0, None).is_err());
+    assert!(resolve_moss_edit_dimensions(512, 512, Some(0.0)).is_err());
+    assert!(resolve_moss_edit_dimensions(512, 512, Some(-1.0)).is_err());
+    assert!(resolve_moss_edit_dimensions(512, 512, Some(f64::NAN)).is_err());
+}
+
+#[test]
+fn load_moss_lora_from_checkpoint_honors_tensor_alpha_config_alpha_and_composed_views() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tensorfs::format::{Config, Header, Metadata};
+    use tensorfs::store::Store;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "moss_image_lora_test_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(tmp_dir.clone());
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let store = Store::open(&tmp_dir).unwrap();
+
+    // Helper to pack aligned tensors into one chunk.
+    let (d, r) = (8usize, 2usize);
+    let mut chunk = Vec::new();
+    let mut push_raw = |raw: &[u8]| -> (u64, u64) {
+        let rem = chunk.len() % 4096;
+        if rem != 0 {
+            chunk.resize(chunk.len() + (4096 - rem), 0);
+        }
+        let off = chunk.len() as u64;
+        chunk.extend_from_slice(raw);
+        (off, raw.len() as u64)
+    };
+    let a_bytes = f32_to_bf16_bytes(&vec![0.5_f32; r * d]);
+    let b_bytes = f32_to_bf16_bytes(&vec![-0.25_f32; d * r]);
+    let alpha_bytes = 12.0_f32.to_le_bytes();
+    let (a_off, a_len) = push_raw(&a_bytes);
+    let (b_off, b_len) = push_raw(&b_bytes);
+    let (al_off, al_len) = push_raw(&alpha_bytes);
+    let chunk_obj = store.put_bytes(&chunk).unwrap();
+
+    // 1. Standalone LoRA checkpoint: layer 0 has explicit per-tensor `.alpha = 12.0`,
+    //    layer 1 falls back to component config `lora_alpha = 6.0`.
+    let mut cfg = Config::new();
+    cfg.insert("lora_alpha".into(), serde_json::json!(6.0));
+    let comp = Component {
+        name: "transformer".into(),
+        class: ClassRef::new("moss.lora", "1", "MossEditLora"),
+        config: cfg,
+        tensors: vec![
+            TfsTensor {
+                key: "base_model.model.layers.0.proj.q.lora_A.weight".into(),
+                dtype: TfsDtype::BF16,
+                shape: vec![r as u64, d as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: a_off,
+                    length: a_len,
+                }),
+            },
+            TfsTensor {
+                key: "base_model.model.layers.0.proj.q.lora_B.weight".into(),
+                dtype: TfsDtype::BF16,
+                shape: vec![d as u64, r as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: b_off,
+                    length: b_len,
+                }),
+            },
+            TfsTensor {
+                key: "base_model.model.layers.0.proj.q.alpha".into(),
+                dtype: TfsDtype::F32,
+                shape: vec![1],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: al_off,
+                    length: al_len,
+                }),
+            },
+            TfsTensor {
+                key: "layers.1.proj.k.lora_A.weight".into(),
+                dtype: TfsDtype::BF16,
+                shape: vec![r as u64, d as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: a_off,
+                    length: a_len,
+                }),
+            },
+            TfsTensor {
+                key: "layers.1.proj.k.lora_B.weight".into(),
+                dtype: TfsDtype::BF16,
+                shape: vec![d as u64, r as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: b_off,
+                    length: b_len,
+                }),
+            },
+        ],
+        assets: BTreeMap::new(),
+        ..Default::default()
+    };
+    let hdr = Header::new(vec![chunk_obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+    let hdr_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+    let ck = store.checkpoint_by_digest(&hdr_ref.sha256).unwrap();
+
+    let adapter = load_moss_lora_from_checkpoint(&ck, "edit_lora", 0.8).expect("load standalone");
+    assert_eq!(adapter.name, "edit_lora");
+    assert!((adapter.strength - 0.8).abs() < 1e-6);
+    let q_delta = adapter.get("layers.0.proj.q").expect("layers.0.proj.q");
+    assert!((q_delta.alpha - 12.0).abs() < 1e-6, "per-tensor .alpha must win");
+    let k_delta = adapter.get("layers.1.proj.k").expect("layers.1.proj.k");
+    assert!((k_delta.alpha - 6.0).abs() < 1e-6, "config lora_alpha must apply");
+
+    // 2. Composed adapter view (`model_adapters.json`) with 2 grafted adapters.
+    let graph = serde_json::json!({
+        "adapters": [
+            {"ref": "chinoll/moss-image-edit", "scale": 1.0, "component": "transformer"},
+            {"ref": "user/style-lora", "scale": 0.5, "component": "transformer"}
+        ],
+        "layers": [
+            {
+                "component": "transformer",
+                "target": "layers.0.proj.q",
+                "adapter": "adapter_0",
+                "rank": r,
+                "alpha": 4.0,
+                "strength": 1.0
+            },
+            {
+                "component": "transformer",
+                "target": "layers.0.proj.o",
+                "adapter": "adapter_1",
+                "rank": r,
+                "alpha": 8.0,
+                "strength": 0.5
+            }
+        ]
+    });
+    let graph_obj = store
+        .put_bytes(&serde_json::to_vec(&graph).unwrap())
+        .unwrap();
+    let mut composed_assets = BTreeMap::new();
+    composed_assets.insert(
+        strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+        graph_obj,
+    );
+    let composed_comp = Component {
+        name: "transformer".into(),
+        class: ClassRef::new("moss.dit", "1", "MOSSImageTransformer"),
+        config: Config::default(),
+        tensors: vec![
+            TfsTensor {
+                key: "layers.0.proj.q.lora_A.adapter_0.weight".into(),
+                dtype: TfsDtype::BF16,
+                shape: vec![r as u64, d as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: a_off,
+                    length: a_len,
+                }),
+            },
+            TfsTensor {
+                key: "layers.0.proj.q.lora_B.adapter_0.weight".into(),
+                dtype: TfsDtype::BF16,
+                shape: vec![d as u64, r as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: b_off,
+                    length: b_len,
+                }),
+            },
+            TfsTensor {
+                key: "layers.0.proj.o.lora_A.adapter_1.weight".into(),
+                dtype: TfsDtype::BF16,
+                shape: vec![r as u64, d as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: a_off,
+                    length: a_len,
+                }),
+            },
+            TfsTensor {
+                key: "layers.0.proj.o.lora_B.adapter_1.weight".into(),
+                dtype: TfsDtype::BF16,
+                shape: vec![d as u64, r as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: b_off,
+                    length: b_len,
+                }),
+            },
+        ],
+        assets: composed_assets,
+        ..Default::default()
+    };
+    let composed_hdr =
+        Header::new(vec![chunk_obj], None, vec![composed_comp], Metadata::new()).unwrap();
+    let composed_ref = store.put_bytes(&composed_hdr.to_cbor().unwrap()).unwrap();
+    let composed_ck = store.checkpoint_by_digest(&composed_ref.sha256).unwrap();
+
+    let composed_list = load_moss_composed_view_loras(&composed_ck, 1.0).expect("load composed");
+    assert_eq!(composed_list.len(), 2);
+    assert_eq!(composed_list[0].name, "composed:adapter_0:chinoll/moss-image-edit");
+    assert!((composed_list[0].strength - 1.0).abs() < 1e-6);
+    assert!((composed_list[0].get("layers.0.proj.q").unwrap().alpha - 4.0).abs() < 1e-6);
+    assert_eq!(composed_list[1].name, "composed:adapter_1:user/style-lora");
+    assert!((composed_list[1].strength - 0.5).abs() < 1e-6);
+    assert!((composed_list[1].get("layers.0.proj.o").unwrap().alpha - 8.0).abs() < 1e-6);
+
+    // `load_moss_loras_from_checkpoint` handles BOTH composed views and standalone checkpoints.
+    assert_eq!(
+        load_moss_loras_from_checkpoint(&composed_ck, "composed", 1.0)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        load_moss_loras_from_checkpoint(&ck, "standalone", 1.0)
+            .unwrap()
+            .len(),
+        1
+    );
 }

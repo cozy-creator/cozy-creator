@@ -184,7 +184,11 @@ impl IndividualTokenRefinerBlock {
     fn load(loader: &WeightLoader, cfg: &HyNomasConfig) -> Result<Self> {
         let d = cfg.hidden_size;
         let ff = cfg.mlp_hidden_size;
-        let attn = loader.pp("attn");
+        let attn = if cfg.flat_attn_keys {
+            loader.clone()
+        } else {
+            loader.pp("attn")
+        };
         let mlp = loader.pp("mlp");
         Ok(Self {
             num_heads: cfg.num_heads,
@@ -392,7 +396,11 @@ impl MMDoubleStreamBlock {
         let d = cfg.hidden_size;
         let ff = cfg.mlp_hidden_size;
         let hd = cfg.head_dim;
-        let attn = loader.pp("attn");
+        let attn = if cfg.flat_attn_keys {
+            loader.clone()
+        } else {
+            loader.pp("attn")
+        };
         let img_mlp = loader.pp("img_mlp");
         let txt_mlp = loader.pp("txt_mlp");
         Ok(Self {

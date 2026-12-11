@@ -1503,12 +1503,16 @@ impl AutoencoderKLLTX2Audio {
 
     /// Read stored per-channel `latents_mean` (`[base_channels]`) as `Vec<f32>`.
     pub fn latents_mean_f32(&self, ctx: &StepCtx) -> Result<Vec<f32>> {
-        Ok(ctx.to_host_f32(self.weights.latents_mean.as_tensor())?)
+        Ok(self.weights.with_pinned(ctx, |w| {
+            ctx.to_host_f32(w.latents_mean.as_tensor())
+        })?)
     }
 
     /// Read stored per-channel `latents_std` (`[base_channels]`) as `Vec<f32>`.
     pub fn latents_std_f32(&self, ctx: &StepCtx) -> Result<Vec<f32>> {
-        Ok(ctx.to_host_f32(self.weights.latents_std.as_tensor())?)
+        Ok(self.weights.with_pinned(ctx, |w| {
+            ctx.to_host_f32(w.latents_std.as_tensor())
+        })?)
     }
 
     /// Normalize packed audio latents `[B, T, C*M]` using stored `(latents_mean, latents_std)`.
@@ -1579,43 +1583,45 @@ impl AutoencoderKLLTX2Audio {
             m_lat = (w_num - 3) / 2 + 1;
         }
 
-        let enc = &self.weights.encoder;
         let lc = self.config.latent_channels;
         let mut mean = ctx.alloc([b, lc, t_lat, m_lat], DType::F32)?;
         let mut logvar = ctx.alloc([b, lc, t_lat, m_lat], DType::F32)?;
 
-        ctx.scope(|s| {
-            let mut h = enc.conv_in.forward(s, mel).map_err(to_strassen_err)?;
-            for stage in &enc.down {
-                for (bi, blk) in stage.blocks.iter().enumerate() {
-                    h = blk.forward(s, &h).map_err(to_strassen_err)?;
-                    if let Some(attn) = stage.attns.get(bi) {
-                        h = attn.forward(s, &h).map_err(to_strassen_err)?;
+        self.weights.with_pinned(ctx, |w| {
+            let enc = &w.encoder;
+            ctx.scope(|s| {
+                let mut h = enc.conv_in.forward(s, mel).map_err(to_strassen_err)?;
+                for stage in &enc.down {
+                    for (bi, blk) in stage.blocks.iter().enumerate() {
+                        h = blk.forward(s, &h).map_err(to_strassen_err)?;
+                        if let Some(attn) = stage.attns.get(bi) {
+                            h = attn.forward(s, &h).map_err(to_strassen_err)?;
+                        }
+                    }
+                    if let Some(ref ds) = stage.downsample {
+                        h = ds.forward(s, &h).map_err(to_strassen_err)?;
                     }
                 }
-                if let Some(ref ds) = stage.downsample {
-                    h = ds.forward(s, &h).map_err(to_strassen_err)?;
+                h = enc.mid_block_1.forward(s, &h).map_err(to_strassen_err)?;
+                if let Some(ref attn) = enc.mid_attn_1 {
+                    h = attn.forward(s, &h).map_err(to_strassen_err)?;
                 }
-            }
-            h = enc.mid_block_1.forward(s, &h).map_err(to_strassen_err)?;
-            if let Some(ref attn) = enc.mid_attn_1 {
-                h = attn.forward(s, &h).map_err(to_strassen_err)?;
-            }
-            h = enc.mid_block_2.forward(s, &h).map_err(to_strassen_err)?;
-            h = enc.norm_out.forward(s, &h, true).map_err(to_strassen_err)?;
-            let moments = enc.conv_out.forward(s, &h).map_err(to_strassen_err)?;
+                h = enc.mid_block_2.forward(s, &h).map_err(to_strassen_err)?;
+                h = enc.norm_out.forward(s, &h, true).map_err(to_strassen_err)?;
+                let moments = enc.conv_out.forward(s, &h).map_err(to_strassen_err)?;
 
-            if self.config.double_z {
-                let m_slice = moments.narrow(1, 0, lc)?.contiguous(s)?;
-                let lv_slice = moments.narrow(1, lc, lc)?.contiguous(s)?;
-                copy_into(s, &m_slice, &mut mean)?;
-                copy_into(s, &lv_slice, &mut logvar)?;
-            } else {
-                copy_into(s, &moments, &mut mean)?;
-                let zeros = s.from_host_f32(&vec![0.0f32; moments.numel()], moments.dim_vec())?;
-                copy_into(s, &zeros, &mut logvar)?;
-            }
-            Ok(())
+                if self.config.double_z {
+                    let m_slice = moments.narrow(1, 0, lc)?.contiguous(s)?;
+                    let lv_slice = moments.narrow(1, lc, lc)?.contiguous(s)?;
+                    copy_into(s, &m_slice, &mut mean)?;
+                    copy_into(s, &lv_slice, &mut logvar)?;
+                } else {
+                    copy_into(s, &moments, &mut mean)?;
+                    let zeros = s.from_host_f32(&vec![0.0f32; moments.numel()], moments.dim_vec())?;
+                    copy_into(s, &zeros, &mut logvar)?;
+                }
+                Ok(())
+            })
         })?;
 
         Ok(Ltx25AudioPosterior { mean, logvar })
@@ -1675,46 +1681,48 @@ impl AutoencoderKLLTX2Audio {
         let target_channels = self.config.output_channels;
         let target_mel_bins = self.config.mel_bins;
 
-        let dec = &self.weights.decoder;
-        let decoded = ctx.scoped_out([b, target_channels, target_frames, target_mel_bins], DType::F32, |s, out| {
-            let mut h = dec.conv_in.forward(s, latents).map_err(to_strassen_err)?;
-            h = dec.mid_block_1.forward(s, &h).map_err(to_strassen_err)?;
-            if let Some(ref attn) = dec.mid_attn_1 {
-                h = attn.forward(s, &h).map_err(to_strassen_err)?;
-            }
-            h = dec.mid_block_2.forward(s, &h).map_err(to_strassen_err)?;
+        let decoded = self.weights.with_pinned(ctx, |w| {
+            let dec = &w.decoder;
+            ctx.scoped_out([b, target_channels, target_frames, target_mel_bins], DType::F32, |s, out| {
+                let mut h = dec.conv_in.forward(s, latents).map_err(to_strassen_err)?;
+                h = dec.mid_block_1.forward(s, &h).map_err(to_strassen_err)?;
+                if let Some(ref attn) = dec.mid_attn_1 {
+                    h = attn.forward(s, &h).map_err(to_strassen_err)?;
+                }
+                h = dec.mid_block_2.forward(s, &h).map_err(to_strassen_err)?;
 
-            for stage in &dec.up {
-                for (bi, blk) in stage.blocks.iter().enumerate() {
-                    h = blk.forward(s, &h).map_err(to_strassen_err)?;
-                    if let Some(attn) = stage.attns.get(bi) {
-                        h = attn.forward(s, &h).map_err(to_strassen_err)?;
+                for stage in &dec.up {
+                    for (bi, blk) in stage.blocks.iter().enumerate() {
+                        h = blk.forward(s, &h).map_err(to_strassen_err)?;
+                        if let Some(attn) = stage.attns.get(bi) {
+                            h = attn.forward(s, &h).map_err(to_strassen_err)?;
+                        }
+                    }
+                    if let Some(ref us) = stage.upsample {
+                        h = us.forward(s, &h).map_err(to_strassen_err)?;
                     }
                 }
-                if let Some(ref us) = stage.upsample {
-                    h = us.forward(s, &h).map_err(to_strassen_err)?;
+
+                h = dec.norm_out.forward(s, &h, true).map_err(to_strassen_err)?;
+                let raw = dec.conv_out.forward(s, &h).map_err(to_strassen_err)?;
+
+                let cur_t = raw.dim(2)?;
+                let cur_f = raw.dim(3)?;
+                let crop_t = cur_t.min(target_frames);
+                let crop_f = cur_f.min(target_mel_bins);
+                let mut cropped = raw
+                    .narrow(1, 0, target_channels)?
+                    .narrow(2, 0, crop_t)?
+                    .narrow(3, 0, crop_f)?
+                    .contiguous(s)?;
+
+                let pad_t = target_frames.saturating_sub(crop_t);
+                let pad_f = target_mel_bins.saturating_sub(crop_f);
+                if pad_t > 0 || pad_f > 0 {
+                    cropped = zero_pad_4d(s, &cropped, 0, pad_f, 0, pad_t).map_err(to_strassen_err)?;
                 }
-            }
-
-            h = dec.norm_out.forward(s, &h, true).map_err(to_strassen_err)?;
-            let raw = dec.conv_out.forward(s, &h).map_err(to_strassen_err)?;
-
-            let cur_t = raw.dim(2)?;
-            let cur_f = raw.dim(3)?;
-            let crop_t = cur_t.min(target_frames);
-            let crop_f = cur_f.min(target_mel_bins);
-            let mut cropped = raw
-                .narrow(1, 0, target_channels)?
-                .narrow(2, 0, crop_t)?
-                .narrow(3, 0, crop_f)?
-                .contiguous(s)?;
-
-            let pad_t = target_frames.saturating_sub(crop_t);
-            let pad_f = target_mel_bins.saturating_sub(crop_f);
-            if pad_t > 0 || pad_f > 0 {
-                cropped = zero_pad_4d(s, &cropped, 0, pad_f, 0, pad_t).map_err(to_strassen_err)?;
-            }
-            copy_into(s, &cropped, out)
+                copy_into(s, &cropped, out)
+            })
         })?;
 
         Ok(decoded)

@@ -62,6 +62,7 @@ pub struct MinimaxH3ImageRequest {
     pub prompt: String,
     pub width: u32,
     pub height: u32,
+    pub explicit_dimensions: bool,
     pub megapixels: f64,
     pub aspect_ratio: Option<String>,
     pub references: Vec<ImageInputSource>,
@@ -69,6 +70,28 @@ pub struct MinimaxH3ImageRequest {
     pub num_images: u32,
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
+}
+
+/// Resolve the effective output canvas `(width, height)` for `minimax-h3-image`:
+/// when `aspect_ratio` is `None` and explicit `width`/`height` were not specified, inherit
+/// Picture 1's aspect ratio snapped to `H3_IMAGE_GRID` at `req.megapixels`.
+pub fn resolve_minimax_h3_image_target_canvas(
+    req: &MinimaxH3ImageRequest,
+    first_ref_wh: Option<(u32, u32)>,
+    vae_grid: u32,
+) -> Result<(u32, u32)> {
+    if req.aspect_ratio.is_none()
+        && !req.explicit_dimensions
+        && vae_grid == H3_IMAGE_GRID
+        && let Some((rw, rh)) = first_ref_wh
+        && rw > 0
+        && rh > 0
+    {
+        return MinimaxH3ImageConfig::canonical()
+            .snap_canvas(f64::from(rw), f64::from(rh), req.megapixels)
+            .map_err(|e| Error::Config(e.to_string()));
+    }
+    Ok((req.width, req.height))
 }
 
 impl MinimaxH3ImageRequest {
@@ -87,7 +110,7 @@ impl MinimaxH3ImageRequest {
         let canonical = MinimaxH3ImageConfig::canonical();
 
         let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
-        let prompt = extracted_prompt.text;
+        let raw_prompt = extracted_prompt.text;
 
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
             None => H3_IMAGE_DEFAULT_MEGAPIXELS,
@@ -115,7 +138,7 @@ impl MinimaxH3ImageRequest {
             Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\"".into()),
         };
 
-        let (width, height) = match (
+        let (width, height, explicit_dimensions) = match (
             obj.get("width").filter(|v| !v.is_null()),
             obj.get("height").filter(|v| !v.is_null()),
         ) {
@@ -140,7 +163,7 @@ impl MinimaxH3ImageRequest {
                         "minimax-h3-image dimensions ({w}x{h}) must be multiples of {H3_IMAGE_GRID}"
                     ));
                 }
-                (w, h)
+                (w, h, true)
             }
             (None, None) => {
                 let (aw, ah) = match aspect_ratio.as_deref() {
@@ -148,9 +171,10 @@ impl MinimaxH3ImageRequest {
                         .map_err(|e| e.to_string())?,
                     None => (1.0, 1.0),
                 };
-                canonical
+                let (w, h) = canonical
                     .snap_canvas(aw, ah, megapixels)
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                (w, h, false)
             }
             _ => {
                 return Err(
@@ -161,6 +185,7 @@ impl MinimaxH3ImageRequest {
         };
 
         let mut references = Vec::new();
+        let mut reference_keys = Vec::new();
         if let Some(arr_val) = obj
             .get("pictures")
             .or_else(|| obj.get("references"))
@@ -177,11 +202,21 @@ impl MinimaxH3ImageRequest {
                 ));
             }
             for (i, item) in arr.iter().enumerate() {
+                let key = item
+                    .as_object()
+                    .and_then(|m| {
+                        m.get("key")
+                            .or_else(|| m.get("name"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .to_owned();
                 references.push(ImageInputSource::from_json(
                     item,
                     inputs_map,
                     &format!("pictures[{i}]"),
                 )?);
+                reference_keys.push(key);
             }
         } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
             references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
@@ -192,10 +227,14 @@ impl MinimaxH3ImageRequest {
                     extracted_prompt.image_references.len()
                 ));
             }
-            for (_, src) in extracted_prompt.image_references {
+            for (key, src) in extracted_prompt.image_references {
+                reference_keys.push(key);
                 references.push(src);
             }
         }
+
+        let prompt =
+            crate::p_h3_image_app::rewrite_picture_mentions(&raw_prompt, &reference_keys);
 
         let seed = match obj.get("seed").filter(|v| !v.is_null()) {
             None => 42u64,
@@ -233,6 +272,7 @@ impl MinimaxH3ImageRequest {
             prompt,
             width,
             height,
+            explicit_dimensions,
             megapixels,
             aspect_ratio,
             references,
@@ -331,15 +371,10 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
     let cfg = pipeline.config().clone();
     let ratio = vae_bridge.spatial_compression_ratio() as u32;
-    let target_lat_h = req.height / ratio;
-    let target_lat_w = req.width / ratio;
-    if target_lat_h == 0 || target_lat_w == 0 || !target_lat_h.is_multiple_of(2) || !target_lat_w.is_multiple_of(2) {
-        return Err(Error::Config(format!(
-            "minimax-h3-image target latent grid ({target_lat_h}x{target_lat_w}) must be positive and even"
-        )));
-    }
+    let vae_grid = ratio * 2;
 
-    // 1. Decode reference pictures and bound for VAE / Vision encoders.
+    // 1. Decode reference pictures FIRST so when `aspect_ratio` is `None` (and explicit
+    //    `width`/`height` were not set), we inherit Picture 1's aspect ratio!
     let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
     let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
     let mut ref_raw_grids: Vec<(u32, u32)> = Vec::with_capacity(req.references.len());
@@ -352,6 +387,19 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         ref_raw_grids.push(grid);
         ref_vae_resized.push((vw, vh, vae_rgb));
         ref_decoded.push((w, h, rgb));
+    }
+
+    let (target_width, target_height) = resolve_minimax_h3_image_target_canvas(
+        req,
+        ref_decoded.first().map(|&(w, h, _)| (w, h)),
+        vae_grid,
+    )?;
+    let target_lat_h = target_height / ratio;
+    let target_lat_w = target_width / ratio;
+    if target_lat_h == 0 || target_lat_w == 0 || !target_lat_h.is_multiple_of(2) || !target_lat_w.is_multiple_of(2) {
+        return Err(Error::Config(format!(
+            "minimax-h3-image target latent grid ({target_lat_h}x{target_lat_w}) must be positive and even"
+        )));
     }
 
     // 2. Extract real Qwen3-VL layer-50 conditioning via `cozy-llama` or precomputed override.
@@ -868,6 +916,7 @@ mod tests {
             prompt: "hand-blown glass lantern".into(),
             width: 8,
             height: 8,
+            explicit_dimensions: true,
             megapixels: 16.0,
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
@@ -1068,6 +1117,7 @@ mod tests {
             prompt: "minimal ceramic bowl on linen".into(),
             width: 8,
             height: 8,
+            explicit_dimensions: true,
             megapixels: 2.0,
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
@@ -1113,5 +1163,56 @@ mod tests {
             .unwrap();
         assert_eq!(lat.shape(), &[1, 24, 2, 2]);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn minimax_h3_image_rewrites_mentions_and_inherits_picture_1_aspect_ratio() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert("in0".into(), PathBuf::from("/tmp/portrait.png"));
+        inputs.insert("in1".into(), PathBuf::from("/tmp/jacket.png"));
+
+        let req = MinimaxH3ImageRequest::from_payload(
+            &json!({
+                "instructions": {
+                    "text": "dress <model.1> in <jacket> on a rooftop",
+                    "references": [
+                        {"key": "model.1", "type": "image", "input": "in0"},
+                        {"key": "jacket", "type": "image", "input": "in1"}
+                    ]
+                },
+                "megapixels": 16.0
+            }),
+            "image",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            req.prompt,
+            "dress <Picture 1> in <Picture 2> on a rooftop"
+        );
+        assert!(req.aspect_ratio.is_none());
+        assert!(!req.explicit_dimensions);
+
+        // Portrait 9:16 Picture 1 -> inherits portrait aspect ratio (height > width).
+        let (tw, th) =
+            resolve_minimax_h3_image_target_canvas(&req, Some((1080, 1920)), H3_IMAGE_GRID).unwrap();
+        assert!(th > tw, "expected portrait canvas, got {tw}x{th}");
+        assert_eq!((tw, th), (3072, 5472));
+
+        // Explicit `aspect_ratio` overrides Picture 1's aspect ratio.
+        let req_square = MinimaxH3ImageRequest::from_payload(
+            &json!({
+                "prompt": "editorial portrait",
+                "aspect_ratio": "1:1",
+                "megapixels": 16.0
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        let (sw, sh) =
+            resolve_minimax_h3_image_target_canvas(&req_square, Some((1080, 1920)), H3_IMAGE_GRID)
+                .unwrap();
+        assert_eq!(sw, sh);
     }
 }
