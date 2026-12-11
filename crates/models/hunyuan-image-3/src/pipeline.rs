@@ -1524,10 +1524,15 @@ impl HunyuanImage3Pipeline {
             on_step(step_idx, scheduler.steps());
         }
 
-        // Drop KV cache + base_hidden and reset scratch arena before pinning 3D VAE decoder!
+        // Drop KV cache, base_hidden, and RoPE tables, reset scratch arena, and reclaim streamed
+        // 80B MoE weights from varena idle pages before pinning the 3D VAE decoder!
         drop(kv_cache);
         drop(base_hidden);
+        drop(rope_full);
+        drop(rope_tail);
         ctx.begin_step();
+        ctx.engine().release_ephemeral_buffers();
+        ctx.engine().reclaim_driver_room();
 
         // Stage 4: Stage-scoped 3D VAE decode (BF16 -> RGB u8 HWC).
         let dec_f32 = ctx.scope(|s| {

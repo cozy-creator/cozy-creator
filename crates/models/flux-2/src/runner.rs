@@ -733,10 +733,20 @@ pub mod gpu {
             &mut self,
             config: &Flux2BenchConfig,
             cancel_flag: Option<&AtomicBool>,
+            on_step: impl FnMut(usize, usize, f64) -> Result<bool>,
+        ) -> Result<Flux2DenoiseOutput> {
+            self.run_with_progress_and_denoise(config, None, cancel_flag, on_step)
+        }
+
+        pub fn run_with_progress_and_denoise(
+            &mut self,
+            config: &Flux2BenchConfig,
+            denoise: Option<f64>,
+            cancel_flag: Option<&AtomicBool>,
             mut on_step: impl FnMut(usize, usize, f64) -> Result<bool>,
         ) -> Result<Flux2DenoiseOutput> {
             let use_turbo_sigmas = config.turbo && self.transformer.config.guidance_embeds;
-            let timesteps = self.loaded_sigmas.clone().unwrap_or_else(|| {
+            let mut timesteps = self.loaded_sigmas.clone().unwrap_or_else(|| {
                 build_schedule(
                     FlowScheduleKind::Flux2Empirical {
                         image_tokens: self.state.img_tokens,
@@ -745,6 +755,17 @@ pub mod gpu {
                     config.steps.max(1),
                 )
             });
+            if let Some(d) = denoise {
+                if !d.is_finite() || d <= 0.0 || d > 1.0 {
+                    return Err(strassen::Error::Config(format!(
+                        "FLUX.2 start denoise must be finite and in (0, 1], got {d}"
+                    )));
+                }
+                if d < 1.0 {
+                    timesteps = crate::truncate_schedule_for_denoise(&timesteps, d)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                }
+            }
             let guidance = if self.transformer.config.guidance_embeds {
                 let default_g = if use_turbo_sigmas {
                     FLUX2_TURBO_DEFAULT_GUIDANCE

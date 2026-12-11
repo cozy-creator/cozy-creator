@@ -731,6 +731,12 @@ impl CosmosTransformer3DModel {
                 self.config.in_channels
             )));
         }
+        if encoder_hidden_states.ndim() != 3 || encoder_hidden_states.dim(0)? != batch {
+            return Err(Error::Config(format!(
+                "CosmosTransformer3DModel expects 3D encoder_hidden_states with batch={batch}, got {:?}",
+                encoder_hidden_states.shape()
+            )));
+        }
         let [pt, ph, pw] = self.config.patch_size;
         let hp = lat_h / ph;
         let wp = lat_w / pw;
@@ -1053,6 +1059,90 @@ mod tests {
         assert_eq!(
             block.attn1.to_v.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
             block.attn1.to_v.forward(&ctx, &hidden).unwrap().to_host_f32(&ctx).unwrap(),
+        );
+    }
+
+    #[test]
+    fn cosmos_batched_b2_matches_two_b1_passes_exact() {
+        let cfg = mini_anima_config();
+        let engine = Engine::cpu(SmArch::Sm120);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 73);
+        let mut model = CosmosTransformer3DModel::load(&cfg, &loader).unwrap();
+
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+        let lat_c = cfg.in_channels;
+        let lat_h = 4;
+        let lat_w = 4;
+        let s_txt = 6;
+        let td = cfg.text_embed_dim;
+
+        let rope = build_cosmos_3d_rope(&ctx, &cfg, 1, lat_h, lat_w).unwrap();
+        let lat_bytes = deterministic_bf16_vec(11, lat_c * lat_h * lat_w, 0.75);
+        let pos_bytes = deterministic_bf16_vec(12, s_txt * td, 0.6);
+        let neg_bytes = deterministic_bf16_vec(13, s_txt * td, 0.6);
+
+        let lat_b1 = ctx.from_host_bf16(&lat_bytes, [1, lat_c, lat_h, lat_w]).unwrap();
+        let pos_b1 = ctx.from_host_bf16(&pos_bytes, [1, s_txt, td]).unwrap();
+        let neg_b1 = ctx.from_host_bf16(&neg_bytes, [1, s_txt, td]).unwrap();
+
+        let timestep = 0.625f32;
+        let cond_b1 = model
+            .forward(&mut ctx, &lat_b1, timestep, &pos_b1, &rope, None, None, false)
+            .unwrap()
+            .to_host_f32(&ctx)
+            .unwrap();
+        let uncond_b1 = model
+            .forward(&mut ctx, &lat_b1, timestep, &neg_b1, &rope, None, None, false)
+            .unwrap()
+            .to_host_f32(&ctx)
+            .unwrap();
+
+        let mut lat_b2_bytes = Vec::with_capacity(lat_bytes.len() * 2);
+        lat_b2_bytes.extend_from_slice(&lat_bytes);
+        lat_b2_bytes.extend_from_slice(&lat_bytes);
+        let mut enc_b2_bytes = Vec::with_capacity(pos_bytes.len() + neg_bytes.len());
+        enc_b2_bytes.extend_from_slice(&pos_bytes);
+        enc_b2_bytes.extend_from_slice(&neg_bytes);
+
+        let lat_b2 = ctx
+            .from_host_bf16(&lat_b2_bytes, [2, lat_c, lat_h, lat_w])
+            .unwrap();
+        let enc_b2 = ctx.from_host_bf16(&enc_b2_bytes, [2, s_txt, td]).unwrap();
+
+        let out_b2 = model
+            .forward(&mut ctx, &lat_b2, timestep, &enc_b2, &rope, None, None, false)
+            .unwrap();
+        assert_eq!(out_b2.shape(), &[2, cfg.out_channels, lat_h, lat_w]);
+        let out_b2_f32 = ctx.to_host_f32(&out_b2).unwrap();
+        let (cond_b2, uncond_b2) = out_b2_f32.split_at(cond_b1.len());
+
+        let max_diff_cond = cond_b1
+            .iter()
+            .zip(cond_b2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_diff_uncond = uncond_b1
+            .iter()
+            .zip(uncond_b2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let cond_vs_uncond = cond_b2
+            .iter()
+            .zip(uncond_b2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+
+        assert!(
+            max_diff_cond < 1e-4,
+            "batched B=2 cond slice drifted from B=1: max_abs_diff={max_diff_cond}"
+        );
+        assert!(
+            max_diff_uncond < 1e-4,
+            "batched B=2 uncond slice drifted from B=1: max_abs_diff={max_diff_uncond}"
+        );
+        assert!(
+            cond_vs_uncond > 1e-4,
+            "distinct pos/neg text embeddings must produce distinct B=2 slices (diff={cond_vs_uncond})"
         );
     }
 }

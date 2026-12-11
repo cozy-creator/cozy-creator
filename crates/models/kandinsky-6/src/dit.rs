@@ -1249,7 +1249,8 @@ impl Kandinsky6Dit {
                     if x_video.is_some() {
                         let mut tm = sh.video_time_embeddings.forward(s, time_video)?;
                         nn::add_in_place(s, &mut tm, &projected_text.video_pooled)?;
-                        let mut te = projected_text.video_text.contiguous(s)?;
+                        let mut te = s.alloc_like(&projected_text.video_text)?;
+                        nn::copy_into(s, &projected_text.video_text, &mut te)?;
                         for (idx, blk) in sh.video_text_blocks.iter().enumerate() {
                             blk.forward_in_place(s, &mut te, &tm, text_rope_v, text_attn_bias, idx)?;
                         }
@@ -1264,7 +1265,8 @@ impl Kandinsky6Dit {
                     if x_audio.is_some() {
                         let mut tm = sh.audio_time_embeddings.forward(s, time_audio)?;
                         nn::add_in_place(s, &mut tm, &projected_text.audio_pooled)?;
-                        let mut te = projected_text.audio_text.contiguous(s)?;
+                        let mut te = s.alloc_like(&projected_text.audio_text)?;
+                        nn::copy_into(s, &projected_text.audio_text, &mut te)?;
                         for (idx, blk) in sh.audio_text_blocks.iter().enumerate() {
                             blk.forward_in_place(s, &mut te, &tm, text_rope_a, text_attn_bias, idx)?;
                         }
@@ -1335,7 +1337,8 @@ impl Kandinsky6Dit {
                 let (video_te, video_tm) = if x_video.is_some() {
                     let mut tm = sh.video_time_embeddings.forward(ctx, time_video)?;
                     nn::add_in_place(ctx, &mut tm, &projected_text.video_pooled)?;
-                    let mut te = projected_text.video_text.contiguous(ctx)?;
+                    let mut te = ctx.alloc_like(&projected_text.video_text)?;
+                    nn::copy_into(ctx, &projected_text.video_text, &mut te)?;
                     for (idx, blk) in sh.video_text_blocks.iter().enumerate() {
                         blk.forward_in_place(ctx, &mut te, &tm, text_rope_v, text_attn_bias, idx)?;
                     }
@@ -1347,7 +1350,8 @@ impl Kandinsky6Dit {
                 let (audio_te, audio_tm) = if x_audio.is_some() {
                     let mut tm = sh.audio_time_embeddings.forward(ctx, time_audio)?;
                     nn::add_in_place(ctx, &mut tm, &projected_text.audio_pooled)?;
-                    let mut te = projected_text.audio_text.contiguous(ctx)?;
+                    let mut te = ctx.alloc_like(&projected_text.audio_text)?;
+                    nn::copy_into(ctx, &projected_text.audio_text, &mut te)?;
                     for (idx, blk) in sh.audio_text_blocks.iter().enumerate() {
                         blk.forward_in_place(ctx, &mut te, &tm, text_rope_a, text_attn_bias, idx)?;
                     }

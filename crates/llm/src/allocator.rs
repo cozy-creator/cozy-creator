@@ -62,6 +62,10 @@ pub trait DeviceBackend: Send + Sync {
     fn alloc_raw(&self, device: i32, size: usize) -> Result<(usize, u64), AllocError>;
     /// Release a previously allocated device address and backend token.
     fn free_raw(&self, device: i32, addr: usize, token: u64, size: usize);
+    /// Return idle, unpinned physical VRAM pages on `device` back to the CUDA driver.
+    fn reclaim_idle(&self, _device: i32) -> u64 {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +120,11 @@ impl AllocatorBridge {
     pub fn set_budget(&self, budget_bytes: Option<u64>) {
         let mut st = self.state.lock().expect("allocator lock poisoned");
         st.budget_bytes = budget_bytes;
+    }
+
+    /// Return all idle, unpinned physical VRAM pages on `device` back to the CUDA driver.
+    pub fn reclaim_idle(&self, device: i32) -> u64 {
+        self.backend.reclaim_idle(device)
     }
 
     /// Current accounting snapshot.
@@ -836,6 +845,15 @@ impl DeviceBackend for VarenaBackend {
             .remove(&token)
         {
             let _ = allocation.free();
+        }
+    }
+
+    fn reclaim_idle(&self, device: i32) -> u64 {
+        let devs = self.devices.lock().expect("devices lock poisoned");
+        if let Some(state) = devs.get(&device) {
+            state.gpu.reclaim_idle(true).unwrap_or(0)
+        } else {
+            0
         }
     }
 }

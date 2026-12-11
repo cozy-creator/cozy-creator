@@ -2696,6 +2696,29 @@ impl<B> StreamedBlocks<B> {
         self.phase_id
     }
 
+    /// Deactivate any active `varena::Plan` phase and drain background lookahead prefetching
+    /// without dropping pre-packed host-RAM regions or VA reservations.
+    ///
+    /// Call after denoising completes and before heavy downstream stages (e.g., LTX-2.5 3D causal
+    /// Video VAE decode) or `Map(Level::Ram)` demotion so `strassen::alloc::reclaim_idle` can
+    /// cleanly unmap 100% of idle DiT block physical VRAM pages back to CUDA. Subsequent calls to
+    /// [`Self::for_each_with_geometry`] transparently re-activate the plan and re-populate blocks.
+    pub fn deactivate_plan(&mut self) {
+        #[cfg(feature = "cuda")]
+        if let Some(ref mut cs) = self.cuda_streaming {
+            if cs.plan_activated {
+                if let Some(ref plan) = cs.plan {
+                    let _ = plan.deactivate();
+                }
+                cs.plan_activated = false;
+            }
+            if let Some(ref upload) = cs.upload {
+                upload.set_ahead_enabled(false);
+                let _ = upload.sync_copy_stream();
+            }
+        }
+    }
+
     /// Execute every block in order with cancellation polling at every block boundary and
     /// optional per-block [`StepGraph`] capture/replay (using `geometry_hash = 0`).
     pub fn for_each(

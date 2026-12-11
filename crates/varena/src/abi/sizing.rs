@@ -131,3 +131,16 @@ pub unsafe extern "C" fn vr_v1_split_end(id: u64, split: u64, submitted: i32, ou
         Ok(())
     })
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr_v1_reclaim_idle(g: u64, wait_retired: i32, out_freed: *mut u64) -> i32 {
+    boundary(|| {
+        let dev = gpu(g)?.device();
+        let freed = crate::reclaim_idle(dev, wait_retired != 0)? as u64;
+        if !out_freed.is_null() {
+            unsafe { output(out_freed)? };
+            unsafe { out_freed.write(freed) };
+        }
+        Ok(())
+    })
+}

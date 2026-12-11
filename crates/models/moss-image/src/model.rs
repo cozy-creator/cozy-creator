@@ -16,9 +16,7 @@ pub use strassen_components::rope::{
 use strassen_components::schedule::{
     SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16, truncate_schedule_for_denoise,
 };
-use strassen_components::vae::autoencoder_kl::{
-    Flux2Vae, VaeConfig, VaeTileConfig, prepare_reference_rgb,
-};
+use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeConfig, VaeTileConfig};
 use strassen_media::image::encode_png_rgb;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use strassen::ctx::StepCtx;
@@ -39,7 +37,7 @@ use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightMa
 use strassen_components::rope::persist_rope;
 
 use crate::config::{MossImageConfig, MossImageModel};
-use crate::{MOSS_MAX_REFERENCES, MOSS_MAX_TEXT_TOKENS, MOSS_PATCH_PX};
+use crate::{MOSS_MAX_REFERENCES, MOSS_MAX_TEXT_TOKENS, MOSS_PATCH_PX, MOSS_REFERENCE_EDGE};
 
 /// Shared `AutoencoderKLFlux2` VAE handle (supports MOSS-Image's asymmetric `[96, 192, 384, 384]`
 /// decoder paired with FLUX.2's `[128, 256, 512, 512]` encoder and 128-channel BatchNorm stats).
@@ -48,6 +46,64 @@ pub type MossVae = Flux2Vae;
 /// Canonical asymmetric `AutoencoderKLFlux2` config for MOSS-Image (`[96, 192, 384, 384]` decoder).
 pub fn moss_vae_config() -> VaeConfig {
     VaeConfig::moss_flux2()
+}
+
+/// Preprocess an RGB8 reference image for MOSS-Image-Edit (`packages/moss-image/moss_image/model.py`):
+/// - Cap the longest edge at [`MOSS_REFERENCE_EDGE`] (`512` px) without upscaling smaller images:
+///   `scale = (512.0 / max(w, h) as f64).min(1.0)`
+/// - Snap each dimension onto the `16`-pixel DiT patch grid (floored at `16`):
+///   `out_w = ((w as f64 * scale / 16.0).round() as usize * 16).max(16)`
+///   `out_h = ((h as f64 * scale / 16.0).round() as usize * 16).max(16)`
+/// - Resize with Lanczos-3 (`resize_lanczos3_rgb8`) with NO center-cropping.
+pub fn prepare_moss_reference_rgb(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+) -> strassen::Result<(Vec<u8>, u32, u32)> {
+    if width == 0 || height == 0 {
+        return Err(strassen::Error::Config(format!(
+            "MOSS-Image reference dimensions must be non-zero, got {width}x{height}"
+        )));
+    }
+    let expected_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| {
+            strassen::Error::Config(format!(
+                "MOSS-Image reference dimensions overflow RGB8 byte count: {width}x{height}"
+            ))
+        })?;
+    if rgb.len() != expected_bytes {
+        return Err(strassen::Error::Config(format!(
+            "MOSS-Image reference RGB8 length {} != expected {expected_bytes} for {width}x{height}",
+            rgb.len()
+        )));
+    }
+
+    let scale = (f64::from(MOSS_REFERENCE_EDGE) / f64::from(width.max(height))).min(1.0);
+    let out_w = ((f64::from(width) * scale / 16.0).round() as usize * 16).max(16);
+    let out_h = ((f64::from(height) * scale / 16.0).round() as usize * 16).max(16);
+    let out_w_u32 = u32::try_from(out_w).map_err(|_| {
+        strassen::Error::Config(format!("MOSS-Image reference width {out_w} overflows u32"))
+    })?;
+    let out_h_u32 = u32::try_from(out_h).map_err(|_| {
+        strassen::Error::Config(format!("MOSS-Image reference height {out_h} overflows u32"))
+    })?;
+
+    if out_w_u32 == width && out_h_u32 == height {
+        return Ok((rgb.to_vec(), out_w_u32, out_h_u32));
+    }
+
+    let resized = resize_lanczos3_rgb8(
+        rgb,
+        width as usize,
+        height as usize,
+        out_w,
+        out_h,
+        RoundingMode::HalfAwayFromZero,
+    )
+    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+    Ok((resized, out_w_u32, out_h_u32))
 }
 
 /// Logical inference endpoint selected by [`MossImagePipeline::resolve_endpoint`].
@@ -1607,7 +1663,6 @@ impl MossImagePipeline {
         &self,
         ctx: &StepCtx,
         media: &ReferenceMedia,
-        num_refs: usize,
         patch_px: u32,
         latent_channels: usize,
     ) -> strassen::Result<(Vec<u8>, usize, usize)> {
@@ -1626,8 +1681,7 @@ impl MossImagePipeline {
                 )
             })?;
             let (prep_rgb, pw, ph) = if patch_px == MOSS_PATCH_PX {
-                prepare_reference_rgb(&media.bytes, w, h, num_refs)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?
+                prepare_moss_reference_rgb(&media.bytes, w, h)?
             } else {
                 (media.bytes.clone(), w, h)
             };
@@ -1873,7 +1927,6 @@ impl Pipeline for MossImagePipeline {
                 let (tok_bytes, rr, rc) = self.encode_reference_media(
                     &vae_ctx,
                     media,
-                    cond_refs.len(),
                     patch_px,
                     cfg.latent_channels,
                 )?;

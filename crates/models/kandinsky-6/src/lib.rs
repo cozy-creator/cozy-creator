@@ -514,16 +514,16 @@ mod tests {
     #[test]
     fn video_vae_upsample_factors_match_diffusers_and_tiling_roundtrips() {
         // Canonical Diffusers HunyuanVideo3D VAE: down=[1,2,2],[2,2,2],[2,2,2],None;
-        // up=[2,2,2],[2,2,2],[1,2,2],None!
+        // up=[1,2,2],[2,2,2],[2,2,2],None!
         let canon = HunyuanVideoVaeConfig::canonical();
         assert_eq!(canon.downsample_strides(0), Some((1, 2, 2)));
         assert_eq!(canon.downsample_strides(1), Some((2, 2, 2)));
         assert_eq!(canon.downsample_strides(2), Some((2, 2, 2)));
         assert_eq!(canon.downsample_strides(3), None);
 
-        assert_eq!(canon.upsample_factors(0), Some((2, 2, 2)));
+        assert_eq!(canon.upsample_factors(0), Some((1, 2, 2)));
         assert_eq!(canon.upsample_factors(1), Some((2, 2, 2)));
-        assert_eq!(canon.upsample_factors(2), Some((1, 2, 2)));
+        assert_eq!(canon.upsample_factors(2), Some((2, 2, 2)));
         assert_eq!(canon.upsample_factors(3), None);
 
         // Exercise frame-causal MidAttention3D (t > 1) and temporal+spatial tiling on tiny VAE!
@@ -645,5 +645,60 @@ mod tests {
             .expect("V2A foley pipeline");
         assert_eq!(v2a.video_latents, clean_video);
         assert!(v2a.audio_latents.as_ref().unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn projected_text_cache_is_immutable_across_steps() {
+        let engine = Engine::cpu(SmArch::Sm90);
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024).unwrap();
+        let cfg = Kandinsky6Config::tiny_for_test(true);
+        let mut dit = Kandinsky6Dit::load(
+            &cfg,
+            WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 99),
+        )
+        .expect("tiny PiFlow CrossDiT");
+
+        let qwen = ctx
+            .from_host_f32(&vec![0.25f32; 4 * cfg.in_text_dim], [1, 4, cfg.in_text_dim])
+            .unwrap();
+        let clip = ctx
+            .from_host_f32(&vec![-0.15f32; cfg.in_text_dim2], [1, cfg.in_text_dim2])
+            .unwrap();
+        let proj = dit.project_text(&ctx, &qwen, &clip).unwrap();
+        let vt_before = ctx.to_host_f32(&proj.video_text).unwrap();
+        let at_before = ctx.to_host_f32(&proj.audio_text).unwrap();
+
+        let xv = ctx
+            .from_host_f32(&vec![0.1f32; 2 * 2 * 2 * cfg.visual_input_channels()], [1, 2, 2, 2, cfg.visual_input_channels()])
+            .unwrap();
+        let xa = ctx
+            .from_host_f32(&vec![-0.1f32; 3 * cfg.in_audio_dim], [1, 3, cfg.in_audio_dim])
+            .unwrap();
+        let vr = build_video_3d_rope(&ctx, 2, 1, 1, cfg.axes_dims, cfg.scale_factor, 0).unwrap();
+        let ar = build_audio_1d_rope(&ctx, 3, cfg.head_dim_a(), cfg.audio_freqs_scaling).unwrap();
+        let tr_v = build_text_1d_rope(&ctx, 4, cfg.head_dim()).unwrap();
+        let tr_a = build_text_1d_rope(&ctx, 4, cfg.head_dim_a()).unwrap();
+        let mut work = dit.alloc_step_work(&ctx, 1, 2, 3, 4).unwrap();
+
+        // Both work-buffered and unbuffered forward paths must leave ProjectedTextCache bit-identical.
+        let out_a = dit
+            .forward_with_work(
+                &mut ctx, Some(&xv), Some(&xa), &proj, &[1000.0], &[1000.0],
+                Some(&vr), Some(&ar), &tr_v, &tr_a, None, None, Some(&mut work), None,
+            )
+            .unwrap();
+        let out_b = dit
+            .forward_with_work(
+                &mut ctx, Some(&xv), Some(&xa), &proj, &[1000.0], &[1000.0],
+                Some(&vr), Some(&ar), &tr_v, &tr_a, None, None, None, None,
+            )
+            .unwrap();
+
+        assert_eq!(ctx.to_host_f32(&proj.video_text).unwrap(), vt_before);
+        assert_eq!(ctx.to_host_f32(&proj.audio_text).unwrap(), at_before);
+        assert_eq!(
+            ctx.to_host_f32(out_a.video.as_ref().unwrap()).unwrap(),
+            ctx.to_host_f32(out_b.video.as_ref().unwrap()).unwrap()
+        );
     }
 }

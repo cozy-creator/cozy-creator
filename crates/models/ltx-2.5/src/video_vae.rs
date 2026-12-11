@@ -2311,8 +2311,7 @@ impl AutoencoderKLLTX2Video {
                 latents.shape()
             )));
         }
-        let (b, c, f, h, w) = (
-            latents.dim(0)?,
+        let (c, f, h, w) = (
             latents.dim(1)?,
             latents.dim(2)?,
             latents.dim(3)?,
@@ -2329,37 +2328,182 @@ impl AutoencoderKLLTX2Video {
                 "decoder latent grid [F={f}, H={h}, W={w}] must be positive"
             )));
         }
+        let use_causal = causal.unwrap_or(self.config.decoder_causal);
+
+        Ok(self.decoder.with_pinned(ctx, |dec| {
+            self.decode_denormalized_untiled_pinned(ctx, dec, latents, use_causal)
+        })?)
+    }
+
+    fn decode_denormalized_untiled_pinned(
+        &self,
+        ctx: &StepCtx,
+        dec: &VideoDecoderInner,
+        latents: &Tensor,
+        use_causal: bool,
+    ) -> strassen::Result<Tensor> {
+        let (b, f, h, w) = (
+            latents.dim(0)?,
+            latents.dim(2)?,
+            latents.dim(3)?,
+            latents.dim(4)?,
+        );
         let s_ratio = self.config.spatial_compression_ratio();
         let t_ratio = self.config.temporal_compression_ratio();
         let out_t = (f - 1) * t_ratio + 1;
         let out_h = h * s_ratio;
         let out_w = w * s_ratio;
-        let use_causal = causal.unwrap_or(self.config.decoder_causal);
         let dtype = latents.dtype();
+        ctx.scoped_out(
+            [b, self.config.out_channels, out_t, out_h, out_w],
+            dtype,
+            |s, out| {
+                let lat_contig = latents.contiguous(s)?;
+                let mut h_t = dec.conv_in.forward(s, &lat_contig, use_causal)?;
+                h_t = run_resnet_chain_constant_scratch(s, &dec.mid_resnets, &h_t, use_causal)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                for up in &dec.up_blocks {
+                    h_t = up
+                        .forward(s, &h_t, use_causal)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                }
+                h_t = per_channel_rms_norm_3d(s, &h_t, self.config.rms_norm_eps, true)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                let patched = dec.conv_out.forward(s, &h_t, use_causal)?;
+                let pixels =
+                    unpatchify_3d(s, &patched, self.config.patch_size, self.config.patch_size_t)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                copy_into(s, &pixels, out)
+            },
+        )
+    }
 
-        Ok(self.decoder.with_pinned(ctx, |dec| {
-            ctx.scoped_out(
-                [b, self.config.out_channels, out_t, out_h, out_w],
-                dtype,
-                |s, out| {
-                    let mut h_t = dec.conv_in.forward(s, latents, use_causal)?;
-                    h_t = run_resnet_chain_constant_scratch(s, &dec.mid_resnets, &h_t, use_causal)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                    for up in &dec.up_blocks {
-                        h_t = up
-                            .forward(s, &h_t, use_causal)
-                            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                    }
-                    h_t = per_channel_rms_norm_3d(s, &h_t, self.config.rms_norm_eps, true)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                    let patched = dec.conv_out.forward(s, &h_t, use_causal)?;
-                    let pixels =
-                        unpatchify_3d(s, &patched, self.config.patch_size, self.config.patch_size_t)
-                            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                    copy_into(s, &pixels, out)
-                },
-            )
-        })?)
+    /// Conservative peak VRAM estimate (bytes) for an untiled 3D causal decode of a single-batch
+    /// latent volume `[1, C, f, h, w]` at `dtype`.
+    ///
+    /// Accounts for the final full-resolution decoder feature stage (`6×` live activations for
+    /// input/padding/conv/residual/upsampler), the decoded RGB pixel output, and a 512 MiB
+    /// allocator safety margin.
+    pub fn estimate_untiled_decode_vram_bytes(
+        &self,
+        f: usize,
+        h: usize,
+        w: usize,
+        dtype: DType,
+    ) -> usize {
+        if f == 0 || h == 0 || w == 0 {
+            return 0;
+        }
+        let s_ratio = self.config.spatial_compression_ratio();
+        let t_ratio = self.config.temporal_compression_ratio();
+        let out_t = (f - 1).saturating_mul(t_ratio).saturating_add(1);
+        let out_h = h.saturating_mul(s_ratio);
+        let out_w = w.saturating_mul(s_ratio);
+        let elem = dtype.byte_size().max(1);
+
+        let dec_last_c = self
+            .config
+            .decoder_block_out_channels
+            .first()
+            .copied()
+            .unwrap_or(256)
+            / self.config.upsample_factor.first().copied().unwrap_or(1).max(1);
+        let feat_h = out_h / self.config.patch_size.max(1);
+        let feat_w = out_w / self.config.patch_size.max(1);
+        let feat_bytes = dec_last_c
+            .saturating_mul(out_t)
+            .saturating_mul(feat_h)
+            .saturating_mul(feat_w)
+            .saturating_mul(elem);
+        let out_bytes = self
+            .config
+            .out_channels
+            .saturating_mul(out_t)
+            .saturating_mul(out_h)
+            .saturating_mul(out_w)
+            .saturating_mul(elem);
+        feat_bytes
+            .saturating_mul(6)
+            .saturating_add(out_bytes)
+            .saturating_add(512 * 1024 * 1024)
+    }
+
+    fn estimate_tiled_decode_vram_bytes(
+        &self,
+        f: usize,
+        h: usize,
+        w: usize,
+        dtype: DType,
+        tc: Ltx25VideoTileConfig,
+    ) -> usize {
+        if f == 0 || h == 0 || w == 0 {
+            return 0;
+        }
+        let s_ratio = self.config.spatial_compression_ratio();
+        let t_ratio = self.config.temporal_compression_ratio();
+        let out_t = (f - 1).saturating_mul(t_ratio).saturating_add(1);
+        let out_h = h.saturating_mul(s_ratio);
+        let out_w = w.saturating_mul(s_ratio);
+        let elem = dtype.byte_size().max(1);
+
+        let tile_lh = (tc.tile_sample_min_height / s_ratio.max(1)).max(1).min(h);
+        let tile_lw = (tc.tile_sample_min_width / s_ratio.max(1)).max(1).min(w);
+        let tile_peak = self.estimate_untiled_decode_vram_bytes(f, tile_lh, tile_lw, dtype);
+        let full_out_bytes = self
+            .config
+            .out_channels
+            .saturating_mul(out_t)
+            .saturating_mul(out_h)
+            .saturating_mul(out_w)
+            .saturating_mul(elem);
+        // Tiled decode retains `out` + row crops + joined rows (~4× full RGB output) alongside one tile.
+        tile_peak.saturating_add(full_out_bytes.saturating_mul(4))
+    }
+
+    /// Select an [`Ltx25VideoTileConfig`] given live free GPU VRAM (`free_vram_bytes`).
+    ///
+    /// - Preserves `self.config.tiling` when `free_vram_bytes` is `None` (CPU) or comfortably
+    ///   exceeds the untiled decode requirement.
+    /// - Automatically enables spatial tiling when `free_vram_bytes` is below the untiled decode
+    ///   requirement, and tightens tile size (`384×384` stride `320`, then `256×256` stride `192`
+    ///   when divisible by `spatial_compression_ratio()`) if free VRAM is still tight.
+    pub fn select_tiling_for_free_vram(
+        &self,
+        f: usize,
+        h: usize,
+        w: usize,
+        dtype: DType,
+        free_vram_bytes: Option<u64>,
+    ) -> Ltx25VideoTileConfig {
+        let mut tc = self.config.tiling;
+        let Some(free) = free_vram_bytes else {
+            return tc;
+        };
+        let untiled_need = self.estimate_untiled_decode_vram_bytes(f, h, w, dtype) as u64;
+        if free >= untiled_need {
+            return tc;
+        }
+        tc.enabled = true;
+        let s_ratio = self.config.spatial_compression_ratio();
+        for &(tile_px, stride_px) in &[(384usize, 320usize), (256usize, 192usize)] {
+            let cur_need = self.estimate_tiled_decode_vram_bytes(f, h, w, dtype, tc) as u64;
+            if free >= cur_need {
+                break;
+            }
+            if (tc.tile_sample_min_height > tile_px || tc.tile_sample_min_width > tile_px)
+                && tile_px.is_multiple_of(s_ratio)
+                && stride_px.is_multiple_of(s_ratio)
+            {
+                tc = Ltx25VideoTileConfig {
+                    enabled: true,
+                    tile_sample_min_height: tile_px,
+                    tile_sample_min_width: tile_px,
+                    tile_sample_stride_height: stride_px,
+                    tile_sample_stride_width: stride_px,
+                };
+            }
+        }
+        tc
     }
 
     /// Spatially tiled decoder on already-denormalized latents matching Diffusers
@@ -2371,6 +2515,21 @@ impl AutoencoderKLLTX2Video {
         ctx: &StepCtx,
         latents: &Tensor,
         causal: Option<bool>,
+    ) -> Result<Tensor> {
+        let mut tc = self.config.tiling;
+        tc.enabled = true;
+        self.decode_denormalized_with_tiling(ctx, latents, causal, tc)
+    }
+
+    /// Decode already-denormalized latents `[B, 128, f, h, w]` -> `[B, 3, 8*(f - 1) + 1, 32*h, 32*w]`
+    /// using an explicit [`Ltx25VideoTileConfig`] (falling back to untiled when `tc.enabled == false`
+    /// or dims fit within one tile).
+    pub fn decode_denormalized_with_tiling(
+        &self,
+        ctx: &StepCtx,
+        latents: &Tensor,
+        causal: Option<bool>,
+        tc: Ltx25VideoTileConfig,
     ) -> Result<Tensor> {
         latents.validate_live()?;
         if latents.ndim() != 5 {
@@ -2399,7 +2558,9 @@ impl AutoencoderKLLTX2Video {
         }
         let s_ratio = self.config.spatial_compression_ratio();
         let t_ratio = self.config.temporal_compression_ratio();
-        let tc = self.config.tiling;
+        if !tc.enabled {
+            return self.decode_denormalized_untiled(ctx, latents, causal);
+        }
         tc.validate(s_ratio)?;
 
         let tile_lat_min_h = tc.tile_sample_min_height / s_ratio;
@@ -2418,7 +2579,8 @@ impl AutoencoderKLLTX2Video {
         let sample_w = lat_w * s_ratio;
         let dtype = latents.dtype();
 
-        Ok(self.decoder.with_pinned(ctx, |_| {
+        let use_causal = causal.unwrap_or(self.config.decoder_causal);
+        Ok(self.decoder.with_pinned(ctx, |dec| {
             ctx.scoped_out(
                 [b, self.config.out_channels, out_t, sample_h, sample_w],
                 dtype,
@@ -2469,11 +2631,16 @@ impl AutoencoderKLLTX2Video {
                             };
 
                             s.scope(|ts| {
-                                let z_tile =
-                                    latents.narrow(3, i, tile_lh)?.narrow(4, j, tile_lw)?;
-                                let mut tile = self
-                                    .decode_denormalized_untiled(ts, &z_tile, causal)
-                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                let z_tile = latents
+                                    .narrow(3, i, tile_lh)?
+                                    .narrow(4, j, tile_lw)?
+                                    .contiguous(ts)?;
+                                let mut tile = self.decode_denormalized_untiled_pinned(
+                                    ts,
+                                    dec,
+                                    &z_tile,
+                                    use_causal,
+                                )?;
 
                                 if !above_strips.is_empty() {
                                     tile = blend_v(ts, &above_strips[col], &tile, blend_rows)
@@ -2485,16 +2652,18 @@ impl AutoencoderKLLTX2Video {
                                 }
 
                                 if let Some(ref mut dst) = below_strip {
-                                    copy_into(ts, &tile.narrow(3, th - bh, bh)?, dst)?;
+                                    let src = tile.narrow(3, th - bh, bh)?.contiguous(ts)?;
+                                    copy_into(ts, &src, dst)?;
                                 }
                                 if let Some(ref mut dst) = next_left {
-                                    copy_into(ts, &tile.narrow(4, tw - bw, bw)?, dst)?;
+                                    let src = tile.narrow(4, tw - bw, bw)?.contiguous(ts)?;
+                                    copy_into(ts, &src, dst)?;
                                 }
-                                copy_into(
-                                    ts,
-                                    &tile.narrow(3, 0, crop_h)?.narrow(4, 0, crop_w)?,
-                                    &mut crop,
-                                )
+                                let crop_src = tile
+                                    .narrow(3, 0, crop_h)?
+                                    .narrow(4, 0, crop_w)?
+                                    .contiguous(ts)?;
+                                copy_into(ts, &crop_src, &mut crop)
                             })?;
 
                             if let Some(strip) = below_strip {
@@ -2528,15 +2697,7 @@ impl AutoencoderKLLTX2Video {
         latents: &Tensor,
         causal: Option<bool>,
     ) -> Result<Tensor> {
-        let s_ratio = self.config.spatial_compression_ratio();
-        let tc = self.config.tiling;
-        let tile_lat_min_h = tc.tile_sample_min_height / s_ratio;
-        let tile_lat_min_w = tc.tile_sample_min_width / s_ratio;
-        if tc.enabled && (latents.dim(3)? > tile_lat_min_h || latents.dim(4)? > tile_lat_min_w) {
-            self.decode_denormalized_tiled(ctx, latents, causal)
-        } else {
-            self.decode_denormalized_untiled(ctx, latents, causal)
-        }
+        self.decode_denormalized_with_tiling(ctx, latents, causal, self.config.tiling)
     }
 
     /// Denormalize `z * latents_std + latents_mean` and decode to pixel space
@@ -3109,5 +3270,68 @@ mod tests {
         let dec = vae.decode_denormalized_tiled(&ctx, &z, None).unwrap();
         assert_eq!(dec.shape(), &[1, 3, 3, 24, 24]);
         assert!(ctx.to_host_f32(&dec).unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn select_tiling_for_free_vram_enables_and_tightens_under_consumer_vram_pressure() {
+        // Canonical LTX-2.5 geometry (`s_ratio = 32`, `t_ratio = 8`) dry-run loaded via manifest.
+        let mut cfg = Ltx25VideoVaeConfig::ltx25();
+        cfg.tiling.enabled = false;
+        let loader = WeightLoader::manifest();
+        let vae = AutoencoderKLLTX2Video::load(cfg, &loader).unwrap();
+
+        // 720p 5s video (`1280x704`, 121 frames -> latent `[1, 128, 16, 22, 40]`).
+        let (f, h, w) = (16, 22, 40);
+        let untiled_need = vae.estimate_untiled_decode_vram_bytes(f, h, w, DType::Bf16) as u64;
+        assert!(untiled_need > 8 * 1024 * 1024 * 1024);
+
+        // 1. CPU (`None`) and abundant VRAM (`80 GiB` H100) preserve configured `tiling.enabled = false`.
+        assert!(!vae.select_tiling_for_free_vram(f, h, w, DType::Bf16, None).enabled);
+        assert!(
+            !vae.select_tiling_for_free_vram(
+                f,
+                h,
+                w,
+                DType::Bf16,
+                Some(80 * 1024 * 1024 * 1024)
+            )
+            .enabled
+        );
+
+        // 2. Below untiled need (e.g. `8 GiB` free) enables 512px tiling.
+        let tc_mid = vae.select_tiling_for_free_vram(f, h, w, DType::Bf16, Some(8 * 1024 * 1024 * 1024));
+        assert!(tc_mid.enabled);
+        assert_eq!(tc_mid.tile_sample_min_height, 512);
+        assert_eq!(tc_mid.tile_sample_min_width, 512);
+
+        // 3. Very tight VRAM (`2 GiB` free) tightens all the way to `256x256` (stride `192`).
+        let tc_tight = vae.select_tiling_for_free_vram(f, h, w, DType::Bf16, Some(2 * 1024 * 1024 * 1024));
+        assert!(tc_tight.enabled);
+        assert_eq!(tc_tight.tile_sample_min_height, 256);
+        assert_eq!(tc_tight.tile_sample_stride_height, 192);
+        tc_tight.validate(vae.config.spatial_compression_ratio()).unwrap();
+
+        // 4. `decode_denormalized_with_tiling` overrides `config.tiling.enabled = false` cleanly on CPU.
+        let engine = Engine::cpu(SmArch::Sm89);
+        let mut tiny_cfg = tiny_vae_config();
+        tiny_cfg.upsample_residual = vec![false, false];
+        tiny_cfg.decoder_spatial_padding_mode = SpatialPaddingMode::Zeros;
+        tiny_cfg.tiling.enabled = false;
+        let tiny_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 77);
+        let tiny_vae = AutoencoderKLLTX2Video::load(tiny_cfg, &tiny_loader).unwrap();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+        let z = ctx
+            .from_host_f32_as_bf16(&[0.05_f32; 4 * 2 * 6 * 6], [1, 4, 2, 6, 6])
+            .unwrap();
+        let mut forced_tc = tiny_vae.config().tiling;
+        forced_tc.enabled = true;
+        let dec_forced = tiny_vae
+            .decode_denormalized_with_tiling(&ctx, &z, None, forced_tc)
+            .unwrap();
+        let dec_tiled = tiny_vae.decode_denormalized_tiled(&ctx, &z, None).unwrap();
+        assert_eq!(
+            ctx.to_host_f32(&dec_forced).unwrap(),
+            ctx.to_host_f32(&dec_tiled).unwrap()
+        );
     }
 }

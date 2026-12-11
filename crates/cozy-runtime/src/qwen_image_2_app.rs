@@ -59,6 +59,7 @@ use strassen::v1::weights::WeightLoader;
 #[derive(Debug, Clone)]
 pub struct QwenImage2RequestExtras {
     pub reference_images: Vec<ImageInputSource>,
+    pub reference_keys: Vec<String>,
     pub init_image: Option<ImageInputSource>,
     pub strength: f64,
     pub keep_unchanged: bool,
@@ -73,6 +74,7 @@ impl Default for QwenImage2RequestExtras {
     fn default() -> Self {
         Self {
             reference_images: Vec::new(),
+            reference_keys: Vec::new(),
             init_image: None,
             strength: 0.75,
             keep_unchanged: false,
@@ -85,6 +87,52 @@ impl Default for QwenImage2RequestExtras {
     }
 }
 
+/// Rewrite `<key>` prompt mentions matching `packages/qwen-image-2/qwen_image_2/__init__.py::label`
+/// in a single pass so keys cannot collide:
+/// - Multiple references (`count > 1`): `<key>` -> `<imageN>` (1-based).
+/// - Single reference (`count == 1`): `<key>` -> `key.replace('.', " ")`.
+pub fn rewrite_qwen_image_2_prompt_mentions(prompt: &str, reference_keys: &[String]) -> String {
+    if reference_keys.is_empty() || !prompt.contains('<') {
+        return prompt.to_owned();
+    }
+    let multi = reference_keys.len() > 1;
+    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
+    for (idx, key) in reference_keys.iter().enumerate() {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let label = if multi {
+            format!("<image{}>", idx + 1)
+        } else {
+            trimmed.replace('.', " ")
+        };
+        replacements.entry(trimmed).or_insert(label);
+    }
+    if replacements.is_empty() {
+        return prompt.to_owned();
+    }
+
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let candidate = &after_open[..close];
+            if let Some(replacement) = replacements.get(candidate) {
+                out.push_str(replacement);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
 impl QwenImage2RequestExtras {
     /// Parse Qwen-Image 2.1 extensions from a `PrepareRequest` / `Invoke` payload.
     pub fn from_payload(
@@ -95,6 +143,7 @@ impl QwenImage2RequestExtras {
             return Ok(Self::default());
         };
         let mut reference_images = Vec::new();
+        let mut reference_keys = Vec::new();
         if let Some(arr_val) = obj
             .get("reference_images")
             .or_else(|| obj.get("references"))
@@ -111,12 +160,22 @@ impl QwenImage2RequestExtras {
                 ));
             }
             for (i, item) in arr.iter().enumerate() {
+                let key = item
+                    .as_object()
+                    .and_then(|m| {
+                        m.get("key")
+                            .or_else(|| m.get("name"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .to_owned();
                 let src = ImageInputSource::from_json(
                     item,
                     inputs_map,
                     &format!("reference_images[{i}]"),
                 )?;
                 reference_images.push(src);
+                reference_keys.push(key);
             }
         }
         if reference_images.is_empty() {
@@ -127,7 +186,8 @@ impl QwenImage2RequestExtras {
                     extracted.image_references.len()
                 ));
             }
-            for (_, src) in extracted.image_references {
+            for (key, src) in extracted.image_references {
+                reference_keys.push(key);
                 reference_images.push(src);
             }
         }
@@ -180,6 +240,7 @@ impl QwenImage2RequestExtras {
 
         Ok(Self {
             reference_images,
+            reference_keys,
             init_image,
             strength,
             keep_unchanged,
@@ -463,9 +524,12 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         None => None,
     };
 
-    // 2. Extract real Qwen3-VL conditioning via `cozy-llama` or precomputed override.
+    // 2. Rewrite `<key>` prompt mentions and extract real Qwen3-VL conditioning via `cozy-llama`
+    //    or precomputed override.
+    let effective_prompt =
+        rewrite_qwen_image_2_prompt_mentions(&params.prompt, &extras.reference_keys);
     let text_hs = prepare_qwen_image_2_conditioning_cached(
-        &params.prompt,
+        &effective_prompt,
         &ref_rgb_for_llm,
         extras.drop_idx,
         cfg.context_in_dim as usize,
@@ -1662,5 +1726,51 @@ mod tests {
         assert_eq!(heads.hidden_dim, d);
         assert_eq!(stack.compose_lora_set().len(), 1);
         assert!(stack.turbo_lora.as_ref().unwrap().lora.get("img_in").is_some());
+    }
+
+    #[test]
+    fn qwen_image_2_preserves_reference_keys_and_rewrites_mentions_single_and_multi() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert("in0".into(), PathBuf::from("/tmp/kyogre.png"));
+        inputs.insert("in1".into(), PathBuf::from("/tmp/beach.png"));
+
+        // Single reference: `<kyogre.2>` -> `kyogre 2`.
+        let single = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "instructions": {
+                    "text": "paint <kyogre.2> swimming",
+                    "references": [
+                        {"key": "kyogre.2", "type": "image", "input": "in0"}
+                    ]
+                }
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(single.reference_keys, vec!["kyogre.2"]);
+        assert_eq!(
+            rewrite_qwen_image_2_prompt_mentions("paint <kyogre.2> swimming", &single.reference_keys),
+            "paint kyogre 2 swimming"
+        );
+
+        // Multi reference: `<image2>` key + `<beach>` key -> single-pass `<image1>` + `<image2>` without collision!
+        let multi = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": {
+                    "text": "put <image2> on <beach>",
+                    "references": [
+                        {"key": "image2", "type": "image", "input": "in0"},
+                        {"key": "beach", "type": "image", "input": "in1"}
+                    ]
+                }
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(multi.reference_keys, vec!["image2", "beach"]);
+        assert_eq!(
+            rewrite_qwen_image_2_prompt_mentions("put <image2> on <beach>", &multi.reference_keys),
+            "put <image1> on <image2>"
+        );
     }
 }

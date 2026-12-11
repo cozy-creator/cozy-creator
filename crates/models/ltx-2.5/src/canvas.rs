@@ -1349,7 +1349,24 @@ pub fn run_two_stage_av(
         cb,
     )?;
 
-    // 5. Denormalize & decode final video (+ optional audio VAE -> BWE vocoder).
+    // 5. Release Stage-2 DiT ephemeral buffers + idle streamed block VRAM pages before 3D causal
+    //    Video VAE decode (critical on 32 GiB consumer GPUs like RTX 5090 where the 22B 48-block
+    //    DiT fills VRAM during denoising), then denormalize & decode final video (+ optional
+    //    audio VAE -> BWE vocoder) with VRAM-aware spatial tiling.
+    debug_assert_eq!(ctx.scratch().cursor(), 0);
+    pipeline.release_streamed_residency();
+    let free_vram = pipeline
+        .engine()
+        .mem_info()
+        .map(|(used, total)| total.saturating_sub(used));
+    let tile_cfg = video_vae.select_tiling_for_free_vram(
+        s2_grid.latent_frames,
+        s2_grid.latent_height,
+        s2_grid.latent_width,
+        DType::Bf16,
+        free_vram,
+    );
+
     let final_v_5d_norm = unpack_video_latents_2d_to_5d_f32(
         &s2_out_v_packed,
         v_c,
@@ -1375,7 +1392,7 @@ pub fn run_two_stage_av(
             .map_err(|e| strassen::Error::Config(e.to_string()))?;
         let v_denorm_host = s.to_host_f32(&v_denorm_t)?;
         let pixels_t = video_vae
-            .decode_denormalized(s, &v_denorm_t, None)
+            .decode_denormalized_with_tiling(s, &v_denorm_t, None, tile_cfg)
             .map_err(|e| strassen::Error::Config(e.to_string()))?;
         let px_shape = [
             pixels_t.dim(0)?,

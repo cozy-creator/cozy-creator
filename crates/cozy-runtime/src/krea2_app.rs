@@ -20,20 +20,28 @@ use std::time::Instant;
 use krea_2::{
     KREA2_RAW_DEFAULT_GUIDANCE, KREA2_RAW_DEFAULT_STEPS, KREA2_TURBO_DEFAULT_GUIDANCE,
     KREA2_TURBO_DEFAULT_STEPS, Krea2BuiltinAdapter, Krea2ControlMode, Krea2ForwardConditioning,
-    Krea2GenerateParams, Krea2Pipeline, pack_krea2_latents,
+    Krea2GenerateParams, Krea2ImgInOverride, Krea2Pipeline, build_krea2_rope, pack_krea2_latents,
 };
 use serde_json::Value;
-use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::adapter::{
+    AttentionPolicy, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, QuantPolicy,
+    parse_lora_key,
+};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::models::ModelFamily;
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::v1::nn;
 use strassen::v1::tensor::{DType, Layout, Tensor};
+use strassen::v1::weights::{PinnedModule, WeightLoader};
 use strassen::{Error, Result};
+use strassen_components::fixture::convert_bytes_to_f32;
+use strassen_components::rope::persist_rope;
+use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, resolve_krea2_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmRgbImage, SharedLlmClientCache,
+    resolve_krea2_hidden_states_cached, resolve_krea2_hidden_states_with_pictures_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, encode_rgba_with_format,
@@ -41,7 +49,7 @@ use crate::media_io::{
 use crate::minimax_h3_app::resize_rgb8;
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
-use crate::warm_cache::WarmRunnerKey;
+use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
@@ -51,18 +59,56 @@ use krea_2::{Krea2Config, Krea2Transformer2DModel, Krea2Vae, krea2_vae_config};
 use qwen_image_2::QwenImage21VaeConfig;
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
-#[cfg(feature = "cuda")]
-use strassen::v1::weights::WeightLoader;
-#[cfg(feature = "cuda")]
-use tensorfs::store::Checkpoint;
+
+/// Maximum reference image pixel area (1 MP = `1024 * 1024`) before Krea 2 VAE encoding so
+/// 4K/multi-reference inputs never blow up `AutoencoderKLQwenImage` activation VRAM.
+pub const KREA2_MAX_REF_PIXELS: u64 = 1024 * 1024;
+/// Maximum longest side for Krea 2 Identity Edit reference images fed to Qwen3-VL-4B.
+const KREA2_VLM_EDIT_MAX_SIDE: u32 = 768;
+/// Maximum longest side for Krea 2 ai-toolkit control maps fed to Qwen3-VL-4B.
+const KREA2_VLM_CONTROL_MAX_SIDE: u32 = 384;
+/// Default img2img denoise strength when `image` is supplied without explicit `denoise`.
+pub const KREA2_DEFAULT_IMG2IMG_DENOISE: f64 = 0.7;
+
+/// Classification of an active Krea 2 adapter checkpoint slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Krea2AdapterKind {
+    /// Built-in Krea 2 adapter (`edit`, `depth`, `pose`, `lineart`, or `inpaint`).
+    Builtin(Krea2BuiltinAdapter),
+    /// User-supplied caller PEFT LoRA targeting Krea 2 `transformer`.
+    CallerLora,
+}
+
+impl Krea2AdapterKind {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Builtin(adapter) => adapter.as_str(),
+            Self::CallerLora => "lora",
+        }
+    }
+}
+
+/// Active Krea 2 adapter / LoRA checkpoint selected for a single invoke.
+#[derive(Debug, Clone)]
+pub struct Krea2AdapterSlot {
+    pub slot_name: String,
+    pub kind: Krea2AdapterKind,
+    pub checkpoint: Arc<Checkpoint>,
+    pub sha256: String,
+    pub strength: f32,
+}
 
 /// Krea 2 request extensions parsed alongside [`GenerationParams`].
 #[derive(Debug, Clone)]
 pub struct Krea2RequestExtras {
     pub control_mode: Krea2ControlMode,
     pub control_image: Option<ImageInputSource>,
+    pub control_strength: f32,
     pub mask_image: Option<ImageInputSource>,
+    pub init_image: Option<ImageInputSource>,
+    pub denoise: Option<f64>,
     pub reference_images: Vec<ImageInputSource>,
+    pub reference_keys: Vec<String>,
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
     pub negative_hidden_states_path: Option<PathBuf>,
@@ -73,13 +119,477 @@ impl Default for Krea2RequestExtras {
         Self {
             control_mode: Krea2ControlMode::Base,
             control_image: None,
+            control_strength: 1.0,
             mask_image: None,
+            init_image: None,
+            denoise: None,
             reference_images: Vec::new(),
+            reference_keys: Vec::new(),
             output_format: ImageFormat::Png,
             hidden_states_path: None,
             negative_hidden_states_path: None,
         }
     }
+}
+
+fn parse_krea2_control_kind(kind: &str) -> std::result::Result<Krea2BuiltinAdapter, String> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "depth" => Ok(Krea2BuiltinAdapter::Depth),
+        "pose" => Ok(Krea2BuiltinAdapter::Pose),
+        "lineart" => Ok(Krea2BuiltinAdapter::Lineart),
+        "inpaint" => Ok(Krea2BuiltinAdapter::Inpaint),
+        other => Err(format!(
+            "unsupported Krea 2 `control[].kind` {other:?} (expected depth, pose, lineart, or inpaint)"
+        )),
+    }
+}
+
+fn parse_krea2_slot_builtin(slot_name: &str) -> Option<Krea2BuiltinAdapter> {
+    let tail = slot_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(slot_name)
+        .trim()
+        .to_ascii_lowercase();
+    match tail.as_str() {
+        "edit" | "identity_edit" => Some(Krea2BuiltinAdapter::Edit),
+        "depth" | "depth_control" => Some(Krea2BuiltinAdapter::Depth),
+        "pose" | "pose_control" => Some(Krea2BuiltinAdapter::Pose),
+        "lineart" | "lineart_edit" => Some(Krea2BuiltinAdapter::Lineart),
+        "inpaint" | "inpaint_edit" => Some(Krea2BuiltinAdapter::Inpaint),
+        _ => None,
+    }
+}
+
+fn checkpoint_has_krea2_adapter_tensors(ck: &Checkpoint) -> bool {
+    let Some(tf) = ck.header().component("transformer") else {
+        return false;
+    };
+    tf.tensors.iter().any(|t| {
+        parse_lora_key(&t.key).is_some()
+            || t.key == "img_in.modules_to_save.weight"
+            || t.key == "transformer.img_in.modules_to_save.weight"
+    })
+}
+
+/// Extract active Krea 2 built-in adapter (`edit`, `depth`, `pose`, `lineart`, `inpaint`) and
+/// caller PEFT LoRA checkpoint slots for this request.
+///
+/// Callers should filter unbound slots (`!is_slot_unbound(invoke, slot_name)`) before passing
+/// `slots` here. Built-in adapter slots are activated strictly when required by `extras`:
+/// - `edit` (`conradlocke/identity-edit`) when `!extras.reference_images.is_empty()` or
+///   `extras.control_mode == Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit)`;
+/// - `depth` / `pose` / `lineart` / `inpaint` when matching `extras.control_mode` and
+///   `extras.control_strength > 0.0`;
+/// - any other non-companion slot with PEFT LoRA tensors on `"transformer"` is included as
+///   [`Krea2AdapterKind::CallerLora`].
+pub fn extract_krea2_adapter_slots<'a>(
+    primary_checkpoint: &Arc<Checkpoint>,
+    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
+    extras: &Krea2RequestExtras,
+) -> Vec<Krea2AdapterSlot> {
+    let primary_sha = &primary_checkpoint.id().sha256;
+    let wants_edit = !extras.reference_images.is_empty()
+        || extras.control_mode == Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit);
+    let active_control = match extras.control_mode {
+        Krea2ControlMode::Builtin(
+            adapter @ (Krea2BuiltinAdapter::Depth
+            | Krea2BuiltinAdapter::Pose
+            | Krea2BuiltinAdapter::Lineart
+            | Krea2BuiltinAdapter::Inpaint),
+        ) if extras.control_strength > 0.0 => Some((adapter, extras.control_strength)),
+        _ => None,
+    };
+
+    let mut out = Vec::new();
+    for (slot_name, ck) in slots {
+        if Arc::ptr_eq(ck, primary_checkpoint) || &ck.id().sha256 == primary_sha {
+            continue;
+        }
+        if !checkpoint_has_krea2_adapter_tensors(ck) {
+            continue;
+        }
+        if let Some(builtin) = parse_krea2_slot_builtin(slot_name) {
+            match builtin {
+                Krea2BuiltinAdapter::Edit => {
+                    if !wants_edit {
+                        continue;
+                    }
+                    out.push(Krea2AdapterSlot {
+                        slot_name: slot_name.to_owned(),
+                        kind: Krea2AdapterKind::Builtin(Krea2BuiltinAdapter::Edit),
+                        checkpoint: Arc::clone(ck),
+                        sha256: ck.id().sha256.clone(),
+                        strength: 1.0,
+                    });
+                }
+                other => {
+                    let Some((want_adapter, strength)) = active_control else {
+                        continue;
+                    };
+                    if other != want_adapter {
+                        continue;
+                    }
+                    out.push(Krea2AdapterSlot {
+                        slot_name: slot_name.to_owned(),
+                        kind: Krea2AdapterKind::Builtin(other),
+                        checkpoint: Arc::clone(ck),
+                        sha256: ck.id().sha256.clone(),
+                        strength,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if crate::server::is_optional_companion_slot(slot_name) {
+            continue;
+        }
+        let tail = slot_name.rsplit('.').next().unwrap_or(slot_name);
+        if matches!(tail, "model" | "full" | "vae" | "text_encoder") {
+            continue;
+        }
+        out.push(Krea2AdapterSlot {
+            slot_name: slot_name.to_owned(),
+            kind: Krea2AdapterKind::CallerLora,
+            checkpoint: Arc::clone(ck),
+            sha256: ck.id().sha256.clone(),
+            strength: 1.0,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        a.slot_name
+            .cmp(&b.slot_name)
+            .then_with(|| a.sha256.cmp(&b.sha256))
+    });
+    out
+}
+
+/// Build deterministic warm-cache adapter keys for active Krea 2 adapter slots so
+/// [`WarmKrea2Runner`] hot-swaps LoRAs and `img_in.modules_to_save` cleanly on cache hits.
+pub fn krea2_adapter_keys(slots: &[Krea2AdapterSlot]) -> Vec<WarmAdapterKey> {
+    slots
+        .iter()
+        .map(|s| WarmAdapterKey::new(&s.slot_name, &s.sha256, s.kind.tag(), s.strength))
+        .collect()
+}
+
+/// Normalize a Krea 2 LoRA target module key to match `Krea2Transformer2DModel`'s `Linear`
+/// weight names (stripping any leading `diffusion_model.` / `transformer.` / `model.` prefix).
+fn normalize_krea2_lora_target(target: &str) -> String {
+    let mut t = target;
+    for prefix in [
+        "diffusion_model.",
+        "transformer.",
+        "base_model.model.",
+        "model.",
+    ] {
+        if let Some(stripped) = t.strip_prefix(prefix) {
+            t = stripped;
+        }
+    }
+    t.to_owned()
+}
+
+/// Load PEFT LoRA weights from a Krea 2 TensorFS adapter checkpoint (`transformer` component).
+/// Returns `Ok(None)` if the checkpoint contains only `img_in.modules_to_save` weights with no
+/// PEFT LoRA A/B pairs.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn load_krea2_lora_from_checkpoint(
+    name: &str,
+    ck: &Checkpoint,
+    strength: f32,
+) -> Result<Option<LoraAdapter>> {
+    struct Partial {
+        down: Option<(Vec<usize>, Vec<f32>)>,
+        up: Option<(Vec<usize>, Vec<f32>)>,
+        alpha: Option<f32>,
+    }
+    let mut partials: BTreeMap<String, Partial> = BTreeMap::new();
+    let mut config_alpha: Option<f32> = None;
+
+    for comp in ck.components() {
+        let cfg_json: Value =
+            serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
+                .unwrap_or(Value::Null);
+        if config_alpha.is_none() {
+            config_alpha = cfg_json
+                .get("lora_alpha")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32);
+        }
+        for t in &comp.tensors {
+            let Some(parsed) = parse_lora_key(&t.key) else {
+                continue;
+            };
+            let raw = ck.read(&comp.name, &t.key).map_err(|e| {
+                strassen::weights::describe_checkpoint_read_error(
+                    ck,
+                    &comp.name,
+                    Some(&format!("Krea 2 LoRA {name}")),
+                    Some(&t.key),
+                    None,
+                    e,
+                )
+            })?;
+            let vals = convert_bytes_to_f32(t.dtype.name(), &raw)
+                .map_err(|e| Error::Weights(format!("decode Krea 2 LoRA {}: {e}", t.key)))?;
+            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            let target = normalize_krea2_lora_target(&parsed.target_module);
+            let entry = partials.entry(target).or_insert(Partial {
+                down: None,
+                up: None,
+                alpha: None,
+            });
+            match parsed.role {
+                LoraTensorRole::Down => entry.down = Some((shape, vals)),
+                LoraTensorRole::Up => entry.up = Some((shape, vals)),
+                LoraTensorRole::Alpha if vals.len() == 1 => entry.alpha = Some(vals[0]),
+                _ => {}
+            }
+        }
+    }
+
+    if partials.is_empty() {
+        return Ok(None);
+    }
+
+    let mut layers = Vec::with_capacity(partials.len());
+    for (target, p) in partials {
+        let (down_shape, down) = p.down.ok_or_else(|| {
+            Error::Weights(format!("Krea 2 LoRA {name:?} {target} missing lora_A"))
+        })?;
+        let (up_shape, up) = p.up.ok_or_else(|| {
+            Error::Weights(format!("Krea 2 LoRA {name:?} {target} missing lora_B"))
+        })?;
+        if down_shape.len() != 2 || up_shape.len() != 2 || down_shape[0] != up_shape[1] {
+            return Err(Error::Weights(format!(
+                "Krea 2 LoRA {name:?} {target} invalid shapes down={down_shape:?} up={up_shape:?}"
+            )));
+        }
+        let (rank, in_features) = (down_shape[0], down_shape[1]);
+        let out_features = up_shape[0];
+        let alpha = p.alpha.or(config_alpha).unwrap_or(rank as f32);
+        layers.push(LoraLayerDelta::new(
+            target,
+            in_features,
+            out_features,
+            rank,
+            alpha,
+            down,
+            up,
+            None,
+            LoraFormat::DiffusersLora,
+        )?);
+    }
+
+    Ok(Some(LoraAdapter::from_layers(
+        name,
+        LoraFormat::DiffusersLora,
+        strength,
+        layers,
+    )))
+}
+
+/// Load active Krea 2 LoRA set and optional widened `img_in.modules_to_save` control override
+/// from the selected [`Krea2AdapterSlot`]s.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn load_krea2_adapters(
+    engine: &Arc<Engine>,
+    dim: usize,
+    adapter_slots: &[Krea2AdapterSlot],
+) -> Result<(Arc<LoraSet>, Option<PinnedModule<Krea2ImgInOverride>>)> {
+    if adapter_slots.is_empty() {
+        return Ok((LoraSet::empty_arc(), None));
+    }
+
+    let mut set = LoraSet::empty();
+    let mut img_in_override: Option<PinnedModule<Krea2ImgInOverride>> = None;
+
+    for slot in adapter_slots {
+        let adapter_name = format!("{}:{}", slot.slot_name, slot.sha256);
+        if let Some(lora) =
+            load_krea2_lora_from_checkpoint(&adapter_name, &slot.checkpoint, slot.strength)?
+        {
+            set.push(lora);
+        }
+
+        if let Krea2AdapterKind::Builtin(adapter) = slot.kind
+            && adapter.supports_img_in_modules_to_save()
+            && let Some(tf) = slot.checkpoint.header().component("transformer")
+            && let Some(weight_meta) = tf.tensors.iter().find(|t| {
+                t.key == "img_in.modules_to_save.weight"
+                    || t.key == "transformer.img_in.modules_to_save.weight"
+            })
+        {
+            if weight_meta.shape.len() != 2 {
+                return Err(Error::Weights(format!(
+                    "Krea 2 adapter {:?} `{}` expected 2D shape, got {:?}",
+                    slot.slot_name, weight_meta.key, weight_meta.shape
+                )));
+            }
+            let is_prefixed = weight_meta.key.starts_with("transformer.");
+            let control_in_channels = weight_meta.shape[1] as usize;
+            #[cfg(feature = "cuda")]
+            let ov_loader = {
+                let loader = WeightLoader::from_checkpoint_live(
+                    Arc::clone(engine),
+                    Arc::clone(&slot.checkpoint),
+                    "transformer",
+                    QuantPolicy::force_bf16(),
+                )?;
+                if is_prefixed {
+                    loader.pp("transformer")
+                } else {
+                    loader
+                }
+            };
+            #[cfg(not(feature = "cuda"))]
+            let ov_loader = {
+                let _ = engine;
+                let mut host_map = BTreeMap::new();
+                for t in &tf.tensors {
+                    let norm_key = if is_prefixed {
+                        t.key.strip_prefix("transformer.")
+                    } else {
+                        Some(t.key.as_str())
+                    };
+                    if let Some(nk) = norm_key
+                        && nk.starts_with("img_in.modules_to_save.")
+                    {
+                        let raw = slot.checkpoint.read("transformer", &t.key).map_err(|e| {
+                            Error::Weights(format!("failed to read Krea 2 override `{}`: {e}", t.key))
+                        })?;
+                        let bf16_bytes = match &t.dtype {
+                            tensorfs::format::Dtype::BF16 => raw,
+                            tensorfs::format::Dtype::F32 => {
+                                let mut out = Vec::with_capacity(raw.len() / 2);
+                                for chunk in raw.chunks_exact(4) {
+                                    let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                                    out.extend_from_slice(&f32_to_bf16_bits(f).to_le_bytes());
+                                }
+                                out
+                            }
+                            other => {
+                                return Err(Error::Weights(format!(
+                                    "unsupported CPU Krea 2 override dtype {other:?} for `{}`",
+                                    t.key
+                                )));
+                            }
+                        };
+                        host_map.insert(nk.to_owned(), bf16_bytes);
+                    }
+                }
+                WeightLoader::from_host_bytes_map(host_map, 0)
+            };
+            let ov = Krea2ImgInOverride::load(adapter, control_in_channels, dim, &ov_loader)?;
+            img_in_override = Some(ov);
+        }
+    }
+
+    Ok((Arc::new(set), img_in_override))
+}
+
+/// Rewrite `<key>` prompt mentions for Krea 2 reference images in a single pass so keys cannot
+/// collide with each other:
+/// - Single reference (`reference_keys.len() == 1`): `<key>` -> `key.replace('.', " ")`.
+/// - Multiple references (`reference_keys.len() > 1`): `<key>` -> `"image N"` (1-based).
+pub fn rewrite_krea2_prompt_mentions(prompt: &str, reference_keys: &[String]) -> String {
+    if reference_keys.is_empty() || !prompt.contains('<') {
+        return prompt.to_owned();
+    }
+    let single = reference_keys.len() == 1;
+    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
+    for (idx, key) in reference_keys.iter().enumerate() {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let label = if single {
+            trimmed.replace('.', " ")
+        } else {
+            format!("image {}", idx + 1)
+        };
+        replacements.entry(trimmed).or_insert(label);
+    }
+    if replacements.is_empty() {
+        return prompt.to_owned();
+    }
+
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let candidate = &after_open[..close];
+            if let Some(replacement) = replacements.get(candidate) {
+                out.push_str(replacement);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Cap reference image dimensions to at most [`KREA2_MAX_REF_PIXELS`] (`1024 * 1024` = 1 MP)
+/// while preserving aspect ratio and snapping to positive multiples of `stride` (`16` canonically).
+pub fn cap_krea2_reference_dimensions(rw: u32, rh: u32, stride: u32) -> (u32, u32) {
+    let stride = stride.max(1);
+    let rw = rw.max(1);
+    let rh = rh.max(1);
+    let area = u64::from(rw) * u64::from(rh);
+    let (mut tw, mut th) = if area <= KREA2_MAX_REF_PIXELS {
+        (
+            snap_to_positive_stride(rw, stride),
+            snap_to_positive_stride(rh, stride),
+        )
+    } else {
+        let scale = (KREA2_MAX_REF_PIXELS as f64 / area as f64).sqrt();
+        let sw = ((f64::from(rw) * scale) / f64::from(stride)).floor().max(1.0) as u32 * stride;
+        let sh = ((f64::from(rh) * scale) / f64::from(stride)).floor().max(1.0) as u32 * stride;
+        (sw, sh)
+    };
+    while u64::from(tw) * u64::from(th) > KREA2_MAX_REF_PIXELS && (tw > stride || th > stride) {
+        if tw >= th && tw > stride {
+            tw -= stride;
+        } else if th > stride {
+            th -= stride;
+        } else {
+            break;
+        }
+    }
+    (tw.max(stride), th.max(stride))
+}
+
+/// Truncate a Krea 2 sigma schedule (`[1.0, ..., 0.0]`) at `denoise` for img2img execution:
+/// `[denoise, *(s for s in full_sigmas if s < denoise)]`.
+pub fn truncate_krea2_sigmas(full_sigmas: &[f64], denoise: f64) -> Vec<f64> {
+    if denoise >= 1.0 || full_sigmas.len() < 2 {
+        return full_sigmas.to_vec();
+    }
+    let mut out = vec![denoise];
+    out.extend(full_sigmas.iter().copied().filter(|&s| s < denoise));
+    if out.last().copied().unwrap_or(1.0) != 0.0 {
+        out.push(0.0);
+    }
+    out
+}
+
+fn resize_for_vlm_max_side(rgb: &[u8], w: u32, h: u32, max_side: u32) -> (u32, u32, Vec<u8>) {
+    let longest = w.max(h);
+    if longest <= max_side {
+        return (w, h, rgb.to_vec());
+    }
+    let scale = f64::from(max_side) / f64::from(longest);
+    let tw = ((f64::from(w) * scale).round() as u32).max(1);
+    let th = ((f64::from(h) * scale).round() as u32).max(1);
+    (tw, th, resize_rgb8(rgb, w, h, tw, th))
 }
 
 impl Krea2RequestExtras {
@@ -90,18 +600,24 @@ impl Krea2RequestExtras {
         inputs_map: &BTreeMap<String, PathBuf>,
     ) -> std::result::Result<Self, String> {
         let ep_lower = entrypoint.to_ascii_lowercase();
-        let mut control_mode = if ep_lower.contains("depth") {
-            Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth)
+        let (mut control_mode, mut explicit_control_mode) = if ep_lower.contains("depth") {
+            (Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth), true)
         } else if ep_lower.contains("pose") {
-            Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Pose)
+            (Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Pose), true)
         } else if ep_lower.contains("lineart") {
-            Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Lineart)
+            (
+                Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Lineart),
+                true,
+            )
         } else if ep_lower.contains("inpaint") {
-            Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint)
+            (
+                Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint),
+                true,
+            )
         } else if ep_lower.contains("edit") {
-            Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit)
+            (Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit), true)
         } else {
-            Krea2ControlMode::Base
+            (Krea2ControlMode::Base, false)
         };
 
         let Some(obj) = payload.as_object() else {
@@ -129,14 +645,113 @@ impl Krea2RequestExtras {
                     ));
                 }
             };
+            explicit_control_mode = true;
         }
 
-        let control_image = obj
-            .get("control_image")
-            .or_else(|| obj.get("image"))
+        let denoise = match obj.get("denoise").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let d = v
+                    .as_f64()
+                    .ok_or_else(|| "`denoise` must be a number in (0.0, 1.0]".to_owned())?;
+                if !d.is_finite() || d <= 0.0 || d > 1.0 {
+                    return Err(format!(
+                        "Krea 2 `denoise` ({d}) must be finite and in (0.0, 1.0]"
+                    ));
+                }
+                Some(d)
+            }
+            None => None,
+        };
+
+        let mut control_image: Option<ImageInputSource> = None;
+        let mut control_strength: f32 = 1.0;
+
+        // Parse `krea-2.json` schema `control: [{image, kind, strength}]` (first active entry with
+        // `strength > 0.0`, matching `packages/krea-2/krea_2/__init__.py::_control`).
+        if let Some(ctrl_val) = obj.get("control").filter(|v| !v.is_null()) {
+            let arr = ctrl_val
+                .as_array()
+                .ok_or_else(|| "Krea 2 `control` must be a JSON array".to_owned())?;
+            let mut active_count = 0usize;
+            for (idx, item) in arr.iter().enumerate() {
+                let item_obj = item.as_object().ok_or_else(|| {
+                    format!("Krea 2 `control[{idx}]` must be a JSON object")
+                })?;
+                let kind_str = item_obj
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("Krea 2 `control[{idx}]` is missing `kind`"))?;
+                let adapter = parse_krea2_control_kind(kind_str)?;
+                let strength = match item_obj.get("strength").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let s = v.as_f64().ok_or_else(|| {
+                            format!("Krea 2 `control[{idx}].strength` must be a number")
+                        })? as f32;
+                        if !s.is_finite() || !(0.0..=2.0).contains(&s) {
+                            return Err(format!(
+                                "Krea 2 `control[{idx}].strength` ({s}) must be in [0.0, 2.0]"
+                            ));
+                        }
+                        s
+                    }
+                    None => 1.0,
+                };
+                let img_val = item_obj
+                    .get("image")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| format!("Krea 2 `control[{idx}]` is missing `image`"))?;
+                let img_src = ImageInputSource::from_json(
+                    img_val,
+                    inputs_map,
+                    &format!("control[{idx}].image"),
+                )?;
+                if strength > 0.0 {
+                    active_count += 1;
+                    if active_count == 1 {
+                        control_mode = Krea2ControlMode::Builtin(adapter);
+                        control_image = Some(img_src);
+                        control_strength = strength;
+                        explicit_control_mode = true;
+                    }
+                }
+            }
+            if active_count > 1 {
+                tracing::warn!(
+                    active_controls = active_count,
+                    "Krea 2 reads one active control map; using the first entry with strength > 0"
+                );
+            }
+        }
+
+        if control_image.is_none() {
+            control_image = obj
+                .get("control_image")
+                .filter(|v| !v.is_null())
+                .map(|v| ImageInputSource::from_json(v, inputs_map, "control_image"))
+                .transpose()?;
+        }
+
+        let mut init_image = obj
+            .get("init_image")
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "control_image"))
+            .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
             .transpose()?;
+
+        if let Some(img_val) = obj.get("image").filter(|v| !v.is_null()) {
+            let img_src = ImageInputSource::from_json(img_val, inputs_map, "image")?;
+            // Preserve legacy callers passing `{"control_mode": "depth", "image": ...}` (no
+            // `control` array, no `control_image`, no `denoise`), while routing `image` + `denoise`
+            // or `control_mode = Base` to img2img `init_image`!
+            if control_image.is_none()
+                && explicit_control_mode
+                && control_mode != Krea2ControlMode::Base
+                && denoise.is_none()
+            {
+                control_image = Some(img_src);
+            } else if init_image.is_none() {
+                init_image = Some(img_src);
+            }
+        }
 
         let mask_image = obj
             .get("mask_image")
@@ -147,6 +762,7 @@ impl Krea2RequestExtras {
             .transpose()?;
 
         let mut reference_images = Vec::new();
+        let mut reference_keys = Vec::new();
         if let Some(arr_val) = obj
             .get("reference_images")
             .or_else(|| obj.get("references"))
@@ -163,11 +779,21 @@ impl Krea2RequestExtras {
                 ));
             }
             for (i, item) in arr.iter().enumerate() {
+                let key = item
+                    .as_object()
+                    .and_then(|m| {
+                        m.get("key")
+                            .or_else(|| m.get("name"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .to_owned();
                 reference_images.push(ImageInputSource::from_json(
                     item,
                     inputs_map,
                     &format!("reference_images[{i}]"),
                 )?);
+                reference_keys.push(key);
             }
         }
         if reference_images.is_empty() {
@@ -178,9 +804,19 @@ impl Krea2RequestExtras {
                     extracted.image_references.len()
                 ));
             }
-            for (_, src) in extracted.image_references {
+            for (key, src) in extracted.image_references {
+                reference_keys.push(key);
                 reference_images.push(src);
             }
+        }
+
+        // Auto-select `Krea2ControlMode::Builtin(Edit)` when `reference_images` is non-empty and
+        // `control_mode` was not explicitly set to a channel/control adapter.
+        if !reference_images.is_empty()
+            && control_mode == Krea2ControlMode::Base
+            && !explicit_control_mode
+        {
+            control_mode = Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit);
         }
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
@@ -202,8 +838,12 @@ impl Krea2RequestExtras {
         Ok(Self {
             control_mode,
             control_image,
+            control_strength,
             mask_image,
+            init_image,
+            denoise,
             reference_images,
+            reference_keys,
             output_format,
             hidden_states_path,
             negative_hidden_states_path,
@@ -216,6 +856,9 @@ impl Krea2RequestExtras {
         }
         if let Some(ref mut mask) = self.mask_image {
             mask.resolve_inputs(inputs_map);
+        }
+        if let Some(ref mut init) = self.init_image {
+            init.resolve_inputs(inputs_map);
         }
         for r in &mut self.reference_images {
             r.resolve_inputs(inputs_map);
@@ -237,6 +880,37 @@ impl Krea2RequestExtras {
             KREA2_RAW_DEFAULT_GUIDANCE
         }
     }
+}
+
+/// Fetch and validate real Krea 2 Qwen3-VL-4B 12-layer tapped hidden states (with optional
+/// multimodal reference/control pictures) via `cozy-llama` IPC or precomputed `.safetensors`
+/// override (refusing silent fallback!).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_krea2_conditioning_with_pictures_cached(
+    prompt: &str,
+    images: Vec<LlmRgbImage>,
+    labels: bool,
+    expected_concat_dim: usize,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+) -> Result<ExtractedHiddenStates> {
+    let hs = resolve_krea2_hidden_states_with_pictures_cached(
+        llm_cfg,
+        llm_cache,
+        precomputed_override,
+        prompt,
+        images,
+        labels,
+        expected_concat_dim,
+    )?;
+    if hs.hidden_dim != expected_concat_dim {
+        return Err(Error::Config(format!(
+            "Krea 2 Qwen3-VL concatenated hidden_dim ({}) != expected ({expected_concat_dim})",
+            hs.hidden_dim
+        )));
+    }
+    Ok(hs)
 }
 
 /// Fetch and validate real Krea 2 Qwen3-VL-4B 12-layer tapped hidden states via `cozy-llama` IPC
@@ -351,11 +1025,29 @@ struct EncodedKrea2Conditioning {
     channel_control: Option<Tensor>,
     ref_latents: Option<Tensor>,
     ref_grid_shapes: Vec<(usize, usize)>,
+    init_latents: Option<Tensor>,
+    vlm_images: Vec<LlmRgbImage>,
+    vlm_labels: bool,
 }
 
-/// Decode and VAE-encode Krea 2 `control_image` (plus optional inpaint `mask_image`) into
-/// `channel_control`, and `reference_images` (plus `control_image` in `Edit` mode) into
-/// sequence-concatenated `ref_latents` + `ref_grid_shapes`.
+/// Zero transparent RGBA pixels (`alpha < 128`) to black RGB8 (matching Krea 2's inpaint-edit
+/// alpha convention in `packages/krea-2/krea_2/__init__.py::blacked`).
+fn blacked_rgba_to_rgb8(rgba: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.chunks_exact(4) {
+        if px[3] < 128 {
+            rgb.extend_from_slice(&[0, 0, 0]);
+        } else {
+            rgb.extend_from_slice(&px[..3]);
+        }
+    }
+    rgb
+}
+
+/// Decode and VAE-encode Krea 2 `control_image` (plus optional inpaint `mask_image`),
+/// `reference_images` (capped to 1 MP = `1024 * 1024` pixels and encoded inside `ctx.scope` so
+/// multi-ref / 4K inputs never accumulate VAE activations in VRAM), optional img2img
+/// `init_image`, and resized Qwen3-VL-4B grounding images.
 fn encode_krea2_conditioning(
     ctx: &StepCtx,
     pipeline: &Krea2Pipeline,
@@ -370,65 +1062,71 @@ fn encode_krea2_conditioning(
     let patch_size = cfg.patch_size.max(1);
     let vae_scale = (stride as usize) / patch_size;
 
-    // 1. Channel-concat control latent for Depth / Pose / Lineart / Inpaint.
-    let channel_control = match extras.control_mode {
+    // Determine whether the control image uses channel-concat (`img_in.modules_to_save`, e.g.
+    // `depth` or explicit override/mask) or ai-toolkit sequence-concat (`pose`/`lineart`/`inpaint`
+    // without `img_in_override`).
+    let use_channel_control = match extras.control_mode {
+        Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth) => true,
         Krea2ControlMode::Builtin(
-            Krea2BuiltinAdapter::Depth
-            | Krea2BuiltinAdapter::Pose
+            Krea2BuiltinAdapter::Pose
             | Krea2BuiltinAdapter::Lineart
             | Krea2BuiltinAdapter::Inpaint,
-        ) => {
-            let ctrl_src = extras
-                .control_image
-                .as_ref()
-                .expect("validated control_image");
-            let (cw, ch, crgb) = ctrl_src.decode_rgb()?;
-            let ctrl_rgb = if cw == width && ch == height {
-                crgb
-            } else {
-                resize_rgb8(&crgb, cw, ch, width, height)
-            };
+        ) => pipeline.transformer.img_in_override.is_some() || extras.mask_image.is_some(),
+        Krea2ControlMode::Base | Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit) => false,
+    };
 
-            let mask_01: Option<Vec<f32>> = match extras.mask_image {
-                Some(ref mask_src) => {
-                    let (mw, mh, mrgb) = mask_src.decode_rgb()?;
-                    let mask_rgb = if mw == width && mh == height {
-                        mrgb
-                    } else {
-                        resize_rgb8(&mrgb, mw, mh, width, height)
-                    };
-                    let hw = (width as usize) * (height as usize);
-                    let mut mask = Vec::with_capacity(hw);
-                    for i in 0..hw {
-                        let b = i * 3;
-                        let lum = (0.299 * f32::from(mask_rgb[b])
-                            + 0.587 * f32::from(mask_rgb[b + 1])
-                            + 0.114 * f32::from(mask_rgb[b + 2]))
-                            / 255.0;
-                        mask.push(lum.clamp(0.0, 1.0));
-                    }
-                    Some(mask)
+    // 1. Channel-concat control latent (Depth, or Pose/Lineart/Inpaint with `img_in_override`).
+    let channel_control = if use_channel_control {
+        let ctrl_src = extras
+            .control_image
+            .as_ref()
+            .expect("validated control_image");
+        let (cw, ch, crgb) = ctrl_src.decode_rgb()?;
+        let ctrl_rgb = if cw == width && ch == height {
+            crgb
+        } else {
+            resize_rgb8(&crgb, cw, ch, width, height)
+        };
+
+        let mask_01: Option<Vec<f32>> = match extras.mask_image {
+            Some(ref mask_src) => {
+                let (mw, mh, mrgb) = mask_src.decode_rgb()?;
+                let mask_rgb = if mw == width && mh == height {
+                    mrgb
+                } else {
+                    resize_rgb8(&mrgb, mw, mh, width, height)
+                };
+                let hw = (width as usize) * (height as usize);
+                let mut mask = Vec::with_capacity(hw);
+                for i in 0..hw {
+                    let b = i * 3;
+                    let lum = (0.299 * f32::from(mask_rgb[b])
+                        + 0.587 * f32::from(mask_rgb[b + 1])
+                        + 0.114 * f32::from(mask_rgb[b + 2]))
+                        / 255.0;
+                    mask.push(lum.clamp(0.0, 1.0));
                 }
-                None => None,
-            };
+                Some(mask)
+            }
+            None => None,
+        };
 
+        let p2 = patch_size * patch_size;
+        let wants_mask_channels = pipeline
+            .transformer
+            .img_in_override
+            .as_ref()
+            .is_some_and(|ov| ov.control_in_channels == 2 * cfg.in_channels + p2);
+
+        let persisted = ctx.scope(|s| {
             let pixels = upload_rgb8_nchw_bf16(
-                ctx,
+                s,
                 &ctrl_rgb,
                 width as usize,
                 height as usize,
                 mask_01.as_deref(),
             )?;
-            let ctrl_latents = pipeline.encode_image_to_latents(ctx, &pixels)?;
-
-            // If an inpaint `img_in.modules_to_save` override carries an extra packed mask
-            // channel (`2 * in_channels + patch_size^2`), concatenate the downsampled packed mask.
-            let p2 = patch_size * patch_size;
-            let wants_mask_channels = pipeline
-                .transformer
-                .img_in_override
-                .as_ref()
-                .is_some_and(|ov| ov.control_in_channels == 2 * cfg.in_channels + p2);
+            let ctrl_latents = pipeline.encode_image_to_latents(s, &pixels)?;
             let combined_ctrl = if let (Some(mask), true) = (mask_01.as_deref(), wants_mask_channels)
             {
                 let lat_h = (height as usize) / vae_scale;
@@ -441,22 +1139,25 @@ fn encode_krea2_conditioning(
                     lat_h,
                 )
                 .map_err(|e| Error::Config(e.to_string()))?;
-                let mask_nchw = ctx
+                let mask_nchw = s
                     .from_host_f32_as_bf16(&mask_lat, [1, 1, lat_h, lat_w])?
                     .with_layout(Layout::Nchw);
-                let packed_mask = pack_krea2_latents(ctx, &mask_nchw, patch_size)?;
-                nn::cat(ctx, &[&ctrl_latents, &packed_mask], -1)?
+                let packed_mask = pack_krea2_latents(s, &mask_nchw, patch_size)?;
+                nn::cat(s, &[&ctrl_latents, &packed_mask], -1)?
             } else {
                 ctrl_latents
             };
-            Some(persist_krea2_tensor(ctx, &combined_ctrl)?)
-        }
-        Krea2ControlMode::Base | Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit) => None,
+            persist_krea2_tensor(s, &combined_ctrl)
+        })?;
+        Some(persisted)
+    } else {
+        None
     };
 
-    // 2. Sequence-concatenated reference latents (`Edit` uses `control_image` + `reference_images`;
-    //    all other modes encode any provided `reference_images`).
-    let ref_sources: Vec<&ImageInputSource> =
+    // 2. Sequence-concatenated reference latents:
+    //    - Edit / reference_images go first (`before`), capped to 1 MP and encoded in `ctx.scope`.
+    //    - Context-concat control maps (Pose/Lineart/Inpaint without `img_in_override`) go after.
+    let edit_sources: Vec<&ImageInputSource> =
         if extras.control_mode == Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit) {
             extras
                 .control_image
@@ -467,38 +1168,117 @@ fn encode_krea2_conditioning(
             extras.reference_images.iter().collect()
         };
 
-    let (ref_latents, ref_grid_shapes) = if ref_sources.is_empty() {
-        (None, Vec::new())
-    } else {
-        let mut encoded_refs: Vec<Tensor> = Vec::with_capacity(ref_sources.len());
-        let mut grids: Vec<(usize, usize)> = Vec::with_capacity(ref_sources.len());
-        for src in ref_sources {
-            let (rw, rh, rrgb) = src.decode_rgb()?;
-            let tw = snap_to_positive_stride(rw, stride);
-            let th = snap_to_positive_stride(rh, stride);
-            let sized = if tw == rw && th == rh {
-                rrgb
-            } else {
-                resize_rgb8(&rrgb, rw, rh, tw, th)
-            };
-            let pixels = upload_rgb8_nchw_bf16(ctx, &sized, tw as usize, th as usize, None)?;
-            let lat = pipeline.encode_image_to_latents(ctx, &pixels)?;
-            grids.push(((th / stride) as usize, (tw / stride) as usize));
-            encoded_refs.push(lat);
-        }
-        let cat = if encoded_refs.len() == 1 {
-            encoded_refs.pop().expect("len == 1")
-        } else {
-            let slices: Vec<&Tensor> = encoded_refs.iter().collect();
-            nn::cat(ctx, &slices, 1)?
+    let context_control_source: Option<(&ImageInputSource, Krea2BuiltinAdapter)> =
+        match extras.control_mode {
+            Krea2ControlMode::Builtin(
+                adapter @ (Krea2BuiltinAdapter::Pose
+                | Krea2BuiltinAdapter::Lineart
+                | Krea2BuiltinAdapter::Inpaint),
+            ) if !use_channel_control => extras.control_image.as_ref().map(|s| (s, adapter)),
+            _ => None,
         };
-        (Some(persist_krea2_tensor(ctx, &cat)?), grids)
+
+    let mut encoded_refs: Vec<Tensor> =
+        Vec::with_capacity(edit_sources.len() + usize::from(context_control_source.is_some()));
+    let mut grids: Vec<(usize, usize)> = Vec::with_capacity(encoded_refs.capacity());
+    let mut edit_vlm_images: Vec<LlmRgbImage> = Vec::with_capacity(edit_sources.len());
+    let mut control_vlm_images: Vec<LlmRgbImage> = Vec::new();
+
+    for src in &edit_sources {
+        let (rw, rh, rrgb) = src.decode_rgb()?;
+        let (vw, vh, vrgb) = resize_for_vlm_max_side(&rrgb, rw, rh, KREA2_VLM_EDIT_MAX_SIDE);
+        edit_vlm_images.push(LlmRgbImage::new(vw, vh, vrgb)?);
+
+        let (tw, th) = cap_krea2_reference_dimensions(rw, rh, stride);
+        let sized = if tw == rw && th == rh {
+            rrgb
+        } else {
+            resize_rgb8(&rrgb, rw, rh, tw, th)
+        };
+        let lat = ctx.scope(|s| {
+            let pixels = upload_rgb8_nchw_bf16(s, &sized, tw as usize, th as usize, None)?;
+            let raw_lat = pipeline.encode_image_to_latents(s, &pixels)?;
+            persist_krea2_tensor(s, &raw_lat)
+        })?;
+        grids.push(((th / stride) as usize, (tw / stride) as usize));
+        encoded_refs.push(lat);
+    }
+
+    if let Some((ctrl_src, adapter)) = context_control_source {
+        let (rw, rh, rrgb) = if adapter == Krea2BuiltinAdapter::Inpaint {
+            let (aw, ah, rgba) = ctrl_src.decode_rgba()?;
+            (aw, ah, blacked_rgba_to_rgb8(&rgba))
+        } else {
+            ctrl_src.decode_rgb()?
+        };
+        let (vw, vh, vrgb) = resize_for_vlm_max_side(&rrgb, rw, rh, KREA2_VLM_CONTROL_MAX_SIDE);
+        control_vlm_images.push(LlmRgbImage::new(vw, vh, vrgb)?);
+
+        let (tw, th) = cap_krea2_reference_dimensions(rw, rh, stride);
+        let sized = if tw == rw && th == rh {
+            rrgb
+        } else {
+            resize_rgb8(&rrgb, rw, rh, tw, th)
+        };
+        let lat = ctx.scope(|s| {
+            let pixels = upload_rgb8_nchw_bf16(s, &sized, tw as usize, th as usize, None)?;
+            let raw_lat = pipeline.encode_image_to_latents(s, &pixels)?;
+            persist_krea2_tensor(s, &raw_lat)
+        })?;
+        grids.push(((th / stride) as usize, (tw / stride) as usize));
+        encoded_refs.push(lat);
+    }
+
+    let (ref_latents, ref_grid_shapes) = if encoded_refs.is_empty() {
+        (None, Vec::new())
+    } else if encoded_refs.len() == 1 {
+        (Some(encoded_refs.pop().expect("len == 1")), grids)
+    } else {
+        let cat = ctx.scope(|s| {
+            let slices: Vec<&Tensor> = encoded_refs.iter().collect();
+            let c = nn::cat(s, &slices, 1)?;
+            persist_krea2_tensor(s, &c)
+        })?;
+        (Some(cat), grids)
+    };
+
+    // 3. Optional img2img start image encoded at target `(width, height)` inside `ctx.scope`.
+    let init_latents = match extras.init_image {
+        Some(ref init_src) => {
+            let (iw, ih, irgb) = init_src.decode_rgb()?;
+            let sized = if iw == width && ih == height {
+                irgb
+            } else {
+                resize_rgb8(&irgb, iw, ih, width, height)
+            };
+            let lat = ctx.scope(|s| {
+                let pixels =
+                    upload_rgb8_nchw_bf16(s, &sized, width as usize, height as usize, None)?;
+                let raw_lat = pipeline.encode_image_to_latents(s, &pixels)?;
+                persist_krea2_tensor(s, &raw_lat)
+            })?;
+            Some(lat)
+        }
+        None => None,
+    };
+
+    // Grounded VLM pictures: Identity Edit pictures take precedence (`labels = false`); otherwise
+    // ai-toolkit context-concat control maps (`labels = true`).
+    let (vlm_images, vlm_labels) = if !edit_vlm_images.is_empty() {
+        (edit_vlm_images, false)
+    } else if !control_vlm_images.is_empty() {
+        (control_vlm_images, true)
+    } else {
+        (Vec::new(), false)
     };
 
     Ok(EncodedKrea2Conditioning {
         channel_control,
         ref_latents,
         ref_grid_shapes,
+        init_latents,
+        vlm_images,
+        vlm_labels,
     })
 }
 
@@ -553,9 +1333,38 @@ fn execute_krea2_with_ctx<W: Write + Send>(
     let cfg = pipeline.transformer.config.clone();
     let expected_concat_dim = cfg.text_num_layers * cfg.text_dim;
 
-    // 1. Extract real Qwen3-VL-4B 12-layer conditioning (+ negative branch when Krea CFG active).
-    let pos_hs = prepare_krea2_conditioning_cached(
-        &params.prompt,
+    let krea_params = if params.turbo {
+        Krea2GenerateParams::turbo(params.width, params.height)
+    } else {
+        Krea2GenerateParams::raw(params.width, params.height)
+    }
+    .with_steps(params.steps.max(1))
+    .with_guidance(params.guidance_scale);
+
+    let stride = pipeline.pixel_stride();
+    krea_params.validate(stride)?;
+    let (grid_h, grid_w) = krea_params.patch_grid(stride);
+    let img_tokens = grid_h * grid_w;
+
+    // Keep VAE encode/decode & input upload on a separate `vae_ctx` so VAE scratch growth
+    // never reallocates the warm denoising `StepCtx` scratch slab (preserving captured graphs!).
+    let vae_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?
+        .with_quant_policy(QuantPolicy::auto())
+        .with_attn_policy(AttentionPolicy::auto())
+        .with_cancel(Arc::clone(&cancel_flag));
+
+    // 1. Decode & VAE-encode reference/control/init images (each scoped in `vae_ctx.scope` with
+    //    reference area capped to 1 MP) and prepare grounded Qwen3-VL-4B pictures.
+    let encoded_cond =
+        encode_krea2_conditioning(&vae_ctx, pipeline, extras, params.width, params.height, stride)?;
+
+    // 2. Rewrite `<key>` prompt mentions and extract real Qwen3-VL-4B 12-layer conditioning
+    //    (+ negative branch when Krea CFG active), passing grounded multimodal pictures when present.
+    let effective_prompt = rewrite_krea2_prompt_mentions(&params.prompt, &extras.reference_keys);
+    let pos_hs = prepare_krea2_conditioning_with_pictures_cached(
+        &effective_prompt,
+        encoded_cond.vlm_images.clone(),
+        encoded_cond.vlm_labels,
         expected_concat_dim,
         llm_cfg,
         llm_cache,
@@ -563,8 +1372,10 @@ fn execute_krea2_with_ctx<W: Write + Send>(
     )?;
     let use_cfg = params.guidance_scale > 0.0;
     let neg_hs = if use_cfg {
-        Some(prepare_krea2_conditioning_cached(
+        Some(prepare_krea2_conditioning_with_pictures_cached(
             &params.negative_prompt,
+            encoded_cond.vlm_images,
+            encoded_cond.vlm_labels,
             expected_concat_dim,
             llm_cfg,
             llm_cache,
@@ -573,13 +1384,6 @@ fn execute_krea2_with_ctx<W: Write + Send>(
     } else {
         None
     };
-
-    // Keep VAE encode/decode & input upload on a separate `vae_ctx` so VAE scratch growth
-    // never reallocates the warm denoising `StepCtx` scratch slab (preserving captured graphs!).
-    let vae_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?
-        .with_quant_policy(QuantPolicy::auto())
-        .with_attn_policy(AttentionPolicy::auto())
-        .with_cancel(Arc::clone(&cancel_flag));
 
     let mut local_denoise_ctx = if warm_denoise_ctx.is_none() {
         Some(
@@ -618,27 +1422,31 @@ fn execute_krea2_with_ctx<W: Write + Send>(
         None => None,
     };
 
-    let krea_params = if params.turbo {
-        Krea2GenerateParams::turbo(params.width, params.height)
-    } else {
-        Krea2GenerateParams::raw(params.width, params.height)
-    }
-    .with_steps(params.steps.max(1))
-    .with_guidance(params.guidance_scale);
-
-    let stride = pipeline.pixel_stride();
-    krea_params.validate(stride)?;
-    let (grid_h, grid_w) = krea_params.patch_grid(stride);
-    let img_tokens = grid_h * grid_w;
+    let img2img_denoise = encoded_cond
+        .init_latents
+        .as_ref()
+        .map(|_| extras.denoise.unwrap_or(KREA2_DEFAULT_IMG2IMG_DENOISE))
+        .filter(|&d| d < 1.0);
+    let img2img_sigmas = match img2img_denoise {
+        Some(d) => {
+            let full = pipeline.schedule(&krea_params)?;
+            Some(truncate_krea2_sigmas(&full, d))
+        }
+        None => None,
+    };
+    let img2img_clean_f32: Option<Vec<f32>> = match (&encoded_cond.init_latents, img2img_denoise) {
+        (Some(clean), Some(_)) => Some(clean.to_host_f32(&vae_ctx)?),
+        _ => None,
+    };
 
     let num_images = params.num_images.max(1);
-    let steps_per_img = krea_params.steps.max(1) as u64;
+    let steps_per_img = match img2img_sigmas.as_ref() {
+        Some(s) => s.len().saturating_sub(1).max(1) as u64,
+        None => krea_params.steps.max(1) as u64,
+    };
     let total_steps_all = steps_per_img * u64::from(num_images);
     let mut images = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;
-
-    let encoded_cond =
-        encode_krea2_conditioning(&vae_ctx, pipeline, extras, params.width, params.height, stride)?;
 
     let cond = Krea2ForwardConditioning {
         mode: extras.control_mode,
@@ -655,7 +1463,19 @@ fn execute_krea2_with_ctx<W: Write + Send>(
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let noise_f32 =
             deterministic_gaussian_f32(img_seed ^ 0x4b52_4541_3200_0001, img_tokens * cfg.in_channels);
-        let noise_bf16: Vec<u8> = noise_f32
+        let start_f32: Vec<f32> = match (&img2img_clean_f32, img2img_sigmas.as_ref()) {
+            (Some(clean), Some(sigmas)) => {
+                let t0 = sigmas[0] as f32;
+                let one_minus_t0 = 1.0 - t0;
+                noise_f32
+                    .iter()
+                    .zip(clean.iter())
+                    .map(|(&n, &c)| t0 * n + one_minus_t0 * c)
+                    .collect()
+            }
+            _ => noise_f32,
+        };
+        let noise_bf16: Vec<u8> = start_f32
             .iter()
             .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
             .collect();
@@ -666,17 +1486,87 @@ fn execute_krea2_with_ctx<W: Write + Send>(
         let mut last_step_at = Instant::now();
         let mut io_err: Option<std::io::Error> = None;
         let strip_cfg = qwen_image_2::vae::RowStripConfig::default();
-        let denoise_res = pipeline.denoise(
-            denoise_ctx,
-            &init_latents,
-            &pos_t,
-            neg_t.as_ref(),
-            &krea_params,
-            &cond,
-            |step_idx, _total, _sigma| {
-                if io_err.is_some() || cancel_flag.load(Ordering::Acquire) {
-                    return;
+
+        let final_latents = if let Some(ref sigmas) = img2img_sigmas {
+            denoise_ctx.begin_step();
+            let total_img_steps = sigmas.len().saturating_sub(1);
+            let fused_pos = {
+                let tmp = pipeline
+                    .transformer
+                    .fuse_text(denoise_ctx, &pos_t, cond.text_row_bias)?;
+                persist_krea2_tensor(denoise_ctx, &tmp)?
+            };
+            let rope_pos = {
+                let tmp = build_krea2_rope(
+                    denoise_ctx,
+                    &pipeline.transformer.config,
+                    pos_t.dim(1)?,
+                    grid_h,
+                    grid_w,
+                    &cond.ref_grid_shapes,
+                )?;
+                persist_rope(denoise_ctx, &tmp)?
+            };
+            let (fused_neg, rope_neg) = if let Some(ref neg_in) = neg_t {
+                let f_tmp = pipeline
+                    .transformer
+                    .fuse_text(denoise_ctx, neg_in, cond.neg_text_row_bias)?;
+                let f_neg = persist_krea2_tensor(denoise_ctx, &f_tmp)?;
+                let r_tmp = build_krea2_rope(
+                    denoise_ctx,
+                    &pipeline.transformer.config,
+                    neg_in.dim(1)?,
+                    grid_h,
+                    grid_w,
+                    &cond.ref_grid_shapes,
+                )?;
+                let r_neg = persist_rope(denoise_ctx, &r_tmp)?;
+                (Some(f_neg), Some(r_neg))
+            } else {
+                (None, None)
+            };
+            let mut lat = persist_krea2_tensor(denoise_ctx, &init_latents)?;
+            let mut v_cond_buf =
+                denoise_ctx.alloc_persistent([1, img_tokens, cfg.out_channels], DType::Bf16)?;
+            let mut v_uncond_buf = if use_cfg {
+                Some(
+                    denoise_ctx
+                        .alloc_persistent([1, img_tokens, cfg.out_channels], DType::Bf16)?,
+                )
+            } else {
+                None
+            };
+            for (step_idx, win) in sigmas.windows(2).enumerate() {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Ok((Vec::new(), true, peak_vram_bytes));
                 }
+                let step_cond = Krea2ForwardConditioning {
+                    mode: cond.mode,
+                    channel_control: cond.channel_control,
+                    ref_latents: cond.ref_latents,
+                    ref_grid_shapes: cond.ref_grid_shapes.clone(),
+                    row_bias: cond.row_bias,
+                    neg_row_bias: cond.neg_row_bias,
+                    text_row_bias: cond.text_row_bias,
+                    neg_text_row_bias: cond.neg_text_row_bias,
+                    step_idx,
+                    total_steps: total_img_steps,
+                };
+                pipeline.denoise_step(
+                    denoise_ctx,
+                    &mut lat,
+                    &fused_pos,
+                    fused_neg.as_ref(),
+                    &rope_pos,
+                    rope_neg.as_ref(),
+                    win[0],
+                    win[1],
+                    krea_params.guidance,
+                    &step_cond,
+                    None,
+                    &mut v_cond_buf,
+                    v_uncond_buf.as_mut(),
+                )?;
                 let step_ms = last_step_at.elapsed().as_secs_f64() * 1000.0;
                 last_step_at = Instant::now();
                 let pos = u64::from(img_idx) * steps_per_img + (step_idx as u64) + 1;
@@ -689,18 +1579,48 @@ fn execute_krea2_with_ctx<W: Write + Send>(
                     step_ms,
                     pos,
                 ) {
-                    io_err = Some(err);
-                    cancel_flag.store(true, Ordering::Release);
+                    return Err(Error::Io(err));
                 }
-            },
-        );
-        if let Some(e) = io_err {
-            return Err(Error::Io(e));
-        }
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
-        }
-        let denoise_out = denoise_res?;
+            }
+            lat
+        } else {
+            let denoise_res = pipeline.denoise(
+                denoise_ctx,
+                &init_latents,
+                &pos_t,
+                neg_t.as_ref(),
+                &krea_params,
+                &cond,
+                |step_idx, _total, _sigma| {
+                    if io_err.is_some() || cancel_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let step_ms = last_step_at.elapsed().as_secs_f64() * 1000.0;
+                    last_step_at = Instant::now();
+                    let pos = u64::from(img_idx) * steps_per_img + (step_idx as u64) + 1;
+                    if let Err(err) = send_progress_frame(
+                        writer,
+                        request_id,
+                        "denoising",
+                        pos,
+                        total_steps_all,
+                        step_ms,
+                        pos,
+                    ) {
+                        io_err = Some(err);
+                        cancel_flag.store(true, Ordering::Release);
+                    }
+                },
+            );
+            if let Some(e) = io_err {
+                return Err(Error::Io(e));
+            }
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok((Vec::new(), true, peak_vram_bytes));
+            }
+            denoise_res?.latents
+        };
+
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);
         }
@@ -715,7 +1635,7 @@ fn execute_krea2_with_ctx<W: Write + Send>(
         vae_ctx.begin_step();
         let decoded = pipeline.decode_latents_image(
             &vae_ctx,
-            &denoise_out.latents,
+            &final_latents,
             krea_params.width,
             krea_params.height,
             Some(&strip_cfg),
@@ -782,6 +1702,7 @@ pub(crate) fn build_krea2_warm_key(
 pub(crate) struct WarmKrea2Runner {
     pipeline: Krea2Pipeline,
     denoise_ctx: StepCtx,
+    active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
 
@@ -799,6 +1720,7 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
     request_id: &str,
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
+    adapter_slots: &[Krea2AdapterSlot],
     warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
@@ -826,6 +1748,7 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
             )
         })?;
 
+    let requested_adapters = krea2_adapter_keys(adapter_slots);
     let quant_policy = QuantPolicy::auto();
     let warm_key = build_krea2_warm_key(
         device,
@@ -840,7 +1763,21 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
         let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
-        Some(WarmRunner::Krea2(runner)) => *runner,
+        Some(WarmRunner::Krea2(mut runner)) => {
+            if runner.active_adapters != requested_adapters {
+                let dim = runner.pipeline.transformer.config.dim;
+                let (lora_set, img_in_override) =
+                    load_krea2_adapters(&runner.engine, dim, adapter_slots)?;
+                runner.denoise_ctx.set_loras(lora_set);
+                runner
+                    .pipeline
+                    .transformer
+                    .set_img_in_override(img_in_override)?;
+                runner.pipeline.clear_graph_cache();
+                runner.active_adapters = requested_adapters;
+            }
+            *runner
+        }
         _ => {
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -862,7 +1799,11 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
                 quant_policy,
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-            let transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
+            let mut transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
+
+            let (lora_set, img_in_override) =
+                load_krea2_adapters(&engine, dit_cfg.dim, adapter_slots)?;
+            transformer.set_img_in_override(img_in_override)?;
 
             let vae_comp = vae_source
                 .component("vae")
@@ -881,10 +1822,12 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
             let pipeline = Krea2Pipeline::new(transformer, Some(vae));
             let denoise_ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
                 .with_quant_policy(QuantPolicy::auto())
-                .with_attn_policy(AttentionPolicy::auto());
+                .with_attn_policy(AttentionPolicy::auto())
+                .with_loras(lora_set);
             WarmKrea2Runner {
                 pipeline,
                 denoise_ctx,
+                active_adapters: requested_adapters,
                 engine,
             }
         }
@@ -1267,11 +2210,303 @@ mod tests {
             .unwrap();
         let inpaint_extras = Krea2RequestExtras {
             control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint),
-            control_image: Some(ImageInputSource::Path(ctrl_webp)),
+            control_image: Some(ImageInputSource::Path(ctrl_webp.clone())),
             mask_image: Some(ImageInputSource::Path(mask_webp)),
             ..Krea2RequestExtras::default()
         };
         let inpaint_png = run_case(&mut pipeline, "inpaint-ov", &inpaint_extras).unwrap();
         assert_eq!(&inpaint_png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // G. Img2img (Base + init_image + denoise < 1.0) executes cleanly and differs from Base!
+        pipeline.transformer.set_img_in_override(None).unwrap();
+        let img2img_extras = Krea2RequestExtras {
+            control_mode: Krea2ControlMode::Base,
+            init_image: Some(ImageInputSource::Path(ctrl_webp)),
+            denoise: Some(0.55),
+            ..Krea2RequestExtras::default()
+        };
+        let img2img_png = run_case(&mut pipeline, "img2img", &img2img_extras).unwrap();
+        assert_eq!(&img2img_png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_ne!(
+            img2img_png, base_png,
+            "Krea 2 img2img with init_image + denoise must condition start latents"
+        );
+    }
+
+    #[test]
+    fn krea2_schema_parsing_auto_edit_mentions_cap_and_img2img_validation() {
+        // 1. Prompt with single image reference auto-selects Edit and preserves key.
+        let mut inputs = BTreeMap::new();
+        inputs.insert("in0".into(), PathBuf::from("/tmp/portrait.png"));
+        inputs.insert("in1".into(), PathBuf::from("/tmp/bg.png"));
+        let edit_single = Krea2RequestExtras::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "make <alice.1> smile in rain",
+                    "references": [
+                        {"key": "alice.1", "type": "image", "input": "in0"}
+                    ]
+                }
+            }),
+            "generate_turbo",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            edit_single.control_mode,
+            Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit)
+        );
+        assert_eq!(edit_single.reference_images.len(), 1);
+        assert_eq!(edit_single.reference_keys, vec!["alice.1"]);
+        assert_eq!(
+            rewrite_krea2_prompt_mentions(
+                "make <alice.1> smile in rain",
+                &edit_single.reference_keys
+            ),
+            "make alice 1 smile in rain"
+        );
+
+        // 2. Multi-ref prompt rewrites `<key>` -> `"image N"` (1-based, single-pass).
+        let edit_multi = Krea2RequestExtras::from_payload(
+            &json!({
+                "instructions": {
+                    "text": "place <subject> inside <scene.2>",
+                    "references": [
+                        {"key": "subject", "type": "image", "input": "in0"},
+                        {"key": "scene.2", "type": "image", "input": "in1"}
+                    ]
+                }
+            }),
+            "image",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            edit_multi.control_mode,
+            Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit)
+        );
+        assert_eq!(
+            rewrite_krea2_prompt_mentions(
+                "place <subject> inside <scene.2>",
+                &edit_multi.reference_keys
+            ),
+            "place image 1 inside image 2"
+        );
+
+        // 3. `control: [{image, kind, strength}]` skips strength 0 and selects first active entry.
+        let ctrl = Krea2RequestExtras::from_payload(
+            &json!({
+                "control": [
+                    {"image": {"file": "in0"}, "kind": "pose", "strength": 0.0},
+                    {"image": {"file": "in1"}, "kind": "depth", "strength": 0.85}
+                ],
+                "image": {"file": "in0"},
+                "denoise": 0.6
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            ctrl.control_mode,
+            Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth)
+        );
+        assert!((ctrl.control_strength - 0.85).abs() < 1e-6);
+        assert!(ctrl.control_image.is_some());
+        assert!(ctrl.init_image.is_some());
+        assert_eq!(ctrl.denoise, Some(0.6));
+        assert!(validate_krea2_control_inputs(&ctrl).is_ok());
+
+        // 4. `Base` + `image` + `denoise` routes to `init_image` and passes validation!
+        let img2img = Krea2RequestExtras::from_payload(
+            &json!({
+                "image": {"file": "in0"},
+                "denoise": 0.75
+            }),
+            "generate_turbo",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(img2img.control_mode, Krea2ControlMode::Base);
+        assert!(img2img.control_image.is_none());
+        assert!(img2img.init_image.is_some());
+        assert_eq!(img2img.denoise, Some(0.75));
+        assert!(validate_krea2_control_inputs(&img2img).is_ok());
+
+        // 5. 1 MP reference cap preserves aspect ratio on 16px grid and caps 4K refs <= 1024*1024.
+        let (w4k, h4k) = cap_krea2_reference_dimensions(3840, 2160, 16);
+        assert!(u64::from(w4k) * u64::from(h4k) <= KREA2_MAX_REF_PIXELS);
+        assert_eq!(w4k % 16, 0);
+        assert_eq!(h4k % 16, 0);
+        assert!(w4k > h4k);
+        let (w_small, h_small) = cap_krea2_reference_dimensions(512, 768, 16);
+        assert_eq!((w_small, h_small), (512, 768));
+
+        // 6. Truncate sigmas for img2img.
+        let truncated = truncate_krea2_sigmas(&[1.0, 0.8, 0.6, 0.4, 0.2, 0.0], 0.65);
+        assert_eq!(truncated, vec![0.65, 0.6, 0.4, 0.2, 0.0]);
+    }
+
+    #[test]
+    fn krea2_extract_adapter_slots_selects_active_edit_control_and_caller_lora() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfsDtype, Header, Location,
+            Tensor as TfsTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let make_ck = |tensors: Vec<(&str, Vec<u64>, Vec<u8>)>| -> Arc<Checkpoint> {
+            let mut blobs = Vec::new();
+            let mut entries = Vec::new();
+            for (idx, (key, shape, bytes)) in tensors.into_iter().enumerate() {
+                let len = bytes.len() as u64;
+                let obj = store.put_bytes(&bytes).unwrap();
+                blobs.push(obj);
+                entries.push(TfsTensor {
+                    key: key.to_owned(),
+                    dtype: TfsDtype::F32,
+                    shape,
+                    body: Body::Data(Location {
+                        chunk: idx as u64,
+                        offset: 0,
+                        length: len,
+                    }),
+                });
+            }
+            let header = Header::new(
+                blobs,
+                None,
+                vec![Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("krea_2", "1", "Krea2Adapter"),
+                    config: Config::new(),
+                    tensors: entries,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                }],
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let hdr_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint(&hdr_ref).unwrap())
+        };
+
+        let f32_bytes = |n: usize, v: f32| -> Vec<u8> {
+            vec![v; n]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect()
+        };
+
+        let primary = make_ck(vec![("img_in.weight", vec![4, 4], f32_bytes(16, 0.1))]);
+        let edit_ck = make_ck(vec![
+            (
+                "transformer_blocks.0.attn.to_q.lora_A.weight",
+                vec![2, 4],
+                f32_bytes(8, 0.25),
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.lora_B.weight",
+                vec![4, 2],
+                f32_bytes(8, 0.5),
+            ),
+        ]);
+        let depth_ck = make_ck(vec![
+            ("img_in.modules_to_save.weight", vec![4, 8], f32_bytes(32, 0.1)),
+            ("img_in.modules_to_save.bias", vec![4], f32_bytes(4, 0.0)),
+        ]);
+        let pose_ck = make_ck(vec![
+            (
+                "transformer_blocks.0.attn.to_k.lora_A.weight",
+                vec![2, 4],
+                f32_bytes(8, 0.2),
+            ),
+            (
+                "transformer_blocks.0.attn.to_k.lora_B.weight",
+                vec![4, 2],
+                f32_bytes(8, 0.3),
+            ),
+        ]);
+        let caller_ck = make_ck(vec![
+            (
+                "transformer_blocks.0.ff.gate.lora_A.weight",
+                vec![2, 4],
+                f32_bytes(8, 0.4),
+            ),
+            (
+                "transformer_blocks.0.ff.gate.lora_B.weight",
+                vec![4, 2],
+                f32_bytes(8, 0.6),
+            ),
+        ]);
+
+        let all_slots: Vec<(&str, &Arc<Checkpoint>)> = vec![
+            ("generate.models.edit", &edit_ck),
+            ("generate.models.depth", &depth_ck),
+            ("generate.models.pose", &pose_ck),
+            ("custom_style", &caller_ck),
+        ];
+
+        // Base request: only caller LoRA is selected; built-in edit/depth/pose stay dormant.
+        let base_slots =
+            extract_krea2_adapter_slots(&primary, all_slots.clone(), &Krea2RequestExtras::default());
+        assert_eq!(base_slots.len(), 1);
+        assert_eq!(base_slots[0].slot_name, "custom_style");
+        assert_eq!(base_slots[0].kind, Krea2AdapterKind::CallerLora);
+
+        // Edit + Depth request: selects edit, depth (with strength 0.8), and caller LoRA, not pose!
+        let active_extras = Krea2RequestExtras {
+            control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
+            control_image: Some(ImageInputSource::Path(PathBuf::from("d.png"))),
+            control_strength: 0.8,
+            reference_images: vec![ImageInputSource::Path(PathBuf::from("r.png"))],
+            ..Krea2RequestExtras::default()
+        };
+        let active_slots = extract_krea2_adapter_slots(&primary, all_slots, &active_extras);
+        let names: Vec<&str> = active_slots.iter().map(|s| s.slot_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["custom_style", "generate.models.depth", "generate.models.edit"]
+        );
+        let depth_slot = active_slots
+            .iter()
+            .find(|s| s.kind == Krea2AdapterKind::Builtin(Krea2BuiltinAdapter::Depth))
+            .unwrap();
+        assert!((depth_slot.strength - 0.8).abs() < 1e-6);
+        assert_eq!(krea2_adapter_keys(&active_slots).len(), 3);
+
+        // Verify loading PEFT LoRAs + `img_in.modules_to_save` override end-to-end on CPU!
+        let engine = Engine::cpu(SmArch::Sm120);
+        let (lora_set, img_in_ov) = load_krea2_adapters(&engine, 4, &active_slots).unwrap();
+        assert_eq!(lora_set.adapters().len(), 2); // custom_style + edit
+        let ov = img_in_ov.expect("depth img_in.modules_to_save override loaded");
+        assert_eq!(ov.adapter, Krea2BuiltinAdapter::Depth);
+        assert_eq!(ov.control_in_channels, 8);
+
+        // Also verify prefixed `transformer.img_in.modules_to_save.*` keys load cleanly.
+        let prefixed_depth_ck = make_ck(vec![
+            (
+                "transformer.img_in.modules_to_save.weight",
+                vec![4, 8],
+                f32_bytes(32, 0.1),
+            ),
+            (
+                "transformer.img_in.modules_to_save.bias",
+                vec![4],
+                f32_bytes(4, 0.0),
+            ),
+        ]);
+        let prefixed_slots = extract_krea2_adapter_slots(
+            &primary,
+            vec![("generate.models.depth", &prefixed_depth_ck)],
+            &active_extras,
+        );
+        let (_, prefixed_ov) = load_krea2_adapters(&engine, 4, &prefixed_slots).unwrap();
+        let prefixed_ov = prefixed_ov.expect("prefixed transformer.img_in.modules_to_save loaded");
+        assert_eq!(prefixed_ov.adapter, Krea2BuiltinAdapter::Depth);
+        assert_eq!(prefixed_ov.control_in_channels, 8);
     }
 }

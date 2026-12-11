@@ -648,6 +648,9 @@ pub fn execute_ltx25_with_components<W: Write + Send>(
         &padded_text_bf16,
         [1, padded_seq_len, text_encoder_dim],
     )?;
+    // Free ~367 MiB host staging buffer now that `text_tensor` is uploaded.
+    drop(padded_text_bf16);
+    drop(text_hs);
 
     let (first_low, first_full) = if let Some(ref src) = req.first_frame {
         let (iw, ih, irgb) = src.decode_rgb()?;
@@ -807,6 +810,7 @@ pub(crate) struct WarmLtx25Runner {
 #[cfg(feature = "cuda")]
 impl WarmLtx25Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.pipeline.deactivate_plan();
         self.pipeline.engine().release_ephemeral_buffers();
     }
 }

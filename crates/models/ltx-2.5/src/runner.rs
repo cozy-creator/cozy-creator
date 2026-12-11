@@ -784,6 +784,27 @@ impl Ltx25Pipeline {
         &self.engine
     }
 
+    /// Deactivate the DiT `StreamedBlocks` `varena::Plan` and drain lookahead prefetching without
+    /// discarding host-RAM weight regions.
+    pub fn deactivate_plan(&mut self) {
+        self.weights.blocks.deactivate_plan();
+    }
+
+    /// Release ephemeral DiT GPU scratch buffers, deactivate the streamed-block `varena::Plan`,
+    /// and reclaim idle physical VRAM pages back to CUDA while keeping host-RAM `PackedHostRegion`
+    /// weight buffers intact for fast warm reuse.
+    ///
+    /// Call after Stage-2 denoising and before 3D causal Video VAE decode so consumer GPUs
+    /// (`<= 32 GiB`, e.g. RTX 5090) have full VRAM headroom for VAE decode without OOM.
+    pub fn release_streamed_residency(&mut self) {
+        self.weights.blocks.deactivate_plan();
+        self.engine.release_ephemeral_buffers();
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let _ = strassen::alloc::reclaim_idle(self.engine.device_ordinal(), true);
+        }
+    }
+
     /// Execute a full multi-step Audio+Video denoising pass (supports T2V and I2V per-frame AdaLN).
     #[allow(clippy::too_many_arguments)]
     pub fn denoise(
