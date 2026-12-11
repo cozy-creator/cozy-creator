@@ -39,6 +39,9 @@ use crate::fibo2_app::Fibo2RequestExtras;
 #[cfg(feature = "cuda")]
 use crate::fibo2_app::extract_fibo2_lora_slots;
 use crate::ideogram_4_6_app::Ideogram46RequestExtras;
+use crate::hy_nomas_app::{
+    HyNomasRequest, run_hy_nomas_synthetic_pipeline, write_hy_nomas_spool_outputs,
+};
 #[cfg(feature = "cuda")]
 use crate::ideogram_4_6_app::extract_ideogram46_lora_slots;
 #[cfg(feature = "cuda")]
@@ -425,6 +428,7 @@ struct PreparedCall {
     p_h3_image: Option<PH3ImageRequest>,
     ltx25: Option<Ltx25Request>,
     kandinsky6: Option<Kandinsky6Request>,
+    hy_nomas: Option<HyNomasRequest>,
     qwen_image_2_extras: QwenImage2RequestExtras,
     flux3_klein_extras: Flux3KleinRequestExtras,
     krea2_extras: Krea2RequestExtras,
@@ -2145,6 +2149,14 @@ impl ExecutorSession {
                     text_tokens: 128,
                     reference_tokens: 0,
                 },
+                ModelFamily::HyNomas => DenoiseGeometry {
+                    width: hy_nomas::HY_NOMAS_DEFAULT_WIDTH,
+                    height: hy_nomas::HY_NOMAS_DEFAULT_HEIGHT,
+                    frames: hy_nomas::HY_NOMAS_DEFAULT_FRAMES,
+                    batch: 1,
+                    text_tokens: 128,
+                    reference_tokens: 0,
+                },
                 ModelFamily::Kandinsky6 => DenoiseGeometry {
                     width: kandinsky_6::KANDINSKY6_DEFAULT_WIDTH,
                     height: kandinsky_6::KANDINSKY6_DEFAULT_HEIGHT,
@@ -2530,6 +2542,7 @@ impl ExecutorSession {
                     p_h3_image: None,
                     ltx25: None,
                     kandinsky6: None,
+                    hy_nomas: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2604,6 +2617,7 @@ impl ExecutorSession {
                     p_h3_image: None,
                     ltx25: None,
                     kandinsky6: None,
+                    hy_nomas: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2681,6 +2695,7 @@ impl ExecutorSession {
                     p_h3_image: None,
                     ltx25: None,
                     kandinsky6: None,
+                    hy_nomas: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2756,6 +2771,7 @@ impl ExecutorSession {
                     p_h3_image: None,
                     ltx25: None,
                     kandinsky6: None,
+                    hy_nomas: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2831,6 +2847,7 @@ impl ExecutorSession {
                     p_h3_image: Some(ph3_req),
                     ltx25: None,
                     kandinsky6: None,
+                    hy_nomas: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2908,6 +2925,7 @@ impl ExecutorSession {
                     p_h3_image: None,
                     ltx25: Some(ltx_req),
                     kandinsky6: None,
+                    hy_nomas: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -2987,6 +3005,85 @@ impl ExecutorSession {
                     p_h3_image: None,
                     ltx25: None,
                     kandinsky6: Some(k6_req),
+                    hy_nomas: None,
+                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    fibo2_extras: Fibo2RequestExtras::default(),
+                    ideogram46_extras: Ideogram46RequestExtras::default(),
+                    anima_extras: AnimaRequestExtras::default(),
+                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
+                    relayvsr: None,
+                    upscale_dat2: None,
+                    birefnet: None,
+                    flux2_extras: Flux2RequestExtras::default(),
+                    sdxl_extras: SdxlRequestExtras::default(),
+                    precomputed_hidden_states: None,
+                    cancelled,
+                },
+            );
+            return make_prepare_ok(prep.request_id, features);
+        }
+
+        if family == ModelFamily::HyNomas {
+            let hn_req = match HyNomasRequest::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(r) => r,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            };
+            let geometry = DenoiseGeometry {
+                width: hn_req.width,
+                height: hn_req.height,
+                frames: hn_req.num_frames,
+                batch: 1,
+                text_tokens: 128,
+                reference_tokens: u32::from(hn_req.first_frame.is_some()),
+            };
+            let timesteps = loaded
+                .model
+                .as_dit()
+                .map(|a| a.default_schedule(&geometry, hn_req.steps, true))
+                .unwrap_or_default();
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            let mut features = hn_req.summary_features();
+            features.insert("block_count".into(), Value::from(block_count));
+            if let Some(mode) = residency_mode {
+                features.insert("residency_mode".into(), mode);
+            }
+            let params = GenerationParams {
+                prompt: hn_req.prompt.clone(),
+                negative_prompt: String::new(),
+                width: hn_req.width,
+                height: hn_req.height,
+                steps: hn_req.steps,
+                guidance_scale: 1.0,
+                seed: hn_req.seed,
+                num_images: 1,
+                turbo: true,
+                aspect_ratio: None,
+            };
+            self.prepared.insert(
+                prep.request_id.clone(),
+                PreparedCall {
+                    construction: prep.construction,
+                    params,
+                    geometry,
+                    timesteps,
+                    prompt_tokens: None,
+                    negative_tokens: None,
+                    minimax_h3: None,
+                    minimax_h3_upscale: None,
+                    orbit: None,
+                    minimax_h3_image: None,
+                    p_h3_image: None,
+                    ltx25: None,
+                    kandinsky6: None,
+                    hy_nomas: Some(hn_req),
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -3050,6 +3147,7 @@ impl ExecutorSession {
                     p_h3_image: None,
                     ltx25: None,
                     kandinsky6: None,
+                    hy_nomas: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -3109,6 +3207,7 @@ impl ExecutorSession {
                     p_h3_image: None,
                     ltx25: None,
                     kandinsky6: None,
+                    hy_nomas: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -3168,6 +3267,7 @@ impl ExecutorSession {
                     p_h3_image: None,
                     ltx25: None,
                     kandinsky6: None,
+                    hy_nomas: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
                     flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
@@ -3567,6 +3667,7 @@ impl ExecutorSession {
                 p_h3_image: None,
                 ltx25: None,
                 kandinsky6: None,
+                hy_nomas: None,
                 qwen_image_2_extras,
                 flux3_klein_extras,
                 krea2_extras,
@@ -4969,6 +5070,95 @@ impl ExecutorSession {
             ));
         }
 
+        if family == ModelFamily::HyNomas {
+            let mut hn_req = match prepared.and_then(|p| p.hy_nomas) {
+                Some(r) => r,
+                None => match HyNomasRequest::from_payload(
+                    &json!({}),
+                    &invoke.entrypoint,
+                    &input_paths,
+                ) {
+                    Ok(r) => r,
+                    Err(detail) => {
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        return Ok(refusal("invoke", "invalid_request", &detail));
+                    }
+                },
+            };
+            hn_req.resolve_inputs(&input_paths);
+            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
+            let work_dir = match create_unique_work_dir(work_base) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(refusal(
+                        "invoke",
+                        "invalid_request",
+                        &format!("failed to create isolated Hy-Nomas work dir: {err}"),
+                    ));
+                }
+            };
+            let hn_res = if cpu_smoke_mode {
+                let mut smoke_llm = llm_client_cfg.clone();
+                if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
+                    smoke_llm.auto_spawn = false;
+                    smoke_llm.allow_synthetic_fallback = true;
+                }
+                run_hy_nomas_synthetic_pipeline(
+                    &invoke.request_id,
+                    &hn_req,
+                    &smoke_llm,
+                    Some(llm_cache),
+                    &work_dir,
+                    Arc::clone(&cancel_flag),
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)
+            } else {
+                run_hy_nomas_gpu_dispatch(
+                    loaded,
+                    &invoke,
+                    &devices,
+                    vram_budget_bytes,
+                    vram_cap_bytes,
+                    target_arch,
+                    target_arch_explicit,
+                    sidecar_override.as_deref(),
+                    &hn_req,
+                    &llm_client_cfg,
+                    Some(llm_cache),
+                    &work_dir,
+                    Arc::clone(&cancel_flag),
+                    writer,
+                )
+            };
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let _ = fs::remove_dir_all(&work_dir);
+            let hn_out = match hn_res {
+                Ok(out) => out,
+                Err(err) => {
+                    return invoke_error_to_frame(
+                        err,
+                        invoke.request_id,
+                        &variant_name,
+                        block_count,
+                        verified_peak_vram,
+                        t0,
+                    );
+                }
+            };
+            if hn_out.cancelled {
+                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+            }
+            return Ok(finalize_spool_result(
+                write_hy_nomas_spool_outputs(&invoke, &variant_name, &hn_out),
+                &invoke,
+                hn_out.peak_vram_bytes.max(verified_peak_vram),
+                !cpu_smoke_mode && !devices.is_empty(),
+                t0,
+            ));
+        }
+
         if family == ModelFamily::UpscaleDat2 {
             let mut dat2_req = match prepared.and_then(|p| p.upscale_dat2) {
                 Some(r) => r,
@@ -5643,6 +5833,7 @@ fn resolve_llm_client_config(
             | ModelFamily::Anima
             | ModelFamily::Ltx25
             | ModelFamily::Kandinsky6
+            | ModelFamily::HyNomas
     ) && let Some((snapshot, store, component)) = text_encoder_binding
     {
         let mut effective_fp: Option<&str> = None;
@@ -6327,6 +6518,96 @@ fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
         vram_budget_bytes,
         vram_cap_bytes,
         &sidecar_path,
+        llm_cfg,
+        llm_cache,
+        work_dir,
+        cancel_flag,
+        writer,
+    )
+    .map_err(map_strassen_invoke_err)
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+fn run_hy_nomas_gpu_dispatch<W: Write + Send>(
+    loaded: &mut LoadedConstruction,
+    _invoke: &executor_api::Invoke,
+    _devices: &str,
+    _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
+    _target_arch: SmArch,
+    _target_arch_explicit: bool,
+    _sidecar_override: Option<&Path>,
+    _req: &HyNomasRequest,
+    _llm_cfg: &LlmClientConfig,
+    _llm_cache: Option<&SharedLlmClientCache>,
+    _work_dir: &Path,
+    _cancel_flag: Arc<AtomicBool>,
+    _writer: &mut W,
+) -> std::result::Result<crate::hy_nomas_app::HyNomasOutput, InvokeError> {
+    Err(InvokeError::CudaUnavailable(format!(
+        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
+        loaded.variant_name(),
+        loaded.block_count(),
+    )))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_hy_nomas_gpu_dispatch<W: Write + Send>(
+    loaded: &mut LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    devices: &str,
+    vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    target_arch: SmArch,
+    target_arch_explicit: bool,
+    sidecar_override: Option<&Path>,
+    req: &HyNomasRequest,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&SharedLlmClientCache>,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> std::result::Result<crate::hy_nomas_app::HyNomasOutput, InvokeError> {
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
+    let decoder_ckpt = loaded
+        .slots
+        .values()
+        .find(|slot| slot.checkpoint.header().component("decoder").is_some())
+        .map(|slot| Arc::clone(&slot.checkpoint))
+        .or_else(|| {
+            loaded
+                .vae_checkpoint
+                .as_ref()
+                .filter(|c| c.header().component("decoder").is_some())
+                .cloned()
+        })
+        .or_else(|| {
+            loaded
+                .primary_checkpoint
+                .header()
+                .component("decoder")
+                .is_some()
+                .then(|| Arc::clone(&loaded.primary_checkpoint))
+        });
+    crate::hy_nomas_app::run_hy_nomas_real_gpu_pipeline(
+        &invoke.request_id,
+        Arc::clone(&loaded.primary_checkpoint),
+        loaded.vae_checkpoint.clone(),
+        decoder_ckpt,
+        &loaded.warm_runner,
+        device_ordinal,
+        vram_budget_bytes,
+        vram_cap_bytes,
+        &sidecar_path,
+        req,
         llm_cfg,
         llm_cache,
         work_dir,
@@ -11149,6 +11430,7 @@ mod tests {
             ModelFamily::MossImage,
             ModelFamily::Fibo2,
             ModelFamily::Ideogram46,
+            ModelFamily::HyNomas,
             ModelFamily::Anima,
         ] {
             let cfg = resolve_llm_client_config(
@@ -12353,6 +12635,7 @@ mod tests {
             ModelFamily::QwenImage2,
             ModelFamily::Ltx25,
             ModelFamily::Kandinsky6,
+            ModelFamily::HyNomas,
             ModelFamily::Sdxl,
             ModelFamily::Krea2,
             ModelFamily::MossImage,
@@ -12375,6 +12658,7 @@ mod tests {
                 ModelFamily::QwenImage2 => "qwen-image-2",
                 ModelFamily::Ltx25 => "ltx25",
                 ModelFamily::Kandinsky6 => "kandinsky-6",
+                ModelFamily::HyNomas => "hy-nomas",
                 ModelFamily::Sdxl => "sdxl",
                 ModelFamily::Krea2 => "krea2",
                 ModelFamily::MossImage => "moss-image",

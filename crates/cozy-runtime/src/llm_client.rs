@@ -590,6 +590,40 @@ impl LlmHiddenStateQuery {
         }
     }
 
+    /// Build a Hy-Nomas `Qwen2.5-VL-7B` hidden-state extraction request targeting
+    /// `hidden_states[-3]` = `l_out-25` (`skip_layer = 2`, 3584-dim, NO final norm),
+    /// formatted with `PROMPT_TEMPLATE_ENCODE_VIDEO_JSON`.
+    pub fn hy_nomas(
+        prompt: &str,
+        turn_index: usize,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        Self {
+            prompt: hy_nomas::hy_nomas_format_qwen_prompt(prompt, turn_index, true),
+            layers: vec![hy_nomas::HY_NOMAS_QWEN25_VL_LAYER_OUT],
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: false,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(
+                hy_nomas::config::HY_NOMAS_MAX_TEXT_TOKENS
+                    + hy_nomas::HY_NOMAS_SYSTEM_PROMPT_DROP_IDX,
+            ),
+            drop_idx: hy_nomas::HY_NOMAS_SYSTEM_PROMPT_DROP_IDX,
+            return_image_pad_mask: false,
+            dtype: None,
+            max_layer: Some(hy_nomas::HY_NOMAS_QWEN25_VL_MAX_LAYER),
+            images: Vec::new(),
+            expected_hidden_dim,
+        }
+    }
+
     /// Build a MiniMax-H3-Image Qwen3-VL layer-50 (`l_out-49`) hidden-state request.
     ///
     /// Uses `Ref2va` multimodal framing when reference pictures are attached, otherwise `T2va`.
@@ -2926,6 +2960,46 @@ pub fn resolve_ideogram46_hidden_states_cached(
     }
     Err(Error::Config(format!(
         "Ideogram 4.6 Qwen3-VL-8B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Resolve Hy-Nomas `Qwen2.5-VL-7B` `hidden_states[-3]` (`l_out-25`, 3584-dim, pre-final-norm)
+/// via `cozy-llama` or precomputed `.safetensors` override (refusing silent fallback!).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_hy_nomas_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    turn_index: usize,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::hy_nomas(prompt, turn_index, Some(expected_hidden_dim));
+        return match client_cache {
+            Some(slot) => {
+                slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query))
+            }
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &["l_out-25"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "Hy-Nomas Qwen2.5-VL-7B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
     )))
 }
 

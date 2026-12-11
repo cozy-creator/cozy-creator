@@ -169,6 +169,16 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         interface_json: include_str!("../builtins/hunyuan-image-3.json"),
     },
     BuiltinPackage {
+        package: "_/hy-nomas",
+        aliases: &["_/hynomas"],
+        release: "0.1.0",
+        application: "hy_nomas:app",
+        summary: "Hy-Nomas 8.5B interactive multi-turn world model (720p 24fps, SE(3) camera control, Apache/MIT DC-AE-V default + opt-in PixelUMM)",
+        runtime: BuiltinRuntime::Strassen,
+        model_family: Some("hy-nomas"),
+        interface_json: include_str!("../builtins/hy-nomas.json"),
+    },
+    BuiltinPackage {
         package: "_/ideogram-4-6",
         aliases: &["_/ideogram-4.6", "_/ideogram46"],
         release: "0.1.0",
@@ -407,7 +417,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 23);
+        assert_eq!(BUILTINS.len(), 24);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -459,6 +469,12 @@ mod tests {
         assert_eq!(find("flux-2").map(|b| b.package), Some("_/flux-2"));
         assert_eq!(find("ideogram-4-6").map(|b| b.package), Some("_/ideogram-4-6"));
         assert_eq!(find("ideogram-4.6").map(|b| b.package), Some("_/ideogram-4-6"));
+        assert_eq!(find("hy-nomas").map(|b| b.package), Some("_/hy-nomas"));
+        assert_eq!(find("hynomas").map(|b| b.package), Some("_/hy-nomas"));
+        assert_eq!(
+            find_by_application("hy_nomas:app").map(|b| b.package),
+            Some("_/hy-nomas")
+        );
         assert_eq!(find("_/flux-2@0.13.2").map(|b| b.package), Some("_/flux-2"));
         assert_eq!(
             find("flux-3-klein").map(|b| b.package),
