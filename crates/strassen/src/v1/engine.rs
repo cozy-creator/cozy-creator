@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dist::UlyssesPlan;
+use crate::dist::{UlyssesCrossPlan, UlyssesPlan};
 use crate::kernels::SmArch;
 use crate::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
@@ -2639,7 +2639,7 @@ impl std::ops::Deref for CliqueWorldHandle {
 }
 
 #[cfg(feature = "cuda")]
-type RankWorkspaceMap = HashMap<(usize, usize, usize, usize), UlyssesRankWorkspace>;
+type RankWorkspaceMap = HashMap<(usize, usize, usize, usize, usize), UlyssesRankWorkspace>;
 
 /// Shared multi-GPU NCCL clique state owned jointly by ALL ranks' [`ProcessGroup`] handles.
 ///
@@ -2832,18 +2832,32 @@ impl ProcessGroup {
         UlyssesPlan::new(self.world_size, seq_len, num_heads, head_dim)
     }
 
-    /// Execute transparent 1×–8× Ulysses BF16 Flash Attention on CUDA:
-    /// `all_to_all_qkv_seq_to_heads` -> local `flash_sdpa` on `H_rank` heads -> `all_to_all_heads_to_seq`.
+    /// Build a validated unequal-length [`UlyssesCrossPlan`] for global query length `seq_q`,
+    /// global key/value length `seq_kv`, total attention heads `num_heads`, and `head_dim`.
+    pub fn ulysses_cross_plan(
+        &self,
+        seq_q: usize,
+        seq_kv: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<UlyssesCrossPlan> {
+        UlyssesCrossPlan::new(self.world_size, seq_q, seq_kv, num_heads, head_dim)
+    }
+
+    /// Execute transparent 1×–8× equal or unequal-length (`seq_q != seq_kv`) Ulysses BF16 Flash
+    /// Attention on CUDA, automatically activating `>= 4`-stage head-group pipelining when the
+    /// exchange is bandwidth-bound.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn ulysses_sdpa_bf16(
+    pub(crate) fn ulysses_cross_sdpa_bf16(
         &self,
         engine: &Arc<Engine>,
         q_seq_va: CuDevicePtr,
         k_seq_va: CuDevicePtr,
         v_seq_va: CuDevicePtr,
         o_seq_va: CuDevicePtr,
-        global_seq_len: usize,
+        global_seq_q: usize,
+        global_seq_kv: usize,
         num_heads: usize,
         head_dim: usize,
         scale: f32,
@@ -2855,7 +2869,7 @@ impl ProcessGroup {
             )
         })?;
         let comm = clique.world.rank(self.rank)?;
-        let key = (global_seq_len, num_heads, head_dim, 2usize);
+        let key = (global_seq_q, global_seq_kv, num_heads, head_dim, 2usize);
         let rt = cuda.runtime.try_lock().map_err(|_| {
             Error::Schedule(
                 "cannot execute Ulysses NCCL All-to-All while CUDA graph capture holds runtime lock"
@@ -2874,8 +2888,14 @@ impl ProcessGroup {
                     *eng_slot = Some(Arc::clone(engine));
                 }
             }
-            let plan = UlyssesPlan::new(self.world_size, global_seq_len, num_heads, head_dim)?;
-            let ws = UlyssesRankWorkspace::new(&rt, plan, self.rank, 2)?;
+            let cross_plan = UlyssesCrossPlan::new(
+                self.world_size,
+                global_seq_q,
+                global_seq_kv,
+                num_heads,
+                head_dim,
+            )?;
+            let ws = UlyssesRankWorkspace::new_cross(&rt, cross_plan, self.rank, 2)?;
             ws.prepare_cudnn_sdpa_bf16(cuda.ops());
             e.insert(ws);
         }

@@ -577,7 +577,7 @@ impl MinimaxH3Block {
                         let live_step = ec.step_index().saturating_sub(1) as usize;
                         let mut dst = out_u.clone();
                         ec.scope(|sc| {
-                            let res = attn_mod.forward(
+                            attn_mod.forward_into(
                                 sc,
                                 &q_u,
                                 &k_u,
@@ -588,8 +588,8 @@ impl MinimaxH3Block {
                                     .with_total_steps(total_steps)
                                     .with_global_seq(global_seq_len)
                                     .with_ulysses(UlyssesMode::Auto),
-                            )?;
-                            copy_into(sc, &res, &mut dst)
+                                &mut dst,
+                            )
                         })
                     })?;
                     ub.out.view([s_r, self.inner_dim])?

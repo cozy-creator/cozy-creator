@@ -242,6 +242,288 @@ impl UlyssesPlan {
     }
 }
 
+/// Exact unequal-length (`seq_q != seq_kv`, or equal-length self-attention as a special case)
+/// multi-GPU Ulysses sharding plan for arbitrary world sizes `P >= 1` (e.g. LTX-2.5 bidirectional
+/// Audio↔Video cross-attention `a2v_attn` / `v2a_attn`).
+///
+/// Both `q_plan` and `kv_plan` share the exact same `(world_size, num_heads, head_dim)` head
+/// partition (`q_plan.head_counts() == kv_plan.head_counts()`), while sharding query tokens
+/// (`seq_q`) and key/value tokens (`seq_kv`) independently with exact balanced remainders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UlyssesCrossPlan {
+    q_plan: UlyssesPlan,
+    kv_plan: UlyssesPlan,
+}
+
+impl UlyssesCrossPlan {
+    /// Build an exact unequal-length Ulysses cross-attention sharding plan for any
+    /// `world_size >= 1`, `seq_q >= 1`, `seq_kv >= 1`, `num_heads >= 1`, and `head_dim >= 1`.
+    pub fn new(
+        world_size: usize,
+        seq_q: usize,
+        seq_kv: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<Self> {
+        let q_plan = UlyssesPlan::new(world_size, seq_q, num_heads, head_dim)?;
+        let kv_plan = UlyssesPlan::new(world_size, seq_kv, num_heads, head_dim)?;
+        Ok(Self { q_plan, kv_plan })
+    }
+
+    /// Wrap an equal-length self-attention [`UlyssesPlan`] (`seq_q == seq_kv`).
+    pub fn equal(plan: UlyssesPlan) -> Self {
+        let kv_plan = plan.clone();
+        Self {
+            q_plan: plan,
+            kv_plan,
+        }
+    }
+
+    #[inline]
+    pub fn world_size(&self) -> usize {
+        self.q_plan.world_size()
+    }
+
+    #[inline]
+    pub fn seq_q(&self) -> usize {
+        self.q_plan.seq_len()
+    }
+
+    #[inline]
+    pub fn seq_kv(&self) -> usize {
+        self.kv_plan.seq_len()
+    }
+
+    #[inline]
+    pub fn num_heads(&self) -> usize {
+        self.q_plan.num_heads()
+    }
+
+    #[inline]
+    pub fn head_dim(&self) -> usize {
+        self.q_plan.head_dim()
+    }
+
+    #[inline]
+    pub fn is_equal_length(&self) -> bool {
+        self.q_plan.seq_len() == self.kv_plan.seq_len()
+    }
+
+    #[inline]
+    pub fn q_plan(&self) -> &UlyssesPlan {
+        &self.q_plan
+    }
+
+    #[inline]
+    pub fn kv_plan(&self) -> &UlyssesPlan {
+        &self.kv_plan
+    }
+
+    #[inline]
+    pub fn q_seq_count(&self, rank: usize) -> usize {
+        self.q_plan.seq_count(rank)
+    }
+
+    #[inline]
+    pub fn q_seq_offset(&self, rank: usize) -> usize {
+        self.q_plan.seq_offset(rank)
+    }
+
+    #[inline]
+    pub fn kv_seq_count(&self, rank: usize) -> usize {
+        self.kv_plan.seq_count(rank)
+    }
+
+    #[inline]
+    pub fn kv_seq_offset(&self, rank: usize) -> usize {
+        self.kv_plan.seq_offset(rank)
+    }
+
+    #[inline]
+    pub fn head_count(&self, rank: usize) -> usize {
+        self.q_plan.head_count(rank)
+    }
+
+    #[inline]
+    pub fn head_offset(&self, rank: usize) -> usize {
+        self.q_plan.head_offset(rank)
+    }
+
+    #[inline]
+    pub fn head_counts(&self) -> &[usize] {
+        self.q_plan.head_counts()
+    }
+
+    #[inline]
+    pub fn head_offsets(&self) -> &[usize] {
+        self.q_plan.head_offsets()
+    }
+}
+
+/// Minimum number of pipelined head-group stages required to enable multi-stage Ulysses overlap
+/// (1-head warmup + at least 2 middle stages + 1-head tail; mirrors `cozy-runtime` `_ROUNDS = 4`).
+pub const ULYSSES_PIPELINE_MIN_GROUPS: usize = 4;
+
+/// Minimum Q/K/V bytes exchanged per peer in a middle head-group stage before auto-enabling
+/// pipelining (8 MiB — activates on 2×4090 / 4×H100 video diffusion while leaving small
+/// latency-bound shapes on the single-launch path).
+pub const ULYSSES_PIPELINE_MIN_ROUND_BYTES: usize = 8 << 20;
+
+/// One synchronized pipeline stage across all ranks, assigning each rank `r` a contiguous subset
+/// of its owned heads (`local_head_offsets[r]..+head_counts[r]`, corresponding to global heads
+/// `global_head_offsets[r]..+head_counts[r]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UlyssesHeadStage {
+    head_counts: Vec<usize>,
+    local_head_offsets: Vec<usize>,
+    global_head_offsets: Vec<usize>,
+}
+
+impl UlyssesHeadStage {
+    #[inline]
+    pub fn head_count(&self, rank: usize) -> usize {
+        self.head_counts[rank]
+    }
+
+    #[inline]
+    pub fn local_head_offset(&self, rank: usize) -> usize {
+        self.local_head_offsets[rank]
+    }
+
+    #[inline]
+    pub fn global_head_offset(&self, rank: usize) -> usize {
+        self.global_head_offsets[rank]
+    }
+
+    #[inline]
+    pub fn head_counts(&self) -> &[usize] {
+        &self.head_counts
+    }
+}
+
+/// Synchronized head-group pipeline schedule for overlapping Ulysses QKV/O All-to-All transport
+/// with local SDPA compute on a separate CUDA stream (zero padding, exact uneven-head support).
+///
+/// When pipelined (`num_stages() >= 4`), stage `0` carries 1 head per rank (warmup) and the final
+/// stage carries 1 head per rank (tail), matching `cozy-runtime/internal/parallel/ulysses.py` so
+/// attention starts immediately after a 1-head crossing and the final exposed return is 1 head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UlyssesPipelinePlan {
+    stages: Vec<UlyssesHeadStage>,
+}
+
+impl UlyssesPipelinePlan {
+    /// Unpipelined single-stage schedule covering all local heads per rank in one All-to-All.
+    pub fn single_stage(plan: &UlyssesCrossPlan) -> Self {
+        let p = plan.world_size();
+        Self {
+            stages: vec![UlyssesHeadStage {
+                head_counts: plan.head_counts().to_vec(),
+                local_head_offsets: vec![0; p],
+                global_head_offsets: plan.head_offsets().to_vec(),
+            }],
+        }
+    }
+
+    /// Construct a pipelined head-group schedule with 1-head warmup, balanced middle groups of at
+    /// most `max_mid_heads_per_rank` heads per rank (using the minimum rank's head count to ensure
+    /// `>= 4` stages), and 1-head tail. Falls back to [`Self::single_stage`] when `world_size <= 1`
+    /// or any rank owns fewer than [`ULYSSES_PIPELINE_MIN_GROUPS`] heads.
+    pub fn with_max_group_heads(
+        plan: &UlyssesCrossPlan,
+        max_mid_heads_per_rank: usize,
+    ) -> Result<Self> {
+        if max_mid_heads_per_rank == 0 {
+            return Err(Error::Config(
+                "UlyssesPipelinePlan requires max_mid_heads_per_rank >= 1".to_owned(),
+            ));
+        }
+        let p = plan.world_size();
+        let min_h = plan.head_counts().iter().copied().min().unwrap_or(0);
+        if p <= 1 || min_h < ULYSSES_PIPELINE_MIN_GROUPS {
+            return Ok(Self::single_stage(plan));
+        }
+        let rem_min = min_h - 2;
+        let mid_stages = rem_min.div_ceil(max_mid_heads_per_rank).max(2).min(rem_min);
+        let num_stages = mid_stages + 2;
+
+        let mut per_rank_counts: Vec<Vec<usize>> = Vec::with_capacity(p);
+        for r in 0..p {
+            let h_r = plan.head_count(r);
+            let mut counts = Vec::with_capacity(num_stages);
+            counts.push(1);
+            let (mid_c, _) = partition_balanced(h_r - 2, mid_stages);
+            counts.extend_from_slice(&mid_c);
+            counts.push(1);
+            per_rank_counts.push(counts);
+        }
+
+        let mut cursors = vec![0usize; p];
+        let mut stages = Vec::with_capacity(num_stages);
+        for s in 0..num_stages {
+            let mut head_counts = Vec::with_capacity(p);
+            let mut local_head_offsets = Vec::with_capacity(p);
+            let mut global_head_offsets = Vec::with_capacity(p);
+            for r in 0..p {
+                let c = per_rank_counts[r][s];
+                let local_off = cursors[r];
+                head_counts.push(c);
+                local_head_offsets.push(local_off);
+                global_head_offsets.push(plan.head_offset(r) + local_off);
+                cursors[r] += c;
+            }
+            stages.push(UlyssesHeadStage {
+                head_counts,
+                local_head_offsets,
+                global_head_offsets,
+            });
+        }
+        Ok(Self { stages })
+    }
+
+    /// Automatically choose a pipelined (`>= 4` stages) or single-stage schedule for `(plan, elem_bytes)`.
+    ///
+    /// Pipelining activates when `world_size > 1`, every rank owns at least
+    /// [`ULYSSES_PIPELINE_MIN_GROUPS`] heads, and the coarsest `>= 4`-stage middle group moves at
+    /// least [`ULYSSES_PIPELINE_MIN_ROUND_BYTES`] of Q/K/V payload per peer.
+    pub fn auto(plan: &UlyssesCrossPlan, elem_bytes: usize) -> Self {
+        let p = plan.world_size();
+        let min_h = plan.head_counts().iter().copied().min().unwrap_or(0);
+        if p <= 1 || min_h < ULYSSES_PIPELINE_MIN_GROUPS || elem_bytes == 0 {
+            return Self::single_stage(plan);
+        }
+        let max_sq = plan.q_plan().seq_counts().iter().copied().max().unwrap_or(0);
+        let max_skv = plan.kv_plan().seq_counts().iter().copied().max().unwrap_or(0);
+        let bytes_per_head = max_sq
+            .saturating_add(max_skv.saturating_mul(2))
+            .saturating_mul(plan.head_dim())
+            .saturating_mul(elem_bytes);
+        let coarsest_mid = (min_h - 2) / 2;
+        if coarsest_mid == 0
+            || coarsest_mid.saturating_mul(bytes_per_head) < ULYSSES_PIPELINE_MIN_ROUND_BYTES
+        {
+            return Self::single_stage(plan);
+        }
+        Self::with_max_group_heads(plan, coarsest_mid)
+            .unwrap_or_else(|_| Self::single_stage(plan))
+    }
+
+    #[inline]
+    pub fn stages(&self) -> &[UlyssesHeadStage] {
+        &self.stages
+    }
+
+    #[inline]
+    pub fn num_stages(&self) -> usize {
+        self.stages.len()
+    }
+
+    #[inline]
+    pub fn is_pipelined(&self) -> bool {
+        self.stages.len() >= ULYSSES_PIPELINE_MIN_GROUPS
+    }
+}
+
 /// Partition `total` across `parts` ranks with remainder distributed to the first `total % parts`
 /// ranks (`counts[r] = total / parts + (r < total % parts)`).
 fn partition_balanced(total: usize, parts: usize) -> (Vec<usize>, Vec<usize>) {
@@ -448,14 +730,34 @@ pub fn reference_sdpa_f32(
     head_dim: usize,
     scale: f32,
 ) -> Result<Vec<f32>> {
-    let expected = seq_len * num_heads * head_dim;
-    if q.len() != expected || k.len() != expected || v.len() != expected {
+    reference_cross_sdpa_f32(q, k, v, seq_len, seq_len, num_heads, head_dim, scale)
+}
+
+/// Exact CPU reference rectangular scaled dot-product attention over `Q[S_q, H, D]` ×
+/// `K,V[S_kv, H, D]` -> `O[S_q, H, D]` in `f32`.
+#[allow(clippy::too_many_arguments)]
+pub fn reference_cross_sdpa_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq_q: usize,
+    seq_kv: usize,
+    num_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Result<Vec<f32>> {
+    let expected_q = seq_q * num_heads * head_dim;
+    let expected_kv = seq_kv * num_heads * head_dim;
+    if q.len() != expected_q || k.len() != expected_kv || v.len() != expected_kv {
         return Err(Error::Config(format!(
-            "reference_sdpa_f32 shape mismatch: expected {expected} elements ([{seq_len}, {num_heads}, {head_dim}])"
+            "reference_cross_sdpa_f32 shape mismatch: q={} (expected {expected_q}), k={} / v={} (expected {expected_kv})",
+            q.len(),
+            k.len(),
+            v.len(),
         )));
     }
-    let mut out = vec![0.0_f32; expected];
-    if num_heads == 0 || seq_len == 0 {
+    let mut out = vec![0.0_f32; expected_q];
+    if num_heads == 0 || seq_q == 0 || seq_kv == 0 {
         return Ok(out);
     }
     let eff_scale = if scale > 0.0 {
@@ -464,11 +766,11 @@ pub fn reference_sdpa_f32(
         1.0 / (head_dim as f32).sqrt()
     };
     let row_stride = num_heads * head_dim;
-    let mut scores = vec![0.0_f32; seq_len];
+    let mut scores = vec![0.0_f32; seq_kv];
 
     for h in 0..num_heads {
         let h_off = h * head_dim;
-        for sq in 0..seq_len {
+        for sq in 0..seq_q {
             let q_row = &q[sq * row_stride + h_off..sq * row_stride + h_off + head_dim];
             let mut max_score = f32::NEG_INFINITY;
             for (sk, slot) in scores.iter_mut().enumerate() {
@@ -501,6 +803,27 @@ pub fn reference_sdpa_f32(
         }
     }
     Ok(out)
+}
+
+/// Exact CPU reference rectangular scaled dot-product attention over `Q[S_q, H, D]` ×
+/// `K,V[S_kv, H, D]` in BF16 (FP32 accumulation, BF16 output rounding).
+#[allow(clippy::too_many_arguments)]
+pub fn reference_cross_sdpa_bf16(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    seq_q: usize,
+    seq_kv: usize,
+    num_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Result<Vec<u16>> {
+    let q_f32: Vec<f32> = q.iter().copied().map(bf16_to_f32).collect();
+    let k_f32: Vec<f32> = k.iter().copied().map(bf16_to_f32).collect();
+    let v_f32: Vec<f32> = v.iter().copied().map(bf16_to_f32).collect();
+    let o_f32 =
+        reference_cross_sdpa_f32(&q_f32, &k_f32, &v_f32, seq_q, seq_kv, num_heads, head_dim, scale)?;
+    Ok(o_f32.into_iter().map(f32_to_bf16).collect())
 }
 
 /// Exact CPU reference scaled dot-product attention over `[S, H, D]` in BF16 (FP32 accumulation,
@@ -587,6 +910,195 @@ pub fn ulysses_attention_cpu_bf16(
     }
 
     all_to_all_heads_to_seq(plan, &o_heads)
+}
+
+/// Pure-CPU multi-rank unequal-length (`seq_q != seq_kv`) Ulysses cross-attention (`f32`):
+/// `all_to_all_seq_to_heads(Q)` + `all_to_all_seq_to_heads(K, V)` -> per-rank rectangular SDPA
+/// over `[S_q, H_r, D] × [S_kv, H_r, D]` -> `all_to_all_heads_to_seq(O)`.
+pub fn ulysses_cross_attention_cpu_f32(
+    plan: &UlyssesCrossPlan,
+    q_seq_shards: &[Vec<f32>],
+    k_seq_shards: &[Vec<f32>],
+    v_seq_shards: &[Vec<f32>],
+    scale: f32,
+) -> Result<Vec<Vec<f32>>> {
+    let q_heads = all_to_all_seq_to_heads(plan.q_plan(), q_seq_shards)?;
+    let k_heads = all_to_all_seq_to_heads(plan.kv_plan(), k_seq_shards)?;
+    let v_heads = all_to_all_seq_to_heads(plan.kv_plan(), v_seq_shards)?;
+
+    let mut o_heads = Vec::with_capacity(plan.world_size());
+    for r in 0..plan.world_size() {
+        let h_r = plan.head_count(r);
+        if h_r == 0 {
+            o_heads.push(Vec::new());
+        } else {
+            o_heads.push(reference_cross_sdpa_f32(
+                &q_heads[r],
+                &k_heads[r],
+                &v_heads[r],
+                plan.seq_q(),
+                plan.seq_kv(),
+                h_r,
+                plan.head_dim(),
+                scale,
+            )?);
+        }
+    }
+
+    all_to_all_heads_to_seq(plan.q_plan(), &o_heads)
+}
+
+/// Pure-CPU multi-rank unequal-length (`seq_q != seq_kv`) Ulysses cross-attention (`bf16` raw `u16`).
+pub fn ulysses_cross_attention_cpu_bf16(
+    plan: &UlyssesCrossPlan,
+    q_seq_shards: &[Vec<u16>],
+    k_seq_shards: &[Vec<u16>],
+    v_seq_shards: &[Vec<u16>],
+    scale: f32,
+) -> Result<Vec<Vec<u16>>> {
+    let q_heads = all_to_all_seq_to_heads(plan.q_plan(), q_seq_shards)?;
+    let k_heads = all_to_all_seq_to_heads(plan.kv_plan(), k_seq_shards)?;
+    let v_heads = all_to_all_seq_to_heads(plan.kv_plan(), v_seq_shards)?;
+
+    let mut o_heads = Vec::with_capacity(plan.world_size());
+    for r in 0..plan.world_size() {
+        let h_r = plan.head_count(r);
+        if h_r == 0 {
+            o_heads.push(Vec::new());
+        } else {
+            o_heads.push(reference_cross_sdpa_bf16(
+                &q_heads[r],
+                &k_heads[r],
+                &v_heads[r],
+                plan.seq_q(),
+                plan.seq_kv(),
+                h_r,
+                plan.head_dim(),
+                scale,
+            )?);
+        }
+    }
+
+    all_to_all_heads_to_seq(plan.q_plan(), &o_heads)
+}
+
+/// Pure-CPU reference simulation of stage-by-stage pipelined head-group Ulysses cross-attention
+/// (`f32`), executing the exact per-stage head slicing, QKV All-to-All, local rectangular SDPA,
+/// and disjoint-column output unpack of [`UlyssesPipelinePlan`].
+pub fn ulysses_cross_attention_pipelined_cpu_f32(
+    plan: &UlyssesCrossPlan,
+    pipeline: &UlyssesPipelinePlan,
+    q_seq_shards: &[Vec<f32>],
+    k_seq_shards: &[Vec<f32>],
+    v_seq_shards: &[Vec<f32>],
+    scale: f32,
+) -> Result<Vec<Vec<f32>>> {
+    let p = plan.world_size();
+    let h_total = plan.num_heads();
+    let d = plan.head_dim();
+    if q_seq_shards.len() != p || k_seq_shards.len() != p || v_seq_shards.len() != p {
+        return Err(Error::Config(format!(
+            "ulysses_cross_attention_pipelined_cpu_f32 rank count mismatch: expected {p}"
+        )));
+    }
+    for r in 0..p {
+        if q_seq_shards[r].len() != plan.q_plan().seq_shard_elems(r)
+            || k_seq_shards[r].len() != plan.kv_plan().seq_shard_elems(r)
+            || v_seq_shards[r].len() != plan.kv_plan().seq_shard_elems(r)
+        {
+            return Err(Error::Config(format!(
+                "ulysses_cross_attention_pipelined_cpu_f32 rank {r} shard length mismatch"
+            )));
+        }
+    }
+
+    let mut out_shards: Vec<Vec<f32>> = (0..p)
+        .map(|r| vec![0.0_f32; plan.q_plan().seq_shard_elems(r)])
+        .collect();
+
+    for stage in pipeline.stages() {
+        // Stage forward All-to-All for Q (`seq_q`) and K/V (`seq_kv`).
+        let mut q_stage: Vec<Vec<f32>> = (0..p)
+            .map(|r| vec![0.0_f32; plan.seq_q() * stage.head_count(r) * d])
+            .collect();
+        let mut k_stage: Vec<Vec<f32>> = (0..p)
+            .map(|r| vec![0.0_f32; plan.seq_kv() * stage.head_count(r) * d])
+            .collect();
+        let mut v_stage: Vec<Vec<f32>> = (0..p)
+            .map(|r| vec![0.0_f32; plan.seq_kv() * stage.head_count(r) * d])
+            .collect();
+
+        for src in 0..p {
+            let sq_src = plan.q_seq_count(src);
+            let sq_base = plan.q_seq_offset(src);
+            let skv_src = plan.kv_seq_count(src);
+            let skv_base = plan.kv_seq_offset(src);
+            for dst in 0..p {
+                let h_dst = stage.head_count(dst);
+                if h_dst == 0 {
+                    continue;
+                }
+                let head_base = stage.global_head_offset(dst);
+                let chunk = h_dst * d;
+                for ls in 0..sq_src {
+                    let src_off = (ls * h_total + head_base) * d;
+                    let dst_off = (sq_base + ls) * chunk;
+                    q_stage[dst][dst_off..dst_off + chunk]
+                        .copy_from_slice(&q_seq_shards[src][src_off..src_off + chunk]);
+                }
+                for ls in 0..skv_src {
+                    let src_off = (ls * h_total + head_base) * d;
+                    let dst_off = (skv_base + ls) * chunk;
+                    k_stage[dst][dst_off..dst_off + chunk]
+                        .copy_from_slice(&k_seq_shards[src][src_off..src_off + chunk]);
+                    v_stage[dst][dst_off..dst_off + chunk]
+                        .copy_from_slice(&v_seq_shards[src][src_off..src_off + chunk]);
+                }
+            }
+        }
+
+        // Per-rank stage SDPA over `stage.head_count(r)` heads.
+        let mut o_stage: Vec<Vec<f32>> = Vec::with_capacity(p);
+        for r in 0..p {
+            let h_g = stage.head_count(r);
+            if h_g == 0 {
+                o_stage.push(Vec::new());
+            } else {
+                o_stage.push(reference_cross_sdpa_f32(
+                    &q_stage[r],
+                    &k_stage[r],
+                    &v_stage[r],
+                    plan.seq_q(),
+                    plan.seq_kv(),
+                    h_g,
+                    d,
+                    scale,
+                )?);
+            }
+        }
+
+        // Stage inverse All-to-All + disjoint-column unpack into `out_shards`.
+        for (src, o_buf) in o_stage.iter().enumerate() {
+            let h_src = stage.head_count(src);
+            if h_src == 0 {
+                continue;
+            }
+            let head_base = stage.global_head_offset(src);
+            let chunk = h_src * d;
+            for (dst, out_dst) in out_shards.iter_mut().enumerate() {
+                let sq_dst = plan.q_seq_count(dst);
+                let sq_base = plan.q_seq_offset(dst);
+                for ls in 0..sq_dst {
+                    let src_off = (sq_base + ls) * chunk;
+                    let dst_off = (ls * h_total + head_base) * d;
+                    out_dst[dst_off..dst_off + chunk]
+                        .copy_from_slice(&o_buf[src_off..src_off + chunk]);
+                }
+            }
+        }
+    }
+
+    Ok(out_shards)
 }
 
 /// Numerical parity summary comparing multi-GPU Ulysses output against a 1-GPU reference.
@@ -700,30 +1212,56 @@ pub mod gpu {
     use std::path::Path;
     use std::sync::OnceLock;
 
-    use super::UlyssesPlan;
-    use crate::cuda_ffi::{CuDevicePtr, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps};
+    use super::{UlyssesCrossPlan, UlyssesHeadStage, UlyssesPipelinePlan, UlyssesPlan};
+    use crate::cuda_ffi::{
+        CuDevicePtr, CudaBlockGraphRuntime, DeviceBuf, OwnedStream, StrassenKernelOps,
+        StreamHandle, SyncEvent,
+    };
     use crate::kernels::SmArch;
     use crate::nccl_ffi::{NcclDataType, NcclRankComm, NcclWorld};
     use crate::ops::{SdpaBackend, select_sdpa_backend};
     use crate::{Error, Result};
 
+    /// Preallocated per-stage disjoint byte offsets into `send_qkv_buf` and `recv_o_buf`
+    /// so every pipelined head-group stage writes non-overlapping slices with zero extra VRAM.
+    struct StageOffsets {
+        q_send_slabs: Vec<usize>,
+        k_send_slabs: Vec<usize>,
+        v_send_slabs: Vec<usize>,
+        o_recv_slabs: Vec<usize>,
+        q_head_byte_off: usize,
+        kv_head_byte_off: usize,
+    }
+
     /// Preallocated per-GPU staging and head-sharded buffers for zero-allocation Ulysses
-    /// All-to-All + Flash SDPA execution on one rank's compute stream.
+    /// All-to-All + Flash SDPA execution (supporting both equal-length self-attention and
+    /// unequal-length `seq_q != seq_kv` cross-attention, plus `>= 4`-stage head-group pipelining
+    /// over a dedicated communication stream).
     pub struct UlyssesRankWorkspace {
-        plan: UlyssesPlan,
+        cross_plan: UlyssesCrossPlan,
+        pipeline: UlyssesPipelinePlan,
         rank: usize,
         elem_bytes: usize,
         arch: Option<SmArch>,
         cudnn_avail: OnceLock<bool>,
-        send_slab_offsets: Vec<usize>,
-        recv_slab_offsets: Vec<usize>,
+        send_q_slab_offsets: Vec<usize>,
+        send_kv_slab_offsets: Vec<usize>,
+        recv_o_slab_offsets: Vec<usize>,
+        stage_offsets: Vec<StageOffsets>,
+        /// Dedicated non-blocking CUDA stream for overlapping QKV/O All-to-All + 2D pack/unpack
+        /// with local SDPA compute on `compute_stream` (allocated when `pipeline.is_pipelined()`).
+        comm_stream: Option<OwnedStream>,
+        inputs_ready: Option<SyncEvent>,
+        all_done: Option<SyncEvent>,
+        qkv_ready: Vec<SyncEvent>,
+        attn_done: Vec<SyncEvent>,
         /// Contiguous packed send staging buffer for `(Q, K, V)` forward All-to-All:
-        /// 3 × `seq_counts[rank] * H * D * elem_bytes` (0 bytes when `world_size == 1`).
+        /// `(q_seq_bytes + 2 * kv_seq_bytes)` (0 bytes when `world_size == 1`).
         send_qkv_buf: DeviceBuf,
         /// Contiguous receive staging buffer for `O` inverse All-to-All:
-        /// `seq_counts[rank] * H * D * elem_bytes` (0 bytes when `world_size == 1`).
+        /// `q_seq_bytes` (0 bytes when `world_size == 1`).
         recv_o_buf: DeviceBuf,
-        /// Head-sharded Q, K, V, O tensors of shape `[S, H_rank, D]` each.
+        /// Head-sharded Q (`[S_q, H_rank, D]`), K/V (`[S_kv, H_rank, D]`), O (`[S_q, H_rank, D]`).
         q_heads: DeviceBuf,
         k_heads: DeviceBuf,
         v_heads: DeviceBuf,
@@ -731,17 +1269,43 @@ pub mod gpu {
     }
 
     impl UlyssesRankWorkspace {
-        /// Allocate all Ulysses scratch and head-sharded buffers for `rank` on `runtime`'s GPU.
+        /// Allocate all Ulysses scratch and head-sharded buffers for equal-length self-attention
+        /// (`seq_q == seq_kv`) on `runtime`'s GPU.
         pub fn new(
             runtime: &CudaBlockGraphRuntime,
             plan: UlyssesPlan,
             rank: usize,
             elem_bytes: usize,
         ) -> Result<Self> {
-            if rank >= plan.world_size() {
+            Self::new_cross(runtime, UlyssesCrossPlan::equal(plan), rank, elem_bytes)
+        }
+
+        /// Allocate all Ulysses scratch and head-sharded buffers for general equal or unequal-length
+        /// (`seq_q != seq_kv`) cross-attention on `runtime`'s GPU, automatically enabling
+        /// `>= 4`-stage head-group pipelining when the exchange is bandwidth-bound.
+        pub fn new_cross(
+            runtime: &CudaBlockGraphRuntime,
+            cross_plan: UlyssesCrossPlan,
+            rank: usize,
+            elem_bytes: usize,
+        ) -> Result<Self> {
+            let pipeline = UlyssesPipelinePlan::auto(&cross_plan, elem_bytes);
+            Self::new_cross_with_pipeline(runtime, cross_plan, pipeline, rank, elem_bytes)
+        }
+
+        /// Allocate a workspace with an explicit [`UlyssesPipelinePlan`] (used for deterministic
+        /// multi-stage pipelining verification and tuning).
+        pub fn new_cross_with_pipeline(
+            runtime: &CudaBlockGraphRuntime,
+            cross_plan: UlyssesCrossPlan,
+            pipeline: UlyssesPipelinePlan,
+            rank: usize,
+            elem_bytes: usize,
+        ) -> Result<Self> {
+            if rank >= cross_plan.world_size() {
                 return Err(Error::Config(format!(
                     "UlyssesRankWorkspace rank {rank} out of bounds for world_size {}",
-                    plan.world_size()
+                    cross_plan.world_size()
                 )));
             }
             if elem_bytes == 0 {
@@ -750,31 +1314,110 @@ pub mod gpu {
                 ));
             }
 
-            let send_slab_offsets = plan.send_slab_offsets_seq_to_heads(rank, elem_bytes);
-            let recv_slab_offsets = plan.recv_slab_offsets_heads_to_seq(rank, elem_bytes);
+            let p = cross_plan.world_size();
+            let d = cross_plan.head_dim();
+            let send_q_slab_offsets = cross_plan
+                .q_plan()
+                .send_slab_offsets_seq_to_heads(rank, elem_bytes);
+            let send_kv_slab_offsets = cross_plan
+                .kv_plan()
+                .send_slab_offsets_seq_to_heads(rank, elem_bytes);
+            let recv_o_slab_offsets = cross_plan
+                .q_plan()
+                .recv_slab_offsets_heads_to_seq(rank, elem_bytes);
 
-            let seq_bytes = plan.seq_shard_elems(rank) * elem_bytes;
-            let head_bytes = plan.head_shard_elems(rank) * elem_bytes;
+            let q_seq_bytes = cross_plan.q_plan().seq_shard_elems(rank) * elem_bytes;
+            let kv_seq_bytes = cross_plan.kv_plan().seq_shard_elems(rank) * elem_bytes;
+            let q_head_bytes = cross_plan.q_plan().head_shard_elems(rank) * elem_bytes;
+            let kv_head_bytes = cross_plan.kv_plan().head_shard_elems(rank) * elem_bytes;
+
+            // Precompute disjoint per-stage slab offsets partitioning the exact same staging buffers.
+            let mut stage_offsets = Vec::with_capacity(pipeline.num_stages());
+            let mut q_send_cursor = 0usize;
+            let mut k_send_cursor = q_seq_bytes;
+            let mut v_send_cursor = q_seq_bytes + kv_seq_bytes;
+            let mut o_recv_cursor = 0usize;
+            let sq_r = cross_plan.q_seq_count(rank);
+            let skv_r = cross_plan.kv_seq_count(rank);
+            for stage in pipeline.stages() {
+                let mut q_send_slabs = Vec::with_capacity(p);
+                let mut k_send_slabs = Vec::with_capacity(p);
+                let mut v_send_slabs = Vec::with_capacity(p);
+                let mut o_recv_slabs = Vec::with_capacity(p);
+                for peer in 0..p {
+                    let h_peer = stage.head_count(peer);
+                    let q_bytes = sq_r * h_peer * d * elem_bytes;
+                    let kv_bytes = skv_r * h_peer * d * elem_bytes;
+                    q_send_slabs.push(q_send_cursor);
+                    q_send_cursor += q_bytes;
+                    k_send_slabs.push(k_send_cursor);
+                    k_send_cursor += kv_bytes;
+                    v_send_slabs.push(v_send_cursor);
+                    v_send_cursor += kv_bytes;
+                    o_recv_slabs.push(o_recv_cursor);
+                    o_recv_cursor += q_bytes;
+                }
+                let local_off = stage.local_head_offset(rank);
+                let q_head_byte_off = cross_plan.seq_q() * local_off * d * elem_bytes;
+                let kv_head_byte_off = cross_plan.seq_kv() * local_off * d * elem_bytes;
+                stage_offsets.push(StageOffsets {
+                    q_send_slabs,
+                    k_send_slabs,
+                    v_send_slabs,
+                    o_recv_slabs,
+                    q_head_byte_off,
+                    kv_head_byte_off,
+                });
+            }
 
             // Single-GPU mode skips NCCL staging completely.
-            let staging_seq_bytes = if plan.world_size() > 1 { seq_bytes } else { 0 };
+            let staging_qkv_bytes = if p > 1 {
+                q_seq_bytes + kv_seq_bytes * 2
+            } else {
+                0
+            };
+            let staging_o_bytes = if p > 1 { q_seq_bytes } else { 0 };
 
-            let send_qkv_buf = runtime.alloc_buf(staging_seq_bytes * 3)?;
-            let recv_o_buf = runtime.alloc_buf(staging_seq_bytes)?;
-            let q_heads = runtime.alloc_buf(head_bytes)?;
-            let k_heads = runtime.alloc_buf(head_bytes)?;
-            let v_heads = runtime.alloc_buf(head_bytes)?;
-            let o_heads = runtime.alloc_buf(head_bytes)?;
+            let send_qkv_buf = runtime.alloc_buf(staging_qkv_bytes)?;
+            let recv_o_buf = runtime.alloc_buf(staging_o_bytes)?;
+            let q_heads = runtime.alloc_buf(q_head_bytes)?;
+            let k_heads = runtime.alloc_buf(kv_head_bytes)?;
+            let v_heads = runtime.alloc_buf(kv_head_bytes)?;
+            let o_heads = runtime.alloc_buf(q_head_bytes)?;
             let arch = runtime.sm_code().ok().and_then(SmArch::from_sm_code);
 
+            let (comm_stream, inputs_ready, all_done, qkv_ready, attn_done) =
+                if p > 1 && pipeline.is_pipelined() {
+                    let cs = runtime.create_non_blocking_stream()?;
+                    let ir = runtime.create_sync_event()?;
+                    let ad = runtime.create_sync_event()?;
+                    let mut qr = Vec::with_capacity(pipeline.num_stages());
+                    let mut at = Vec::with_capacity(pipeline.num_stages());
+                    for _ in 0..pipeline.num_stages() {
+                        qr.push(runtime.create_sync_event()?);
+                        at.push(runtime.create_sync_event()?);
+                    }
+                    (Some(cs), Some(ir), Some(ad), qr, at)
+                } else {
+                    (None, None, None, Vec::new(), Vec::new())
+                };
+
             Ok(Self {
-                plan,
+                cross_plan,
+                pipeline,
                 rank,
                 elem_bytes,
                 arch,
                 cudnn_avail: OnceLock::new(),
-                send_slab_offsets,
-                recv_slab_offsets,
+                send_q_slab_offsets,
+                send_kv_slab_offsets,
+                recv_o_slab_offsets,
+                stage_offsets,
+                comm_stream,
+                inputs_ready,
+                all_done,
+                qkv_ready,
+                attn_done,
                 send_qkv_buf,
                 recv_o_buf,
                 q_heads,
@@ -786,7 +1429,17 @@ pub mod gpu {
 
         #[inline]
         pub fn plan(&self) -> &UlyssesPlan {
-            &self.plan
+            self.cross_plan.q_plan()
+        }
+
+        #[inline]
+        pub fn cross_plan(&self) -> &UlyssesCrossPlan {
+            &self.cross_plan
+        }
+
+        #[inline]
+        pub fn pipeline(&self) -> &UlyssesPipelinePlan {
+            &self.pipeline
         }
 
         #[inline]
@@ -824,37 +1477,42 @@ pub mod gpu {
             &self.o_heads
         }
 
-        /// Pack one `[S_r, H, D]` tensor into `send_base` (for `peer != rank`) and directly into
-        /// `out_heads` (for `peer == rank`) using async `cuMemcpy2DAsync_v2` on `compute_stream`.
-        fn pack_seq_to_heads_tensor(
+        /// Pack one `[S_r, H, D]` tensor (described by `seq_plan`) into `send_base` (for `peer != rank`)
+        /// and directly into `out_heads` (for `peer == rank`) using async `cuMemcpy2DAsync_v2` on `stream`.
+        #[allow(clippy::too_many_arguments)]
+        fn pack_seq_to_heads_tensor_on_stream(
             &self,
             runtime: &CudaBlockGraphRuntime,
+            stream: StreamHandle,
+            seq_plan: &UlyssesPlan,
+            send_slabs: &[usize],
             in_seq: CuDevicePtr,
             send_base: CuDevicePtr,
             out_heads: CuDevicePtr,
         ) -> Result<()> {
-            let s_r = self.plan.seq_count(self.rank);
+            let s_r = seq_plan.seq_count(self.rank);
             if s_r == 0 {
                 return Ok(());
             }
-            let h_total = self.plan.num_heads();
-            let d = self.plan.head_dim();
+            let h_total = seq_plan.num_heads();
+            let d = seq_plan.head_dim();
             let src_pitch = h_total * d * self.elem_bytes;
 
-            for dst in 0..self.plan.world_size() {
-                let h_dst = self.plan.head_count(dst);
+            for dst in 0..seq_plan.world_size() {
+                let h_dst = seq_plan.head_count(dst);
                 if h_dst == 0 {
                     continue;
                 }
                 let width_bytes = h_dst * d * self.elem_bytes;
-                let src_x_bytes = self.plan.head_offset(dst) * d * self.elem_bytes;
+                let src_x_bytes = seq_plan.head_offset(dst) * d * self.elem_bytes;
                 let dst_ptr = if dst == self.rank {
-                    let self_off = self.plan.seq_offset(self.rank) * width_bytes;
+                    let self_off = seq_plan.seq_offset(self.rank) * width_bytes;
                     out_heads + self_off as u64
                 } else {
-                    send_base + self.send_slab_offsets[dst] as u64
+                    send_base + send_slabs[dst] as u64
                 };
-                runtime.memcpy_2d_dtod_on_compute(
+                runtime.memcpy_2d_dtod_on_stream(
+                    stream,
                     dst_ptr,
                     width_bytes,
                     0,
@@ -868,8 +1526,8 @@ pub mod gpu {
             Ok(())
         }
 
-        /// Forward variable-size All-to-All for a single tensor:
-        /// `[S_r, H, D]` (`in_seq`) -> `[S, H_r, D]` (`out_heads`).
+        /// Forward variable-size All-to-All for a single tensor matching `self.plan()` (`q_plan`):
+        /// `[S_q_r, H, D]` (`in_seq`) -> `[S_q, H_r, D]` (`out_heads`).
         pub fn all_to_all_seq_to_heads(
             &self,
             runtime: &CudaBlockGraphRuntime,
@@ -877,8 +1535,9 @@ pub mod gpu {
             in_seq: CuDevicePtr,
             out_heads: CuDevicePtr,
         ) -> Result<()> {
-            if self.plan.world_size() == 1 {
-                let bytes = self.plan.seq_shard_elems(0) * self.elem_bytes;
+            let q_plan = self.cross_plan.q_plan();
+            if q_plan.world_size() == 1 {
+                let bytes = q_plan.seq_shard_elems(0) * self.elem_bytes;
                 if in_seq != out_heads {
                     runtime.dtod_on_compute(out_heads, in_seq, bytes)?;
                 }
@@ -890,30 +1549,38 @@ pub mod gpu {
                         .to_owned(),
                 )
             })?;
-            let send_base = self.send_qkv_buf.ptr();
-            self.pack_seq_to_heads_tensor(runtime, in_seq, send_base, out_heads)?;
-
             let stream = runtime.compute_stream_handle();
-            let h_r = self.plan.head_count(self.rank);
-            let d = self.plan.head_dim();
+            let send_base = self.send_qkv_buf.ptr();
+            self.pack_seq_to_heads_tensor_on_stream(
+                runtime,
+                stream,
+                q_plan,
+                &self.send_q_slab_offsets,
+                in_seq,
+                send_base,
+                out_heads,
+            )?;
+
+            let h_r = q_plan.head_count(self.rank);
+            let d = q_plan.head_dim();
             comm.group(|c| {
-                for peer in 0..self.plan.world_size() {
+                for peer in 0..q_plan.world_size() {
                     if peer == self.rank {
                         continue;
                     }
-                    let send_bytes = self.plan.transfer_elems(self.rank, peer) * self.elem_bytes;
+                    let send_bytes = q_plan.transfer_elems(self.rank, peer) * self.elem_bytes;
                     if send_bytes > 0 {
                         c.send(
-                            send_base + self.send_slab_offsets[peer] as u64,
+                            send_base + self.send_q_slab_offsets[peer] as u64,
                             send_bytes,
                             NcclDataType::Uint8,
                             peer,
                             stream,
                         )?;
                     }
-                    let recv_bytes = self.plan.transfer_elems(peer, self.rank) * self.elem_bytes;
+                    let recv_bytes = q_plan.transfer_elems(peer, self.rank) * self.elem_bytes;
                     if recv_bytes > 0 {
-                        let dst_off = self.plan.seq_offset(peer) * h_r * d * self.elem_bytes;
+                        let dst_off = q_plan.seq_offset(peer) * h_r * d * self.elem_bytes;
                         c.recv(
                             out_heads + dst_off as u64,
                             recv_bytes,
@@ -928,8 +1595,10 @@ pub mod gpu {
         }
 
         /// Fused forward variable-size All-to-All for `(Q, K, V)` inside **one**
-        /// `ncclGroupStart`..`ncclGroupEnd` launch, landing directly in `self.q_heads`,
-        /// `self.k_heads`, `self.v_heads` (`[S, H_r, D]`) with zero receive unpack!
+        /// `ncclGroupStart`..`ncclGroupEnd` launch (supporting both `seq_q == seq_kv` and
+        /// unequal-length `seq_q != seq_kv`), landing directly in `self.q_heads` (`[S_q, H_r, D]`),
+        /// `self.k_heads` (`[S_kv, H_r, D]`), and `self.v_heads` (`[S_kv, H_r, D]`) with zero
+        /// receive unpack!
         pub fn all_to_all_qkv_seq_to_heads(
             &self,
             runtime: &CudaBlockGraphRuntime,
@@ -938,11 +1607,14 @@ pub mod gpu {
             k_seq: CuDevicePtr,
             v_seq: CuDevicePtr,
         ) -> Result<()> {
-            if self.plan.world_size() == 1 {
-                let bytes = self.plan.seq_shard_elems(0) * self.elem_bytes;
-                runtime.dtod_on_compute(self.q_heads.ptr(), q_seq, bytes)?;
-                runtime.dtod_on_compute(self.k_heads.ptr(), k_seq, bytes)?;
-                runtime.dtod_on_compute(self.v_heads.ptr(), v_seq, bytes)?;
+            let q_plan = self.cross_plan.q_plan();
+            let kv_plan = self.cross_plan.kv_plan();
+            if q_plan.world_size() == 1 {
+                let q_bytes = q_plan.seq_shard_elems(0) * self.elem_bytes;
+                let kv_bytes = kv_plan.seq_shard_elems(0) * self.elem_bytes;
+                runtime.dtod_on_compute(self.q_heads.ptr(), q_seq, q_bytes)?;
+                runtime.dtod_on_compute(self.k_heads.ptr(), k_seq, kv_bytes)?;
+                runtime.dtod_on_compute(self.v_heads.ptr(), v_seq, kv_bytes)?;
                 return Ok(());
             }
             let comm = comm.ok_or_else(|| {
@@ -952,43 +1624,57 @@ pub mod gpu {
                 )
             })?;
 
-            let single_bytes = self.plan.seq_shard_elems(self.rank) * self.elem_bytes;
+            let q_seq_bytes = q_plan.seq_shard_elems(self.rank) * self.elem_bytes;
+            let kv_seq_bytes = kv_plan.seq_shard_elems(self.rank) * self.elem_bytes;
             let send_bases = [
                 self.send_qkv_buf.ptr(),
-                self.send_qkv_buf.ptr_at(single_bytes)?,
-                self.send_qkv_buf.ptr_at(single_bytes * 2)?,
+                self.send_qkv_buf.ptr_at(q_seq_bytes)?,
+                self.send_qkv_buf.ptr_at(q_seq_bytes + kv_seq_bytes)?,
             ];
             let inputs = [q_seq, k_seq, v_seq];
             let outputs = [self.q_heads.ptr(), self.k_heads.ptr(), self.v_heads.ptr()];
-
-            for idx in 0..3 {
-                self.pack_seq_to_heads_tensor(runtime, inputs[idx], send_bases[idx], outputs[idx])?;
-            }
+            let plans = [q_plan, kv_plan, kv_plan];
+            let slabs: [&[usize]; 3] = [
+                &self.send_q_slab_offsets,
+                &self.send_kv_slab_offsets,
+                &self.send_kv_slab_offsets,
+            ];
 
             let stream = runtime.compute_stream_handle();
-            let h_r = self.plan.head_count(self.rank);
-            let d = self.plan.head_dim();
+            for idx in 0..3 {
+                self.pack_seq_to_heads_tensor_on_stream(
+                    runtime,
+                    stream,
+                    plans[idx],
+                    slabs[idx],
+                    inputs[idx],
+                    send_bases[idx],
+                    outputs[idx],
+                )?;
+            }
+
+            let h_r = q_plan.head_count(self.rank);
+            let d = q_plan.head_dim();
             comm.group(|c| {
                 for idx in 0..3 {
-                    for peer in 0..self.plan.world_size() {
+                    let sp = plans[idx];
+                    for peer in 0..sp.world_size() {
                         if peer == self.rank {
                             continue;
                         }
-                        let send_bytes =
-                            self.plan.transfer_elems(self.rank, peer) * self.elem_bytes;
+                        let send_bytes = sp.transfer_elems(self.rank, peer) * self.elem_bytes;
                         if send_bytes > 0 {
                             c.send(
-                                send_bases[idx] + self.send_slab_offsets[peer] as u64,
+                                send_bases[idx] + slabs[idx][peer] as u64,
                                 send_bytes,
                                 NcclDataType::Uint8,
                                 peer,
                                 stream,
                             )?;
                         }
-                        let recv_bytes =
-                            self.plan.transfer_elems(peer, self.rank) * self.elem_bytes;
+                        let recv_bytes = sp.transfer_elems(peer, self.rank) * self.elem_bytes;
                         if recv_bytes > 0 {
-                            let dst_off = self.plan.seq_offset(peer) * h_r * d * self.elem_bytes;
+                            let dst_off = sp.seq_offset(peer) * h_r * d * self.elem_bytes;
                             c.recv(
                                 outputs[idx] + dst_off as u64,
                                 recv_bytes,
@@ -1003,7 +1689,7 @@ pub mod gpu {
             })
         }
 
-        /// Inverse variable-size All-to-All: `[S, H_r, D]` (`in_heads`) -> `[S_r, H, D]` (`out_seq`).
+        /// Inverse variable-size All-to-All: `[S_q, H_r, D]` (`in_heads`) -> `[S_q_r, H, D]` (`out_seq`).
         ///
         /// Sends directly out of `in_heads` (zero send pack!) and unpacks received head slabs into
         /// `out_seq` via async `cuMemcpy2DAsync_v2`.
@@ -1014,8 +1700,9 @@ pub mod gpu {
             in_heads: CuDevicePtr,
             out_seq: CuDevicePtr,
         ) -> Result<()> {
-            if self.plan.world_size() == 1 {
-                let bytes = self.plan.seq_shard_elems(0) * self.elem_bytes;
+            let q_plan = self.cross_plan.q_plan();
+            if q_plan.world_size() == 1 {
+                let bytes = q_plan.seq_shard_elems(0) * self.elem_bytes;
                 if in_heads != out_seq {
                     runtime.dtod_on_compute(out_seq, in_heads, bytes)?;
                 }
@@ -1029,18 +1716,18 @@ pub mod gpu {
             })?;
 
             let stream = runtime.compute_stream_handle();
-            let h_r = self.plan.head_count(self.rank);
-            let d = self.plan.head_dim();
+            let h_r = q_plan.head_count(self.rank);
+            let d = q_plan.head_dim();
             let recv_base = self.recv_o_buf.ptr();
 
             comm.group(|c| {
-                for peer in 0..self.plan.world_size() {
+                for peer in 0..q_plan.world_size() {
                     if peer == self.rank {
                         continue;
                     }
-                    let send_bytes = self.plan.transfer_elems(peer, self.rank) * self.elem_bytes;
+                    let send_bytes = q_plan.transfer_elems(peer, self.rank) * self.elem_bytes;
                     if send_bytes > 0 {
-                        let src_off = self.plan.seq_offset(peer) * h_r * d * self.elem_bytes;
+                        let src_off = q_plan.seq_offset(peer) * h_r * d * self.elem_bytes;
                         c.send(
                             in_heads + src_off as u64,
                             send_bytes,
@@ -1049,10 +1736,10 @@ pub mod gpu {
                             stream,
                         )?;
                     }
-                    let recv_bytes = self.plan.transfer_elems(self.rank, peer) * self.elem_bytes;
+                    let recv_bytes = q_plan.transfer_elems(self.rank, peer) * self.elem_bytes;
                     if recv_bytes > 0 {
                         c.recv(
-                            recv_base + self.recv_slab_offsets[peer] as u64,
+                            recv_base + self.recv_o_slab_offsets[peer] as u64,
                             recv_bytes,
                             NcclDataType::Uint8,
                             peer,
@@ -1063,23 +1750,23 @@ pub mod gpu {
                 Ok(())
             })?;
 
-            let s_r = self.plan.seq_count(self.rank);
+            let s_r = q_plan.seq_count(self.rank);
             if s_r == 0 {
                 return Ok(());
             }
-            let dst_pitch = self.plan.num_heads() * d * self.elem_bytes;
-            for src in 0..self.plan.world_size() {
-                let h_src = self.plan.head_count(src);
+            let dst_pitch = q_plan.num_heads() * d * self.elem_bytes;
+            for src in 0..q_plan.world_size() {
+                let h_src = q_plan.head_count(src);
                 if h_src == 0 {
                     continue;
                 }
                 let width_bytes = h_src * d * self.elem_bytes;
-                let dst_x_bytes = self.plan.head_offset(src) * d * self.elem_bytes;
+                let dst_x_bytes = q_plan.head_offset(src) * d * self.elem_bytes;
                 let src_ptr = if src == self.rank {
-                    let self_off = self.plan.seq_offset(self.rank) * width_bytes;
+                    let self_off = q_plan.seq_offset(self.rank) * width_bytes;
                     in_heads + self_off as u64
                 } else {
-                    recv_base + self.recv_slab_offsets[src] as u64
+                    recv_base + self.recv_o_slab_offsets[src] as u64
                 };
                 runtime.memcpy_2d_dtod_on_compute(
                     out_seq,
@@ -1095,38 +1782,246 @@ pub mod gpu {
             Ok(())
         }
 
+        /// Pack and transmit one pipelined head-group stage's `(Q, K, V)` on `comm_stream`, landing
+        /// directly into the stage's disjoint head-sharded slices.
+        #[allow(clippy::too_many_arguments)]
+        fn enqueue_stage_qkv_on_stream(
+            &self,
+            runtime: &CudaBlockGraphRuntime,
+            comm: &NcclRankComm<'_>,
+            stream: StreamHandle,
+            stage_idx: usize,
+            q_seq: CuDevicePtr,
+            k_seq: CuDevicePtr,
+            v_seq: CuDevicePtr,
+        ) -> Result<()> {
+            let stage: &UlyssesHeadStage = &self.pipeline.stages()[stage_idx];
+            let offs = &self.stage_offsets[stage_idx];
+            let p = self.cross_plan.world_size();
+            let h_total = self.cross_plan.num_heads();
+            let d = self.cross_plan.head_dim();
+            let src_pitch = h_total * d * self.elem_bytes;
+            let send_base = self.send_qkv_buf.ptr();
+            let q_out = self.q_heads.ptr() + offs.q_head_byte_off as u64;
+            let k_out = self.k_heads.ptr() + offs.kv_head_byte_off as u64;
+            let v_out = self.v_heads.ptr() + offs.kv_head_byte_off as u64;
+            let q_plan = self.cross_plan.q_plan();
+            let kv_plan = self.cross_plan.kv_plan();
+
+            let pack_one = |seq_plan: &UlyssesPlan,
+                            slabs: &[usize],
+                            in_seq: CuDevicePtr,
+                            out_heads: CuDevicePtr|
+             -> Result<()> {
+                let s_r = seq_plan.seq_count(self.rank);
+                if s_r == 0 {
+                    return Ok(());
+                }
+                for dst in 0..p {
+                    let h_dst = stage.head_count(dst);
+                    if h_dst == 0 {
+                        continue;
+                    }
+                    let width_bytes = h_dst * d * self.elem_bytes;
+                    let src_x_bytes = stage.global_head_offset(dst) * d * self.elem_bytes;
+                    let dst_ptr = if dst == self.rank {
+                        let self_off = seq_plan.seq_offset(self.rank) * width_bytes;
+                        out_heads + self_off as u64
+                    } else {
+                        send_base + slabs[dst] as u64
+                    };
+                    runtime.memcpy_2d_dtod_on_stream(
+                        stream,
+                        dst_ptr,
+                        width_bytes,
+                        0,
+                        in_seq,
+                        src_pitch,
+                        src_x_bytes,
+                        width_bytes,
+                        s_r,
+                    )?;
+                }
+                Ok(())
+            };
+
+            pack_one(q_plan, &offs.q_send_slabs, q_seq, q_out)?;
+            pack_one(kv_plan, &offs.k_send_slabs, k_seq, k_out)?;
+            pack_one(kv_plan, &offs.v_send_slabs, v_seq, v_out)?;
+
+            let h_r = stage.head_count(self.rank);
+            let sq_r = q_plan.seq_count(self.rank);
+            let skv_r = kv_plan.seq_count(self.rank);
+            comm.group(|c| {
+                let items: [(&UlyssesPlan, usize, &[usize], CuDevicePtr); 3] = [
+                    (q_plan, sq_r, &offs.q_send_slabs, q_out),
+                    (kv_plan, skv_r, &offs.k_send_slabs, k_out),
+                    (kv_plan, skv_r, &offs.v_send_slabs, v_out),
+                ];
+                for &(sp, s_local, slabs, out_buf) in &items {
+                    for peer in 0..p {
+                        if peer == self.rank {
+                            continue;
+                        }
+                        let send_bytes = s_local * stage.head_count(peer) * d * self.elem_bytes;
+                        if send_bytes > 0 {
+                            c.send(
+                                send_base + slabs[peer] as u64,
+                                send_bytes,
+                                NcclDataType::Uint8,
+                                peer,
+                                stream,
+                            )?;
+                        }
+                        let recv_bytes = sp.seq_count(peer) * h_r * d * self.elem_bytes;
+                        if recv_bytes > 0 {
+                            let dst_off = sp.seq_offset(peer) * h_r * d * self.elem_bytes;
+                            c.recv(
+                                out_buf + dst_off as u64,
+                                recv_bytes,
+                                NcclDataType::Uint8,
+                                peer,
+                                stream,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        }
+
+        /// Transmit one pipelined head-group stage's attended output `O` and unpack into its
+        /// disjoint global head columns in `o_seq` on `comm_stream`.
+        #[allow(clippy::too_many_arguments)]
+        fn enqueue_stage_o_return_on_stream(
+            &self,
+            runtime: &CudaBlockGraphRuntime,
+            comm: &NcclRankComm<'_>,
+            stream: StreamHandle,
+            stage_idx: usize,
+            o_seq: CuDevicePtr,
+        ) -> Result<()> {
+            let stage: &UlyssesHeadStage = &self.pipeline.stages()[stage_idx];
+            let offs = &self.stage_offsets[stage_idx];
+            let p = self.cross_plan.world_size();
+            let q_plan = self.cross_plan.q_plan();
+            let d = self.cross_plan.head_dim();
+            let h_r = stage.head_count(self.rank);
+            let sq_r = q_plan.seq_count(self.rank);
+            let o_in = self.o_heads.ptr() + offs.q_head_byte_off as u64;
+            let recv_base = self.recv_o_buf.ptr();
+
+            comm.group(|c| {
+                for peer in 0..p {
+                    if peer == self.rank {
+                        continue;
+                    }
+                    let send_bytes = q_plan.seq_count(peer) * h_r * d * self.elem_bytes;
+                    if send_bytes > 0 {
+                        let src_off = q_plan.seq_offset(peer) * h_r * d * self.elem_bytes;
+                        c.send(
+                            o_in + src_off as u64,
+                            send_bytes,
+                            NcclDataType::Uint8,
+                            peer,
+                            stream,
+                        )?;
+                    }
+                    let recv_bytes = sq_r * stage.head_count(peer) * d * self.elem_bytes;
+                    if recv_bytes > 0 {
+                        c.recv(
+                            recv_base + offs.o_recv_slabs[peer] as u64,
+                            recv_bytes,
+                            NcclDataType::Uint8,
+                            peer,
+                            stream,
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+
+            if sq_r == 0 {
+                return Ok(());
+            }
+            let dst_pitch = q_plan.num_heads() * d * self.elem_bytes;
+            for src in 0..p {
+                let h_src = stage.head_count(src);
+                if h_src == 0 {
+                    continue;
+                }
+                let width_bytes = h_src * d * self.elem_bytes;
+                let dst_x_bytes = stage.global_head_offset(src) * d * self.elem_bytes;
+                let src_ptr = if src == self.rank {
+                    let self_off = q_plan.seq_offset(self.rank) * width_bytes;
+                    o_in + self_off as u64
+                } else {
+                    recv_base + offs.o_recv_slabs[src] as u64
+                };
+                runtime.memcpy_2d_dtod_on_stream(
+                    stream,
+                    o_seq,
+                    dst_pitch,
+                    dst_x_bytes,
+                    src_ptr,
+                    width_bytes,
+                    0,
+                    width_bytes,
+                    sq_r,
+                )?;
+            }
+            Ok(())
+        }
+
         #[inline]
         fn use_cudnn_sdpa(&self, kernels: &StrassenKernelOps) -> bool {
             let cudnn_avail = *self
                 .cudnn_avail
                 .get_or_init(|| kernels.cudnn_sdpa_available());
             self.arch.is_some_and(|arch| {
-                select_sdpa_backend(arch, self.plan.head_dim(), cudnn_avail)
+                select_sdpa_backend(arch, self.cross_plan.head_dim(), cudnn_avail)
                     == SdpaBackend::Cudnn9Flash
             })
         }
 
-        /// Pre-build and cache the cuDNN 9 SDPA execution plan for this rank's local head shard
-        /// outside CUDA Graph capture when cuDNN 9 is preferred for `(arch, head_dim)`.
+        /// Pre-build and cache the cuDNN 9 SDPA execution plan(s) for this rank's local head shard
+        /// (and each distinct pipelined stage head count) outside CUDA Graph capture when cuDNN 9
+        /// is preferred for `(arch, head_dim)`.
         pub fn prepare_cudnn_sdpa_bf16(&self, kernels: &StrassenKernelOps) {
-            let h_local = if self.plan.world_size() == 1 {
-                self.plan.num_heads()
-            } else {
-                self.plan.head_count(self.rank)
-            };
-            if h_local == 0 || !self.use_cudnn_sdpa(kernels) {
+            if !self.use_cudnn_sdpa(kernels) {
                 return;
             }
-            let head_dim = self.plan.head_dim();
-            if let (Ok(seq), Ok(heads), Ok(hd)) = (
-                i32::try_from(self.plan.seq_len()),
-                i32::try_from(h_local),
+            let head_dim = self.cross_plan.head_dim();
+            let (Ok(seq_q), Ok(seq_kv), Ok(hd)) = (
+                i32::try_from(self.cross_plan.seq_q()),
+                i32::try_from(self.cross_plan.seq_kv()),
                 i32::try_from(head_dim),
-            ) {
-                let stride = (h_local * head_dim) as i64;
-                let _ = kernels.cudnn_sdpa_prepare(
-                    1, heads, seq, seq, hd, stride, stride, stride, stride,
-                );
+            ) else {
+                return;
+            };
+            let mut distinct_heads: Vec<usize> = Vec::new();
+            if self.cross_plan.world_size() == 1 {
+                distinct_heads.push(self.cross_plan.num_heads());
+            } else if self.pipeline.is_pipelined() {
+                for stage in self.pipeline.stages() {
+                    let h = stage.head_count(self.rank);
+                    if h > 0 && !distinct_heads.contains(&h) {
+                        distinct_heads.push(h);
+                    }
+                }
+            } else {
+                let h = self.cross_plan.head_count(self.rank);
+                if h > 0 {
+                    distinct_heads.push(h);
+                }
+            }
+            for h_local in distinct_heads {
+                if let Ok(heads) = i32::try_from(h_local) {
+                    let stride = (h_local * head_dim) as i64;
+                    let _ = kernels.cudnn_sdpa_prepare(
+                        1, heads, seq_q, seq_kv, hd, stride, stride, stride, stride,
+                    );
+                }
             }
         }
 
@@ -1142,37 +2037,39 @@ pub mod gpu {
             heads_usize: usize,
             scale: f32,
         ) -> Result<()> {
-            let seq = i32::try_from(self.plan.seq_len())
-                .map_err(|_| Error::Config("seq_len overflows i32".to_owned()))?;
+            let seq_q = i32::try_from(self.cross_plan.seq_q())
+                .map_err(|_| Error::Config("seq_q overflows i32".to_owned()))?;
+            let seq_kv = i32::try_from(self.cross_plan.seq_kv())
+                .map_err(|_| Error::Config("seq_kv overflows i32".to_owned()))?;
             let heads = i32::try_from(heads_usize)
                 .map_err(|_| Error::Config("head_count overflows i32".to_owned()))?;
-            let head_dim_usize = self.plan.head_dim();
+            let head_dim_usize = self.cross_plan.head_dim();
             let head_dim = i32::try_from(head_dim_usize)
                 .map_err(|_| Error::Config("head_dim overflows i32".to_owned()))?;
             let stride = (heads_usize * head_dim_usize) as i64;
             let stream = runtime.compute_stream_handle();
             if self.use_cudnn_sdpa(kernels) {
                 return kernels.cudnn_sdpa_bf16(
-                    q, k, v, out, 1, heads, seq, seq, head_dim, stride, stride, stride, stride,
-                    scale, stream,
+                    q, k, v, out, 1, heads, seq_q, seq_kv, head_dim, stride, stride, stride,
+                    stride, scale, stream,
                 );
             }
             kernels.flash_sdpa_bf16(
-                q, k, v, out, 1, heads, seq, seq, head_dim, stride, stride, stride, stride, scale,
-                stream,
+                q, k, v, out, 1, heads, seq_q, seq_kv, head_dim, stride, stride, stride, stride,
+                scale, stream,
             )
         }
 
         /// Run local BF16 Flash SDPA (preferring cuDNN 9 on Hopper/Blackwell when available, with
-        /// safe fallback to `strassen_flash_sdpa_bf16`) on this rank's owned heads `[1, S, H_r, D]`.
-        /// No-op if `head_count(rank) == 0` (e.g. `world_size > num_heads`).
+        /// safe fallback to `strassen_flash_sdpa_bf16`) on this rank's owned heads
+        /// `[1, S_q, H_r, D] × [1, S_kv, H_r, D]`. No-op if `head_count(rank) == 0`.
         pub fn flash_sdpa_local_bf16(
             &self,
             runtime: &CudaBlockGraphRuntime,
             kernels: &StrassenKernelOps,
             scale: f32,
         ) -> Result<()> {
-            let h_r = self.plan.head_count(self.rank);
+            let h_r = self.cross_plan.head_count(self.rank);
             if h_r == 0 {
                 return Ok(());
             }
@@ -1188,8 +2085,10 @@ pub mod gpu {
             )
         }
 
-        /// Full Ulysses BF16 Flash Attention step on this rank:
-        /// `all_to_all_qkv_seq_to_heads` -> local cuDNN 9 / Flash SDPA -> `all_to_all_heads_to_seq`.
+        /// Full Ulysses BF16 Flash Attention step on this rank (supporting both `seq_q == seq_kv`
+        /// and unequal-length `seq_q != seq_kv`). When `self.pipeline.is_pipelined()` (`>= 4`
+        /// stages with 1-head warmup and 1-head tail), overlaps QKV/O All-to-All on `comm_stream`
+        /// with local Flash SDPA on `compute_stream` via a strictly acyclic event DAG.
         #[allow(clippy::too_many_arguments)]
         pub fn ulysses_flash_sdpa_bf16(
             &self,
@@ -1202,7 +2101,7 @@ pub mod gpu {
             o_seq: CuDevicePtr,
             scale: f32,
         ) -> Result<()> {
-            if self.plan.world_size() == 1 {
+            if self.cross_plan.world_size() == 1 {
                 // Direct zero-copy SDPA on 1 GPU without copying through staging buffers.
                 return self.dispatch_sdpa_bf16(
                     runtime,
@@ -1211,10 +2110,85 @@ pub mod gpu {
                     k_seq,
                     v_seq,
                     o_seq,
-                    self.plan.num_heads(),
+                    self.cross_plan.num_heads(),
                     scale,
                 );
             }
+            if self.pipeline.is_pipelined()
+                && let (Some(comm), Some(cs), Some(inputs_ready), Some(all_done)) = (
+                    comm,
+                    self.comm_stream.as_ref(),
+                    self.inputs_ready.as_ref(),
+                    self.all_done.as_ref(),
+                )
+            {
+                let compute_stream = runtime.compute_stream_handle();
+                let comm_stream = cs.handle();
+                let num_stages = self.pipeline.num_stages();
+
+                // Ensure Q/K/V produced on `compute_stream` are visible before `comm_stream` packs.
+                inputs_ready.record(compute_stream)?;
+                inputs_ready.wait_on(comm_stream)?;
+
+                // Stage 0 warmup (1 head per rank): smallest crossing before first SDPA launches.
+                self.enqueue_stage_qkv_on_stream(
+                    runtime, comm, comm_stream, 0, q_seq, k_seq, v_seq,
+                )?;
+                self.qkv_ready[0].record(comm_stream)?;
+
+                // Strictly acyclic pipelined loop — every rank submits the exact same NCCL order
+                // on `comm_stream` (`QKV[0], QKV[1], QKV[2], O[0], ..., QKV[G-1], O[G-2], O[G-1]`).
+                for g in 0..num_stages {
+                    if g + 1 < num_stages {
+                        self.enqueue_stage_qkv_on_stream(
+                            runtime,
+                            comm,
+                            comm_stream,
+                            g + 1,
+                            q_seq,
+                            k_seq,
+                            v_seq,
+                        )?;
+                        self.qkv_ready[g + 1].record(comm_stream)?;
+                    }
+                    if g >= 1 {
+                        self.attn_done[g - 1].wait_on(comm_stream)?;
+                        self.enqueue_stage_o_return_on_stream(
+                            runtime,
+                            comm,
+                            comm_stream,
+                            g - 1,
+                            o_seq,
+                        )?;
+                    }
+
+                    self.qkv_ready[g].wait_on(compute_stream)?;
+                    let h_g = self.pipeline.stages()[g].head_count(self.rank);
+                    if h_g > 0 {
+                        let offs = &self.stage_offsets[g];
+                        self.dispatch_sdpa_bf16(
+                            runtime,
+                            kernels,
+                            self.q_heads.ptr() + offs.q_head_byte_off as u64,
+                            self.k_heads.ptr() + offs.kv_head_byte_off as u64,
+                            self.v_heads.ptr() + offs.kv_head_byte_off as u64,
+                            self.o_heads.ptr() + offs.q_head_byte_off as u64,
+                            h_g,
+                            scale,
+                        )?;
+                    }
+                    self.attn_done[g].record(compute_stream)?;
+                }
+
+                // Final stage tail (1 head per rank) return + order `compute_stream` behind it.
+                let last = num_stages - 1;
+                self.attn_done[last].wait_on(comm_stream)?;
+                self.enqueue_stage_o_return_on_stream(runtime, comm, comm_stream, last, o_seq)?;
+                all_done.record(comm_stream)?;
+                all_done.wait_on(compute_stream)?;
+                return Ok(());
+            }
+
             self.all_to_all_qkv_seq_to_heads(runtime, comm, q_seq, k_seq, v_seq)?;
             self.flash_sdpa_local_bf16(runtime, kernels, scale)?;
             self.all_to_all_heads_to_seq(runtime, comm, self.o_heads.ptr(), o_seq)
@@ -1550,6 +2524,170 @@ mod tests {
             assert_eq!(send_offs, recv_offs);
             let last_end = send_offs[6] + plan.transfer_elems(r, 6) * 2;
             assert_eq!(last_end, plan.seq_shard_elems(r) * 2);
+        }
+    }
+
+    #[test]
+    fn unequal_length_ulysses_cross_attention_bit_exact_f32_and_bf16_all_world_sizes() {
+        let world_sizes = [1usize, 2, 4, 7, 8];
+        // LTX-2.5 AV cross-attention: video->audio (47x13), audio->video (13x47),
+        // plus S_q < world_size edge case (5x19).
+        let seq_pairs = [(47usize, 13usize), (13, 47), (5, 19)];
+        let head_counts = [24usize, 32, 4];
+        let head_dim = 16usize;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        for &(sq, skv) in &seq_pairs {
+            for &h in &head_counts {
+                let mut rng =
+                    SplitMix64(0xCAFE_BABE ^ ((sq as u64) << 24) ^ ((skv as u64) << 8) ^ (h as u64));
+                let q_f32: Vec<f32> = (0..(sq * h * head_dim))
+                    .map(|_| rng.next_f32_sym() * 0.5)
+                    .collect();
+                let k_f32: Vec<f32> = (0..(skv * h * head_dim))
+                    .map(|_| rng.next_f32_sym() * 0.5)
+                    .collect();
+                let v_f32: Vec<f32> = (0..(skv * h * head_dim))
+                    .map(|_| rng.next_f32_sym() * 0.5)
+                    .collect();
+
+                let ref_f32 =
+                    reference_cross_sdpa_f32(&q_f32, &k_f32, &v_f32, sq, skv, h, head_dim, scale)
+                        .unwrap();
+
+                let q_bf16: Vec<u16> = q_f32.iter().copied().map(f32_to_bf16).collect();
+                let k_bf16: Vec<u16> = k_f32.iter().copied().map(f32_to_bf16).collect();
+                let v_bf16: Vec<u16> = v_f32.iter().copied().map(f32_to_bf16).collect();
+                let ref_bf16 = reference_cross_sdpa_bf16(
+                    &q_bf16, &k_bf16, &v_bf16, sq, skv, h, head_dim, scale,
+                )
+                .unwrap();
+
+                for &p in &world_sizes {
+                    let cross = UlyssesCrossPlan::new(p, sq, skv, h, head_dim).unwrap();
+                    assert!(!cross.is_equal_length());
+                    assert_eq!(cross.head_counts(), cross.kv_plan().head_counts());
+
+                    let q_shards = shard_sequence(cross.q_plan(), &q_f32).unwrap();
+                    let k_shards = shard_sequence(cross.kv_plan(), &k_f32).unwrap();
+                    let v_shards = shard_sequence(cross.kv_plan(), &v_f32).unwrap();
+                    let out_shards = ulysses_cross_attention_cpu_f32(
+                        &cross, &q_shards, &k_shards, &v_shards, scale,
+                    )
+                    .unwrap();
+                    let gathered = gather_sequence(cross.q_plan(), &out_shards).unwrap();
+                    assert_eq!(gathered.len(), ref_f32.len());
+                    for (idx, (&a, &b)) in gathered.iter().zip(ref_f32.iter()).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "unequal f32 bit mismatch at P={p} Sq={sq} Skv={skv} H={h} idx={idx}"
+                        );
+                    }
+
+                    let qb_shards = shard_sequence(cross.q_plan(), &q_bf16).unwrap();
+                    let kb_shards = shard_sequence(cross.kv_plan(), &k_bf16).unwrap();
+                    let vb_shards = shard_sequence(cross.kv_plan(), &v_bf16).unwrap();
+                    let ob_shards = ulysses_cross_attention_cpu_bf16(
+                        &cross, &qb_shards, &kb_shards, &vb_shards, scale,
+                    )
+                    .unwrap();
+                    let gathered_bf16 = gather_sequence(cross.q_plan(), &ob_shards).unwrap();
+                    assert_eq!(
+                        gathered_bf16, ref_bf16,
+                        "unequal bf16 bit mismatch at P={p} Sq={sq} Skv={skv} H={h}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pipelined_head_group_schedule_invariants_and_bit_exact_equivalence() {
+        // 1. Auto-pipelining activates (>= 4 stages, 1-head warmup & 1-head tail) on flagship
+        //    bandwidth-bound multi-GPU video geometries (MiniMax-H3 2x4090 and 4xH100).
+        let h3_2x = UlyssesCrossPlan::new(2, 40_960, 40_960, 24, 128).unwrap();
+        let pipe_2x = UlyssesPipelinePlan::auto(&h3_2x, 2);
+        assert!(pipe_2x.is_pipelined());
+        assert!(pipe_2x.num_stages() >= ULYSSES_PIPELINE_MIN_GROUPS);
+        assert_eq!(pipe_2x.stages().first().unwrap().head_counts(), &[1, 1]);
+        assert_eq!(pipe_2x.stages().last().unwrap().head_counts(), &[1, 1]);
+
+        let h3_4x = UlyssesCrossPlan::new(4, 40_960, 40_960, 24, 128).unwrap();
+        let pipe_4x = UlyssesPipelinePlan::auto(&h3_4x, 2);
+        assert!(pipe_4x.is_pipelined());
+        assert_eq!(pipe_4x.num_stages(), 4);
+        assert_eq!(pipe_4x.stages().first().unwrap().head_counts(), &[1, 1, 1, 1]);
+        assert_eq!(pipe_4x.stages().last().unwrap().head_counts(), &[1, 1, 1, 1]);
+
+        // Small latency-bound shapes and ranks with < 4 heads stay single-stage.
+        let tiny = UlyssesCrossPlan::new(2, 256, 256, 24, 128).unwrap();
+        assert!(!UlyssesPipelinePlan::auto(&tiny, 2).is_pipelined());
+        assert_eq!(UlyssesPipelinePlan::auto(&tiny, 2).num_stages(), 1);
+
+        let few_heads = UlyssesCrossPlan::new(7, 40_960, 40_960, 24, 128).unwrap();
+        // head_counts = [4, 4, 4, 3, 3, 3, 3], min = 3 < 4 -> single-stage.
+        assert!(!UlyssesPipelinePlan::auto(&few_heads, 2).is_pipelined());
+
+        // 2. Partition coverage + bit-exact pipelined CPU SDPA on both even and uneven head counts
+        //    (including unequal-length seq_q != seq_kv!).
+        let cases = [
+            (2usize, 37usize, 37usize, 24usize, 4usize),
+            (4, 37, 19, 24, 2),
+            (7, 29, 17, 32, 1), // head_counts = [5,5,5,5,4,4,4] (uneven heads + unequal seqs!)
+        ];
+        let head_dim = 16usize;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        for (p, sq, skv, h, max_mid) in cases {
+            let cross = UlyssesCrossPlan::new(p, sq, skv, h, head_dim).unwrap();
+            let pipe = UlyssesPipelinePlan::with_max_group_heads(&cross, max_mid).unwrap();
+            assert!(pipe.is_pipelined(), "expected >= 4 stages for P={p} H={h}");
+            assert!(pipe.num_stages() >= ULYSSES_PIPELINE_MIN_GROUPS);
+
+            // Verify exact contiguous disjoint head partition per rank and 1-head warmup/tail.
+            for r in 0..p {
+                assert_eq!(pipe.stages().first().unwrap().head_count(r), 1);
+                assert_eq!(pipe.stages().last().unwrap().head_count(r), 1);
+                let mut cursor = 0usize;
+                for st in pipe.stages() {
+                    assert_eq!(st.local_head_offset(r), cursor);
+                    assert_eq!(st.global_head_offset(r), cross.head_offset(r) + cursor);
+                    assert!(st.head_count(r) >= 1);
+                    cursor += st.head_count(r);
+                }
+                assert_eq!(cursor, cross.head_count(r));
+            }
+
+            let mut rng = SplitMix64(0x1234_5678 ^ ((p as u64) << 16) ^ (sq as u64));
+            let q_f32: Vec<f32> = (0..(sq * h * head_dim))
+                .map(|_| rng.next_f32_sym() * 0.5)
+                .collect();
+            let k_f32: Vec<f32> = (0..(skv * h * head_dim))
+                .map(|_| rng.next_f32_sym() * 0.5)
+                .collect();
+            let v_f32: Vec<f32> = (0..(skv * h * head_dim))
+                .map(|_| rng.next_f32_sym() * 0.5)
+                .collect();
+
+            let ref_f32 =
+                reference_cross_sdpa_f32(&q_f32, &k_f32, &v_f32, sq, skv, h, head_dim, scale)
+                    .unwrap();
+            let q_shards = shard_sequence(cross.q_plan(), &q_f32).unwrap();
+            let k_shards = shard_sequence(cross.kv_plan(), &k_f32).unwrap();
+            let v_shards = shard_sequence(cross.kv_plan(), &v_f32).unwrap();
+            let out_shards = ulysses_cross_attention_pipelined_cpu_f32(
+                &cross, &pipe, &q_shards, &k_shards, &v_shards, scale,
+            )
+            .unwrap();
+            let gathered = gather_sequence(cross.q_plan(), &out_shards).unwrap();
+            for (idx, (&a, &b)) in gathered.iter().zip(ref_f32.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "pipelined f32 bit mismatch at P={p} Sq={sq} Skv={skv} H={h} idx={idx}"
+                );
+            }
         }
     }
 }
