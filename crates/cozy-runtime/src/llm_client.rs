@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1698,6 +1698,115 @@ impl CozyLlamaClient<LocalStream> {
 /// For shared per-GPU daemons, remembers `(endpoint_path, daemon_pid)` even after closing the
 /// idle IPC connection (e.g. on `Map(Level::Ram)`) so `LlmSidecarVramDonor` remains armed and can
 /// reconnect on demand to unload LLM weights when a peer needs VRAM.
+/// Maximum acceptable NVML VRAM left in a shared `cozy-llama` process after `Map(Level::Ram)`
+/// soft unload before falling back to process termination to release `ggml-cuda`/`varena` pools.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) const SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES: u64 = 1536 * 1024 * 1024;
+
+/// Consumer-GPU VRAM ceiling (`<= 40 GiB`, covering RTX 4090 24 GiB and RTX 5090 32 GiB) below
+/// which large text encoders (`> 7.5 GiB`) and sibling warm runners must yield VRAM before DiT.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) const CONSUMER_GPU_VRAM_CEILING_BYTES: u64 = 40 * 1024 * 1024 * 1024;
+
+/// Text-encoder VRAM threshold above which a consumer GPU (`<= 40 GiB`) proactively reclaims
+/// `cozy-llama` right after prompt encoding so the DiT has full VRAM headroom while keeping
+/// compact <=4B text encoders (`~4.4–6.0 GiB`) resident across warm repeats.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) const CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES: u64 = 7500 * 1024 * 1024;
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_is_exited_or_zombie(stat: &str) -> bool {
+    let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+        return true;
+    };
+    matches!(
+        after_comm.trim_start().as_bytes().first(),
+        Some(b'Z' | b'X' | b'x') | None
+    )
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(target_os = "linux")]
+fn proc_pid_exited_or_zombie(proc_dir: &Path) -> bool {
+    let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) else {
+        return true;
+    };
+    parse_proc_stat_is_exited_or_zombie(&stat)
+}
+
+/// Safely terminate a detached shared `cozy-llama` process by PID (verifying `/proc/{pid}/comm`
+/// and `/proc/{pid}/cmdline` on Linux so a recycled PID or sibling GPU daemon can never be killed)
+/// and unlink its stale IPC socket only under `SharedDaemonSpawnLock` after confirming no live
+/// daemon is listening.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn terminate_shared_daemon_pid(pid: u32, endpoint: Option<&Path>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let Ok(comm) = fs::read_to_string(proc_dir.join("comm")) else {
+            // Never unlink `endpoint` when `/proc/{pid}/comm` cannot be read: a dead/stale PID
+            // must not delete a sibling's live socket.
+            return false;
+        };
+        let comm_trim = comm.trim();
+        if !comm_trim.starts_with("cozy-llama") && !comm_trim.starts_with("cozy-llm") {
+            return false;
+        }
+        if let Some(ep) = endpoint {
+            let Ok(cmdline_bytes) = fs::read(proc_dir.join("cmdline")) else {
+                return false;
+            };
+            let cmdline = String::from_utf8_lossy(&cmdline_bytes);
+            let ep_str = ep.to_string_lossy();
+            if ep_str.is_empty() || !cmdline.contains(ep_str.as_ref()) {
+                return false;
+            }
+        }
+        let pid_str = pid.to_string();
+        let _ = ProcessCommand::new("kill")
+            .args(["-TERM", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !proc_pid_exited_or_zombie(&proc_dir) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !proc_pid_exited_or_zombie(&proc_dir) {
+            let _ = ProcessCommand::new("kill")
+                .args(["-KILL", &pid_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let kill_deadline = Instant::now() + Duration::from_millis(500);
+            while !proc_pid_exited_or_zombie(&proc_dir) && Instant::now() < kill_deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let exited = proc_pid_exited_or_zombie(&proc_dir);
+        if exited && let Some(ep) = endpoint {
+            let lock_path = ep.with_extension("lock");
+            if let Ok(_lock) = SharedDaemonSpawnLock::acquire(&lock_path, Duration::from_secs(2))
+                && connect_local_stream(ep).is_err()
+            {
+                let _ = fs::remove_file(ep);
+            }
+        }
+        exited
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, endpoint);
+        false
+    }
+}
+
 #[derive(Clone)]
 pub struct SharedLlmClientCache {
     pub(crate) slot: Arc<Mutex<Option<CozyLlamaClient>>>,
@@ -1705,6 +1814,8 @@ pub struct SharedLlmClientCache {
     pub(crate) in_flight: Arc<AtomicU32>,
     pub(crate) child_pid: Arc<AtomicU32>,
     pub(crate) shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
+    pub(crate) reclaim_device: Arc<AtomicI32>,
+    pub(crate) vram_budget_bytes: Arc<AtomicU64>,
 }
 
 impl Default for SharedLlmClientCache {
@@ -1720,7 +1831,120 @@ impl SharedLlmClientCache {
             in_flight: Arc::new(AtomicU32::new(0)),
             child_pid: Arc::new(AtomicU32::new(0)),
             shared_daemon: Arc::new(Mutex::new(None)),
+            reclaim_device: Arc::new(AtomicI32::new(-1)),
+            vram_budget_bytes: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Record the GPU ordinal and total VRAM budget so `LlmClientCheckout::drop` can proactively
+    /// reclaim oversized `cozy-llama` weights (>7.5 GiB) right after prompt encoding on consumer
+    /// GPUs (`<= 40 GiB`) before the DiT allocates VRAM.
+    pub fn set_gpu_vram_context(&self, device: i32, total_vram_bytes: u64) {
+        self.reclaim_device.store(device, Ordering::Release);
+        self.vram_budget_bytes
+            .store(total_vram_bytes, Ordering::Release);
+    }
+
+    /// Unload (and if `ggml-cuda`/`varena` still holds `> 1.5 GiB`, terminate) any idle
+    /// `cozy-llama` daemon on `device` if `force` is true or its NVML VRAM exceeds `threshold_bytes`.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub fn reclaim_idle_if_above(&self, device: i32, threshold_bytes: u64, force: bool) -> u64 {
+        if device < 0 || self.in_flight.load(Ordering::Acquire) > 0 {
+            return 0;
+        }
+        let active_pid = self.child_pid.load(Ordering::Acquire);
+        let shared_target = self
+            .shared_daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let pid = if active_pid != 0 {
+            active_pid
+        } else {
+            shared_target.as_ref().map_or(0, |(_, p)| *p)
+        };
+        if pid == 0 {
+            return 0;
+        }
+        let before_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
+        if !force && before_bytes <= threshold_bytes {
+            return 0;
+        }
+
+        let taken = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_flight.load(Ordering::Acquire) > 0 {
+                return 0;
+            }
+            let t = guard.take();
+            if t.is_some() {
+                self.child_pid.store(0, Ordering::Release);
+            }
+            t
+        };
+
+        let endpoint_opt = taken
+            .as_ref()
+            .and_then(|c| c.endpoint_path().map(Path::to_path_buf))
+            .or_else(|| shared_target.as_ref().map(|(ep, _)| ep.clone()));
+
+        if let Some(mut client) = taken {
+            let pid = client.daemon_pid().unwrap_or(pid);
+            let is_shared = client.is_shared_daemon();
+            let soft_ok = client.unload_to_ram().is_ok();
+            let after_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
+            if soft_ok && is_shared && after_bytes <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES {
+                let mut restore = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if self.in_flight.load(Ordering::Acquire) == 0 && restore.is_none() {
+                    self.child_pid.store(pid, Ordering::Release);
+                    *restore = Some(client);
+                } else {
+                    drop(restore);
+                    drop(client);
+                }
+                return before_bytes.saturating_sub(after_bytes);
+            }
+            drop(client);
+            if is_shared && self.in_flight.load(Ordering::Acquire) == 0 {
+                terminate_shared_daemon_pid(pid, endpoint_opt.as_deref());
+                let mut sg = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
+                if sg.as_ref().is_some_and(|(_, p)| *p == pid) {
+                    *sg = None;
+                }
+            }
+            let final_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
+            return before_bytes.saturating_sub(final_bytes);
+        }
+
+        // Detached shared daemon path.
+        let Some((ep, shared_pid)) = shared_target else {
+            return 0;
+        };
+        if self.in_flight.load(Ordering::Acquire) > 0 {
+            return 0;
+        }
+        let before_shared_bytes = if shared_pid == pid {
+            before_bytes
+        } else {
+            varena::nvml_process_used_bytes(device, shared_pid).unwrap_or(0)
+        };
+        if !force && before_shared_bytes <= threshold_bytes {
+            return 0;
+        }
+        let dev_spec = format!("cuda:{device}");
+        let _ = Self::unload_detached_shared_daemon(&self.shared_daemon, &dev_spec);
+        let after_bytes = varena::nvml_process_used_bytes(device, shared_pid).unwrap_or(0);
+        if after_bytes > SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
+            && self.in_flight.load(Ordering::Acquire) == 0
+        {
+            terminate_shared_daemon_pid(shared_pid, Some(ep.as_path()));
+            let mut sg = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
+            if sg.as_ref().is_some_and(|(_, p)| *p == shared_pid) {
+                *sg = None;
+            }
+        }
+        let final_bytes = varena::nvml_process_used_bytes(device, shared_pid).unwrap_or(0);
+        before_shared_bytes.saturating_sub(final_bytes)
     }
 
     pub(crate) fn record_shared_daemon(
@@ -1829,10 +2053,7 @@ impl SharedLlmClientCache {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         LlmClientCheckout {
-            slot: Arc::clone(&self.slot),
-            in_flight: Arc::clone(&self.in_flight),
-            child_pid: Arc::clone(&self.child_pid),
-            shared_daemon: Arc::clone(&self.shared_daemon),
+            cache: self.clone(),
             client,
         }
     }
@@ -1904,10 +2125,7 @@ impl SharedLlmClientCache {
 /// RAII checkout of the cached `CozyLlamaClient` during a text-encoding RPC; guarantees the
 /// client is returned to the shared slot and `in_flight` decremented on every exit path.
 pub(crate) struct LlmClientCheckout {
-    slot: Arc<Mutex<Option<CozyLlamaClient>>>,
-    in_flight: Arc<AtomicU32>,
-    child_pid: Arc<AtomicU32>,
-    shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
+    cache: SharedLlmClientCache,
     client: Option<CozyLlamaClient>,
 }
 
@@ -1920,17 +2138,40 @@ impl LlmClientCheckout {
 impl Drop for LlmClientCheckout {
     fn drop(&mut self) {
         let client = self.client.take();
-        SharedLlmClientCache::record_shared_daemon(&self.shared_daemon, client.as_ref());
+        SharedLlmClientCache::record_shared_daemon(&self.cache.shared_daemon, client.as_ref());
         let pid = client
             .as_ref()
             .and_then(CozyLlamaClient::daemon_pid)
             .unwrap_or(0);
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cache.slot.lock().unwrap_or_else(|e| e.into_inner());
         let displaced = std::mem::replace(&mut *guard, client);
-        self.child_pid.store(pid, Ordering::Release);
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.cache.child_pid.store(pid, Ordering::Release);
+        let prev_in_flight = self.cache.in_flight.fetch_sub(1, Ordering::AcqRel);
         drop(guard);
         drop(displaced);
+
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if prev_in_flight == 1 {
+            let dev = self.cache.reclaim_device.load(Ordering::Acquire);
+            let total_vram = self.cache.vram_budget_bytes.load(Ordering::Acquire);
+            if dev >= 0 && total_vram > 0 && total_vram <= CONSUMER_GPU_VRAM_CEILING_BYTES {
+                let freed = self.cache.reclaim_idle_if_above(
+                    dev,
+                    CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES,
+                    false,
+                );
+                if freed > 0 {
+                    tracing::info!(
+                        device = dev,
+                        freed_mib = freed / (1024 * 1024),
+                        total_vram_gib = total_vram / (1024 * 1024 * 1024),
+                        "reclaimed oversized cozy-llama VRAM after prompt encode on consumer GPU"
+                    );
+                }
+            }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        let _ = prev_in_flight;
     }
 }
 
@@ -4388,6 +4629,29 @@ pub(crate) fn shared_daemon_socket_path_with_visible(
     config: &LlmClientConfig,
     cuda_visible_devices: Option<&str>,
 ) -> PathBuf {
+    let temp_dir = std::env::temp_dir();
+    let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let user_env = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok();
+    shared_daemon_socket_path_with_env(
+        config,
+        cuda_visible_devices,
+        &temp_dir,
+        xdg_runtime_dir.as_deref(),
+        user_env.as_deref(),
+    )
+}
+
+fn shared_daemon_socket_path_with_env(
+    config: &LlmClientConfig,
+    cuda_visible_devices: Option<&str>,
+    temp_dir: &Path,
+    xdg_runtime_dir: Option<&Path>,
+    user_env: Option<&str>,
+) -> PathBuf {
     let dev_tag = shared_daemon_device_tag(&config.devices, cuda_visible_devices);
     let file_name = format!("cozy-llama-{dev_tag}.ipc");
 
@@ -4421,9 +4685,8 @@ pub(crate) fn shared_daemon_socket_path_with_visible(
             return candidate;
         }
     }
-    let user_tag = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "cozy".into())
+    let user_tag = user_env
+        .unwrap_or("cozy")
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(16)
@@ -4433,7 +4696,143 @@ pub(crate) fn shared_daemon_socket_path_with_visible(
     } else {
         format!("cozy-llama-{user_tag}")
     };
-    std::env::temp_dir().join(dir_name).join(file_name)
+    #[cfg(unix)]
+    if let Some(xdg) = xdg_runtime_dir {
+        let xdg_candidate = xdg.join(&dir_name).join(&file_name);
+        if fits_unix_limit(&xdg_candidate) {
+            return xdg_candidate;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = xdg_runtime_dir;
+
+    let temp_candidate = temp_dir.join(&dir_name).join(&file_name);
+    if fits_unix_limit(&temp_candidate) {
+        return temp_candidate;
+    }
+    #[cfg(unix)]
+    {
+        // When TMPDIR points into a deep per-job sandbox (e.g.
+        // `/var/lib/cozy/engine/gpu/jit/<hash>/<hash>/tmp`), fall back to per-user
+        // `/tmp/cozy-llama-{user_tag}` (never userless `/tmp`) so the shared per-GPU socket
+        // fits inside `SUN_LEN` while preserving cross-user isolation.
+        PathBuf::from("/tmp").join(&dir_name).join(&file_name)
+    }
+    #[cfg(not(unix))]
+    {
+        temp_candidate
+    }
+}
+
+#[cfg(unix)]
+fn current_unix_uid() -> io::Result<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            return Ok(meta.uid());
+        }
+    }
+    let out = ProcessCommand::new("id").arg("-u").output()?;
+    if !out.status.success() {
+        return Err(io::Error::other("failed to determine current unix uid"));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .map_err(|e| io::Error::other(format!("invalid uid from `id -u`: {e}")))
+}
+
+#[cfg(unix)]
+fn ensure_private_socket_dir(parent: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::TextEncoder(format!(
+                    "refusing shared cozy-llama socket directory {}: must be a real directory (not a symlink)",
+                    parent.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(grandparent) = parent.parent()
+                && !grandparent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(grandparent).map_err(|e| {
+                    Error::TextEncoder(format!(
+                        "failed to create parent directory for shared cozy-llama {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(parent) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(Error::TextEncoder(format!(
+                        "failed to create shared cozy-llama directory {}: {e}",
+                        parent.display()
+                    )));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(Error::TextEncoder(format!(
+                "failed to inspect shared cozy-llama directory {}: {err}",
+                parent.display()
+            )));
+        }
+    }
+
+    let meta = fs::symlink_metadata(parent).map_err(|e| {
+        Error::TextEncoder(format!(
+            "failed to verify shared cozy-llama directory {}: {e}",
+            parent.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Error::TextEncoder(format!(
+            "refusing shared cozy-llama socket directory {}: must be a real directory (not a symlink)",
+            parent.display()
+        )));
+    }
+    let current_uid = current_unix_uid().map_err(|e| {
+        Error::TextEncoder(format!(
+            "failed to determine current uid for shared cozy-llama directory {}: {e}",
+            parent.display()
+        ))
+    })?;
+    if meta.uid() != current_uid {
+        return Err(Error::TextEncoder(format!(
+            "refusing shared cozy-llama socket directory {}: owned by uid {} instead of current uid {}",
+            parent.display(),
+            meta.uid(),
+            current_uid
+        )));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            Error::TextEncoder(format!(
+                "failed to tighten permissions on shared cozy-llama directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_socket_dir(parent: &Path) -> Result<()> {
+    fs::create_dir_all(parent).map_err(|e| {
+        Error::TextEncoder(format!(
+            "failed to create shared cozy-llama directory {}: {e}",
+            parent.display()
+        ))
+    })
 }
 
 /// Pure-Rust lockfile guard (`O_CREAT | O_EXCL` via `create_new(true)`, zero `unsafe`) serializing
@@ -4519,6 +4918,10 @@ fn connect_or_spawn_shared_llama(
     config: &LlmClientConfig,
 ) -> Result<(LocalStream, Option<ManagedLlamaProcess>, Option<PathBuf>)> {
     let socket_path = shared_daemon_socket_path(config);
+    let parent = socket_path
+        .parent()
+        .ok_or_else(|| Error::TextEncoder(format!("invalid shared socket path {}", socket_path.display())))?;
+    ensure_private_socket_dir(parent)?;
 
     // Fast path: warm shared daemon already listening on this GPU -> instant connect (<1 ms).
     if let Ok(stream) = connect_local_stream(&socket_path) {
@@ -4529,16 +4932,6 @@ fn connect_or_spawn_shared_llama(
         );
         return Ok((stream, None, Some(socket_path)));
     }
-
-    let parent = socket_path
-        .parent()
-        .ok_or_else(|| Error::TextEncoder(format!("invalid shared socket path {}", socket_path.display())))?;
-    fs::create_dir_all(parent).map_err(|e| {
-        Error::TextEncoder(format!(
-            "failed to create shared cozy-llama directory {}: {e}",
-            parent.display()
-        ))
-    })?;
 
     let lock_path = socket_path.with_extension("lock");
     let _lock = SharedDaemonSpawnLock::acquire(&lock_path, DEFAULT_AUTO_SPAWN_TIMEOUT).map_err(
@@ -4587,9 +4980,15 @@ fn connect_or_spawn_shared_llama(
         .or_else(|| config.spool_root.clone())
         .unwrap_or_else(|| parent.to_path_buf());
     let stderr_path = socket_path.with_extension("stderr.log");
-    let stderr_stdio = fs::File::create(&stderr_path)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+    let stderr_stdio = if fs::symlink_metadata(&stderr_path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        Stdio::null()
+    } else {
+        fs::File::create(&stderr_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null())
+    };
 
     tracing::info!(
         bin = %bin.display(),
@@ -6406,6 +6805,138 @@ pub(crate) mod tests {
         assert!(acquired.is_ok(), "stale dead-PID lock must be reclaimed: {acquired:?}");
         drop(acquired);
         assert!(!lock_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_daemon_socket_path_falls_back_to_xdg_and_user_scoped_tmp_when_tmpdir_too_long() {
+        let long_tmp = PathBuf::from(
+            "/var/lib/cozy/engine/gpu/jit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/tmp",
+        );
+        assert!(long_tmp.as_os_str().len() > MAX_UNIX_SOCKET_PATH_BYTES);
+
+        let cfg = LlmClientConfig {
+            devices: "cuda:0".into(),
+            shared_daemon_dir: None,
+            companion_root: None,
+            spool_root: Some(long_tmp.clone()),
+            ..LlmClientConfig::default()
+        };
+
+        // 1. Prefer XDG_RUNTIME_DIR when set and within SUN_LEN budget.
+        let xdg_path = shared_daemon_socket_path_with_env(
+            &cfg,
+            Some("0"),
+            &long_tmp,
+            Some(Path::new("/run/user/1000")),
+            Some("alice"),
+        );
+        assert!(
+            xdg_path.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "XDG path exceeds limit: {}",
+            xdg_path.display()
+        );
+        assert_eq!(
+            xdg_path,
+            PathBuf::from("/run/user/1000/cozy-llama-alice/cozy-llama-gpu0.ipc")
+        );
+        assert!(xdg_path.to_string_lossy().contains("alice"));
+
+        // 2. Fall back to user-scoped `/tmp/cozy-llama-{user_tag}` when XDG_RUNTIME_DIR is unset
+        //    and TMPDIR exceeds MAX_UNIX_SOCKET_PATH_BYTES (never userless `/tmp/{file}`).
+        let tmp_path = shared_daemon_socket_path_with_env(
+            &cfg,
+            Some("0"),
+            &long_tmp,
+            None,
+            Some("alice"),
+        );
+        assert!(
+            tmp_path.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "tmp fallback exceeds limit: {}",
+            tmp_path.display()
+        );
+        assert_eq!(
+            tmp_path,
+            PathBuf::from("/tmp/cozy-llama-alice/cozy-llama-gpu0.ipc")
+        );
+        assert_ne!(tmp_path.parent(), Some(Path::new("/tmp")));
+        assert!(tmp_path.to_string_lossy().contains("alice"));
+
+        // 3. Oversized XDG_RUNTIME_DIR also falls back to user-scoped `/tmp/cozy-llama-{user_tag}`.
+        let oversized_xdg_path = shared_daemon_socket_path_with_env(
+            &cfg,
+            Some("GPU-11111111-aaaa-bbbb-cccc-000000000000"),
+            &long_tmp,
+            Some(&long_tmp),
+            Some("bob_long_username_truncated"),
+        );
+        assert!(
+            oversized_xdg_path.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "oversized XDG fallback exceeds limit: {}",
+            oversized_xdg_path.display()
+        );
+        assert!(oversized_xdg_path.starts_with("/tmp/cozy-llama-bob_long_usernam/"));
+        assert_ne!(oversized_xdg_path.parent(), Some(Path::new("/tmp")));
+
+        // 4. Direct `shared_daemon_socket_path_with_visible` with oversized spool_root stays <= limit.
+        let visible_path = shared_daemon_socket_path_with_visible(&cfg, Some("0"));
+        assert!(
+            visible_path.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "visible path exceeds limit: {}",
+            visible_path.display()
+        );
+        assert_ne!(visible_path.parent(), Some(Path::new("/tmp")));
+
+        // 5. `ensure_private_socket_dir` creates 0o700 dir and refuses symlinks.
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let private_dir = dir.path().join("cozy-llama-test");
+        ensure_private_socket_dir(&private_dir).unwrap();
+        let mode = fs::symlink_metadata(&private_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let link_path = dir.path().join("symlink-dir");
+        symlink(&private_dir, &link_path).unwrap();
+        assert!(
+            ensure_private_socket_dir(&link_path).is_err(),
+            "symlink socket parent directory must be refused"
+        );
+    }
+
+    #[test]
+    fn terminate_shared_daemon_pid_guards_invalid_non_llama_and_dead_pids() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("cozy-llama-gpu0.ipc");
+        fs::write(&sock, b"live-sibling-socket").unwrap();
+
+        assert!(!terminate_shared_daemon_pid(0, None));
+        assert!(!terminate_shared_daemon_pid(0, Some(&sock)));
+        assert!(sock.exists(), "pid == 0 must not delete socket");
+
+        // Current test process is not `cozy-llama`: must return false and preserve socket.
+        assert!(!terminate_shared_daemon_pid(std::process::id(), Some(&sock)));
+        assert!(sock.exists(), "non-cozy-llama PID must not delete socket");
+
+        // Non-existent PID: must return false and NEVER delete an existing socket file.
+        assert!(!terminate_shared_daemon_pid(99_999_999, Some(&sock)));
+        assert!(
+            sock.exists(),
+            "dead/non-existent PID must never delete an existing socket file"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!parse_proc_stat_is_exited_or_zombie("1234 (cozy-llama) S 1 2 3"));
+            assert!(parse_proc_stat_is_exited_or_zombie("1234 (cozy-llama) Z 1 2 3"));
+            assert!(parse_proc_stat_is_exited_or_zombie(
+                "1234 (cozy (with) parens) Z 1 2 3"
+            ));
+            assert!(!parse_proc_stat_is_exited_or_zombie(
+                "1234 (cozy (with) parens) R 1 2 3"
+            ));
+            assert!(parse_proc_stat_is_exited_or_zombie(""));
+        }
     }
 
     #[test]

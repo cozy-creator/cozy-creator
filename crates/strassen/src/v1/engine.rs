@@ -876,7 +876,20 @@ impl Engine {
             None => StrassenConvVaeOps::discover_and_load(arch).ok(),
         };
 
-        let cublas_workspace = runtime.alloc_buf(config.cublas_workspace_bytes.max(1024 * 1024))?;
+        // CUTLASS 2.x LeanStreamK 128x256 INT8 GEMM (`gemm_sm80.cu` config 5) needs
+        // `~2 * sm_count * 128 KiB` of partial-reduction + barrier scratch (~44 MiB on
+        // 170-SM RTX 5090, ~49 MiB on 188-SM RTX PRO 6000). Size the shared GEMM workspace
+        // to cover `sm_count` so high-SM sm_120/sm_121 GPUs never hit null workspace.
+        let streamk_min_bytes = (sm_count.max(1) as usize)
+            .saturating_mul(256 * 1024)
+            .saturating_add(8 * 1024 * 1024)
+            .next_multiple_of(8 * 1024 * 1024);
+        let cublas_workspace = runtime.alloc_buf(
+            config
+                .cublas_workspace_bytes
+                .max(streamk_min_bytes)
+                .max(1024 * 1024),
+        )?;
         let varena_upload = if varena_device.is_some() {
             Some(Arc::new(VarenaUploadContext::from_runtime(&runtime)?))
         } else {

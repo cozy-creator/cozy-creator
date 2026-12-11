@@ -765,17 +765,19 @@ impl AttentionPolicy {
             ) {
                 return Ok(self.backend);
             }
-            // Dense step or prefix-heavy step inside a Sol schedule: select dense companion.
-            return Ok(match (self.profile, self.backend, arch) {
-                (InferenceProfile::Aggressive, _, SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89) => {
+            // Dense step or prefix-heavy step inside a Sol schedule:
+            // - Under `Fast`, route dense steps to lossless `self.exact_backend` (cuDNN 9 BF16
+            //   FlashAttention): empirically 1.42x faster than SM80 Int8Dense on sm_120
+            //   (12.52s vs 17.79s/step on MiniMax-H3) while preserving lossless structure on
+            //   steps 1..dense_first_steps.
+            // - Under `Aggressive`, allow 4-bit dense (`Attn4` on sm_80/86/89, `Sage3` on sm_120/121).
+            return Ok(match (self.profile, arch) {
+                (InferenceProfile::Aggressive, SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89) => {
                     AttentionBackend::Attn4
                 }
-                (InferenceProfile::Aggressive, _, SmArch::Sm120 | SmArch::Sm121) => {
+                (InferenceProfile::Aggressive, SmArch::Sm120 | SmArch::Sm121) => {
                     AttentionBackend::Sage3
                 }
-                (_, AttentionBackend::SolInt8, SmArch::Sm103) => AttentionBackend::Fp8Dense,
-                (_, AttentionBackend::SolInt8, _) => AttentionBackend::Int8Dense,
-                (_, AttentionBackend::SolFp8, _) => AttentionBackend::Fp8Dense,
                 _ => self.exact_backend,
             });
         }
@@ -3202,6 +3204,22 @@ mod tests {
                 .effective_backend(SmArch::Sm120, 1, 0, 8, 4096, 0, false)
                 .unwrap(),
             AttentionBackend::Sage3
+        );
+
+        // 8. Hybrid BF16-Dense + Sol-Sparse under Fast: dense steps 0..4 route to lossless
+        //    `exact_backend` (cuDNN 9 BF16 FlashAttention) while steps 4..8 route to SolInt8.
+        let h3_fast_5090 = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm120);
+        assert_eq!(
+            h3_fast_5090
+                .effective_backend(SmArch::Sm120, 5, 2, 8, 48000, 1000, false)
+                .unwrap(),
+            AttentionBackend::Auto
+        );
+        assert_eq!(
+            h3_fast_5090
+                .effective_backend(SmArch::Sm120, 5, 4, 8, 48000, 1000, false)
+                .unwrap(),
+            AttentionBackend::SolInt8
         );
     }
 }
