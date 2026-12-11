@@ -1,8 +1,10 @@
 import { useQuery } from "@tanstack/react-query"
+import { motion, useIsPresent } from "framer-motion"
 import { useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { FoundModel, ModelDetail, Tool, ToolModel } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
+import { PAGE_TRANSITION, POPOVER_TRANSITION } from "../ui/motion"
 import { NSFW, isNsfw, useShowNsfw } from "../ui/Tags"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
@@ -20,8 +22,46 @@ const adaptersOf = (value: unknown): unknown[] => Array.isArray(value) ? value :
 const identityOf = (ref: string) => ref.split("@")[0]
 const SPELLED = new Map([["lora", "LoRA"], ["vae", "VAE"]])
 const title = (value: string) => value.split(/[-_]+/).filter(Boolean).map((part) => SPELLED.get(part.toLowerCase()) ?? (!/[aeiou]/i.test(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1))).join(" ")
-const slotName = (slot: PickerSlot, qwen: boolean, slots: PickerSlot[]) => qwen && slot.slot === "expander_i2i" ? "Prompt-Enhancer I2I" : qwen && slot.slot === "expander_t2i" ? "Prompt-Enhancer T2I"
-  : slots.filter((held) => held.param === slot.param).length > 1 ? `${title(slot.param)} (${title(slot.slot.split(".models.")[0])})` : title(slot.param)
+const SLOT_ORDER = [
+  "model",
+  "full",
+  "turbo_lora",
+  "text_encoder",
+  "upsampler",
+  "edit_upsampler",
+  "expander_t2i",
+  "expander_i2i",
+  "drafter",
+  "vae",
+  "vae_decoder",
+  "vae_encoder",
+]
+// Owner decision (2026-12-11, Paul): show human-readable slot labels instead of raw internal slot names.
+const slotName = (slot: PickerSlot, _qwen: boolean, slots: PickerSlot[]) => {
+  const param = slot.param
+  const hasFull = slots.some((held) => held.param === "full")
+  const hasEditUpsampler = slots.some((held) => held.param === "edit_upsampler")
+  const friendly = (() => {
+    switch (param) {
+      case "model": return hasFull ? "Turbo Model" : "Base Model"
+      case "full": return "Full Model (Non-Turbo)"
+      case "turbo_lora": return "Turbo LoRA"
+      case "text_encoder": return "Text Encoder"
+      case "upsampler": return hasEditUpsampler ? "Prompt Enhancer (Text-to-Image)" : "Prompt Enhancer"
+      case "edit_upsampler": return "Prompt Enhancer (Image Edit)"
+      case "expander_t2i": return "Prompt Enhancer (Text-to-Image)"
+      case "expander_i2i": return "Prompt Enhancer (Image Edit)"
+      case "drafter": return "Speculative Drafter"
+      case "vae": return "VAE"
+      case "vae_decoder": return "VAE Decoder"
+      case "vae_encoder": return "VAE Encoder"
+      default: return title(param)
+    }
+  })()
+  return slots.filter((held) => held.param === param).length > 1
+    ? `${friendly} (${title(slot.slot.split(".models.")[0])})`
+    : friendly
+}
 const modelName = (ref: string) => title(identityOf(ref).split("/").filter(Boolean).at(-1)?.replace(/\.safetensors$/, "") ?? ref)
 export const modelChoiceLabel = (ref: string) => {
   const parts = identityOf(ref).split("/").filter(Boolean)
@@ -74,17 +114,23 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
   close.current = onClose
   const [showNsfw] = useShowNsfw()
   const [page, setPage] = useState<string | null>(null)
+  const slideDir = useRef<1 | -1>(1)
+  const openPage = (next: string | null) => {
+    slideDir.current = next === null ? -1 : 1
+    setPage(next)
+  }
   const tool = tools.get(view?.asset?.tool ?? "")
   const qwen = tool?.package.split("/").at(-1) === "qwen-image-2"
   const funAcc = Boolean(qwen && slotsOf(tool).some((slot) => slot.slot === "turbo_lora" && (slot.class?.split(".").at(-1) === "FunAccLoRA" || identityOf(slot.default ?? "") === "alibaba-pai/qwen-image-2.1-fun-acc")))
   const imageEdit = store.mentionedPictures(name).length > 0
   const helper = imageEdit ? "expander_i2i" : "expander_t2i"
   const slots = slotsOf(tool).filter((slot) => !qwen || (slot.slot !== "expander_t2i" && slot.slot !== "expander_i2i") || slot.slot === helper)
-  if (qwen) {
-    const order = [helper, "model", "text_encoder", "vae", "turbo_lora"]
-    const at = (slot: PickerSlot) => order.includes(slot.slot) ? order.indexOf(slot.slot) : order.length
-    slots.sort((a, b) => at(a) - at(b))
+  const order = qwen ? [helper, "model", "text_encoder", "vae", "turbo_lora"] : SLOT_ORDER
+  const at = (slot: PickerSlot) => {
+    const idx = order.indexOf(slot.param)
+    return idx >= 0 ? idx : order.length
   }
+  slots.sort((a, b) => at(a) - at(b))
   const active = slots.find((slot) => slot.slot === page)
   const legacy = adaptersOf(store.valueOf(name, "lora"))
   useEffect(() => {
@@ -99,7 +145,9 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
   }, [store, bridge, privateViewEpoch, signedOut])
   // Under the tool, or in Focus in front of the picture (Paul 11-15): Esc closes it, and so does a press that begins outside it (Paul 11-12:
   // a press from inside let go outside dismisses nothing). Models & LoRAs itself toggles it.
+  const isPresent = useIsPresent()
   useEffect(() => {
+    if (!isPresent) return
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const key = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return
@@ -125,13 +173,14 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
       window.removeEventListener("pointerdown", away, true)
       if (previous?.isConnected && dialog.current?.contains(document.activeElement)) previous.focus()
     }
-  }, [])
+  }, [isPresent])
   useEffect(() => {
+    if (!isPresent) return
     const first = page ? dialog.current?.querySelector<HTMLInputElement>("input[type=search]") : dialog.current?.querySelector<HTMLButtonElement>("button[data-model-slot]")
     const focus = first ?? dialog.current
     focus?.focus()
-  }, [page])
-  useEffect(() => { if (page && page !== "__legacy" && !active) setPage(null) }, [page, active])
+  }, [page, isPresent])
+  useEffect(() => { if (page && page !== "__legacy" && !active) openPage(null) }, [page, active])
   // In Focus it rises over the picture from its button: as tall as the picture's room above the button, never off the screen.
   useLayoutEffect(() => {
     const element = dialog.current
@@ -151,25 +200,47 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
   useEffect(() => { if (!view?.asset) close.current() }, [view?.asset])
   if (!view?.asset) return null
   return (
-      <div ref={dialog} className="model-picker canvas-control" role="dialog" aria-label="Models and LoRAs" tabIndex={-1} onKeyDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+      <motion.div
+        ref={dialog}
+        className="model-picker canvas-control"
+        role="dialog"
+        aria-label="Overrides"
+        tabIndex={-1}
+        initial={{ opacity: 0, y: 8, scale: 0.98 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={{ opacity: 0, y: 6, scale: 0.98 }}
+        transition={POPOVER_TRANSITION}
+        style={{ pointerEvents: isPresent ? undefined : "none" }}
+        onKeyDown={(event) => event.stopPropagation()}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => event.stopPropagation()}
+      >
         <header className="model-picker-head">
-          {page && <button type="button" className="iconb model-picker-back" aria-label="Back to model slots" title="Back" onClick={() => setPage(null)}><Icon name="back" /></button>}
-          <div className="model-picker-title"><h2>{active ? slotName(active, qwen, slots) : page === "__legacy" ? "Existing LoRAs" : "Models & LoRAs"}</h2></div>
+          {page && <button type="button" className="iconb model-picker-back" aria-label="Back to model slots" title="Back" onClick={() => openPage(null)}><Icon name="back" /></button>}
+          <div className="model-picker-title"><h2>{active ? slotName(active, qwen, slots) : page === "__legacy" ? "Existing LoRAs" : "Overrides"}</h2></div>
           <button type="button" className="iconb" aria-label="Close model picker" title="Close" onClick={onClose}><Icon name="close" /></button>
         </header>
         <div className="model-picker-body">
-          {!page && <>
-            {!slots.length && <p className="muted">No model settings for this tool.</p>}
-            <ul className="model-picker-slots">{slots.map((slot) => <li key={slot.slot}><button type="button" data-model-slot={slot.slot} onClick={() => setPage(slot.slot)}><span>{slotName(slot, qwen, slots)}</span><Icon name="forward" /></button></li>)}
-              {slots.length !== 1 && legacy.length > 0 && <li><button type="button" onClick={() => setPage("__legacy")}><span>Existing LoRAs</span><Icon name="forward" /></button></li>}
-            </ul>
-          </>}
-          {active && <Slot key={active.slot} name={name} slot={active} funAcc={funAcc} showNsfw={showNsfw} legacy={slots.length === 1 ? legacy : []} />}
-          {page === "__legacy" && <section className="model-picker-slot">
-            <AdapterList name={name} slot={null} families={slots.flatMap((slot) => slot.family ? [slot.family] : [])} adapters={legacy} />
-          </section>}
+          <motion.div
+            key={page ?? "__list"}
+            className="model-picker-page"
+            initial={page === null && slideDir.current === 1 ? false : { opacity: 0, x: slideDir.current * 14 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={PAGE_TRANSITION}
+          >
+            {!page && <>
+              {!slots.length && <p className="muted">No model settings for this tool.</p>}
+              <ul className="model-picker-slots">{slots.map((slot) => <li key={slot.slot}><button type="button" data-model-slot={slot.slot} onClick={() => openPage(slot.slot)}><span>{slotName(slot, qwen, slots)}</span><Icon name="forward" /></button></li>)}
+                {slots.length !== 1 && legacy.length > 0 && <li><button type="button" onClick={() => openPage("__legacy")}><span>Existing LoRAs</span><Icon name="forward" /></button></li>}
+              </ul>
+            </>}
+            {active && <Slot key={active.slot} name={name} slot={active} funAcc={funAcc} showNsfw={showNsfw} legacy={slots.length === 1 ? legacy : []} />}
+            {page === "__legacy" && <section className="model-picker-slot">
+              <AdapterList name={name} slot={null} families={slots.flatMap((slot) => slot.family ? [slot.family] : [])} adapters={legacy} />
+            </section>}
+          </motion.div>
         </div>
-      </div>
+      </motion.div>
   )
 }
 
@@ -270,30 +341,32 @@ function Slot({ name, slot, funAcc, showNsfw, legacy }: { name: string; slot: Pi
     </div>
     <input type="search" className="field model-picker-search" aria-label={`Search models for ${slot.slot}`} placeholder={tab === "models" ? "Find a model" : "Find a LoRA"} value={typed} disabled={!asks} onChange={(event) => { setTyped(event.target.value); setLimit(50) }} />
     {status && <p className={`${status.warn ? "warn" : "muted"} model-picker-note`}>{status.text}</p>}
-    {tab === "models" ? <>
-      <ul className="model-picker-choices" role="radiogroup" aria-label={`Base model for ${slot.slot}`}>
-        <li><button type="button" role="radio" aria-checked={!selected && !malformed} disabled={!defaultVisible} onClick={clearBase}>
-          <span>{defaultVisible ? slot.default ? modelChoiceLabel(slot.default) : "No model selected" : defaultModel ? "Default model hidden" : "Default model"}<small>Default</small></span><span className="model-picker-choice-mark" aria-hidden="true" />
-        </button></li>
-        {malformed && <li><button type="button" role="radio" aria-checked="true" disabled><span>Invalid model selection</span><span className="model-picker-choice-mark" aria-hidden="true" /></button></li>}
-        {selected && <li><button type="button" role="radio" aria-checked="true" disabled={!selectedValid || !selectedVisible} onClick={() => changeSlot(store, name, slot, (held) => ({ ...held, ref: selected }))}>
-          <span>{selectedVisible ? modelChoiceLabel(selected) : selectedMeta ? "Selected model hidden" : "Selected model"}<small>{selectedValid ? "Selected" : selectionState.trim().replace(/^\(|\)$/g, "")}</small></span><span className="model-picker-choice-mark" aria-hidden="true" />
-        </button></li>}
-        {others.map((model) => <li key={model.model}><button type="button" role="radio" aria-checked="false" onClick={() => changeSlot(store, name, slot, (held) => ({ ...held, ref: model.model }))}>
-          <span>{modelChoiceLabel(model.model)}</span><span className="model-picker-choice-mark" aria-hidden="true" />
-        </button></li>)}
-      </ul>
-      {empty && <p className="muted model-picker-empty model-picker-note">{empty}</p>}
-      {(selected || malformed) && <button type="button" className="tb model-picker-reset" title={slot.default ? "Use tool default" : "Remove base model"} onClick={clearBase}>{slot.default ? "Reset to default" : "Remove model"}</button>}
-    </> : <>
-      {adapters.length > 0 && <><h4>Added LoRAs</h4><AdapterList name={name} slot={slot} families={slot.family ? [slot.family] : []} adapters={adapters} /></>}
-      {legacy.length > 0 && <div className="model-picker-legacy"><h4>Existing LoRAs</h4><AdapterList name={name} slot={null} families={slot.family ? [slot.family] : []} adapters={legacy} /></div>}
-      {availableLoras.length > 0 && <><h4>Available LoRAs</h4>
-      <ul className="model-picker-choices" aria-label={`Add LoRA for ${slot.slot}`}>
-        {availableLoras.map((model) => <li key={model.model}><button type="button" className="model-picker-lora-option" onClick={() => void addLora(model)}><span><span>{modelChoiceLabel(model.model)}</span><small className="model-picker-lora-description" title={descriptionOf(model)}>{descriptionOf(model)}</small></span></button></li>)}
-      </ul></>}
-      {empty && <p className="muted model-picker-empty model-picker-note">{empty}</p>}
-    </>}
+    <motion.div key={tab} className="model-picker-tab-panel" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={PAGE_TRANSITION}>
+      {tab === "models" ? <>
+        <ul className="model-picker-choices" role="radiogroup" aria-label={`Base model for ${slot.slot}`}>
+          <li><button type="button" role="radio" aria-checked={!selected && !malformed} disabled={!defaultVisible} onClick={clearBase}>
+            <span>{defaultVisible ? slot.default ? modelChoiceLabel(slot.default) : "No model selected" : defaultModel ? "Default model hidden" : "Default model"}<small>Default</small></span><span className="model-picker-choice-mark" aria-hidden="true" />
+          </button></li>
+          {malformed && <li><button type="button" role="radio" aria-checked="true" disabled><span>Invalid model selection</span><span className="model-picker-choice-mark" aria-hidden="true" /></button></li>}
+          {selected && <li><button type="button" role="radio" aria-checked="true" disabled={!selectedValid || !selectedVisible} onClick={() => changeSlot(store, name, slot, (held) => ({ ...held, ref: selected }))}>
+            <span>{selectedVisible ? modelChoiceLabel(selected) : selectedMeta ? "Selected model hidden" : "Selected model"}<small>{selectedValid ? "Selected" : selectionState.trim().replace(/^\(|\)$/g, "")}</small></span><span className="model-picker-choice-mark" aria-hidden="true" />
+          </button></li>}
+          {others.map((model) => <li key={model.model}><button type="button" role="radio" aria-checked="false" onClick={() => changeSlot(store, name, slot, (held) => ({ ...held, ref: model.model }))}>
+            <span>{modelChoiceLabel(model.model)}</span><span className="model-picker-choice-mark" aria-hidden="true" />
+          </button></li>)}
+        </ul>
+        {empty && <p className="muted model-picker-empty model-picker-note">{empty}</p>}
+        {(selected || malformed) && <button type="button" className="tb model-picker-reset" title={slot.default ? "Use tool default" : "Remove base model"} onClick={clearBase}>{slot.default ? "Reset to default" : "Remove model"}</button>}
+      </> : <>
+        {adapters.length > 0 && <><h4>Added LoRAs</h4><AdapterList name={name} slot={slot} families={slot.family ? [slot.family] : []} adapters={adapters} /></>}
+        {legacy.length > 0 && <div className="model-picker-legacy"><h4>Existing LoRAs</h4><AdapterList name={name} slot={null} families={slot.family ? [slot.family] : []} adapters={legacy} /></div>}
+        {availableLoras.length > 0 && <><h4>Available LoRAs</h4>
+        <ul className="model-picker-choices" aria-label={`Add LoRA for ${slot.slot}`}>
+          {availableLoras.map((model) => <li key={model.model}><button type="button" className="model-picker-lora-option" onClick={() => void addLora(model)}><span><span>{modelChoiceLabel(model.model)}</span><small className="model-picker-lora-description" title={descriptionOf(model)}>{descriptionOf(model)}</small></span></button></li>)}
+        </ul></>}
+        {empty && <p className="muted model-picker-empty model-picker-note">{empty}</p>}
+      </>}
+    </motion.div>
     {Boolean(data?.older) && (limit < 100 ? <button type="button" className="tb" onClick={() => setLimit(Math.min(100, limit + 25))}>Show more choices</button> : <p className="muted">Refine the search to see more choices.</p>)}
   </section>
 }

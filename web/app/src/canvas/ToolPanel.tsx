@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
+import { AnimatePresence, motion } from "framer-motion"
 import { useEffect, useMemo, useState } from "react"
 import { Link } from "react-router-dom"
 import { toolsQuery } from "../api/queries"
@@ -6,6 +7,7 @@ import { useConnection } from "../app/Connection"
 import { useTo } from "../app/Shell"
 import type { Tool } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
+import { ACCORDION_TRANSITION, EASE } from "../ui/motion"
 import type { Load } from "./carry"
 import { useCanvasStore } from "./context"
 import { modelLabel, paletteEntries, withBuiltIns, type Operation, type PaletteEntry } from "./palette"
@@ -34,11 +36,34 @@ function ToolGroup({ entry, open, toggle }: { entry: PaletteEntry; open: boolean
   return (
     <li className="tool-group" data-entry={entry.key} data-kind={entry.makes}>
       <button type="button" className="tool tool-category" data-operation={entry.key} data-kind={entry.makes} aria-expanded={open} aria-disabled={!entry.variants.length} disabled={!entry.variants.length} title={entry.variants.length ? `Choose a ${entry.label} tool` : `No ${entry.label} tool available`} onClick={toggle}>
-        <b>{entry.label}</b><span aria-hidden="true">{open ? "⌄" : "›"}</span>
+        <b>{entry.label}</b>
+        <motion.span className="tool-chevron" aria-hidden="true" animate={{ rotate: open ? 90 : 0 }} transition={{ duration: 0.2, ease: EASE }}>
+          <Icon name="forward" />
+        </motion.span>
       </button>
-      {open && <ul className="tool-implementations">
-        {entry.variants.map((tool) => <ToolRow key={tool.id} entry={entry} tool={tool} label={entry.labels.get(tool.id) ?? modelLabel(tool)} />)}
-      </ul>}
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            key="implementations"
+            className="tool-implementations-wrap"
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={ACCORDION_TRANSITION}
+            style={{ overflow: "hidden" }}
+          >
+            <motion.ul
+              className="tool-implementations"
+              initial={{ y: -4 }}
+              animate={{ y: 0 }}
+              exit={{ y: -4 }}
+              transition={{ duration: 0.18, ease: EASE }}
+            >
+              {entry.variants.map((tool) => <ToolRow key={tool.id} entry={entry} tool={tool} label={entry.labels.get(tool.id) ?? modelLabel(tool)} />)}
+            </motion.ul>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </li>
   )
 }

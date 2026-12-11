@@ -588,6 +588,11 @@ export class Client {
     await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}/seen`, { method: "POST" }, { once: write.once })
   }
 
+  /** The box currently focused in `id` (or `null` on the canvas overview): Calcifer prefetches only this box when it has a tool attached. */
+  async focus(id: string, name: string | null, signal?: AbortSignal): Promise<void> {
+    await this.send(`${project(id)}/focus`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) }, { once: signal })
+  }
+
   /** The project's history, newest first. */
   history(id: string, limit: number): Promise<History> {
     return this.json(`${project(id)}/history?limit=${limit}`)

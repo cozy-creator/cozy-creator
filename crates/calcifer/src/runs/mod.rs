@@ -18,7 +18,7 @@ use api::{
     calcifer::{Kind as RunKind, MachineEstimate, MachineKind, MachineState, Note, NoteLevel, On, RunEstimate, RunQuote, RunRequest, StagedInput, SubmitRun, Submitted, Warning},
     code::LocalCode,
     error::{Error, Kind},
-    interface::{Callable, Interface},
+    interface::{Callable, Interface, Slot},
     machine::{self as v1, WarmLevel},
 };
 use serde::Deserialize;
@@ -518,7 +518,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         _ => None,
     };
     let (package, function, code) = match &resolved {
-        Resolved::Release { package, function, card, .. } => {
+        Resolved::Release { package, function, card, release, wasm, .. } => {
             let card_ref = wasm_staged.as_ref().map(|(digest, _)| digest.as_str());
             let extra_files: &[StagedInput] = wasm_staged
                 .as_ref()
@@ -533,6 +533,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                     card.digest().unwrap_or_default(),
                     card_ref,
                 ),
+                builtin_override: builtin_override_for(package, &card.release, release.as_deref(), wasm.is_some()),
                 files: extra_files,
                 on: on.clone(),
             };
@@ -549,6 +550,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                 summary: local.from.as_ref().map_or("", |from| from.summary.as_str()),
                 release: None,
                 source: spec::Source::Local { source: &local.source, installation: local.installation.as_deref() },
+                builtin_override: None,
                 files: &local.files,
                 on: local.machine.clone().map_or_else(|| on.clone(), On::Machine),
             };
@@ -798,6 +800,8 @@ struct Code<'a> {
     /// The release its inputs bind against; none for local code.
     release: Option<&'a str>,
     source: spec::Source<'a>,
+    /// Built-in manifest eligible to override stale Hub slot defaults, when resolved unpinned from Hub.
+    builtin_override: Option<&'static api::builtins::BuiltinPackage>,
     /// Files sent with the call (local code's).
     files: &'a [StagedInput],
     /// Where it goes.
@@ -869,14 +873,20 @@ async fn call(
             if ask.gpus.is_some() {
                 notes.push(Note { level: NoteLevel::Warning, message: "The GPU count only applies to a run, so Cozy ignored it while warming up.".into() });
             }
-            let (models, payload) = bind::warm_choices(
+            let (mut models, payload) = bind::warm_choices(
                 &target, code.release, code.interface, callable, &terms, level == WarmLevel::Gpu, &mut notes,
             )
             .await?;
+            if let Some(builtin) = code.builtin_override {
+                apply_builtin_default_overrides(builtin, &callable.name, &callable.models, &mut models);
+            }
             (call.warm(level, &models, payload)?, None, None)
         }
         None => {
             let mut bound = bind::bind(&target, code.release, code.summary, code.interface, callable, &terms).await?;
+            if let Some(builtin) = code.builtin_override {
+                apply_builtin_default_overrides(builtin, &callable.name, &callable.models, &mut bound.models);
+            }
             notes.append(&mut bound.notes);
             notes.extend(bound.cut.iter().map(|cut| Note { level: NoteLevel::Warning, message: cut.clone() }));
             if let Some(warning) = bound.warning(&target) {
@@ -897,6 +907,81 @@ async fn call(
     }
     submission.inputs.extend(code.files.iter().cloned());
     Ok((submission, notes))
+}
+
+/// Whether `hub_release <= builtin_release` using PEP 440 version comparison (falls back to exact match).
+fn release_at_most(hub_release: &str, builtin_release: &str) -> bool {
+    match (
+        hub_release.trim_start_matches('v').parse::<pep440_rs::Version>(),
+        builtin_release.trim_start_matches('v').parse::<pep440_rs::Version>(),
+    ) {
+        (Ok(hub), Ok(builtin)) => hub <= builtin,
+        _ => hub_release == builtin_release,
+    }
+}
+
+/// Returns the embedded built-in package eligible to override stale Hub slot defaults:
+/// - Must be a published Hub package (`!is_wasm`, not locally installed `.wasm`).
+/// - Must not be explicitly pinned (`explicit_release.is_none()`).
+/// - Must match a known built-in whose embedded release is `>= hub_release`, so newer future Hub
+///   releases are never downgraded.
+pub(crate) fn builtin_override_for(
+    package: &str,
+    hub_release: &str,
+    explicit_release: Option<&str>,
+    is_wasm: bool,
+) -> Option<&'static api::builtins::BuiltinPackage> {
+    if is_wasm || explicit_release.is_some() {
+        return None;
+    }
+    let builtin = api::builtins::find(package)?;
+    release_at_most(hub_release, builtin.release).then_some(builtin)
+}
+
+/// When a built-in tool's embedded interface (`crates/api/builtins/*.json`) updates a slot's
+/// default model ahead of the published Hub package release (e.g. `_/flux-2/image` switching
+/// its default from `flux-2-dev` to `flux-2-klein-9b`), materialize that built-in default as an
+/// explicit slot binding whenever the caller left the slot's base model unspecified.
+pub(crate) fn apply_builtin_default_overrides(
+    builtin: &api::builtins::BuiltinPackage,
+    function: &str,
+    hub_slots: &[Slot],
+    models: &mut Vec<api::choices::Choice>,
+) {
+    let builtin_iface = builtin.interface();
+    let Some(builtin_callable) = builtin_iface.callables.iter().find(|c| c.name == function) else {
+        return;
+    };
+    for builtin_slot in &builtin_callable.models {
+        let Some(builtin_default) = builtin_slot.default.as_deref().filter(|d| !d.is_empty()) else {
+            continue;
+        };
+        let Some(hub_slot) = hub_slots
+            .iter()
+            .find(|s| s.path == builtin_slot.path || (!s.param.is_empty() && s.param == builtin_slot.param))
+        else {
+            continue;
+        };
+        if hub_slot.default.as_deref() == Some(builtin_default) {
+            continue;
+        }
+        let slot_key = if hub_slot.param.is_empty() { hub_slot.path.as_str() } else { hub_slot.param.as_str() };
+        if let Some(existing) = models.iter_mut().find(|c| {
+            c.slot == slot_key
+                || c.slot == hub_slot.path
+                || (!hub_slot.param.is_empty() && c.slot == hub_slot.param)
+        }) {
+            if existing.reference.is_none() {
+                existing.reference = Some(builtin_default.to_owned());
+            }
+        } else {
+            models.push(api::choices::Choice {
+                slot: slot_key.to_owned(),
+                reference: Some(builtin_default.to_owned()),
+                adapters: Vec::new(),
+            });
+        }
+    }
 }
 
 /// Warns that a GPU function sent to a ready machine with no supported GPU (an NVIDIA GPU, or an
@@ -1013,6 +1098,122 @@ pub(crate) fn kind(spec: &v1::RunSpec) -> RunKind {
     match spec.kind {
         v1::RunKind::Warm => RunKind::Warm,
         _ => RunKind::Call,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use api::choices::{Adapter, Choice};
+    use api::interface::Slot;
+
+    use super::{apply_builtin_default_overrides, builtin_override_for};
+
+    fn hub_slot(path: &str, param: &str, default: Option<&str>) -> Slot {
+        Slot {
+            path: path.to_owned(),
+            param: param.to_owned(),
+            class: "Flux2".to_owned(),
+            weights: false,
+            default: default.map(str::to_owned),
+            lane: None,
+            phase: None,
+            on_demand: false,
+            components: vec![],
+            component_use: BTreeMap::new(),
+            loras: None,
+        }
+    }
+
+    #[test]
+    fn builtin_override_gating() {
+        // Older or matching Hub release on unpinned non-wasm builtin: eligible.
+        assert!(builtin_override_for("_/flux-2", "0.13.1", None, false).is_some());
+        assert!(builtin_override_for("_/flux-2", "0.13.2", None, false).is_some());
+        assert!(builtin_override_for("_/flux-2", "v0.13.1", None, false).is_some());
+        // Newer future Hub release must never be downgraded.
+        assert!(builtin_override_for("_/flux-2", "0.13.3", None, false).is_none());
+        assert!(builtin_override_for("_/flux-2", "0.14.0", None, false).is_none());
+        // Explicitly pinned release must preserve the pinned release's default.
+        assert!(builtin_override_for("_/flux-2", "0.13.1", Some("0.13.1"), false).is_none());
+        // Locally installed .wasm packages must keep their own defaults.
+        assert!(builtin_override_for("_/flux-2", "0.13.1", None, true).is_none());
+        // Unknown / third-party packages are untouched.
+        assert!(builtin_override_for("alice/custom-flux", "0.1.0", None, false).is_none());
+    }
+
+    #[test]
+    fn apply_builtin_default_overrides_materializes_when_hub_lags() {
+        let builtin = builtin_override_for("_/flux-2", "0.13.1", None, false).expect("flux-2 builtin");
+        let slots = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-2-dev@0.1.0"))];
+        let mut models = Vec::new();
+        apply_builtin_default_overrides(builtin, "image", &slots, &mut models);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].slot, "model");
+        assert_eq!(
+            models[0].reference.as_deref(),
+            Some("black-forest-labs/flux-2-klein-9b@0.1.0")
+        );
+    }
+
+    #[test]
+    fn apply_builtin_default_overrides_respects_explicit_choice_and_keeps_loras() {
+        let builtin = builtin_override_for("_/flux-2", "0.13.1", None, false).expect("flux-2 builtin");
+        let slots = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-2-dev@0.1.0"))];
+
+        // Caller explicitly chose a base model: must not overwrite it.
+        let mut explicit = vec![Choice {
+            slot: "model".to_owned(),
+            reference: Some("black-forest-labs/flux-2-dev@0.1.0".to_owned()),
+            adapters: vec![],
+        }];
+        apply_builtin_default_overrides(builtin, "image", &slots, &mut explicit);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].reference.as_deref(), Some("black-forest-labs/flux-2-dev@0.1.0"));
+
+        // Caller attached only a LoRA (reference: None): fills built-in default while keeping LoRAs.
+        let mut lora_only = vec![Choice {
+            slot: "model".to_owned(),
+            reference: None,
+            adapters: vec![Adapter { reference: "org/style@0.1.0".to_owned(), scale: "0.8".to_owned() }],
+        }];
+        apply_builtin_default_overrides(builtin, "image", &slots, &mut lora_only);
+        assert_eq!(lora_only.len(), 1);
+        assert_eq!(
+            lora_only[0].reference.as_deref(),
+            Some("black-forest-labs/flux-2-klein-9b@0.1.0")
+        );
+        assert_eq!(lora_only[0].adapters.len(), 1);
+        assert_eq!(lora_only[0].adapters[0].reference, "org/style@0.1.0");
+    }
+
+    #[test]
+    fn apply_builtin_default_overrides_skips_matching_and_guards_empty_param() {
+        let builtin = builtin_override_for("_/flux-2", "0.13.1", None, false).expect("flux-2 builtin");
+
+        // When Hub default already matches built-in default, no choice is emitted.
+        let matching = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-2-klein-9b@0.1.0"))];
+        let mut models = Vec::new();
+        apply_builtin_default_overrides(builtin, "image", &matching, &mut models);
+        assert!(models.is_empty());
+
+        // When hub_slot.param is empty, an unrelated Choice with slot == "" must NOT be matched.
+        let empty_param_slots = vec![hub_slot("image.models.model", "", Some("black-forest-labs/flux-2-dev@0.1.0"))];
+        let mut with_empty = vec![Choice {
+            slot: String::new(),
+            reference: None,
+            adapters: vec![],
+        }];
+        apply_builtin_default_overrides(builtin, "image", &empty_param_slots, &mut with_empty);
+        assert_eq!(with_empty.len(), 2);
+        assert_eq!(with_empty[0].slot, "");
+        assert_eq!(with_empty[0].reference, None);
+        assert_eq!(with_empty[1].slot, "image.models.model");
+        assert_eq!(
+            with_empty[1].reference.as_deref(),
+            Some("black-forest-labs/flux-2-klein-9b@0.1.0")
+        );
     }
 }
 

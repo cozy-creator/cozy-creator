@@ -1,7 +1,9 @@
+import { AnimatePresence, motion } from "framer-motion"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useCanvasStore, useElement } from "./context"
 import { FocusedCard } from "./Card"
 import { Icon } from "../ui/Icon"
+import { ACCORDION_TRANSITION } from "../ui/motion"
 import { LET_GO, type LetGo } from "./carry"
 import type { CarriedFile } from "./CanvasStore"
 import { caretToEnd } from "./MentionText"
@@ -138,13 +140,25 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
         <button type="button" className="iconb" aria-label="Close focus" title="Close focus" onClick={onClose}><Icon name="close" /></button>
       </header>
       {view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} full above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run) && <RunDone view={view} number={spoke.run} />)}
-      {view.warned && warnings.length > 0 && (
-        <div className="warned-lines focus-warnings">
-          {warnings.map((warning) => (
-            <p key={warning}>{noHash(warning)}</p>
-          ))}
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {view.warned && warnings.length > 0 && (
+          <motion.div
+            key="focus-warnings"
+            className="focus-warnings"
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={ACCORDION_TRANSITION}
+            style={{ overflow: "hidden" }}
+          >
+            <div className="warned-lines focus-warnings-inner">
+              {warnings.map((warning) => (
+                <p key={warning}>{noHash(warning)}</p>
+              ))}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
       <div className="focus-body"><FocusedCard name={name} /></div>
     </section>
   )

@@ -13,8 +13,21 @@
 .tool.tool-category:active {
   cursor: pointer;
 }
-.tool-category > span {
+.tool-category > b {
+  flex: 1;
+  min-width: 0;
+}
+.tool-category > .tool-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
+  color: var(--mute);
+  transition: color 140ms ease;
+}
+.tool-category:hover:not(:disabled) > .tool-chevron,
+.tool-category[aria-expanded="true"] > .tool-chevron {
+  color: var(--ink);
 }
 .tools .tool-implementations {
   padding-left: 12px;

@@ -1,7 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { AnimatePresence, motion, useIsPresent } from "framer-motion"
+import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
-import { Link, Outlet, useLocation, useMatches, useNavigate } from "react-router-dom"
+import { Link, useLocation, useMatches, useNavigate, useOutlet } from "react-router-dom"
 import { TRIES } from "../api/client"
 import { DrawerFrame } from "../panels/Drawer"
 import { ProjectLocked, vaultQuery } from "../panels/ProjectVault"
@@ -18,6 +19,7 @@ import { ProjectCreate } from "../panels/ProjectCreate"
 import { asked, giveUp, newFolder } from "./making"
 import { Icon } from "../ui/Icon"
 import logo from "../ui/logo.png"
+import { DRAWER_TRANSITION, POPOVER_TRANSITION } from "../ui/motion"
 import { Notes } from "../ui/NoteList"
 import { pressBeganOutside } from "../ui/press"
 import { useSignal } from "../ui/signal"
@@ -231,10 +233,12 @@ function useAppearance(id: string | null, readable: boolean) {
 function NewProject() {
   const navigate = useNavigate()
   const queries = useQueryClient()
+  const isPresent = useIsPresent()
   const held = useRef<HTMLElement>(null)
   const holding = useRef(false)
   const hold = useCallback((now: boolean) => { holding.current = now }, [])
   useEffect(() => {
+    if (!isPresent) return
     const inside = (element: Element) => Boolean(held.current?.contains(element) || element.closest("header.top"))
     const click = (event: MouseEvent) => {
       if (!holding.current && event.button === 0 && event.target instanceof Element && !inside(event.target) && pressBeganOutside(inside)) giveUp()
@@ -250,7 +254,7 @@ function NewProject() {
       window.removeEventListener("click", click)
       window.removeEventListener("keydown", key, true)
     }
-  }, [])
+  }, [isPresent])
   const created = (project: Opened) => {
     const ask = asked.get()
     asked.set(null)
@@ -260,11 +264,20 @@ function NewProject() {
     else navigate(projectPath(project))
   }
   return (
-    <div className="home">
-      <section ref={held} className="new-project" aria-label="New project">
+    <div className="home" style={{ pointerEvents: isPresent ? undefined : "none" }}>
+      <motion.section
+        ref={held}
+        className="new-project"
+        aria-label="New project"
+        initial={{ opacity: 0, y: 10, scale: 0.97 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={{ opacity: 0, y: 6, scale: 0.98 }}
+        transition={POPOVER_TRANSITION}
+        style={{ pointerEvents: isPresent ? undefined : "none" }}
+      >
         <h2>New project</h2>
         <ProjectCreate autoFocus onCreated={created} onCancel={giveUp} onHolding={hold} />
-      </section>
+      </motion.section>
     </div>
   )
 }
@@ -276,21 +289,51 @@ function ownTitle(path: string): string | null {
   return drawer === "new" ? "New run" : drawer === "assets" ? "Assets" : null
 }
 
+function MainMenuNav({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+  const isPresent = useIsPresent()
+  return (
+    <motion.nav
+      role="menu"
+      data-exiting={isPresent ? undefined : ""}
+      initial={{ opacity: 0, y: -6, scale: 0.96 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: -4, scale: 0.97 }}
+      transition={POPOVER_TRANSITION}
+      style={{ transformOrigin: "top right", pointerEvents: isPresent ? undefined : "none" }}
+      onClick={onClose}
+    >
+      {children}
+    </motion.nav>
+  )
+}
+
 /** All but the canvas, a click away. */
 function MainMenu({ id, readable }: { id: string | null; readable: boolean }) {
   const { client } = useConnection()
   const to = useTo()
-  const held = useRef<HTMLDetailsElement>(null)
-  const shut = () => held.current?.removeAttribute("open")
+  const [open, setOpen] = useState(false)
+  const held = useRef<HTMLDivElement>(null)
+  const shut = useCallback(() => setOpen(false), [])
   useEffect(() => {
+    if (!open) return
     const away = (event: Event) => {
       if (!held.current?.contains(event.target as globalThis.Node)) shut()
     }
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      event.preventDefault()
+      event.stopPropagation()
+      shut()
+    }
     window.addEventListener("pointerdown", away)
-    return () => window.removeEventListener("pointerdown", away)
-  }, [])
+    window.addEventListener("keydown", key)
+    return () => {
+      window.removeEventListener("pointerdown", away)
+      window.removeEventListener("keydown", key)
+    }
+  }, [open, shut])
   return (
-    <details
+    <div
       className="main-menu"
       ref={held}
       onKeyDown={(event) => {
@@ -298,34 +341,38 @@ function MainMenu({ id, readable }: { id: string | null; readable: boolean }) {
         if (event.key === "Enter" || event.key === " ") event.stopPropagation()
       }}
     >
-      <summary className="tb" aria-label="Menu">
+      <button type="button" className="tb main-menu-trigger" aria-label="Menu" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((now) => !now)}>
         <Icon name="menu" />
-      </summary>
-      <nav onClick={shut}>
-        <RunsLink to={to("runs")} counted={readable} />
-        <Link className="tb" to={to("machines")}>
-          Machines
-        </Link>
-        <Link className="tb" to={to("packages")}>
-          Installations
-        </Link>
-        {id && (
-          <Link className="tb" to={to("assets")}>
-            Assets
-          </Link>
+      </button>
+      <AnimatePresence>
+        {open && (
+          <MainMenuNav key="main-menu-nav" onClose={shut}>
+            <RunsLink to={to("runs")} counted={readable} />
+            <Link className="tb" to={to("machines")}>
+              Machines
+            </Link>
+            <Link className="tb" to={to("packages")}>
+              Installations
+            </Link>
+            {id && (
+              <Link className="tb" to={to("assets")}>
+                Assets
+              </Link>
+            )}
+            {id && <Link className="tb" to={to("project-settings")}>Project settings</Link>}
+            {/* Last, Account then Settings (Paul, 11-16). */}
+            {!client.transport.channel && (
+              <Link className="tb" to={to("account")}>
+                Account
+              </Link>
+            )}
+            <Link className="tb" to={to("settings")}>
+              Settings
+            </Link>
+          </MainMenuNav>
         )}
-        {id && <Link className="tb" to={to("project-settings")}>Project settings</Link>}
-        {/* Last, Account then Settings (Paul, 11-16). */}
-        {!client.transport.channel && (
-          <Link className="tb" to={to("account")}>
-            Account
-          </Link>
-        )}
-        <Link className="tb" to={to("settings")}>
-          Settings
-        </Link>
-      </nav>
-    </details>
+      </AnimatePresence>
+    </div>
   )
 }
 
@@ -380,6 +427,7 @@ export function Shell() {
   const navigate = useNavigate()
   const location = useLocation()
   const matches = useMatches()
+  const outlet = useOutlet()
   const [history, setHistory] = useState<HTMLElement | null>(null)
   // The first import on an empty canvas makes a project: the same canvas stays mounted, so nothing on it is lost.
   const adopted = useRef(new Map<string, string>())
@@ -522,7 +570,7 @@ export function Shell() {
     const key = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return
       // Esc is first for what's over the canvas: a box in Focus, a menu.
-      if (!(event.target instanceof Node && drawer.current?.contains(event.target)) && document.querySelector(".focus-viewport, [role=menu], .activity")) return
+      if (!(event.target instanceof Node && drawer.current?.contains(event.target)) && document.querySelector(".focus-viewport, [role=menu]:not([data-exiting]), .activity:not([data-exiting])")) return
       navigate(to())
     }
     window.addEventListener("click", click)
@@ -547,16 +595,30 @@ export function Shell() {
       {between ? <div inert style={{ display: "contents" }}><CanvasHost key={between.key} projectId={between.id} active={false} history={null} onAdopt={adopt} /></div>
         // A first drop waiting on its project holds the canvas still: its box keeps its name field for when the project is made.
         : heldCanvas && <div hidden={!readable} inert={!readable || making?.by === "drop"} style={{ display: readable ? "contents" : "none" }}><CanvasHost key={hostKey} projectId={id} active={readable} history={readable ? history : null} onAdopt={adopt} /></div>}
-      {making && !id && <NewProject />}
+      <AnimatePresence>{making && !id && <NewProject key="new-project" />}</AnimatePresence>
       {!readable && id && !between && (checking || !checked || uncertain ? <main className="gate">{vault.isError && <><p>Couldn't check whether this project is locked.</p><button className="tb" type="button" onClick={() => void vault.refetch()}>Try again</button></>}</main> : location.pathname.endsWith("/project-settings") ? <main className="gate"><p>This project is locked.</p></main> : <ProjectLocked id={id} />)}
-      {handle?.drawer && (
-        <aside ref={drawer} className="drawer" hidden={covered} inert={covered} style={covered ? { display: "none" } : undefined}>
-          {sealed && !heldCanvas
-            ? <DrawerFrame title={own ?? ""}>{revoked && !checking && <p>This project is locked. Unlock it to see this.</p>}</DrawerFrame>
-            : <Outlet key={drawerEpoch} />}
-        </aside>
-      )}
-      {!handle?.drawer && readable && <Outlet />}
+      <AnimatePresence>
+        {handle?.drawer && (
+          <motion.aside
+            key="drawer"
+            ref={drawer}
+            className="drawer"
+            data-kind={handle.drawer}
+            hidden={covered}
+            inert={covered}
+            style={covered ? { display: "none" } : undefined}
+            initial={{ opacity: 0, x: 24 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: 28 }}
+            transition={DRAWER_TRANSITION}
+          >
+            {sealed && !heldCanvas
+              ? <DrawerFrame title={own ?? ""}>{revoked && !checking && <p>This project is locked. Unlock it to see this.</p>}</DrawerFrame>
+              : <Fragment key={drawerEpoch}>{outlet}</Fragment>}
+          </motion.aside>
+        )}
+      </AnimatePresence>
+      {!handle?.drawer && readable && outlet}
       {readable && <Notes />}
     </div>
     </ProjectReadableProvider>

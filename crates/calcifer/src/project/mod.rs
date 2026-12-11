@@ -205,6 +205,9 @@ pub(crate) struct Project {
     guessing: std::sync::atomic::AtomicBool,
     /// Each box's seed drawn for its draft (cl-1123), by name key: the one its predicted request carries, which its next render takes.
     drafts: Mutex<HashMap<String, u64>>,
+    /// The box a page currently focuses in this project, if any (Owner decision 2026-12-11, Paul):
+    /// focusing a box with a tool attached immediately prefetches ONLY that box's model.
+    focused: tokio::sync::watch::Sender<Option<(String, Instant)>>,
 }
 
 impl Drop for Project {
@@ -254,6 +257,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/runs/{run}/play", get(crate::play::play))
         .route("/v1/projects/{id}/runs/{run}/preview", get(crate::previews::serve))
         .route("/v1/projects/{id}/fit", post(fit::fit))
+        .route("/v1/projects/{id}/focus", post(focus))
         .route("/v1/projects/{id}/benchmarks", get(benchmarks::benchmarks))
         .route("/v1/projects/{id}/cancel", post(cancel))
         .route("/v1/projects/{id}/approve", post(approve))
@@ -505,6 +509,7 @@ impl Projects {
                     _watch: watch,
                     guessing: Default::default(),
                     drafts: Mutex::default(),
+                    focused: tokio::sync::watch::channel(None).0,
                 });
                 // What closed since the last open goes from the list.
                 open.retain(|_, held| held.strong_count() > 0);
@@ -3890,6 +3895,25 @@ async fn approve(
     Ok(Json(Approved { warnings, etag, ..approved }))
 }
 
+#[derive(Deserialize)]
+struct FocusAsked {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// `POST /v1/projects/{id}/focus` `{name: string | null}`: tells Calcifer which box the user currently focuses,
+/// so `guess` immediately prefetches ONLY that box's model when it has a tool attached (Owner decision 2026-12-11, Paul).
+async fn focus(
+    State(api): State<Arc<Api>>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<StatusCode, Refusal> {
+    let FocusAsked { name } = parse(&body?)?;
+    let project = api.projects.get(&api, &id)?;
+    project.set_focus(name);
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `POST /v1/projects/{id}/unpin`: `approved` gone from its box, so the asset stands on its newest version again. A constant,
 /// nothing but its file, keeps it: it is all it is.
 async fn unpin(
@@ -4163,6 +4187,15 @@ impl Project {
     pub(super) fn take_draft_seed(&self, name: &str) -> u64 {
         self.drafts.lock().expect("drafts lock").remove(&name_key(name)).unwrap_or_else(new_seed)
     }
+
+    /// Set or clear the currently focused box for predictive prefetching (Owner decision 2026-12-11, Paul).
+    pub(super) fn set_focus(&self, name: Option<String>) {
+        let normalized = name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let changed = self.focused.borrow().as_ref().map(|(held, _)| held.as_str()) != normalized.as_deref();
+        if changed {
+            let _ = self.focused.send(normalized.map(|n| (n, Instant::now())));
+        }
+    }
 }
 
 /// The request a render of a box would send `renderer`'s function (cl-1123; Paul, 11-17: "calcifer only has to worry about what it
@@ -4186,7 +4219,11 @@ fn predicted(renderer: &Renderer, made: &Map<String, Value>, request: Option<Val
     let called = renderer.target();
     let mut choices = Choices::new(&called, &renderer.function, &renderer.slots, renderer.call_slots());
     choices.take(&mut payload)?;
-    let models = choices::wire(&choices.into_choices())?;
+    let mut chosen = choices.into_choices();
+    if let Some(builtin) = renderer.builtin_override {
+        crate::runs::apply_builtin_default_overrides(builtin, &renderer.function, &renderer.slots, &mut chosen);
+    }
+    let models = choices::wire(&chosen)?;
     let payload = v1::Json::parse(Value::Object(payload).to_string()).map_err(|e| Error::new(Kind::Internal, "payload", e.to_string()))?;
     Ok(v1::RunSpec { kind: v1::RunKind::Call, source: Some(source), entrypoint: renderer.function.clone(), payload: Some(payload), models, ..Default::default() })
 }
@@ -6266,7 +6303,11 @@ impl Walk {
             message: format!("{name}: {replaced}"),
         }));
         warnings.extend(unused.iter().map(|unused| Warning { code: api::calcifer::MENTION_UNUSED.into(), message: unused.line(&name) }));
-        let models = choices::wire(&choices.into_choices()).map_err(named)?;
+        let mut chosen = choices.into_choices();
+        if let Some(builtin) = renderer.builtin_override {
+            crate::runs::apply_builtin_default_overrides(builtin, &renderer.function, &renderer.slots, &mut chosen);
+        }
+        let models = choices::wire(&chosen).map_err(named)?;
         let payload = Value::Object(payload);
         let lock = self.folder().lock()?;
         let (mut inputs, mut staged, mut held, mut holder) = (vec![], vec![], vec![], None);

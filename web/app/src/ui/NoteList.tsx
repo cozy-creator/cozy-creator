@@ -1,8 +1,10 @@
+import { AnimatePresence, motion } from "framer-motion"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { useAskedImage } from "../app/media"
 import { CopyError } from "./CopyError"
 import { Icon } from "./Icon"
+import { ITEM_TRANSITION, POPOVER_TRANSITION } from "./motion"
 import {
   clearHistory,
   close,
@@ -142,7 +144,14 @@ function Opened({ note, live, back }: { note: Note; live: boolean; back: () => v
   useLayoutEffect(() => shell.current?.focus({ preventScroll: true }), [])
   const more = details(note)
   return (
-    <div ref={shell} className="note-open" role="dialog" aria-label="Notification" tabIndex={-1} onKeyDown={(event) => event.stopPropagation()}>
+    <div
+      ref={shell}
+      className="note-open"
+      role="dialog"
+      aria-label="Notification"
+      tabIndex={-1}
+      onKeyDown={(event) => event.stopPropagation()}
+    >
       <div className="note-open-head">
         <p className="note-open-message">{note.message}</p>
         <CopyError text={note.copy ?? note.message} title={note.copy ? "Copy the whole error" : "Copy notification"} />
@@ -190,7 +199,14 @@ function History({ said, unviewedIds, count }: { said: Note[]; unviewedIds: Read
     ;(target ?? shell.current)?.focus({ preventScroll: true })
   })
   return (
-    <div ref={shell} className="note-open notes-log" role="dialog" aria-label="Notifications" tabIndex={-1} onKeyDown={(event) => event.stopPropagation()}>
+    <div
+      ref={shell}
+      className="note-open notes-log"
+      role="dialog"
+      aria-label="Notifications"
+      tabIndex={-1}
+      onKeyDown={(event) => event.stopPropagation()}
+    >
       {ordered.length ? (
         <>
           <div className="notes-log-head">
@@ -221,21 +237,31 @@ function History({ said, unviewedIds, count }: { said: Note[]; unviewedIds: Read
             </div>
           </div>
           <ul>
-            {ordered.map((note, index) => (
-              <li key={note.id}>
-                <Line
-                  note={note}
-                  live={false}
-                  isUnviewed={unviewedIds.has(note.id)}
-                  open={() => openNote(note.id, true)}
-                  onRemove={() => {
-                    const neighbor = ordered[index + 1] ?? ordered[index - 1]
-                    nextFocus.current = neighbor ? `[data-note="${neighbor.id}"] .note-remove` : ".notes-log"
-                    removePast(note.id)
-                  }}
-                />
-              </li>
-            ))}
+            <AnimatePresence initial={false}>
+              {ordered.map((note, index) => (
+                <motion.li
+                  key={note.id}
+                  layout
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: "auto" }}
+                  exit={{ opacity: 0, x: -16, height: 0 }}
+                  transition={ITEM_TRANSITION}
+                  style={{ overflow: "hidden" }}
+                >
+                  <Line
+                    note={note}
+                    live={false}
+                    isUnviewed={unviewedIds.has(note.id)}
+                    open={() => openNote(note.id, true)}
+                    onRemove={() => {
+                      const neighbor = ordered[index + 1] ?? ordered[index - 1]
+                      nextFocus.current = neighbor ? `[data-note="${neighbor.id}"] .note-remove` : ".notes-log"
+                      removePast(note.id)
+                    }}
+                  />
+                </motion.li>
+              ))}
+            </AnimatePresence>
           </ul>
         </>
       ) : (
@@ -300,18 +326,41 @@ export function Notes() {
   }, [open, shown])
   return (
     <div className="notes" ref={root}>
-      {listing ? (
-        <History said={said} unviewedIds={unviewedIds} count={count} />
-      ) : shown ? (
-        <Opened note={shown} live={lines.some((note) => note.id === shown.id)} back={back} />
-      ) : (
-        lines.length > 0 && (
-          <div className="note-stack" role="status">
+      <AnimatePresence initial={false}>
+        {(listing || shown) && (
+          <motion.div
+            key="notes-popover"
+            initial={{ opacity: 0, y: 8, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 6, scale: 0.97 }}
+            transition={POPOVER_TRANSITION}
+            style={{ transformOrigin: "bottom left" }}
+          >
+            {listing ? (
+              <History said={said} unviewedIds={unviewedIds} count={count} />
+            ) : shown ? (
+              <Opened note={shown} live={lines.some((note) => note.id === shown.id)} back={back} />
+            ) : null}
+          </motion.div>
+        )}
+      </AnimatePresence>
+      {!listing && !shown && (
+        <div className="note-stack" role="status">
+          <AnimatePresence initial={false}>
             {lines.map((note) => (
-              <Line key={note.id} note={note} live open={() => openNote(note.id, false)} />
+              <motion.div
+                key={note.id}
+                layout
+                initial={{ opacity: 0, y: 10, scale: 0.97 }}
+                animate={{ opacity: 1, y: 0, scale: 1, overflow: "visible" }}
+                exit={{ opacity: 0, x: -16, height: 0, overflow: "hidden" }}
+                transition={ITEM_TRANSITION}
+              >
+                <Line note={note} live open={() => openNote(note.id, false)} />
+              </motion.div>
             ))}
-          </div>
-        )
+          </AnimatePresence>
+        </div>
       )}
       <button
         type="button"
@@ -323,7 +372,20 @@ export function Notes() {
         onClick={() => (listing ? back() : openHistory())}
       >
         <Glyph d={BELL} />
-        {count > 0 && <span className="notes-count">{count > 99 ? "99+" : count}</span>}
+        <AnimatePresence>
+          {count > 0 && (
+            <motion.span
+              key="count"
+              className="notes-count"
+              initial={{ scale: 0.5, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.5, opacity: 0 }}
+              transition={POPOVER_TRANSITION}
+            >
+              {count > 99 ? "99+" : count}
+            </motion.span>
+          )}
+        </AnimatePresence>
       </button>
     </div>
   )

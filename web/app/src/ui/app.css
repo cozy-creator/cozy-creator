@@ -2274,11 +2274,12 @@ video.preview.on {
   padding-right: var(--drawn);
 }
 .drawer {
+  --drawer-w: 470px;
   position: fixed;
   top: var(--top);
   bottom: 8px;
   right: 8px;
-  width: var(--drawn);
+  width: var(--drawer-w);
   max-width: calc(100vw - 16px);
   background: var(--float);
   border: 1px solid var(--line);
@@ -2288,6 +2289,9 @@ video.preview.on {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+.drawer[data-kind="wide"] {
+  --drawer-w: 760px;
 }
 .drawer-head {
   display: flex;
@@ -2595,6 +2599,24 @@ button:disabled {
 .sect[open] summary {
   margin-bottom: 6px;
 }
+@supports (interpolate-size: allow-keywords) {
+  details.sect {
+    interpolate-size: allow-keywords;
+  }
+  details.sect::details-content {
+    overflow: hidden;
+    block-size: 0;
+    opacity: 0;
+    transition:
+      block-size 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 160ms ease-out,
+      content-visibility 200ms allow-discrete;
+  }
+  details.sect[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+  }
+}
 .log {
   margin: 0;
   max-height: 320px;
@@ -2652,6 +2674,9 @@ button:disabled {
   background: var(--well);
 }
 /* What a button is about to do, said under it, before it's done. */
+.confirm-wrap {
+  flex: 1 0 100%;
+}
 .confirm {
   flex: 1 0 100%;
   margin: 6px 0;
@@ -2661,7 +2686,8 @@ button:disabled {
   background: var(--card2);
   color: var(--ink);
 }
-.row:has(> .confirm) {
+.row:has(> .confirm),
+.row:has(> .confirm-wrap) {
   flex-wrap: wrap;
 }
 .confirm .says {
@@ -3481,18 +3507,11 @@ a.tab:hover {
 .top > .main-menu {
   pointer-events: none;
 }
-.main-menu > summary,
+.main-menu > .main-menu-trigger,
 .main-menu > nav {
   pointer-events: auto;
 }
-.main-menu summary {
-  list-style: none;
-  cursor: pointer;
-}
-.main-menu summary::-webkit-details-marker {
-  display: none;
-}
-.main-menu summary.tb {
+.main-menu .main-menu-trigger.tb {
   padding: 0 7px;
   background: var(--float);
 }
@@ -3510,7 +3529,6 @@ a.tab:hover {
   border-radius: var(--round2);
   box-shadow: 0 10px 28px var(--shadow);
   z-index: 40;
-  animation: open-up 90ms ease-out;
 }
 .main-menu nav a {
   border: 0;
@@ -4056,7 +4074,6 @@ input[type="checkbox"] {
   border: 1px solid var(--line2);
   border-radius: var(--round2);
   box-shadow: 0 10px 30px var(--shadow);
-  animation: open-up 90ms ease-out;
 }
 .asset-menu > button {
   display: block;
@@ -4078,9 +4095,6 @@ input[type="checkbox"] {
 }
 .media.slid img {
   animation: slide-in 240ms cubic-bezier(0.2, 0.9, 0.3, 1);
-}
-.drawer {
-  animation: drawer-in 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
 }
 @keyframes fade-in {
   from {
@@ -4117,7 +4131,8 @@ input[type="checkbox"] {
      late, a pan, a carried box and the canvas moving too (cl-1208). Nothing waits on a transition's end. */
   *,
   *::before,
-  *::after {
+  *::after,
+  details.sect::details-content {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0s !important;
@@ -4159,6 +4174,9 @@ input[type="checkbox"] {
 @media (min-width: 760px) {
   .shell {
     --drawn: calc(var(--drawer) * 1.15);
+  }
+  .drawer {
+    width: calc(var(--drawer-w) * 1.15);
   }
   .drawer-head,
   .drawer-body {
@@ -4374,7 +4392,6 @@ p.warn.slow {
   border: 1px solid var(--line);
   border-radius: var(--round2);
   box-shadow: 0 10px 28px var(--shadow);
-  animation: open-up 90ms ease-out;
 }
 .activity header {
   padding: 2px 4px 8px;
@@ -4554,6 +4571,7 @@ p.warn.slow {
   border-radius: calc(var(--round) * var(--ui));
   background: var(--float);
   font-size: var(--body);
+  transition: right 210ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .zoom > button {
   height: calc(22px * var(--ui));
@@ -4595,7 +4613,6 @@ p.warn.slow {
   border: 1px solid var(--line);
   border-radius: var(--round2);
   box-shadow: 0 10px 28px var(--shadow);
-  animation: open-down 90ms ease-out;
 }
 .zoom-menu button {
   display: flex;

@@ -1,5 +1,7 @@
+import { AnimatePresence, motion } from "framer-motion"
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react"
 import { Icon } from "../ui/Icon"
+import { POPOVER_TRANSITION } from "../ui/motion"
 
 /** The zooms − and + (and ⌘− ⌘+) step along, the canvas's own ends at either end. A pinch or Ctrl and the wheel stays smooth. */
 export const ZOOMS = [0.05, 0.1, 0.15, 0.2, 0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.25, 1.5, 2, 2.5, 3, 4]
@@ -72,30 +74,43 @@ export function ZoomControl({ zoom, zoomIn, zoomOut, items }: { zoom: number; zo
       <button type="button" className="zoom-step" onClick={zoomIn} aria-label="Zoom in" title={`Zoom in  ${keys("Mod", "+")}`}>
         <Icon name="plus" />
       </button>
-      {open && (
-        <div className="zoom-menu" id={menu} role="menu" aria-label="Zoom">
-          {items().map((item, at) =>
-            item === "rule" ? (
-              // biome-ignore lint/suspicious/noArrayIndexKey: the list is fixed
-              <hr key={at} />
-            ) : (
-              <button
-                key={item.label}
-                type="button"
-                role="menuitem"
-                disabled={item.disabled}
-                onClick={() => {
-                  item.run()
-                  shut()
-                }}
-              >
-                <span>{item.label}</span>
-                {item.keys && <kbd>{item.keys}</kbd>}
-              </button>
-            ),
-          )}
-        </div>
-      )}
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            key="zoom-menu"
+            className="zoom-menu"
+            id={menu}
+            role="menu"
+            aria-label="Zoom"
+            initial={{ opacity: 0, y: 6, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 4, scale: 0.96 }}
+            transition={POPOVER_TRANSITION}
+            style={{ transformOrigin: "bottom right" }}
+          >
+            {items().map((item, at) =>
+              item === "rule" ? (
+                // biome-ignore lint/suspicious/noArrayIndexKey: the list is fixed
+                <hr key={at} />
+              ) : (
+                <button
+                  key={item.label}
+                  type="button"
+                  role="menuitem"
+                  disabled={item.disabled}
+                  onClick={() => {
+                    item.run()
+                    shut()
+                  }}
+                >
+                  <span>{item.label}</span>
+                  {item.keys && <kbd>{item.keys}</kbd>}
+                </button>
+              ),
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   )
 }

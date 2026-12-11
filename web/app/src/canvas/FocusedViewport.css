@@ -13,6 +13,9 @@
   visibility: hidden;
   pointer-events: none;
 }
+.focus-viewport:not([data-entering]) {
+  animation: fade-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
 .focus-heading {
   display: flex;
   align-items: center;
@@ -102,6 +105,8 @@
 }
 .focus-warnings {
   flex: none;
+}
+.focus-warnings-inner {
   padding: 0 0 6px;
 }
 .focus-heading > .tb {
