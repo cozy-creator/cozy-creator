@@ -8124,9 +8124,15 @@ pub mod varena_bridge {
                 } else {
                     driver.stream_create(CU_STREAM_NON_BLOCKING)?
                 };
+                let env_staging_bytes = std::env::var("STRASSEN_DMA_STAGING_MIB")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|&mib| (4..=128).contains(&mib))
+                    .map(|mib| mib * 1024 * 1024);
+                let primary_staging = env_staging_bytes.unwrap_or(PAGEABLE_STAGING_BYTES);
                 let mut staging = Vec::with_capacity(STAGING_SLOT_COUNT);
                 for _ in 0..STAGING_SLOT_COUNT {
-                    let buf = PinnedHostBuf::alloc(Arc::clone(&driver), PAGEABLE_STAGING_BYTES)
+                    let buf = PinnedHostBuf::alloc(Arc::clone(&driver), primary_staging)
                         .or_else(|_| {
                             PinnedHostBuf::alloc(Arc::clone(&driver), FALLBACK_STAGING_BYTES)
                         });
@@ -8573,7 +8579,9 @@ pub mod varena_bridge {
                     })?;
                 if !staging_guard.is_empty() {
                     let num_slots = staging_guard.len();
-                    let adaptive_cap = if num_slots >= 2
+                    let explicit_staging = std::env::var_os("STRASSEN_DMA_STAGING_MIB").is_some();
+                    let adaptive_cap = if !explicit_staging
+                        && num_slots >= 2
                         && copy_len < ADAPTIVE_HALF_WINDOW_THRESHOLD
                         && copy_len > ADAPTIVE_HALF_WINDOW_BYTES
                     {

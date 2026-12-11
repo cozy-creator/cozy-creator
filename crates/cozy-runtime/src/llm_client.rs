@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1698,6 +1698,74 @@ impl CozyLlamaClient<LocalStream> {
 /// For shared per-GPU daemons, remembers `(endpoint_path, daemon_pid)` even after closing the
 /// idle IPC connection (e.g. on `Map(Level::Ram)`) so `LlmSidecarVramDonor` remains armed and can
 /// reconnect on demand to unload LLM weights when a peer needs VRAM.
+/// Maximum acceptable NVML VRAM left in a shared `cozy-llama` process after `Map(Level::Ram)`
+/// soft unload before falling back to process termination to release `ggml-cuda`/`varena` pools.
+pub(crate) const SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES: u64 = 1536 * 1024 * 1024;
+
+/// Consumer-GPU VRAM ceiling (`<= 40 GiB`, covering RTX 4090 24 GiB and RTX 5090 32 GiB) below
+/// which large text encoders (`> 7.5 GiB`) and sibling warm runners must yield VRAM before DiT.
+pub(crate) const CONSUMER_GPU_VRAM_CEILING_BYTES: u64 = 40 * 1024 * 1024 * 1024;
+
+/// Text-encoder VRAM threshold above which a consumer GPU (`<= 40 GiB`) proactively reclaims
+/// `cozy-llama` right after prompt encoding so the DiT has full VRAM headroom while keeping
+/// compact <=4B text encoders (`~4.4–6.0 GiB`) resident across warm repeats.
+const CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES: u64 = 7500 * 1024 * 1024;
+
+/// Safely terminate a detached shared `cozy-llama` process by PID (verifying `/proc/{pid}/comm`
+/// on Linux so a recycled PID can never be killed) and unlink its stale IPC socket.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn terminate_shared_daemon_pid(pid: u32, endpoint: Option<&Path>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let Ok(comm) = fs::read_to_string(proc_dir.join("comm")) else {
+            if let Some(ep) = endpoint {
+                let _ = fs::remove_file(ep);
+            }
+            return false;
+        };
+        let comm_trim = comm.trim();
+        if !comm_trim.starts_with("cozy-llama") && !comm_trim.starts_with("cozy-llm") {
+            return false;
+        }
+        let pid_str = pid.to_string();
+        let _ = ProcessCommand::new("kill")
+            .args(["-TERM", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while proc_dir.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if proc_dir.exists() {
+            let _ = ProcessCommand::new("kill")
+                .args(["-KILL", &pid_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let kill_deadline = Instant::now() + Duration::from_millis(500);
+            while proc_dir.exists() && Instant::now() < kill_deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        if let Some(ep) = endpoint {
+            let _ = fs::remove_file(ep);
+        }
+        !proc_dir.exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, endpoint);
+        false
+    }
+}
+
 #[derive(Clone)]
 pub struct SharedLlmClientCache {
     pub(crate) slot: Arc<Mutex<Option<CozyLlamaClient>>>,
@@ -1705,6 +1773,8 @@ pub struct SharedLlmClientCache {
     pub(crate) in_flight: Arc<AtomicU32>,
     pub(crate) child_pid: Arc<AtomicU32>,
     pub(crate) shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
+    pub(crate) reclaim_device: Arc<AtomicI32>,
+    pub(crate) vram_budget_bytes: Arc<AtomicU64>,
 }
 
 impl Default for SharedLlmClientCache {
@@ -1720,7 +1790,103 @@ impl SharedLlmClientCache {
             in_flight: Arc::new(AtomicU32::new(0)),
             child_pid: Arc::new(AtomicU32::new(0)),
             shared_daemon: Arc::new(Mutex::new(None)),
+            reclaim_device: Arc::new(AtomicI32::new(-1)),
+            vram_budget_bytes: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Record the GPU ordinal and total VRAM budget so `LlmClientCheckout::drop` can proactively
+    /// reclaim oversized `cozy-llama` weights (>7.5 GiB) right after prompt encoding on consumer
+    /// GPUs (`<= 40 GiB`) before the DiT allocates VRAM.
+    pub fn set_gpu_vram_context(&self, device: i32, total_vram_bytes: u64) {
+        self.reclaim_device.store(device, Ordering::Release);
+        self.vram_budget_bytes
+            .store(total_vram_bytes, Ordering::Release);
+    }
+
+    /// Unload (and if `ggml-cuda`/`varena` still holds `> 1.5 GiB`, terminate) any idle
+    /// `cozy-llama` daemon on `device` if `force` is true or its NVML VRAM exceeds `threshold_bytes`.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub fn reclaim_idle_if_above(&self, device: i32, threshold_bytes: u64, force: bool) -> u64 {
+        if device < 0 || self.in_flight.load(Ordering::Acquire) > 0 {
+            return 0;
+        }
+        let active_pid = self.child_pid.load(Ordering::Acquire);
+        let shared_target = self
+            .shared_daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let pid = if active_pid != 0 {
+            active_pid
+        } else {
+            shared_target.as_ref().map_or(0, |(_, p)| *p)
+        };
+        if pid == 0 {
+            return 0;
+        }
+        let before_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
+        if !force && before_bytes <= threshold_bytes {
+            return 0;
+        }
+
+        let taken = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_flight.load(Ordering::Acquire) > 0 {
+                return 0;
+            }
+            let t = guard.take();
+            if t.is_some() {
+                self.child_pid.store(0, Ordering::Release);
+            }
+            t
+        };
+
+        let endpoint_opt = taken
+            .as_ref()
+            .and_then(|c| c.endpoint_path().map(Path::to_path_buf))
+            .or_else(|| shared_target.as_ref().map(|(ep, _)| ep.clone()));
+
+        if let Some(mut client) = taken {
+            let is_shared = client.is_shared_daemon();
+            let soft_ok = client.unload_to_ram().is_ok();
+            let after_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
+            if soft_ok && is_shared && after_bytes <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES {
+                let mut restore = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if self.in_flight.load(Ordering::Acquire) == 0 && restore.is_none() {
+                    self.child_pid.store(pid, Ordering::Release);
+                    *restore = Some(client);
+                } else {
+                    drop(restore);
+                    drop(client);
+                }
+                return before_bytes.saturating_sub(after_bytes);
+            }
+            drop(client);
+            if is_shared {
+                terminate_shared_daemon_pid(pid, endpoint_opt.as_deref());
+                let mut sg = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
+                if sg.as_ref().is_some_and(|(_, p)| *p == pid) {
+                    *sg = None;
+                }
+            }
+            let final_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
+            return before_bytes.saturating_sub(final_bytes);
+        }
+
+        // Detached shared daemon path.
+        let dev_spec = format!("cuda:{device}");
+        let _ = Self::unload_detached_shared_daemon(&self.shared_daemon, &dev_spec);
+        let after_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
+        if after_bytes > SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES {
+            terminate_shared_daemon_pid(pid, endpoint_opt.as_deref());
+            let mut sg = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
+            if sg.as_ref().is_some_and(|(_, p)| *p == pid) {
+                *sg = None;
+            }
+        }
+        let final_bytes = varena::nvml_process_used_bytes(device, pid).unwrap_or(0);
+        before_bytes.saturating_sub(final_bytes)
     }
 
     pub(crate) fn record_shared_daemon(
@@ -1829,10 +1995,7 @@ impl SharedLlmClientCache {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         LlmClientCheckout {
-            slot: Arc::clone(&self.slot),
-            in_flight: Arc::clone(&self.in_flight),
-            child_pid: Arc::clone(&self.child_pid),
-            shared_daemon: Arc::clone(&self.shared_daemon),
+            cache: self.clone(),
             client,
         }
     }
@@ -1904,10 +2067,7 @@ impl SharedLlmClientCache {
 /// RAII checkout of the cached `CozyLlamaClient` during a text-encoding RPC; guarantees the
 /// client is returned to the shared slot and `in_flight` decremented on every exit path.
 pub(crate) struct LlmClientCheckout {
-    slot: Arc<Mutex<Option<CozyLlamaClient>>>,
-    in_flight: Arc<AtomicU32>,
-    child_pid: Arc<AtomicU32>,
-    shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
+    cache: SharedLlmClientCache,
     client: Option<CozyLlamaClient>,
 }
 
@@ -1920,17 +2080,40 @@ impl LlmClientCheckout {
 impl Drop for LlmClientCheckout {
     fn drop(&mut self) {
         let client = self.client.take();
-        SharedLlmClientCache::record_shared_daemon(&self.shared_daemon, client.as_ref());
+        SharedLlmClientCache::record_shared_daemon(&self.cache.shared_daemon, client.as_ref());
         let pid = client
             .as_ref()
             .and_then(CozyLlamaClient::daemon_pid)
             .unwrap_or(0);
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cache.slot.lock().unwrap_or_else(|e| e.into_inner());
         let displaced = std::mem::replace(&mut *guard, client);
-        self.child_pid.store(pid, Ordering::Release);
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.cache.child_pid.store(pid, Ordering::Release);
+        let prev_in_flight = self.cache.in_flight.fetch_sub(1, Ordering::AcqRel);
         drop(guard);
         drop(displaced);
+
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if prev_in_flight == 1 {
+            let dev = self.cache.reclaim_device.load(Ordering::Acquire);
+            let total_vram = self.cache.vram_budget_bytes.load(Ordering::Acquire);
+            if dev >= 0 && total_vram > 0 && total_vram <= CONSUMER_GPU_VRAM_CEILING_BYTES {
+                let freed = self.cache.reclaim_idle_if_above(
+                    dev,
+                    CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES,
+                    false,
+                );
+                if freed > 0 {
+                    tracing::info!(
+                        device = dev,
+                        freed_mib = freed / (1024 * 1024),
+                        total_vram_gib = total_vram / (1024 * 1024 * 1024),
+                        "reclaimed oversized cozy-llama VRAM after prompt encode on consumer GPU"
+                    );
+                }
+            }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        let _ = prev_in_flight;
     }
 }
 
@@ -4433,7 +4616,25 @@ pub(crate) fn shared_daemon_socket_path_with_visible(
     } else {
         format!("cozy-llama-{user_tag}")
     };
-    std::env::temp_dir().join(dir_name).join(file_name)
+    let temp_candidate = std::env::temp_dir().join(&dir_name).join(&file_name);
+    if fits_unix_limit(&temp_candidate) {
+        return temp_candidate;
+    }
+    #[cfg(unix)]
+    {
+        // When TMPDIR points into a deep per-job sandbox (e.g.
+        // `/var/lib/cozy/engine/gpu/jit/<hash>/<hash>/tmp`), fall back to `/tmp` so the
+        // shared per-GPU socket both fits inside `SUN_LEN` and is actually shared across jobs.
+        let slash_tmp = PathBuf::from("/tmp").join(&dir_name).join(&file_name);
+        if fits_unix_limit(&slash_tmp) {
+            return slash_tmp;
+        }
+        PathBuf::from("/tmp").join(&file_name)
+    }
+    #[cfg(not(unix))]
+    {
+        temp_candidate
+    }
 }
 
 /// Pure-Rust lockfile guard (`O_CREAT | O_EXCL` via `create_new(true)`, zero `unsafe`) serializing

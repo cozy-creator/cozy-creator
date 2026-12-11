@@ -597,6 +597,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     let decode_batch = |vae_decoder: &AutoencoderKlGpuDecoder,
                         denoised_latents: Vec<(u64, Vec<f32>)>,
                         actual_per_img_steps: u64,
+                        tile_vram_bytes: u64,
                         peak: &mut u64,
                         writer: &mut W|
      -> Result<(Vec<GeneratedImage>, bool)> {
@@ -614,7 +615,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                     &latent_f32,
                     params.width,
                     params.height,
-                    VaeTileConfig::for_vram(vae_decoder.vram_budget_bytes()),
+                    VaeTileConfig::for_vram(tile_vram_bytes.min(vae_decoder.vram_budget_bytes())),
                 )
                 .map_err(|e| Error::Config(format!("FLUX.2 VAE decode: {e}")))?;
             *peak = (*peak).max(vrep.peak_vram_bytes);
@@ -755,6 +756,18 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             }
 
             // Phase 3: Lazily initialize & reuse co-resident `AutoencoderKlGpuDecoder`.
+            // On tight consumer GPUs (<= 40 GiB, e.g. 56-block FLUX.2 Dev on RTX 5090), release
+            // DiT ephemeral scratch & idle varena pages before VAE init/decode so VAE never OOMs.
+            let free_before_vae = warm
+                .runner
+                .engine()
+                .mem_info()
+                .map(|(used, total)| total.saturating_sub(used))
+                .unwrap_or(u64::MAX);
+            if free_before_vae < 4 * 1024 * 1024 * 1024 {
+                warm.runner.engine().release_ephemeral_buffers();
+                let _ = strassen::alloc::reclaim_idle(device, true);
+            }
             if warm.vae_engine.is_none() {
                 warm.vae_engine = Some(Engine::cuda(
                     EngineConfig::new()
@@ -780,10 +793,17 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 .vae_decoder
                 .as_ref()
                 .expect("FLUX.2 vae_decoder initialized above");
+            let free_for_vae = warm
+                .runner
+                .engine()
+                .mem_info()
+                .map(|(used, total)| total.saturating_sub(used))
+                .unwrap_or(vae_decoder.vram_budget_bytes());
             let (images, dec_cancelled) = decode_batch(
                 vae_decoder,
                 denoised_latents,
                 actual_per_img_steps,
+                free_for_vae,
                 &mut peak_vram_bytes,
                 writer,
             )?;
@@ -862,6 +882,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         &vae_decoder,
         denoised_latents,
         actual_per_img_steps,
+        vae_decoder.vram_budget_bytes(),
         &mut peak_vram_bytes,
         writer,
     )?;
