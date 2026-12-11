@@ -1,0 +1,727 @@
+//! 32-layer 83B 64-expert MoE Transformer (`HunyuanImage3Transformer`) with `ExpertBank` dynamic
+//! per-expert dynamic streaming, KV-group interleaved QKV, 2D RoPE strictly BEFORE Q/K RMSNorm,
+//! and hybrid causal/bidirectional segment attention (zero 4D mask kernel!).
+//!
+//! Strictly `#![forbid(unsafe_code)]`.
+
+use std::ops::Range;
+
+use strassen::nn::{
+    Attention, AttnSpec, KvCacheOp, Linear, MoeRouting, RMSNorm, RopeLayout, RopeTable,
+    UlyssesMode, add_in_place, cat, contiguous, copy_into, embedding_lookup,
+    moe_combine_scatter_add, moe_gather_rows, moe_route_topk,
+};
+use strassen::v1::ctx::StepCtx;
+use strassen::v1::tensor::{DType, Tensor};
+use strassen::v1::weights::{ExpertBank, PinnedModule, WeightLoader, WeightTensor};
+use strassen::{Error, Result};
+
+use crate::config::HunyuanImage3Config;
+
+/// Number of upcoming active experts prefetched asynchronously ahead of execution.
+const EXPERT_PREFETCH_LOOKAHEAD: usize = 4;
+
+/// One contiguous attention segment inside a multimodal prefix or denoise sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttnSegment {
+    pub start: usize,
+    pub end: usize,
+    /// `true` for bidirectional image slices (`cond_vae_image`, `cond_vit_image`, `gen_image`),
+    /// `false` for causal text/special-token segments.
+    pub bidirectional: bool,
+}
+
+/// Build an exact partition of `0..seq_len` into alternating causal text segments and
+/// bidirectional image segments from a sorted, non-overlapping list of bidirectional image slices.
+pub fn build_attn_segments(seq_len: usize, full_attn_slices: &[Range<usize>]) -> Vec<AttnSegment> {
+    let mut sorted: Vec<Range<usize>> = full_attn_slices
+        .iter()
+        .filter(|r| r.start < r.end && r.start < seq_len)
+        .map(|r| r.start..r.end.min(seq_len))
+        .collect();
+    sorted.sort_by_key(|r| r.start);
+
+    let mut segs = Vec::new();
+    let mut cur = 0usize;
+    for r in sorted {
+        if r.start > cur {
+            segs.push(AttnSegment {
+                start: cur,
+                end: r.start,
+                bidirectional: false,
+            });
+        }
+        let seg_start = r.start.max(cur);
+        if r.end > seg_start {
+            segs.push(AttnSegment {
+                start: seg_start,
+                end: r.end,
+                bidirectional: true,
+            });
+            cur = r.end;
+        }
+    }
+    if cur < seq_len {
+        segs.push(AttnSegment {
+            start: cur,
+            end: seq_len,
+            bidirectional: false,
+        });
+    }
+    segs
+}
+
+/// One 2D image slice descriptor for [`build_2d_rope`]: `(token_slice, (grid_h, grid_w))`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RopeImageSlice {
+    pub range: Range<usize>,
+    pub grid_hw: (usize, usize),
+}
+
+/// Build Hunyuan-Image-3's 2D multimodal RoPE table (`SplitHalf`, FP32 `[seq_len, head_dim/2]`):
+/// - Text tokens get 1D position `(p, p)`.
+/// - Image slice starting at `L` with grid `(h, w)` gets:
+///   `beta_y = L + (w * h - h) / 2`, `beta_x = L + (w * h - w) / 2`,
+///   `y_pos = floor(beta_y + r)`, `x_pos = floor(beta_x + c)` for `r in 0..h, c in 0..w`.
+///
+/// Exact match to `modeling_hunyuan_image_3.py::build_2d_rope`.
+pub fn build_2d_rope_positions(
+    seq_len: usize,
+    image_slices: &[RopeImageSlice],
+) -> Vec<(i64, i64)> {
+    let mut y_pos = Vec::with_capacity(seq_len);
+    let mut x_pos = Vec::with_capacity(seq_len);
+    let mut last_pos = 0usize;
+
+    for slice in image_slices {
+        let l = slice.range.start;
+        if last_pos < l {
+            for p in last_pos..l {
+                y_pos.push(p as i64);
+                x_pos.push(p as i64);
+            }
+        }
+        let (h, w) = slice.grid_hw;
+        let wh = (w * h) as f64;
+        let beta_y = (l as f64) + (wh - (h as f64)) * 0.5;
+        let beta_x = (l as f64) + (wh - (w as f64)) * 0.5;
+        for r in 0..h {
+            let yv = ((beta_y + r as f64) as f32) as i64;
+            for c in 0..w {
+                let xv = ((beta_x + c as f64) as f32) as i64;
+                y_pos.push(yv);
+                x_pos.push(xv);
+            }
+        }
+        last_pos = l + w * h;
+    }
+
+    if last_pos < seq_len {
+        for p in last_pos..seq_len {
+            y_pos.push(p as i64);
+            x_pos.push(p as i64);
+        }
+    }
+
+    y_pos.truncate(seq_len);
+    x_pos.truncate(seq_len);
+    y_pos.into_iter().zip(x_pos).collect()
+}
+
+/// Build a [`RopeTable`] (`RopeLayout::SplitHalf`) from Hunyuan-Image-3's 2D positions.
+pub fn build_2d_rope_table(
+    ctx: &StepCtx,
+    seq_len: usize,
+    head_dim: usize,
+    base: f64,
+    image_slices: &[RopeImageSlice],
+) -> Result<RopeTable> {
+    if head_dim == 0 || !head_dim.is_multiple_of(4) {
+        return Err(Error::Config(format!(
+            "build_2d_rope_table requires head_dim divisible by 4, got {head_dim}"
+        )));
+    }
+    let half = head_dim / 2;
+    let quarter = head_dim / 4;
+    let theta: Vec<f64> = (0..half)
+        .map(|k| 1.0 / base.powf((2 * k) as f64 / (head_dim as f64)))
+        .collect();
+    let positions = build_2d_rope_positions(seq_len, image_slices);
+
+    let mut cos_vals = Vec::with_capacity(seq_len * half);
+    let mut sin_vals = Vec::with_capacity(seq_len * half);
+    for &(y, x) in &positions {
+        let yf = y as f64;
+        let xf = x as f64;
+        for i in 0..quarter {
+            let ay = yf * theta[2 * i];
+            let ax = xf * theta[2 * i + 1];
+            cos_vals.push(ay.cos() as f32);
+            cos_vals.push(ax.cos() as f32);
+            sin_vals.push(ay.sin() as f32);
+            sin_vals.push(ax.sin() as f32);
+        }
+    }
+    let cos = ctx.from_host_f32(&cos_vals, [seq_len, half])?;
+    let sin = ctx.from_host_f32(&sin_vals, [seq_len, half])?;
+    RopeTable::from_cos_sin(cos, sin, head_dim, RopeLayout::SplitHalf)
+}
+
+/// SwiGLU MLP block (`gate_and_up_proj [2*inter, hidden]`, `down_proj [hidden, inter]`) used for
+/// both `shared_mlp` and every routed `HunyuanExpert`.
+///
+/// Layout: `gate_and_up_proj` outputs `[up | gate]`, so SwiGLU computes `up * silu(gate)` ->
+/// `down_proj.forward_with_swiglu_prologue(ctx, &gate_up, false)`!
+#[derive(Debug, Clone)]
+pub struct HunyuanExpert {
+    pub gate_and_up_proj: Linear,
+    pub down_proj: Linear,
+}
+
+impl HunyuanExpert {
+    pub fn load(wl: &WeightLoader, hidden_size: usize, intermediate_size: usize) -> Result<Self> {
+        Ok(Self {
+            gate_and_up_proj: wl.linear("gate_and_up_proj", hidden_size, 2 * intermediate_size)?,
+            down_proj: wl.linear("down_proj", intermediate_size, hidden_size)?,
+        })
+    }
+
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        let gate_up = self.gate_and_up_proj.forward(ctx, x)?;
+        self.down_proj
+            .forward_with_swiglu_prologue(ctx, &gate_up, false)
+    }
+}
+
+/// Persistent per-layer KV cache (`[B, max_cache_len, num_kv_heads, head_dim]` BF16) used across
+/// `think` autoregressive decode tokens and `paint` denoising steps.
+pub struct HunyuanKvCache {
+    pub keys: Vec<Tensor>,
+    pub values: Vec<Tensor>,
+    pub max_cache_len: usize,
+    pub seq_len: usize,
+}
+
+impl HunyuanKvCache {
+    pub fn allocate(
+        ctx: &StepCtx,
+        num_layers: usize,
+        batch_size: usize,
+        max_cache_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        dtype: DType,
+    ) -> Result<Self> {
+        let mut keys = Vec::with_capacity(num_layers);
+        let mut values = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            keys.push(ctx.alloc_persistent([batch_size, max_cache_len, num_kv_heads, head_dim], dtype)?);
+            values.push(ctx.alloc_persistent([batch_size, max_cache_len, num_kv_heads, head_dim], dtype)?);
+        }
+        Ok(Self {
+            keys,
+            values,
+            max_cache_len,
+            seq_len: 0,
+        })
+    }
+}
+
+/// Routing statistics collected across layers during a `think` or `paint` stage.
+#[derive(Debug, Clone, Default)]
+pub struct RoutingStats {
+    pub forwards: usize,
+    pub total_expert_invocations: usize,
+    pub total_routed_tokens: usize,
+    pub per_layer_active_counts: Vec<usize>,
+}
+
+impl RoutingStats {
+    pub fn record(&mut self, layer_idx: usize, routing: &MoeRouting) {
+        if layer_idx == 0 {
+            self.forwards += 1;
+        }
+        let active = routing.counts.iter().filter(|&&c| c > 0).count();
+        self.total_expert_invocations += active;
+        self.total_routed_tokens += routing.num_tokens * routing.top_k;
+        self.per_layer_active_counts.push(active);
+    }
+
+    pub fn mean_active_experts_per_layer(&self) -> f64 {
+        if self.per_layer_active_counts.is_empty() {
+            0.0
+        } else {
+            let sum: usize = self.per_layer_active_counts.iter().sum();
+            sum as f64 / (self.per_layer_active_counts.len() as f64)
+        }
+    }
+}
+
+/// Dense weights for one decoder layer (stays permanently pinned in `decoder_dense`).
+#[derive(Debug, Clone)]
+pub struct HunyuanDecoderLayerDense {
+    pub layer_idx: usize,
+    pub input_layernorm: RMSNorm,
+    pub post_attention_layernorm: RMSNorm,
+    pub qkv_proj: Linear,
+    pub o_proj: Linear,
+    pub query_layernorm: RMSNorm,
+    pub key_layernorm: RMSNorm,
+    pub gate_wg: WeightTensor,
+    pub shared_mlp: HunyuanExpert,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub num_kv_groups: usize,
+    pub head_dim: usize,
+    pub moe_topk: usize,
+    pub use_qk_norm: bool,
+}
+
+impl HunyuanDecoderLayerDense {
+    pub fn load(wl: &WeightLoader, cfg: &HunyuanImage3Config, layer_idx: usize) -> Result<Self> {
+        let d = cfg.hidden_size;
+        let eps = cfg.rms_norm_eps;
+        let attn = wl.pp("self_attn");
+        let mlp = wl.pp("mlp");
+        Ok(Self {
+            layer_idx,
+            input_layernorm: wl.rms_norm("input_layernorm", d, eps)?,
+            post_attention_layernorm: wl.rms_norm("post_attention_layernorm", d, eps)?,
+            qkv_proj: attn.linear("qkv_proj", d, cfg.qkv_out_dim())?,
+            o_proj: attn.linear("o_proj", cfg.num_attention_heads * cfg.attention_head_dim, d)?,
+            query_layernorm: attn.rms_norm("query_layernorm", cfg.attention_head_dim, eps)?,
+            key_layernorm: attn.rms_norm("key_layernorm", cfg.attention_head_dim, eps)?,
+            gate_wg: mlp
+                .pp("gate")
+                .pp("wg")
+                .tensor("weight", [cfg.num_experts, d])?,
+            shared_mlp: HunyuanExpert::load(
+                &mlp.pp("shared_mlp"),
+                d,
+                cfg.shared_intermediate_size(),
+            )?,
+            num_heads: cfg.num_attention_heads,
+            num_kv_heads: cfg.num_key_value_heads,
+            num_kv_groups: cfg.num_key_value_groups(),
+            head_dim: cfg.attention_head_dim,
+            moe_topk: cfg.moe_topk,
+            use_qk_norm: cfg.use_qk_norm,
+        })
+    }
+
+    /// Split KV-group interleaved `qkv` (`[B, S, num_kv_heads * (num_kv_groups + 2) * head_dim]`)
+    /// into `(q [B, S, H, D], k [B, S, H_kv, D], v [B, S, H_kv, D])`, apply 2D RoPE strictly
+    /// BEFORE Q/K RMSNorm!
+    pub fn project_qkv_rope_norm(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        rope: &RopeTable,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let (b, s, _) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+        let qkv = self.qkv_proj.forward(ctx, x)?;
+        let qkv_5d = qkv.view([
+            b,
+            s,
+            self.num_kv_heads,
+            self.num_kv_groups + 2,
+            self.head_dim,
+        ])?;
+        let parts = qkv_5d.split(&[self.num_kv_groups, 1, 1], 3)?;
+        let mut q = parts[0]
+            .contiguous(ctx)?
+            .view([b, s, self.num_heads, self.head_dim])?;
+        let mut k = parts[1]
+            .contiguous(ctx)?
+            .view([b, s, self.num_kv_heads, self.head_dim])?;
+        let v = parts[2]
+            .contiguous(ctx)?
+            .view([b, s, self.num_kv_heads, self.head_dim])?;
+
+        // CRITICAL: 2D RoPE runs strictly BEFORE Q/K RMSNorm (do NOT fuse!).
+        rope.apply_qk_in_place(ctx, &mut q, &mut k, None, None)?;
+
+        if self.use_qk_norm {
+            q = self.query_layernorm.forward(ctx, &q)?;
+            k = self.key_layernorm.forward(ctx, &k)?;
+        }
+
+        Ok((q, k, v))
+    }
+
+    /// Run attention for either:
+    /// - Full/prefill pass (`write_offset == 0`, `segments` partitioning `0..S_q`)
+    /// - Incremental decode (`write_offset > 0`, `segments` partitioning `0..S_q` relative to
+    ///   `write_offset`, attending over cached `0..write_offset + seg.end`).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_attention(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        rope: &RopeTable,
+        kv_cache: Option<(&mut Tensor, &mut Tensor, usize)>,
+        segments: &[AttnSegment],
+    ) -> Result<Tensor> {
+        let (b, s_q, _) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+        let (q, k, v) = self.project_qkv_rope_norm(ctx, x, rope)?;
+        let attn = Attention::gqa(self.num_heads, self.num_kv_heads, self.head_dim)?;
+
+        let attn_out = match kv_cache {
+            Some((k_cache, v_cache, write_offset)) => {
+                // Write current K/V into persistent cache at `[.., write_offset .. write_offset + s_q]`.
+                let mut k_slot = k_cache.narrow(1, write_offset, s_q)?;
+                let mut v_slot = v_cache.narrow(1, write_offset, s_q)?;
+                // Note: narrow on dim 1 of [B, max_len, H_kv, D] is non-contiguous when B > 1;
+                // copy per batch item cleanly (B is 1 for Distil/think, 2 for Base Instruct CFG).
+                if b == 1 {
+                    copy_into(ctx, &k, &mut k_slot)?;
+                    copy_into(ctx, &v, &mut v_slot)?;
+                } else {
+                    for bi in 0..b {
+                        let k_b = k.narrow(0, bi, 1)?;
+                        let v_b = v.narrow(0, bi, 1)?;
+                        let mut ks_b = k_cache.narrow(0, bi, 1)?.narrow(1, write_offset, s_q)?;
+                        let mut vs_b = v_cache.narrow(0, bi, 1)?.narrow(1, write_offset, s_q)?;
+                        copy_into(ctx, &k_b, &mut ks_b)?;
+                        copy_into(ctx, &v_b, &mut vs_b)?;
+                    }
+                }
+
+                // Single-token decode fast path: 1 query attends to `0..write_offset + 1`.
+                if s_q == 1 {
+                    let k_full = k_cache.narrow(1, 0, write_offset + 1)?.contiguous(ctx)?;
+                    let v_full = v_cache.narrow(1, 0, write_offset + 1)?.contiguous(ctx)?;
+                    attn.forward(
+                        ctx,
+                        &q,
+                        &k_full,
+                        &v_full,
+                        AttnSpec::new()
+                            .with_layer(self.layer_idx)
+                            .with_causal(false)
+                            .with_ulysses(UlyssesMode::Disabled),
+                    )?
+                } else {
+                    let total_k = write_offset + s_q;
+                    let k_full = k_cache.narrow(1, 0, total_k)?.contiguous(ctx)?;
+                    let v_full = v_cache.narrow(1, 0, total_k)?.contiguous(ctx)?;
+                    run_segmented_attention(
+                        ctx,
+                        &attn,
+                        self.layer_idx,
+                        &q,
+                        &k_full,
+                        &v_full,
+                        write_offset,
+                        segments,
+                    )?
+                }
+            }
+            None => run_segmented_attention(
+                ctx,
+                &attn,
+                self.layer_idx,
+                &q,
+                &k,
+                &v,
+                0,
+                segments,
+            )?,
+        };
+
+        let flat = attn_out.view([b, s_q, self.num_heads * self.head_dim])?;
+        self.o_proj.forward(ctx, &flat)
+    }
+
+    /// Execute `shared_mlp` + sparse top-k routed `ExpertBank` MoE for this layer.
+    fn forward_moe(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        experts: &ExpertBank<HunyuanExpert>,
+        stats: Option<&mut RoutingStats>,
+    ) -> Result<Tensor> {
+        let (b, s, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+        let shared_out = self.shared_mlp.forward(ctx, x)?;
+
+        let num_tokens = b * s;
+        let x_flat = contiguous(ctx, x)?.view([num_tokens, d])?;
+        let routing = moe_route_topk(ctx, &x_flat, &self.gate_wg, self.moe_topk)?;
+        if let Some(st) = stats {
+            st.record(self.layer_idx, &routing);
+        }
+
+        let active = routing.active_experts();
+        if active.is_empty() {
+            return Ok(shared_out);
+        }
+
+        // Prefetch initial lookahead window of active experts into free VRAM.
+        let initial_prefetch = active.len().min(EXPERT_PREFETCH_LOOKAHEAD);
+        let _ = experts.prefetch(ctx, self.layer_idx, &active[..initial_prefetch]);
+
+        let selected = moe_gather_rows(ctx, &x_flat, &routing.sorted_token_indices)?;
+        let mut expert_outs = Vec::with_capacity(active.len());
+
+        for (pos_in_active, &exp_id) in active.iter().enumerate() {
+            if let Some(&ahead_id) = active.get(pos_in_active + EXPERT_PREFETCH_LOOKAHEAD) {
+                let _ = experts.prefetch(ctx, self.layer_idx, &[ahead_id]);
+            }
+            let start = routing.offsets[exp_id];
+            let count = routing.counts[exp_id];
+            let x_exp = selected.narrow(0, start, count)?;
+            let y_exp = experts.with_expert(ctx, self.layer_idx, exp_id, |exp| {
+                exp.forward(ctx, &x_exp)
+            })?;
+            expert_outs.push(y_exp);
+        }
+
+        let all_exp_out = if expert_outs.len() == 1 {
+            expert_outs.into_iter().next().unwrap()
+        } else {
+            let refs: Vec<&Tensor> = expert_outs.iter().collect();
+            cat(ctx, &refs, 0)?
+        };
+
+        let mut combined = moe_combine_scatter_add(ctx, &all_exp_out, &routing)?.view([b, s, d])?;
+        add_in_place(ctx, &mut combined, &shared_out)?;
+        Ok(combined)
+    }
+}
+
+/// Execute hybrid causal/bidirectional attention over `segments` (relative to `q_offset` into
+/// `k_full`/`v_full`) with zero 4D mask kernel!
+#[allow(clippy::too_many_arguments)]
+pub fn run_segmented_attention(
+    ctx: &StepCtx,
+    attn: &Attention,
+    layer_idx: usize,
+    q: &Tensor,
+    k_full: &Tensor,
+    v_full: &Tensor,
+    q_offset: usize,
+    segments: &[AttnSegment],
+) -> Result<Tensor> {
+    let (b, s_q, num_heads, head_dim) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
+    let default_seg = [AttnSegment {
+        start: 0,
+        end: s_q,
+        bidirectional: false,
+    }];
+    let segs = if segments.is_empty() {
+        &default_seg[..]
+    } else {
+        segments
+    };
+
+    let mut seg_outs = Vec::with_capacity(segs.len());
+    for &seg in segs {
+        let seg_len = seg.end.saturating_sub(seg.start);
+        if seg_len == 0 {
+            continue;
+        }
+        let out_seg = ctx.scoped_out([b, seg_len, num_heads, head_dim], q.dtype(), |s, out| {
+            let mut q_seg = q.narrow(1, seg.start, seg_len)?;
+            let k_end = q_offset + seg.end;
+            let mut k_seg = k_full.narrow(1, 0, k_end)?;
+            let mut v_seg = v_full.narrow(1, 0, k_end)?;
+            // `narrow(1, ...)` produces a non-contiguous batch stride when `b > 1` (Base Instruct
+            // CFG batch=2); materialize contiguous slices inside this segment scope so every CUDA
+            // SDPA backend (including scalar/fallback paths) reads batch 1 with exact strides.
+            if b > 1 {
+                q_seg = q_seg.contiguous(s)?;
+                k_seg = k_seg.contiguous(s)?;
+                v_seg = v_seg.contiguous(s)?;
+            }
+            let seg_res = attn.forward(
+                s,
+                &q_seg,
+                &k_seg,
+                &v_seg,
+                AttnSpec::new()
+                    .with_layer(layer_idx)
+                    .with_causal(!seg.bidirectional)
+                    .with_ulysses(UlyssesMode::Disabled),
+            )?;
+            copy_into(s, &seg_res, out)
+        })?;
+        seg_outs.push(out_seg);
+    }
+
+    if seg_outs.len() == 1 {
+        Ok(seg_outs.into_iter().next().unwrap())
+    } else {
+        let refs: Vec<&Tensor> = seg_outs.iter().collect();
+        cat(ctx, &refs, 1)
+    }
+}
+
+/// All always-pinned decoder dense weights (`289` keys = 32 layers × 9 + `model.ln_f`).
+#[derive(Debug, Clone)]
+pub struct HunyuanDecoderDense {
+    pub layers: Vec<HunyuanDecoderLayerDense>,
+    pub ln_f: RMSNorm,
+}
+
+/// Complete 32-layer MoE transformer backbone with:
+/// - Pinned `decoder_dense` (289 keys, ~2.38 GiB INT8)
+/// - Streamed `experts: ExpertBank<HunyuanExpert>` (2,048 individual per-expert streaming regions)
+/// - Stage-scoped `wte` (`model.wte.weight`) & `lm_head` (`lm_head.weight`)
+pub struct HunyuanImage3Transformer {
+    pub config: HunyuanImage3Config,
+    pub wte: PinnedModule<WeightTensor>,
+    pub decoder_dense: PinnedModule<HunyuanDecoderDense>,
+    pub experts: ExpertBank<HunyuanExpert>,
+    pub lm_head: PinnedModule<Linear>,
+}
+
+impl HunyuanImage3Transformer {
+    pub fn load(wl: &WeightLoader, cfg: &HunyuanImage3Config) -> Result<Self> {
+        let wte = wl.stage_group("hunyuan_wte", |g| {
+            g.pp("model")
+                .pp("wte")
+                .tensor("weight", [cfg.vocab_size, cfg.hidden_size])
+        })?;
+
+        let decoder_dense = wl.pinned_group("hunyuan_decoder_dense", |g| {
+            let m = g.pp("model");
+            let layers_wl = m.pp("layers");
+            let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+            for i in 0..cfg.num_hidden_layers {
+                layers.push(HunyuanDecoderLayerDense::load(
+                    &layers_wl.pp(i.to_string()),
+                    cfg,
+                    i,
+                )?);
+            }
+            let ln_f = m.rms_norm("ln_f", cfg.hidden_size, cfg.rms_norm_eps)?;
+            Ok(HunyuanDecoderDense { layers, ln_f })
+        })?;
+
+        let experts = wl.expert_bank(
+            cfg.num_hidden_layers,
+            cfg.num_experts,
+            |l, e| format!("hunyuan_l{l}_e{e}"),
+            |l, e, loader| {
+                HunyuanExpert::load(
+                    &loader
+                        .pp("model")
+                        .pp("layers")
+                        .pp(l.to_string())
+                        .pp("mlp")
+                        .pp("experts")
+                        .pp(e.to_string()),
+                    cfg.hidden_size,
+                    cfg.moe_intermediate_size,
+                )
+            },
+        )?;
+
+        let lm_head = wl.stage_group("hunyuan_lm_head", |g| {
+            g.linear("lm_head", cfg.hidden_size, cfg.vocab_size)
+        })?;
+
+        Ok(Self {
+            config: cfg.clone(),
+            wte,
+            decoder_dense,
+            experts,
+            lm_head,
+        })
+    }
+
+    /// Stage-scoped token embedding lookup (`[B, S]` -> `[B, S, hidden_size]` BF16).
+    /// Unpins `wte` immediately after lookup so VRAM is free during denoising!
+    pub fn embed_tokens(&self, ctx: &StepCtx, batch_ids: &[&[u32]]) -> Result<Tensor> {
+        if batch_ids.is_empty() {
+            return Err(Error::Config("embed_tokens requires batch_size >= 1".into()));
+        }
+        let seq_len = batch_ids[0].len();
+        for (bi, row) in batch_ids.iter().enumerate() {
+            if row.len() != seq_len {
+                return Err(Error::Config(format!(
+                    "embed_tokens batch[{bi}] len {} != {seq_len}",
+                    row.len()
+                )));
+            }
+        }
+        self.wte.with_pinned(ctx, |w| {
+            let mut flat_ids = Vec::with_capacity(batch_ids.len() * seq_len);
+            for row in batch_ids {
+                flat_ids.extend_from_slice(row);
+            }
+            let emb = embedding_lookup(ctx, w, &flat_ids)?;
+            emb.view([batch_ids.len(), seq_len, self.config.hidden_size])
+        })
+    }
+
+    /// Forward all 32 MoE decoder layers (WITHOUT `ln_f`, matching `HunyuanImage3Model.forward`
+    /// where `ln_f` is applied only on the text logits path).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_hidden(
+        &self,
+        ctx: &StepCtx,
+        inputs_embeds: &Tensor,
+        rope: &RopeTable,
+        mut kv_cache: Option<&mut HunyuanKvCache>,
+        write_offset: usize,
+        segments: &[AttnSegment],
+        mut stats: Option<&mut RoutingStats>,
+    ) -> Result<Tensor> {
+        self.decoder_dense.with_pinned(ctx, |dense| {
+            let mut hidden = ctx.alloc(inputs_embeds.dim_vec(), inputs_embeds.dtype())?;
+            copy_into(ctx, inputs_embeds, &mut hidden)?;
+            let s_q = hidden.dim(1)?;
+            for (layer_idx, layer) in dense.layers.iter().enumerate() {
+                ctx.check_cancelled()?;
+                ctx.scope(|s| {
+                    let xn = layer.input_layernorm.forward(s, &hidden)?;
+                    let kv_layer = kv_cache.as_deref_mut().map(|c| {
+                        let k = &mut c.keys[layer_idx];
+                        let v = &mut c.values[layer_idx];
+                        (k, v, write_offset)
+                    });
+                    let attn_delta = layer.forward_attention(s, &xn, rope, kv_layer, segments)?;
+                    add_in_place(s, &mut hidden, &attn_delta)?;
+                    Ok(())
+                })?;
+
+                ctx.scope(|s| {
+                    let xn2 = layer.post_attention_layernorm.forward(s, &hidden)?;
+                    let moe_delta =
+                        layer.forward_moe(s, &xn2, &self.experts, stats.as_deref_mut())?;
+                    add_in_place(s, &mut hidden, &moe_delta)?;
+                    Ok(())
+                })?;
+            }
+            if let Some(cache) = kv_cache {
+                cache.seq_len = write_offset + s_q;
+            }
+            Ok(hidden)
+        })
+    }
+
+    /// Compute next-token FP32 logits `[B, vocab_size]` from the last hidden state position
+    /// (`ln_f(h[:, -1:]) -> lm_head`), pinning `lm_head` only for this projection.
+    pub fn project_last_logits(&self, ctx: &StepCtx, hidden_states: &Tensor) -> Result<Vec<f32>> {
+        let (b, s, d) = (
+            hidden_states.dim(0)?,
+            hidden_states.dim(1)?,
+            hidden_states.dim(2)?,
+        );
+        let last = hidden_states.narrow(1, s - 1, 1)?.contiguous(ctx)?.view([b, d])?;
+        let normed = self
+            .decoder_dense
+            .with_pinned(ctx, |dense| dense.ln_f.forward(ctx, &last))?;
+        let logits = self
+            .lm_head
+            .with_pinned(ctx, |head| head.forward(ctx, &normed))?;
+        ctx.to_host_f32(&logits)
+    }
+
+    /// Forward helper for `KvCacheOp::Append` reference check (no-op re-export).
+    #[allow(dead_code)]
+    fn _keep_kv_cache_import() {
+        let _ = std::mem::size_of::<KvCacheOp<'static>>();
+    }
+}

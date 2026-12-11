@@ -2401,6 +2401,7 @@ fn xs238_t2_model_family_variants_and_v1_reexports() {
         (ModelFamily::UpscaleDat2, "\"upscale-dat2\""),
         (ModelFamily::HiDreamO1, "\"hidream-o1\""),
         (ModelFamily::Kandinsky6, "\"kandinsky-6\""),
+        (ModelFamily::HunyuanImage3, "\"hunyuan-image-3\""),
     ] {
         let encoded = serde_json::to_string(&variant).unwrap();
         assert_eq!(encoded, expected_json);
@@ -3115,5 +3116,41 @@ fn nhwc_upsample_nearest_conv2d_and_lone_frame_conv3d_match_nchw_reference() {
         &ctx.to_host_f32(&y3_ref).unwrap(),
         1e-5,
         "Conv3d lone-frame causal NDHWC vs NCDHW",
+    );
+}
+
+#[test]
+fn euler_step_in_place_supports_both_f32_and_bf16_precisions() {
+    let eng = Engine::cpu(SmArch::Sm89);
+    let ctx = StepCtx::with_engine(eng, 1024 * 1024).unwrap();
+
+    // Exact FP32 Euler update: x += dt * pred
+    let mut x_f32 = ctx
+        .from_host_f32(&[1.0, -2.5, 0.25, 4.0], [1, 2, 2])
+        .unwrap();
+    let pred_f32 = ctx
+        .from_host_f32(&[0.5, 1.0, -0.75, 2.0], [1, 2, 2])
+        .unwrap();
+    nn::euler_step_in_place(&ctx, &mut x_f32, &pred_f32, -0.2).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&x_f32).unwrap(),
+        &[0.9, -2.7, 0.4, 3.6],
+        1e-6,
+        "euler_step_in_place F32",
+    );
+
+    // BF16 Euler update
+    let mut x_bf16 = ctx
+        .from_host_f32_as_bf16(&[1.0, -2.5, 0.25, 4.0], [1, 2, 2])
+        .unwrap();
+    let pred_bf16 = ctx
+        .from_host_f32_as_bf16(&[0.5, 1.0, -0.75, 2.0], [1, 2, 2])
+        .unwrap();
+    nn::euler_step_in_place(&ctx, &mut x_bf16, &pred_bf16, -0.2).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&x_bf16).unwrap(),
+        &[0.9, -2.7, 0.4, 3.6],
+        2e-2,
+        "euler_step_in_place BF16",
     );
 }

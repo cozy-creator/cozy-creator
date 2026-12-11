@@ -591,6 +591,7 @@ pub(crate) enum WarmRunner {
     UpscaleDat2(Box<crate::upscale_dat2_app::WarmUpscaleDat2Runner>),
     Anima(Box<crate::anima_app::WarmAnimaRunner>),
     HiDreamO1(Box<crate::hidream_o1_app::WarmHiDreamO1Runner>),
+    HunyuanImage3(Box<crate::hunyuan_image_3_app::WarmHunyuanImage3Runner>),
 }
 
 #[cfg(feature = "cuda")]
@@ -619,6 +620,7 @@ impl WarmRunner {
             Self::UpscaleDat2(r) => r.release_gpu_ephemera(),
             Self::Anima(r) => r.release_gpu_ephemera(),
             Self::HiDreamO1(r) => r.release_gpu_ephemera(),
+            Self::HunyuanImage3(r) => r.release_gpu_ephemera(),
         }
     }
 }

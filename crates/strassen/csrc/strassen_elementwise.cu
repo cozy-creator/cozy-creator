@@ -1769,6 +1769,97 @@ __global__ void row_softmax_bf16_kernel(
     }
 }
 
+__global__ void gather_rows_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    const int32_t* __restrict__ indices,
+    __nv_bfloat16* __restrict__ out,
+    int64_t num_out_rows,
+    int cols) {
+    const int64_t total = num_out_rows * static_cast<int64_t>(cols);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t out_row = idx / cols;
+        const int col = static_cast<int>(idx % cols);
+        const int64_t src_row = static_cast<int64_t>(indices[out_row]);
+        out[idx] = src[src_row * static_cast<int64_t>(cols) + col];
+    }
+}
+
+__global__ void gather_rows_bf16x2_kernel(
+    const __nv_bfloat162* __restrict__ src,
+    const int32_t* __restrict__ indices,
+    __nv_bfloat162* __restrict__ out,
+    int64_t num_out_rows,
+    int cols2) {
+    const int64_t total = num_out_rows * static_cast<int64_t>(cols2);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t out_row = idx / cols2;
+        const int col2 = static_cast<int>(idx % cols2);
+        const int64_t src_row = static_cast<int64_t>(indices[out_row]);
+        out[idx] = src[src_row * static_cast<int64_t>(cols2) + col2];
+    }
+}
+
+__global__ void moe_combine_bf16_kernel(
+    const __nv_bfloat16* __restrict__ expert_out,
+    const int32_t* __restrict__ tok_pos,
+    const float* __restrict__ tok_weight,
+    __nv_bfloat16* __restrict__ out,
+    int64_t num_tokens,
+    int top_k,
+    int cols) {
+    const int64_t total = num_tokens * static_cast<int64_t>(cols);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t tok = idx / cols;
+        const int col = static_cast<int>(idx % cols);
+        const int64_t base = tok * static_cast<int64_t>(top_k);
+        float acc = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            const int64_t pos = static_cast<int64_t>(tok_pos[base + k]);
+            const float w = tok_weight[base + k];
+            acc = fmaf(w, bf16_to_f32(expert_out[pos * static_cast<int64_t>(cols) + col]), acc);
+        }
+        out[idx] = f32_to_bf16(acc);
+    }
+}
+
+__global__ void moe_combine_bf16x2_kernel(
+    const __nv_bfloat162* __restrict__ expert_out,
+    const int32_t* __restrict__ tok_pos,
+    const float* __restrict__ tok_weight,
+    __nv_bfloat162* __restrict__ out,
+    int64_t num_tokens,
+    int top_k,
+    int cols2) {
+    const int64_t total = num_tokens * static_cast<int64_t>(cols2);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t tok = idx / cols2;
+        const int col2 = static_cast<int>(idx % cols2);
+        const int64_t base = tok * static_cast<int64_t>(top_k);
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            const int64_t pos = static_cast<int64_t>(tok_pos[base + k]);
+            const float w = tok_weight[base + k];
+            const __nv_bfloat162 v2 = expert_out[pos * static_cast<int64_t>(cols2) + col2];
+            acc0 = fmaf(w, __low2float(v2), acc0);
+            acc1 = fmaf(w, __high2float(v2), acc1);
+        }
+        out[idx] = __floats2bfloat162_rn(acc0, acc1);
+    }
+}
+
 }  // namespace
 }  // namespace strassen
 
@@ -2705,6 +2796,96 @@ STRASSEN_EXPORT int strassen_row_softmax_bf16(
         static_cast<__nv_bfloat16*>(data),
         rows,
         cols);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_gather_rows_bf16(
+    const void* src,
+    const int32_t* indices,
+    void* out,
+    int64_t num_out_rows,
+    int cols,
+    cudaStream_t stream) {
+    if (num_out_rows < 0 || cols < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (num_out_rows == 0 || cols == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (src == nullptr || indices == nullptr || out == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    if ((cols & 1) == 0
+        && (reinterpret_cast<uintptr_t>(src) & 3u) == 0
+        && (reinterpret_cast<uintptr_t>(out) & 3u) == 0) {
+        const int cols2 = cols / 2;
+        const int64_t total2 = num_out_rows * static_cast<int64_t>(cols2);
+        const unsigned int blocks = strassen::grid_1d_ew(total2, kThreads);
+        strassen::gather_rows_bf16x2_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat162*>(src),
+            indices,
+            static_cast<__nv_bfloat162*>(out),
+            num_out_rows,
+            cols2);
+    } else {
+        const int64_t total = num_out_rows * static_cast<int64_t>(cols);
+        const unsigned int blocks = strassen::grid_1d_ew(total, kThreads);
+        strassen::gather_rows_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(src),
+            indices,
+            static_cast<__nv_bfloat16*>(out),
+            num_out_rows,
+            cols);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_moe_combine_bf16(
+    const void* expert_out,
+    const int32_t* tok_pos,
+    const float* tok_weight,
+    void* out,
+    int64_t num_tokens,
+    int top_k,
+    int cols,
+    cudaStream_t stream) {
+    if (num_tokens < 0 || top_k < 0 || cols < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (num_tokens == 0 || cols == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (expert_out == nullptr || tok_pos == nullptr || tok_weight == nullptr || out == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    if ((cols & 1) == 0
+        && (reinterpret_cast<uintptr_t>(expert_out) & 3u) == 0
+        && (reinterpret_cast<uintptr_t>(out) & 3u) == 0) {
+        const int cols2 = cols / 2;
+        const int64_t total2 = num_tokens * static_cast<int64_t>(cols2);
+        const unsigned int blocks = strassen::grid_1d_ew(total2, kThreads);
+        strassen::moe_combine_bf16x2_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat162*>(expert_out),
+            tok_pos,
+            tok_weight,
+            static_cast<__nv_bfloat162*>(out),
+            num_tokens,
+            top_k,
+            cols2);
+    } else {
+        const int64_t total = num_tokens * static_cast<int64_t>(cols);
+        const unsigned int blocks = strassen::grid_1d_ew(total, kThreads);
+        strassen::moe_combine_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(expert_out),
+            tok_pos,
+            tok_weight,
+            static_cast<__nv_bfloat16*>(out),
+            num_tokens,
+            top_k,
+            cols);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 

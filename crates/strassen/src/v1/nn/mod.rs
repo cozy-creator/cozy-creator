@@ -17,6 +17,7 @@
 pub mod attention;
 pub mod conv;
 pub mod linear;
+pub mod moe;
 pub mod norm;
 pub mod ops;
 pub mod rope;
@@ -30,6 +31,10 @@ pub use conv::{
     PadMode1d, SpatialTileConfig,
 };
 pub use linear::{Linear, LinearPrologue};
+pub use moe::{
+    MoeRouting, embedding_lookup, moe_combine_scatter_add, moe_gather_rows, moe_route_topk,
+    scatter_rows_in_place,
+};
 pub use norm::{AdalnTable, GroupNorm, LayerNorm, LayerScale, RMSNorm, RMSNorm2d};
 pub use ops::{
     GateMode, UnaryOp, adaptive_avg_pool2d_1x1, add_in_place, affine_modulate, aim_gate_fuse_f32,

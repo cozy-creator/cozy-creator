@@ -1012,7 +1012,7 @@ mod tests {
         assert!(tools.iter().any(|t| t.id == "qwen3/write"));
 
         // Legacy uninstalled Tier-3 Python packages must NEVER appear in GET /v1/tools.
-        for legacy in ["hunyuan-image-3", "ideogram-4", "qwen-image", "seedvr2"] {
+        for legacy in ["ideogram-4", "qwen-image", "seedvr2"] {
             assert!(
                 !tools.iter().any(|t| t.package == legacy),
                 "uninstalled legacy package {legacy} leaked into GET /v1/tools"

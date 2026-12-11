@@ -877,6 +877,28 @@ pub type FnStrassenRowSoftmaxBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// Single-launch BF16 row gather (`out[i] = src[indices[i]]`, `strassen_elementwise.cu`).
+pub type FnStrassenGatherRowsBf16 = unsafe extern "C" fn(
+    src: *const c_void,
+    indices: *const i32,
+    out: *mut c_void,
+    num_out_rows: i64,
+    cols: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Single-launch MoE weighted combine with exact FP32 accumulation and zero atomics (`strassen_elementwise.cu`).
+pub type FnStrassenMoeCombineBf16 = unsafe extern "C" fn(
+    expert_out: *const c_void,
+    tok_pos: *const i32,
+    tok_weight: *const f32,
+    out: *mut c_void,
+    num_tokens: i64,
+    top_k: c_int,
+    cols: c_int,
+    stream: CuStream,
+) -> CuResult;
+
 /// xs-234 Slice 4 / xs-238: strict-FP32 Audio VAE / Vocoder kernels (`strassen_audio_f32.cu`).
 pub type FnStrassenSnake1dF32 = unsafe extern "C" fn(
     x: *const f32,
@@ -1768,6 +1790,9 @@ pub(crate) struct StrassenElementwiseBundle {
     pub(crate) situ_bf16: Option<FnStrassenSituBf16>,
     pub(crate) sigmoid_mul_bf16: Option<FnStrassenSigmoidMulBf16>,
     pub(crate) row_softmax_bf16: Option<FnStrassenRowSoftmaxBf16>,
+    // Optional MoE gather/combine BF16 kernels (graceful fallback if older sidecar loaded).
+    pub(crate) gather_rows_bf16: Option<FnStrassenGatherRowsBf16>,
+    pub(crate) moe_combine_bf16: Option<FnStrassenMoeCombineBf16>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1853,6 +1878,14 @@ impl StrassenElementwiseBundle {
                     .map(|s| *s),
                 row_softmax_bf16: lib
                     .get::<FnStrassenRowSoftmaxBf16>(b"strassen_row_softmax_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                gather_rows_bf16: lib
+                    .get::<FnStrassenGatherRowsBf16>(b"strassen_gather_rows_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                moe_combine_bf16: lib
+                    .get::<FnStrassenMoeCombineBf16>(b"strassen_moe_combine_bf16\0")
                     .ok()
                     .map(|s| *s),
             })
@@ -2494,6 +2527,14 @@ impl KernelSidecarBundle {
             .is_some_and(|e| e.row_softmax_bf16.is_some())
     }
 
+    /// Whether the loaded sidecar exports `strassen_gather_rows_bf16` and `strassen_moe_combine_bf16`.
+    #[inline]
+    pub fn has_moe_ops(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.gather_rows_bf16.is_some() && e.moe_combine_bf16.is_some())
+    }
+
     /// Borrow the required BF16 elementwise/norm/RoPE/SDPA/Euler function table tied to `&self`.
     pub(crate) fn require_elementwise(&self) -> Result<&StrassenElementwiseBundle> {
         self.elementwise.as_ref().ok_or_else(|| {
@@ -2647,6 +2688,8 @@ mod tests {
         assert_eq!(size_of::<FnStrassenSituBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenSigmoidMulBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenRowSoftmaxBf16>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenGatherRowsBf16>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenMoeCombineBf16>(), size_of::<usize>());
         assert_eq!(
             size_of::<FnStrassenCudnnScratchGeneration>(),
             size_of::<usize>()
@@ -2678,6 +2721,8 @@ mod tests {
             "STRASSEN_EXPORT int strassen_situ_bf16(",
             "STRASSEN_EXPORT int strassen_sigmoid_mul_bf16(",
             "STRASSEN_EXPORT int strassen_row_softmax_bf16(",
+            "STRASSEN_EXPORT int strassen_gather_rows_bf16(",
+            "STRASSEN_EXPORT int strassen_moe_combine_bf16(",
         ] {
             assert!(
                 ew_src.contains(sym),
@@ -2970,6 +3015,7 @@ mod tests {
             assert!(!bundle.has_zero_center_rms_norm());
             assert!(!bundle.has_situ_ops());
             assert!(!bundle.has_row_softmax_bf16());
+            assert!(!bundle.has_moe_ops());
             assert!(!bundle.has_cudnn_scratch_generation());
             assert!(!bundle.has_cudnn_sdpa_causal());
             assert!(!bundle.has_int8_convrot());

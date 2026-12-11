@@ -48,6 +48,9 @@ use crate::flux2_app::{Flux2RequestExtras, default_flux2_guidance};
 use crate::flux2_app::extract_flux2_lora_slots;
 use crate::flux3_klein_app::Flux3KleinRequestExtras;
 use crate::hidream_o1_app::HiDreamO1RequestExtras;
+#[cfg(feature = "cuda")]
+use crate::hunyuan_image_3_app::extract_hunyuan_image_3_lora_slots;
+use crate::hunyuan_image_3_app::HunyuanImage3RequestExtras;
 use crate::kandinsky_6_app::{
     Kandinsky6Request, run_kandinsky6_synthetic_pipeline, write_kandinsky6_spool_outputs,
 };
@@ -430,6 +433,7 @@ struct PreparedCall {
     ideogram46_extras: Ideogram46RequestExtras,
     anima_extras: AnimaRequestExtras,
     hidream_o1_extras: HiDreamO1RequestExtras,
+    hunyuan_image_3_extras: HunyuanImage3RequestExtras,
     relayvsr: Option<RelayVsrRequest>,
     upscale_dat2: Option<UpscaleDat2Request>,
     birefnet: Option<BiRefNetRequest>,
@@ -448,6 +452,7 @@ pub(crate) struct GeneratedImage {
 
 struct ExecutionOutcome {
     images: Vec<GeneratedImage>,
+    rewritten_prompt: Option<String>,
     cancelled: bool,
     peak_vram_bytes: u64,
 }
@@ -2533,6 +2538,7 @@ impl ExecutorSession {
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2606,6 +2612,7 @@ impl ExecutorSession {
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2682,6 +2689,7 @@ impl ExecutorSession {
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2756,6 +2764,7 @@ impl ExecutorSession {
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2830,6 +2839,7 @@ impl ExecutorSession {
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2906,6 +2916,7 @@ impl ExecutorSession {
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -2984,6 +2995,7 @@ impl ExecutorSession {
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
@@ -3046,6 +3058,7 @@ impl ExecutorSession {
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: Some(rvsr_req),
                     upscale_dat2: None,
                     birefnet: None,
@@ -3104,6 +3117,7 @@ impl ExecutorSession {
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: Some(dat2_req),
                     birefnet: None,
@@ -3162,6 +3176,7 @@ impl ExecutorSession {
                     ideogram46_extras: Ideogram46RequestExtras::default(),
                     anima_extras: AnimaRequestExtras::default(),
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
+                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
                     upscale_dat2: None,
                     birefnet: Some(biref_req),
@@ -3277,6 +3292,14 @@ impl ExecutorSession {
             }
         } else {
             HiDreamO1RequestExtras::default()
+        };
+        let hunyuan_image_3_extras = if family == ModelFamily::HunyuanImage3 {
+            match HunyuanImage3RequestExtras::from_payload(&prep.payload.0, &BTreeMap::new()) {
+                Ok(ex) => ex,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            }
+        } else {
+            HunyuanImage3RequestExtras::default()
         };
         let precomputed_hidden_states = match family {
             ModelFamily::Flux2 => flux2_extras.hidden_states_path.clone(),
@@ -3514,6 +3537,20 @@ impl ExecutorSession {
                 Value::from(hidream_o1_extras.guidance_interval),
             );
         }
+        if family == ModelFamily::HunyuanImage3 {
+            features.insert(
+                "output_format".into(),
+                Value::from(hunyuan_image_3_extras.output_format.as_str()),
+            );
+            features.insert(
+                "reference_count".into(),
+                Value::from(hunyuan_image_3_extras.pictures.len()),
+            );
+            features.insert(
+                "prompt_upsampling".into(),
+                Value::from(hunyuan_image_3_extras.prompt_upsampling),
+            );
+        }
         self.prepared.insert(
             prep.request_id.clone(),
             PreparedCall {
@@ -3538,6 +3575,7 @@ impl ExecutorSession {
                 ideogram46_extras,
                 anima_extras,
                 hidream_o1_extras,
+                hunyuan_image_3_extras,
                 relayvsr: None,
                 upscale_dat2: None,
                 birefnet: None,
@@ -5139,7 +5177,7 @@ impl ExecutorSession {
         }
 
         let (
-            params,
+            mut params,
             timesteps,
             prompt_tokens,
             _negative_tokens,
@@ -5154,6 +5192,7 @@ impl ExecutorSession {
             mut ideogram46_extras,
             mut anima_extras,
             mut hidream_o1_extras,
+            mut hunyuan_image_3_extras,
             mut h3_image_req,
             mut ph3_image_req,
             precomputed_hidden_states,
@@ -5174,6 +5213,7 @@ impl ExecutorSession {
                 p.ideogram46_extras,
                 p.anima_extras,
                 p.hidream_o1_extras,
+                p.hunyuan_image_3_extras,
                 p.minimax_h3_image,
                 p.p_h3_image,
                 p.precomputed_hidden_states,
@@ -5216,6 +5256,7 @@ impl ExecutorSession {
                         Ideogram46RequestExtras::default(),
                         AnimaRequestExtras::default(),
                         HiDreamO1RequestExtras::default(),
+                        HunyuanImage3RequestExtras::default(),
                         Some(img_req),
                         None,
                         None,
@@ -5262,6 +5303,7 @@ impl ExecutorSession {
                         Ideogram46RequestExtras::default(),
                         AnimaRequestExtras::default(),
                         HiDreamO1RequestExtras::default(),
+                        HunyuanImage3RequestExtras::default(),
                         None,
                         Some(ph3_req),
                         None,
@@ -5303,6 +5345,7 @@ impl ExecutorSession {
                         Ideogram46RequestExtras::default(),
                         AnimaRequestExtras::default(),
                         HiDreamO1RequestExtras::default(),
+                        HunyuanImage3RequestExtras::default(),
                         None,
                         None,
                         None,
@@ -5321,6 +5364,7 @@ impl ExecutorSession {
         ideogram46_extras.resolve_inputs(&input_paths);
         anima_extras.resolve_inputs(&input_paths);
         hidream_o1_extras.resolve_inputs(&input_paths);
+        hunyuan_image_3_extras.resolve_inputs(&input_paths);
         if let Some(ref mut r) = h3_image_req {
             r.resolve_inputs(&input_paths);
         }
@@ -5387,6 +5431,7 @@ impl ExecutorSession {
                 &ideogram46_extras,
                 &anima_extras,
                 &hidream_o1_extras,
+                &hunyuan_image_3_extras,
                 h3_image_req.as_ref(),
                 ph3_image_req.as_ref(),
                 &llm_client_cfg,
@@ -5416,6 +5461,9 @@ impl ExecutorSession {
         if outcome.cancelled {
             return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
         }
+        if let Some(rewritten) = outcome.rewritten_prompt {
+            params.prompt = rewritten;
+        }
 
         let image_format = match family {
             ModelFamily::QwenImage2 => qwen2_extras.output_format,
@@ -5426,6 +5474,7 @@ impl ExecutorSession {
             ModelFamily::Ideogram46 => ideogram46_extras.output_format,
             ModelFamily::Anima => anima_extras.output_format,
             ModelFamily::HiDreamO1 => hidream_o1_extras.output_format,
+            ModelFamily::HunyuanImage3 => hunyuan_image_3_extras.output_format,
             ModelFamily::MinimaxH3Image => h3_image_req
                 .as_ref()
                 .map_or(ImageFormat::Png, |r| r.output_format),
@@ -6557,6 +6606,7 @@ fn run_cpu_smoke_pipeline<W: Write>(
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(ExecutionOutcome {
                 images: Vec::new(),
+                rewritten_prompt: None,
                 cancelled: true,
                 peak_vram_bytes: 0,
             });
@@ -6567,6 +6617,7 @@ fn run_cpu_smoke_pipeline<W: Write>(
             if cancel_flag.load(Ordering::Acquire) {
                 return Ok(ExecutionOutcome {
                     images: Vec::new(),
+                    rewritten_prompt: None,
                     cancelled: true,
                     peak_vram_bytes: 0,
                 });
@@ -6579,6 +6630,7 @@ fn run_cpu_smoke_pipeline<W: Write>(
             if cancel_flag.load(Ordering::Acquire) {
                 return Ok(ExecutionOutcome {
                     images: Vec::new(),
+                    rewritten_prompt: None,
                     cancelled: true,
                     peak_vram_bytes: 0,
                 });
@@ -6598,6 +6650,7 @@ fn run_cpu_smoke_pipeline<W: Write>(
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(ExecutionOutcome {
                 images: Vec::new(),
+                rewritten_prompt: None,
                 cancelled: true,
                 peak_vram_bytes: 0,
             });
@@ -6611,6 +6664,7 @@ fn run_cpu_smoke_pipeline<W: Write>(
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(ExecutionOutcome {
                 images: Vec::new(),
+                rewritten_prompt: None,
                 cancelled: true,
                 peak_vram_bytes: 0,
             });
@@ -6636,6 +6690,7 @@ fn run_cpu_smoke_pipeline<W: Write>(
 
     Ok(ExecutionOutcome {
         images,
+        rewritten_prompt: None,
         cancelled: false,
         peak_vram_bytes: 0,
     })
@@ -6663,6 +6718,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     _ideogram46_extras: &Ideogram46RequestExtras,
     _anima_extras: &AnimaRequestExtras,
     _hidream_o1_extras: &HiDreamO1RequestExtras,
+    _hunyuan_image_3_extras: &HunyuanImage3RequestExtras,
     _h3_image_req: Option<&MinimaxH3ImageRequest>,
     _ph3_image_req: Option<&PH3ImageRequest>,
     _llm_cfg: &LlmClientConfig,
@@ -6701,6 +6757,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     ideogram46_extras: &Ideogram46RequestExtras,
     anima_extras: &AnimaRequestExtras,
     hidream_o1_extras: &HiDreamO1RequestExtras,
+    hunyuan_image_3_extras: &HunyuanImage3RequestExtras,
     h3_image_req: Option<&MinimaxH3ImageRequest>,
     ph3_image_req: Option<&PH3ImageRequest>,
     llm_cfg: &LlmClientConfig,
@@ -6755,6 +6812,7 @@ fn run_gpu_pipeline<W: Write + Send>(
             .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -6785,6 +6843,7 @@ fn run_gpu_pipeline<W: Write + Send>(
             .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -6824,6 +6883,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -6861,6 +6921,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -6899,6 +6960,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -6927,6 +6989,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -6954,6 +7017,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -6979,6 +7043,48 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
+        ModelFamily::HunyuanImage3 => {
+            // Canvas box `image` binds both `image.models.full` (`!request.turbo`) and
+            // `image.models.model` (`request.turbo`) as on-demand checkpoints; pick the active
+            // bound checkpoint cleanly without opening unbound sibling slots, and extract any
+            // bound PEFT LoRA slots targeting `qkv_proj` / `o_proj`.
+            let (active_dit, _active_vae) =
+                select_active_dit_and_vae(loaded, invoke, params.turbo);
+            let lora_slots = extract_hunyuan_image_3_lora_slots(
+                &active_dit,
+                loaded
+                    .slots
+                    .iter()
+                    .filter(|(k, _)| {
+                        !is_slot_unbound(invoke, k)
+                            && !matches!(slot_leaf_name(k), "full" | "model")
+                    })
+                    .map(|(k, v)| (k.as_str(), &v.checkpoint)),
+            );
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
+                crate::hunyuan_image_3_app::run_hunyuan_image_3_real_gpu_pipeline(
+                    &invoke.request_id,
+                    active_dit,
+                    &lora_slots,
+                    &loaded.warm_runner,
+                    device_ordinal,
+                    vram_budget_bytes,
+                    vram_cap_bytes,
+                    &sidecar_path,
+                    params,
+                    hunyuan_image_3_extras,
+                    cancel_flag,
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                rewritten_prompt,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -7036,6 +7142,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -7076,6 +7183,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -7123,6 +7231,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -7146,6 +7255,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
+                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -7637,6 +7747,7 @@ fn parse_generation_params(
         ModelFamily::Ideogram46 => ideogram_4_6::IDEOGRAM46_PIXEL_STRIDE,
         ModelFamily::Anima => anima::ANIMA_PATCH_PX,
         ModelFamily::HiDreamO1 => hidream_o1::HIDREAM_O1_PATCH as u32,
+        ModelFamily::HunyuanImage3 => 16,
         _ => flux_2::FLUX2_PATCH_PX,
     };
     let max_side = match family {
@@ -7663,6 +7774,7 @@ fn parse_generation_params(
                 | ModelFamily::Flux3Klein
                 | ModelFamily::QwenImage2
                 | ModelFamily::Flux2
+                | ModelFamily::HunyuanImage3
         );
     let turbo = entrypoint.contains("turbo")
         || obj
@@ -7680,6 +7792,7 @@ fn parse_generation_params(
             ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
             ModelFamily::Anima => AnimaRequestExtras::default_steps(),
             ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_steps(true),
+            ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_steps(true),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ if variant.contains("klein") => 4,
             _ => 8,
@@ -7695,6 +7808,7 @@ fn parse_generation_params(
             ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_steps(),
             ModelFamily::Anima => AnimaRequestExtras::default_steps(),
             ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_steps(false),
+            ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_steps(false),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ => 28,
         }
@@ -7725,6 +7839,7 @@ fn parse_generation_params(
         ModelFamily::Ideogram46 => Ideogram46RequestExtras::default_guidance(),
         ModelFamily::Anima => AnimaRequestExtras::default_guidance(),
         ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_guidance(turbo),
+        ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_guidance(),
         ModelFamily::QwenImage2 if turbo => 1.0,
         ModelFamily::PH3Image => 1.0,
         _ => 4.0,
@@ -12248,6 +12363,7 @@ mod tests {
             ModelFamily::UpscaleDat2,
             ModelFamily::Anima,
             ModelFamily::HiDreamO1,
+            ModelFamily::HunyuanImage3,
         ];
         for family in families {
             let expected_slug = match family {
@@ -12269,6 +12385,7 @@ mod tests {
                 ModelFamily::UpscaleDat2 => "upscale-dat2",
                 ModelFamily::Anima => "anima",
                 ModelFamily::HiDreamO1 => "hidream-o1",
+                ModelFamily::HunyuanImage3 => "hunyuan-image-3",
             };
             let matches: Vec<_> = api::builtins::all()
                 .iter()
@@ -12346,6 +12463,7 @@ mod tests {
             (ModelFamily::Anima, "generate", "anima-base-28l-2048d"),
             (ModelFamily::HiDreamO1, "generate", "hidream-o1"),
             (ModelFamily::HiDreamO1, "generate_turbo", "hidream-o1-dev"),
+            (ModelFamily::HunyuanImage3, "generate_turbo", "hunyuan-image-3-instruct-distil"),
         ] {
             let params = parse_generation_params(&calcifer_payload, ep, family, variant)
                 .unwrap_or_else(|e| panic!("family {family:?} rejected Calcifer structured prompt: {e}"));
