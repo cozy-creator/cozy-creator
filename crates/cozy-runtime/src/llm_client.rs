@@ -4991,7 +4991,27 @@ impl SharedDaemonSpawnLock {
                 return !Path::new(&format!("/proc/{pid}")).exists();
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            if let Ok(text) = fs::read_to_string(lock_path)
+                && let Ok(pid) = text.trim().parse::<i32>()
+                && pid > 0
+            {
+                // Safe POSIX liveness probe (zero unsafe): `LC_ALL=C kill -0 <pid>` reports
+                // "No such process" (`ESRCH`) iff the PID does not exist; fail closed on
+                // `EPERM` or any unexpected error so active locks are never stolen.
+                if let Ok(out) = ProcessCommand::new("kill")
+                    .env("LC_ALL", "C")
+                    .args(["-0", &pid.to_string()])
+                    .output()
+                    && !out.status.success()
+                {
+                    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                    return stderr.contains("no such process");
+                }
+            }
+        }
+        #[cfg(not(unix))]
         {
             let _ = lock_path;
         }
