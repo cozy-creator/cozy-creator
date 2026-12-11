@@ -27,6 +27,7 @@ members = [
     "crates/models/qwen-image-2",
     "crates/models/relayvsr",
     "crates/models/sdxl",
+    "crates/models/steppe-h3-video",
     "crates/models/upscale-dat2",
     "crates/needs",
     "crates/platform",

@@ -44,6 +44,7 @@ cuda = [
     "qwen-image-2/cuda",
     "relayvsr/cuda",
     "sdxl/cuda",
+    "steppe-h3-video/cuda",
     "upscale-dat2/cuda",
 ]
 
@@ -70,6 +71,7 @@ moss-image = { path = "../models/moss-image" }
 qwen-image-2 = { path = "../models/qwen-image-2" }
 relayvsr = { path = "../models/relayvsr" }
 sdxl = { path = "../models/sdxl" }
+steppe-h3-video = { path = "../models/steppe-h3-video" }
 upscale-dat2 = { path = "../models/upscale-dat2" }
 serde.workspace = true
 serde_json.workspace = true

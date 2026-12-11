@@ -1,0 +1,30 @@
+[package]
+name = "steppe-h3-video"
+description = "TensorForger/Steppe-H3-Video 259.9M shifted-window DiT latent 2x spatial + 2x temporal upscaler for MiniMax-H3 on strassen v1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "steppe_h3_video"
+path = "src/lib.rs"
+
+[features]
+default = []
+cuda = ["strassen/cuda"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../../strassen" }
+tensorfs = { workspace = true }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tensorfs = { workspace = true, features = ["net"] }
+
+[lints]
+workspace = true

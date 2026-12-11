@@ -73,6 +73,14 @@ use minimax_h3::{
     video_latent_num_frames,
 };
 use serde_json::{Value, json};
+use steppe_h3_video::{
+    SpatialTilingConfig as SteppeSpatialTilingConfig, SteppeH3VideoPipeline, SteppeMode,
+    SteppeUpscaleMode, SteppeUpscaleOptions, TemporalTilingConfig as SteppeTemporalTilingConfig,
+};
+#[cfg(feature = "cuda")]
+use steppe_h3_video::{
+    SteppeH3VideoConfig, SteppeH3VideoTransformer, looks_like_steppe_h3_video_component,
+};
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -204,6 +212,9 @@ pub struct MinimaxH3Request {
     pub successor_carry_frames: u32,
     pub successor_carry_audio: bool,
     pub precomputed_hidden_states: Option<PathBuf>,
+    /// Optional Steppe-H3-Video latent 2× spatial / 2× temporal upscaling applied directly to
+    /// normalized `[1, 24, T, H, W]` video latents right before `H3ViTDecoder`.
+    pub steppe_upscale: Option<SteppeUpscaleOptions>,
 }
 
 impl MinimaxH3Request {
@@ -492,6 +503,14 @@ impl MinimaxH3Request {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
+        let steppe_upscale = obj
+            .get("steppe_upscale")
+            .or_else(|| obj.get("steppe"))
+            .filter(|v| !v.is_null())
+            .map(|v| parse_steppe_upscale_options(v, num_frames, seed))
+            .transpose()?
+            .flatten();
+
         Ok(Self {
             prompt,
             effective_prompt,
@@ -516,6 +535,7 @@ impl MinimaxH3Request {
             successor_carry_frames,
             successor_carry_audio,
             precomputed_hidden_states,
+            steppe_upscale,
         })
     }
 
@@ -568,6 +588,20 @@ impl MinimaxH3Request {
         }
         if let Some(ref ar) = self.aspect_ratio {
             f.insert("aspect_ratio".into(), json!(ar));
+        }
+        if let Some(ref steppe) = self.steppe_upscale {
+            f.insert(
+                "steppe_upscale".into(),
+                json!({
+                    "mode": steppe.upscale_mode.as_str(),
+                    "sampling_mode": match steppe.sampling_mode {
+                        SteppeMode::Fast4Step => "fast4step",
+                        SteppeMode::Base => "base",
+                    },
+                    "spatial": steppe.upscale_mode.is_spatial(),
+                    "temporal": steppe.upscale_mode.is_temporal(),
+                }),
+            );
         }
         f
     }
@@ -1349,6 +1383,47 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         pdd8_overlay_bytes,
         None,
         allow_synthetic_fallbacks,
+        None,
+        work_dir,
+        cancel_flag,
+        writer,
+    )
+}
+
+/// Execute MiniMax-H3 with an optional [`SteppeH3VideoPipeline`] hook applied directly to the
+/// normalized `[1, 24, T, H, W]` video latents right before `H3ViTDecoder`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_minimax_h3_with_components_and_steppe<W: Write + Send>(
+    request_id: &str,
+    req: &MinimaxH3Request,
+    pipeline: &mut MinimaxH3Pipeline,
+    video_encoder: Option<&H3VaeEncoder>,
+    video_decoder: Option<&mut H3ViTDecoder>,
+    audio_vae: Option<&H3AudioVae>,
+    audio_ctx: &StepCtx,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&SharedLlmClientCache>,
+    pdd8_overlay_bytes: Option<&[u8]>,
+    allow_synthetic_fallbacks: bool,
+    steppe_upscaler: Option<&SteppeH3VideoPipeline>,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<MinimaxH3Output> {
+    execute_minimax_h3_with_components_inner(
+        request_id,
+        req,
+        pipeline,
+        video_encoder,
+        video_decoder,
+        audio_vae,
+        audio_ctx,
+        llm_cfg,
+        llm_cache,
+        pdd8_overlay_bytes,
+        None,
+        allow_synthetic_fallbacks,
+        steppe_upscaler,
         work_dir,
         cancel_flag,
         writer,
@@ -1369,6 +1444,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     pdd8_overlay_bytes: Option<&[u8]>,
     prebuilt_adapters: Option<BuiltH3Adapters>,
     allow_synthetic_fallbacks: bool,
+    steppe_upscaler: Option<&SteppeH3VideoPipeline>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -1883,6 +1959,66 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         ));
     };
 
+    // 7b. Optional Steppe-H3-Video latent 2× spatial / 2× temporal upscaling directly on the
+    //     normalized `[1, 24, f_lat, h_lat, w_lat]` H3 video latents right before `H3ViTDecoder`
+    //     (audio track preserved untouched; output FPS doubles to 48 fps when temporal 2× is active).
+    let (
+        decode_latents_f32,
+        decode_f_lat,
+        decode_h_lat,
+        decode_w_lat,
+        out_width,
+        out_height,
+        out_num_frames,
+        out_fps,
+    ) = if let Some(ref steppe_opts) = req.steppe_upscale {
+        let Some(steppe) = steppe_upscaler else {
+            return Err(Error::Config(
+                "Steppe-H3-Video latent upscaling was requested, but no `steppe-h3-video` upscaler pipeline/checkpoint is loaded".into(),
+            ));
+        };
+        let up = steppe
+            .upscale(
+                &video_ncthw_f32,
+                [1, v_channels, f_lat, h_lat, w_lat],
+                steppe_opts,
+            )
+            .map_err(|e| Error::Config(format!("Steppe-H3-Video latent upscale failed: {e}")))?;
+        // Release Steppe's transient buffers / captured CUDA graphs before allocating `dec_ctx`
+        // so 1536p / 48 fps `H3ViTDecoder` decode gets maximum VRAM headroom.
+        engine.release_ephemeral_buffers();
+        let up_w = (up.w_out as u32) * H3_VAE_SPATIAL_COMPRESSION;
+        let up_h = (up.h_out as u32) * H3_VAE_SPATIAL_COMPRESSION;
+        let up_frames = up.pixel_frames_out as u32;
+        let up_fps = if steppe_opts.upscale_mode.is_temporal() {
+            H3_FPS * 2
+        } else {
+            H3_FPS
+        };
+        (
+            Some(up.latents_f32),
+            up.t_out,
+            up.h_out,
+            up.w_out,
+            up_w,
+            up_h,
+            up_frames,
+            up_fps,
+        )
+    } else {
+        (
+            None,
+            f_lat,
+            h_lat,
+            w_lat,
+            req.width,
+            req.height,
+            req.num_frames,
+            H3_FPS,
+        )
+    };
+    let decode_video_ref: &[f32] = decode_latents_f32.as_deref().unwrap_or(&video_ncthw_f32);
+
     // 8. Stream decoded video frames into BT.709 H.264+AAC MP4 via `Mp4StreamWriter`
     //    (and splice via `splice_retake_mp4` if `retake` has a source video).
     fs::create_dir_all(work_dir)?;
@@ -1893,9 +2029,10 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         ));
     }
 
-    let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, req.width, req.height)
+    let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, out_width, out_height)
         .with_metadata_tag("title", "cozy-runtime minimax-h3")
         .with_preset("ultrafast");
+    mp4_cfg.fps = out_fps;
     if req.retake.is_some() {
         mp4_cfg = mp4_cfg.with_keyframe_interval(1);
     }
@@ -1905,9 +2042,15 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     if let Some(ref mut vdec) = video_decoder {
         let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?;
         let z_tensor = if engine.is_cuda() {
-            dec_ctx.from_host_f32_as_bf16(&video_ncthw_f32, [1, v_channels, f_lat, h_lat, w_lat])?
+            dec_ctx.from_host_f32_as_bf16(
+                decode_video_ref,
+                [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat],
+            )?
         } else {
-            dec_ctx.from_host_f32(&video_ncthw_f32, [1, v_channels, f_lat, h_lat, w_lat])?
+            dec_ctx.from_host_f32(
+                decode_video_ref,
+                [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat],
+            )?
         };
         vdec.decode_video_streaming_rgb8(&mut dec_ctx, &z_tensor, true, |chunk| {
             Ok(mp4_writer.push_rgb8_chunk(&chunk.data, chunk.num_frames)?)
@@ -1917,13 +2060,13 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         // Synthetic CPU fallback frame synthesis directly from denoised latents (used in
         // tiny-model CPU E2E tests where full 703-tensor Video VAE weights are not loaded).
         let rgb_frames = synthesize_rgb8_frames_from_latents(
-            &video_ncthw_f32,
-            req.num_frames as usize,
-            req.width,
-            req.height,
+            decode_video_ref,
+            out_num_frames as usize,
+            out_width,
+            out_height,
         );
         mp4_writer
-            .push_rgb8_chunk(&rgb_frames, req.num_frames as usize)
+            .push_rgb8_chunk(&rgb_frames, out_num_frames as usize)
             .map_err(|e| Error::Config(format!("Mp4StreamWriter::push_rgb8_chunk failed: {e}")))?;
     } else {
         return Err(Error::Config(
@@ -2055,11 +2198,11 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
 
     Ok(MinimaxH3Output {
         mp4_bytes,
-        width: req.width,
-        height: req.height,
-        num_frames: req.num_frames,
-        fps: H3_FPS,
-        duration_s: f64::from(req.num_frames) / f64::from(H3_FPS),
+        width: out_width,
+        height: out_height,
+        num_frames: out_num_frames,
+        fps: out_fps,
+        duration_s: f64::from(out_num_frames) / f64::from(out_fps),
         av_context_safetensors,
         av_context_provenance,
         effective_prompt: req.effective_prompt.clone(),
@@ -2574,6 +2717,47 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         warm.video_encoder = Some(video_encoder);
     }
 
+    // Lazily load `SteppeH3VideoPipeline` ONLY when Steppe upscaling is requested on this call.
+    let steppe_pipeline = if req.steppe_upscale.is_some() {
+        let steppe_ck = checkpoints.latent_upscaler.as_ref().ok_or_else(|| {
+            Error::Config(
+                "Steppe-H3-Video upscaling requested, but no `latent_upscaler` checkpoint containing `steppe-h3-video` weights is loaded".into(),
+            )
+        })?;
+        let steppe_comp_name = ["upscaler", "transformer", "latent_upscaler"]
+            .into_iter()
+            .find(|name| {
+                steppe_ck
+                    .header()
+                    .component(name)
+                    .is_some_and(looks_like_steppe_h3_video_component)
+            })
+            .ok_or_else(|| {
+                Error::Config(
+                    "loaded `latent_upscaler` checkpoint does not contain a `steppe-h3-video` component".into(),
+                )
+            })?;
+        let steppe_comp = steppe_ck
+            .component(steppe_comp_name)
+            .map_err(|e| Error::Weights(e.to_string()))?;
+        let steppe_cfg = SteppeH3VideoConfig::from_component(steppe_comp)
+            .map_err(|e| Error::Config(format!("SteppeH3VideoConfig::from_component failed: {e}")))?;
+        let steppe_loader = WeightLoader::from_checkpoint_live(
+            Arc::clone(&warm.engine),
+            Arc::clone(steppe_ck),
+            steppe_comp_name,
+            QuantPolicy::force_bf16(),
+        )?;
+        let steppe_model = SteppeH3VideoTransformer::load(steppe_cfg, &steppe_loader)
+            .map_err(|e| Error::Config(format!("SteppeH3VideoTransformer::load failed: {e}")))?;
+        Some(SteppeH3VideoPipeline::new(
+            Arc::clone(&warm.engine),
+            steppe_model,
+        ))
+    } else {
+        None
+    };
+
     let res = execute_minimax_h3_with_components_inner(
         request_id,
         req,
@@ -2587,6 +2771,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         checkpoints.pdd8_overlay_bytes.as_deref(),
         Some(warm.adapters.to_built()),
         false,
+        steppe_pipeline.as_ref(),
         work_dir,
         cancel_flag,
         writer,
@@ -2616,6 +2801,124 @@ enum MediaKindHint {
     Video,
     Audio,
     Binary,
+}
+
+fn parse_steppe_upscale_options(
+    val: &Value,
+    num_frames: u32,
+    default_seed: u64,
+) -> std::result::Result<Option<SteppeUpscaleOptions>, String> {
+    let f_lat = video_latent_num_frames(num_frames).map_err(|e| e.to_string())? as usize;
+    match val {
+        Value::Bool(false) => Ok(None),
+        Value::Bool(true) => {
+            let mode = if f_lat >= 7 {
+                SteppeUpscaleMode::Spatiotemporal
+            } else {
+                SteppeUpscaleMode::Spatial
+            };
+            let mut opts = SteppeUpscaleOptions::fast_4step(mode);
+            opts.seed = default_seed;
+            opts.spatial_tiling = SteppeSpatialTilingConfig::consumer_gpu_default();
+            opts.temporal_tiling = SteppeTemporalTilingConfig::consumer_gpu_default();
+            Ok(Some(opts))
+        }
+        Value::String(s) => {
+            let mode = SteppeUpscaleMode::parse(s).map_err(|e| e.to_string())?;
+            steppe_h3_video::validate_source_frames(f_lat, mode.is_temporal())
+                .map_err(|e| e.to_string())?;
+            let mut opts = SteppeUpscaleOptions::fast_4step(mode);
+            opts.seed = default_seed;
+            opts.spatial_tiling = SteppeSpatialTilingConfig::consumer_gpu_default();
+            opts.temporal_tiling = SteppeTemporalTilingConfig::consumer_gpu_default();
+            Ok(Some(opts))
+        }
+        Value::Object(map) => {
+            if map.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return Ok(None);
+            }
+            let upscale_mode = if let Some(m) = map.get("mode").and_then(Value::as_str) {
+                SteppeUpscaleMode::parse(m).map_err(|e| e.to_string())?
+            } else {
+                let spatial = map.get("spatial").and_then(Value::as_bool).unwrap_or(true);
+                let temporal = map
+                    .get("temporal")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(f_lat >= 7);
+                SteppeUpscaleMode::from_flags(spatial, temporal).map_err(|e| e.to_string())?
+            };
+            steppe_h3_video::validate_source_frames(f_lat, upscale_mode.is_temporal())
+                .map_err(|e| e.to_string())?;
+            let sampling_mode = match map
+                .get("sampling_mode")
+                .or_else(|| map.get("preset"))
+                .and_then(Value::as_str)
+            {
+                Some(s) => SteppeMode::parse(s).map_err(|e| e.to_string())?,
+                None => SteppeMode::Fast4Step,
+            };
+            let mut opts = match sampling_mode {
+                SteppeMode::Fast4Step => SteppeUpscaleOptions::fast_4step(upscale_mode),
+                SteppeMode::Base => SteppeUpscaleOptions::base_30step(upscale_mode),
+            };
+            opts.seed = map
+                .get("seed")
+                .and_then(Value::as_u64)
+                .unwrap_or(default_seed);
+            if let Some(steps) = map
+                .get("steps")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                opts.steps = Some(steps);
+            }
+            if let Some(shift) = map.get("shift").and_then(Value::as_f64) {
+                opts.shift = Some(shift);
+            }
+            if let Some(hff) = map.get("hff").and_then(Value::as_f64) {
+                opts.hff = if hff < 0.0 { None } else { Some(hff as f32) };
+            }
+            if let Some(guidance) = map.get("guidance").and_then(Value::as_f64) {
+                opts.guidance = guidance as f32;
+            }
+            if let Some(ns) = map.get("noise_scale").and_then(Value::as_f64) {
+                opts.noise_scale = ns as f32;
+            }
+            let tile_rows = map
+                .get("tile_rows")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(SteppeSpatialTilingConfig::consumer_gpu_default().tile_rows);
+            let tile_cols = map
+                .get("tile_cols")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(SteppeSpatialTilingConfig::consumer_gpu_default().tile_cols);
+            opts.spatial_tiling = SteppeSpatialTilingConfig::new(tile_rows, tile_cols);
+
+            let tw = map
+                .get("temporal_window")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(SteppeTemporalTilingConfig::consumer_gpu_default().window_frames);
+            let tc = map
+                .get("temporal_context")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(SteppeTemporalTilingConfig::consumer_gpu_default().context_frames);
+            let tb = map
+                .get("temporal_blend")
+                .and_then(Value::as_bool)
+                .unwrap_or(SteppeTemporalTilingConfig::consumer_gpu_default().blend_overlap);
+            opts.temporal_tiling = SteppeTemporalTilingConfig {
+                window_frames: tw,
+                context_frames: tc,
+                blend_overlap: tb,
+            };
+            Ok(Some(opts))
+        }
+        _ => Err("`steppe_upscale` must be a boolean, mode string, or JSON object".into()),
+    }
 }
 
 fn resolve_h3_aspect_ratio(raw: &str) -> std::result::Result<(u32, u32), String> {
@@ -6859,5 +7162,161 @@ mod tests {
             resolve_upscale_draft_hw(64, 64, RegenerateResolution::R768p),
             (64, 64)
         );
+    }
+
+    #[test]
+    fn minimax_h3_steppe_upscale_hook_doubles_resolution_and_fps_preserving_audio() {
+        let inputs = BTreeMap::new();
+
+        // 1. Default MiniMax-H3 request leaves Steppe disabled (`None`) — 100% unchanged behavior.
+        let plain_req = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "a quiet mountain stream", "width": 64, "height": 64, "num_frames": 22 }),
+            "minimax-h3",
+            &inputs,
+        )
+        .unwrap();
+        assert!(plain_req.steppe_upscale.is_none());
+        assert!(!plain_req.summary_features().contains_key("steppe_upscale"));
+
+        // 1b. Fail fast at `from_payload` when temporal 2x is requested with T_s < 7 (num_frames = 5 -> T_s = 2).
+        for bad_steppe in [
+            json!("temporal"),
+            json!("spatiotemporal"),
+            json!({ "mode": "temporal" }),
+            json!({ "mode": "spatiotemporal" }),
+            json!({ "spatial": true, "temporal": true }),
+        ] {
+            let err = MinimaxH3Request::from_payload(
+                &json!({
+                    "prompt": "short clip",
+                    "width": 64,
+                    "height": 64,
+                    "num_frames": 5,
+                    "steppe_upscale": bad_steppe
+                }),
+                "minimax-h3",
+                &inputs,
+            )
+            .expect_err("temporal Steppe upscale with T_s=2 (num_frames=5) must fail fast at parse");
+            assert!(
+                err.contains("T_s >= 7"),
+                "expected T_s >= 7 diagnostic, got {err}"
+            );
+        }
+
+        // 2. Request with `steppe_upscale` parses mode, preset, HFF, and tiling options cleanly.
+        let req_steppe = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "a golden eagle soaring",
+                "width": 64,
+                "height": 64,
+                "num_frames": 22,
+                "steps": 1,
+                "seed": 17,
+                "steppe_upscale": {
+                    "mode": "spatiotemporal",
+                    "preset": "4step",
+                    "steps": 1,
+                    "tile_rows": 0,
+                    "tile_cols": 0,
+                    "temporal_window": 0
+                }
+            }),
+            "minimax-h3",
+            &inputs,
+        )
+        .unwrap();
+        let steppe_opts = req_steppe.steppe_upscale.as_ref().expect("steppe_upscale parsed");
+        assert_eq!(steppe_opts.upscale_mode, SteppeUpscaleMode::Spatiotemporal);
+        assert_eq!(steppe_opts.sampling_mode, SteppeMode::Fast4Step);
+        assert!(req_steppe.summary_features().contains_key("steppe_upscale"));
+
+        // 3. End-to-end CPU execution through `execute_minimax_h3_with_components_and_steppe`:
+        //    64x64 @ 22 frames (7 latents, 24fps) -> 128x128 @ 39 frames (12 latents, 48fps) with audio preserved!
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut h3_cfg = tiny_synthetic_h3_config();
+        h3_cfg.variant = MinimaxH3Variant::Fl2va;
+        let mut h3_pipe =
+            MinimaxH3Pipeline::synthetic(Arc::clone(&engine), h3_cfg, QuantLane::Bf16, 19, false)
+                .unwrap()
+                .with_scratch_bytes(32 * 1024 * 1024);
+
+        let steppe_cfg = steppe_h3_video::SteppeH3VideoConfig {
+            in_channels: 24,
+            width: 32,
+            depth: 2,
+            head_dim: 16,
+            mlp_ratio: 2,
+            condition_dim: 32,
+            frequency_dim: 16,
+            source_encoder_blocks: 1,
+            source_encoder_groups: 8,
+            spatiotemporal_every: 2,
+            window_size: 8,
+            rope_base: 100.0,
+            norm_eps: 1e-6,
+            guided: true,
+        };
+        let steppe_loader =
+            strassen::v1::weights::WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 23);
+        let steppe_model =
+            steppe_h3_video::SteppeH3VideoTransformer::load(steppe_cfg, &steppe_loader).unwrap();
+        let steppe_pipe = SteppeH3VideoPipeline::new(Arc::clone(&engine), steppe_model);
+        let audio_ctx = build_audio_vae_step_ctx(&engine).unwrap();
+
+        let sock = dir.path().join("h3-steppe-llm.ipc");
+        let listener = LocalListener::bind(&sock).unwrap();
+        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            listener,
+            64,
+            4,
+            vec![1; 4],
+            vec![H3_QWEN3_VL_LAYER_OUT],
+        );
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(sock),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+
+        let mut progress_buf = Vec::new();
+        let out = execute_minimax_h3_with_components_and_steppe(
+            "req-h3-steppe-e2e",
+            &req_steppe,
+            &mut h3_pipe,
+            None,
+            None,
+            None,
+            &audio_ctx,
+            &llm_cfg,
+            None,
+            None,
+            true,
+            Some(&steppe_pipe),
+            dir.path(),
+            Arc::new(AtomicBool::new(false)),
+            &mut progress_buf,
+        )
+        .unwrap();
+        srv.join().unwrap();
+
+        assert!(!out.cancelled);
+        assert!(!out.mp4_bytes.is_empty());
+        assert_eq!(out.width, 128);
+        assert_eq!(out.height, 128);
+        assert_eq!(out.num_frames, 39);
+        assert_eq!(out.fps, H3_FPS * 2);
+
+        // Verify the muxed MP4 actually carries the doubled dimensions and audio stream!
+        let probe_path = dir.path().join("steppe-probe.mp4");
+        fs::write(&probe_path, &out.mp4_bytes).unwrap();
+        let probed = Mp4Reader::probe(&probe_path).unwrap();
+        assert_eq!(probed.width, 128);
+        assert_eq!(probed.height, 128);
+        assert!(probed.has_audio, "Steppe temporal 2x mux must preserve the stereo audio track");
     }
 }
