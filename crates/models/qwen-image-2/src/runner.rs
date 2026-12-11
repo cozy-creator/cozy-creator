@@ -744,6 +744,10 @@ impl QwenImage2Pipeline {
         &self.weights.config
     }
 
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
     /// Encode one or more reference images via the wired [`QwenImage21Vae`] into DiT-ready
     /// concatenated BF16 latents and per-reference latent grids `[(H/16, W/16), ...]`.
     pub fn encode_reference_images(

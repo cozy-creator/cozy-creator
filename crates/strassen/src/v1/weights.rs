@@ -465,6 +465,13 @@ impl WeightTensor {
     pub(crate) fn synthetic_seed(&self) -> Option<u64> {
         self.synthetic_seed
     }
+
+    /// Decode host-resident weight bytes into `Vec<f32>` if available (e.g. for small 1D norm
+    /// vectors inspected at load time such as `has_outlier_key_gain(&norm_k.weight)`).
+    pub fn host_f32(&self) -> Option<Vec<f32>> {
+        let bytes = self.host_bytes()?;
+        crate::v1::engine::decode_bytes_to_f32(bytes, self.dtype).ok()
+    }
 }
 
 /// Type alias preserved for PR 1 compatibility (`LinearWeights` IS [`nn::Linear`]).
@@ -1051,6 +1058,11 @@ impl WeightLoader {
         self
     }
 
+    /// Return the configured target GPU [`SmArch`] for this loader.
+    pub fn target_arch(&self) -> SmArch {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).target_arch
+    }
+
     /// Return the synthetic seed if in synthetic mode.
     pub fn synthetic_seed(&self) -> Option<u64> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1456,6 +1468,43 @@ impl WeightLoader {
     /// Declare an RMSNorm weight `[dim]` (BF16).
     pub fn rms_norm(&self, name: &str, dim: usize, eps: f32) -> Result<nn::RMSNorm> {
         self.rms_norm_dtype(name, dim, eps, DType::Bf16)
+    }
+
+    /// Inspect a declared small weight tensor (such as a 1D `norm_k.weight` vector) as `Vec<f32>`
+    /// at load time for policy classification (e.g. `has_outlier_key_gain`).
+    ///
+    /// Reads from host-mapped bytes when available, or directly from the live `tensorfs`
+    /// `Checkpoint` under `--features cuda`. Returns `None` for manifest dry-runs or synthetic
+    /// loaders without materialized host weights.
+    pub fn read_weight_f32(&self, weight: &WeightTensor) -> Option<Vec<f32>> {
+        if let Some(vals) = weight.host_f32() {
+            return Some(vals);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let mode = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.mode.clone()
+            };
+            if let LoaderMode::Checkpoint {
+                spec,
+                live_checkpoint: Some(ck),
+                ..
+            } = mode
+                && let Some(comp) = ck.header().component(&spec.component)
+                && let Some(t_hdr) = crate::weights::resolve_component_tensor(comp, &weight.key)
+            {
+                let src_dtype = match t_hdr.dtype.name().to_ascii_uppercase().as_str() {
+                    "BF16" => DType::Bf16,
+                    "F16" | "FP16" => DType::Fp16,
+                    "F32" => DType::F32,
+                    _ => return None,
+                };
+                let raw = ck.read(&spec.component, &t_hdr.key).ok()?;
+                return crate::v1::engine::decode_bytes_to_f32(&raw, src_dtype).ok();
+            }
+        }
+        None
     }
 
     /// Declare an RMSNorm weight `[dim]` with an explicit [`DType`] (e.g. `DType::F32` for

@@ -7422,6 +7422,542 @@ impl StrassenKernelOps {
             )
         })
     }
+
+    // ========================================================================
+    // Category B Opt-In Sol / INT8 / FP8-Hadamard / Attn4 / Sage3 Attention
+    // ========================================================================
+
+    /// Whether the loaded sidecar exports Category B Sol block-sparse attention (`strassen_attn_sol.cu`).
+    #[inline]
+    pub fn has_sol_attn(&self) -> bool {
+        self.sidecar.has_sol_attn()
+    }
+
+    /// Whether the loaded sidecar exports Category B dense INT8 attention (`strassen_attn_sol.cu`).
+    #[inline]
+    pub fn has_int8_attn(&self) -> bool {
+        self.sidecar.has_int8_attn()
+    }
+
+    /// Whether the loaded sidecar exports Category B FP8 Hadamard-128 quantizer.
+    #[inline]
+    pub fn has_fp8_attn_hadamard(&self) -> bool {
+        self.sidecar.has_fp8_attn_hadamard()
+    }
+
+    /// Whether the loaded sidecar exports optional `strassen_attn4_fwd` (`sm_80`/`sm_86`/`sm_89`).
+    #[inline]
+    pub fn has_attn4(&self) -> bool {
+        self.sidecar.has_attn4()
+    }
+
+    /// Whether the loaded sidecar exports optional `strassen_sage3_{quant,fwd}` (`sm_120`/`sm_121`).
+    #[inline]
+    pub fn has_sage3(&self) -> bool {
+        self.sidecar.has_sage3()
+    }
+
+    /// Compute deterministic scratch workspace bytes for `strassen_attn_{int8_dense,sol}_bf16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_sol_workspace_bytes(
+        &self,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        sparse_mode: bool,
+        int8_pv: bool,
+        return_lse: bool,
+    ) -> Result<usize> {
+        let Some(func) = self.sidecar.attn_sol().workspace_bytes else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_attn_sol_workspace_bytes; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let mut out_bytes: usize = 0;
+        // SAFETY: Pure host size calculation writing to stack `out_bytes`.
+        check_cu("strassen_attn_sol_workspace_bytes", unsafe {
+            func(
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                i32::from(sparse_mode),
+                i32::from(int8_pv),
+                i32::from(return_lse),
+                &mut out_bytes,
+            )
+        })?;
+        Ok(out_bytes)
+    }
+
+    /// Execute Category B dense INT8 QK^T (+ BF16 or INT8 current-call V*1.1 PV) attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_int8_dense_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        lse_out: Option<CuDevicePtr>,
+        workspace: CuDevicePtr,
+        workspace_bytes: usize,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        int8_pv: bool,
+        prev_k_mean: Option<CuDevicePtr>,
+        next_k_mean: Option<CuDevicePtr>,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.attn_sol().int8_dense_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_attn_int8_dense_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let lse_ptr = lse_out.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        let prev_ptr = prev_k_mean.map_or(std::ptr::null(), |p| p as *const f32);
+        let next_ptr = next_k_mean.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        // SAFETY: Caller supplies valid BF16 Q/K/V/O and workspace buffers matching sizes & strides.
+        check_cu("strassen_attn_int8_dense_bf16", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                lse_ptr,
+                workspace as *mut c_void,
+                workspace_bytes,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                i32::from(int8_pv),
+                prev_ptr,
+                next_ptr,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute Category B Sol block-sparse (64x64 exact FP32 threshold + fused approx K_c/V_m) attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_sol_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        lse_out: Option<CuDevicePtr>,
+        workspace: CuDevicePtr,
+        workspace_bytes: usize,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        tau: f32,
+        sink_q_tokens: i32,
+        sink_k_tokens: i32,
+        int8_pv: bool,
+        prev_k_mean: Option<CuDevicePtr>,
+        next_k_mean: Option<CuDevicePtr>,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.attn_sol().sol_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_attn_sol_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let lse_ptr = lse_out.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        let prev_ptr = prev_k_mean.map_or(std::ptr::null(), |p| p as *const f32);
+        let next_ptr = next_k_mean.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        // SAFETY: Caller supplies valid BF16 Q/K/V/O and workspace buffers matching sizes & strides.
+        check_cu("strassen_attn_sol_bf16", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                lse_ptr,
+                workspace as *mut c_void,
+                workspace_bytes,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                tau,
+                sink_q_tokens,
+                sink_k_tokens,
+                i32::from(int8_pv),
+                prev_ptr,
+                next_ptr,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Merge exact BF16 attention over protected prefix keys into existing `(out, lse)` in-place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sol_merge_prefix_keys_bf16(
+        &self,
+        q: CuDevicePtr,
+        k_prefix: CuDevicePtr,
+        v_prefix: CuDevicePtr,
+        out: CuDevicePtr,
+        lse: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_prefix: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.attn_sol().merge_prefix_keys_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_sol_merge_prefix_keys_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid BF16 Q/K/V/O and F32 LSE buffers matching geometry.
+        check_cu("strassen_sol_merge_prefix_keys_bf16", unsafe {
+            func(
+                q as *const c_void,
+                k_prefix as *const c_void,
+                v_prefix as *const c_void,
+                out as *mut c_void,
+                lse as *mut f32,
+                batch,
+                heads,
+                seq_q,
+                seq_prefix,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Merge Sol's approximate branch (`K_c/V_m` + `log2(length[j])`) into super-tile `(out, lse)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sol_approx_merge_bf16(
+        &self,
+        q: CuDevicePtr,
+        k_c: CuDevicePtr,
+        v_m: CuDevicePtr,
+        pooled_mask: CuDevicePtr,
+        out: CuDevicePtr,
+        lse: CuDevicePtr,
+        heads: i32,
+        tokens: i32,
+        num_blocks: i32,
+        q_tiles: i32,
+        k_tiles: i32,
+        tile_q_blocks: i32,
+        tile_k_blocks: i32,
+        head_dim: i32,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.attn_sol().approx_merge_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_sol_approx_merge_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid device buffers matching `[1, tokens, heads, 128]` and pooled mask.
+        check_cu("strassen_sol_approx_merge_bf16", unsafe {
+            func(
+                q as *const c_void,
+                k_c as *const c_void,
+                v_m as *const c_void,
+                pooled_mask as *const i8,
+                out as *mut c_void,
+                lse as *const f32,
+                heads,
+                tokens,
+                num_blocks,
+                q_tiles,
+                k_tiles,
+                tile_q_blocks,
+                tile_k_blocks,
+                head_dim,
+                scale,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Warp-butterfly `H_128` rotation + per-head E4M3 (`amax / 440.0`) FP8 quantization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_fp8_hadamard_quant_bf16(
+        &self,
+        x: CuDevicePtr,
+        out_fp8: CuDevicePtr,
+        out_descale: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_len: i32,
+        head_dim: i32,
+        x_seq_stride: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.attn_sol().fp8_hadamard_quant_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_attn_fp8_hadamard_quant_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid BF16 input, FP8 output, and per-head F32 descale buffers.
+        check_cu("strassen_attn_fp8_hadamard_quant_bf16", unsafe {
+            func(
+                x as *const c_void,
+                out_fp8 as *mut c_void,
+                out_descale as *mut f32,
+                batch,
+                heads,
+                seq_len,
+                head_dim,
+                x_seq_stride,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Optional `cozy::attn4` INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn4_fwd(
+        &self,
+        device: i32,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        q4: CuDevicePtr,
+        k4: CuDevicePtr,
+        v8: CuDevicePtr,
+        q_scale: CuDevicePtr,
+        k_scale: CuDevicePtr,
+        v_scale: CuDevicePtr,
+        k_sum: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        heads_k: i32,
+        len_q: i32,
+        len_k: i32,
+        cta_k: i32,
+        bf16: bool,
+        scale: f32,
+        q_strides: [i64; 3],
+        k_strides: [i64; 3],
+        v_strides: [i64; 3],
+        out_strides: [i64; 3],
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.quant().attn4_fwd else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_attn4_fwd; rebuild with COZY_RUNTIME_DIR on sm_80/86/89"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid device buffers and 3-element stride arrays on `stream`.
+        check_cu("strassen_attn4_fwd", unsafe {
+            func(
+                device,
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                q4 as *mut c_void,
+                k4 as *mut c_void,
+                v8 as *mut c_void,
+                q_scale as *mut f32,
+                k_scale as *mut f32,
+                v_scale as *mut f32,
+                k_sum as *mut i64,
+                batch,
+                heads,
+                heads_k,
+                len_q,
+                len_k,
+                cta_k,
+                bf16,
+                scale,
+                q_strides.as_ptr(),
+                k_strides.as_ptr(),
+                v_strides.as_ptr(),
+                out_strides.as_ptr(),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Optional `cozy::sage3::quant` Blackwell NVFP4 quantizer (`sm_120`/`sm_121`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sage3_quant(
+        &self,
+        kind: i32,
+        device: i32,
+        input: CuDevicePtr,
+        output: CuDevicePtr,
+        output_sf: CuDevicePtr,
+        bf16: bool,
+        batch: i32,
+        heads: i32,
+        tokens: i32,
+        head_dim: i32,
+        in_strides: [i64; 3],
+        out_strides: [i64; 3],
+        sf_strides: [i64; 3],
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.quant().sage3_quant else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_sage3_quant; rebuild with COZY_RUNTIME_DIR on sm_120/121"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid device buffers and 3-element stride arrays on `stream`.
+        check_cu("strassen_sage3_quant", unsafe {
+            func(
+                kind,
+                device,
+                input as *const c_void,
+                output as *mut c_void,
+                output_sf as *mut c_void,
+                bf16,
+                batch,
+                heads,
+                tokens,
+                head_dim,
+                in_strides.as_ptr(),
+                out_strides.as_ptr(),
+                sf_strides.as_ptr(),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Optional `cozy::sage3::fwd` Blackwell NVFP4 attention (`sm_120`/`sm_121`).
+    ///
+    /// Hard-enforces `per_block_mean = false` (cr-280 Xid 13 prevention on `sm_120`/`sm_121`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sage3_fwd(
+        &self,
+        device: i32,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        sfq: CuDevicePtr,
+        sfk: CuDevicePtr,
+        sfv: CuDevicePtr,
+        delta_s: CuDevicePtr,
+        out: CuDevicePtr,
+        lse: CuDevicePtr,
+        semaphore: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        heads_k: i32,
+        seqlen_q: i32,
+        seqlen_k: i32,
+        unpadded_k: i32,
+        head_dim: i32,
+        q_strides: [i64; 3],
+        k_strides: [i64; 3],
+        v_strides: [i64; 3],
+        sfq_strides: [i64; 3],
+        sfk_strides: [i64; 3],
+        sfv_strides: [i64; 3],
+        ds_strides: [i64; 3],
+        o_strides: [i64; 3],
+        scale: f32,
+        causal: bool,
+        bf16: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.quant().sage3_fwd else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_sage3_fwd; rebuild with COZY_RUNTIME_DIR on sm_120/121"
+                    .into(),
+            ));
+        };
+        // cr-280: NEVER pass `per_block_mean = true` on sm_120/sm_121 (causes Xid 13 MMU fault).
+        const SAFE_PER_BLOCK_MEAN: bool = false;
+        // SAFETY: Caller supplies valid device buffers and 3-element stride arrays on `stream`.
+        check_cu("strassen_sage3_fwd", unsafe {
+            func(
+                device,
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                sfq as *const c_void,
+                sfk as *const c_void,
+                sfv as *const c_void,
+                delta_s as *const c_void,
+                out as *mut c_void,
+                lse as *mut c_void,
+                semaphore as *mut c_void,
+                batch,
+                heads,
+                heads_k,
+                seqlen_q,
+                seqlen_k,
+                unpadded_k,
+                head_dim,
+                q_strides.as_ptr(),
+                k_strides.as_ptr(),
+                v_strides.as_ptr(),
+                sfq_strides.as_ptr(),
+                sfk_strides.as_ptr(),
+                sfv_strides.as_ptr(),
+                ds_strides.as_ptr(),
+                o_strides.as_ptr(),
+                scale,
+                causal,
+                SAFE_PER_BLOCK_MEAN,
+                bf16,
+                stream.raw(),
+            )
+        })
+    }
 }
 
 // ============================================================================

@@ -27,6 +27,9 @@ NVCC="${NVCC:-nvcc}"
 COZY_RUNTIME_DIR="${COZY_RUNTIME_DIR:-}"
 COZY_RUNTIME_KERNELS="${COZY_RUNTIME_KERNELS:-}"
 CUTLASS_DIR="${CUTLASS_DIR:-${CUTLASS:-}}"
+COMFY_KITCHEN_DIR="${COMFY_KITCHEN_DIR:-}"
+SAGE3_DIR="${SAGE3_DIR:-}"
+SAGE3_GEN_DIR="${SAGE3_GEN_DIR:-}"
 ENABLE_COZY_KERNELS="${STRASSEN_INCLUDE_COZY_KERNELS:-auto}"
 
 usage() {
@@ -148,6 +151,14 @@ echo "[strassen-kernels] compiling strassen_audio_f32.cu for sm_${ARCH} (strict-
     -o "${BUILD_TMP}/strassen_audio_f32.o"
 OBJS+=("${BUILD_TMP}/strassen_audio_f32.o")
 
+if [[ -f "${CSRC_DIR}/strassen_attn_sol.cu" ]]; then
+    echo "[strassen-kernels] compiling strassen_attn_sol.cu for sm_${ARCH} (Category B Sol/INT8/FP8 attention, exact IEEE fp32 — NO --use_fast_math)..."
+    "${NVCC}" "${COMMON_FLAGS[@]}" \
+        -c "${CSRC_DIR}/strassen_attn_sol.cu" \
+        -o "${BUILD_TMP}/strassen_attn_sol.o"
+    OBJS+=("${BUILD_TMP}/strassen_attn_sol.o")
+fi
+
 resolve_cozy_csrc() {
     local base="$1"
     if [[ -d "${base}/gemm" ]]; then
@@ -255,6 +266,81 @@ if [[ -n "${COZY_CSRC}" ]]; then
             -o "${BUILD_TMP}/w4a8.o"
         OBJS+=("${BUILD_TMP}/w4a8.o")
         SHIM_FLAGS+=("-DSTRASSEN_HAVE_W4A8")
+    fi
+
+    # attn4 targets Ampere/Ada INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).
+    # Requires explicit `COMFY_KITCHEN_DIR` providing `qk_int_sv_i8_cuda.cuh` and `quant_v_int8.cu`.
+    if [[ ( "${ARCH}" == "80" || "${ARCH}" == "86" || "${ARCH}" == "89" ) \
+        && -n "${COMFY_KITCHEN_DIR}" \
+        && -f "${COMFY_KITCHEN_DIR}/comfy_kitchen/backends/cuda/sage_attention/qk_int_sv_i8_cuda.cuh" \
+        && -f "${COMFY_KITCHEN_DIR}/comfy_kitchen/backends/cuda/sage_attention/quant_v_int8.cu" \
+        && -f "${COZY_CSRC}/attn4/quant.cu" && -f "${COZY_CSRC}/attn4/fwd.cu" ]]; then
+        KITCHEN_CUDA="${COMFY_KITCHEN_DIR}/comfy_kitchen/backends/cuda"
+        echo "[strassen-kernels] compiling cozy-runtime attn4/{quant,fwd}.cu + quant_v_int8.cu (INT4 QK^T attention, COMFY_KITCHEN=${COMFY_KITCHEN_DIR}) for sm_${ARCH}..."
+        ATTN4_FLAGS=(
+            "--use_fast_math"
+            "--expt-relaxed-constexpr"
+            "--expt-extended-lambda"
+            "-I${COZY_CSRC}"
+            "-I${COZY_CSRC}/attn4"
+            "-I${KITCHEN_CUDA}/sage_attention"
+            "-I${KITCHEN_CUDA}"
+        )
+        "${NVCC}" "${COMMON_FLAGS[@]}" "${ATTN4_FLAGS[@]}" \
+            -c "${COZY_CSRC}/attn4/quant.cu" \
+            -o "${BUILD_TMP}/attn4_quant.o"
+        "${NVCC}" "${COMMON_FLAGS[@]}" "${ATTN4_FLAGS[@]}" \
+            -c "${COZY_CSRC}/attn4/fwd.cu" \
+            -o "${BUILD_TMP}/attn4_fwd.o"
+        "${NVCC}" "${COMMON_FLAGS[@]}" "${ATTN4_FLAGS[@]}" \
+            -c "${KITCHEN_CUDA}/sage_attention/quant_v_int8.cu" \
+            -o "${BUILD_TMP}/attn4_quant_v_int8.o"
+        OBJS+=("${BUILD_TMP}/attn4_quant.o" "${BUILD_TMP}/attn4_fwd.o" "${BUILD_TMP}/attn4_quant_v_int8.o")
+        SHIM_FLAGS+=("-DSTRASSEN_HAVE_ATTN4")
+    fi
+
+    # sage3 targets Blackwell consumer/prosumer NVFP4 attention (`sm_120a`/`sm_121a`, per_block_mean forced false).
+    # Requires explicit `SAGE3_DIR`, `CUTLASS_DIR`, and `SAGE3_GEN_DIR/quant_kernels.cuh` + C++20.
+    if [[ ( "${ARCH}" == "120" || "${ARCH}" == "121" ) \
+        && -n "${SAGE3_DIR}" && -d "${SAGE3_DIR}/blackwell" \
+        && -n "${CUTLASS_DIR}" && -f "${CUTLASS_DIR}/include/cutlass/cutlass.h" \
+        && -n "${SAGE3_GEN_DIR}" && -f "${SAGE3_GEN_DIR}/quant_kernels.cuh" \
+        && -f "${COZY_CSRC}/sage3/quant.cu" && -f "${COZY_CSRC}/sage3/fwd.cu" ]]; then
+        echo "[strassen-kernels] compiling cozy-runtime sage3/{quant,fwd}.cu (Blackwell FP4 attention, C++20) for sm_${ARCH}a..."
+        SAGE3_FLAGS=(
+            "-gencode=arch=compute_${ARCH}a,code=sm_${ARCH}a"
+            "-std=c++20"
+            "-O3"
+            "-Xcompiler" "-fPIC"
+            "--use_fast_math"
+            "--expt-relaxed-constexpr"
+            "--expt-extended-lambda"
+            "-D__CUDA_NO_HALF2_OPERATORS__"
+            "-DCUTLASS_DEBUG_TRACE_LEVEL=0"
+            "-DNDEBUG"
+            "-DQBLKSIZE=128"
+            "-DKBLKSIZE=128"
+            "-DCTA256"
+            "-DDQINRMEM"
+            "-DEXECMODE=0"
+            "-I${COZY_CSRC}/sage3/shim"
+            "-I${COZY_CSRC}/sage3"
+            "-I${COZY_CSRC}"
+            "-I${SAGE3_DIR}/blackwell"
+            "-I${SAGE3_DIR}/quantization"
+            "-I${SAGE3_DIR}"
+            "-I${SAGE3_GEN_DIR}"
+            "-I${CUTLASS_DIR}/include"
+            "-I${CUTLASS_DIR}/tools/util/include"
+        )
+        "${NVCC}" "${SAGE3_FLAGS[@]}" \
+            -c "${COZY_CSRC}/sage3/quant.cu" \
+            -o "${BUILD_TMP}/sage3_quant.o"
+        "${NVCC}" "${SAGE3_FLAGS[@]}" \
+            -c "${COZY_CSRC}/sage3/fwd.cu" \
+            -o "${BUILD_TMP}/sage3_fwd.o"
+        OBJS+=("${BUILD_TMP}/sage3_quant.o" "${BUILD_TMP}/sage3_fwd.o")
+        SHIM_FLAGS+=("-DSTRASSEN_HAVE_SAGE3")
     fi
 
     if [[ -n "${CUTLASS_DIR}" && -f "${CUTLASS_DIR}/include/cutlass/cutlass.h" ]]; then

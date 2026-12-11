@@ -167,34 +167,322 @@ impl QuantPolicy {
     }
 }
 
+/// Opt-in quality-to-speed inference profile controlling lossy attention & consumer INT8 VAE.
+///
+/// **Owner decision (2026-12-10):** Default MUST remain [`InferenceProfile::Quality`] (100%
+/// lossless 16-bit dense attention and 16-bit VAE). Lossy sparse (`Sol`) or compressed
+/// (`Int8Dense`/`Fp8Dense`/`Attn4`/`Sage3`) attention and consumer INT8 H3 Video VAE are
+/// ONLY engaged when the caller explicitly selects `Fast` or `Aggressive` (or an explicit
+/// `attention_backend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InferenceProfile {
+    /// Strict reference precision (100% lossless 16-bit dense attention, 16-bit VAE).
+    Exact,
+    /// Default lossless production profile (100% lossless 16-bit dense attention, 16-bit VAE).
+    #[default]
+    Quality,
+    /// Opt-in fast profile: H3 Sol `4+4` (Turbo) / `10+20` (Regular) / `1+rest` (Regenerate-2K)
+    /// at `tau = 1.0`, per-SM 8-bit dense attention, and consumer INT8 H3 Video VAE (`>= 1024`
+    /// tokens on `sm_80/86/89/120/121`).
+    Fast,
+    /// Opt-in aggressive profile: H3 Sol `2+6` (Turbo) / `6+24` (Regular) / `0+all` (`tau = 1.75`,
+    /// Regenerate-2K), opt-in 4-bit dense (`attn4` on `sm_80/86/89`, `sage3` with
+    /// `per_block_mean = false` on `sm_120/121`), and consumer INT8 H3 Video VAE.
+    Aggressive,
+}
+
+impl InferenceProfile {
+    /// Parse `"exact" | "quality" | "fast" | "aggressive"`, failing loudly on any unknown value.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "exact" => Ok(Self::Exact),
+            "quality" => Ok(Self::Quality),
+            "fast" => Ok(Self::Fast),
+            "aggressive" => Ok(Self::Aggressive),
+            other => Err(Error::Config(format!(
+                "unknown inference profile {other:?}; expected one of: exact, quality, fast, aggressive"
+            ))),
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Quality => "quality",
+            Self::Fast => "fast",
+            Self::Aggressive => "aggressive",
+        }
+    }
+
+    /// Whether this profile permits opt-in lossy sparse/compressed attention.
+    #[inline]
+    pub const fn allows_lossy_attention(self) -> bool {
+        matches!(self, Self::Fast | Self::Aggressive)
+    }
+
+    /// Whether this profile permits consumer-GPU INT8 H3 Video VAE (`h3a-096`).
+    #[inline]
+    pub const fn allows_consumer_int8_vae(self) -> bool {
+        matches!(self, Self::Fast | Self::Aggressive)
+    }
+}
+
+/// Retired attention backend identifiers that MUST fail loudly rather than be silently ignored.
+pub const RETIRED_ATTENTION_BACKENDS: &[&str] = &[
+    "flash-attn3-fp8",
+    "sageattention-fp16pv",
+    "flashinfer-bf16-fp8",
+];
+
+/// Key RMSNorm gain crest-factor threshold (`max(|w|) >= 3.0 * rms(w)`).
+///
+/// Layers exceeding this crest factor (MiniMax-H3 blocks `45, 48, 49` at `5.1–7.0`; all other
+/// blocks are `1.06–1.55`) carry outlier key channels that no coarse quantized scale preserves,
+/// so they are automatically forced onto exact lossless dense attention.
+pub const KEY_GAIN_CREST: f32 = 3.0;
+
+/// Returns `true` if a key RMSNorm weight vector exhibits an outlier channel crest factor
+/// (`max(|w|) >= KEY_GAIN_CREST * rms(w)`).
+pub fn has_outlier_key_gain(weights: &[f32]) -> bool {
+    if weights.is_empty() {
+        return false;
+    }
+    let mut max_abs = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for &w in weights {
+        if !w.is_finite() {
+            return true;
+        }
+        let a = f64::from(w).abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+        sum_sq += a * a;
+    }
+    let rms = (sum_sq / (weights.len() as f64)).sqrt();
+    rms > 0.0 && max_abs >= f64::from(KEY_GAIN_CREST) * rms
+}
+
 /// Attention kernel backend preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AttentionBackend {
+    /// Default 16-bit lossless dense attention (cuDNN 9 Flash / Strassen FlashAttention-2).
     #[default]
     Auto,
+    /// Lossless cuDNN 9 BF16 Flash SDPA.
     Cudnn9,
+    /// Lossless Strassen BF16 FlashAttention-2 MMA SDPA.
     Fa2,
+    /// Opt-in Category B dense INT8 QK^T (+ BF16 or INT8 current-call V*1.1 PV) MMA attention.
+    /// Forbidden on `Sm103` (B300 lacks hardware INT8 Tensor Cores).
+    Int8Dense,
+    /// Opt-in Category B dense FP8 E4M3 Hadamard-128 attention (`sm_89+`).
+    Fp8Dense,
+    /// Opt-in Category B Sol 64×64 block-sparse attention (BF16 exact tiles + approx `K_c/V_m`).
     Sol,
+    /// Opt-in Category B Sol 64×64 block-sparse INT8 QK^T attention (`sm_80..sm_121`, excluding `sm_103`).
+    SolInt8,
+    /// Opt-in Category B Sol block-sparse FP8 attention (`sm_89+`, super-tiled on `sm_100/103`).
+    SolFp8,
+    /// Opt-in Category B INT4 QK^T dense attention (`cozy::attn4`, `sm_80/86/89` only).
     Attn4,
+    /// Opt-in Category B NVFP4 dense attention (`cozy::sage3`, `sm_120/121` only, `per_block_mean = false`).
     Sage3,
 }
 
+impl AttentionBackend {
+    /// Parse an explicit attention backend string, refusing retired keys and unknown values loudly.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let norm = trimmed.to_ascii_lowercase().replace('_', "-");
+        for &retired in RETIRED_ATTENTION_BACKENDS {
+            if norm == retired {
+                return Err(Error::Config(format!(
+                    "attention backend {trimmed:?} has been retired and is refused; use one of: \
+                     auto, cudnn9, fa2, int8-dense, fp8-dense, sol, sol-int8, sol-fp8, attn4, sage3"
+                )));
+            }
+        }
+        match norm.as_str() {
+            "auto" => Ok(Self::Auto),
+            "cudnn9" | "cudnn" => Ok(Self::Cudnn9),
+            "fa2" | "flash-attn2" => Ok(Self::Fa2),
+            "int8-dense" | "int8" => Ok(Self::Int8Dense),
+            "fp8-dense" | "fp8" => Ok(Self::Fp8Dense),
+            "sol" | "sol-attn" => Ok(Self::Sol),
+            "sol-int8" => Ok(Self::SolInt8),
+            "sol-fp8" => Ok(Self::SolFp8),
+            "attn4" | "int4" => Ok(Self::Attn4),
+            "sage3" | "sageattention3" => Ok(Self::Sage3),
+            other => Err(Error::Config(format!(
+                "unknown attention backend {other:?}; expected one of: \
+                 auto, cudnn9, fa2, int8-dense, fp8-dense, sol, sol-int8, sol-fp8, attn4, sage3"
+            ))),
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cudnn9 => "cudnn9",
+            Self::Fa2 => "fa2",
+            Self::Int8Dense => "int8-dense",
+            Self::Fp8Dense => "fp8-dense",
+            Self::Sol => "sol",
+            Self::SolInt8 => "sol-int8",
+            Self::SolFp8 => "sol-fp8",
+            Self::Attn4 => "attn4",
+            Self::Sage3 => "sage3",
+        }
+    }
+
+    /// Whether this backend is a Sol block-sparse attention mode.
+    #[inline]
+    pub const fn is_sparse(self) -> bool {
+        matches!(self, Self::Sol | Self::SolInt8 | Self::SolFp8)
+    }
+
+    /// Whether this backend is lossy (quantized or block-sparse).
+    #[inline]
+    pub const fn is_lossy(self) -> bool {
+        matches!(
+            self,
+            Self::Int8Dense
+                | Self::Fp8Dense
+                | Self::Sol
+                | Self::SolInt8
+                | Self::SolFp8
+                | Self::Attn4
+                | Self::Sage3
+        )
+    }
+
+    /// Validate that `self` is hardware-supported on `arch`, failing loudly on mismatches
+    /// (e.g. `Int8Dense`/`SolInt8` on `Sm103` B300, `Attn4` off Ampere/Ada, `Sage3` off `Sm120/121`).
+    pub fn validate_for_arch(self, arch: SmArch) -> Result<()> {
+        match self {
+            Self::Auto | Self::Cudnn9 | Self::Fa2 | Self::Sol => Ok(()),
+            Self::Int8Dense | Self::SolInt8 => {
+                if arch == SmArch::Sm103 {
+                    return Err(Error::Config(format!(
+                        "attention backend {} is refused on sm_103 (B300 lacks hardware INT8 Tensor Cores); use fp8-dense / sol-fp8 or lossless auto",
+                        self.as_str()
+                    )));
+                }
+                Ok(())
+            }
+            Self::Fp8Dense | Self::SolFp8 => match arch {
+                SmArch::Sm89
+                | SmArch::Sm90
+                | SmArch::Sm100
+                | SmArch::Sm103
+                | SmArch::Sm120
+                | SmArch::Sm121 => Ok(()),
+                other => Err(Error::Config(format!(
+                    "attention backend {} requires FP8 Tensor Cores (sm_89+), refused on {other:?}",
+                    self.as_str()
+                ))),
+            },
+            Self::Attn4 => match arch {
+                SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 => Ok(()),
+                other => Err(Error::Config(format!(
+                    "attention backend attn4 requires Ampere/Ada INT4 Tensor Cores (sm_80/sm_86/sm_89), refused on {other:?}"
+                ))),
+            },
+            Self::Sage3 => match arch {
+                SmArch::Sm120 | SmArch::Sm121 => Ok(()),
+                other => Err(Error::Config(format!(
+                    "attention backend sage3 requires Blackwell consumer/prosumer NVFP4 Tensor Cores (sm_120/sm_121), refused on {other:?}"
+                ))),
+            },
+        }
+    }
+}
+
+/// Default Sol block-selection threshold `tau` (`1.0`).
+fn default_sol_tau() -> f32 {
+    1.0
+}
+
+/// Default Sol block size (`64` tokens).
+fn default_sol_block_size() -> usize {
+    64
+}
+
 /// Cross-cutting attention kernel & sparse-attention schedule policy.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AttentionPolicy {
+    /// Active opt-in inference profile (defaults strictly to lossless [`InferenceProfile::Quality`]).
+    #[serde(default)]
+    pub profile: InferenceProfile,
     pub backend: AttentionBackend,
+    /// Lossless fallback backend used for exact/outlier layers and protected prefix rows.
+    #[serde(default)]
+    pub exact_backend: AttentionBackend,
     /// Number of initial denoising steps forced to dense attention.
     pub dense_first_steps: usize,
     /// Number of final denoising steps forced to dense attention.
     pub dense_last_steps: usize,
-    /// Layer indices that always remain dense (e.g. high-outlier DiT blocks).
+    /// Layer indices that always remain dense/exact (e.g. blocks 0/1 or high-outlier DiT blocks).
     #[serde(default)]
     pub outlier_layers: Vec<usize>,
-    /// Number of leading prefix tokens protected from sparse eviction (e.g. text tokens).
+    /// Number of leading prefix tokens protected from sparse eviction (e.g. text/cond/audio tokens).
     pub protected_prefix: usize,
+    /// Sol block-selection threshold `tau` (`mu + tau * sigma`; default `1.0`, Regenerate Aggressive `1.75`).
+    #[serde(default = "default_sol_tau")]
+    pub tau: f32,
+    /// Whether INT8/Sol MMA mainloop also quantizes PV (`u8 x s8` with current-call V-scale x `1.1`).
+    #[serde(default)]
+    pub int8_pv: bool,
+    /// Base Sol block size in tokens (`64`).
+    #[serde(default = "default_sol_block_size")]
+    pub sol_block_size: usize,
+    /// Safety guard for `Sage3`: MUST stay `false` on `sm_120`/`sm_121` (`cr-280` Xid 13 prevention).
+    #[serde(default)]
+    pub sage3_per_block_mean: bool,
+}
+
+impl PartialEq for AttentionPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        self.profile == other.profile
+            && self.backend == other.backend
+            && self.exact_backend == other.exact_backend
+            && self.dense_first_steps == other.dense_first_steps
+            && self.dense_last_steps == other.dense_last_steps
+            && self.outlier_layers == other.outlier_layers
+            && self.protected_prefix == other.protected_prefix
+            && self.tau.to_bits() == other.tau.to_bits()
+            && self.int8_pv == other.int8_pv
+            && self.sol_block_size == other.sol_block_size
+            && self.sage3_per_block_mean == other.sage3_per_block_mean
+    }
+}
+
+impl Eq for AttentionPolicy {}
+
+impl Default for AttentionPolicy {
+    fn default() -> Self {
+        Self {
+            profile: InferenceProfile::Quality,
+            backend: AttentionBackend::Auto,
+            exact_backend: AttentionBackend::Auto,
+            dense_first_steps: 0,
+            dense_last_steps: 0,
+            outlier_layers: Vec::new(),
+            protected_prefix: 0,
+            tau: default_sol_tau(),
+            int8_pv: false,
+            sol_block_size: default_sol_block_size(),
+            sage3_per_block_mean: false,
+        }
+    }
 }
 
 impl AttentionPolicy {
@@ -202,8 +490,18 @@ impl AttentionPolicy {
         Self::default()
     }
 
+    pub fn with_profile(mut self, profile: InferenceProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
     pub fn with_backend(mut self, backend: AttentionBackend) -> Self {
         self.backend = backend;
+        self
+    }
+
+    pub fn with_exact_backend(mut self, backend: AttentionBackend) -> Self {
+        self.exact_backend = backend;
         self
     }
 
@@ -223,12 +521,170 @@ impl AttentionPolicy {
         self
     }
 
-    /// Returns `true` if dense attention should be used for `(layer_idx, step_idx, total_steps)`.
+    pub fn with_tau(mut self, tau: f32) -> Self {
+        self.tau = tau;
+        self
+    }
+
+    pub fn with_int8_pv(mut self, int8_pv: bool) -> Self {
+        self.int8_pv = int8_pv;
+        self
+    }
+
+    /// Build the canonical MiniMax-H3 Turbo (8-step) policy for `(profile, arch)`:
+    /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
+    /// - `Fast`: Sol `4+4` (`dense_first_steps = 4, tau = 1.0`, blocks `0, 1` always dense/exact).
+    /// - `Aggressive`: Sol `2+6` (`dense_first_steps = 2, tau = 1.0`, blocks `0, 1` always dense/exact).
+    pub fn for_h3_turbo(profile: InferenceProfile, arch: SmArch) -> Self {
+        match profile {
+            InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
+            InferenceProfile::Fast => Self::auto()
+                .with_profile(profile)
+                .with_backend(if arch == SmArch::Sm103 {
+                    AttentionBackend::SolFp8
+                } else {
+                    AttentionBackend::SolInt8
+                })
+                .with_dense_windows(4, 0)
+                .with_outlier_layers(vec![0, 1])
+                .with_tau(1.0),
+            InferenceProfile::Aggressive => Self::auto()
+                .with_profile(profile)
+                .with_backend(if arch == SmArch::Sm103 {
+                    AttentionBackend::SolFp8
+                } else {
+                    AttentionBackend::SolInt8
+                })
+                .with_dense_windows(2, 0)
+                .with_outlier_layers(vec![0, 1])
+                .with_tau(1.0)
+                .with_int8_pv(arch != SmArch::Sm103),
+        }
+    }
+
+    /// Build the canonical MiniMax-H3 Regular (30/50-step) policy for `(profile, arch)`:
+    /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
+    /// - `Fast`: Sol `10+20` (`dense_first_steps = 10, tau = 1.0`, blocks `0, 1` always dense/exact).
+    /// - `Aggressive`: Sol `6+24` (`dense_first_steps = 6, tau = 1.0`, blocks `0, 1` always dense/exact).
+    pub fn for_h3_regular(profile: InferenceProfile, arch: SmArch) -> Self {
+        match profile {
+            InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
+            InferenceProfile::Fast => Self::auto()
+                .with_profile(profile)
+                .with_backend(if arch == SmArch::Sm103 {
+                    AttentionBackend::SolFp8
+                } else {
+                    AttentionBackend::SolInt8
+                })
+                .with_dense_windows(10, 0)
+                .with_outlier_layers(vec![0, 1])
+                .with_tau(1.0),
+            InferenceProfile::Aggressive => Self::auto()
+                .with_profile(profile)
+                .with_backend(if arch == SmArch::Sm103 {
+                    AttentionBackend::SolFp8
+                } else {
+                    AttentionBackend::SolInt8
+                })
+                .with_dense_windows(6, 0)
+                .with_outlier_layers(vec![0, 1])
+                .with_tau(1.0)
+                .with_int8_pv(arch != SmArch::Sm103),
+        }
+    }
+
+    /// Build the canonical MiniMax-H3 Regenerate-2K policy for `(profile, arch)`:
+    /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
+    /// - `Fast`: Sol `1+rest` (`dense_first_steps = 1, tau = 1.0`, blocks `0, 1` always dense/exact).
+    /// - `Aggressive`: Sol `0+all` (`dense_first_steps = 0, tau = 1.75`, blocks `0, 1` always dense/exact).
+    pub fn for_h3_regenerate(profile: InferenceProfile, arch: SmArch) -> Self {
+        match profile {
+            InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
+            InferenceProfile::Fast => Self::auto()
+                .with_profile(profile)
+                .with_backend(if arch == SmArch::Sm103 {
+                    AttentionBackend::SolFp8
+                } else {
+                    AttentionBackend::SolInt8
+                })
+                .with_dense_windows(1, 0)
+                .with_outlier_layers(vec![0, 1])
+                .with_tau(1.0),
+            InferenceProfile::Aggressive => Self::auto()
+                .with_profile(profile)
+                .with_backend(if arch == SmArch::Sm103 {
+                    AttentionBackend::SolFp8
+                } else {
+                    AttentionBackend::SolInt8
+                })
+                .with_dense_windows(0, 0)
+                .with_outlier_layers(vec![0, 1])
+                .with_tau(1.75)
+                .with_int8_pv(arch != SmArch::Sm103),
+        }
+    }
+
+    /// Build the opt-in image-model attention policy for `(profile, arch)` with block-0 16-bit guard:
+    /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
+    /// - `Fast`: per-SM 8-bit dense (`Int8Dense` on `sm_80..sm_121` excl. `sm_103`, `Fp8Dense` on `sm_103`),
+    ///   with block `0` guarded lossless 16-bit (`outlier_layers = [0]`).
+    /// - `Aggressive`: opt-in 4-bit dense (`Attn4` on `sm_80/86/89`, `Sage3` with `per_block_mean = false`
+    ///   on `sm_120/121`, `Int8Dense` on `sm_90/100`, `Fp8Dense` on `sm_103`), with block `0` guarded 16-bit.
+    pub fn for_image_model(profile: InferenceProfile, arch: SmArch) -> Self {
+        match profile {
+            InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
+            InferenceProfile::Fast => Self::auto()
+                .with_profile(profile)
+                .with_backend(if arch == SmArch::Sm103 {
+                    AttentionBackend::Fp8Dense
+                } else {
+                    AttentionBackend::Int8Dense
+                })
+                .with_outlier_layers(vec![0]),
+            InferenceProfile::Aggressive => {
+                let backend = match arch {
+                    SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 => AttentionBackend::Attn4,
+                    SmArch::Sm120 | SmArch::Sm121 => AttentionBackend::Sage3,
+                    SmArch::Sm103 => AttentionBackend::Fp8Dense,
+                    _ => AttentionBackend::Int8Dense,
+                };
+                Self::auto()
+                    .with_profile(profile)
+                    .with_backend(backend)
+                    .with_outlier_layers(vec![0])
+            }
+        }
+    }
+
+    /// Apply an explicit caller-supplied backend override after validating arch compatibility.
+    pub fn with_validated_backend(mut self, backend: AttentionBackend, arch: SmArch) -> Result<Self> {
+        backend.validate_for_arch(arch)?;
+        self.backend = backend;
+        Ok(self)
+    }
+
+    /// Prefix-heavy dense cutoff (`xs-142` / `AttentionLayout.sparse`):
+    /// returns `true` when the protected prefix covers at least half the score matrix
+    /// (`2 * (2 * N * P - P * P) >= N * N`, i.e. `P / N >= 29.29%`), where sparse Sol costs more
+    /// than dense attention.
+    #[inline]
+    pub const fn is_prefix_heavy(live_tokens: usize, protected_prefix: usize) -> bool {
+        if live_tokens == 0 {
+            return true;
+        }
+        let n = live_tokens as u128;
+        let p = if protected_prefix > live_tokens {
+            n
+        } else {
+            protected_prefix as u128
+        };
+        2u128 * (2u128 * n * p - p * p) >= n * n
+    }
+
+    /// Returns `true` if lossless dense attention (`Auto`/`Cudnn9`/`Fa2`) should be used for
+    /// `(layer_idx, step_idx, total_steps)` rather than the configured lossy/sparse backend.
     pub fn should_use_dense(&self, layer_idx: usize, step_idx: usize, total_steps: usize) -> bool {
-        if matches!(
-            self.backend,
-            AttentionBackend::Auto | AttentionBackend::Cudnn9 | AttentionBackend::Fa2
-        ) {
+        if !self.backend.is_lossy() {
             return true;
         }
         if step_idx < self.dense_first_steps {
@@ -241,6 +697,100 @@ impl AttentionPolicy {
             return true;
         }
         self.outlier_layers.contains(&layer_idx)
+    }
+
+    /// Returns `true` iff this attention call should execute sparse Sol attention:
+    /// checks Sol backend, dense-first/last windows, `outlier_layers`, `is_exact_layer`,
+    /// and the `P / N < 29.29%` prefix-heavy cutoff.
+    #[allow(clippy::too_many_arguments)]
+    pub fn is_sparse_call(
+        &self,
+        layer_idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+        live_tokens: usize,
+        protected_prefix: usize,
+        is_exact_layer: bool,
+    ) -> bool {
+        if !self.backend.is_sparse() || is_exact_layer {
+            return false;
+        }
+        if self.should_use_dense(layer_idx, step_idx, total_steps) {
+            return false;
+        }
+        let eff_prefix = if protected_prefix > 0 {
+            protected_prefix
+        } else {
+            self.protected_prefix
+        };
+        !Self::is_prefix_heavy(live_tokens, eff_prefix)
+    }
+
+    /// Resolve the effective [`AttentionBackend`] for one call on `arch`, enforcing all safety
+    /// invariants (`Sm103` INT8 refusal, `Sage3` `per_block_mean = false` on `Sm120/121`, and
+    /// routing `is_exact_layer` / `outlier_layers` strictly to `exact_backend`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn effective_backend(
+        &self,
+        arch: SmArch,
+        layer_idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+        live_tokens: usize,
+        protected_prefix: usize,
+        is_exact_layer: bool,
+    ) -> Result<AttentionBackend> {
+        self.backend.validate_for_arch(arch)?;
+        if self.sage3_per_block_mean && matches!(arch, SmArch::Sm120 | SmArch::Sm121) {
+            return Err(Error::Config(
+                "Sage3 per_block_mean=true is forbidden on sm_120/sm_121 (cr-280 Xid 13 prevention)"
+                    .into(),
+            ));
+        }
+
+        // Exact layers (refiners, block 1, auto-detected outlier-key blocks 45/48/49, image block 0)
+        // ALWAYS route to lossless `exact_backend` — never 4-bit, never per-head FP8, never sparse!
+        if is_exact_layer || self.outlier_layers.contains(&layer_idx) {
+            return Ok(self.exact_backend);
+        }
+
+        if self.backend.is_sparse() {
+            if self.is_sparse_call(
+                layer_idx,
+                step_idx,
+                total_steps,
+                live_tokens,
+                protected_prefix,
+                is_exact_layer,
+            ) {
+                return Ok(self.backend);
+            }
+            // Dense step or prefix-heavy step inside a Sol schedule: select dense companion.
+            return Ok(match (self.profile, self.backend, arch) {
+                (InferenceProfile::Aggressive, _, SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89) => {
+                    AttentionBackend::Attn4
+                }
+                (InferenceProfile::Aggressive, _, SmArch::Sm120 | SmArch::Sm121) => {
+                    AttentionBackend::Sage3
+                }
+                (_, AttentionBackend::SolInt8, SmArch::Sm103) => AttentionBackend::Fp8Dense,
+                (_, AttentionBackend::SolInt8, _) => AttentionBackend::Int8Dense,
+                (_, AttentionBackend::SolFp8, _) => AttentionBackend::Fp8Dense,
+                _ => self.exact_backend,
+            });
+        }
+
+        // Dense backends: respect dense_first_steps / dense_last_steps for lossy dense pins too.
+        if self.backend.is_lossy()
+            && (step_idx < self.dense_first_steps
+                || (self.dense_last_steps > 0
+                    && total_steps > 0
+                    && step_idx + self.dense_last_steps >= total_steps))
+        {
+            return Ok(self.exact_backend);
+        }
+
+        Ok(self.backend)
     }
 }
 
@@ -2504,6 +3054,154 @@ mod tests {
                 .unbake_bf16_weight("blocks.0.attn.to_q", &mut dora_bf16_buf, out_f, in_f)
                 .is_err(),
             "DoRA BF16 unbake must fail loudly"
+        );
+    }
+
+    #[test]
+    fn inference_profile_default_is_quality_and_retired_backends_fail_loudly() {
+        assert_eq!(InferenceProfile::default(), InferenceProfile::Quality);
+        assert!(!InferenceProfile::Quality.allows_lossy_attention());
+        assert!(!InferenceProfile::Quality.allows_consumer_int8_vae());
+        assert!(!InferenceProfile::Exact.allows_lossy_attention());
+        assert!(InferenceProfile::Fast.allows_lossy_attention());
+        assert!(InferenceProfile::Fast.allows_consumer_int8_vae());
+        assert!(InferenceProfile::Aggressive.allows_lossy_attention());
+        assert!(InferenceProfile::Aggressive.allows_consumer_int8_vae());
+
+        assert_eq!(InferenceProfile::parse("exact").unwrap(), InferenceProfile::Exact);
+        assert_eq!(InferenceProfile::parse("Quality").unwrap(), InferenceProfile::Quality);
+        assert_eq!(InferenceProfile::parse(" FAST ").unwrap(), InferenceProfile::Fast);
+        assert_eq!(
+            InferenceProfile::parse("aggressive").unwrap(),
+            InferenceProfile::Aggressive
+        );
+        assert!(InferenceProfile::parse("turbo").is_err());
+        assert!(InferenceProfile::parse("lossy").is_err());
+
+        // Retired backend names MUST fail loudly (Rule #2 — never silently ignore!).
+        for &retired in RETIRED_ATTENTION_BACKENDS {
+            let err = AttentionBackend::parse(retired)
+                .expect_err("retired attention backend must fail loudly");
+            assert!(
+                err.to_string().contains("retired"),
+                "expected 'retired' in error for {retired}: {err}"
+            );
+            let underscore = retired.replace('-', "_");
+            assert!(
+                AttentionBackend::parse(&underscore).is_err(),
+                "underscore alias {underscore} of retired key must also fail loudly"
+            );
+        }
+        assert!(AttentionBackend::parse("unknown-backend").is_err());
+
+        // Valid backend parsing
+        assert_eq!(AttentionBackend::parse("auto").unwrap(), AttentionBackend::Auto);
+        assert_eq!(AttentionBackend::parse("int8-dense").unwrap(), AttentionBackend::Int8Dense);
+        assert_eq!(AttentionBackend::parse("fp8_dense").unwrap(), AttentionBackend::Fp8Dense);
+        assert_eq!(AttentionBackend::parse("sol-int8").unwrap(), AttentionBackend::SolInt8);
+        assert_eq!(AttentionBackend::parse("sol-fp8").unwrap(), AttentionBackend::SolFp8);
+        assert_eq!(AttentionBackend::parse("attn4").unwrap(), AttentionBackend::Attn4);
+        assert_eq!(AttentionBackend::parse("sage3").unwrap(), AttentionBackend::Sage3);
+    }
+
+    #[test]
+    fn attention_policy_sol_schedules_prefix_cutoff_outliers_and_arch_guards() {
+        // 1. Default Quality profile is strictly 100% lossless dense on every arch.
+        for arch in [SmArch::Sm89, SmArch::Sm90, SmArch::Sm100, SmArch::Sm103, SmArch::Sm120] {
+            let q = AttentionPolicy::for_h3_turbo(InferenceProfile::Quality, arch);
+            assert_eq!(q.backend, AttentionBackend::Auto);
+            assert!(!q.is_sparse_call(10, 6, 8, 10000, 100, false));
+        }
+
+        // 2. H3 Turbo 4+4 (`Fast`) & 2+6 (`Aggressive`), Regular 10+20 (`Fast`), Regenerate (`1+rest` / `0+all tau=1.75`).
+        let turbo_fast = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm89);
+        assert_eq!(turbo_fast.backend, AttentionBackend::SolInt8);
+        assert_eq!(turbo_fast.dense_first_steps, 4);
+        assert_eq!(turbo_fast.tau, 1.0);
+        assert!(!turbo_fast.is_sparse_call(5, 3, 8, 10000, 1000, false)); // step 3 < 4 -> dense
+        assert!(turbo_fast.is_sparse_call(5, 4, 8, 10000, 1000, false)); // step 4 >= 4 -> sparse
+        assert!(!turbo_fast.is_sparse_call(0, 4, 8, 10000, 1000, false)); // block 0 -> dense
+        assert!(!turbo_fast.is_sparse_call(1, 4, 8, 10000, 1000, false)); // block 1 -> dense
+        assert!(!turbo_fast.is_sparse_call(45, 4, 8, 10000, 1000, true)); // exact/outlier layer -> dense
+
+        let turbo_agg = AttentionPolicy::for_h3_turbo(InferenceProfile::Aggressive, SmArch::Sm89);
+        assert_eq!(turbo_agg.dense_first_steps, 2);
+        assert!(!turbo_agg.is_sparse_call(5, 1, 8, 10000, 1000, false));
+        assert!(turbo_agg.is_sparse_call(5, 2, 8, 10000, 1000, false));
+
+        let reg_fast = AttentionPolicy::for_h3_regular(InferenceProfile::Fast, SmArch::Sm90);
+        assert_eq!(reg_fast.dense_first_steps, 10);
+        assert!(!reg_fast.is_sparse_call(5, 9, 30, 10000, 1000, false));
+        assert!(reg_fast.is_sparse_call(5, 10, 30, 10000, 1000, false));
+
+        let regen_fast = AttentionPolicy::for_h3_regenerate(InferenceProfile::Fast, SmArch::Sm120);
+        assert_eq!(regen_fast.dense_first_steps, 1);
+        assert_eq!(regen_fast.tau, 1.0);
+        let regen_agg = AttentionPolicy::for_h3_regenerate(InferenceProfile::Aggressive, SmArch::Sm120);
+        assert_eq!(regen_agg.dense_first_steps, 0);
+        assert_eq!(regen_agg.tau, 1.75);
+
+        // 3. Prefix-heavy cutoff: 2*(2*N*P - P^2) < N^2 <=> P/N < 1 - 1/sqrt(2) ~= 29.2893%.
+        assert!(!AttentionPolicy::is_prefix_heavy(10000, 2928)); // 29.28% -> sparse allowed
+        assert!(AttentionPolicy::is_prefix_heavy(10000, 2929)); // 29.29% -> prefix-heavy -> dense!
+        assert!(turbo_fast.is_sparse_call(5, 4, 8, 10000, 2928, false));
+        assert!(!turbo_fast.is_sparse_call(5, 4, 8, 10000, 2929, false));
+
+        // 4. KEY_GAIN_CREST = 3.0 outlier-key detection (catches H3 blocks 45, 48, 49).
+        assert_eq!(KEY_GAIN_CREST, 3.0);
+        let normal_weights = vec![1.0f32; 128];
+        assert!(!has_outlier_key_gain(&normal_weights));
+        let mut h3_blk45_weights = vec![1.0f32; 128];
+        h3_blk45_weights[17] = 6.0; // crest ~= 5.33 >= 3.0
+        assert!(has_outlier_key_gain(&h3_blk45_weights));
+        assert!(!has_outlier_key_gain(&[]));
+
+        // 5. Sm103 (B300) refuses Int8Dense and SolInt8 loudly!
+        assert!(AttentionBackend::Int8Dense.validate_for_arch(SmArch::Sm103).is_err());
+        assert!(AttentionBackend::SolInt8.validate_for_arch(SmArch::Sm103).is_err());
+        let b300_fast = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm103);
+        assert_eq!(b300_fast.backend, AttentionBackend::SolFp8);
+        assert!(!b300_fast.int8_pv);
+
+        // 6. Attn4 only on Sm80/86/89; Sage3 only on Sm120/121 and NEVER with per_block_mean=true!
+        assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm89).is_ok());
+        assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm90).is_err());
+        assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm120).is_err());
+        assert!(AttentionBackend::Sage3.validate_for_arch(SmArch::Sm120).is_ok());
+        assert!(AttentionBackend::Sage3.validate_for_arch(SmArch::Sm121).is_ok());
+        assert!(AttentionBackend::Sage3.validate_for_arch(SmArch::Sm89).is_err());
+
+        let mut bad_sage3 = AttentionPolicy::auto()
+            .with_profile(InferenceProfile::Aggressive)
+            .with_backend(AttentionBackend::Sage3);
+        bad_sage3.sage3_per_block_mean = true;
+        assert!(
+            bad_sage3
+                .effective_backend(SmArch::Sm120, 5, 0, 8, 4096, 0, false)
+                .is_err(),
+            "Sage3 per_block_mean=true MUST fail loudly on sm_120 (cr-280)"
+        );
+
+        // 7. Image-model opt-in policy guards block 0 in 16-bit lossless!
+        let img_agg_4090 = AttentionPolicy::for_image_model(InferenceProfile::Aggressive, SmArch::Sm89);
+        assert_eq!(
+            img_agg_4090
+                .effective_backend(SmArch::Sm89, 0, 0, 8, 4096, 0, false)
+                .unwrap(),
+            AttentionBackend::Auto
+        );
+        assert_eq!(
+            img_agg_4090
+                .effective_backend(SmArch::Sm89, 1, 0, 8, 4096, 0, false)
+                .unwrap(),
+            AttentionBackend::Attn4
+        );
+        let img_agg_5090 = AttentionPolicy::for_image_model(InferenceProfile::Aggressive, SmArch::Sm120);
+        assert_eq!(
+            img_agg_5090
+                .effective_backend(SmArch::Sm120, 1, 0, 8, 4096, 0, false)
+                .unwrap(),
+            AttentionBackend::Sage3
         );
     }
 }

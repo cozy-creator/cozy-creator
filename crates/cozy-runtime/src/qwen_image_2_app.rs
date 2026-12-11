@@ -24,7 +24,7 @@ use qwen_image_2::{
     load_qwen2_lora_from_checkpoint,
 };
 use serde_json::Value;
-use strassen::adapter::{AttentionPolicy, QuantPolicy, parse_lora_key};
+use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy, parse_lora_key};
 use strassen::models::ModelFamily;
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::v1::adapter::LoraSet;
@@ -65,6 +65,8 @@ pub struct QwenImage2RequestExtras {
     pub drop_idx: usize,
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl Default for QwenImage2RequestExtras {
@@ -77,6 +79,8 @@ impl Default for QwenImage2RequestExtras {
             drop_idx: 0,
             output_format: ImageFormat::Png,
             hidden_states_path: None,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         }
     }
 }
@@ -172,6 +176,8 @@ impl QwenImage2RequestExtras {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+
         Ok(Self {
             reference_images,
             init_image,
@@ -180,6 +186,8 @@ impl QwenImage2RequestExtras {
             drop_idx,
             output_format,
             hidden_states_path,
+            profile,
+            attention_backend,
         })
     }
 
@@ -543,6 +551,11 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             writer,
         );
 
+        let attn_policy = crate::resolve_image_attention_policy(
+            extras.profile,
+            extras.attention_backend,
+            pipeline.engine().arch(),
+        )?;
         let denoise_res = pipeline.denoise_with_options(
             &latents_bf16,
             &text_hs.hidden_states_bf16,
@@ -551,7 +564,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             text_hs.seq_len,
             &sigmas,
             QuantPolicy::auto(),
-            AttentionPolicy::auto(),
+            attn_policy,
             &opts,
             &mut cbs,
         );
