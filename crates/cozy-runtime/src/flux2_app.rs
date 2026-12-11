@@ -597,7 +597,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     let decode_batch = |vae_decoder: &AutoencoderKlGpuDecoder,
                         denoised_latents: Vec<(u64, Vec<f32>)>,
                         actual_per_img_steps: u64,
-                        tile_vram_bytes: u64,
+                        tile_cfg: VaeTileConfig,
                         peak: &mut u64,
                         writer: &mut W|
      -> Result<(Vec<GeneratedImage>, bool)> {
@@ -611,12 +611,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             check_finite_rgb(&latent_f32)
                 .map_err(|e| Error::Kernel(format!("FLUX.2 latent: {e}")))?;
             let (rgb, vrep) = vae_decoder
-                .decode_host_f32_tiled(
-                    &latent_f32,
-                    params.width,
-                    params.height,
-                    VaeTileConfig::for_vram(tile_vram_bytes.min(vae_decoder.vram_budget_bytes())),
-                )
+                .decode_host_f32_tiled(&latent_f32, params.width, params.height, tile_cfg)
                 .map_err(|e| Error::Config(format!("FLUX.2 VAE decode: {e}")))?;
             *peak = (*peak).max(vrep.peak_vram_bytes);
 
@@ -793,17 +788,26 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 .vae_decoder
                 .as_ref()
                 .expect("FLUX.2 vae_decoder initialized above");
-            let free_for_vae = warm
-                .runner
-                .engine()
-                .mem_info()
-                .map(|(used, total)| total.saturating_sub(used))
-                .unwrap_or(vae_decoder.vram_budget_bytes());
+            const VAE_TIGHT_TILE_FREE_THRESHOLD_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+            let mem_info = warm.runner.engine().mem_info();
+            let total_vram_bytes = mem_info
+                .map(|(_, total)| total)
+                .unwrap_or_else(|| vae_decoder.vram_budget_bytes());
+            let tile_cfg = if mem_info.is_some_and(|(used, total)| {
+                total.saturating_sub(used) < VAE_TIGHT_TILE_FREE_THRESHOLD_BYTES
+            }) {
+                // Tighten to 512px (64-latent) tiles only when < 6 GiB free VRAM remains alongside
+                // the resident DiT, preserving total-VRAM tiling (`for_vram(total_vram_bytes)`) on
+                // high-VRAM GPUs (e.g. 80 GiB H100).
+                VaeTileConfig::for_vram(8 * 1024 * 1024 * 1024)
+            } else {
+                VaeTileConfig::for_vram(total_vram_bytes)
+            };
             let (images, dec_cancelled) = decode_batch(
                 vae_decoder,
                 denoised_latents,
                 actual_per_img_steps,
-                free_for_vae,
+                tile_cfg,
                 &mut peak_vram_bytes,
                 writer,
             )?;
@@ -882,7 +886,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         &vae_decoder,
         denoised_latents,
         actual_per_img_steps,
-        vae_decoder.vram_budget_bytes(),
+        VaeTileConfig::for_vram(vae_decoder.vram_budget_bytes()),
         &mut peak_vram_bytes,
         writer,
     )?;

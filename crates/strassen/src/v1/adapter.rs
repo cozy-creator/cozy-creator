@@ -771,11 +771,11 @@ impl AttentionPolicy {
             //   (12.52s vs 17.79s/step on MiniMax-H3) while preserving lossless structure on
             //   steps 1..dense_first_steps.
             // - Under `Aggressive`, allow 4-bit dense (`Attn4` on sm_80/86/89, `Sage3` on sm_120/121).
-            return Ok(match (self.profile, self.backend, arch) {
-                (InferenceProfile::Aggressive, _, SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89) => {
+            return Ok(match (self.profile, arch) {
+                (InferenceProfile::Aggressive, SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89) => {
                     AttentionBackend::Attn4
                 }
-                (InferenceProfile::Aggressive, _, SmArch::Sm120 | SmArch::Sm121) => {
+                (InferenceProfile::Aggressive, SmArch::Sm120 | SmArch::Sm121) => {
                     AttentionBackend::Sage3
                 }
                 _ => self.exact_backend,

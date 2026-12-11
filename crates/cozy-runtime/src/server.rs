@@ -58,13 +58,14 @@ use crate::kandinsky_6_app::{
     Kandinsky6Request, run_kandinsky6_synthetic_pipeline, write_kandinsky6_spool_outputs,
 };
 use crate::krea2_app::Krea2RequestExtras;
+use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
-use crate::llm_client::{
-    CONSUMER_GPU_VRAM_CEILING_BYTES, CozyLlamaClient, LlmClientConfig,
-    SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, SharedLlmClientCache,
-};
+use crate::llm_client::CozyLlamaClient;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-use crate::llm_client::terminate_shared_daemon_pid;
+use crate::llm_client::{
+    CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES, CONSUMER_GPU_VRAM_CEILING_BYTES,
+    SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, terminate_shared_daemon_pid,
+};
 use crate::ltx25_app::{
     Ltx25Request, run_ltx25_synthetic_pipeline, write_ltx25_spool_outputs,
 };
@@ -595,17 +596,18 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
             let Some((endpoint, pid)) = target else {
                 return 0;
             };
-            let before_bytes = varena::nvml_process_used_bytes(self.device, pid)
-                .unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES);
+            let before_nvml = varena::nvml_process_used_bytes(self.device, pid);
             let dev_spec = format!("cuda:{}", self.device);
-            let _ = SharedLlmClientCache::unload_detached_shared_daemon(
+            let unload_ok = SharedLlmClientCache::unload_detached_shared_daemon(
                 &self.shared_daemon,
                 &dev_spec,
             );
-            let mut after_bytes =
-                varena::nvml_process_used_bytes(self.device, pid).unwrap_or(0);
-            if after_bytes > SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES {
-                terminate_shared_daemon_pid(pid, Some(&endpoint));
+            let mut after_nvml = varena::nvml_process_used_bytes(self.device, pid);
+            let mut terminated = false;
+            if after_nvml.unwrap_or(0) > SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
+                && self.in_flight.load(Ordering::Acquire) == 0
+            {
+                terminated = terminate_shared_daemon_pid(pid, Some(&endpoint));
                 let mut sg = self
                     .shared_daemon
                     .lock()
@@ -613,13 +615,22 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 if sg.as_ref().is_some_and(|(_, p)| *p == pid) {
                     *sg = None;
                 }
-                after_bytes = varena::nvml_process_used_bytes(self.device, pid).unwrap_or(0);
+                after_nvml = varena::nvml_process_used_bytes(self.device, pid);
             }
-            let freed = before_bytes.saturating_sub(after_bytes);
+            let after_bytes = after_nvml.unwrap_or(0);
+            let freed = match before_nvml {
+                Some(before_bytes) => before_bytes.saturating_sub(after_bytes),
+                None if unload_ok || terminated => {
+                    FALLBACK_LLM_SIDECAR_VRAM_BYTES.saturating_sub(after_bytes)
+                }
+                None => 0,
+            };
             tracing::info!(
                 device = self.device,
                 pid,
                 endpoint = %endpoint.display(),
+                unload_ok,
+                terminated,
                 freed_mib = freed / (1024 * 1024),
                 after_mib = after_bytes / (1024 * 1024),
                 wanted_mib = wanted_bytes / (1024 * 1024),
@@ -631,9 +642,13 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         let pid = client.daemon_pid().unwrap_or(0);
         let is_shared = client.is_shared_daemon();
         let endpoint_opt = client.endpoint_path().map(Path::to_path_buf);
-        let before_bytes = if pid != 0 {
+        let before_nvml = if pid != 0 {
             varena::nvml_process_used_bytes(self.device, pid)
-                .unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES)
+        } else {
+            None
+        };
+        let before_bytes = if pid != 0 {
+            before_nvml.unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES)
         } else {
             0
         };
@@ -673,20 +688,12 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
             }
         }
 
-        tracing::info!(
-            device = self.device,
-            pid,
-            freed_mib = before_bytes / (1024 * 1024),
-            wanted_mib = wanted_bytes / (1024 * 1024),
-            soft_unload_ok,
-            is_shared,
-            "evicting idle cozy-llama sidecar on varena cooperative VRAM reclaim"
-        );
         // Drop outside the lock so waiting threads are not blocked while `ManagedLlamaProcess`
         // waits for child exit and CUDA context teardown.
         drop(client);
-        if is_shared && pid != 0 {
-            terminate_shared_daemon_pid(pid, endpoint_opt.as_deref());
+        let mut terminated = !is_shared;
+        if is_shared && pid != 0 && self.in_flight.load(Ordering::Acquire) == 0 {
+            terminated = terminate_shared_daemon_pid(pid, endpoint_opt.as_deref());
             let mut sg = self
                 .shared_daemon
                 .lock()
@@ -695,7 +702,30 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 *sg = None;
             }
         }
-        before_bytes
+        let after_bytes = if pid != 0 {
+            varena::nvml_process_used_bytes(self.device, pid).unwrap_or(0)
+        } else {
+            0
+        };
+        let freed = match before_nvml {
+            Some(before) => before.saturating_sub(after_bytes),
+            None if pid != 0 && (soft_unload_ok || terminated) => {
+                FALLBACK_LLM_SIDECAR_VRAM_BYTES.saturating_sub(after_bytes)
+            }
+            None => 0,
+        };
+        tracing::info!(
+            device = self.device,
+            pid,
+            freed_mib = freed / (1024 * 1024),
+            after_mib = after_bytes / (1024 * 1024),
+            wanted_mib = wanted_bytes / (1024 * 1024),
+            soft_unload_ok,
+            is_shared,
+            terminated,
+            "evicting idle cozy-llama sidecar on varena cooperative VRAM reclaim"
+        );
+        freed
     }
 }
 
@@ -4617,12 +4647,15 @@ impl ExecutorSession {
 
         self.ensure_external_vram_donor_registered();
         // On consumer GPUs (`<= 40 GiB`, e.g. RTX 4090 24 GiB / RTX 5090 32 GiB), proactively
-        // demote sibling constructions' warm GPU runners to host RAM before starting a different
-        // model (preserving PackedHostRegion + StepGraph VAs in host RAM while giving the incoming
-        // text encoder + DiT the full GPU VRAM), and reclaim oversized/unused `cozy-llama` VRAM.
+        // evict sibling constructions' warm runners completely before starting a different model
+        // (unlike datacenter GPUs that demote siblings to host RAM on `Map(Level::Ram)`, consumer
+        // hosts have tighter GPU VRAM and 30–32 GiB host-RAM budgets, so active `varena::Plan`
+        // phase plans and host-RAM slabs must be released cleanly before the incoming model loads),
+        // and reclaim oversized/unused `cozy-llama` VRAM.
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         if !self.config.cpu_smoke_mode && !self.devices.trim().is_empty() {
-            let dev = parse_first_cuda_device(&self.devices);
+            let devs = parse_all_cuda_devices(&self.devices);
+            let dev = devs[0];
             let total_vram = self
                 .llm_client_cache
                 .vram_budget_bytes
@@ -4631,24 +4664,22 @@ impl ExecutorSession {
                 let mut cleared_any = false;
                 for (name, other) in &mut self.constructions {
                     if name != &invoke.construction && other.warm_level.is_some() {
-                        // On consumer GPUs (`<= 40 GiB`), fully clear sibling warm runners when
-                        // switching models so active `varena::Plan` phase plans (e.g. streamed
-                        // MiniMax-H3 -> LTX-2.5) and host-RAM slabs on 30–32 GiB hosts are
-                        // released cleanly before the incoming model loads.
                         other.clear_warm_runner(false);
                         other.warm_level = None;
                         cleared_any = true;
                     }
                 }
                 if cleared_any {
-                    let _ = strassen::alloc::reclaim_idle(dev, true);
+                    for &d in &devs {
+                        let _ = strassen::alloc::reclaim_idle(d, true);
+                    }
                 }
                 let incoming_has_te = self
                     .constructions
                     .get(&invoke.construction)
                     .is_some_and(|c| c.text_encoder_binding.is_some());
                 let threshold = if incoming_has_te {
-                    7500 * 1024 * 1024
+                    CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES
                 } else {
                     SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
                 };
@@ -7702,6 +7733,22 @@ fn resolve_cuda_device_ordinal(devices: &str, cuda_visible_devices: Option<&str>
 fn parse_first_cuda_device(devices: &str) -> i32 {
     let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     resolve_cuda_device_ordinal(devices, cvd.as_deref())
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn parse_all_cuda_devices(devices: &str) -> Vec<i32> {
+    let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let mut ordinals = Vec::new();
+    for token in devices.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let ord = resolve_cuda_device_ordinal(token, cvd.as_deref());
+        if !ordinals.contains(&ord) {
+            ordinals.push(ord);
+        }
+    }
+    if ordinals.is_empty() {
+        ordinals.push(parse_first_cuda_device(devices));
+    }
+    ordinals
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]

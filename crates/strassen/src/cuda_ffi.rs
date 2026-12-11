@@ -8085,6 +8085,7 @@ pub mod varena_bridge {
         copy_stream: CuStream,
         lock: Mutex<()>,
         staging: Mutex<Vec<StagingSlot>>,
+        explicit_staging: bool,
         async_enabled: AtomicBool,
         ahead_enabled: AtomicBool,
         h2d_bytes_moved: AtomicU64,
@@ -8116,7 +8117,7 @@ pub mod varena_bridge {
         ) -> Result<Self> {
             let driver = runtime.driver_arc();
             let context = runtime.context();
-            let (copy_stream, staging) = {
+            let (copy_stream, staging, explicit_staging) = {
                 // SAFETY: `context` is the live primary context retained by `runtime`.
                 let _ctx = unsafe { driver.ctx_push_current(context) }?;
                 let copy_stream = if low_priority {
@@ -8129,6 +8130,7 @@ pub mod varena_bridge {
                     .and_then(|s| s.trim().parse::<usize>().ok())
                     .filter(|&mib| (4..=128).contains(&mib))
                     .map(|mib| mib * 1024 * 1024);
+                let explicit_staging = env_staging_bytes.is_some();
                 let primary_staging = env_staging_bytes.unwrap_or(PAGEABLE_STAGING_BYTES);
                 let mut staging = Vec::with_capacity(STAGING_SLOT_COUNT);
                 for _ in 0..STAGING_SLOT_COUNT {
@@ -8148,7 +8150,7 @@ pub mod varena_bridge {
                         Err(_) => break,
                     }
                 }
-                (copy_stream, staging)
+                (copy_stream, staging, explicit_staging)
             };
             Ok(Self {
                 driver,
@@ -8156,6 +8158,7 @@ pub mod varena_bridge {
                 copy_stream,
                 lock: Mutex::new(()),
                 staging: Mutex::new(staging),
+                explicit_staging,
                 async_enabled: AtomicBool::new(false),
                 ahead_enabled: AtomicBool::new(false),
                 h2d_bytes_moved: AtomicU64::new(0),
@@ -8579,8 +8582,7 @@ pub mod varena_bridge {
                     })?;
                 if !staging_guard.is_empty() {
                     let num_slots = staging_guard.len();
-                    let explicit_staging = std::env::var_os("STRASSEN_DMA_STAGING_MIB").is_some();
-                    let adaptive_cap = if !explicit_staging
+                    let adaptive_cap = if !self.explicit_staging
                         && num_slots >= 2
                         && copy_len < ADAPTIVE_HALF_WINDOW_THRESHOLD
                         && copy_len > ADAPTIVE_HALF_WINDOW_BYTES

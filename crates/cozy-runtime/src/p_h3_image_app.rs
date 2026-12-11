@@ -716,6 +716,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
 
         // 7. Discard the 4 dummy stereo audio rows (`denoise_out.target_audio`), unpatchify target
         //    image rows directly on GPU -> shared `H3ViTDecoder(PH3Image3d)` -> PNG/WebP encode.
+        #[cfg(feature = "cuda")]
         if let Some((used, total)) = engine.mem_info()
             && total.saturating_sub(used) < 4 * 1024 * 1024 * 1024
         {
