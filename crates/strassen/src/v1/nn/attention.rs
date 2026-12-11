@@ -507,7 +507,7 @@ impl Attention {
             let k_va = cuda.resolve_va(k)?;
             let v_va = cuda.resolve_va(v)?;
             let out_va = cuda.resolve_va(&out_target)?;
-            let bias_c = contiguous(ctx, bias)?;
+            let mut bias_c = contiguous(ctx, bias)?;
             let bias_dims = [
                 i32::try_from(bb).map_err(|_| Error::Config("row_bias batch dim overflows i32".into()))?,
                 i32::try_from(hb).map_err(|_| Error::Config("row_bias head dim overflows i32".into()))?,
@@ -515,6 +515,13 @@ impl Attention {
                 i32::try_from(kb).map_err(|_| Error::Config("row_bias seq_k dim overflows i32".into()))?,
             ];
             let bias_is_f32 = bias_c.dtype() == DType::F32;
+            let req_align =
+                crate::cuda_ffi::cudnn_sdpa_bias_required_alignment(bias_dims[3], bias_is_f32);
+            if !cuda.resolve_va(&bias_c)?.is_multiple_of(req_align) {
+                let mut aligned = ctx.alloc(bias_c.shape().to_vec(), bias_c.dtype())?;
+                copy_tensor_into(ctx, &bias_c, &mut aligned)?;
+                bias_c = aligned;
+            }
             let bias_key = crate::cuda_ffi::CudnnSdpaBiasKey {
                 dims: bias_dims,
                 is_f32: bias_is_f32,

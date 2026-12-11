@@ -1799,16 +1799,25 @@ impl Drop for PinnedHostBuf {
 /// Ulysses communication with attention compute on a separate stream without `unsafe` in callers.
 pub struct OwnedStream {
     driver: Arc<CudaDriver>,
+    context: ContextHandle,
     stream: CuStream,
 }
 
-// SAFETY: `CUstream` is an opaque CUDA driver handle owned exclusively by `OwnedStream`.
+// SAFETY: `CUstream` is an opaque CUDA driver handle owned exclusively by `OwnedStream`;
+// `ContextHandle` is `Send + Sync` and pushed/popped on drop.
 unsafe impl Send for OwnedStream {}
 
 impl OwnedStream {
-    pub fn new(driver: Arc<CudaDriver>) -> Result<Self> {
-        let stream = driver.stream_create(CU_STREAM_NON_BLOCKING)?;
-        Ok(Self { driver, stream })
+    pub fn new(driver: Arc<CudaDriver>, context: ContextHandle) -> Result<Self> {
+        let stream = {
+            let _ctx = driver.push_context(context)?;
+            driver.stream_create(CU_STREAM_NON_BLOCKING)?
+        };
+        Ok(Self {
+            driver,
+            context,
+            stream,
+        })
     }
 
     #[inline]
@@ -1817,7 +1826,8 @@ impl OwnedStream {
     }
 
     pub fn synchronize(&self) -> Result<()> {
-        // SAFETY: `self.stream` is a live `CUstream` owned by `self`.
+        let _ctx = self.driver.push_context(self.context)?;
+        // SAFETY: `self.stream` is a live `CUstream` owned by `self` on `self.context`.
         unsafe { self.driver.stream_synchronize(self.stream) }
     }
 }
@@ -1825,7 +1835,8 @@ impl OwnedStream {
 impl Drop for OwnedStream {
     fn drop(&mut self) {
         if !self.stream.is_null() {
-            // SAFETY: `self.stream` is owned exclusively by `self`.
+            let _ctx = self.driver.push_context(self.context).ok();
+            // SAFETY: `self.stream` is owned exclusively by `self` on `self.context`.
             let _ = unsafe { self.driver.stream_destroy(self.stream) };
             self.stream = std::ptr::null_mut();
         }
@@ -1836,16 +1847,25 @@ impl Drop for OwnedStream {
 /// cross-stream GPU ordering (`cuEventRecord` + `cuStreamWaitEvent`).
 pub struct SyncEvent {
     driver: Arc<CudaDriver>,
+    context: ContextHandle,
     event: CuEvent,
 }
 
-// SAFETY: `CUevent` is an opaque CUDA driver handle owned exclusively by `SyncEvent`.
+// SAFETY: `CUevent` is an opaque CUDA driver handle owned exclusively by `SyncEvent`;
+// `ContextHandle` is `Send + Sync` and pushed/popped on drop.
 unsafe impl Send for SyncEvent {}
 
 impl SyncEvent {
-    pub fn new(driver: Arc<CudaDriver>) -> Result<Self> {
-        let event = driver.event_create(CU_EVENT_DISABLE_TIMING)?;
-        Ok(Self { driver, event })
+    pub fn new(driver: Arc<CudaDriver>, context: ContextHandle) -> Result<Self> {
+        let event = {
+            let _ctx = driver.push_context(context)?;
+            driver.event_create(CU_EVENT_DISABLE_TIMING)?
+        };
+        Ok(Self {
+            driver,
+            context,
+            event,
+        })
     }
 
     /// Record this event on `stream`.
@@ -1864,7 +1884,8 @@ impl SyncEvent {
 impl Drop for SyncEvent {
     fn drop(&mut self) {
         if !self.event.is_null() {
-            // SAFETY: `self.event` is owned exclusively by `self`.
+            let _ctx = self.driver.push_context(self.context).ok();
+            // SAFETY: `self.event` is owned exclusively by `self` on `self.context`.
             let _ = unsafe { self.driver.event_destroy(self.event) };
             self.event = std::ptr::null_mut();
         }
@@ -2036,14 +2057,16 @@ impl CudaBlockGraphRuntime {
         TimingEvent::new(Arc::clone(&self.driver))
     }
 
-    /// Create a dedicated non-blocking CUDA stream bound to this runtime's driver.
+    /// Create a dedicated non-blocking CUDA stream bound to this runtime's primary CUDA context.
     pub fn create_non_blocking_stream(&self) -> Result<OwnedStream> {
-        OwnedStream::new(Arc::clone(&self.driver))
+        self.make_current()?;
+        OwnedStream::new(Arc::clone(&self.driver), ContextHandle(self.context))
     }
 
-    /// Create a lightweight non-timing CUDA event for cross-stream GPU synchronization.
+    /// Create a lightweight non-timing CUDA event bound to this runtime's primary CUDA context.
     pub fn create_sync_event(&self) -> Result<SyncEvent> {
-        SyncEvent::new(Arc::clone(&self.driver))
+        self.make_current()?;
+        SyncEvent::new(Arc::clone(&self.driver), ContextHandle(self.context))
     }
 
     /// Query `(free_bytes, total_bytes)` on the active GPU.
@@ -11492,16 +11515,12 @@ fn build_cudnn_gqa_sdpa_plan(
         }
         let bias_dims = [bb, hb, qb, kb];
         let bias_strides = [hb * qb * kb, qb * kb, kb, 1];
-        let (bias_dt, elem_bytes) = if bias.is_f32 {
-            (CUDNN_DATA_FLOAT, 4i64)
+        let bias_dt = if bias.is_f32 {
+            CUDNN_DATA_FLOAT
         } else {
-            (CUDNN_DATA_BFLOAT16, 2i64)
+            CUDNN_DATA_BFLOAT16
         };
-        let bias_align = if (kb * elem_bytes) % 16 == 0 {
-            16
-        } else {
-            elem_bytes
-        };
+        let bias_align = cudnn_sdpa_bias_required_alignment(bias.dims[3], bias.is_f32) as i64;
         let Some(t_bias) = scope.make_tensor(
             CUDNN_UID_BIAS,
             bias_dt,
@@ -11894,6 +11913,18 @@ fn build_cudnn_gqa_sdpa_plan(
     unsupported
 }
 
+/// Required byte alignment for a cuDNN 9 SDPA additive `row_bias` tensor of inner dimension
+/// `seq_k`: 16 bytes whenever a row's byte length is a multiple of 16, else element-size aligned.
+#[inline]
+pub(crate) const fn cudnn_sdpa_bias_required_alignment(seq_k: i32, is_f32: bool) -> u64 {
+    let elem_bytes = if is_f32 { 4u64 } else { 2u64 };
+    if seq_k > 0 && ((seq_k as u64) * elem_bytes).is_multiple_of(16) {
+        16
+    } else {
+        elem_bytes
+    }
+}
+
 /// Validate 16-byte pointer alignment and 8-BF16-element stride alignment required by cuDNN 9 GQA SDPA.
 #[inline]
 pub(crate) fn validate_cudnn_gqa_alignment(
@@ -12039,8 +12070,8 @@ pub(crate) fn try_cudnn_sdpa_bf16_ex(
         return Ok(false);
     }
     if let Some((b_ptr, b_key)) = bias {
-        let align = if b_key.is_f32 { 4u64 } else { 2u64 };
-        if b_ptr == 0 || !b_ptr.is_multiple_of(align) || b_key.dims[3] != seq_k {
+        let req_align = cudnn_sdpa_bias_required_alignment(b_key.dims[3], b_key.is_f32);
+        if b_ptr == 0 || !b_ptr.is_multiple_of(req_align) || b_key.dims[3] != seq_k {
             return Ok(false);
         }
     }
@@ -12292,6 +12323,15 @@ mod perf_fuse_ffi_tests {
         };
         assert_ne!(base, bias_f32);
         assert_ne!(bias_f32, bias_bf16);
+
+        // Alignment contract shared by `build_cudnn_gqa_sdpa_plan` and `try_cudnn_sdpa_bf16_ex`:
+        assert_eq!(cudnn_sdpa_bias_required_alignment(4096, true), 16);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(4096, false), 16);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(4, true), 16);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(4, false), 2);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(8, false), 16);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(3, true), 4);
+        assert_eq!(cudnn_sdpa_bias_required_alignment(3, false), 2);
     }
 
     #[test]

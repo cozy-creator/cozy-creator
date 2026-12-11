@@ -2654,9 +2654,29 @@ type RankWorkspaceMap = HashMap<(usize, usize, usize, usize, usize), UlyssesRank
 ///    communicators and workspace device buffers have been freed.
 #[cfg(feature = "cuda")]
 struct NcclCliqueState {
-    world: CliqueWorldHandle,
+    world: Option<CliqueWorldHandle>,
     workspaces: Vec<Mutex<RankWorkspaceMap>>,
     engines: Vec<Mutex<Option<Arc<Engine>>>>,
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for NcclCliqueState {
+    fn drop(&mut self) {
+        // 1. Close every rank's NCCL communicator FIRST while all workspace buffers & contexts live.
+        drop(self.world.take());
+        // 2. Drop each rank's workspace (`DeviceBuf`, `OwnedStream`, `SyncEvent`) with that rank's
+        //    retained CUDA primary context pushed onto the calling thread so `cuMemFree_v2`,
+        //    `cuStreamDestroy_v2`, and `cuEventDestroy_v2` always target the owning GPU context.
+        for (ws_lock, eng_lock) in self.workspaces.iter().zip(self.engines.iter()) {
+            let eng_guard = eng_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ctx = eng_guard
+                .as_ref()
+                .and_then(|e| e.cuda_inner().ok())
+                .and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
+            ws_lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        // 3. `self.engines` drops LAST, releasing each rank's retained CUDA primary context.
+    }
 }
 
 /// Multi-GPU process group powering transparent 1×–8× Ulysses Sequence Parallelism inside
@@ -2735,7 +2755,7 @@ impl ProcessGroup {
             let world = NcclWorld::new(devices)?;
             let world_size = world.world_size();
             let clique = Arc::new(NcclCliqueState {
-                world: CliqueWorldHandle::Owned(Box::new(world)),
+                world: Some(CliqueWorldHandle::Owned(Box::new(world))),
                 workspaces: (0..world_size)
                     .map(|_| Mutex::new(HashMap::new()))
                     .collect(),
@@ -2771,7 +2791,7 @@ impl ProcessGroup {
             )));
         }
         let clique = Arc::new(NcclCliqueState {
-            world: CliqueWorldHandle::Shared(world),
+            world: Some(CliqueWorldHandle::Shared(world)),
             workspaces: (0..world_size)
                 .map(|_| Mutex::new(HashMap::new()))
                 .collect(),
@@ -2789,10 +2809,10 @@ impl ProcessGroup {
     /// never hit page faults / Xid errors when aborting mid-All-to-All. No-op on single-GPU or CPU.
     pub fn revoke_on_cancel(&self, #[allow(unused_variables)] timeout: Duration) -> Result<()> {
         #[cfg(feature = "cuda")]
-        if let Some(ref clique) = self.clique {
-            return clique
-                .world
-                .revoke_and_wait_for_rank(Some(self.rank), timeout);
+        if let Some(ref clique) = self.clique
+            && let Some(ref world) = clique.world
+        {
+            return world.revoke_and_wait_for_rank(Some(self.rank), timeout);
         }
         Ok(())
     }
@@ -2801,7 +2821,7 @@ impl ProcessGroup {
     pub fn nccl_version(&self) -> Option<i32> {
         #[cfg(feature = "cuda")]
         if let Some(ref clique) = self.clique {
-            return Some(clique.world.version());
+            return clique.world.as_ref().map(|w| w.version());
         }
         None
     }
@@ -2868,7 +2888,11 @@ impl ProcessGroup {
                 "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
             )
         })?;
-        let comm = clique.world.rank(self.rank)?;
+        let comm = clique
+            .world
+            .as_ref()
+            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?
+            .rank(self.rank)?;
         let key = (global_seq_q, global_seq_kv, num_heads, head_dim, 2usize);
         let rt = cuda.runtime.try_lock().map_err(|_| {
             Error::Schedule(
@@ -2927,7 +2951,11 @@ impl ProcessGroup {
                 "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
             )
         })?;
-        let comm = clique.world.rank(self.rank)?;
+        let comm = clique
+            .world
+            .as_ref()
+            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?
+            .rank(self.rank)?;
         comm.all_gather(
             send_va,
             recv_va,
