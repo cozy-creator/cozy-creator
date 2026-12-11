@@ -184,6 +184,9 @@ pub struct AnimaPipeline {
     pub vae: Option<AnimaVae>,
     pub loras: Arc<LoraSet>,
     pub graphs_enabled: bool,
+    /// Batch `[cond, uncond]` into a single `B = 2` DiT pass on CFG steps whenever positive and
+    /// negative conditioning tensors match in shape/dtype and FBCache is disabled (default `true`).
+    pub batched_cfg: bool,
 }
 
 impl AnimaPipeline {
@@ -198,6 +201,7 @@ impl AnimaPipeline {
             vae,
             loras: LoraSet::empty_arc(),
             graphs_enabled: true,
+            batched_cfg: true,
         }
     }
 
@@ -213,6 +217,11 @@ impl AnimaPipeline {
 
     pub fn with_graphs_enabled(mut self, enabled: bool) -> Self {
         self.graphs_enabled = enabled;
+        self
+    }
+
+    pub fn with_batched_cfg(mut self, enabled: bool) -> Self {
+        self.batched_cfg = enabled;
         self
     }
 
@@ -423,15 +432,28 @@ impl AnimaPipeline {
         let mut fb_cond = use_fb.then(|| FirstBlockCacheState::new(params.first_block_cache));
         let mut fb_uncond = use_fb.then(|| FirstBlockCacheState::new(params.first_block_cache));
 
-        // Share ONE persistent staging tensor + ONE `StepGraph` across `cond` and `uncond`
-        // whenever `pos_embeds` and `neg_embeds` share shape & dtype (100% of canonical 512-token
-        // runs), eliminating dual-`StepGraph` slot collisions while halving `CUgraphExec` memory.
-        // For rare custom mismatched-shape negative embeddings, isolate `cond` and `uncond` into
-        // distinct engine slot namespaces (`0` vs `1`). Graphs always drop before `ctx` (no
-        // cross-request dangling persistent VAs on `WarmAnimaRunner`).
-        let share_embeds_staging = neg_embeds
+        // When `pos_embeds` and `neg_embeds` match in shape/dtype (100% of canonical 512-token
+        // runs) and FBCache is off, concatenate `[pos_embeds, neg_embeds]` into ONE persistent
+        // `[2, S_txt, D]` tensor and run CFG steps as a single `B = 2` DiT forward pass using
+        // isolated CUDA Graph slot namespaces (`0` for `B = 1` unguided steps, `1` for `B = 2` CFG
+        // steps). Otherwise, fall back to sequential `B = 1` `cond` + `uncond` passes (sharing one
+        // persistent staging buffer when shapes match, or dual namespaces when shapes differ).
+        // Graphs always drop before `ctx` (no cross-request dangling persistent VAs).
+        let embeds_match_shape = neg_embeds
             .as_ref()
             .is_some_and(|neg| neg.shape() == pos_embeds.shape() && neg.dtype() == pos_embeds.dtype());
+        let use_batched_cfg = self.batched_cfg && !use_fb && embeds_match_shape;
+        let batched_embeds = if use_batched_cfg {
+            let neg = neg_embeds.as_ref().expect("checked in embeds_match_shape");
+            let cat = nn::cat(&ctx, &[&pos_embeds, neg], 0)?;
+            let c = nn::contiguous(&ctx, &cat)?;
+            let mut persistent = ctx.alloc_persistent(c.dim_vec(), c.dtype())?;
+            nn::copy_into(&ctx, &c, &mut persistent)?;
+            Some(persistent)
+        } else {
+            None
+        };
+        let share_embeds_staging = !use_batched_cfg && embeds_match_shape;
         let mut active_embeds = if share_embeds_staging {
             Some(ctx.alloc_persistent(pos_embeds.dim_vec(), pos_embeds.dtype())?)
         } else {
@@ -440,6 +462,11 @@ impl AnimaPipeline {
         let graphs_active = self.graphs_enabled && engine.is_cuda() && !use_fb;
         let (mut graph_cond, mut graph_uncond) =
             anima_step_graphs(graphs_active, share_embeds_staging);
+        let mut latents_b2_f32 = if use_batched_cfg {
+            vec![0.0f32; lat_numel * 2]
+        } else {
+            Vec::new()
+        };
 
         // 4. Denoising loop (strict-FP32 Euler integration + CFG interval + rectified-flow inpaint).
         for i in 0..total_steps {
@@ -464,59 +491,82 @@ impl AnimaPipeline {
             let dt = (sigma_next - sigma) as f32;
             let t_norm = sigma as f32;
             let allow_fb_skip = i > 0 && i + 1 < total_steps;
-
-            let lat_bf16 = ctx.from_host_f32_as_bf16(&latents_f32, [1, lat_c, lat_h, lat_w])?;
-            if let Some(ref mut staged) = active_embeds {
-                nn::copy_into(&ctx, &pos_embeds, staged)?;
-            }
-            let cond_embeds = active_embeds.as_ref().unwrap_or(&pos_embeds);
-            let cond_out = self.transformer.forward(
-                &mut ctx,
-                &lat_bf16,
-                t_norm,
-                cond_embeds,
-                &rope,
-                graph_cond.as_mut(),
-                fb_cond.as_mut(),
-                allow_fb_skip,
-            )?;
-            let cond_f32 = ctx.to_host_f32(&cond_out)?;
-
             let guided = neg_embeds.is_some()
                 && cfg_active_at_step(i, total_steps, params.guidance_scale, interval);
 
-            if guided {
-                let neg = neg_embeds.as_ref().expect("checked is_some");
-                ctx.begin_step();
-                let lat_bf16_u =
-                    ctx.from_host_f32_as_bf16(&latents_f32, [1, lat_c, lat_h, lat_w])?;
-                if let Some(ref mut staged) = active_embeds {
-                    nn::copy_into(&ctx, neg, staged)?;
-                }
-                let (uncond_embeds, uncond_graph) = if let Some(ref staged) = active_embeds {
-                    (staged, graph_cond.as_mut())
-                } else {
-                    (neg, graph_uncond.as_mut())
-                };
-                let uncond_out = self.transformer.forward(
+            if guided && let Some(ref b2_embeds) = batched_embeds {
+                latents_b2_f32[..lat_numel].copy_from_slice(&latents_f32);
+                latents_b2_f32[lat_numel..].copy_from_slice(&latents_f32);
+                let lat_b2_bf16 =
+                    ctx.from_host_f32_as_bf16(&latents_b2_f32, [2, lat_c, lat_h, lat_w])?;
+                let out_b2 = self.transformer.forward(
                     &mut ctx,
-                    &lat_bf16_u,
+                    &lat_b2_bf16,
                     t_norm,
-                    uncond_embeds,
+                    b2_embeds,
                     &rope,
-                    uncond_graph,
-                    fb_uncond.as_mut(),
-                    allow_fb_skip,
+                    graph_uncond.as_mut(),
+                    None,
+                    false,
                 )?;
-                let uncond_f32 = ctx.to_host_f32(&uncond_out)?;
+                let out_b2_f32 = ctx.to_host_f32(&out_b2)?;
+                let (cond_f32, uncond_f32) = out_b2_f32.split_at(lat_numel);
                 let g = params.guidance_scale;
                 for k in 0..lat_numel {
                     let pred = uncond_f32[k] + g * (cond_f32[k] - uncond_f32[k]);
                     latents_f32[k] += dt * pred;
                 }
             } else {
-                for k in 0..lat_numel {
-                    latents_f32[k] += dt * cond_f32[k];
+                let lat_bf16 = ctx.from_host_f32_as_bf16(&latents_f32, [1, lat_c, lat_h, lat_w])?;
+                if let Some(ref mut staged) = active_embeds {
+                    nn::copy_into(&ctx, &pos_embeds, staged)?;
+                }
+                let cond_embeds = active_embeds.as_ref().unwrap_or(&pos_embeds);
+                let cond_out = self.transformer.forward(
+                    &mut ctx,
+                    &lat_bf16,
+                    t_norm,
+                    cond_embeds,
+                    &rope,
+                    graph_cond.as_mut(),
+                    fb_cond.as_mut(),
+                    allow_fb_skip,
+                )?;
+                let cond_f32 = ctx.to_host_f32(&cond_out)?;
+
+                if guided {
+                    let neg = neg_embeds.as_ref().expect("checked is_some");
+                    ctx.begin_step();
+                    let lat_bf16_u =
+                        ctx.from_host_f32_as_bf16(&latents_f32, [1, lat_c, lat_h, lat_w])?;
+                    if let Some(ref mut staged) = active_embeds {
+                        nn::copy_into(&ctx, neg, staged)?;
+                    }
+                    let (uncond_embeds, uncond_graph) = if let Some(ref staged) = active_embeds {
+                        (staged, graph_cond.as_mut())
+                    } else {
+                        (neg, graph_uncond.as_mut())
+                    };
+                    let uncond_out = self.transformer.forward(
+                        &mut ctx,
+                        &lat_bf16_u,
+                        t_norm,
+                        uncond_embeds,
+                        &rope,
+                        uncond_graph,
+                        fb_uncond.as_mut(),
+                        allow_fb_skip,
+                    )?;
+                    let uncond_f32 = ctx.to_host_f32(&uncond_out)?;
+                    let g = params.guidance_scale;
+                    for k in 0..lat_numel {
+                        let pred = uncond_f32[k] + g * (cond_f32[k] - uncond_f32[k]);
+                        latents_f32[k] += dt * pred;
+                    }
+                } else {
+                    for k in 0..lat_numel {
+                        latents_f32[k] += dt * cond_f32[k];
+                    }
                 }
             }
 
@@ -1686,5 +1736,124 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out_mismatch_g.latents_f32, out_mismatch_e.latents_f32);
+    }
+
+    #[test]
+    fn anima_pipeline_batched_cfg_matches_unbatched_cfg_exact() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let dit_cfg = AnimaConfig::tiny_test();
+        let cond_cfg = AnimaTextConditionerConfig::tiny_test();
+
+        let make_pipe = |batched_cfg: bool| -> AnimaPipeline {
+            let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 511);
+            let transformer = CosmosTransformer3DModel::load(&dit_cfg, &dit_loader).unwrap();
+            let cond_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 512);
+            let conditioner = AnimaTextConditioner::load(cond_cfg.clone(), &cond_loader).unwrap();
+            AnimaPipeline::new(transformer, conditioner, None)
+                .with_graphs_enabled(false)
+                .with_batched_cfg(batched_cfg)
+        };
+
+        let mut pipe_batched = make_pipe(true);
+        let mut pipe_seq = make_pipe(false);
+        assert!(pipe_batched.batched_cfg);
+        assert!(!pipe_seq.batched_cfg);
+
+        let side = pipe_batched.pixel_stride() * 2;
+        let encode_bf16 = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+            }
+            out
+        };
+        let pos_qwen = encode_bf16(
+            &(0..4 * cond_cfg.source_dim)
+                .map(|i| 0.3 * ((i as f32) * 0.13).sin() + 0.2)
+                .collect::<Vec<_>>(),
+        );
+        let neg_qwen = encode_bf16(
+            &(0..4 * cond_cfg.source_dim)
+                .map(|i| -0.4 * ((i as f32) * 0.19).cos() - 0.25)
+                .collect::<Vec<_>>(),
+        );
+        let pos_t5 = [4u32, 8, 12, 1];
+        let neg_t5 = [19u32, 7, 2, 3];
+
+        // 10-step run with canonical CFG interval [0.15, 0.70):
+        // step 0 unguided (B=1), steps 1..7 guided (B=2), steps 7..10 unguided (B=1).
+        let params = AnimaGenerateParams {
+            width: side,
+            height: side,
+            steps: 10,
+            guidance_scale: 4.0,
+            cfg_interval: (0.15, 0.70),
+            first_block_cache: 0.0,
+            seed: 99,
+            shift: 3.0,
+            start_image: None,
+            inpaint: None,
+        };
+
+        let out_batched = pipe_batched
+            .generate(
+                Arc::clone(&engine),
+                &params,
+                &pos_qwen,
+                4,
+                &pos_t5,
+                Some((&neg_qwen, 4, &neg_t5)),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        let out_seq = pipe_seq
+            .generate(
+                Arc::clone(&engine),
+                &params,
+                &pos_qwen,
+                4,
+                &pos_t5,
+                Some((&neg_qwen, 4, &neg_t5)),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+
+        assert_eq!(out_batched.latents_f32.len(), out_seq.latents_f32.len());
+        let max_abs_diff = out_batched
+            .latents_f32
+            .iter()
+            .zip(out_seq.latents_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_diff < 1e-4,
+            "batched B=2 CFG drifted from sequential 2x B=1 CFG: max_abs_diff={max_abs_diff}"
+        );
+
+        // Also verify CFG actually changed the output compared to unguided (`neg_inputs = None`).
+        let out_unguided = pipe_batched
+            .generate(
+                Arc::clone(&engine),
+                &params,
+                &pos_qwen,
+                4,
+                &pos_t5,
+                None,
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+        let cfg_effect = out_batched
+            .latents_f32
+            .iter()
+            .zip(out_unguided.latents_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            cfg_effect > 1e-4,
+            "batched CFG must visibly differ from unguided pass (max_diff={cfg_effect})"
+        );
     }
 }
