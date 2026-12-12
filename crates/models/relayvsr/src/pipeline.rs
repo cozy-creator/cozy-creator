@@ -21,8 +21,8 @@ use strassen::{Error, Result};
 
 use crate::attention::{persist_tensor, upload_f32_in_dtype};
 use crate::config::{FRAME_STRIDE, RelayVsrConfig};
-use crate::flash_vsr::{FlashCondition, FlashDecodeCache, FlashVsr};
-use crate::wan_vsr::{KvRingCache, WanVsr};
+use crate::flash_vsr::{FlashCondition, FlashConditionCache, FlashDecodeCache, FlashVsr};
+use crate::wan_vsr::{KvRingCache, WanKeyframeCache, WanVsr};
 
 /// Minimum allowed streaming window size (`window_size >= 2`).
 pub const MIN_WINDOW_SIZE: usize = 2;
@@ -235,42 +235,15 @@ pub fn frame_rgb8_to_padded_tensor(
 
 /// 2D bilinear interpolation (`F.interpolate(..., mode="bilinear", align_corners=False)`)
 /// over 4D NCHW `[B, C, H_in, W_in] -> [B, C, out_h, out_w]`.
+///
+/// Executes natively on GPU (`nn::interpolate_2d_bilinear`, zero D2H/H2D round-trip) and CPU.
 pub fn bilinear_upsample_2d(
     ctx: &StepCtx,
     x: &Tensor,
     out_h: usize,
     out_w: usize,
 ) -> Result<Tensor> {
-    x.validate_live()?;
-    if x.ndim() != 4 {
-        return Err(Error::Config(format!(
-            "bilinear_upsample_2d expects 4D [B, C, H, W], got {:?}",
-            x.shape()
-        )));
-    }
-    if out_h == 0 || out_w == 0 {
-        return Err(Error::Config(format!(
-            "bilinear_upsample_2d requires positive output dims, got ({out_h}, {out_w})"
-        )));
-    }
-    let (b, c, in_h, in_w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
-    if in_h == 0 || in_w == 0 {
-        return Err(Error::Config(format!(
-            "bilinear_upsample_2d requires positive input dims, got ({in_h}, {in_w})"
-        )));
-    }
-    if in_h == out_h && in_w == out_w {
-        return Ok(nn::contiguous(ctx, x)?.with_layout(Layout::Nchw));
-    }
-
-    let x_c = nn::contiguous(ctx, x)?;
-    let vals = ctx.to_host_f32(&x_c)?;
-    let planes = b
-        .checked_mul(c)
-        .ok_or_else(|| Error::Config("bilinear_upsample_2d plane count overflow".into()))?;
-    let out_vals = bilinear_interpolate_planes_f32_par(&vals, planes, in_h, in_w, out_h, out_w);
-    Ok(upload_f32_in_dtype(ctx, &out_vals, &[b, c, out_h, out_w], x.dtype())?
-        .with_layout(Layout::Nchw))
+    nn::interpolate_2d_bilinear(ctx, x, out_h, out_w, false)
 }
 
 #[inline]
@@ -283,56 +256,6 @@ fn bicubic_keys_weight_f32(x: f32) -> f32 {
     } else {
         0.0
     }
-}
-
-/// Rayon-parallelized separable f32 bilinear interpolation (`align_corners = false`).
-fn bilinear_interpolate_planes_f32_par(
-    src: &[f32],
-    planes: usize,
-    in_h: usize,
-    in_w: usize,
-    out_h: usize,
-    out_w: usize,
-) -> Vec<f32> {
-    let x_taps: Vec<(usize, usize, f32, f32)> = (0..out_w)
-        .map(|ox| {
-            let sx = (((ox as f32) + 0.5) * (in_w as f32) / (out_w as f32) - 0.5)
-                .clamp(0.0, (in_w - 1) as f32);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(in_w - 1);
-            let dx = sx - (x0 as f32);
-            (x0, x1, 1.0 - dx, dx)
-        })
-        .collect();
-    let y_taps: Vec<(usize, usize, f32, f32)> = (0..out_h)
-        .map(|oy| {
-            let sy = (((oy as f32) + 0.5) * (in_h as f32) / (out_h as f32) - 0.5)
-                .clamp(0.0, (in_h - 1) as f32);
-            let y0 = sy.floor() as usize;
-            let y1 = (y0 + 1).min(in_h - 1);
-            let dy = sy - (y0 as f32);
-            (y0, y1, 1.0 - dy, dy)
-        })
-        .collect();
-    let in_plane = in_h * in_w;
-    let out_plane = out_h * out_w;
-    let mut out = vec![0.0f32; planes * out_plane];
-    out.par_chunks_mut(out_w)
-        .enumerate()
-        .for_each(|(global_row, dst_row)| {
-            let p = global_row / out_h;
-            let oy = global_row % out_h;
-            let (y0, y1, wy0, wy1) = y_taps[oy];
-            let r0 = &src[p * in_plane + y0 * in_w..p * in_plane + (y0 + 1) * in_w];
-            let r1 = &src[p * in_plane + y1 * in_w..p * in_plane + (y1 + 1) * in_w];
-            for (ox, slot) in dst_row.iter_mut().enumerate() {
-                let (x0, x1, wx0, wx1) = x_taps[ox];
-                let top = r0[x0] * wx0 + r0[x1] * wx1;
-                let bot = r1[x0] * wx0 + r1[x1] * wx1;
-                *slot = top * wy0 + bot * wy1;
-            }
-        });
-    out
 }
 
 /// Rayon-parallelized separable f32 bicubic resize (`align_corners = false`, Keys `a = -0.75`,
@@ -462,9 +385,18 @@ pub fn finish_frame_to_rgb8(
         let crop_f32 = ctx.to_host_f32(&cropped)?;
         strassen_media::resize::resize_area_chw_f32(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
             .map_err(|e| Error::Config(e.to_string()))?
+    } else if ctx.engine().is_cuda()
+        && crop_w.saturating_mul(fit_w) <= 16_000_000
+        && crop_h.saturating_mul(fit_h) <= 16_000_000
+    {
+        // Fast GPU separable Keys bicubic (cached 1D weight matrices + cuBLASLt linear_f32)
+        // followed by a single D2H transfer (exact Keys a = -0.75 parity with host bicubic).
+        ctx.scope(|s| {
+            let resized = nn::interpolate_2d_bicubic(s, &cropped, fit_h, fit_w, false)?;
+            s.to_host_f32(&resized)
+        })?
     } else {
-        // Single D2H + Rayon-parallelized separable f32 bicubic directly on host (eliminates
-        // the double D2H -> 1-thread FP64 bicubic -> H2D -> D2H round-trip!).
+        // Host Rayon-parallelized separable f32 bicubic fallback (CPU or >16M weight matrix).
         let crop_f32 = ctx.to_host_f32(&cropped)?;
         resize_bicubic_chw_f32_par(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
     };
@@ -499,8 +431,18 @@ pub fn finish_frame_to_rgb8(
 pub use strassen_components::fixture::DeterministicNormalRng as DeterministicNoiseRng;
 
 /// End-to-end streaming RelayVSR video super-resolution pipeline (`WanVSR` -> `FlashVSR`).
+///
+/// Retains reusable fixed-VA persistent caches (`FlashDecodeCache`, `FlashConditionCache`,
+/// `WanKeyframeCache`) across warm invokes so CUDA graphs, static prompt KVs, and staging
+/// buffers survive across requests and release cleanly via [`Self::clear_ephemera`].
+///
+/// Field declaration order is safety-critical: cached `StepGraph` owners drop BEFORE `wan`/`flash`
+/// weights and any owning `Engine`.
 #[derive(Debug)]
 pub struct RelayVsrPipeline {
+    decode_cache: Option<FlashDecodeCache>,
+    condition_cache: Option<FlashConditionCache>,
+    wan_cache: Option<WanKeyframeCache>,
     pub wan: WanVsr,
     pub flash: FlashVsr,
     pub dtype: DType,
@@ -527,7 +469,14 @@ impl RelayVsrPipeline {
         config.validate()?;
         let wan = WanVsr::load(wan_loader, &config.wan)?;
         let flash = FlashVsr::load(flash_loader, &config.flash)?;
-        Ok(Self { wan, flash, dtype })
+        Ok(Self {
+            decode_cache: None,
+            condition_cache: None,
+            wan_cache: None,
+            wan,
+            flash,
+            dtype,
+        })
     }
 
     /// Construct from already-loaded [`WanVsr`] and [`FlashVsr`] modules.
@@ -539,7 +488,40 @@ impl RelayVsrPipeline {
                 wan.config.out_channels, flash.config.condition_channels
             )));
         }
-        Ok(Self { wan, flash, dtype })
+        Ok(Self {
+            decode_cache: None,
+            condition_cache: None,
+            wan_cache: None,
+            wan,
+            flash,
+            dtype,
+        })
+    }
+
+    /// Release all cached persistent GPU staging buffers and captured `StepGraph`s
+    /// (`FlashDecodeCache`, `FlashConditionCache`, `WanKeyframeCache`) cleanly on VRAM pressure
+    /// or warm-runner eviction.
+    pub fn clear_ephemera(&mut self) {
+        if let Some(ref mut c) = self.decode_cache {
+            c.clear();
+        }
+        self.decode_cache = None;
+        if let Some(ref mut c) = self.condition_cache {
+            c.clear();
+        }
+        self.condition_cache = None;
+        if let Some(ref mut c) = self.wan_cache {
+            c.clear();
+        }
+        self.wan_cache = None;
+    }
+
+    /// True when any persistent warm streaming cache (`decode` / `condition` / `wan`) is populated.
+    #[inline]
+    pub fn has_warm_caches(&self) -> bool {
+        self.decode_cache.as_ref().is_some_and(|c| !c.is_empty())
+            || self.condition_cache.as_ref().is_some_and(|c| !c.is_empty())
+            || self.wan_cache.as_ref().is_some_and(|c| !c.is_empty())
     }
 
     /// Generate and prime one keyframe condition from a padded LR frame `[1, 3, h_pad, w_pad]`:
@@ -586,6 +568,54 @@ impl RelayVsrPipeline {
             persist_tensor(s, &key_latent)
         })?;
         self.flash.condition(ctx, &latent)
+    }
+
+    /// Cached streaming variant of [`Self::make_keyframe_condition`] using persistent
+    /// [`WanKeyframeCache`] and [`FlashConditionCache`] (`StepGraph` capture/replay across
+    /// keyframes and warm requests).
+    fn make_keyframe_condition_cached(
+        &mut self,
+        ctx: &mut StepCtx,
+        padded_frame: &Tensor,
+        rng: &mut DeterministicNoiseRng,
+        wan_cache: &mut WanKeyframeCache,
+        condition_cache: &mut FlashConditionCache,
+    ) -> Result<FlashCondition> {
+        padded_frame.validate_live()?;
+        let (b, _, h, w) = (
+            padded_frame.dim(0)?,
+            padded_frame.dim(1)?,
+            padded_frame.dim(2)?,
+            padded_frame.dim(3)?,
+        );
+        let h4 = h
+            .checked_mul(4)
+            .ok_or_else(|| Error::Config("RelayVsrPipeline 4x height overflow".into()))?;
+        let w4 = w
+            .checked_mul(4)
+            .ok_or_else(|| Error::Config("RelayVsrPipeline 4x width overflow".into()))?;
+        let lh = h4 / 16;
+        let lw = w4 / 16;
+        let noise_numel = b
+            .checked_mul(self.wan.config.in_channels)
+            .and_then(|v| v.checked_mul(lh))
+            .and_then(|v| v.checked_mul(lw))
+            .ok_or_else(|| Error::Config("RelayVsrPipeline noise numel overflow".into()))?;
+        let noise_vals = rng.next_gaussian_vec(noise_numel);
+
+        let latent = ctx.scope_mut(|s| {
+            let frame_cast = nn::to_dtype(s, padded_frame, self.dtype)?;
+            let upsampled_4x = bilinear_upsample_2d(s, &frame_cast, h4, w4)?;
+            let noise = upload_f32_in_dtype(
+                s,
+                &noise_vals,
+                &[b, self.wan.config.in_channels, lh, lw],
+                self.dtype,
+            )?;
+            let key_latent = self.wan.keyframe_cached(s, &upsampled_4x, &noise, wan_cache)?;
+            persist_tensor(s, &key_latent)
+        })?;
+        self.flash.condition_cached(ctx, &latent, condition_cache)
     }
 
     /// Stream an ordered sequence of already-padded `[1, 3, h_pad, w_pad]` frames (`h_pad, w_pad`
@@ -641,30 +671,83 @@ impl RelayVsrPipeline {
         }
 
         let mut rng = DeterministicNoiseRng::new(options.seed);
-        let mut ring = self.wan.new_ring()?;
-        let mut decode_cache = FlashDecodeCache::new(ctx.engine().is_cuda());
-        let mut keyframes_generated = 0usize;
+        let use_graphs = ctx.engine().is_cuda();
+        let mut decode_cache = self
+            .decode_cache
+            .take()
+            .unwrap_or_else(|| FlashDecodeCache::new(use_graphs));
+        let mut condition_cache = self
+            .condition_cache
+            .take()
+            .unwrap_or_else(|| FlashConditionCache::new(use_graphs));
+        let mut wan_cache = match self.wan_cache.take() {
+            Some(mut c) => {
+                c.reset_stream();
+                c
+            }
+            None => WanKeyframeCache::new(self.wan.config.ring_keyframes, use_graphs)?,
+        };
 
-        ctx.check_cancelled()?;
-        let mut start_frame = ctx.scope(|s| load_padded(s, 0))?;
-        let mut start_cond = self.make_keyframe_condition(ctx, &start_frame, &mut ring, &mut rng)?;
-        keyframes_generated += 1;
+        let result = (|| -> Result<usize> {
+            let mut keyframes_generated = 0usize;
 
-        let stride = options.window_size - 1;
-        let mut pending: Vec<Tensor> = Vec::with_capacity(stride);
-        let mut is_first_window = true;
-
-        for idx in 1..frame_count {
             ctx.check_cancelled()?;
-            pending.push(ctx.scope(|s| load_padded(s, idx))?);
-            if pending.len() == stride {
-                let end_cond = self.make_keyframe_condition(
-                    ctx,
-                    pending.last().expect("non-empty pending"),
-                    &mut ring,
-                    &mut rng,
-                )?;
-                keyframes_generated += 1;
+            let mut start_frame = ctx.scope(|s| load_padded(s, 0))?;
+            let mut start_cond = self.make_keyframe_condition_cached(
+                ctx,
+                &start_frame,
+                &mut rng,
+                &mut wan_cache,
+                &mut condition_cache,
+            )?;
+            keyframes_generated += 1;
+
+            let stride = options.window_size - 1;
+            let mut pending: Vec<Tensor> = Vec::with_capacity(stride);
+            let mut is_first_window = true;
+
+            for idx in 1..frame_count {
+                ctx.check_cancelled()?;
+                pending.push(ctx.scope(|s| load_padded(s, idx))?);
+                if pending.len() == stride {
+                    let end_cond = self.make_keyframe_condition_cached(
+                        ctx,
+                        pending.last().expect("non-empty pending"),
+                        &mut rng,
+                        &mut wan_cache,
+                        &mut condition_cache,
+                    )?;
+                    keyframes_generated += 1;
+                    self.decode_window_inline(
+                        ctx,
+                        &start_frame,
+                        &pending,
+                        &start_cond,
+                        &end_cond,
+                        is_first_window,
+                        &mut decode_cache,
+                        &mut emit,
+                    )?;
+                    is_first_window = false;
+                    start_frame = pending.pop().expect("non-empty pending");
+                    start_cond = end_cond;
+                    pending.clear();
+                }
+            }
+
+            if !pending.is_empty() || is_first_window {
+                let end_cond = if let Some(last) = pending.last() {
+                    keyframes_generated += 1;
+                    self.make_keyframe_condition_cached(
+                        ctx,
+                        last,
+                        &mut rng,
+                        &mut wan_cache,
+                        &mut condition_cache,
+                    )?
+                } else {
+                    start_cond.clone()
+                };
                 self.decode_window_inline(
                     ctx,
                     &start_frame,
@@ -675,33 +758,25 @@ impl RelayVsrPipeline {
                     &mut decode_cache,
                     &mut emit,
                 )?;
-                is_first_window = false;
-                start_frame = pending.pop().expect("non-empty pending");
-                start_cond = end_cond;
-                pending.clear();
             }
-        }
 
-        if !pending.is_empty() || is_first_window {
-            let end_cond = if let Some(last) = pending.last() {
-                keyframes_generated += 1;
-                self.make_keyframe_condition(ctx, last, &mut ring, &mut rng)?
-            } else {
-                start_cond.clone()
-            };
-            self.decode_window_inline(
-                ctx,
-                &start_frame,
-                &pending,
-                &start_cond,
-                &end_cond,
-                is_first_window,
-                &mut decode_cache,
-                &mut emit,
-            )?;
-        }
+            Ok(keyframes_generated)
+        })();
 
-        Ok(keyframes_generated)
+        // Persist warm caches back onto `self` on success (or drop cleanly on error).
+        if result.is_ok() {
+            self.decode_cache = Some(decode_cache);
+            self.condition_cache = Some(condition_cache);
+            self.wan_cache = Some(wan_cache);
+        } else {
+            if ctx.engine().is_cuda() {
+                let _ = ctx.engine().sync_compute();
+            }
+            decode_cache.clear();
+            condition_cache.clear();
+            wan_cache.clear();
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]

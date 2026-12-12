@@ -26,9 +26,9 @@ pub use config::{
     looks_like_wan_vsr_component,
 };
 pub use flash_vsr::{
-    FlashAttention, FlashBlock, FlashCondition, FlashConditionEncoder, FlashDecodeCache,
-    FlashDecodeKey, FlashHistory, FlashLrEncoder, FlashShared, FlashSwiGlu, FlashVsr,
-    build_flash_rope_table,
+    FlashAttention, FlashBlock, FlashCondition, FlashConditionCache, FlashConditionEncoder,
+    FlashConditionKey, FlashDecodeCache, FlashDecodeKey, FlashHistory, FlashLrEncoder, FlashShared,
+    FlashSwiGlu, FlashVsr, build_flash_rope_table,
 };
 pub use pipeline::{
     AspectRatio, DEFAULT_WINDOW_SIZE, DeterministicNoiseRng, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE,
@@ -36,6 +36,6 @@ pub use pipeline::{
     finish_frame_to_rgb8, frame_rgb8_to_padded_tensor, output_sizes,
 };
 pub use wan_vsr::{
-    KvRingCache, WanAttention, WanBlock, WanConditionEmbedder, WanLqProj, WanShared, WanVsr,
-    build_wan_rope_table,
+    KvRingCache, WanAttention, WanBlock, WanConditionEmbedder, WanKeyframeCache, WanLqProj,
+    WanShared, WanVsr, build_wan_rope_table,
 };

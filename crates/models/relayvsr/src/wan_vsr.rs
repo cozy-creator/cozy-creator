@@ -6,9 +6,10 @@
 //! keyframes through an unrotated KV ring cache (`KvRingCache`) and shifted-inward 2D
 //! [`window_attention`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use strassen::v1::ctx::StepCtx;
+use strassen::v1::graph::{GraphStats, StepGraph, geometry_hash};
 use strassen::v1::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, LayerNorm, Linear,
     LinearPrologue, RMSNorm, RMSNorm2d, RopeLayout, RopeTable, UlyssesMode,
@@ -29,6 +30,249 @@ struct StaticPromptKvCache {
     temb: Tensor,
     projected: Tensor,
     cross_kv: Vec<(Tensor, Tensor)>,
+}
+
+/// Exclusive `StepGraph` slot-namespace base for [`WanKeyframeCache`] (`0x8000..=0xFFFF`),
+/// disjoint from `FlashDecodeCache` (`0x0000..0x4000`) and `FlashConditionCache` (`0x4000..0x8000`).
+const WAN_KEYFRAME_NS_BASE: u16 = 0x8000;
+
+/// Geometry key identifying a fixed-VA [`WanKeyframeState`] allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct WanKeyframeGeomKey {
+    batch: usize,
+    ph: usize,
+    pw: usize,
+    dtype: DType,
+}
+
+/// Field declaration order is safety-critical: `graphs` MUST drop before persistent tensors so
+/// `cuGraphExecDestroy` always runs before freeing any device VAs baked into the graphs.
+#[derive(Debug)]
+struct WanKeyframeState {
+    graphs: HashMap<usize, StepGraph>,
+    key: WanKeyframeGeomKey,
+    x: Tensor,
+    /// Up to `context - 1` fixed-VA ring slots (`[slot][block_idx] -> (k, v)`).
+    prev_slots: Vec<Vec<(Tensor, Tensor)>>,
+    /// Fixed-VA output buffer for the current keyframe's unrotated `(k, v)` per block.
+    cur_slot: Vec<(Tensor, Tensor)>,
+    /// Fixed-VA 1-frame query RoPE table updated in-place before graph execution.
+    q_rope: RopeTable,
+    /// Fixed-VA `num_slots`-frame key RoPE tables updated in-place before graph execution.
+    k_ropes: HashMap<usize, RopeTable>,
+    /// Global keyframe indices currently stored in `prev_slots[0..prev_frame_ids.len()]`.
+    prev_frame_ids: Vec<usize>,
+    /// Ring cursor for overwriting the oldest entry in `prev_slots` once full.
+    next_evict_slot: usize,
+    /// Global keyframe counter within the active video stream.
+    count: usize,
+}
+
+/// Persistent fixed-VA state, static prompt KV cache, and per-ring-depth `StepGraph` cache for
+/// [`WanVsr::keyframe_cached`].
+///
+/// Retains `context` (`4`) fixed-VA ring slot buffers (identical total VRAM to eager
+/// [`KvRingCache`], zero per-keyframe `cuMemAlloc`/`cuMemFree` churn) and captures one CUDA
+/// graph per active ring depth `num_slots in 1..=context`, so steady-state keyframes (`f >= 3`)
+/// capture once and replay on every subsequent keyframe and warm video invoke.
+///
+/// Field declaration order is safety-critical: `state` (owning `StepGraph`s) drops BEFORE
+/// `static_prompt` (whose fixed VAs are read inside captured graphs).
+#[derive(Debug)]
+pub struct WanKeyframeCache {
+    state: Option<WanKeyframeState>,
+    static_prompt: Option<StaticPromptKvCache>,
+    context: usize,
+    use_graphs: bool,
+}
+
+impl WanKeyframeCache {
+    /// Create a fresh keyframe cache retaining at most `context` (`4`) keyframes.
+    pub fn new(context: usize, use_graphs: bool) -> Result<Self> {
+        if context == 0 {
+            return Err(Error::Config(
+                "WanKeyframeCache context must be >= 1".into(),
+            ));
+        }
+        Ok(Self {
+            state: None,
+            static_prompt: None,
+            context,
+            use_graphs,
+        })
+    }
+
+    /// True when no persistent GPU state or static prompt KV is currently cached.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.state.is_none() && self.static_prompt.is_none()
+    }
+
+    /// Number of completed keyframes generated in the current video stream.
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.state.as_ref().map_or(0, |st| st.count)
+    }
+
+    /// Reset per-video streaming state (`count = 0`, empty ring history) WITHOUT dropping
+    /// persistent fixed-VA buffers, static prompt KV, or captured `StepGraph`s so warm requests
+    /// at matching resolution immediately reuse them.
+    pub fn reset_stream(&mut self) {
+        if let Some(ref mut st) = self.state {
+            st.prev_frame_ids.clear();
+            st.next_evict_slot = 0;
+            st.count = 0;
+        }
+    }
+
+    /// Invalidate all captured `StepGraph`s and release all persistent GPU buffers cleanly.
+    pub fn clear(&mut self) {
+        if let Some(ref mut st) = self.state {
+            for g in st.graphs.values_mut() {
+                g.invalidate_all();
+            }
+            st.graphs.clear();
+        }
+        self.state = None;
+        self.static_prompt = None;
+    }
+
+    /// Return aggregate `StepGraph` statistics for `num_slots` (`1..=context`), if allocated.
+    pub fn graph_stats(&self, num_slots: usize) -> Option<GraphStats> {
+        self.state
+            .as_ref()
+            .and_then(|st| st.graphs.get(&num_slots))
+            .map(StepGraph::stats)
+    }
+
+    /// Return the unique `StepGraph` slot namespace assigned to `num_slots`, if allocated.
+    pub fn slot_namespace(&self, num_slots: usize) -> Option<u16> {
+        self.state
+            .as_ref()
+            .and_then(|st| st.graphs.get(&num_slots))
+            .map(StepGraph::slot_namespace)
+    }
+
+    fn ensure_state(
+        &mut self,
+        ctx: &StepCtx,
+        cfg: &WanVsrConfig,
+        key: WanKeyframeGeomKey,
+        num_slots: usize,
+    ) -> Result<()> {
+        let needs_rebuild = match self.state.as_ref() {
+            Some(st) => st.key != key,
+            None => true,
+        };
+        if needs_rebuild {
+            if self.state.is_some() {
+                if ctx.engine().is_cuda() {
+                    ctx.engine().sync_compute()?;
+                }
+                if let Some(ref mut st) = self.state {
+                    for g in st.graphs.values_mut() {
+                        g.invalidate_all();
+                    }
+                    st.graphs.clear();
+                }
+                self.state = None;
+            }
+            let seq_len = key.ph * key.pw;
+            let x = ctx.alloc_persistent([key.batch, seq_len, cfg.dim], key.dtype)?;
+            let mut cur_slot = Vec::with_capacity(cfg.num_layers);
+            for _ in 0..cfg.num_layers {
+                cur_slot.push((
+                    ctx.alloc_persistent(
+                        [key.batch, seq_len, cfg.num_heads, cfg.head_dim],
+                        key.dtype,
+                    )?,
+                    ctx.alloc_persistent(
+                        [key.batch, seq_len, cfg.num_heads, cfg.head_dim],
+                        key.dtype,
+                    )?,
+                ));
+            }
+            let q_rope = ctx.scope(|s| {
+                let r = build_wan_rope_table(s, cfg.rope_spans, key.ph, key.pw, &[0])?;
+                strassen_components::rope::persist_rope(s, &r)
+            })?;
+            self.state = Some(WanKeyframeState {
+                graphs: HashMap::new(),
+                key,
+                x,
+                prev_slots: Vec::with_capacity(self.context.saturating_sub(1)),
+                cur_slot,
+                q_rope,
+                k_ropes: HashMap::new(),
+                prev_frame_ids: Vec::with_capacity(self.context.saturating_sub(1)),
+                next_evict_slot: 0,
+                count: 0,
+            });
+        }
+
+        let st = self.state.as_mut().expect("WanKeyframeState ensured");
+        if !st.k_ropes.contains_key(&num_slots) {
+            let zero_frames = vec![0usize; num_slots];
+            let kr = ctx.scope(|s| {
+                let r = build_wan_rope_table(s, cfg.rope_spans, key.ph, key.pw, &zero_frames)?;
+                strassen_components::rope::persist_rope(s, &r)
+            })?;
+            st.k_ropes.insert(num_slots, kr);
+        }
+        if !st.graphs.contains_key(&num_slots) {
+            let offset = u16::try_from(num_slots.saturating_sub(1)).map_err(|_| {
+                Error::Schedule("WanKeyframeCache num_slots exceeds u16 namespace range".into())
+            })?;
+            let ns = WAN_KEYFRAME_NS_BASE.checked_add(offset).ok_or_else(|| {
+                Error::Schedule("WanKeyframeCache exhausted StepGraph slot namespaces".into())
+            })?;
+            st.graphs
+                .insert(num_slots, StepGraph::with_slot_namespace(self.use_graphs, ns));
+        }
+        Ok(())
+    }
+
+    fn advance_ring(&mut self, ctx: &StepCtx, cfg: &WanVsrConfig, seq_len: usize) -> Result<()> {
+        let max_prev = self.context.saturating_sub(1);
+        let st = self.state.as_mut().expect("WanKeyframeState present");
+        let f = st.count;
+        if max_prev > 0 {
+            if st.prev_frame_ids.len() < max_prev {
+                let slot_idx = st.prev_frame_ids.len();
+                if st.prev_slots.len() <= slot_idx {
+                    let mut slot_kv = Vec::with_capacity(cfg.num_layers);
+                    for _ in 0..cfg.num_layers {
+                        slot_kv.push((
+                            ctx.alloc_persistent(
+                                [st.key.batch, seq_len, cfg.num_heads, cfg.head_dim],
+                                st.key.dtype,
+                            )?,
+                            ctx.alloc_persistent(
+                                [st.key.batch, seq_len, cfg.num_heads, cfg.head_dim],
+                                st.key.dtype,
+                            )?,
+                        ));
+                    }
+                    st.prev_slots.push(slot_kv);
+                }
+                for (dst, src) in st.prev_slots[slot_idx].iter_mut().zip(st.cur_slot.iter()) {
+                    nn::copy_into(ctx, &src.0, &mut dst.0)?;
+                    nn::copy_into(ctx, &src.1, &mut dst.1)?;
+                }
+                st.prev_frame_ids.push(f);
+            } else {
+                let target = st.next_evict_slot;
+                for (dst, src) in st.prev_slots[target].iter_mut().zip(st.cur_slot.iter()) {
+                    nn::copy_into(ctx, &src.0, &mut dst.0)?;
+                    nn::copy_into(ctx, &src.1, &mut dst.1)?;
+                }
+                st.prev_frame_ids[target] = f;
+                st.next_evict_slot = (target + 1) % max_prev;
+            }
+        }
+        st.count += 1;
+        Ok(())
+    }
 }
 
 /// Unrotated key/value ring cache holding up to `context` (`4`) recent keyframes across all
@@ -772,6 +1016,444 @@ impl WanVsr {
                     nn::contiguous(s, &unpatched)?.view([batch, out_channels, lh, lw])?;
 
                 // One-step rectified flow at t = 1000.0 (sigma = 1.0): latent = noise - velocity.
+                let noise_cast = nn::to_dtype(s, noise, dtype)?;
+                nn::copy_into(s, &nn::contiguous(s, &noise_cast)?, out)?;
+                nn::euler_step_in_place(s, out, &velocity, -1.0)
+            })
+            .map(|t| t.with_layout(Layout::Nchw))
+        })
+    }
+
+    /// Run one-step distilled `WanVSR` inference for a single keyframe using a reusable
+    /// [`WanKeyframeCache`] (persistent static prompt KV across streams, fixed-VA ring slots with
+    /// zero per-keyframe `cuMemAlloc` churn, and per-ring-depth `StepGraph` CUDA graph
+    /// capture/replay).
+    pub fn keyframe_cached(
+        &mut self,
+        ctx: &mut StepCtx,
+        upsampled: &Tensor,
+        noise: &Tensor,
+        cache: &mut WanKeyframeCache,
+    ) -> Result<Tensor> {
+        upsampled.validate_live()?;
+        noise.validate_live()?;
+        if upsampled.ndim() != 4 || noise.ndim() != 4 {
+            return Err(Error::Config(format!(
+                "WanVsr::keyframe_cached expects 4D upsampled and noise tensors, got upsampled={:?}, noise={:?}",
+                upsampled.shape(),
+                noise.shape()
+            )));
+        }
+        let (batch, c_img, h_img, w_img) = (
+            upsampled.dim(0)?,
+            upsampled.dim(1)?,
+            upsampled.dim(2)?,
+            upsampled.dim(3)?,
+        );
+        let (bn, c_noise, lh, lw) = (noise.dim(0)?, noise.dim(1)?, noise.dim(2)?, noise.dim(3)?);
+        if batch == 0 || bn != batch {
+            return Err(Error::Config(format!(
+                "WanVsr::keyframe_cached batch mismatch: upsampled={batch}, noise={bn}"
+            )));
+        }
+        if c_img != 3 {
+            return Err(Error::Config(format!(
+                "WanVsr::keyframe_cached upsampled must have 3 RGB channels, got {c_img}"
+            )));
+        }
+        if c_noise != self.config.in_channels {
+            return Err(Error::Config(format!(
+                "WanVsr::keyframe_cached noise channels {c_noise} != configured {}",
+                self.config.in_channels
+            )));
+        }
+        if h_img == 0
+            || w_img == 0
+            || !h_img.is_multiple_of(WAN_LQ_UNSHUFFLE_FACTOR)
+            || !w_img.is_multiple_of(WAN_LQ_UNSHUFFLE_FACTOR)
+        {
+            return Err(Error::Config(format!(
+                "WanVsr::keyframe_cached upsampled spatial size ({h_img}, {w_img}) must be positive multiples of {WAN_LQ_UNSHUFFLE_FACTOR}"
+            )));
+        }
+        if lh != h_img / WAN_LQ_UNSHUFFLE_FACTOR || lw != w_img / WAN_LQ_UNSHUFFLE_FACTOR {
+            return Err(Error::Config(format!(
+                "WanVsr::keyframe_cached noise spatial size ({lh}, {lw}) != upsampled/{WAN_LQ_UNSHUFFLE_FACTOR} ({}, {})",
+                h_img / WAN_LQ_UNSHUFFLE_FACTOR,
+                w_img / WAN_LQ_UNSHUFFLE_FACTOR
+            )));
+        }
+        let [_, patch_h, patch_w] = self.config.patch_size;
+        if !lh.is_multiple_of(patch_h) || !lw.is_multiple_of(patch_w) {
+            return Err(Error::Config(format!(
+                "WanVsr::keyframe_cached latent spatial size ({lh}, {lw}) must be divisible by patch_size ({patch_h}, {patch_w})"
+            )));
+        }
+        let ph = lh / patch_h;
+        let pw = lw / patch_w;
+        let seq_len = ph
+            .checked_mul(pw)
+            .ok_or_else(|| Error::Config("WanVsr::keyframe_cached ph * pw overflow".into()))?;
+        let dtype = upsampled.dtype();
+        let dim = self.config.dim;
+
+        let geom_key = WanKeyframeGeomKey {
+            batch,
+            ph,
+            pw,
+            dtype,
+        };
+        let prev_count = cache
+            .state
+            .as_ref()
+            .filter(|st| st.key == geom_key)
+            .map_or(0, |st| st.prev_frame_ids.len());
+        let num_slots = prev_count + 1;
+        cache.ensure_state(ctx, &self.config, geom_key, num_slots)?;
+
+        // Check whether static prompt KV matches `(batch, dtype)`.
+        let has_static_prompt = cache.static_prompt.as_ref().is_some_and(|c| {
+            c.batch == batch && c.dtype == dtype && c.cross_kv.len() == self.config.num_layers
+        });
+
+        // 1. Pinned embedders + patch_embedding + lq_proj -> fixed-VA `state.x` inside a bounded
+        //    scratch scope so the scratch cursor entering `for_each_with_geometry` is invariant.
+        let (temb, projected, text_b_opt) = self.shared.with_pinned(ctx, |shared| {
+            ctx.scope(|s| {
+                let (temb, projected, text_b_opt) = if has_static_prompt {
+                    let cached = cache.static_prompt.as_ref().expect("checked");
+                    (cached.temb.clone(), cached.projected.clone(), None)
+                } else {
+                    let prompt_cast = nn::to_dtype(s, shared.prompt_embeds.as_tensor(), dtype)?;
+                    let (temb_s, proj_s, text_1) = shared.condition_embedder.forward(
+                        s,
+                        &prompt_cast,
+                        self.config.fixed_timestep,
+                    )?;
+                    let text_b = if batch == 1 {
+                        text_1
+                    } else {
+                        let reps: Vec<&Tensor> = vec![&text_1; batch];
+                        nn::cat(s, &reps, 0)?
+                    };
+                    (
+                        persist_tensor(s, &temb_s)?,
+                        persist_tensor(s, &proj_s)?,
+                        Some(persist_tensor(s, &text_b)?),
+                    )
+                };
+
+                let noise_cast = nn::to_dtype(s, noise, dtype)?;
+                let noise_5d =
+                    nn::contiguous(s, &noise_cast)?.view([batch, c_noise, 1, lh, lw])?;
+                let patched = shared.patch_embedding.forward(s, &noise_5d)?;
+                let patched_tokens = nn::contiguous(
+                    s,
+                    &patched.view([batch, dim, seq_len])?.transpose(1, 2)?,
+                )?;
+
+                let (lq_tokens, lq_ph, lq_pw) = shared.lq_proj.forward(s, upsampled)?;
+                if lq_ph != ph || lq_pw != pw {
+                    return Err(Error::Config(format!(
+                        "WanVsr::keyframe_cached lq_proj grid ({lq_ph}, {lq_pw}) != patch grid ({ph}, {pw})"
+                    )));
+                }
+                let st = cache.state.as_mut().expect("WanKeyframeState ensured");
+                nn::copy_into(s, &patched_tokens, &mut st.x)?;
+                nn::add_in_place(s, &mut st.x, &lq_tokens)?;
+                Ok((temb, projected, text_b_opt))
+            })
+        })?;
+
+        // 2. Update fixed-VA `q_rope` and `k_rope` tables in-place for current temporal positions
+        //    inside a bounded scratch scope (zero VA changes!).
+        {
+            let st = cache.state.as_mut().expect("WanKeyframeState ensured");
+            let f = st.count;
+            let origin =
+                f.saturating_sub(self.config.temporal_rope_training_frames.saturating_sub(1));
+            let q_rel = f.checked_sub(origin).ok_or_else(|| {
+                Error::Config(format!(
+                    "WanVsr::keyframe_cached temporal RoPE underflow: frame={f} < origin={origin}"
+                ))
+            })?;
+            let mut k_frames: Vec<usize> = Vec::with_capacity(num_slots);
+            for &prev_f in &st.prev_frame_ids {
+                let rel = prev_f.checked_sub(origin).ok_or_else(|| {
+                    Error::Config(format!(
+                        "WanVsr::keyframe_cached temporal RoPE underflow: prev={prev_f} < origin={origin}"
+                    ))
+                })?;
+                k_frames.push(rel);
+            }
+            k_frames.push(q_rel);
+            ctx.scope(|s| {
+                let qr_tmp = build_wan_rope_table(s, self.config.rope_spans, ph, pw, &[q_rel])?;
+                let kr_tmp = build_wan_rope_table(s, self.config.rope_spans, ph, pw, &k_frames)?;
+                st.q_rope.copy_from(s, &qr_tmp)?;
+                st.k_ropes
+                    .get_mut(&num_slots)
+                    .expect("k_rope ensured")
+                    .copy_from(s, &kr_tmp)
+            })?;
+        }
+
+        let eff_window = [
+            self.config.window_size[0].min(ph),
+            self.config.window_size[1].min(pw),
+        ];
+        let heads = self.config.num_heads;
+        let head_dim = self.config.head_dim;
+        let cross_attn = Attention::new(heads, head_dim);
+
+        // 3. Streamed transformer blocks:
+        //    - When `static_prompt` is not yet populated (very first keyframe for this `(batch, dtype)`),
+        //      run eagerly once while caching `static_prompt.cross_kv` and populating `cur_slot`.
+        //    - Otherwise (all subsequent keyframes and warm requests), execute through `StepGraph`
+        //      over 100% fixed-VA persistent tensors (`x`, `projected`, `cross_kv`, `prev_slots`,
+        //      `cur_slot`, `q_rope`, `k_rope`).
+        if let Some(ref text_b) = text_b_opt {
+            let st = cache.state.as_mut().expect("WanKeyframeState ensured");
+            // Invalidate any stale graphs since `static_prompt` VAs are being freshly allocated.
+            for g in st.graphs.values_mut() {
+                g.invalidate_all();
+            }
+            let mut made_cross_kv: Vec<(Tensor, Tensor)> =
+                Vec::with_capacity(self.config.num_layers);
+            let state_x = &mut st.x;
+            let prev_slots = &st.prev_slots;
+            let cur_slot = &mut st.cur_slot;
+            let q_rope = &st.q_rope;
+            let k_rope = st.k_ropes.get(&num_slots).expect("k_rope ensured");
+
+            self.blocks.for_each(ctx, None, |s, block_idx, block| {
+                s.scope(|bs| {
+                    let mut mod6 = bs.alloc([1, 6, dim], dtype)?;
+                    nn::copy_into(bs, &projected, &mut mod6)?;
+                    let table = nn::to_dtype(bs, block.scale_shift_table.as_tensor(), dtype)?;
+                    nn::add_in_place(bs, &mut mod6, &table)?;
+                    let chunks = mod6.chunk(6, 1)?;
+                    let mod_vec = |idx: usize| -> Result<Tensor> {
+                        if chunks[idx].is_contiguous() {
+                            chunks[idx].view([1, dim])
+                        } else {
+                            nn::contiguous(bs, &chunks[idx])?.view([1, dim])
+                        }
+                    };
+                    let shift = mod_vec(0)?;
+                    let scale = mod_vec(1)?;
+                    let gate = mod_vec(2)?;
+                    let c_shift = mod_vec(3)?;
+                    let c_scale = mod_vec(4)?;
+                    let c_gate = mod_vec(5)?;
+
+                    let h1 = block.norm1.forward_adaln(bs, state_x, &shift, &scale)?;
+                    let (mut q, k_cur, v_cur) = block.attn1.qkv(bs, &h1)?;
+                    nn::copy_into(bs, &k_cur, &mut cur_slot[block_idx].0)?;
+                    nn::copy_into(bs, &v_cur, &mut cur_slot[block_idx].1)?;
+
+                    let mut k_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
+                    let mut v_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
+                    for slot in prev_slots.iter().take(prev_count) {
+                        k_parts.push(&slot[block_idx].0);
+                        v_parts.push(&slot[block_idx].1);
+                    }
+                    k_parts.push(&k_cur);
+                    v_parts.push(&v_cur);
+                    let mut k_all = if k_parts.len() == 1 {
+                        nn::contiguous(bs, k_parts[0])?
+                    } else {
+                        nn::cat(bs, &k_parts, 1)?
+                    };
+                    let v_all = if v_parts.len() == 1 {
+                        nn::contiguous(bs, v_parts[0])?
+                    } else {
+                        nn::cat(bs, &v_parts, 1)?
+                    };
+
+                    q_rope.apply_in_place(bs, &mut q, None)?;
+                    k_rope.apply_in_place(bs, &mut k_all, None)?;
+
+                    let y_self = window_attention(bs, &q, &k_all, &v_all, ph, pw, eff_window)?;
+                    let attn1_out = block.attn1.out_proj(bs, &y_self)?;
+                    nn::gate_residual_in_place(bs, state_x, &attn1_out, Some(&gate))?;
+
+                    let h2 = block.norm2.forward(bs, state_x)?;
+                    let q_cross = block.attn2.query(bs, &h2)?;
+                    let (ck, cv) = block.attn2.keys_values(bs, text_b)?;
+                    let pk = persist_tensor(bs, &ck)?;
+                    let pv = persist_tensor(bs, &cv)?;
+                    made_cross_kv.push((pk.clone(), pv.clone()));
+                    let y_cross = cross_attn.forward(
+                        bs,
+                        &q_cross,
+                        &pk,
+                        &pv,
+                        AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                    )?;
+                    let attn2_out = block.attn2.out_proj(bs, &y_cross)?;
+                    nn::add_in_place(bs, state_x, &attn2_out)?;
+
+                    let ff = block.ffn_proj.forward_with_prologue(
+                        bs,
+                        state_x,
+                        LinearPrologue::AdaLnLayerNorm {
+                            shift: &c_shift,
+                            scale: &c_scale,
+                            eps: block.norm3.eps,
+                        },
+                    )?;
+                    let ff = block
+                        .ffn_out
+                        .forward_with_prologue(bs, &ff, LinearPrologue::GeluTanh)?;
+                    nn::gate_residual_in_place(bs, state_x, &ff, Some(&c_gate))?;
+                    Ok(())
+                })
+            })?;
+
+            cache.static_prompt = Some(StaticPromptKvCache {
+                batch,
+                dtype,
+                temb: temb.clone(),
+                projected: projected.clone(),
+                cross_kv: made_cross_kv,
+            });
+        } else {
+            let static_prompt = cache
+                .static_prompt
+                .as_ref()
+                .expect("static_prompt present in graph path");
+            let st = cache.state.as_mut().expect("WanKeyframeState ensured");
+            let cross_kv = &static_prompt.cross_kv;
+            let proj_ref = &static_prompt.projected;
+            let arena_id = ctx.scratch().arena_id();
+            let geom = geometry_hash(&[
+                (arena_id & 0xffff_ffff) as usize,
+                (arena_id >> 32) as usize,
+                ctx.scratch().capacity_bytes(),
+                ctx.scratch().cursor(),
+                batch,
+                ph,
+                pw,
+                num_slots,
+                dim,
+                self.config.num_layers,
+            ]);
+
+            let state_x = &mut st.x;
+            let prev_slots = &st.prev_slots;
+            let cur_slot = &mut st.cur_slot;
+            let q_rope = &st.q_rope;
+            let k_rope = st.k_ropes.get(&num_slots).expect("k_rope ensured");
+            let graph = st.graphs.get_mut(&num_slots).expect("graph ensured");
+
+            self.blocks
+                .for_each_with_geometry(ctx, geom, Some(graph), |s, block_idx, block| {
+                    s.scope(|bs| {
+                        let mut mod6 = bs.alloc([1, 6, dim], dtype)?;
+                        nn::copy_into(bs, proj_ref, &mut mod6)?;
+                        let table = nn::to_dtype(bs, block.scale_shift_table.as_tensor(), dtype)?;
+                        nn::add_in_place(bs, &mut mod6, &table)?;
+                        let chunks = mod6.chunk(6, 1)?;
+                        let mod_vec = |idx: usize| -> Result<Tensor> {
+                            if chunks[idx].is_contiguous() {
+                                chunks[idx].view([1, dim])
+                            } else {
+                                nn::contiguous(bs, &chunks[idx])?.view([1, dim])
+                            }
+                        };
+                        let shift = mod_vec(0)?;
+                        let scale = mod_vec(1)?;
+                        let gate = mod_vec(2)?;
+                        let c_shift = mod_vec(3)?;
+                        let c_scale = mod_vec(4)?;
+                        let c_gate = mod_vec(5)?;
+
+                        let h1 = block.norm1.forward_adaln(bs, state_x, &shift, &scale)?;
+                        let (mut q, k_cur, v_cur) = block.attn1.qkv(bs, &h1)?;
+                        nn::copy_into(bs, &k_cur, &mut cur_slot[block_idx].0)?;
+                        nn::copy_into(bs, &v_cur, &mut cur_slot[block_idx].1)?;
+
+                        let mut k_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
+                        let mut v_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
+                        for slot in prev_slots.iter().take(prev_count) {
+                            k_parts.push(&slot[block_idx].0);
+                            v_parts.push(&slot[block_idx].1);
+                        }
+                        k_parts.push(&k_cur);
+                        v_parts.push(&v_cur);
+                        let mut k_all = if k_parts.len() == 1 {
+                            nn::contiguous(bs, k_parts[0])?
+                        } else {
+                            nn::cat(bs, &k_parts, 1)?
+                        };
+                        let v_all = if v_parts.len() == 1 {
+                            nn::contiguous(bs, v_parts[0])?
+                        } else {
+                            nn::cat(bs, &v_parts, 1)?
+                        };
+
+                        q_rope.apply_in_place(bs, &mut q, None)?;
+                        k_rope.apply_in_place(bs, &mut k_all, None)?;
+
+                        let y_self = window_attention(bs, &q, &k_all, &v_all, ph, pw, eff_window)?;
+                        let attn1_out = block.attn1.out_proj(bs, &y_self)?;
+                        nn::gate_residual_in_place(bs, state_x, &attn1_out, Some(&gate))?;
+
+                        let h2 = block.norm2.forward(bs, state_x)?;
+                        let q_cross = block.attn2.query(bs, &h2)?;
+                        let (ref ck, ref cv) = cross_kv[block_idx];
+                        let y_cross = cross_attn.forward(
+                            bs,
+                            &q_cross,
+                            ck,
+                            cv,
+                            AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                        )?;
+                        let attn2_out = block.attn2.out_proj(bs, &y_cross)?;
+                        nn::add_in_place(bs, state_x, &attn2_out)?;
+
+                        let ff = block.ffn_proj.forward_with_prologue(
+                            bs,
+                            state_x,
+                            LinearPrologue::AdaLnLayerNorm {
+                                shift: &c_shift,
+                                scale: &c_scale,
+                                eps: block.norm3.eps,
+                            },
+                        )?;
+                        let ff = block
+                            .ffn_out
+                            .forward_with_prologue(bs, &ff, LinearPrologue::GeluTanh)?;
+                        nn::gate_residual_in_place(bs, state_x, &ff, Some(&c_gate))?;
+                        Ok(())
+                    })
+                })?;
+        }
+
+        // 4. Advance ring buffer (async D2D copy of `cur_slot` -> next `prev_slots` entry).
+        cache.advance_ring(ctx, &self.config, seq_len)?;
+
+        // 5. Final output modulation, unpatchify, and one-step denoising (noise - velocity).
+        let out_channels = self.config.out_channels;
+        let state_x = &cache.state.as_ref().expect("WanKeyframeState present").x;
+        self.shared.with_pinned(ctx, |shared| {
+            ctx.scoped_out([batch, out_channels, lh, lw], dtype, |s, out| {
+                let mut out_mod = nn::cat(s, &[&temb, &temb], 1)?;
+                let table = nn::to_dtype(s, shared.scale_shift_table.as_tensor(), dtype)?;
+                nn::add_in_place(s, &mut out_mod, &table)?;
+                let chunks = out_mod.chunk(2, 1)?;
+                let shift = nn::contiguous(s, &chunks[0])?.view([1, dim])?;
+                let scale = nn::contiguous(s, &chunks[1])?.view([1, dim])?;
+
+                let h_out = shared.norm_out.forward_adaln(s, state_x, &shift, &scale)?;
+                let proj = shared.proj_out.forward(s, &h_out)?;
+                let unpatched = proj
+                    .view([batch, ph, pw, patch_h, patch_w, out_channels])?
+                    .permute(&[0, 5, 1, 3, 2, 4])?;
+                let velocity =
+                    nn::contiguous(s, &unpatched)?.view([batch, out_channels, lh, lw])?;
+
                 let noise_cast = nn::to_dtype(s, noise, dtype)?;
                 nn::copy_into(s, &nn::contiguous(s, &noise_cast)?, out)?;
                 nn::euler_step_in_place(s, out, &velocity, -1.0)

@@ -226,6 +226,31 @@ impl RopeTable {
         &self.sin
     }
 
+    /// Copy `cos` and `sin` tables from `src` into `self` in-place (preserving fixed device VAs
+    /// across CUDA graph captures when RoPE positions change between calls with identical shape).
+    pub fn copy_from(&mut self, ctx: &StepCtx, src: &Self) -> Result<()> {
+        if self.seq_len != src.seq_len
+            || self.rotary_dim != src.rotary_dim
+            || self.layout != src.layout
+            || self.per_head != src.per_head
+            || self.cos.shape() != src.cos.shape()
+        {
+            return Err(Error::Config(format!(
+                "RopeTable::copy_from mismatch: dst=(seq={}, dim={}, layout={:?}, shape={:?}) vs src=(seq={}, dim={}, layout={:?}, shape={:?})",
+                self.seq_len,
+                self.rotary_dim,
+                self.layout,
+                self.cos.shape(),
+                src.seq_len,
+                src.rotary_dim,
+                src.layout,
+                src.cos.shape(),
+            )));
+        }
+        crate::v1::nn::ops::copy_into(ctx, &src.cos, &mut self.cos)?;
+        crate::v1::nn::ops::copy_into(ctx, &src.sin, &mut self.sin)
+    }
+
     /// Zero-copy O(1) sequence slice of this RoPE table.
     pub fn slice(&self, range: Range<usize>) -> Result<Self> {
         let cos = self.cos.slice(0, range.clone())?;

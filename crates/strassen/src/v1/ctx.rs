@@ -531,6 +531,12 @@ impl StepCtx {
         self
     }
 
+    /// Replace the active cancellation flag in-place on this [`StepCtx`] without reallocating
+    /// scratch slabs (used by warm runners reusing a single [`StepCtx`] across requests).
+    pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = cancel;
+    }
+
     pub fn with_vram_budget_bytes(mut self, vram_budget_bytes: u64) -> Self {
         self.vram_budget_bytes = vram_budget_bytes;
         self

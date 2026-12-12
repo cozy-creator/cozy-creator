@@ -395,6 +395,8 @@ pub fn execute_relayvsr_with_pipeline<W: Write>(
     let fps = req.fps_override.unwrap_or(src_fps);
     let options = req.options();
 
+    send_progress_frame(writer, request_id, "upscaling", 0, 2, 0.0, 0)?;
+
     let t0 = Instant::now();
     let up = pipeline.upscale_rgb_frames(ctx, &frames, &options)?;
     let up_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -457,15 +459,24 @@ pub(crate) fn build_relayvsr_warm_key(
 }
 
 /// Resident GPU runner for `ModelFamily::RelayVsr` cached across warm invokes.
+///
+/// Field declaration order is safety-critical: `pipeline` (cached `StepGraph`s + fixed-VA
+/// staging tensors) drops BEFORE `ctx` (shared scratch arena) and `engine`.
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmRelayVsrRunner {
-    engine: Arc<Engine>,
     pipeline: RelayVsrPipeline,
+    ctx: Option<StepCtx>,
+    engine: Arc<Engine>,
 }
 
 #[cfg(feature = "cuda")]
 impl WarmRelayVsrRunner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        if self.engine.is_cuda() {
+            let _ = self.engine.sync_compute();
+        }
+        self.pipeline.clear_ephemera();
+        self.ctx = None;
         self.engine.release_ephemeral_buffers();
         self.engine.reclaim_own_vmm_weights();
     }
@@ -574,17 +585,31 @@ pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
             )?;
 
             let pipeline = RelayVsrPipeline::load(&wan_loader, &flash_loader, &cfg, DType::Bf16)?;
-            WarmRelayVsrRunner { engine, pipeline }
+            WarmRelayVsrRunner {
+                pipeline,
+                ctx: None,
+                engine,
+            }
         }
     };
 
-    let mut ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?
-        .with_cancel(Arc::clone(&cancel_flag));
+    let ctx = match warm.ctx.as_mut() {
+        Some(existing) => {
+            existing.set_cancel(Arc::clone(&cancel_flag));
+            existing.begin_step();
+            existing
+        }
+        None => {
+            let fresh = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?
+                .with_cancel(Arc::clone(&cancel_flag));
+            warm.ctx.insert(fresh)
+        }
+    };
     let res = execute_relayvsr_with_pipeline(
         request_id,
         req,
         &mut warm.pipeline,
-        &mut ctx,
+        ctx,
         work_dir,
         &cancel_flag,
         writer,
@@ -794,6 +819,12 @@ mod tests {
         assert_eq!(padded.len(), 2);
         assert_eq!(kfs, 2);
         assert_eq!(padded[0].shape(), &[1, 3, 32, 32]);
+        assert!(
+            pipe.has_warm_caches(),
+            "RelayVsrPipeline must retain warm caches after upscale"
+        );
+        pipe.clear_ephemera();
+        assert!(!pipe.has_warm_caches());
 
         // Optional MP4 mux smoke test strictly guarded by `ffmpeg_available()` BEFORE any work.
         if !ffmpeg_available() {
@@ -813,5 +844,36 @@ mod tests {
         assert_eq!(out.num_frames, 2);
         assert_eq!((out.width, out.height), (16, 16));
         assert!(out.mp4_bytes.len() > 32);
+
+        // Verify `execute_relayvsr_with_pipeline` emits an initial `"upscaling"` (step 0/2)
+        // progress frame BEFORE GPU upscaling begins (separating MP4 decode from upscaling).
+        let mut live_sink = Vec::new();
+        let live_out = execute_relayvsr_with_pipeline(
+            "req-rvsr-live",
+            &req,
+            &mut pipe,
+            &mut ctx,
+            dir.path(),
+            &AtomicBool::new(false),
+            &mut live_sink,
+        )
+        .unwrap();
+        assert!(!live_out.cancelled);
+        let mut cur = std::io::Cursor::new(live_sink);
+        let mut progress_stages: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
+        while let Some(raw) = executor_api::read_frame(&mut cur).unwrap() {
+            let frame: executor_api::Frame = serde_json::from_slice(&raw).unwrap();
+            if frame.event == Some(executor_api::Event::Progress) {
+                progress_stages.push((frame.stage, frame.position, frame.total));
+            }
+        }
+        assert_eq!(
+            progress_stages,
+            vec![
+                ("upscaling".to_owned(), Some(0), Some(2)),
+                ("upscaling".to_owned(), Some(1), Some(2)),
+                ("muxing".to_owned(), Some(2), Some(2)),
+            ]
+        );
     }
 }
