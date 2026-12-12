@@ -19,9 +19,11 @@ use std::time::Instant;
 
 use minimax_h3::image_h3::{
     H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES, H3_IMAGE_MAX_SIDE,
-    H3_IMAGE_MIN_SIDE, H3_IMAGE_STEPS, H3_IMAGE_VAE_SHORT_EDGES, H3_IMAGE_VISION_SHORT_EDGES,
-    H3ImageVaeBridge, MinimaxH3ImageConfig, MinimaxH3ImagePipeline, bound_short_edge,
-    build_h3_image_packed_layout, draw_h3_image_rng, pack_h3_image_latents, reference_latent_grid,
+    H3_IMAGE_MIN_SIDE, H3_IMAGE_PE_EDIT_TASK_ASSET, H3_IMAGE_PE_T2I_SYSTEM_ASSET,
+    H3_IMAGE_PE_T2I_TASK_ASSET, H3_IMAGE_STEPS, H3_IMAGE_VAE_SHORT_EDGES,
+    H3_IMAGE_VISION_SHORT_EDGES, H3ImageExpansion, H3ImageVaeBridge, MinimaxH3ImageConfig,
+    MinimaxH3ImagePipeline, bound_pe_vision_size, bound_short_edge, build_h3_image_packed_layout,
+    draw_h3_image_rng, format_h3_image_pe_prompt, pack_h3_image_latents, reference_latent_grid,
     unpatchify_h3_image_rows,
 };
 use minimax_h3::ref2va::DeterministicNormalRng;
@@ -32,8 +34,8 @@ use strassen::models::ModelFamily;
 use strassen::{Error, Result};
 
 use crate::llm_client::{
-    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
-    resolve_minimax_h3_image_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
+    resolve_minimax_h3_image_expander_caption, resolve_minimax_h3_image_hidden_states_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
@@ -66,10 +68,110 @@ pub struct MinimaxH3ImageRequest {
     pub megapixels: f64,
     pub aspect_ratio: Option<String>,
     pub references: Vec<ImageInputSource>,
+    pub prompt_upsampling: bool,
     pub seed: u64,
     pub num_images: u32,
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
+}
+
+/// Optional lazy `MiniMax-H3-Image-PE` (`generate.models.expander`) binding plus its
+/// checkpoint-embedded prompt templates (`prompt/t2i/{system,task}_prompt.txt`,
+/// `prompt/edit/task_prompt.txt`).
+#[derive(Debug, Clone)]
+pub struct H3ImageExpanderSlot {
+    pub snapshot: PathBuf,
+    pub store: Option<PathBuf>,
+    pub component: String,
+    pub t2i_system: String,
+    pub t2i_task: String,
+    pub edit_task: String,
+}
+
+impl H3ImageExpanderSlot {
+    /// Load MiniMax's official PE prompt assets from an opened expander [`Checkpoint`].
+    pub fn from_checkpoint(
+        snapshot: PathBuf,
+        store: Option<PathBuf>,
+        component: String,
+        checkpoint: &Checkpoint,
+    ) -> Result<Self> {
+        let read_asset = |wanted: &str| -> Result<String> {
+            // Try the bound component first, then scan all components in the header.
+            if let Ok(bytes) = checkpoint.asset(&component, wanted) {
+                return String::from_utf8(bytes).map_err(|e| {
+                    Error::Config(format!("expander asset `{wanted}` invalid UTF-8: {e}"))
+                });
+            }
+            for (comp_name, asset_name, _) in checkpoint.header().assets() {
+                if asset_name == wanted || asset_name.ends_with(wanted) {
+                    let bytes = checkpoint.asset(comp_name, asset_name).map_err(|e| {
+                        Error::Weights(format!("read expander asset `{asset_name}`: {e}"))
+                    })?;
+                    return String::from_utf8(bytes).map_err(|e| {
+                        Error::Config(format!("expander asset `{asset_name}` invalid UTF-8: {e}"))
+                    });
+                }
+            }
+            Err(Error::Config(format!(
+                "minimax-h3-image expander checkpoint is missing required asset `{wanted}`"
+            )))
+        };
+        let t2i_system = read_asset(H3_IMAGE_PE_T2I_SYSTEM_ASSET)?.trim().to_owned();
+        let t2i_task = read_asset(H3_IMAGE_PE_T2I_TASK_ASSET)?;
+        let edit_task = read_asset(H3_IMAGE_PE_EDIT_TASK_ASSET)?;
+        Ok(Self {
+            snapshot,
+            store,
+            component,
+            t2i_system,
+            t2i_task,
+            edit_task,
+        })
+    }
+}
+
+fn expander_llm_config(base: &LlmClientConfig, slot: &H3ImageExpanderSlot) -> LlmClientConfig {
+    let mut cfg = base.clone();
+    cfg.model_snapshot = Some(slot.snapshot.clone());
+    cfg.model_store = slot.store.clone();
+    cfg.model_component = Some(slot.component.clone());
+    // Clear inherited text-encoder `weights_fingerprint` so switching between the 27B expander
+    // and 32B Qwen3-VL text encoder always releases the prior model cleanly!
+    cfg.weights_fingerprint = None;
+    cfg.construction = "minimax-h3-image-expander".to_owned();
+    cfg
+}
+
+/// Resolve the effective output canvas `(width, height)` for `minimax-h3-image`:
+/// when `aspect_ratio` is `None` and explicit `width`/`height` were not specified, use the
+/// expander's recommended `expanded_aspect_ratio` if present (clamped via `fit_canvas`), else
+/// inherit Picture 1's aspect ratio snapped to `H3_IMAGE_GRID` at `req.megapixels`.
+pub fn resolve_minimax_h3_image_target_canvas_with_override(
+    req: &MinimaxH3ImageRequest,
+    expanded_aspect_ratio: Option<&str>,
+    first_ref_wh: Option<(u32, u32)>,
+    vae_grid: u32,
+) -> Result<(u32, u32)> {
+    if req.aspect_ratio.is_none() && !req.explicit_dimensions && vae_grid == H3_IMAGE_GRID {
+        let canonical = MinimaxH3ImageConfig::canonical();
+        if let Some(ar) = expanded_aspect_ratio
+            && let Ok((aw, ah)) = strassen_media::aspect::parse_aspect_pair(ar)
+        {
+            return canonical
+                .fit_canvas(aw, ah, req.megapixels)
+                .map_err(|e| Error::Config(e.to_string()));
+        }
+        if let Some((rw, rh)) = first_ref_wh
+            && rw > 0
+            && rh > 0
+        {
+            return canonical
+                .fit_canvas(f64::from(rw), f64::from(rh), req.megapixels)
+                .map_err(|e| Error::Config(e.to_string()));
+        }
+    }
+    Ok((req.width, req.height))
 }
 
 /// Resolve the effective output canvas `(width, height)` for `minimax-h3-image`:
@@ -80,18 +182,7 @@ pub fn resolve_minimax_h3_image_target_canvas(
     first_ref_wh: Option<(u32, u32)>,
     vae_grid: u32,
 ) -> Result<(u32, u32)> {
-    if req.aspect_ratio.is_none()
-        && !req.explicit_dimensions
-        && vae_grid == H3_IMAGE_GRID
-        && let Some((rw, rh)) = first_ref_wh
-        && rw > 0
-        && rh > 0
-    {
-        return MinimaxH3ImageConfig::canonical()
-            .snap_canvas(f64::from(rw), f64::from(rh), req.megapixels)
-            .map_err(|e| Error::Config(e.to_string()));
-    }
-    Ok((req.width, req.height))
+    resolve_minimax_h3_image_target_canvas_with_override(req, None, first_ref_wh, vae_grid)
 }
 
 impl MinimaxH3ImageRequest {
@@ -236,6 +327,13 @@ impl MinimaxH3ImageRequest {
         let prompt =
             crate::p_h3_image_app::rewrite_picture_mentions(&raw_prompt, &reference_keys);
 
+        let prompt_upsampling = match obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
+            None => true,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| "`prompt_upsampling` must be a boolean".to_owned())?,
+        };
+
         let seed = match obj.get("seed").filter(|v| !v.is_null()) {
             None => 42u64,
             Some(v) => v
@@ -276,6 +374,7 @@ impl MinimaxH3ImageRequest {
             megapixels,
             aspect_ratio,
             references,
+            prompt_upsampling,
             seed,
             num_images,
             output_format,
@@ -313,6 +412,10 @@ impl MinimaxH3ImageRequest {
         f.insert("seed".into(), Value::from(self.seed));
         f.insert("num_images".into(), Value::from(self.num_images));
         f.insert("reference_count".into(), Value::from(self.references.len()));
+        f.insert(
+            "prompt_upsampling".into(),
+            Value::from(self.prompt_upsampling),
+        );
         f.insert("output_format".into(), Value::from(self.output_format.as_str()));
         if let Some(ref ar) = self.aspect_ratio {
             f.insert("aspect_ratio".into(), Value::from(ar.as_str()));
@@ -356,8 +459,75 @@ pub fn prepare_minimax_h3_image_conditioning_cached(
     Ok(hs)
 }
 
+/// Optionally expand `req.prompt` through `MiniMax-H3-Image-PE` (`generate.models.expander`),
+/// turning terse user instructions into MiniMax's three-part `<Subject N>` edit / T2I caption.
+fn maybe_expand_minimax_h3_image_prompt(
+    req: &MinimaxH3ImageRequest,
+    ref_decoded: &[(u32, u32, Vec<u8>)],
+    llm_cfg: &LlmClientConfig,
+    expander_slot: Option<&H3ImageExpanderSlot>,
+    llm_cache: Option<&SharedLlmClientCache>,
+) -> Option<H3ImageExpansion> {
+    if !req.prompt_upsampling || req.prompt.trim().is_empty() || req.hidden_states_path.is_some() {
+        return None;
+    }
+    let slot = expander_slot?;
+    let picture_sizes: Vec<(u32, u32)> = ref_decoded.iter().map(|&(w, h, _)| (w, h)).collect();
+    let (chat_prompt, ratio_key) = format_h3_image_pe_prompt(
+        &req.prompt,
+        &picture_sizes,
+        req.aspect_ratio.as_deref(),
+        &slot.t2i_system,
+        &slot.t2i_task,
+        &slot.edit_task,
+    );
+    let mut pe_images = Vec::with_capacity(ref_decoded.len());
+    for (w, h, rgb) in ref_decoded {
+        let (pw, ph) = bound_pe_vision_size(*w, *h);
+        let resized = if pw == *w && ph == *h {
+            rgb.clone()
+        } else {
+            resize_rgb8(rgb, *w, *h, pw, ph)
+        };
+        match LlmRgbImage::new(pw, ph, resized) {
+            Ok(img) => pe_images.push(img),
+            Err(err) => {
+                tracing::warn!(
+                    "minimax-h3-image expander image prep failed ({err}); rendering prompt as written"
+                );
+                return None;
+            }
+        }
+    }
+    let exp_cfg = expander_llm_config(llm_cfg, slot);
+    match resolve_minimax_h3_image_expander_caption(
+        &exp_cfg,
+        llm_cache,
+        &chat_prompt,
+        ratio_key,
+        &pe_images,
+        req.seed,
+    ) {
+        Ok(Some(found)) => Some(found),
+        Ok(None) => {
+            tracing::warn!(
+                "minimax-h3-image prompt expander gave no caption twice; rendering prompt as written"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                "minimax-h3-image prompt expander failed ({err}); rendering prompt as written"
+            );
+            None
+        }
+    }
+}
+
 /// Execute `minimax-h3-image` end-to-end against pre-built [`MinimaxH3ImagePipeline`] and
 /// [`H3ImageVaeBridge`] (works identically on both CPU and CUDA engines!).
+///
+/// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     request_id: &str,
@@ -365,32 +535,58 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     pipeline: &mut MinimaxH3ImagePipeline,
     vae_bridge: &mut H3ImageVaeBridge,
     llm_cfg: &LlmClientConfig,
+    expander_slot: Option<&H3ImageExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
     let cfg = pipeline.config().clone();
     let ratio = vae_bridge.spatial_compression_ratio() as u32;
     let vae_grid = ratio * 2;
 
-    // 1. Decode reference pictures FIRST so when `aspect_ratio` is `None` (and explicit
-    //    `width`/`height` were not set), we inherit Picture 1's aspect ratio!
+    // 1. Decode reference pictures FIRST so the expander sees their exact aspect ratios and
+    //    when `aspect_ratio` is `None` we can use the expander's choice or Picture 1's ratio.
     let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
     let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
     let mut ref_raw_grids: Vec<(u32, u32)> = Vec::with_capacity(req.references.len());
     for src in &req.references {
         let (w, h, rgb) = src.decode_rgb()?;
-        let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        let vae_rgb = resize_rgb8(&rgb, w, h, vw, vh);
-        let grid = reference_latent_grid(vw, vh).map_err(|e| Error::Config(e.to_string()))?;
+        let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID {
+            let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let grid = reference_latent_grid(vw, vh).map_err(|e| Error::Config(e.to_string()))?;
+            (vw, vh, grid)
+        } else {
+            let vw = (w / vae_grid).max(1) * vae_grid;
+            let vh = (h / vae_grid).max(1) * vae_grid;
+            (vw, vh, (vh / ratio, vw / ratio))
+        };
+        let vae_rgb = if vw == w && vh == h {
+            rgb.clone()
+        } else {
+            resize_rgb8(&rgb, w, h, vw, vh)
+        };
         ref_raw_grids.push(grid);
         ref_vae_resized.push((vw, vh, vae_rgb));
         ref_decoded.push((w, h, rgb));
     }
 
-    let (target_width, target_height) = resolve_minimax_h3_image_target_canvas(
+    // 1b. Optionally expand the prompt via MiniMax-H3-Image-PE (`prompt_upsampling: true`).
+    let expansion =
+        maybe_expand_minimax_h3_image_prompt(req, &ref_decoded, llm_cfg, expander_slot, llm_cache);
+    let effective_prompt = expansion
+        .as_ref()
+        .map_or(req.prompt.as_str(), |e| e.caption.as_str());
+    let rewritten_prompt = expansion.as_ref().map(|e| e.caption.clone());
+    let expanded_ratio = expansion.as_ref().and_then(|e| e.ratio.as_deref());
+
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok((Vec::new(), rewritten_prompt, true, 0));
+    }
+
+    let (target_width, target_height) = resolve_minimax_h3_image_target_canvas_with_override(
         req,
+        expanded_ratio,
         ref_decoded.first().map(|&(w, h, _)| (w, h)),
         vae_grid,
     )?;
@@ -404,7 +600,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
 
     // 2. Extract real Qwen3-VL layer-50 conditioning via `cozy-llama` or precomputed override.
     let text_hs = prepare_minimax_h3_image_conditioning_cached(
-        &req.prompt,
+        effective_prompt,
         &ref_decoded,
         cfg.dit.text_dim as usize,
         llm_cfg,
@@ -421,7 +617,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
 
     for img_idx in 0..num_images {
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
         let img_seed = req.seed.wrapping_add(u64::from(img_idx));
         let mut rng = DeterministicNormalRng::new(img_seed);
@@ -511,7 +707,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
             return Err(Error::Io(io_err));
         }
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
         let (denoised_rows, _step_ms) = denoise_res?;
         if let Some((used, _)) = engine.mem_info() {
@@ -519,7 +715,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         }
 
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
 
         // 6. Unpatchify -> shared `H3ViTDecoder(Image2d)` decode -> PNG/WebP encode inside a
@@ -562,7 +758,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         });
     }
 
-    Ok((images, false, peak_vram_bytes))
+    Ok((images, rewritten_prompt, false, peak_vram_bytes))
 }
 
 /// Resolved encoder (optional for pure T2I) + decoder checkpoints and component names for
@@ -672,10 +868,11 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
+    expander_slot: Option<&H3ImageExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
     let ResolvedH3ImageVae {
         encoder: enc_source,
         decoder_checkpoint: dec_ck,
@@ -802,6 +999,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
         &mut warm.pipeline,
         &mut warm.vae_bridge,
         llm_cfg,
+        expander_slot,
         llm_cache,
         cancel_flag,
         writer,
@@ -943,18 +1141,20 @@ mod tests {
             megapixels: 16.0,
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
+            prompt_upsampling: false,
             seed: 9,
             num_images: 1,
             output_format: ImageFormat::Png,
             hidden_states_path: None,
         };
         let mut sink = Vec::new();
-        let (images, cancelled, _peak) = execute_minimax_h3_image_with_components(
+        let (images, rewritten, cancelled, _peak) = execute_minimax_h3_image_with_components(
             "req-h3-img-1",
             &req,
             &mut pipeline,
             &mut bridge,
             &llm_cfg,
+            None,
             None,
             Arc::new(AtomicBool::new(false)),
             &mut sink,
@@ -963,6 +1163,7 @@ mod tests {
         srv.join().unwrap();
 
         assert!(!cancelled);
+        assert!(rewritten.is_none());
         assert_eq!(images.len(), 1);
         assert_eq!((images[0].width, images[0].height), (8, 8));
         assert_eq!(&images[0].png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -1144,18 +1345,20 @@ mod tests {
             megapixels: 2.0,
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
+            prompt_upsampling: false,
             seed: 5,
             num_images: 1,
             output_format: ImageFormat::Png,
             hidden_states_path: None,
         };
         let mut sink = Vec::new();
-        let (images, cancelled, _peak) = execute_minimax_h3_image_with_components(
+        let (images, _rewritten, cancelled, _peak) = execute_minimax_h3_image_with_components(
             "req-h3-img-t2i-decoder-only",
             &t2i_req,
             &mut pipeline,
             &mut bridge,
             &llm_cfg,
+            None,
             None,
             Arc::new(AtomicBool::new(false)),
             &mut sink,
@@ -1237,5 +1440,319 @@ mod tests {
             resolve_minimax_h3_image_target_canvas(&req_square, Some((1080, 1920)), H3_IMAGE_GRID)
                 .unwrap();
         assert_eq!(sw, sh);
+        assert!(req.prompt_upsampling);
+        assert!(req_square.prompt_upsampling);
+
+        // Expander-recommended aspect ratio overrides Picture 1's aspect ratio when user left
+        // `aspect_ratio` unset, while explicit user `aspect_ratio` still wins.
+        let (ew, eh) = resolve_minimax_h3_image_target_canvas_with_override(
+            &req,
+            Some("16:9"),
+            Some((1080, 1920)),
+            H3_IMAGE_GRID,
+        )
+        .unwrap();
+        assert_eq!((ew, eh), (5472, 3072));
+        let (uw, uh) = resolve_minimax_h3_image_target_canvas_with_override(
+            &req_square,
+            Some("16:9"),
+            Some((1080, 1920)),
+            H3_IMAGE_GRID,
+        )
+        .unwrap();
+        assert_eq!(uw, uh);
+
+        let req_no_up = MinimaxH3ImageRequest::from_payload(
+            &json!({"prompt": "raw edit", "prompt_upsampling": false}),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert!(!req_no_up.prompt_upsampling);
+    }
+
+    #[test]
+    fn minimax_h3_image_expander_flow_releases_expander_and_encodes_minimax_h3_image_mode() {
+        use executor_api::{Command, RESULT_DOCUMENT, read_frame, write_frame};
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h3-img-exp-llm.ipc");
+        let listener = LocalListener::bind(&sock).unwrap();
+
+        let captured_prompts = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+        let released = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_srv = Arc::clone(&captured_prompts);
+        let rel_srv = Arc::clone(&released);
+
+        let srv = std::thread::spawn(move || {
+            let own = platform::process::Birth::own()
+                .and_then(|b| platform::process::Exact::open(&b))
+                .expect("open own process handle")
+                .expect("own process handle");
+            let Ok(Some(mut stream)) = listener.accept_unless(&own) else {
+                return;
+            };
+            let mut prepared: BTreeMap<String, (String, Value)> = BTreeMap::new();
+            while let Ok(Some(raw)) = read_frame(&mut stream) {
+                let Ok(cmd) = Command::decode(&raw) else {
+                    break;
+                };
+                match cmd {
+                    Command::Hello => {
+                        let _ = write_frame(
+                            &mut stream,
+                            &json!({"reply": "hello", "ok": true, "runtime_version": "mock"}),
+                        );
+                    }
+                    Command::Start(_) => {
+                        let _ = write_frame(&mut stream, &json!({"reply": "start", "ok": true}));
+                    }
+                    Command::Load(_) => {
+                        let _ = write_frame(&mut stream, &json!({"reply": "load", "ok": true}));
+                    }
+                    Command::Release(rel) => {
+                        rel_srv.lock().unwrap().extend(rel.constructions);
+                    }
+                    Command::PrepareRequest(req) => {
+                        let mode = req
+                            .payload
+                            .0
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .unwrap_or("encode_hidden_states")
+                            .to_owned();
+                        prepared.insert(req.request_id.clone(), (mode, req.payload.0.clone()));
+                        let _ = write_frame(
+                            &mut stream,
+                            &json!({"reply": "prepare_request", "ok": true, "request_id": req.request_id}),
+                        );
+                    }
+                    Command::Invoke(inv) => {
+                        let (mode, payload) = prepared.remove(&inv.request_id).unwrap();
+                        let prompt = payload
+                            .get("prompt")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let qmode = payload
+                            .get("qwen3vl_mode")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        cap_srv
+                            .lock()
+                            .unwrap()
+                            .push((mode.clone(), prompt.clone(), qmode));
+
+                        std::fs::create_dir_all(&inv.spool).unwrap();
+                        if mode == "generate" {
+                            let doc = json!({
+                                "text": "planning subjects</think>{\"expanded_caption\":\"The woman in <Picture 1> is <Subject 1>. The target image shows <Subject 1> standing in a sunlit desert holding a sword.\",\"target_aspect_ratio\":\"3:4\"}",
+                                "finish_reason": "stop",
+                            });
+                            std::fs::write(
+                                inv.spool.join(RESULT_DOCUMENT),
+                                serde_json::to_vec(&doc).unwrap(),
+                            )
+                            .unwrap();
+                        } else {
+                            let fname = "tensor-hidden_states.safetensors";
+                            let data_bytes = vec![0x3c, 0x00].repeat(4 * 32);
+                            let header = json!({
+                                "hidden_states": {
+                                    "dtype": "BF16",
+                                    "shape": [4, 32],
+                                    "data_offsets": [0, data_bytes.len()]
+                                }
+                            })
+                            .to_string();
+                            let hbytes = header.as_bytes();
+                            let mut buf = Vec::new();
+                            buf.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+                            buf.extend_from_slice(hbytes);
+                            buf.extend_from_slice(&data_bytes);
+                            std::fs::write(inv.spool.join(fname), &buf).unwrap();
+
+                            let doc = json!({
+                                "artifact": {"filename": fname},
+                                "seq_len": 4,
+                                "hidden_dim": 32,
+                                "token_tags": [1, 0, 0, 1],
+                                "captured_layers": ["l_out-49"]
+                            });
+                            std::fs::write(
+                                inv.spool.join(RESULT_DOCUMENT),
+                                serde_json::to_vec(&doc).unwrap(),
+                            )
+                            .unwrap();
+                        }
+                        let _ = write_frame(
+                            &mut stream,
+                            &json!({
+                                "reply": "invoke",
+                                "ok": true,
+                                "request_id": inv.request_id,
+                                "outcome": {"terminal": "succeeded"},
+                            }),
+                        );
+                    }
+                    _ => {
+                        let _ = write_frame(&mut stream, &json!({"reply": "ok", "ok": true}));
+                    }
+                }
+            }
+        });
+
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(sock),
+            spool_root: Some(dir.path().to_path_buf()),
+            weights_fingerprint: Some("te-fp".into()),
+            ..LlmClientConfig::default()
+        };
+        let expander = H3ImageExpanderSlot {
+            snapshot: PathBuf::from("sha256:expander"),
+            store: None,
+            component: "model".into(),
+            t2i_system: "T2I sys".into(),
+            t2i_task: "T2I: {}".into(),
+            edit_task: "Edit task.\n".into(),
+        };
+        let exp_cfg = expander_llm_config(&llm_cfg, &expander);
+        assert!(exp_cfg.weights_fingerprint.is_none());
+        assert_eq!(exp_cfg.construction, "minimax-h3-image-expander");
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut dit = MinimaxH3Config::fl2va();
+        dit.variant = MinimaxH3Variant::Custom;
+        dit.modulation = MinimaxH3Modulation::Full;
+        dit.hidden_size = 32;
+        dit.num_attention_heads = 2;
+        dit.attention_head_dim = 16;
+        dit.ffn_dim = 64;
+        dit.num_layers = 1;
+        dit.num_refiner_layers = 1;
+        dit.in_channels = 24;
+        dit.audio_in_channels = 0;
+        dit.text_dim = 32;
+        dit.freq_dim = 16;
+        dit.time_embed_hidden_dim = 32;
+        dit.time_embed_dim = 32;
+        dit.rope_freq_dim = 2;
+
+        let enc_cfg = H3VaeEncoderConfig {
+            in_channels: 3,
+            latent_channels: 24,
+            block_out_channels: vec![8, 8],
+            layers_per_block: 1,
+            spatial_downsample_factors: vec![2, 2],
+            temporal_downsample_factors: vec![2, 2],
+            norm_num_groups: 4,
+            norm_eps: 1e-6,
+            clip_length: 5,
+            token_drop: 1,
+            tile_size: 16,
+            min_overlap: 4,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 24],
+            latents_std: vec![1.0; 24],
+        };
+        let dec_cfg = H3ViTDecoderConfig {
+            mode: H3DecoderMode::Image2d,
+            latent_channels: 24,
+            out_channels: 3,
+            num_layers: 1,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            ffn_mult: 2,
+            num_register_tokens: 1,
+            rope_dim_ratio: 0.5,
+            rope_theta: 10000.0,
+            norm_eps: 1e-6,
+            patch_size_t: 1,
+            patch_size_s: 4,
+            clip_length: 1,
+            token_drop: 0,
+            tile_size: 16,
+            min_overlap: 4,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 24],
+            latents_std: vec![1.0; 24],
+        };
+        let mut h3_img_cfg = MinimaxH3ImageConfig::canonical();
+        h3_img_cfg.dit = dit;
+        h3_img_cfg.vae_encoder = enc_cfg.clone();
+        h3_img_cfg.vae_decoder = dec_cfg.clone();
+
+        let mut pipeline = MinimaxH3ImagePipeline::synthetic(
+            Arc::clone(&engine),
+            h3_img_cfg,
+            QuantLane::Bf16,
+            31,
+        )
+        .unwrap();
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 37);
+        let encoder = H3VaeEncoder::load(enc_cfg, &vae_loader).unwrap();
+        let decoder = H3ViTDecoder::load(dec_cfg, &vae_loader).unwrap();
+        let mut bridge = H3ImageVaeBridge::new(encoder, decoder).unwrap();
+
+        let req = MinimaxH3ImageRequest {
+            prompt: "<Picture 1> standing in a desert holding a sword".into(),
+            width: 8,
+            height: 8,
+            explicit_dimensions: true,
+            megapixels: 16.0,
+            aspect_ratio: None,
+            references: vec![ImageInputSource::InlineRgb {
+                width: 8,
+                height: 8,
+                rgb: vec![128u8; 8 * 8 * 3],
+            }],
+            prompt_upsampling: true,
+            seed: 42,
+            num_images: 1,
+            output_format: ImageFormat::Png,
+            hidden_states_path: None,
+        };
+        let cache = SharedLlmClientCache::new();
+        let mut sink = Vec::new();
+        let (images, rewritten, cancelled, _peak) = execute_minimax_h3_image_with_components(
+            "req-h3-img-exp-1",
+            &req,
+            &mut pipeline,
+            &mut bridge,
+            &llm_cfg,
+            Some(&expander),
+            Some(&cache),
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .unwrap();
+        drop(cache);
+        let _ = srv.join();
+
+        assert!(!cancelled);
+        assert_eq!(images.len(), 1);
+        assert_eq!(
+            rewritten.as_deref(),
+            Some(
+                "The woman in <Picture 1> is <Subject 1>. The target image shows <Subject 1> standing in a sunlit desert holding a sword."
+            )
+        );
+        assert!(
+            released
+                .lock()
+                .unwrap()
+                .contains(&"minimax-h3-image-expander".to_owned()),
+            "expected expander construction release before loading text_encoder: {:?}",
+            released.lock().unwrap()
+        );
+        let calls = captured_prompts.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "generate");
+        assert!(calls[0].1.contains("Edit task."));
+        assert!(calls[0].1.contains("<Picture 1> [aspect_ratio 1:1]<__media__>"));
+        assert_eq!(calls[1].0, "encode_hidden_states");
+        assert_eq!(calls[1].1, rewritten.unwrap());
+        assert_eq!(calls[1].2.as_deref(), Some("minimax_h3_image"));
     }
 }

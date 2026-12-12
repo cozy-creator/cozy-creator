@@ -319,6 +319,8 @@ pub enum Qwen3VlMode {
     T2va,
     Fl2va,
     Ref2va,
+    #[serde(rename = "minimax_h3_image")]
+    MinimaxH3Image,
     #[serde(rename = "qwen_image_2")]
     QwenImage2,
 }
@@ -329,6 +331,7 @@ impl Qwen3VlMode {
             Self::T2va => "t2va",
             Self::Fl2va => "fl2va",
             Self::Ref2va => "ref2va",
+            Self::MinimaxH3Image => "minimax_h3_image",
             Self::QwenImage2 => "qwen_image_2",
         }
     }
@@ -626,7 +629,9 @@ impl LlmHiddenStateQuery {
 
     /// Build a MiniMax-H3-Image Qwen3-VL layer-50 (`l_out-49`) hidden-state request.
     ///
-    /// Uses `Ref2va` multimodal framing when reference pictures are attached, otherwise `T2va`.
+    /// Uses `MinimaxH3Image` multimodal framing (`Picture i: ` + vision block, no angle brackets
+    /// around the prefix label, matching `Diffusers::MiniMaxH3ImageEditTextEncoderStep`) when
+    /// reference pictures are attached, otherwise `T2va`.
     pub fn minimax_h3_image_qwen3_vl(
         prompt: impl Into<String>,
         references: Vec<LlmRefMedia>,
@@ -635,7 +640,7 @@ impl LlmHiddenStateQuery {
         let mode = if references.is_empty() {
             Qwen3VlMode::T2va
         } else {
-            Qwen3VlMode::Ref2va
+            Qwen3VlMode::MinimaxH3Image
         };
         Self::minimax_h3_qwen3_vl(prompt, mode, references, expected_hidden_dim)
     }
@@ -1153,6 +1158,7 @@ pub struct LlmGenerateQuery {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: Option<i32>,
+    pub presence_penalty: Option<f32>,
     pub seed: u32,
     pub stop: Vec<String>,
     pub images: Vec<LlmRgbImage>,
@@ -1176,12 +1182,36 @@ impl LlmGenerateQuery {
             },
             top_p: fibo_2::FIBO2_UPSAMPLER_TOP_P,
             top_k: Some(fibo_2::FIBO2_UPSAMPLER_TOP_K),
+            presence_penalty: None,
             seed: (seed & 0xFFFF_FFFF) as u32,
             stop: fibo_2::FIBO2_UPSAMPLER_STOP_TOKENS
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
             images: edit_image.into_iter().collect(),
+        }
+    }
+
+    /// Build a `MiniMax-H3-Image-PE` (`minimaxai/minimax-h3-image-pe@0.1.0`) prompt-expansion
+    /// generation query matching `packages/minimax-h3-image/minimax_h3_image/expander.py`.
+    pub fn minimax_h3_image_expander(
+        chat_prompt: String,
+        images: Vec<LlmRgbImage>,
+        seed: u64,
+    ) -> Self {
+        Self {
+            prompt: chat_prompt,
+            max_tokens: minimax_h3::image_h3::H3_IMAGE_PE_MAX_TOKENS,
+            temperature: minimax_h3::image_h3::H3_IMAGE_PE_TEMPERATURE,
+            top_p: minimax_h3::image_h3::H3_IMAGE_PE_TOP_P,
+            top_k: Some(minimax_h3::image_h3::H3_IMAGE_PE_TOP_K),
+            presence_penalty: Some(minimax_h3::image_h3::H3_IMAGE_PE_PRESENCE_PENALTY),
+            seed: (seed & 0xFFFF_FFFF) as u32,
+            stop: minimax_h3::image_h3::H3_IMAGE_PE_STOP_TOKENS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            images,
         }
     }
 
@@ -1194,6 +1224,9 @@ impl LlmGenerateQuery {
         obj.insert("top_p".into(), json!(self.top_p));
         if let Some(k) = self.top_k {
             obj.insert("top_k".into(), json!(k));
+        }
+        if let Some(pp) = self.presence_penalty {
+            obj.insert("presence_penalty".into(), json!(pp));
         }
         obj.insert("seed".into(), json!(self.seed));
         if !self.stop.is_empty() {
@@ -3968,6 +4001,49 @@ pub fn resolve_fibo2_bundles_cached(
     Err(Error::Config(format!(
         "Fibo 2.0 Qwen3-VL-4B 15-layer hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
     )))
+}
+
+/// Optionally invoke `minimaxai/minimax-h3-image-pe@0.1.0` via `cozy-llama`'s `generate`
+/// endpoint (up to [`minimax_h3::image_h3::H3_IMAGE_PE_ATTEMPTS`] attempts at `seed + attempt`)
+/// and parse its `{expanded_caption, [target_]aspect_ratio}` response.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_minimax_h3_image_expander_caption(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    chat_prompt: &str,
+    ratio_key: &str,
+    images: &[LlmRgbImage],
+    seed: u64,
+) -> Result<Option<minimax_h3::image_h3::H3ImageExpansion>> {
+    let eff = config.with_env_defaults();
+    if eff.endpoint.is_none() && !eff.auto_spawn {
+        return Err(Error::Config(format!(
+            "MiniMax-H3-Image prompt expander requires a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`)"
+        )));
+    }
+    for attempt in 0..minimax_h3::image_h3::H3_IMAGE_PE_ATTEMPTS {
+        let attempt_seed = seed.wrapping_add(attempt as u64) & ((1u64 << 63) - 1);
+        let query = LlmGenerateQuery::minimax_h3_image_expander(
+            chat_prompt.to_owned(),
+            images.to_vec(),
+            attempt_seed,
+        );
+        let raw_text = match client_cache {
+            Some(slot) => {
+                slot.with_checked_out(|c| CozyLlamaClient::generate_caption_reusing(c, &eff, &query))?
+            }
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.generate_caption(&query)?
+            }
+        };
+        if let Some(found) =
+            minimax_h3::image_h3::parse_h3_image_pe_answer(&raw_text, ratio_key, true)
+        {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 /// Optionally invoke `briaai/fibo-vlm` or `briaai/fibo-edit-vlm` via `cozy-llama`'s `generate`
@@ -6946,6 +7022,18 @@ pub(crate) mod tests {
         let h3_img_empty =
             LlmHiddenStateQuery::minimax_h3_image_qwen3_vl("", vec![], Some(5120));
         assert_eq!(h3_img_empty.prompt, " ");
+        assert_eq!(h3_img_empty.qwen3vl_mode, Some(Qwen3VlMode::T2va));
+
+        let img_h3 = LlmRefMedia::Image(LlmRgbImage::new(2, 2, vec![0u8; 12]).unwrap());
+        let h3_img_edit = LlmHiddenStateQuery::minimax_h3_image_qwen3_vl(
+            "<Picture 1> standing in a desert",
+            vec![img_h3],
+            Some(5120),
+        );
+        assert_eq!(
+            h3_img_edit.qwen3vl_mode,
+            Some(Qwen3VlMode::MinimaxH3Image)
+        );
 
         let ph3_empty = LlmHiddenStateQuery::p_h3_image_qwen3_vl("", vec![], Some(2560));
         assert_eq!(ph3_empty.prompt, " ");
