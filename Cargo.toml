@@ -15,6 +15,7 @@ members = [
     "crates/models/anima",
     "crates/models/birefnet",
     "crates/models/face-detailer",
+    "crates/models/face-swap",
     "crates/models/fibo-2",
     "crates/models/flux-2",
     "crates/models/flux-3-klein",

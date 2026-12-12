@@ -1,0 +1,26 @@
+[package]
+name = "face-swap"
+description = "Post-gen face swap and identity lock across single-face, multi-face, and video sequences with commercial license provenance gating"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "face_swap"
+path = "src/lib.rs"
+
+[features]
+default = []
+cuda = ["strassen/cuda", "face-detailer/cuda"]
+
+[dependencies]
+face-detailer = { path = "../face-detailer" }
+serde.workspace = true
+strassen = { path = "../../strassen" }
+strassen-media.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
