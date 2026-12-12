@@ -83,6 +83,7 @@ const PREWARM_VRAM_SAFETY_MARGIN: u64 = 2 << 30;
 
 struct QueuedPrewarm {
     pid: u32,
+    start: usize,
     construction: String,
     level: executor_api::Level,
     line: device_executor::Line,
@@ -537,16 +538,18 @@ impl Pool {
         // Find a live unified active leader matching `plan.executor` that advertises `prewarms`.
         let candidate = {
             let leaders = self.leaders.lock().unwrap();
+            let lane_leaders = self.lane_leaders.lock().unwrap();
             leaders
-                .iter()
-                .filter(|(_, leader)| {
+                .values()
+                .chain(lane_leaders.values())
+                .filter(|leader| {
                     leader.env == plan.executor
                         && !leader.birth.ended().unwrap_or(true)
                         && leader.prewarm.is_some()
                         && leader.lookahead.as_ref().is_some_and(device_executor::Lookahead::active)
                 })
-                .min_by_key(|(_, leader)| leader.start)
-                .map(|(pid, leader)| (*pid, leader.start, leader.prewarm.clone().unwrap()))
+                .min_by_key(|leader| leader.start)
+                .map(|leader| (leader.birth.pid, leader.start, leader.prewarm.clone().unwrap()))
         };
 
         let Some((pid, start, line)) = candidate else {
@@ -563,9 +566,14 @@ impl Pool {
         let free_vram = self.free(&(start..start + plan.degree.max(1) as usize));
         let desired = {
             let slot = self.ahead.queued_prewarm.lock().unwrap();
+            // On a multi-lane node-wide daemon, lanes share one `pid` with distinct `start` GPUs:
+            // treat a different lane `(pid, start)` as a distinct prewarm target rather than a hit.
+            let matching_lane = slot
+                .as_ref()
+                .filter(|q| q.pid == pid && q.start == start)
+                .map(|q| (q.pid, q.construction.as_str(), q.level));
             decide_queued_prewarm(
-                slot.as_ref()
-                    .map(|q| (q.pid, q.construction.as_str(), q.level)),
+                matching_lane,
                 Some((pid, plan.construction.as_str())),
                 already_loaded && already_warm_gpu,
                 active_loading,
@@ -597,11 +605,11 @@ impl Pool {
                     self.cancel_queued_prewarm();
                     return;
                 }
-                // Cancel any previous prewarm on a different executor before switching.
+                // Cancel any previous prewarm on a different executor or GPU lane before switching.
                 {
                     let mut slot = self.ahead.queued_prewarm.lock().unwrap();
                     if let Some(prev) = slot.take() {
-                        if prev.pid != pid {
+                        if (prev.pid, prev.start) != (pid, start) {
                             prev.line.send(&Command::Prewarm(Box::new(
                                 executor_api::Prewarm::default(),
                             )));
@@ -620,6 +628,7 @@ impl Pool {
                         run = %caller,
                         construction = %plan.construction,
                         pid,
+                        start,
                         level = ?target_level,
                         need_mib = need_bytes >> 20,
                         free_vram_mib = free_vram.unwrap_or(0) >> 20,
@@ -627,6 +636,7 @@ impl Pool {
                     );
                     *self.ahead.queued_prewarm.lock().unwrap() = Some(QueuedPrewarm {
                         pid,
+                        start,
                         construction: plan.construction.clone(),
                         level: target_level,
                         line,

@@ -3296,6 +3296,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             display_limit: vec![],
             scratch: None,
             store: None,
+            target_devices: Vec::new(),
         })))?;
 
         if !invoke_reply.ok {
@@ -3491,6 +3492,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             display_limit: vec![],
             scratch: None,
             store: None,
+            target_devices: Vec::new(),
         })))?;
 
         if !invoke_reply.ok {
@@ -3625,6 +3627,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             display_limit: vec![],
             scratch: None,
             store: None,
+            target_devices: Vec::new(),
         })))?;
 
         if !invoke_reply.ok {

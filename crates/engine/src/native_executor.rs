@@ -1427,6 +1427,7 @@ mod tests {
             display_limit: vec![],
             scratch: None,
             store: None,
+            target_devices: Vec::new(),
         })));
         assert!(invoke.ok && invoke.quiescent);
 
@@ -1721,6 +1722,7 @@ mod tests {
                     display_limit: vec![],
                     scratch: None,
                     store: None,
+                    target_devices: Vec::new(),
                 })),
                 &mut Baseline,
             )

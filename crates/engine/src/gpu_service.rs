@@ -631,7 +631,7 @@ impl Session {
         self.start..self.start + self.degree as usize
     }
     fn is_native(&self) -> bool {
-        self.launch.mode == "native"
+        matches!(self.launch.mode, "native" | "node_daemon")
     }
 }
 
@@ -655,18 +655,47 @@ struct Leader {
 struct ExecutorModels {
     /// What tells it constructions go (`Command::Release`); None: it keeps all it loaded (an older Runtime, a group).
     line: Option<device_executor::Line>,
+    /// Additional lane-scoped `Command::Release` lines for a multi-lane node-wide `cozy-runtime`
+    /// daemon (keyed by `session_key(&env, start)`), so releasing a construction reaches every
+    /// lane sharing the daemon PID.
+    extra_lines: BTreeMap<String, device_executor::Line>,
+    /// Per-lane constructions owned by attached lanes of a multi-lane node-wide daemon, keyed by
+    /// `session_key(&env, start)`. Kept reconciled into `constructions` when a lane closes so
+    /// TensorFS GC never loses track of a live sibling or gang lane's models.
+    lane_constructions: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     constructions: BTreeMap<String, Vec<String>>,
     /// Each construction a call of its runs on, and how many.
     live: BTreeMap<String, usize>,
 }
 
-/// Executor `pid`'s entry in `Pool::models`, gone when its process has exited.
-struct ModelsEntry(Weak<Mutex<BTreeMap<u32, ExecutorModels>>>, u32);
+/// Executor `pid`'s entry in `Pool::models`, gone when its process (or last attached lane) exits.
+struct ModelsEntry(Weak<Mutex<BTreeMap<u32, ExecutorModels>>>, u32, Option<String>);
 impl Drop for ModelsEntry {
     fn drop(&mut self) {
         if let Some(models) = self.0.upgrade() {
             let mut models = models.lock().unwrap();
-            models.remove(&self.1);
+            if let Some(lane_key) = &self.2 {
+                if let Some(entry) = models.get_mut(&self.1) {
+                    entry.extra_lines.remove(lane_key);
+                    entry.lane_constructions.remove(lane_key);
+                    if entry.line.is_none() {
+                        entry.constructions.clear();
+                        for lane_map in entry.lane_constructions.values() {
+                            for (construction, manifests) in lane_map {
+                                entry
+                                    .constructions
+                                    .entry(construction.clone())
+                                    .or_insert_with(|| manifests.clone());
+                            }
+                        }
+                    }
+                    if entry.line.is_none() && entry.extra_lines.is_empty() {
+                        models.remove(&self.1);
+                    }
+                }
+            } else {
+                models.remove(&self.1);
+            }
         }
     }
 }
@@ -1243,6 +1272,27 @@ impl Drop for ServingHold {
     }
 }
 
+/// Per-binary supervisor entry for Shape A's single node-wide `cozy-runtime` daemon owning all
+/// envelope GPUs `0..N-1` (`cozy-creator#4346`, Phase 3).
+///
+/// Negotiates capability strictly via `Hello::multi_lane`:
+/// - `multi_lane > 0` -> keeps one persistent `cozy-runtime` process alive and opens concurrent
+///   per-GPU and multi-GPU Ulysses gang lanes via `Command::OpenLane` (restarting cleanly on crash),
+/// - `multi_lane == 0` -> caches `LegacySingleLane` and falls back seamlessly to per-GPU spawning.
+#[derive(Default)]
+struct NodeDaemonEntry {
+    state: Mutex<Option<NodeDaemonState>>,
+}
+
+enum NodeDaemonState {
+    Active {
+        control: Box<DeviceExecutor>,
+        seal: Seal,
+        _dir: File,
+    },
+    LegacySingleLane,
+}
+
 pub(crate) struct Pool {
     root: PathBuf,
     serving: Arc<Serving>,
@@ -1257,6 +1307,10 @@ pub(crate) struct Pool {
     /// Idle GPU executors by `session_key` of their `env`: a call takes its own out for its run.
     /// One per environment, App, degree and lane.
     sessions: Mutex<BTreeMap<String, Session>>,
+    /// Supervised node-wide multi-lane `cozy-runtime` daemons keyed by canonical binary path.
+    /// Declared after `sessions` so attached lane sockets close before daemon control processes
+    /// terminate during drop.
+    node_daemons: Mutex<BTreeMap<String, Arc<NodeDaemonEntry>>>,
     /// Idle deviceless executors, least recently used first: any number per `env`, as many as
     /// ran at once. They end with their generation.
     deviceless: Mutex<Vec<Session>>,
@@ -1264,6 +1318,9 @@ pub(crate) struct Pool {
     stopped: std::sync::atomic::AtomicBool,
     /// Exact live executor lane leaders by PID, including sessions taken out for a call.
     leaders: Mutex<BTreeMap<u32, Leader>>,
+    /// Per-lane leaders for multi-lane node-daemon sessions sharing one daemon PID (keyed by
+    /// `session_key(&env, start)`).
+    lane_leaders: Mutex<BTreeMap<String, Leader>>,
     /// Every live executor's constructions and what its calls run on (tfs-303), by PID.
     models: Arc<Mutex<BTreeMap<u32, ExecutorModels>>>,
     /// Every live GPU executor process (leaders and followers), with exact exit ownership.
@@ -1603,9 +1660,11 @@ impl Pool {
                 store,
                 notes,
                 sessions: Mutex::new(BTreeMap::new()),
+                node_daemons: Mutex::new(BTreeMap::new()),
                 deviceless: Mutex::new(Vec::new()),
                 stopped: Default::default(),
                 leaders: Mutex::default(),
+                lane_leaders: Mutex::default(),
                 models: Arc::default(),
                 tenants,
                 zygotes: Mutex::new(BTreeMap::new()),
@@ -1816,25 +1875,47 @@ impl Pool {
             return false;
         };
         let (plan, start, degree) = (session.env.clone(), session.start, session.degree);
+        let lane_attached = session.executor.is_lane_attached();
+        let birth = session.executor.birth.clone();
         self.notes.note(serde_json::json!({"event": "end_idle", "plan": plan,
             "constructions": session.loaded.keys().collect::<Vec<_>>(), "gpus": start..start + degree as usize}));
         if let Err(error) = session.executor.terminate() {
             tracing::warn!("memory: ending idle executor {key}: {error}");
         }
-        self.ended(&plan, start);
+        if lane_attached {
+            self.retire_lane_session(&plan, start, &birth, true);
+        } else {
+            self.ended(&plan, start);
+        }
         true
     }
 
     /// NCCL's collective startup allocates directly in CUDA. A cooperative allocation
     /// can ask an idle tenant to trim, but this allocation cannot. Under the group's
     /// existing call permit, retire idle contexts on its lane before creating any rank.
+    ///
+    /// When `incoming` is attached to a multi-lane node-wide `cozy-runtime` daemon (Phase 3
+    /// `#4346`), sibling idle lanes owned by the SAME daemon process stay alive untouched: the
+    /// daemon's in-process `GpuLaneScheduler` + `GpuMemoryAuthority` quiesces their GPU models to
+    /// shared Host RAM without process teardown or CUDA context destruction.
     fn prepare_group_start(&self, engine: &Engine, id: &str, incoming: &Session) -> io::Result<()> {
         let lane = incoming.lane();
+        let incoming_daemon = incoming
+            .executor
+            .is_lane_attached()
+            .then_some(&incoming.executor.birth);
         loop {
             let previous = {
                 let mut sessions = self.sessions.lock().unwrap();
-                let key = sessions.iter()
-                    .find(|(_, session)| session.lane().any(|device| lane.contains(&device)))
+                let key = sessions
+                    .iter()
+                    .find(|(_, session)| {
+                        session.lane().any(|device| lane.contains(&device))
+                            && !incoming_daemon.is_some_and(|daemon_birth| {
+                                session.executor.is_lane_attached()
+                                    && session.executor.birth == *daemon_birth
+                            })
+                    })
                     .map(|(key, _)| key.clone());
                 key.and_then(|key| sessions.remove(&key))
             };
@@ -1843,15 +1924,22 @@ impl Pool {
                 say(engine, id, "freeing GPUs for the new group");
             }
             let (plan, start) = (previous.env.clone(), previous.start);
-            let births = executor_births(&previous.executor.birth, &previous.followers);
-            let pid = previous.executor.birth.pid;
+            let lane_attached = previous.executor.is_lane_attached();
+            let birth = previous.executor.birth.clone();
+            let pid = birth.pid;
             let ended = previous.executor.terminate();
-            self.retire(&plan, start, &births);
+            self.retire_lane_session(&plan, start, &birth, lane_attached);
             self.idle_changed();
             if let Err(error) = ended {
                 return Err(group_memory_held(format!("an idle executor on the group's GPUs could not exit: {error}")));
             }
             self.notes.note(serde_json::json!({"event": "group_start_retired_idle", "pid": pid, "gpus": lane}));
+        }
+
+        // On a multi-lane node-wide daemon, sibling lanes in the same process keep their CUDA
+        // contexts intentionally and demote idle models to Host RAM in-process.
+        if incoming_daemon.is_some() {
+            return Ok(());
         }
 
         // On a dedicated lane, the driver must also have finished giving back its
@@ -1974,9 +2062,21 @@ impl Pool {
             .collect::<Vec<_>>()
             .join(","))
     }
+    /// Every GPU in this machine's envelope, comma-separated (used to seal the single node-wide
+    /// `cozy-runtime` daemon across GPUs `0..N-1`).
+    fn all_devices(&self) -> io::Result<String> {
+        Ok(self
+            .devices
+            .iter()
+            .map(|d| d.entry.as_str())
+            .collect::<Vec<_>>()
+            .join(","))
+    }
     /// `env`'s executor on the lane from `start` is gone, its processes with it: once their
     /// exits are proven, each GPU of the lane reaps their rows.
     fn ended(&self, env: &str, start: usize) {
+        let lane_key = session_key(env, start);
+        self.lane_leaders.lock().unwrap().remove(&lane_key);
         let mut births: Vec<Birth> = self.leaders.lock().unwrap().values()
             .filter(|leader| leader.env == env && leader.start == start).map(|leader| leader.birth.clone()).collect();
         births.extend(self.tenants.lock().unwrap().values()
@@ -1995,6 +2095,7 @@ impl Pool {
         self.levels.lock().unwrap().retain(|_, entry| !gone.contains(&entry.owner));
         self.leaders.lock().unwrap().retain(|_, leader|
             !(leader.env == env && leader.start == start && gone.contains(&leader.birth)));
+        self.lane_leaders.lock().unwrap().retain(|_, leader| !gone.contains(&leader.birth));
         self.tenants.lock().unwrap().retain(|_, t|
             !(t.plan == env && t.start == start && gone.contains(t.exact.birth())));
         // Only now is what it held free: an asker waits on this, not on its lock dropping.
@@ -2483,7 +2584,7 @@ impl Pool {
         };
         let models = self.models.lock().unwrap();
         (models.iter())
-            .filter(|(_, entry)| entry.line.is_some())
+            .filter(|(_, entry)| entry.line.is_some() || !entry.extra_lines.is_empty())
             .map(|(pid, entry)| {
                 let (live, idle): (Vec<_>, Vec<_>) = entry.constructions.iter().partition(|(c, _)| entry.live.contains_key(*c));
                 let live = live.into_iter().flat_map(|(_, manifests)| manifests.iter().map(header)).collect();
@@ -2502,12 +2603,25 @@ impl Pool {
             if which.iter().any(|c| entry.live.contains_key(c)) {
                 return false;
             }
-            let Some(line) = &entry.line else { return false };
-            if !line.send(&Command::Release(executor_api::Release { constructions: which.to_vec() })) {
+            let mut sent_any = false;
+            if let Some(line) = &entry.line {
+                sent_any |= line.send(&Command::Release(executor_api::Release {
+                    constructions: which.to_vec(),
+                }));
+            }
+            for line in entry.extra_lines.values() {
+                sent_any |= line.send(&Command::Release(executor_api::Release {
+                    constructions: which.to_vec(),
+                }));
+            }
+            if !sent_any {
                 return false;
             }
             for construction in which {
                 entry.constructions.remove(construction);
+                for lane_map in entry.lane_constructions.values_mut() {
+                    lane_map.remove(construction);
+                }
             }
         }
         // Drop `self.models` before locking `self.levels` and `self.leaders` (preserves lock order).
@@ -2519,12 +2633,30 @@ impl Pool {
                 leader.constructions.remove(construction);
             }
         }
+        for leader in self
+            .lane_leaders
+            .lock()
+            .unwrap()
+            .values_mut()
+            .filter(|leader| leader.birth.pid == pid)
+        {
+            for construction in which {
+                leader.constructions.remove(construction);
+            }
+        }
         true
     }
     /// What `session` loaded and its executor let go since (`release`) is no longer loaded: its next call loads it again.
     fn released(&self, session: &mut Session) {
         let pid = session.executor.birth.pid;
-        let Some(kept) = self.models.lock().unwrap().get(&pid).filter(|entry| entry.line.is_some()).map(|entry| entry.constructions.clone()) else {
+        let Some(kept) = self
+            .models
+            .lock()
+            .unwrap()
+            .get(&pid)
+            .filter(|entry| entry.line.is_some() || !entry.extra_lines.is_empty())
+            .map(|entry| entry.constructions.clone())
+        else {
             return;
         };
         let removed: Vec<String> = session
@@ -2545,6 +2677,10 @@ impl Pool {
             }
         }
         if let Some(leader) = self.leaders.lock().unwrap().get_mut(&pid) {
+            leader.constructions.retain(|construction| kept.contains_key(construction));
+        }
+        let lane_key = session_key(&session.env, session.start);
+        if let Some(leader) = self.lane_leaders.lock().unwrap().get_mut(&lane_key) {
             leader.constructions.retain(|construction| kept.contains_key(construction));
         }
     }
@@ -2572,7 +2708,7 @@ impl Pool {
     /// they hold open goes only then (pod-session 43861913736: H3's group ended, its model still held a moment later, and
     /// the install was refused). Whether one was.
     pub(crate) fn end_idle_executor(&self, pid: u32) -> bool {
-        let of = |s: &Session| (s.executor.birth.pid == pid).then(|| executor_births(&s.executor.birth, &s.followers));
+        let of = |s: &Session| (s.executor.birth.pid == pid).then(|| session_exit_births(s));
         let births = self.sessions.lock().unwrap().values().find_map(of);
         let births = births.or_else(|| self.deviceless.lock().unwrap().iter().find_map(of)).unwrap_or_default();
         let key = self.sessions.lock().unwrap().iter().find(|(_, s)| s.executor.birth.pid == pid).map(|(key, s)| (key.clone(), s.start, s.degree));
@@ -2777,10 +2913,12 @@ impl Pool {
         cancel.disable();
         drop(halt);
         if usable {
-            let births = executor_births(&session.executor.birth, &session.followers);
+            let lane_attached = session.executor.is_lane_attached();
+            let birth = session.executor.birth.clone();
+            let births = session_exit_births(&session);
             if let Err(error) = self.keep_idle(engine, session) {
-                await_executor_exit(engine, &births);
-                self.retire_returned(&plan.executor, start, &births);
+                self.await_non_daemon_exits(engine, &births);
+                self.retire_lane_session(&plan.executor, start, &birth, lane_attached);
                 return Err(error);
             }
         } else {
@@ -2874,20 +3012,24 @@ impl Pool {
             if killed || self.stopped.load(Ordering::Acquire) {
                 drop(sessions);
                 let (plan, start) = (session.env.clone(), session.start);
-                let births = executor_births(&session.executor.birth, &session.followers);
+                let lane_attached = session.executor.is_lane_attached();
+                let birth = session.executor.birth.clone();
+                let births = session_exit_births(&session);
                 session.executor.terminate()?;
-                self.retire_returned(&plan, start, &births);
+                self.retire_lane_session(&plan, start, &birth, lane_attached);
                 return Ok(Disposition::ProvenEnded(births));
             }
             if let Some(replaced) = sessions.remove(&key) {
                 drop(sessions);
-                let births = executor_births(&replaced.executor.birth, &replaced.followers);
+                let replaced_attached = replaced.executor.is_lane_attached();
+                let replaced_birth = replaced.executor.birth.clone();
+                let births = session_exit_births(&replaced);
                 let (plan, start) = (replaced.env.clone(), replaced.start);
                 if let Err(error) = replaced.executor.terminate() {
                     tracing::warn!("ending replaced executor {key}: {error}");
                 }
-                await_executor_exit(engine, &births);
-                self.retire_returned(&plan, start, &births);
+                self.await_non_daemon_exits(engine, &births);
+                self.retire_lane_session(&plan, start, &replaced_birth, replaced_attached);
                 continue;
             }
             session.used = Instant::now();
@@ -2918,24 +3060,75 @@ impl Pool {
         }
     }
 
-    /// A canceled invocation leaves no reusable GPU session. Kill its exact owning process
-    /// and retain the accounting until exit is observed, just as for an explicit user cancel.
+    /// A canceled invocation leaves no reusable GPU session. For a standalone process, kills its
+    /// exact owning process and waits for exit; for a `lane_attached` handle on a living shared
+    /// node-wide daemon, closes ONLY the lane socket and cleans up lane-scoped `levels` /
+    /// `lane_leaders` immediately without waiting for the shared daemon OS process to exit.
     fn retire_canceled(&self, engine: &Arc<Engine>, id: &str, session: Session) -> Disposition {
         let lane = session.lane();
-        let births = executor_births(&session.executor.birth, &session.followers);
+        let lane_attached = session.executor.is_lane_attached();
+        let birth = session.executor.birth.clone();
+        let births = session_exit_births(&session);
         let (plan, start, began) = (session.env.clone(), session.start, Instant::now());
         let before = self.free(&lane);
         let ended = session.executor.terminate();
-        await_executor_exit(engine, &births);
-        self.retire_returned(&plan, start, &births);
+        self.await_non_daemon_exits(engine, &births);
+        self.retire_lane_session(&plan, start, &birth, lane_attached);
         self.notes.note(serde_json::json!({"event": "canceled_executor_exit", "request": id,
             "plan": plan, "free_before": before, "free_after": self.free(&lane),
             "exit_ms": began.elapsed().as_secs_f64() * 1e3,
+            "lane_attached": lane_attached,
             "terminate_error": ended.err().map(|error| error.to_string())}));
         Disposition::ProvenEnded(births)
     }
     fn retire_returned(&self, plan: &str, start: usize, births: &[Birth]) {
         self.retire(plan, start, births);
+    }
+
+    /// Clean up a retired lane session: if the lane was attached to a still-living shared node-wide
+    /// daemon, drops only this lane's `lane_leaders` and `levels` on `start` without disturbing
+    /// sibling GPU lanes or waiting for the shared daemon PID to exit. If the underlying process
+    /// actually exited (standalone or crashed daemon), runs full `retire`.
+    fn retire_lane_session(&self, env: &str, start: usize, birth: &Birth, lane_attached: bool) {
+        let lane_key = session_key(env, start);
+        self.lane_leaders.lock().unwrap().remove(&lane_key);
+        if lane_attached && !birth.ended().unwrap_or(false) {
+            self.levels.lock().unwrap().retain(|key, entry| {
+                !(entry.owner == *birth && parse_session_key(key).1 == start)
+            });
+            self.idle_changed();
+            return;
+        }
+        self.retire(env, start, std::slice::from_ref(birth));
+    }
+
+    /// True when `birth` belongs to an active, still-alive supervised node-wide `cozy-runtime`
+    /// daemon (which must never be waited on by single-lane `await_executor_exit` paths).
+    fn is_live_node_daemon(&self, birth: &Birth) -> bool {
+        let entries: Vec<Arc<NodeDaemonEntry>> = {
+            self.node_daemons.lock().unwrap().values().cloned().collect()
+        };
+        entries.into_iter().any(|entry| {
+            let state = entry.state.lock().unwrap();
+            matches!(
+                state.as_ref(),
+                Some(NodeDaemonState::Active { control, .. })
+                    if control.birth == *birth && control.is_alive()
+            )
+        })
+    }
+
+    /// Wait for process exit ONLY for births that are NOT a currently-alive supervised node-wide
+    /// daemon (preventing infinite deadlocks on single-lane cancel/error/replace paths).
+    fn await_non_daemon_exits(&self, engine: &Arc<Engine>, births: &[Birth]) {
+        let wait_on: Vec<Birth> = births
+            .iter()
+            .filter(|b| !self.is_live_node_daemon(b))
+            .cloned()
+            .collect();
+        if !wait_on.is_empty() {
+            await_executor_exit(engine, &wait_on);
+        }
     }
 
     /// Complete the old call's bookkeeping before publishing, using its explicit return fact.
@@ -2946,7 +3139,11 @@ impl Pool {
     ) -> io::Result<()> {
         match disposition {
             Disposition::Cached => (),
-            Disposition::ProvenEnded(births) => self.retire_returned(plan, start, births),
+            Disposition::ProvenEnded(births) => {
+                if !births.is_empty() {
+                    self.retire_returned(plan, start, births);
+                }
+            }
             Disposition::Unknown(owned) => {
                 // Registration may have failed before persisting these owned processes.
                 // A second journal error cannot authorize releasing their live lane.
@@ -2960,8 +3157,13 @@ impl Pool {
                         births.extend(record.process.iter().flat_map(|birth| executor_births(birth, &[])));
                     }
                 }
-                await_executor_exit(engine, &births);
-                self.retire_returned(plan, start, &births);
+                // Never block waiting for a still-alive supervised node-wide daemon OS process
+                // when only a single lane failed or was canceled!
+                births.retain(|b| !self.is_live_node_daemon(b));
+                if !births.is_empty() {
+                    await_executor_exit(engine, &births);
+                    self.retire_returned(plan, start, &births);
+                }
                 record?;
             }
         }
@@ -3097,16 +3299,52 @@ impl Pool {
     /// A call's degree as its declaration, this machine, and `generation`'s executor set it:
     /// 0 for `accelerator=False` or a machine with no GPU, else its constructed slots' group,
     /// or the GPUs a call that constructs nothing asks for (one by default), up to what the
-    /// machine and executor support. Single-GPU-process native Strassen (`cozy-runtime`)
-    /// executors cap their scheduled degree to `1` even on multi-GPU hosts.
+    /// machine and executor support. Legacy single-GPU-process native Strassen (`cozy-runtime`)
+    /// binaries cap their scheduled degree to `1`; once a node-wide multi-lane `cozy-runtime`
+    /// daemon advertises `Hello::multi_lane > 0`, multi-GPU Ulysses degrees (`2/4/8`) unlock
+    /// automatically.
     pub(crate) fn degree_for(
         &self,
         entry: &serde_json::Value,
         generation: Option<&crate::catalog::Generation>,
         wanted: u32,
     ) -> u32 {
-        let multi_gpu = generation.is_none_or(crate::catalog::Generation::supports_multi_gpu_group);
+        let multi_gpu = generation.is_none_or(|g| self.supports_multi_gpu_for(g));
         self.degree_capped(entry, wanted, multi_gpu)
+    }
+
+    /// True when `generation` can schedule multi-GPU groups (`degree > 1`) on this pool:
+    /// either the executor family natively spawns follower groups (`Llm`), OR this pool has
+    /// negotiated `Hello::multi_lane > 0` with a live node-wide `cozy-runtime` daemon for
+    /// `generation`'s Strassen binary.
+    pub(crate) fn supports_multi_gpu_for(&self, generation: &crate::catalog::Generation) -> bool {
+        if generation.supports_multi_gpu_group() {
+            return true;
+        }
+        match generation.native_executor.as_ref() {
+            Some(crate::native_executor::NativeExecutor::Strassen(bin)) => {
+                self.node_daemon_supports_multi_lane(bin)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when a live node-wide `cozy-runtime` daemon for `binary` has negotiated
+    /// `Hello::multi_lane > 0` on this pool.
+    pub(crate) fn node_daemon_supports_multi_lane(&self, binary: &Path) -> bool {
+        let canonical = fs::canonicalize(binary)
+            .unwrap_or_else(|_| binary.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let entry = {
+            let map = self.node_daemons.lock().unwrap();
+            map.get(&canonical).cloned()
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        let state = entry.state.lock().unwrap();
+        matches!(*state, Some(NodeDaemonState::Active { .. }))
     }
 
     /// Compute a call's degree with an explicit `multi_gpu_group` capability flag.
@@ -3141,7 +3379,7 @@ impl Pool {
     /// constructed slots' groups; a deviceless root's, the groups of the calls it makes. A count
     /// asked for is the one width, as near it as it goes. None: it holds no GPU.
     pub(crate) fn widths(&self, entry: &serde_json::Value, generation: &crate::catalog::Generation, wanted: u32) -> Vec<u32> {
-        let available = if generation.supports_multi_gpu_group() {
+        let available = if self.supports_multi_gpu_for(generation) {
             self.devices.len()
         } else {
             self.devices.len().min(1)
@@ -3151,7 +3389,7 @@ impl Pool {
         match self.degree_for(entry, Some(generation), wanted) {
             0 if available == 0 => vec![],
             0 if wanted > 0 => vec![wanted.min(available as u32)],
-            0 => generation.groups(available),
+            0 => generation.groups_for_available(available),
             degree if models.is_empty() || wanted > 0 => vec![degree],
             _ => group_degrees(&models, 0, available),
         }
@@ -3613,6 +3851,9 @@ impl Pool {
         for leader in self.leaders.lock().unwrap().values().filter(|leader| leader.env == plan.executor) {
             *lanes.entry(leader.start).or_default() |= leader.constructions.contains(&plan.construction);
         }
+        for leader in self.lane_leaders.lock().unwrap().values().filter(|leader| leader.env == plan.executor) {
+            *lanes.entry(leader.start).or_default() |= leader.constructions.contains(&plan.construction);
+        }
         let mut hosts: Vec<(usize, bool)> = lanes.into_iter().collect();
         hosts.sort_by_key(|(start, loaded)| (!loaded, *start));
         hosts
@@ -3627,18 +3868,44 @@ impl Pool {
             && engine.get(&record.id).is_ok_and(|now| now.state == State::Queued && now.cancel_actor.is_none()));
         self.stage_queued_next(engine, next);
         let leaders = self.leaders.lock().unwrap();
-        let selected = next.and_then(|(record, plan)| leaders.iter()
-            .filter(|(_, leader)| leader.env == plan.executor && leader.constructions.contains(&plan.construction)
-                && !leader.birth.ended().unwrap_or(true)
-                && leader.lookahead.as_ref().is_some_and(|a| a.active() || a.pending(&record.id)))
-            .min_by_key(|(_, leader)|
-                (!leader.lookahead.as_ref().is_some_and(|a| a.pending(&record.id)), leader.start)).map(|(pid, _)| *pid));
-        let offers: Vec<_> = leaders.iter().filter_map(|(pid, leader)| {
-            let ahead = leader.lookahead.clone()?;
-            let current = ahead.current();
-            Some((ahead, current, selected == Some(*pid)))
-        }).collect();
-        drop(leaders);
+        let lane_leaders = self.lane_leaders.lock().unwrap();
+        let all_leaders: Vec<(usize, &Leader)> = leaders
+            .values()
+            .chain(lane_leaders.values())
+            .enumerate()
+            .collect();
+        let selected = next.and_then(|(record, plan)| {
+            all_leaders
+                .iter()
+                .filter(|(_, leader)| {
+                    leader.env == plan.executor
+                        && leader.constructions.contains(&plan.construction)
+                        && !leader.birth.ended().unwrap_or(true)
+                        && leader
+                            .lookahead
+                            .as_ref()
+                            .is_some_and(|a| a.active() || a.pending(&record.id))
+                })
+                .min_by_key(|(_, leader)| {
+                    (
+                        !leader
+                            .lookahead
+                            .as_ref()
+                            .is_some_and(|a| a.pending(&record.id)),
+                        leader.start,
+                    )
+                })
+                .map(|(idx, _)| *idx)
+        });
+        let offers: Vec<_> = all_leaders
+            .iter()
+            .filter_map(|(idx, leader)| {
+                let ahead = leader.lookahead.clone()?;
+                let current = ahead.current();
+                Some((ahead, current, selected == Some(*idx)))
+            })
+            .collect();
+        drop((lane_leaders, leaders));
         for (ahead, current, selected) in offers {
             // Dispatch claims the journal before its worker borrows the Session. Leaving
             // Queue is not revocation: that worker may not have promoted the slot yet.
@@ -3739,7 +4006,7 @@ impl Pool {
                 // The deviceless root's GPU children have returned before its CPU output work.
                 drop(root);
                 let result = result.and_then(|post| post.map_or(Ok(()), |post| post.finish(&engine, &id)));
-                if let Err(error) = &result { settle(&engine, &id, error)?; }
+                if let Err(error) = &result { settle(&pool, &engine, &id, error)?; }
                 if let Some(calls) = &calls {
                     calls.ended(&id);
                 }
@@ -3751,9 +4018,10 @@ impl Pool {
             Some(width) => plan.at(width)?,
             None => plan,
         };
-        // Single-GPU-process executors (e.g. native Strassen `cozy-runtime`) cannot form
-        // multi-GPU follower groups, so clamp any stale multi-GPU plan to 1 GPU before placement.
-        let plan = if !held.record.supports_multi_gpu_group() && plan.degree > 1 {
+        // Legacy single-GPU-process executors cap multi-GPU plans to 1 GPU before placement;
+        // multi-lane node-wide `cozy-runtime` daemons (`Hello::multi_lane > 0`) support in-process
+        // multi-GPU Ulysses gangs (`degree > 1`).
+        let plan = if !self.supports_multi_gpu_for(&held.record) && plan.degree > 1 {
             plan.at(1)?
         } else {
             plan
@@ -3806,7 +4074,7 @@ impl Pool {
             // the existing managed worker after the next GPU call is allowed to start.
             drop(permit);
             let result = result.and_then(|post| post.map_or(Ok(()), |post| post.finish(&engine, &id)));
-            if let Err(error) = &result { settle(&engine, &id, error)?; }
+            if let Err(error) = &result { settle(&pool, &engine, &id, error)?; }
             if let Some(calls) = &calls { calls.ended(&id); }
             pool.keep_all(&engine);
             result
@@ -3952,8 +4220,14 @@ impl Pool {
                         if let Some(cancel) = cancellation.lock().unwrap().as_ref() { cancel.disable(); }
                         drop(halt);
                         let births = born.into_inner().unwrap();
-                        await_executor_exit(engine, &births);
-                        self.retire_returned(&plan.executor, start, &births);
+                        self.await_non_daemon_exits(engine, &births);
+                        let non_daemon: Vec<Birth> = births
+                            .into_iter()
+                            .filter(|b| !self.is_live_node_daemon(b))
+                            .collect();
+                        if !non_daemon.is_empty() {
+                            self.retire_returned(&plan.executor, start, &non_daemon);
+                        }
                         return Err(error);
                     }
                 }
@@ -3965,19 +4239,23 @@ impl Pool {
         drop(halt);
         match result {
             Ok(_) => {
-                let births = executor_births(&session.executor.birth, &session.followers);
+                let lane_attached = session.executor.is_lane_attached();
+                let birth = session.executor.birth.clone();
+                let births = session_exit_births(&session);
                 if let Err(error) = self.keep_idle(engine, session) {
-                    await_executor_exit(engine, &births);
-                    self.retire_returned(&key, start, &births);
+                    self.await_non_daemon_exits(engine, &births);
+                    self.retire_lane_session(&key, start, &birth, lane_attached);
                     return Err(error);
                 }
                 Ok("loaded")
             }
             Err(error) => {
-                let births = executor_births(&session.executor.birth, &session.followers);
+                let lane_attached = session.executor.is_lane_attached();
+                let birth = session.executor.birth.clone();
+                let births = session_exit_births(&session);
                 let error = ended_with(engine, "", error, session.executor);
-                await_executor_exit(engine, &births);
-                self.retire_returned(&key, start, &births);
+                self.await_non_daemon_exits(engine, &births);
+                self.retire_lane_session(&key, start, &birth, lane_attached);
                 Err(error)
             }
         }
@@ -4063,29 +4341,50 @@ impl Pool {
                 }
             }
         }
-        if victims.is_empty() {
-            return Ok(());
-        }
         let mut retired = Vec::with_capacity(victims.len());
         let mut first_error = None;
         for session in victims {
             let (plan, start) = (session.env.clone(), session.start);
-            let births = executor_births(&session.executor.birth, &session.followers);
+            let lane_attached = session.executor.is_lane_attached();
+            let birth = session.executor.birth.clone();
+            let births = session_exit_births(&session);
             let terminated = session.executor.terminate();
-            self.retire(&plan, start, &births);
+            self.retire_lane_session(&plan, start, &birth, lane_attached);
             if let Err(error) = terminated {
                 tracing::warn!("retiring idle native executor of {plan}: {error}");
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
             }
-            retired.push((plan, start, births));
+            if !births.is_empty() {
+                retired.push((plan, start, births));
+            }
+        }
+        // Always terminate supervised node-wide daemons (even when `victims` is empty, e.g. an
+        // idle daemon with no cached lane sessions) BEFORE waiting for process exit so lane-attached
+        // handles never spin for 5s against a live daemon and hot-swap never leaves an old binary
+        // running.
+        let daemon_births = match self.terminate_all_node_daemons() {
+            Ok(births) => births,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                Vec::new()
+            }
+        };
+        if retired.is_empty() && daemon_births.is_empty() {
+            return match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         }
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while Instant::now() < deadline {
             if retired
                 .iter()
                 .flat_map(|(_, _, births)| births.iter())
+                .chain(daemon_births.iter())
                 .all(|birth| birth.ended().unwrap_or(true))
             {
                 break;
@@ -4103,6 +4402,7 @@ impl Pool {
         let lingering: Vec<u32> = retired
             .iter()
             .flat_map(|(_, _, births)| births.iter())
+            .chain(daemon_births.iter())
             .filter(|birth| !birth.ended().unwrap_or(true))
             .map(|birth| birth.pid)
             .collect();
@@ -4137,6 +4437,7 @@ impl Pool {
         for zygote in std::mem::take(&mut *self.zygotes.lock().unwrap()).into_values() {
             record(zygote.terminate());
         }
+        record(self.terminate_all_node_daemons().map(|_| ()));
         self.stop_watchers();
         match first_error {
             Some(error) => Err(error),
@@ -4564,7 +4865,7 @@ impl Pool {
         let starting = cold.then(tensorfs::fetch::starting);
         let session = match retained {
             Some(session) => {
-                *disposition = Disposition::Unknown(executor_births(&session.executor.birth, &session.followers));
+                *disposition = Disposition::Unknown(session_exit_births(&session));
                 engine.register_managed(
                     id,
                     session.executor.birth.clone(),
@@ -4592,7 +4893,12 @@ impl Pool {
                     engine.register_managed(id, birth.clone(), stops(cancel.clone()))
                 };
                 let created = self.new_session(engine, &held, &plan, start, on_birth);
-                let births = born.into_inner().unwrap();
+                let births: Vec<Birth> = born
+                    .into_inner()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|b| !self.is_live_node_daemon(b))
+                    .collect();
                 *disposition = Disposition::Unknown(births.clone());
                 match created {
                     Err(error) if error.kind() == io::ErrorKind::Unsupported => {
@@ -4608,7 +4914,7 @@ impl Pool {
                 }
             }
         };
-        *disposition = Disposition::Unknown(executor_births(&session.executor.birth, &session.followers));
+        *disposition = Disposition::Unknown(session_exit_births(&session));
         // A project's call keeps its files in its project only on a Runtime with per-call scratch (cl-1055): on an older one they'd land
         // in this executor's own folders, so it doesn't start. Calcifer moves the machine first; this is for what got past that.
         if private.is_some()
@@ -4668,11 +4974,27 @@ impl Pool {
                     return Ok(post);
                 }
                 Err(error) => {
-                    *disposition = Disposition::Unknown(executor_births(&session.executor.birth, &session.followers));
-                    if undelivered(&error) {
-                        ending(error, session.executor).0
+                    let lane_attached = session.executor.is_lane_attached();
+                    let daemon_still_alive = lane_attached && session.executor.is_alive();
+                    let birth = session.executor.birth.clone();
+                    let births = session_exit_births(&session);
+                    if daemon_still_alive {
+                        *disposition = Disposition::ProvenEnded(Vec::new());
                     } else {
-                        return Err(ended_with(engine, id, error, session.executor));
+                        *disposition = Disposition::Unknown(births);
+                    }
+                    if undelivered(&error) {
+                        let err = ending(error, session.executor).0;
+                        if daemon_still_alive {
+                            self.retire_lane_session(&fresh.executor, start, &birth, true);
+                        }
+                        err
+                    } else {
+                        let err = ended_with(engine, id, error, session.executor);
+                        if daemon_still_alive {
+                            self.retire_lane_session(&fresh.executor, start, &birth, true);
+                        }
+                        return Err(err);
                     }
                 }
             }
@@ -4692,8 +5014,314 @@ impl Pool {
         self.run_on(engine, id, held, fresh, start, calls, disposition)
     }
 
-    /// Launch an executor for `plan`'s environment (fork from its generation's import-only
-    /// executor, else spawn) and open its selected metadata sources and CPU-buffer grants.
+    /// Return or create the per-binary supervisor entry for a node-wide `cozy-runtime` daemon.
+    fn node_daemon_entry(&self, binary: &str) -> Arc<NodeDaemonEntry> {
+        let mut daemons = self.node_daemons.lock().unwrap();
+        daemons
+            .entry(binary.to_owned())
+            .or_insert_with(|| Arc::new(NodeDaemonEntry::default()))
+            .clone()
+    }
+
+    /// Purge all stale idle sessions, `levels`, `leaders`, `lane_leaders`, `models`, and `tenants`
+    /// owned by a crashed/exited node daemon incarnation so zero stale leases or warm-affinity
+    /// entries survive daemon restart.
+    fn purge_dead_node_daemon(&self, dead_birth: &Birth) {
+        let removed: Vec<Session> = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let keys: Vec<String> = sessions
+                .iter()
+                .filter(|(_, s)| s.executor.birth == *dead_birth)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| sessions.remove(&k))
+                .collect()
+        };
+        for session in removed {
+            let _ = session.executor.terminate();
+        }
+        self.levels
+            .lock()
+            .unwrap()
+            .retain(|_, entry| entry.owner != *dead_birth);
+        self.leaders
+            .lock()
+            .unwrap()
+            .retain(|_, leader| leader.birth != *dead_birth);
+        self.lane_leaders
+            .lock()
+            .unwrap()
+            .retain(|_, leader| leader.birth != *dead_birth);
+        self.tenants
+            .lock()
+            .unwrap()
+            .retain(|_, t| t.exact.birth() != dead_birth);
+        self.models.lock().unwrap().remove(&dead_birth.pid);
+        self.ledgers_exited();
+        self.idle_changed();
+    }
+
+    /// Terminate every active supervised node-wide `cozy-runtime` daemon cleanly, returning the
+    /// terminated daemon `Birth`s so callers like `retire_native_executors` can await their exit.
+    fn terminate_all_node_daemons(&self) -> io::Result<Vec<Birth>> {
+        let entries: Vec<Arc<NodeDaemonEntry>> = {
+            let mut daemons = self.node_daemons.lock().unwrap();
+            std::mem::take(&mut *daemons).into_values().collect()
+        };
+        let mut first_error = None;
+        let mut terminated_births = Vec::new();
+        for entry in entries {
+            let state = entry.state.lock().unwrap().take();
+            if let Some(NodeDaemonState::Active { control, .. }) = state {
+                let birth = control.birth.clone();
+                terminated_births.push(birth.clone());
+                if let Err(err) = control.terminate() {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                self.purge_dead_node_daemon(&birth);
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(terminated_births),
+        }
+    }
+
+    /// Ensure the single node-wide `cozy-runtime` daemon owning all envelope GPUs `0..N-1` is
+    /// running for `binary`, negotiating `Hello::multi_lane` cleanly:
+    /// - Returns `Ok(Some(entry))` when the live daemon advertises `multi_lane > 0` (restarting
+    ///   cleanly if a previous daemon crashed unexpectedly).
+    /// - Returns `Ok(None)` when the binary is an older `cozy-runtime` (`multi_lane == 0`),
+    ///   caching `LegacySingleLane` so subsequent calls fall back to legacy per-GPU spawning
+    ///   with zero extra probes.
+    fn ensure_node_daemon(
+        &self,
+        engine: &Arc<Engine>,
+        held: &HeldGeneration,
+        binary: &str,
+    ) -> io::Result<Option<Arc<NodeDaemonEntry>>> {
+        if self.stopped.load(Ordering::Acquire) || self.devices.is_empty() {
+            return Ok(None);
+        }
+        let entry = self.node_daemon_entry(binary);
+        let mut guard = entry.state.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match guard.as_ref() {
+            Some(NodeDaemonState::LegacySingleLane) => return Ok(None),
+            Some(NodeDaemonState::Active { control, .. }) if control.is_alive() => {
+                drop(guard);
+                return Ok(Some(entry));
+            }
+            Some(NodeDaemonState::Active { .. }) => {
+                // Unexpected daemon crash: reap dead control handle, purge all stale lanes/levels,
+                // and respawn a fresh node-wide daemon cleanly.
+                if let Some(NodeDaemonState::Active { control, .. }) = guard.take() {
+                    let dead_birth = control.birth.clone();
+                    tracing::warn!(
+                        pid = dead_birth.pid,
+                        binary = %binary,
+                        "node-wide cozy-runtime daemon exited unexpectedly; restarting cleanly"
+                    );
+                    let _ = control.terminate();
+                    self.purge_dead_node_daemon(&dead_birth);
+                }
+            }
+            None => {}
+        }
+
+        let (root, socket, dir) = self.executor_endpoint(held)?;
+        let all_devices = self.all_devices()?;
+        let mut seal = Seal::prepare(&self.root, &self.incarnation, &held.record.identity, &all_devices)?;
+        seal.group = self.devices.len() > 1;
+        seal.tensorfs_home = Some(self.store.root().to_path_buf());
+        let native = held.record.native_executor.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
+            )
+        })?;
+        let config = ExecutorConfig {
+            native,
+            root,
+            socket,
+            environment: self.config.environment.clone(),
+            seal: seal.clone(),
+            generation_hold: Some(held.retention()),
+            cgroup_namespace: Some(platform::contain::namespace(
+                self.root.parent().unwrap_or(&self.root),
+            )),
+        };
+        let mut control = DeviceExecutor::spawn_owned(config, &self.launcher, |_, _| Ok(()))?;
+        if control.hello.multi_lane == 0 {
+            tracing::info!(
+                pid = control.birth.pid,
+                binary = %binary,
+                runtime = %control.hello.runtime_version,
+                "cozy-runtime does not advertise multi_lane in Hello; falling back to legacy per-GPU process spawning"
+            );
+            let _ = control.terminate();
+            *guard = Some(NodeDaemonState::LegacySingleLane);
+            return Ok(None);
+        }
+
+        if self.stopped.load(Ordering::Acquire) {
+            let _ = control.terminate();
+            return Ok(None);
+        }
+        control.retain_until_exit(WakeOnExit(Arc::downgrade(engine)));
+        tracing::info!(
+            pid = control.birth.pid,
+            binary = %binary,
+            devices = %all_devices,
+            runtime = %control.hello.runtime_version,
+            "started node-wide multi-lane cozy-runtime daemon (Phase 3 #4346)"
+        );
+        *guard = Some(NodeDaemonState::Active {
+            control: Box::new(control),
+            seal,
+            _dir: dir,
+        });
+        drop(guard);
+        Ok(Some(entry))
+    }
+
+    /// Open a concurrent lane connection (`Command::OpenLane`) on the supervised node-wide
+    /// `cozy-runtime` daemon for `plan` on `start..start+plan.degree`.
+    ///
+    /// Automatically recovers and restarts the daemon once if the existing daemon exited
+    /// unexpectedly between calls. Returns `Ok(None)` when the binary is legacy single-lane
+    /// (`Hello::multi_lane == 0`) or non-Strassen.
+    fn open_node_daemon_lane(
+        &self,
+        engine: &Arc<Engine>,
+        held: &HeldGeneration,
+        plan: &Plan,
+        start: usize,
+        on_birth: impl Fn(&Birth, &Cancellation) -> io::Result<()>,
+    ) -> io::Result<Option<DeviceExecutor>> {
+        if plan.degree == 0 {
+            return Ok(None);
+        }
+        let Some(binary) = canonical_strassen_binary(held.record.native_executor.as_ref()) else {
+            return Ok(None);
+        };
+        let devices = self.lane_devices(start, plan.degree)?;
+        let lane_id = format!("lane-{start}-deg-{}", plan.degree);
+
+        for attempt in 0..2 {
+            let Some(entry) = self.ensure_node_daemon(engine, held, &binary)? else {
+                return Ok(None);
+            };
+            let (lane_root, lane_socket, lane_dir) = self.executor_endpoint(held)?;
+            let mut guard = entry.state.lock().unwrap();
+            let opened = match guard.as_mut() {
+                Some(NodeDaemonState::Active { control, seal, .. }) => control.open_lane(
+                    lane_root,
+                    lane_socket,
+                    &lane_id,
+                    &devices,
+                    seal,
+                    Some(held.retention()),
+                    &on_birth,
+                ),
+                Some(NodeDaemonState::LegacySingleLane) => return Ok(None),
+                None => Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "node daemon state cleared concurrently",
+                )),
+            };
+            match opened {
+                Ok(mut lane) => {
+                    lane.retain_until_exit(lane_dir);
+                    return Ok(Some(lane));
+                }
+                Err(err) if attempt == 0 => {
+                    let daemon_dead = match guard.as_ref() {
+                        Some(NodeDaemonState::Active { control, .. }) => {
+                            !control.is_alive() || channel_lost(&err)
+                        }
+                        _ => true,
+                    };
+                    if !daemon_dead {
+                        return Err(err);
+                    }
+                    if let Some(NodeDaemonState::Active { control, .. }) = guard.take() {
+                        let dead_birth = control.birth.clone();
+                        tracing::warn!(
+                            pid = dead_birth.pid,
+                            error = %err,
+                            "node daemon lost during open_lane; restarting daemon and retrying lane"
+                        );
+                        let _ = control.terminate();
+                        drop(guard);
+                        self.purge_dead_node_daemon(&dead_birth);
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn node_daemon_pid_for(&self, binary: &Path) -> Option<u32> {
+        let canonical = fs::canonicalize(binary)
+            .unwrap_or_else(|_| binary.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let entry = self.node_daemons.lock().unwrap().get(&canonical).cloned()?;
+        let state = entry.state.lock().unwrap();
+        match state.as_ref() {
+            Some(NodeDaemonState::Active { control, .. }) => Some(control.birth.pid),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn node_daemon_registered_lanes_for(&self, binary: &Path) -> Option<usize> {
+        let canonical = fs::canonicalize(binary)
+            .unwrap_or_else(|_| binary.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let entry = self.node_daemons.lock().unwrap().get(&canonical).cloned()?;
+        let state = entry.state.lock().unwrap();
+        match state.as_ref() {
+            Some(NodeDaemonState::Active { control, .. }) => {
+                Some(control.registered_lane_stream_count())
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn kill_node_daemon_for_test(&self, binary: &Path) -> io::Result<()> {
+        let canonical = fs::canonicalize(binary)
+            .unwrap_or_else(|_| binary.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let entry = self
+            .node_daemons
+            .lock()
+            .unwrap()
+            .get(&canonical)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no node daemon for binary"))?;
+        let state = entry.state.lock().unwrap();
+        match state.as_ref() {
+            Some(NodeDaemonState::Active { control, .. }) => control.kill(),
+            _ => Err(io::Error::new(io::ErrorKind::NotFound, "node daemon not active")),
+        }
+    }
+
+    /// Launch an executor for `plan`'s environment (multi-lane node daemon for native Strassen
+    /// when `Hello::multi_lane > 0`, else spawn) and open its selected metadata sources and
+    /// CPU-buffer grants.
     fn new_session(
         &self,
         engine: &Arc<Engine>,
@@ -4703,54 +5331,66 @@ impl Pool {
         on_birth: impl Fn(&Birth, &Cancellation) -> io::Result<()>,
     ) -> io::Result<Session> {
         let launched = Instant::now();
-        let (root, socket, directory) = self.executor_endpoint(held)?;
-        let config = self.executor_config(held, root, socket, start, plan.degree)?;
-        // A forked child takes its lane and seal with its environment, so a group forks from
-        // the same import-only parent (sealed to the first GPU) as a single GPU does.
-        let mut config = Some(config);
-        let mut forked = None;
-        // A parent found dead is replaced at once: importing a new one costs this executor
-        // what a spawn would, and the next ones fork again.
-        for _ in 0..2 {
-            let Some((zygote, start)) = self.zygote(held) else {
-                break;
-            };
-            if start {
-                self.start_parent(&zygote, held);
-            }
-            match zygote.fork(config.take().expect("one config per launch"), &on_birth)? {
-                Forked::Ready(executor) => {
-                    forked = Some(*executor);
-                    break;
-                }
-                Forked::Refused(returned, reason) => {
-                    tracing::warn!("executor fork refused, spawning: {reason}");
-                    config = Some(*returned);
-                    if zygote.failed() {
-                        self.forget_parent(held, &zygote);
-                    }
-                    break;
-                }
-                Forked::Lost(returned, reason) => {
-                    tracing::warn!("import-only executor lost ({reason}); starting another");
-                    config = Some(*returned);
-                    self.forget_parent(held, &zygote);
-                }
-            }
-        }
-        let (mut executor, mode) = match forked {
-            Some(executor) => (executor, "fork"),
+        let daemon_lane = if plan.degree > 0 && held.record.is_native() {
+            self.open_node_daemon_lane(engine, held, plan, start, &on_birth)?
+        } else {
+            None
+        };
+        let (mut executor, mode) = match daemon_lane {
+            Some(lane) => (lane, "node_daemon"),
             None => {
-                let config = config.expect("a refused fork returns its config");
-                let mode = "native";
-                (
-                    DeviceExecutor::spawn_owned(
-                        config,
-                        &self.launcher,
-                        &on_birth,
-                    )?,
-                    mode,
-                )
+                let (root, socket, directory) = self.executor_endpoint(held)?;
+                let config = self.executor_config(held, root, socket, start, plan.degree)?;
+                // A forked child takes its lane and seal with its environment, so a group forks from
+                // the same import-only parent (sealed to the first GPU) as a single GPU does.
+                let mut config = Some(config);
+                let mut forked = None;
+                // A parent found dead is replaced at once: importing a new one costs this executor
+                // what a spawn would, and the next ones fork again.
+                for _ in 0..2 {
+                    let Some((zygote, start)) = self.zygote(held) else {
+                        break;
+                    };
+                    if start {
+                        self.start_parent(&zygote, held);
+                    }
+                    match zygote.fork(config.take().expect("one config per launch"), &on_birth)? {
+                        Forked::Ready(executor) => {
+                            forked = Some(*executor);
+                            break;
+                        }
+                        Forked::Refused(returned, reason) => {
+                            tracing::warn!("executor fork refused, spawning: {reason}");
+                            config = Some(*returned);
+                            if zygote.failed() {
+                                self.forget_parent(held, &zygote);
+                            }
+                            break;
+                        }
+                        Forked::Lost(returned, reason) => {
+                            tracing::warn!("import-only executor lost ({reason}); starting another");
+                            config = Some(*returned);
+                            self.forget_parent(held, &zygote);
+                        }
+                    }
+                }
+                let (mut executor, mode) = match forked {
+                    Some(executor) => (executor, "fork"),
+                    None => {
+                        let config = config.expect("a refused fork returns its config");
+                        let mode = "native";
+                        (
+                            DeviceExecutor::spawn_owned(
+                                config,
+                                &self.launcher,
+                                &on_birth,
+                            )?,
+                            mode,
+                        )
+                    }
+                };
+                executor.retain_until_exit(directory);
+                (executor, mode)
             }
         };
         let launch = Launch {
@@ -4759,23 +5399,58 @@ impl Pool {
             start_ms: 0.0,
             start: vec![],
         };
-        executor.retain_until_exit(directory);
         executor.retain_until_exit(WakeOnExit(Arc::downgrade(engine)));
         // A single process's Runtime that takes `release` lets an idle construction go while it runs another (tfs-303).
-        let line = (executor.hello.releases > 0 && plan.degree <= 1).then(|| executor.line());
-        self.models.lock().unwrap().insert(executor.birth.pid, ExecutorModels { line, ..Default::default() });
-        executor.retain_until_exit(ModelsEntry(Arc::downgrade(&self.models), executor.birth.pid));
+        // Multi-lane node daemons handle gang lanes in-process without followers, so GC release lines
+        // are valid for multi-GPU gang lanes too.
+        let lane_key = session_key(&plan.executor, start);
+        let line = (executor.hello.releases > 0
+            && (plan.degree <= 1 || executor.hello.multi_lane > 0))
+            .then(|| executor.line());
+        if executor.is_lane_attached() {
+            let mut models = self.models.lock().unwrap();
+            let entry = models.entry(executor.birth.pid).or_default();
+            if let Some(line) = line {
+                entry.extra_lines.insert(lane_key.clone(), line);
+            }
+            drop(models);
+            executor.retain_until_exit(ModelsEntry(
+                Arc::downgrade(&self.models),
+                executor.birth.pid,
+                Some(lane_key.clone()),
+            ));
+        } else {
+            self.models
+                .lock()
+                .unwrap()
+                .insert(executor.birth.pid, ExecutorModels { line, ..Default::default() });
+            executor.retain_until_exit(ModelsEntry(
+                Arc::downgrade(&self.models),
+                executor.birth.pid,
+                None,
+            ));
+        }
         executor.keep_memo(self.memo.clone());
         if plan.degree > 0 {
             let exact = Exact::open(&executor.birth)?.ok_or_else(|| io::Error::other("executor exited before its start"))?;
-            let tenant = Tenant { plan: plan.executor.clone(), start, width: plan.degree as usize, exact };
+            let (tenant_start, tenant_width) = if executor.is_lane_attached() {
+                (0, self.devices.len().max(1))
+            } else {
+                (start, plan.degree as usize)
+            };
+            let tenant = Tenant { plan: plan.executor.clone(), start: tenant_start, width: tenant_width, exact };
             self.tenants.lock().unwrap().insert(executor.birth.pid, tenant);
-            self.leaders.lock().unwrap().insert(executor.birth.pid, Leader {
+            let leader = Leader {
                 private_project: (!held.record.is_native()).then(|| crate::private_io::project_of(&held.record.python)).flatten(),
                 birth: executor.birth.clone(), env: plan.executor.clone(), constructions: Default::default(), start,
                 lookahead: (plan.degree == 1).then(|| executor.lookahead()),
                 prewarm: (executor.hello.prewarms > 0 && plan.degree <= 1).then(|| executor.line()),
-            });
+            };
+            if executor.is_lane_attached() {
+                self.lane_leaders.lock().unwrap().insert(lane_key, leader);
+            } else {
+                self.leaders.lock().unwrap().insert(executor.birth.pid, leader);
+            }
         }
         let selections = plan.selections();
         let id = self.serving.next.fetch_add(1, Ordering::Relaxed);
@@ -4928,7 +5603,8 @@ impl Pool {
             if session.launch.mode == "spawn" {
                 crate::machine::speed::imported(std::time::Duration::from_secs_f64(session.launch.ms / 1e3), &session.launch.start);
             }
-            if started.follower_pids.len() + 1 != ranks as usize {
+            let in_process_multi_gpu = ranks > 1 && session.executor.hello.multi_lane > 0;
+            if !in_process_multi_gpu && started.follower_pids.len() + 1 != ranks as usize {
                 return Err(io::Error::other(Refused {
                     code: "group_unformed".into(),
                     detail: format!(
@@ -4937,8 +5613,17 @@ impl Pool {
                     ),
                 }));
             }
-            session.followers = callbacks.formation.as_ref().map_or(Ok(vec![]), |formation| formation.register(&started.follower_pids))?;
-            if session.followers.len() + 1 != ranks as usize {
+            session.followers = if in_process_multi_gpu {
+                vec![]
+            } else {
+                callbacks
+                    .formation
+                    .as_ref()
+                    .map_or(Ok(vec![]), |formation| {
+                        formation.register(&started.follower_pids)
+                    })?
+            };
+            if !in_process_multi_gpu && session.followers.len() + 1 != ranks as usize {
                 return Err(io::Error::other(Refused {
                     code: "group_unformed".into(),
                     detail: "a follower exited before its GPU ledger could be associated".into(),
@@ -5016,12 +5701,23 @@ impl Pool {
             session
                 .loaded_manifests
                 .insert(construction.clone(), construction_manifests.clone());
+            let lane_key = session_key(&session.env, session.start);
             if let Some(entry) = self.models.lock().unwrap().get_mut(&session.executor.birth.pid) {
                 entry
                     .constructions
-                    .insert(construction.clone(), construction_manifests);
+                    .insert(construction.clone(), construction_manifests.clone());
+                if session.executor.is_lane_attached() {
+                    entry
+                        .lane_constructions
+                        .entry(lane_key.clone())
+                        .or_default()
+                        .insert(construction.clone(), construction_manifests);
+                }
             }
             if let Some(leader) = self.leaders.lock().unwrap().get_mut(&session.executor.birth.pid) {
+                leader.constructions.insert(construction.clone());
+            }
+            if let Some(leader) = self.lane_leaders.lock().unwrap().get_mut(&lane_key) {
                 leader.constructions.insert(construction.clone());
             }
         }
@@ -5057,7 +5753,7 @@ impl Pool {
         {
             // Canceled while it waited for its attention kernel's compile (Runtime 0.23.4).
             if prepared.terminal == "canceled" && engine.get(id)?.cancel_actor.is_some() {
-                defer_completion(engine, id, &session.executor.birth, &session.followers, Outcome::Canceled)?;
+                defer_completion(engine, id, session, Outcome::Canceled)?;
                 return Ok(None);
             }
             // A pre-entry refusal leaves the executor Ready; the run ends with its reason.
@@ -5081,7 +5777,7 @@ impl Pool {
                 },
                 "",
             );
-            defer_completion(engine, id, &session.executor.birth, &session.followers, Outcome::Failed(failure))?;
+            defer_completion(engine, id, session, Outcome::Failed(failure))?;
             return Ok(None);
         }
         let prepared = command_ok(prepared)?;
@@ -5156,6 +5852,7 @@ impl Pool {
                 display_limit: self.display_limit(&lane),
                 scratch: Some(scratch),
                 store,
+                target_devices: Vec::new(),
             })),
             &mut callbacks,
         );
@@ -5235,11 +5932,11 @@ impl Pool {
                 }));
             }
             "canceled" if engine.get(id)?.cancel_actor.is_some() => {
-                defer_completion(engine, id, &session.executor.birth, &session.followers, Outcome::Canceled)?;
+                defer_completion(engine, id, session, Outcome::Canceled)?;
             }
             _ => {
                 keep_triage(engine, id, &session.executor, outcome, "");
-                defer_completion(engine, id, &session.executor.birth, &session.followers, Outcome::Failed(Failure::executor(
+                defer_completion(engine, id, session, Outcome::Failed(Failure::executor(
                     &outcome.terminal,
                     &outcome.origin,
                     &outcome.code,
@@ -5324,11 +6021,23 @@ fn executor_births(leader: &Birth, followers: &[platform::process::Exact]) -> Ve
     processes
 }
 
+/// Process births that must be awaited before a session's teardown is proven complete.
+///
+/// For a `lane_attached` handle on a still-living shared node-wide daemon, closing the lane
+/// socket does NOT exit the shared daemon OS process, so returning `Vec::new()` prevents
+/// single-lane cancel/error/replace paths from deadlocking in `await_executor_exit`. If the
+/// shared daemon itself actually died (`!is_alive()`), returns the daemon's birth as usual.
+fn session_exit_births(session: &Session) -> Vec<Birth> {
+    if session.executor.is_lane_attached() && session.executor.is_alive() {
+        return Vec::new();
+    }
+    executor_births(&session.executor.birth, &session.followers)
+}
+
 fn defer_completion(
-    engine: &Arc<Engine>, id: &str, leader: &Birth,
-    followers: &[platform::process::Exact], outcome: Outcome,
+    engine: &Arc<Engine>, id: &str, session: &Session, outcome: Outcome,
 ) -> io::Result<()> {
-    engine.defer_completion(id, outcome, executor_births(leader, followers))
+    engine.defer_completion(id, outcome, session_exit_births(session))
 }
 
 /// A request's shape key: its normalized features (PrepareRequest's axes, in name order) as
@@ -5517,7 +6226,7 @@ fn unsettled(reply: &Frame, lost: &str) -> Refused {
 
 /// Every error ends the run once its executor is gone: FAILED with the reason, or CANCELED
 /// when a cancel was journaled. Nothing returns to the queue to fail again.
-pub(crate) fn settle(engine: &Arc<Engine>, id: &str, error: &io::Error) -> io::Result<()> {
+fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io::Result<()> {
     let record = engine.get(id)?;
     if record.state.terminal() {
         return Ok(());
@@ -5573,7 +6282,11 @@ pub(crate) fn settle(engine: &Arc<Engine>, id: &str, error: &io::Error) -> io::R
     // An executor killed and stuck in the kernel runs nothing again: the run ends now, and the
     // machine shows the process. One whose exit is otherwise unproven holds the outcome until it.
     match record.process {
-        Some(birth) if !ended && !platform::contain::all_stuck(std::slice::from_ref(&birth)) => {
+        Some(birth)
+            if !ended
+                && !pool.is_live_node_daemon(&birth)
+                && !platform::contain::all_stuck(std::slice::from_ref(&birth)) =>
+        {
             engine.defer_completion(id, outcome, vec![birth])
         }
         _ => engine.finish(id, outcome).map(drop),
@@ -6675,10 +7388,12 @@ mod gpu_affinity_tests {
             pid,
             ExecutorModels {
                 line: Some(session.executor.line()),
+                extra_lines: BTreeMap::new(),
                 constructions: BTreeMap::from([
                     ("model-a".to_owned(), vec!["m-a".to_owned()]),
                     ("model-b".to_owned(), vec!["m-b".to_owned()]),
                 ]),
+                lane_constructions: BTreeMap::new(),
                 live: BTreeMap::new(),
             },
         );
@@ -6763,7 +7478,9 @@ mod gpu_affinity_tests {
             pid,
             ExecutorModels {
                 line: Some(session.executor.line()),
+                extra_lines: BTreeMap::new(),
                 constructions: BTreeMap::from([("model-keep".to_owned(), vec!["m-keep".to_owned()])]),
+                lane_constructions: BTreeMap::new(),
                 live: BTreeMap::new(),
             },
         );
@@ -6842,5 +7559,545 @@ mod gpu_affinity_tests {
             loading_models_stage(&[slot(2_500_000_000, true)], 0, 1),
             "loading 1 model (2.5GB) on GPU 0"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod node_daemon_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    fn write_mock_cozy_runtime(dir: &Path, name: &str, multi_lane: u32) -> PathBuf {
+        let path = dir.join(name);
+        let script = format!(
+            r#"#!/usr/bin/python3
+import json, os, socket, struct, sys, threading
+
+SEALED_NAMES = [
+    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
+    "COZY_HOME", "TMPDIR", "CUDA_CACHE_PATH", "PYTHONPYCACHEPREFIX",
+    "TORCH_EXTENSIONS_DIR", "TORCHINDUCTOR_CACHE_DIR", "COZY_KERNEL_CACHE",
+    "TRITON_CACHE_DIR", "PYTORCH_KERNEL_CACHE_PATH",
+    "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED",
+    "TENSORFS_HOME", "TENSORFS_LOCAL_ORIGINS", "NCCL_NVLS_ENABLE",
+]
+MULTI_LANE = {multi_lane}
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def read_frame(sock):
+    hdr = recv_exact(sock, 4)
+    if hdr is None:
+        return None
+    (length,) = struct.unpack(">I", hdr)
+    body = recv_exact(sock, length)
+    if body is None:
+        return None
+    return json.loads(body.decode("utf-8"))
+
+def write_frame(sock, obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sock.sendall(struct.pack(">I", len(raw)) + raw)
+
+def serve_conn(sock):
+    try:
+        while True:
+            cmd = read_frame(sock)
+            if cmd is None:
+                break
+            name = cmd.get("cmd", "")
+            if name == "hello":
+                sealed = {{k: os.environ.get(k, "") for k in SEALED_NAMES}}
+                reply = {{
+                    "reply": "hello",
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "ppid": os.getppid(),
+                    "pgid": os.getpgrp(),
+                    "runtime_version": "cozy-runtime/0.29.0-test",
+                    "tensorfs_version": "0.28.0",
+                    "sealed": sealed,
+                    "previews": 1,
+                    "releases": 1,
+                    "prewarms": 1,
+                }}
+                if MULTI_LANE > 0:
+                    reply["multi_lane"] = MULTI_LANE
+                write_frame(sock, reply)
+            elif name == "open_lane":
+                if MULTI_LANE == 0:
+                    write_frame(sock, {{
+                        "reply": "open_lane", "ok": False,
+                        "code": "unsupported", "detail": "legacy single-lane binary",
+                    }})
+                    continue
+                target = cmd.get("socket", "")
+                try:
+                    lane_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    lane_sock.connect(target)
+                except Exception as err:
+                    write_frame(sock, {{
+                        "reply": "open_lane", "ok": False,
+                        "code": "connect_failed", "detail": str(err),
+                    }})
+                    continue
+                t = threading.Thread(target=serve_conn, args=(lane_sock,), daemon=True)
+                t.start()
+                write_frame(sock, {{"reply": "open_lane", "ok": True, "quiescent": True}})
+            elif name == "start":
+                write_frame(sock, {{"reply": "start", "ok": True, "quiescent": True}})
+            elif name == "load":
+                write_frame(sock, {{"reply": "load", "ok": True, "quiescent": True}})
+            elif name == "map":
+                write_frame(sock, {{"reply": "map", "ok": True, "quiescent": True}})
+            elif name in ("cancel", "release", "preview", "prewarm"):
+                pass
+            else:
+                write_frame(sock, {{"reply": name, "ok": False, "code": "unsupported", "detail": name}})
+    except Exception:
+        pass
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+def main():
+    sys.stderr.write("mock-node-daemon-stderr-marker\n")
+    sys.stderr.flush()
+    endpoint = None
+    args = sys.argv[1:]
+    for i, a in enumerate(args):
+        if a == "--connect" and i + 1 < len(args):
+            endpoint = args[i + 1]
+    if not endpoint:
+        sys.exit(2)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(endpoint)
+    serve_conn(s)
+
+if __name__ == "__main__":
+    main()
+"#
+        );
+        fs::write(&path, script).expect("write mock cozy-runtime");
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod +x");
+        path
+    }
+
+    fn make_held_strassen_gen(dir: &Path, binary: PathBuf) -> HeldGeneration {
+        let gens_dir = dir.join("gens");
+        fs::create_dir_all(&gens_dir).unwrap();
+        let gen_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
+        crate::published::publish_native_generation(
+            &gens_dir,
+            gen_id,
+            "_/minimax-h3",
+            "0.29.0",
+            &h3_builtin.interface_value(),
+            "sha256:h3-phase3",
+            &crate::native_executor::NativeExecutor::Strassen(binary),
+        )
+        .expect("publish native generation");
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        catalog.resolve(gen_id).expect("resolve generation")
+    }
+
+    fn make_strassen_plan(held: &HeldGeneration, binary: &Path, degree: u32) -> Plan {
+        let mut plan = Plan {
+            id: format!("plan-deg-{degree}"),
+            construction: format!("gpu-h3-deg-{degree}"),
+            executor: String::new(),
+            executor_binary: None,
+            installation: "h3".into(),
+            generation: held.record.identity.clone(),
+            entrypoint: "upscale".into(),
+            slots: vec![PlanSlot {
+                binding: Binding {
+                    application: held.record.application.clone(),
+                    snapshot: "sha256:h3-slot".into(),
+                    ..Binding::default()
+                },
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                selected_encoded_bytes: 1024,
+                on_demand: false,
+                placeable: vec![],
+                adapted: None,
+                view: None,
+            }],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree,
+        };
+        plan.bind_native_executor(Some(&crate::native_executor::NativeExecutor::Strassen(
+            binary.to_path_buf(),
+        )))
+        .unwrap();
+        plan
+    }
+
+    #[test]
+    fn node_daemon_opens_parallel_lanes_unlocks_multi_gpu_and_recovers_from_crash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-v3", 1);
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+            .expect("gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+        let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
+        let upscale_entry =
+            api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
+
+        // Before node-daemon negotiation, conservative cap holds (`degree == 1`).
+        assert!(!pool.supports_multi_gpu_for(&held.record));
+        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 1);
+
+        // 1. Open Lane 0 (GPU 0) and Lane 1 (GPU 1) -> BOTH attach to ONE node-wide daemon PID!
+        let plan_1gpu = make_strassen_plan(&held, &mock_bin, 1);
+        let mut lane0 = pool
+            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
+            .expect("open lane 0");
+        let mut lane1 = pool
+            .new_session(&engine, &held, &plan_1gpu, 1, |_, _| Ok(()))
+            .expect("open lane 1");
+
+        assert_eq!(lane0.launch.mode, "node_daemon");
+        assert_eq!(lane1.launch.mode, "node_daemon");
+        assert!(lane0.executor.is_lane_attached());
+        assert!(lane1.executor.is_lane_attached());
+        let daemon_pid = pool
+            .node_daemon_pid_for(&mock_bin)
+            .expect("node daemon pid active");
+        assert_eq!(lane0.executor.birth.pid, daemon_pid);
+        assert_eq!(lane1.executor.birth.pid, daemon_pid);
+
+        // Capability negotiated (`Hello::multi_lane == 1`): multi-GPU Ulysses degree=2 unlocked!
+        assert!(pool.supports_multi_gpu_for(&held.record));
+        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 2);
+        assert_eq!(pool.widths(upscale_entry, &held.record, 0), vec![1, 2]);
+
+        // Return Lane 0 and Lane 1 idle with cached models, then open Gang Lane 0..2 on SAME PID.
+        lane0.started = true;
+        lane0.loaded.insert("gpu-img-0".into(), Level::Gpu);
+        lane1.started = true;
+        lane1.loaded.insert("gpu-img-1".into(), Level::Gpu);
+        assert!(matches!(
+            pool.keep_idle(&engine, lane0).expect("keep lane 0 idle"),
+            Disposition::Cached
+        ));
+        assert!(matches!(
+            pool.keep_idle(&engine, lane1).expect("keep lane 1 idle"),
+            Disposition::Cached
+        ));
+
+        let plan_2gpu = make_strassen_plan(&held, &mock_bin, 2);
+        let mut gang = pool
+            .new_session(&engine, &held, &plan_2gpu, 0, |_, _| Ok(()))
+            .expect("open gang lane 0..2");
+        assert_eq!(gang.launch.mode, "node_daemon");
+        assert_eq!(gang.executor.birth.pid, daemon_pid);
+
+        // `prepare_group_start` must NOT kill idle single-GPU lanes of the same NodeDaemon!
+        pool.prepare_group_start(&engine, "gang-req-1", &gang)
+            .expect("prepare_group_start keeps same-daemon lanes alive");
+        assert_eq!(
+            pool.sessions.lock().unwrap().len(),
+            2,
+            "idle GPU 0 & GPU 1 lanes must stay alive in pool across Ulysses gang start"
+        );
+        // Gang Start succeeds with `follower_pids: []` because `multi_lane == 1`!
+        let start_reply = gang
+            .executor
+            .command(
+                &Command::Start(Start {
+                    devices: "0,1".into(),
+                    application: held.record.application.clone(),
+                    sequence_parallel_degree: 2,
+                    ..Start::default()
+                }),
+                &mut device_executor::Baseline,
+            )
+            .expect("gang Start");
+        assert!(start_reply.ok);
+        assert!(start_reply.follower_pids.is_empty());
+        drop(gang);
+
+        // 2. Crash & Recovery: unexpectedly kill the node daemon process and verify supervisor
+        //    purges all stale idle lanes/levels and restarts a fresh daemon cleanly!
+        pool.kill_node_daemon_for_test(&mock_bin)
+            .expect("kill node daemon");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let dead = pool
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .next()
+                .is_none_or(|s| !s.executor.is_alive());
+            if dead {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Opening a lane after unexpected daemon crash must transparently recover with a NEW PID,
+        // purging stale `levels` and idle sessions from `daemon_pid` with zero leaked leases!
+        let recovered_lane0 = pool
+            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
+            .expect("recover lane 0 after daemon crash");
+        let recovered_lane1 = pool
+            .new_session(&engine, &held, &plan_1gpu, 1, |_, _| Ok(()))
+            .expect("recover lane 1 after daemon crash");
+        let new_pid = pool
+            .node_daemon_pid_for(&mock_bin)
+            .expect("new node daemon pid active");
+        assert_ne!(new_pid, daemon_pid, "crashed daemon must be replaced by a fresh PID");
+        assert_eq!(recovered_lane0.executor.birth.pid, new_pid);
+        assert_eq!(recovered_lane1.executor.birth.pid, new_pid);
+        assert!(
+            pool.levels
+                .lock()
+                .unwrap()
+                .values()
+                .all(|lvl| lvl.owner.pid != daemon_pid),
+            "stale levels owned by crashed daemon must be purged completely"
+        );
+
+        drop((recovered_lane0, recovered_lane1));
+        pool.stop().expect("stop pool cleanly");
+    }
+
+    #[test]
+    fn node_daemon_capability_negotiation_falls_back_cleanly_for_legacy_cozy_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Simulate an older `cozy-runtime` binary that does NOT advertise `multi_lane` in `Hello`.
+        let legacy_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-legacy", 0);
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+            .expect("gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+        let held = make_held_strassen_gen(dir.path(), legacy_bin.clone());
+        let upscale_entry =
+            api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
+        let plan_1gpu = make_strassen_plan(&held, &legacy_bin, 1);
+
+        // First launch probes `Hello`, sees `multi_lane == 0`, caches `LegacySingleLane`, and
+        // seamlessly falls back to legacy per-GPU spawning!
+        let mut lane0 = pool
+            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
+            .expect("legacy lane 0 spawn");
+        let mut lane1 = pool
+            .new_session(&engine, &held, &plan_1gpu, 1, |_, _| Ok(()))
+            .expect("legacy lane 1 spawn");
+
+        assert_eq!(lane0.launch.mode, "native");
+        assert_eq!(lane1.launch.mode, "native");
+        assert!(!lane0.executor.is_lane_attached());
+        assert!(!lane1.executor.is_lane_attached());
+        assert_ne!(
+            lane0.executor.birth.pid, lane1.executor.birth.pid,
+            "legacy single-lane fallback spawns independent per-GPU processes"
+        );
+        assert!(pool.node_daemon_pid_for(&legacy_bin).is_none());
+        assert!(!pool.supports_multi_gpu_for(&held.record));
+        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 1);
+
+        let start0 = lane0
+            .executor
+            .command(
+                &Command::Start(Start {
+                    devices: "0".into(),
+                    application: held.record.application.clone(),
+                    sequence_parallel_degree: 1,
+                    ..Start::default()
+                }),
+                &mut device_executor::Baseline,
+            )
+            .expect("legacy lane 0 start");
+        let start1 = lane1
+            .executor
+            .command(
+                &Command::Start(Start {
+                    devices: "1".into(),
+                    application: held.record.application.clone(),
+                    sequence_parallel_degree: 1,
+                    ..Start::default()
+                }),
+                &mut device_executor::Baseline,
+            )
+            .expect("legacy lane 1 start");
+        assert!(start0.ok && start1.ok);
+
+        drop((lane0, lane1));
+        pool.stop().expect("stop pool cleanly");
+    }
+
+    #[test]
+    fn lane_cancel_replace_retire_and_gang_gc_work_cleanly_without_killing_or_leaking_daemon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-v3-reg", 1);
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+            .expect("gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+        let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
+        let plan_1gpu = make_strassen_plan(&held, &mock_bin, 1);
+        let plan_2gpu = make_strassen_plan(&held, &mock_bin, 2);
+
+        // Open Lane 0 (GPU 0) and Lane 1 (GPU 1) on ONE shared node daemon.
+        let lane0 = pool
+            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
+            .expect("open lane 0");
+        let mut lane1 = pool
+            .new_session(&engine, &held, &plan_1gpu, 1, |_, _| Ok(()))
+            .expect("open lane 1");
+        let daemon_pid = pool
+            .node_daemon_pid_for(&mock_bin)
+            .expect("node daemon pid active");
+        assert_eq!(pool.node_daemon_registered_lanes_for(&mock_bin), Some(2));
+
+        // Fix #11: Node daemon registers a single full-node tenant span (0..2), so Lane 1 does not
+        // clobber Lane 0's tenant coverage.
+        {
+            let tenants = pool.tenants.lock().unwrap();
+            let tenant = tenants.get(&daemon_pid).expect("daemon tenant registered");
+            assert_eq!((tenant.start, tenant.width), (0, 2));
+        }
+
+        // Fix #9: Lane handles share the daemon's real `stderr.log` root so triage reads daemon stderr.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_marker = false;
+        while Instant::now() < deadline {
+            if lane1
+                .executor
+                .stderr_tail()
+                .contains("mock-node-daemon-stderr-marker")
+            {
+                saw_marker = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_marker,
+            "lane_attached handle must read shared daemon stderr.log"
+        );
+
+        // Fix #1 & #2: Cancelling Lane 0 via `Cancellation::cancel` + `retire_canceled` must
+        // return promptly (<2s), NEVER SIGKILL the shared daemon, leave Lane 1 healthy, and
+        // unregister Lane 0's FD from `LaneStreamRegistry` (Fix #5).
+        let cancel_lane0 = lane0.executor.cancellation();
+        cancel_lane0
+            .cancel("req-cancel-lane0")
+            .expect("cancel lane 0");
+        let started_retire = Instant::now();
+        let disp = pool.retire_canceled(&engine, "req-cancel-lane0", lane0);
+        assert!(
+            started_retire.elapsed() < Duration::from_secs(2),
+            "retire_canceled on lane_attached handle must not deadlock waiting for shared daemon exit"
+        );
+        assert!(matches!(disp, Disposition::ProvenEnded(ref b) if b.is_empty()));
+        assert_eq!(pool.node_daemon_registered_lanes_for(&mock_bin), Some(1));
+        assert!(
+            lane1.executor.is_alive(),
+            "cancelling Lane 0 must NEVER kill shared node daemon"
+        );
+        let lane1_start = lane1
+            .executor
+            .command(
+                &Command::Start(Start {
+                    devices: "1".into(),
+                    application: held.record.application.clone(),
+                    sequence_parallel_degree: 1,
+                    ..Start::default()
+                }),
+                &mut device_executor::Baseline,
+            )
+            .expect("Lane 1 must remain responsive after Lane 0 cancel");
+        assert!(lane1_start.ok);
+
+        // Fix #1: Replacing an idle Lane 0 in `keep_idle` returns promptly (<2s) without deadlocking.
+        let mut lane0_a = pool
+            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
+            .expect("open lane 0a");
+        lane0_a.started = true;
+        lane0_a.loaded.insert("gpu-model-a".into(), Level::Gpu);
+        assert!(matches!(
+            pool.keep_idle(&engine, lane0_a).expect("cache lane 0a"),
+            Disposition::Cached
+        ));
+        let mut lane0_b = pool
+            .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
+            .expect("open lane 0b");
+        lane0_b.started = true;
+        lane0_b.loaded.insert("gpu-model-b".into(), Level::Gpu);
+        let started_replace = Instant::now();
+        assert!(matches!(
+            pool.keep_idle(&engine, lane0_b).expect("replace lane 0a with 0b"),
+            Disposition::Cached
+        ));
+        assert!(
+            started_replace.elapsed() < Duration::from_secs(2),
+            "replacing idle lane_attached session must not deadlock waiting for shared daemon exit"
+        );
+        assert_eq!(pool.node_daemon_registered_lanes_for(&mock_bin), Some(2));
+
+        // Fix #7: Opening a 2-GPU gang lane registers its GC release line in `pool.models` even
+        // though `plan.degree == 2`, because `Hello::multi_lane > 0`.
+        let gang = pool
+            .new_session(&engine, &held, &plan_2gpu, 0, |_, _| Ok(()))
+            .expect("open 2-GPU gang lane");
+        let gang_key = session_key(&plan_2gpu.executor, 0);
+        {
+            let models = pool.models.lock().unwrap();
+            let entry = models.get(&daemon_pid).expect("daemon models entry");
+            assert!(
+                entry.extra_lines.contains_key(&gang_key),
+                "multi-lane 2-GPU gang lane must register its GC release line"
+            );
+        }
+
+        // Drop all open/cached lane sessions -> `LaneStreamRegistry` returns to 0 (Fix #5: 0 FD leaks).
+        drop((gang, lane1));
+        pool.end_session(&session_key(&plan_1gpu.executor, 0));
+        assert_eq!(pool.sessions.lock().unwrap().len(), 0);
+        assert_eq!(
+            pool.node_daemon_registered_lanes_for(&mock_bin),
+            Some(0),
+            "closed lane handles must unregister from LaneStreamRegistry with zero FD leaks"
+        );
+
+        // Fix #4: `retire_native_executors()` MUST terminate an idle node daemon even when
+        // `pool.sessions` is empty (`victims.is_empty()`), promptly (<2s) without a 5s spin!
+        let started_hot_swap = Instant::now();
+        pool.retire_native_executors()
+            .expect("retire_native_executors must terminate idle node daemon");
+        assert!(
+            started_hot_swap.elapsed() < Duration::from_secs(2),
+            "retire_native_executors must not spin waiting on already-terminated daemon"
+        );
+        assert!(
+            pool.node_daemon_pid_for(&mock_bin).is_none(),
+            "idle node daemon must be terminated during hot-swap retirement"
+        );
+
+        pool.stop().expect("stop pool cleanly");
     }
 }

@@ -50,6 +50,44 @@ impl LocalListener {
             }
         }
     }
+
+    /// Like [`Self::accept_unless`], bounded by `timeout` so a peer that fails to dial after
+    /// acknowledging cannot wedge the caller indefinitely. Returns `Err` (`TimedOut`) on expiry.
+    pub fn accept_unless_timeout(
+        &self,
+        process: &Exact,
+        timeout: std::time::Duration,
+    ) -> Result<Option<LocalStream>> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let ts = rustix::event::Timespec {
+                tv_sec: remaining.as_secs() as _,
+                tv_nsec: remaining.subsec_nanos() as _,
+            };
+            let mut poll = [
+                PollFd::new(&self.0, PollFlags::IN),
+                PollFd::new(process, PollFlags::IN),
+            ];
+            match rustix::event::poll(&mut poll, Some(&ts)) {
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(Error::os("wait for a dialer")(error.into())),
+                Ok(0) => {
+                    return Err(Error::os("wait for a dialer")(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out after {timeout:?} waiting for lane dialer"),
+                    )));
+                }
+                Ok(_) => {}
+            }
+            if poll[0].revents().contains(PollFlags::IN) {
+                return self.accept().map(Some);
+            }
+            if !poll[1].revents().is_empty() {
+                return Ok(None);
+            }
+        }
+    }
 }
 
 impl AsFd for LocalListener {

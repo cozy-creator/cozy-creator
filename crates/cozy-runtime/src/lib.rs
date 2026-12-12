@@ -34,6 +34,7 @@ pub mod minimax_h3_app;
 pub mod minimax_h3_image_app;
 pub(crate) mod model_need;
 pub mod moss_image_app;
+pub mod node_daemon;
 pub mod orbit_app;
 pub mod p_h3_image_app;
 pub mod quantize;

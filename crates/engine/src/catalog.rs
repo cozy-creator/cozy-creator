@@ -94,6 +94,12 @@ impl Generation {
         } else {
             available.min(1)
         };
+        self.groups_for_available(available)
+    }
+
+    /// Like [`Self::groups`], using an explicit pool-negotiated `available` GPU count (e.g.
+    /// unlocked to `N` when a live node-wide `cozy-runtime` daemon advertises `Hello::multi_lane > 0`).
+    pub(crate) fn groups_for_available(&self, available: usize) -> Vec<u32> {
         let mut groups: Vec<u32> = std::iter::once(&self.interface)
             .chain(self.callees.iter().map(|callee| &callee.interface))
             .flat_map(api::interface::entrypoints)
