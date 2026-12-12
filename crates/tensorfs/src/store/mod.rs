@@ -30,7 +30,9 @@ pub use gc::{RemovedModel, RetiredObjects};
 mod records;
 pub mod retention;
 
-pub use checkpoint::{component_weights_fingerprint, wanted, Checkpoint};
+pub use checkpoint::{
+    component_weights_fingerprint, wanted, Checkpoint, ObjectFetcher, ResidencyPolicy,
+};
 pub(crate) use records::is_name;
 
 use std::fs::{self, File, OpenOptions};
