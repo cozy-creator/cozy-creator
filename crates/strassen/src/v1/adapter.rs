@@ -167,25 +167,28 @@ impl QuantPolicy {
     }
 }
 
-/// Opt-in quality-to-speed inference profile controlling lossy attention & consumer INT8 VAE.
+/// Quality-to-speed inference profile controlling lossy attention & consumer INT8 VAE.
 ///
-/// **Owner decision (2026-12-10):** Default MUST remain [`InferenceProfile::Quality`] (100%
-/// lossless 16-bit dense attention and 16-bit VAE). Lossy sparse (`Sol`) or compressed
-/// (`Int8Dense`/`Fp8Dense`/`Attn4`/`Sage3`) attention and consumer INT8 H3 Video VAE are
-/// ONLY engaged when the caller explicitly selects `Fast` or `Aggressive` (or an explicit
-/// `attention_backend`).
+/// **Owner decision (2026-12-11):** `minimax-h3` defaults to [`InferenceProfile::Fast`]
+/// (`4+4` Hybrid Sol on Turbo, `10+20` on Regular, `1+rest` on Regenerate-2K, plus consumer INT8
+/// H3 Video VAE on `sm_80/86/89/120/121`), matching the battle-tested 4+4 default from the Python
+/// runtime; callers can opt into 100% lossless via `profile = "quality"` or `"exact"`.
+///
+/// Generic [`InferenceProfile::default()`] (used by image models and [`AttentionPolicy::auto()`])
+/// remains lossless [`InferenceProfile::Quality`] (100% lossless 16-bit dense attention & VAE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum InferenceProfile {
     /// Strict reference precision (100% lossless 16-bit dense attention, 16-bit VAE).
     Exact,
-    /// Default lossless production profile (100% lossless 16-bit dense attention, 16-bit VAE).
+    /// Lossless production profile (default for image models and [`AttentionPolicy::auto()`];
+    /// opt-in lossless mode for `minimax-h3`).
     #[default]
     Quality,
-    /// Opt-in fast profile: H3 Sol `4+4` (Turbo) / `10+20` (Regular) / `1+rest` (Regenerate-2K)
-    /// at `tau = 1.0`, per-SM 8-bit dense attention, and consumer INT8 H3 Video VAE (`>= 1024`
-    /// tokens on `sm_80/86/89/120/121`).
+    /// Fast profile (default for `minimax-h3`, opt-in for image models): H3 Sol `4+4` (Turbo) /
+    /// `10+20` (Regular) / `1+rest` (Regenerate-2K) at `tau = 1.0`, per-SM 8-bit dense attention,
+    /// and consumer INT8 H3 Video VAE (`>= 1024` tokens on `sm_80/86/89/120/121`).
     Fast,
     /// Opt-in aggressive profile: H3 Sol `2+6` (Turbo) / `6+24` (Regular) / `0+all` (`tau = 1.75`,
     /// Regenerate-2K), opt-in 4-bit dense (`attn4` on `sm_80/86/89`, `sage3` with
@@ -236,6 +239,17 @@ pub const RETIRED_ATTENTION_BACKENDS: &[&str] = &[
     "sageattention-fp16pv",
     "flashinfer-bf16-fp8",
 ];
+
+/// Minimum sequence length at which automatic `sm_90` (Hopper H100) H3 Sol sparse attention
+/// engages under `Fast`/`Aggressive`.
+///
+/// Empirically on H100 (`sm_90`, 132 SMs), dense Hopper WGMMA FA3 via cuDNN 9 runs 5s 768p
+/// (`~33k` tokens) at `5.96 s/step` — `1.68x` faster than Ampere-WMMA `strassen_attn_sol_bf16`
+/// (`10.01 s/step`). Guarding automatic `sm_90` Sol behind `65_536` tokens preserves lossless
+/// `5.96 s/step` FA3 on 5s videos while engaging Sol on 10–15s 768p (`~66k–99k` tokens) and 2K
+/// Regenerate (`~74k+` tokens). Explicit `attention_backend` Sol pins clear `min_sol_seq_len`
+/// to `0` so callers can force Sol at any sequence length.
+pub const H3_SM90_MIN_SOL_SEQ_LEN: usize = 65_536;
 
 /// Key RMSNorm gain crest-factor threshold (`max(|w|) >= 3.0 * rms(w)`).
 ///
@@ -419,7 +433,8 @@ fn default_sol_block_size() -> usize {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AttentionPolicy {
-    /// Active opt-in inference profile (defaults strictly to lossless [`InferenceProfile::Quality`]).
+    /// Active inference profile (`InferenceProfile::Quality` by default in `AttentionPolicy::auto()`;
+    /// `minimax-h3` defaults to `InferenceProfile::Fast` per Owner decision 2026-12-11).
     #[serde(default)]
     pub profile: InferenceProfile,
     pub backend: AttentionBackend,
@@ -444,6 +459,11 @@ pub struct AttentionPolicy {
     /// Base Sol block size in tokens (`64`).
     #[serde(default = "default_sol_block_size")]
     pub sol_block_size: usize,
+    /// Minimum sequence length required before automatic Sol sparse attention engages (`0` = no
+    /// floor). Set to [`H3_SM90_MIN_SOL_SEQ_LEN`] on `sm_90` under `Fast`/`Aggressive` so H100 5s
+    /// videos stay on faster Hopper WGMMA FA3; cleared to `0` by explicit Sol backend pins.
+    #[serde(default)]
+    pub min_sol_seq_len: usize,
     /// Safety guard for `Sage3`: MUST stay `false` on `sm_120`/`sm_121` (`cr-280` Xid 13 prevention).
     #[serde(default)]
     pub sage3_per_block_mean: bool,
@@ -461,6 +481,7 @@ impl PartialEq for AttentionPolicy {
             && self.tau.to_bits() == other.tau.to_bits()
             && self.int8_pv == other.int8_pv
             && self.sol_block_size == other.sol_block_size
+            && self.min_sol_seq_len == other.min_sol_seq_len
             && self.sage3_per_block_mean == other.sage3_per_block_mean
     }
 }
@@ -480,6 +501,7 @@ impl Default for AttentionPolicy {
             tau: default_sol_tau(),
             int8_pv: false,
             sol_block_size: default_sol_block_size(),
+            min_sol_seq_len: 0,
             sage3_per_block_mean: false,
         }
     }
@@ -531,11 +553,23 @@ impl AttentionPolicy {
         self
     }
 
+    pub fn with_min_sol_seq_len(mut self, min_tokens: usize) -> Self {
+        self.min_sol_seq_len = min_tokens;
+        self
+    }
+
     /// Build the canonical MiniMax-H3 Turbo (8-step) policy for `(profile, arch)`:
     /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
-    /// - `Fast`: Sol `4+4` (`dense_first_steps = 4, tau = 1.0`, blocks `0, 1` always dense/exact).
+    /// - `Fast` (default for `minimax-h3`, Owner decision 2026-12-11): Sol `4+4`
+    ///   (`dense_first_steps = 4, tau = 1.0`, blocks `0, 1` always dense/exact; `sm_90` guarded
+    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN` so H100 5s keeps WGMMA FA3).
     /// - `Aggressive`: Sol `2+6` (`dense_first_steps = 2, tau = 1.0`, blocks `0, 1` always dense/exact).
     pub fn for_h3_turbo(profile: InferenceProfile, arch: SmArch) -> Self {
+        let min_sol = if arch == SmArch::Sm90 {
+            H3_SM90_MIN_SOL_SEQ_LEN
+        } else {
+            0
+        };
         match profile {
             InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
             InferenceProfile::Fast => Self::auto()
@@ -547,7 +581,8 @@ impl AttentionPolicy {
                 })
                 .with_dense_windows(4, 0)
                 .with_outlier_layers(vec![0, 1])
-                .with_tau(1.0),
+                .with_tau(1.0)
+                .with_min_sol_seq_len(min_sol),
             InferenceProfile::Aggressive => Self::auto()
                 .with_profile(profile)
                 .with_backend(if arch == SmArch::Sm103 {
@@ -558,15 +593,23 @@ impl AttentionPolicy {
                 .with_dense_windows(2, 0)
                 .with_outlier_layers(vec![0, 1])
                 .with_tau(1.0)
-                .with_int8_pv(arch != SmArch::Sm103),
+                .with_int8_pv(arch != SmArch::Sm103)
+                .with_min_sol_seq_len(min_sol),
         }
     }
 
     /// Build the canonical MiniMax-H3 Regular (30/50-step) policy for `(profile, arch)`:
     /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
-    /// - `Fast`: Sol `10+20` (`dense_first_steps = 10, tau = 1.0`, blocks `0, 1` always dense/exact).
+    /// - `Fast` (default for `minimax-h3`, Owner decision 2026-12-11): Sol `10+20`
+    ///   (`dense_first_steps = 10, tau = 1.0`, blocks `0, 1` always dense/exact; `sm_90` guarded
+    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN`).
     /// - `Aggressive`: Sol `6+24` (`dense_first_steps = 6, tau = 1.0`, blocks `0, 1` always dense/exact).
     pub fn for_h3_regular(profile: InferenceProfile, arch: SmArch) -> Self {
+        let min_sol = if arch == SmArch::Sm90 {
+            H3_SM90_MIN_SOL_SEQ_LEN
+        } else {
+            0
+        };
         match profile {
             InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
             InferenceProfile::Fast => Self::auto()
@@ -578,7 +621,8 @@ impl AttentionPolicy {
                 })
                 .with_dense_windows(10, 0)
                 .with_outlier_layers(vec![0, 1])
-                .with_tau(1.0),
+                .with_tau(1.0)
+                .with_min_sol_seq_len(min_sol),
             InferenceProfile::Aggressive => Self::auto()
                 .with_profile(profile)
                 .with_backend(if arch == SmArch::Sm103 {
@@ -589,15 +633,23 @@ impl AttentionPolicy {
                 .with_dense_windows(6, 0)
                 .with_outlier_layers(vec![0, 1])
                 .with_tau(1.0)
-                .with_int8_pv(arch != SmArch::Sm103),
+                .with_int8_pv(arch != SmArch::Sm103)
+                .with_min_sol_seq_len(min_sol),
         }
     }
 
     /// Build the canonical MiniMax-H3 Regenerate-2K policy for `(profile, arch)`:
     /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
-    /// - `Fast`: Sol `1+rest` (`dense_first_steps = 1, tau = 1.0`, blocks `0, 1` always dense/exact).
+    /// - `Fast` (default for `minimax-h3`, Owner decision 2026-12-11): Sol `1+rest`
+    ///   (`dense_first_steps = 1, tau = 1.0`, blocks `0, 1` always dense/exact; `sm_90` guarded
+    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN`).
     /// - `Aggressive`: Sol `0+all` (`dense_first_steps = 0, tau = 1.75`, blocks `0, 1` always dense/exact).
     pub fn for_h3_regenerate(profile: InferenceProfile, arch: SmArch) -> Self {
+        let min_sol = if arch == SmArch::Sm90 {
+            H3_SM90_MIN_SOL_SEQ_LEN
+        } else {
+            0
+        };
         match profile {
             InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
             InferenceProfile::Fast => Self::auto()
@@ -609,7 +661,8 @@ impl AttentionPolicy {
                 })
                 .with_dense_windows(1, 0)
                 .with_outlier_layers(vec![0, 1])
-                .with_tau(1.0),
+                .with_tau(1.0)
+                .with_min_sol_seq_len(min_sol),
             InferenceProfile::Aggressive => Self::auto()
                 .with_profile(profile)
                 .with_backend(if arch == SmArch::Sm103 {
@@ -620,7 +673,8 @@ impl AttentionPolicy {
                 .with_dense_windows(0, 0)
                 .with_outlier_layers(vec![0, 1])
                 .with_tau(1.75)
-                .with_int8_pv(arch != SmArch::Sm103),
+                .with_int8_pv(arch != SmArch::Sm103)
+                .with_min_sol_seq_len(min_sol),
         }
     }
 
@@ -657,9 +711,16 @@ impl AttentionPolicy {
     }
 
     /// Apply an explicit caller-supplied backend override after validating arch compatibility.
+    ///
+    /// When the caller explicitly pins a sparse Sol backend (`Sol | SolInt8 | SolFp8`), clears
+    /// `min_sol_seq_len` to `0` so the explicit pin is honored at any sequence length (including
+    /// 5s H100 clips).
     pub fn with_validated_backend(mut self, backend: AttentionBackend, arch: SmArch) -> Result<Self> {
         backend.validate_for_arch(arch)?;
         self.backend = backend;
+        if backend.is_sparse() {
+            self.min_sol_seq_len = 0;
+        }
         Ok(self)
     }
 
@@ -700,8 +761,8 @@ impl AttentionPolicy {
     }
 
     /// Returns `true` iff this attention call should execute sparse Sol attention:
-    /// checks Sol backend, dense-first/last windows, `outlier_layers`, `is_exact_layer`,
-    /// and the `P / N < 29.29%` prefix-heavy cutoff.
+    /// checks Sol backend, `min_sol_seq_len`, dense-first/last windows, `outlier_layers`,
+    /// `is_exact_layer`, and the `P / N < 29.29%` prefix-heavy cutoff.
     #[allow(clippy::too_many_arguments)]
     pub fn is_sparse_call(
         &self,
@@ -713,6 +774,9 @@ impl AttentionPolicy {
         is_exact_layer: bool,
     ) -> bool {
         if !self.backend.is_sparse() || is_exact_layer {
+            return false;
+        }
+        if live_tokens < self.min_sol_seq_len {
             return false;
         }
         if self.should_use_dense(layer_idx, step_idx, total_steps) {
@@ -3131,10 +3195,43 @@ mod tests {
         assert!(!turbo_agg.is_sparse_call(5, 1, 8, 10000, 1000, false));
         assert!(turbo_agg.is_sparse_call(5, 2, 8, 10000, 1000, false));
 
-        let reg_fast = AttentionPolicy::for_h3_regular(InferenceProfile::Fast, SmArch::Sm90);
-        assert_eq!(reg_fast.dense_first_steps, 10);
-        assert!(!reg_fast.is_sparse_call(5, 9, 30, 10000, 1000, false));
-        assert!(reg_fast.is_sparse_call(5, 10, 30, 10000, 1000, false));
+        let reg_fast_4090 = AttentionPolicy::for_h3_regular(InferenceProfile::Fast, SmArch::Sm89);
+        assert_eq!(reg_fast_4090.dense_first_steps, 10);
+        assert_eq!(reg_fast_4090.min_sol_seq_len, 0);
+        assert!(!reg_fast_4090.is_sparse_call(5, 9, 30, 10000, 1000, false));
+        assert!(reg_fast_4090.is_sparse_call(5, 10, 30, 10000, 1000, false));
+
+        // On Sm90 (H100), automatic Sol guards `< H3_SM90_MIN_SOL_SEQ_LEN` (65_536) so 5s videos
+        // (~33k tokens) stay on faster Hopper WGMMA FA3 while 10-15s videos (>= 65_536) engage Sol.
+        let reg_fast_h100 = AttentionPolicy::for_h3_regular(InferenceProfile::Fast, SmArch::Sm90);
+        assert_eq!(reg_fast_h100.dense_first_steps, 10);
+        assert_eq!(reg_fast_h100.min_sol_seq_len, H3_SM90_MIN_SOL_SEQ_LEN);
+        assert!(!reg_fast_h100.is_sparse_call(5, 10, 30, H3_SM90_MIN_SOL_SEQ_LEN - 1, 1000, false));
+        assert_eq!(
+            reg_fast_h100
+                .effective_backend(SmArch::Sm90, 5, 10, 30, 33_000, 1000, false)
+                .unwrap(),
+            AttentionBackend::Auto
+        );
+        assert!(!reg_fast_h100.is_sparse_call(5, 9, 30, H3_SM90_MIN_SOL_SEQ_LEN, 1000, false));
+        assert!(reg_fast_h100.is_sparse_call(5, 10, 30, H3_SM90_MIN_SOL_SEQ_LEN, 1000, false));
+        assert_eq!(
+            reg_fast_h100
+                .effective_backend(SmArch::Sm90, 5, 10, 30, H3_SM90_MIN_SOL_SEQ_LEN, 1000, false)
+                .unwrap(),
+            AttentionBackend::SolInt8
+        );
+        // Explicit Sol backend pin clears `min_sol_seq_len` so H100 callers can force Sol at 5s.
+        let h100_pinned_sol = reg_fast_h100
+            .with_validated_backend(AttentionBackend::SolInt8, SmArch::Sm90)
+            .unwrap();
+        assert_eq!(h100_pinned_sol.min_sol_seq_len, 0);
+        assert!(h100_pinned_sol.is_sparse_call(5, 10, 30, 33_000, 1000, false));
+
+        // Legacy AttentionPolicy JSON omitting `min_sol_seq_len` deserializes cleanly to 0.
+        let legacy_json = r#"{"profile":"fast","backend":"sol_int8","exact_backend":"auto","dense_first_steps":4,"dense_last_steps":0,"outlier_layers":[0,1],"protected_prefix":0,"tau":1.0,"int8_pv":false,"sol_block_size":64,"sage3_per_block_mean":false}"#;
+        let legacy_pol: AttentionPolicy = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_pol.min_sol_seq_len, 0);
 
         let regen_fast = AttentionPolicy::for_h3_regenerate(InferenceProfile::Fast, SmArch::Sm120);
         assert_eq!(regen_fast.dense_first_steps, 1);

@@ -215,7 +215,8 @@ pub struct MinimaxH3Request {
     /// Optional Steppe-H3-Video latent 2× spatial / 2× temporal upscaling applied directly to
     /// normalized `[1, 24, T, H, W]` video latents right before `H3ViTDecoder`.
     pub steppe_upscale: Option<SteppeUpscaleOptions>,
-    /// Opt-in quality-to-speed inference profile (`exact | quality [default] | fast | aggressive`).
+    /// Quality-to-speed inference profile (`exact | quality | fast [default] | aggressive`).
+    /// Owner decision (2026-12-11): defaults to `Fast` (4+4 Sol on Turbo, 10+20 on Regular).
     pub profile: InferenceProfile,
     /// Optional explicit attention backend override (validated against GPU arch; retired keys fail loudly).
     pub attention_backend: Option<AttentionBackend>,
@@ -667,7 +668,13 @@ impl MinimaxH3Request {
             .transpose()?
             .flatten();
 
-        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+        // Owner decision (2026-12-11): `minimax-h3` defaults to `InferenceProfile::Fast`
+        // (4+4 Hybrid Sol on Turbo, 10+20 on Regular); callers can opt into lossless 16-bit via
+        // `profile = "quality"` or `"exact"`.
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention_with_default(
+            obj,
+            InferenceProfile::Fast,
+        )?;
 
         Ok(Self {
             prompt,
@@ -700,7 +707,11 @@ impl MinimaxH3Request {
     }
 
     /// Resolve the effective MiniMax-H3 [`AttentionPolicy`] for `arch` from `profile` + optional
-    /// explicit `attention_backend` override (defaulting strictly to lossless `Quality`).
+    /// explicit `attention_backend` override.
+    ///
+    /// **Owner decision (2026-12-11):** Defaults to [`InferenceProfile::Fast`] (`4+4` Hybrid Sol
+    /// on Turbo, `10+20` on Regular; `sm_90` 5s stays on Hopper WGMMA FA3 via `min_sol_seq_len`).
+    /// Callers can opt into 100% lossless dense via `profile = "quality"` or `"exact"`.
     pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
         let base = if self.turbo {
             AttentionPolicy::for_h3_turbo(self.profile, arch)
@@ -4102,7 +4113,8 @@ pub struct MinimaxH3UpscaleRequest {
     pub warnings: Vec<String>,
     pub precomputed_hidden_states: Option<PathBuf>,
     pub regenerate_lora_path: Option<PathBuf>,
-    /// Opt-in quality-to-speed inference profile (`exact | quality [default] | fast | aggressive`).
+    /// Quality-to-speed inference profile (`exact | quality | fast [default] | aggressive`).
+    /// Owner decision (2026-12-11): defaults to `Fast` (1+rest Sol on Regenerate-2K).
     pub profile: InferenceProfile,
     /// Optional explicit attention backend override (validated against GPU arch; retired keys fail loudly).
     pub attention_backend: Option<AttentionBackend>,
@@ -4242,7 +4254,12 @@ impl MinimaxH3UpscaleRequest {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
-        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+        // Owner decision (2026-12-11): `minimax-h3` upscale/regenerate defaults to
+        // `InferenceProfile::Fast` (`1+rest` Hybrid Sol); opt into lossless via `"quality"`/`"exact"`.
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention_with_default(
+            obj,
+            InferenceProfile::Fast,
+        )?;
 
         Ok(Self {
             video,
@@ -4260,8 +4277,8 @@ impl MinimaxH3UpscaleRequest {
         })
     }
 
-    /// Resolve the Regenerate-2K [`AttentionPolicy`] for `arch` (`1+rest` under `Fast`,
-    /// `0+all tau=1.75` under `Aggressive`, 100% lossless under default `Quality`/`Exact`).
+    /// Resolve the Regenerate-2K [`AttentionPolicy`] for `arch` (`1+rest` under default `Fast`,
+    /// `0+all tau=1.75` under `Aggressive`, 100% lossless under `Quality`/`Exact`).
     pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
         let base = AttentionPolicy::for_h3_regenerate(self.profile, arch);
         match self.attention_backend {
@@ -4288,6 +4305,10 @@ impl MinimaxH3UpscaleRequest {
         f.insert("target_height".into(), Value::from(kept_h));
         f.insert("computed_height".into(), Value::from(comp_h));
         f.insert("has_input_latents".into(), Value::from(self.latents.is_some()));
+        f.insert("profile".into(), json!(self.profile.as_str()));
+        if let Some(backend) = self.attention_backend {
+            f.insert("attention_backend".into(), json!(backend.as_str()));
+        }
         if let Some(seed) = self.seed {
             f.insert("seed".into(), Value::from(seed));
         }
@@ -7578,16 +7599,63 @@ mod tests {
     fn opt_in_profile_and_attention_backend_request_parsing_and_loud_refusals() {
         let inputs = BTreeMap::new();
 
-        // 1. Default MiniMax-H3 request stays strictly lossless `InferenceProfile::Quality`.
+        // 1. Owner decision (2026-12-11): default MiniMax-H3 request uses `InferenceProfile::Fast`
+        //    (4+4 Hybrid Sol on Turbo, 10+20 on Regular, 1+rest on Regenerate-2K).
         let default_req =
             MinimaxH3Request::from_payload(&json!({"prompt": "cinematic neon"}), "generate", &inputs)
                 .unwrap();
-        assert_eq!(default_req.profile, InferenceProfile::Quality);
+        assert_eq!(default_req.profile, InferenceProfile::Fast);
         assert_eq!(default_req.attention_backend, None);
-        let default_pol = default_req.resolve_attention_policy(SmArch::Sm89).unwrap();
-        assert_eq!(default_pol.backend, AttentionBackend::Auto);
+        let default_pol_4090 = default_req.resolve_attention_policy(SmArch::Sm89).unwrap();
+        assert_eq!(default_pol_4090.backend, AttentionBackend::SolInt8);
+        assert_eq!(default_pol_4090.dense_first_steps, 10);
+        assert_eq!(default_pol_4090.min_sol_seq_len, 0);
+        let default_turbo_req = MinimaxH3Request::from_payload(
+            &json!({"prompt": "cinematic neon"}),
+            "generate_turbo",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(default_turbo_req.profile, InferenceProfile::Fast);
+        let default_turbo_4090 = default_turbo_req.resolve_attention_policy(SmArch::Sm89).unwrap();
+        assert_eq!(default_turbo_4090.backend, AttentionBackend::SolInt8);
+        assert_eq!(default_turbo_4090.dense_first_steps, 4);
+        assert_eq!(default_turbo_4090.min_sol_seq_len, 0);
+        let default_pol_h100 = default_turbo_req.resolve_attention_policy(SmArch::Sm90).unwrap();
+        assert_eq!(default_pol_h100.backend, AttentionBackend::SolInt8);
+        assert_eq!(
+            default_pol_h100.min_sol_seq_len,
+            strassen::adapter::H3_SM90_MIN_SOL_SEQ_LEN
+        );
+        let default_pol_b300 = default_turbo_req.resolve_attention_policy(SmArch::Sm103).unwrap();
+        assert_eq!(default_pol_b300.backend, AttentionBackend::SolFp8);
 
-        // 2. Opt-in `profile: "fast"` on turbo resolves Sol 4+4 on SM89 and SolFp8 on SM103.
+        // Explicit `profile: "quality"` and `"exact"` opt into 100% lossless dense attention.
+        for lossless in ["quality", "exact"] {
+            let lossless_req = MinimaxH3Request::from_payload(
+                &json!({"prompt": "cinematic neon", "profile": lossless}),
+                "generate",
+                &inputs,
+            )
+            .unwrap();
+            let lossless_pol = lossless_req.resolve_attention_policy(SmArch::Sm89).unwrap();
+            assert_eq!(lossless_pol.backend, AttentionBackend::Auto);
+            assert_eq!(lossless_pol.dense_first_steps, 0);
+        }
+
+        // Default MiniMax-H3 upscale/regenerate also uses `InferenceProfile::Fast` (`1+rest`).
+        let default_up = MinimaxH3UpscaleRequest::from_payload(
+            &json!({"video": "/tmp/in.mp4", "prompt": "cinematic neon"}),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(default_up.profile, InferenceProfile::Fast);
+        let up_pol_5090 = default_up.resolve_attention_policy(SmArch::Sm120).unwrap();
+        assert_eq!(up_pol_5090.backend, AttentionBackend::SolInt8);
+        assert_eq!(up_pol_5090.dense_first_steps, 1);
+
+        // 2. Explicit `profile: "fast"` on turbo resolves Sol 4+4 on SM89 and SolFp8 on SM103,
+        //    and explicit `attention_backend: "sol-int8"` on SM90 clears `min_sol_seq_len` to 0.
         let fast_turbo = MinimaxH3Request::from_payload(
             &json!({"prompt": "neon", "turbo": true, "profile": "fast"}),
             "generate_turbo",
@@ -7600,6 +7668,15 @@ mod tests {
         assert_eq!(pol_4090.dense_first_steps, 4);
         let pol_b300 = fast_turbo.resolve_attention_policy(SmArch::Sm103).unwrap();
         assert_eq!(pol_b300.backend, AttentionBackend::SolFp8);
+        let pinned_sol_h100 = MinimaxH3Request::from_payload(
+            &json!({"prompt": "neon", "attention_backend": "sol-int8"}),
+            "generate",
+            &inputs,
+        )
+        .unwrap()
+        .resolve_attention_policy(SmArch::Sm90)
+        .unwrap();
+        assert_eq!(pinned_sol_h100.min_sol_seq_len, 0);
 
         // 3. Explicit `int8-dense` on Sm103 (B300) is refused loudly at policy resolution.
         let int8_pin = MinimaxH3Request::from_payload(

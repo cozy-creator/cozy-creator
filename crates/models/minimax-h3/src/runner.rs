@@ -2047,15 +2047,23 @@ fn h3_step_attention_regime(
     global_seq: usize,
     protected_prefix: usize,
 ) -> (usize, usize) {
-    let sparse_regime = usize::from(policy.is_sparse_call(
+    let is_sparse = policy.is_sparse_call(
         2,
         step_idx,
         num_steps,
         global_seq,
         protected_prefix,
         false,
-    ));
-    let dense_step = usize::from(policy.should_use_dense(2, step_idx, num_steps));
+    );
+    let sparse_regime = usize::from(is_sparse);
+    // For sparse Sol policies, every non-sparse step (dense-first steps, prefix-heavy clips, or
+    // H100 `< min_sol_seq_len` clips) executes the exact same dense fallback backend regardless of
+    // `step_idx`, so `dense_step` tracks `!is_sparse` to avoid spurious StepGraph recapture.
+    let dense_step = if policy.backend.is_sparse() {
+        usize::from(!is_sparse)
+    } else {
+        usize::from(policy.should_use_dense(2, step_idx, num_steps))
+    };
     (sparse_regime, dense_step)
 }
 
@@ -3912,6 +3920,30 @@ mod tests {
         assert_ne!(
             ref_gh3, ref_gh4,
             "ref2va StepGraph geometry hash MUST invalidate between Step 3 (dense) and Step 4 (Sol sparse)"
+        );
+
+        // On Sm90 (H100) 5s video (`33_000 < H3_SM90_MIN_SOL_SEQ_LEN`), all 8 steps run dense FA3
+        // and MUST share one StepGraph hash (no spurious recapture at Step 4).
+        let h100_policy = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm90);
+        let h100_gh = |seq: usize, step_idx: usize| {
+            let (sparse_regime, dense_step) =
+                h3_step_attention_regime(&h100_policy, step_idx, num_steps, seq, protected_prefix);
+            h3_denoise_step_geometry_hash(seq, seq, 3072, seq, 1, sparse_regime, dense_step)
+        };
+        let h100_5s_step0 = h100_gh(33_000, 0);
+        for s in 1..8 {
+            assert_eq!(
+                h100_gh(33_000, s),
+                h100_5s_step0,
+                "H100 5s dense-guarded steps 0..8 must share one StepGraph hash"
+            );
+        }
+        // On Sm90 10s+ video (`70_000 >= H3_SM90_MIN_SOL_SEQ_LEN`), Step 3 -> Step 4 transitions
+        // cleanly from dense FA3 to Sol sparse.
+        assert_ne!(
+            h100_gh(70_000, 3),
+            h100_gh(70_000, 4),
+            "H100 10s+ video must invalidate StepGraph at the dense -> Sol boundary"
         );
     }
 }
