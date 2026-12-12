@@ -19,10 +19,19 @@ pub mod home;
 /// The read engine: byte ranges of files into host destinations, with a pluggable
 /// [`io::FillDestination`] hook for device backends such as `tensorfs-cuda` (xs-055).
 pub mod io;
+/// Atomic GC lease table pinning active checkpoints, components, and objects against eviction.
+pub mod lease;
+pub use lease::{LeaseId, LeaseScope, LeaseSnapshot, LeaseTable, StoreLease};
 /// A header's precision family, by the lane rule's table (spec §7).
 pub mod precision;
 /// Pure-CPU lossless checkpoint repacking into block-scoped 64 MiB aligned slabs.
 pub mod repack;
+/// Single-authority local TensorFS service (residency inspection, single-flight fetches, leases).
+pub mod service;
+pub use service::{
+    FetchRequest, OfflineBackend, ProgressEvent, ProgressPhase, ProgressSubscription,
+    ResidencyReport, Service, ServiceBackend, ServiceFetcher, SubscriptionId,
+};
 pub mod sha256;
 pub mod store;
 pub mod writer;

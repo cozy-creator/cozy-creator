@@ -51,6 +51,10 @@ pub struct Collected {
     pub evicted: Vec<Evicted>,
     pub objects: u64,
     pub bytes: u64,
+    /// Candidate objects skipped because an active GC lease pinned them.
+    pub skipped_leased_objects: u64,
+    /// Bytes of candidate objects skipped because an active GC lease pinned them.
+    pub skipped_leased_bytes: u64,
 }
 
 impl Collected {
@@ -58,6 +62,8 @@ impl Collected {
         self.uses.extend(other.uses);
         self.evicted.extend(other.evicted);
         (self.objects, self.bytes) = (self.objects + other.objects, self.bytes + other.bytes);
+        self.skipped_leased_objects += other.skipped_leased_objects;
+        self.skipped_leased_bytes += other.skipped_leased_bytes;
     }
 }
 
@@ -442,13 +448,29 @@ impl Store {
         let now = SystemTime::now();
         let cutoff = now.checked_sub(self.grace).unwrap_or(SystemTime::UNIX_EPOCH);
         self.restore_trash()?;
+        let leased = self.leases.leased_objects();
         let mut marked = self.roots()?;
+        marked.extend(leased.iter().cloned());
         let mut uses = self.uses(&marked, true)?;
         let objects = self.objects()?;
-        let (dropped, evicted, lanes) = self.drop_uses(&mut uses, &marked, &objects, need, older_than, cutoff, guessed_only)?;
+        let (dropped, evicted, lanes, mut skipped_leased) =
+            self.drop_uses(&mut uses, &marked, &leased, &objects, need, older_than, cutoff, guessed_only)?;
+        let mut kept_by_uses = BTreeSet::new();
         for kept in uses {
+            kept_by_uses.extend(kept.digests.iter().cloned());
+            kept_by_uses.insert(kept.name.clone());
             marked.extend(kept.digests);
             marked.insert(kept.name);
+        }
+        // Account for unreferenced orphan blobs past grace that were skipped because a lease pinned them.
+        for sha256 in &leased {
+            if !kept_by_uses.contains(sha256) {
+                if let Some((_, modified)) = objects.get(sha256) {
+                    if *modified < cutoff || evicted.contains(sha256) {
+                        skipped_leased.insert(sha256.clone());
+                    }
+                }
+            }
         }
         // Unreferenced objects past the grace, and what the dropped lanes alone kept, now: what
         // the grace protects is an object not yet named, never one a dropped lane named.
@@ -461,6 +483,14 @@ impl Store {
             if let Some(length) = self.discard(sha256, since)? {
                 collected.objects += 1;
                 collected.bytes += length;
+            } else if self.leases.is_object_leased(sha256) {
+                skipped_leased.insert(sha256.clone());
+            }
+        }
+        for sha256 in &skipped_leased {
+            if let Some((length, _)) = objects.get(sha256) {
+                collected.skipped_leased_objects += 1;
+                collected.skipped_leased_bytes += *length;
             }
         }
         for folder in list(&self.root.join("snapshots"))? {
@@ -482,9 +512,15 @@ impl Store {
         if collected.objects > 0 {
             self.stamp_eviction()?;
         }
-        if collected.bytes > 0 {
+        if collected.bytes > 0 || collected.skipped_leased_objects > 0 {
             let evicted = collected.evicted.len();
-            tracing::info!("tensorfs: freed {} in {} objects ({evicted} models evicted, the rest unreferenced)", size(collected.bytes), collected.objects);
+            tracing::info!(
+                "tensorfs: freed {} in {} objects ({evicted} models evicted, the rest unreferenced; skipped {} leased objects / {})",
+                size(collected.bytes),
+                collected.objects,
+                collected.skipped_leased_objects,
+                size(collected.skipped_leased_bytes),
+            );
         }
         Ok(collected)
     }
@@ -499,13 +535,14 @@ impl Store {
         &self,
         uses: &mut Vec<Use>,
         roots: &BTreeSet<String>,
+        leased: &BTreeSet<String>,
         objects: &HashMap<String, (u64, SystemTime)>,
         need: u64,
         older_than: Duration,
         cutoff: SystemTime,
         guessed_only: bool,
-    ) -> Result<(BTreeSet<String>, BTreeSet<String>, Vec<Evicted>)> {
-        let none = (BTreeSet::new(), BTreeSet::new(), vec![]);
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>, Vec<Evicted>, BTreeSet<String>)> {
+        let none = (BTreeSet::new(), BTreeSet::new(), vec![], BTreeSet::new());
         let Some(since) = SystemTime::now().checked_sub(older_than).filter(|_| need > 0) else {
             return Ok(none);
         };
@@ -518,30 +555,59 @@ impl Store {
         let old = |sha: &str| objects.get(sha).is_some_and(|(_, modified)| *modified < cutoff);
         let orphan = |sha: &&String| !count.contains_key(sha.as_str()) && !roots.contains(*sha) && old(sha);
         let mut free: u64 = objects.keys().filter(orphan).map(|sha| length(sha)).sum();
-        let (mut plan, mut evicted) = (vec![], BTreeSet::new());
+        let (mut plan, mut evicted, mut skipped_leased) = (vec![], BTreeSet::new(), BTreeSet::new());
         // A lane a root holds is in use (a running or queued call's): what it shares with one that
         // is held stays either way, as everything a root holds does.
         let in_use: Vec<bool> = lanes.iter().map(|l| {
             l.uses.iter().any(|u| roots.contains(&u.name)) || l.digests.iter().any(|d| count[d] == 1 && roots.contains(*d))
         }).collect();
-        for (lane, _) in lanes.iter().zip(&in_use).filter(|(l, held)| l.used <= since && !**held && (!guessed_only || is_guess(l))) {
+        for (lane, held) in lanes.iter().zip(&in_use) {
             if free >= need {
                 break;
+            }
+            let eligible = (!guessed_only || is_guess(lane))
+                && (lane.used <= since || lane.uses.iter().any(|u| leased.contains(&u.name)) || lane.digests.iter().any(|d| leased.contains(*d)));
+            if *held {
+                // Report leased objects on lanes that GC skipped under pressure.
+                if eligible && !leased.is_empty() {
+                    let lane_leased = lane.uses.iter().any(|u| leased.contains(&u.name))
+                        || lane.digests.iter().any(|d| leased.contains(*d));
+                    if lane_leased {
+                        for digest in &lane.digests {
+                            if leased.contains(*digest) && objects.contains_key(*digest) {
+                                skipped_leased.insert((*digest).to_owned());
+                            }
+                        }
+                        for u in &lane.uses {
+                            if leased.contains(&u.name) && objects.contains_key(&u.name) {
+                                skipped_leased.insert(u.name.clone());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if lane.used > since || (guessed_only && !is_guess(lane)) {
+                continue;
             }
             let mut bytes = 0;
             for digest in &lane.digests {
                 let n = count.get_mut(digest).expect("a lane counts what it keeps");
                 *n -= 1;
-                if *n == 0 && !roots.contains(*digest) && length(digest) > 0 {
-                    bytes += length(digest);
-                    evicted.insert(digest.to_string());
+                if *n == 0 {
+                    if leased.contains(*digest) && objects.contains_key(*digest) {
+                        skipped_leased.insert((*digest).to_owned());
+                    } else if !roots.contains(*digest) && length(digest) > 0 {
+                        bytes += length(digest);
+                        evicted.insert(digest.to_string());
+                    }
                 }
             }
             free = free.saturating_add(bytes);
             plan.push((lane, bytes));
         }
         if free < need && need != u64::MAX && !guessed_only {
-            return Ok(none);
+            return Ok((BTreeSet::new(), BTreeSet::new(), vec![], skipped_leased));
         }
         let names = if plan.is_empty() { HashMap::new() } else { self.names() };
         let mut dropped_lanes = vec![];
@@ -561,7 +627,7 @@ impl Store {
         }
         let dropped: BTreeSet<String> = plan.iter().flat_map(|(lane, _)| lane.uses.iter().map(|u| u.name.clone())).collect();
         uses.retain(|u| !dropped.contains(&u.name));
-        Ok((dropped, evicted, dropped_lanes))
+        Ok((dropped, evicted, dropped_lanes, skipped_leased))
     }
 
     /// Each model lane the refs name, `org/name@release lane`, by its commit's digest and its
@@ -580,8 +646,11 @@ impl Store {
         names
     }
 
-    /// Deletes `sha256` unless it became young since it was listed; its length when deleted.
+    /// Deletes `sha256` unless it became young or leased since it was listed; its length when deleted.
     fn discard(&self, sha256: &str, cutoff: SystemTime) -> Result<Option<u64>> {
+        if self.leases.is_object_leased(sha256) {
+            return Ok(None);
+        }
         let blob = self.blob(sha256)?;
         // A reader's shared lock keeps it; holding this one keeps readers out until decided.
         let Some(_held) = exclusive(&blob)? else {
@@ -599,7 +668,9 @@ impl Store {
             Err(error) if gone(&error) => return Ok(None),
             Err(error) => return Err(fail("stat", &trash)(error)),
         };
-        if metadata.modified().map_err(fail("stat", &trash))? >= cutoff {
+        if self.leases.is_object_leased(sha256)
+            || metadata.modified().map_err(fail("stat", &trash))? >= cutoff
+        {
             return match fs::rename(&trash, &blob) {
                 Err(error) if !gone(&error) => Err(fail("restore", &blob)(error)),
                 _ => Ok(None),

@@ -16,6 +16,7 @@ use std::{
 
 pub(crate) use tensorfs::store::Store;
 use tensorfs::format::{ObjectRef, Model, Tree};
+use tensorfs::lease::{LeaseScope, StoreLease};
 
 /// Opens (or creates) the machine store at `root`; one in an older format is refused.
 /// It holds this machine's runs' inputs and outputs with its models: its owner's alone to read.
@@ -92,12 +93,15 @@ const FOLD: usize = 256;
 
 /// What this machine keeps from the store's eviction while it runs: an unfinished run's objects
 /// and a run's held outputs. A store hold only grows, so what was added since the last `reset` is
-/// held again whole with each addition, `FOLD` objects to a hold.
+/// held again whole with each addition, `FOLD` objects to a hold. Each hold is mirrored in
+/// TensorFS's atomic `LeaseTable` so in-process GC and reclamation check the single authority.
 #[derive(Default)]
 pub(crate) struct Roots {
     folded: Vec<Arc<tensorfs::store::retention::Hold>>,
+    folded_leases: Vec<StoreLease>,
     recent: Vec<ObjectRef>,
     last: Option<Arc<tensorfs::store::retention::Hold>>,
+    last_lease: Option<StoreLease>,
 }
 
 impl Roots {
@@ -107,13 +111,19 @@ impl Roots {
         }
         self.recent.extend_from_slice(objects);
         let hold = store.hold(&self.recent).map_err(io_error)?;
+        let lease = lease_objects(store, &self.recent, "engine_roots")?;
         match self.recent.len() >= FOLD {
             true => {
                 self.folded.push(hold);
+                self.folded_leases.push(lease);
                 self.recent.clear();
                 self.last = None;
+                self.last_lease = None;
             }
-            false => self.last = Some(hold),
+            false => {
+                self.last = Some(hold);
+                self.last_lease = Some(lease);
+            }
         }
         Ok(())
     }
@@ -121,9 +131,62 @@ impl Roots {
     /// Holds exactly `objects` from now on: taken before the earlier holds are let go.
     pub(crate) fn reset(&mut self, store: &Store, objects: &[ObjectRef]) -> io::Result<()> {
         let hold = store.hold(objects).map_err(io_error)?;
-        *self = Roots { folded: vec![hold], ..Roots::default() };
+        let lease = lease_objects(store, objects, "engine_roots")?;
+        *self = Roots {
+            folded: vec![hold],
+            folded_leases: vec![lease],
+            ..Roots::default()
+        };
         Ok(())
     }
+}
+
+/// Pin a checkpoint manifest and its closure in `store`'s atomic GC `LeaseTable`.
+pub(crate) fn lease_checkpoint(store: &Store, id: &str, owner: &str) -> io::Result<StoreLease> {
+    if let Some(view) = view(id) {
+        let parsed = tensorfs::format::Header::from_cbor(&view.header)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let digests = parsed.objects().map(|o| o.sha256.clone()).collect();
+        return store
+            .acquire_lease(LeaseScope::Objects(digests), owner, None)
+            .map_err(io_error);
+    }
+    let sha = id.trim().strip_prefix("sha256:").unwrap_or(id.trim()).to_owned();
+    store
+        .acquire_lease(LeaseScope::Checkpoint(sha), owner, None)
+        .map_err(io_error)
+}
+
+/// Pin a checkpoint's selected components (or full checkpoint when `components` is empty) in
+/// `store`'s atomic GC `LeaseTable`.
+pub(crate) fn lease_components(
+    store: &Store,
+    id: &str,
+    components: &[String],
+    owner: &str,
+) -> io::Result<StoreLease> {
+    if components.is_empty() || view(id).is_some() {
+        return lease_checkpoint(store, id, owner);
+    }
+    let sha = id.trim().strip_prefix("sha256:").unwrap_or(id.trim()).to_owned();
+    store
+        .acquire_lease(
+            LeaseScope::Components {
+                digest: sha,
+                components: components.iter().cloned().collect(),
+            },
+            owner,
+            None,
+        )
+        .map_err(io_error)
+}
+
+/// Pin explicit `objects` in `store`'s atomic GC `LeaseTable`.
+pub(crate) fn lease_objects(store: &Store, objects: &[ObjectRef], owner: &str) -> io::Result<StoreLease> {
+    let digests = objects.iter().map(|o| o.sha256.clone()).collect();
+    store
+        .acquire_lease(LeaseScope::Objects(digests), owner, None)
+        .map_err(io_error)
 }
 
 /// Past this the transport log rotates to `transport.log.1`, so it holds at most twice this.
@@ -474,5 +537,69 @@ mod tests {
             !mixed.contains(&dit_chunk),
             "unselected weighted sibling transformer must remain excluded"
         );
+    }
+
+    #[test]
+    fn engine_roots_and_checkpoint_leases_block_reclamation_and_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).unwrap();
+        let blob = store.put_bytes(&vec![0x5Au8; 4096]).unwrap();
+
+        // Roots pins objects in TensorFS's atomic LeaseTable.
+        let mut roots = Roots::default();
+        roots.add(&store, std::slice::from_ref(&blob)).unwrap();
+        assert!(store.leases().is_object_leased(&blob.sha256));
+
+        // Backdate blob and register a cache lane; engine reclaim::frees MUST refuse to evict it.
+        store.used(&blob.sha256, [&blob]).unwrap();
+        let old = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(7200))
+            .unwrap();
+        platform::durable::set_times(
+            &store.path(&blob).unwrap(),
+            std::fs::FileTimes::new().set_modified(old),
+        )
+        .unwrap();
+        platform::durable::set_times(
+            &store.root().join("uses").join(&blob.sha256),
+            std::fs::FileTimes::new().set_modified(old),
+        )
+        .unwrap();
+
+        let room = store.room().unwrap();
+        let lane = room.lanes.iter().find(|l| l.keeps(&blob.sha256)).unwrap();
+        assert!(lane.leased, "RoomLane must report leased=true while Roots holds a StoreLease");
+        let empty = std::collections::BTreeSet::new();
+        let released = std::collections::BTreeSet::new();
+        let loaded = std::collections::BTreeMap::new();
+        let letting = crate::reclaim::Letting { ended: &empty, loaded: &loaded, released: &released };
+        assert!(!crate::reclaim::frees(lane, &letting), "reclaim::frees must never evict a leased lane");
+        assert_eq!(
+            crate::reclaim::room_freed(&room, &letting),
+            room.spare,
+            "reclaim::room_freed must never count a leased lane as freeable"
+        );
+        assert_eq!(
+            room.lane_exclusive_bytes(lane),
+            blob.length,
+            "lane_exclusive_bytes must still attribute leased lane bytes for machine_disk_full diagnostics"
+        );
+
+        // Tight GC cannot delete the leased blob.
+        let under_lease = store.collect_garbage(u64::MAX, std::time::Duration::ZERO).unwrap();
+        assert!(store.holds(&blob));
+        assert!(under_lease.skipped_leased_objects >= 1);
+
+        // Dropping Roots releases its StoreLease so GC reclaims the blob cleanly.
+        drop(roots);
+        assert!(!store.leases().is_object_leased(&blob.sha256));
+        platform::durable::set_times(
+            &store.root().join("uses").join(&blob.sha256),
+            std::fs::FileTimes::new().set_modified(old),
+        )
+        .unwrap();
+        let after_drop = store.collect_garbage(u64::MAX, std::time::Duration::ZERO).unwrap();
+        assert_eq!(after_drop.skipped_leased_objects, 0);
+        assert!(!store.holds(&blob));
     }
 }

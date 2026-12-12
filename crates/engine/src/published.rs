@@ -41,6 +41,8 @@ pub(crate) struct Prepared {
     /// Its plan's checkpoints, open from the moment each resolved: the store keeps them until whoever takes these (the run's
     /// fetch, then its executor) holds them (tfs-302: a model resolved for a run was evicted before its fetch held it).
     pub held: Vec<tensorfs::store::Checkpoint>,
+    /// Atomic GC leases pinning every prepared checkpoint continuously across handoff to `Fetch`.
+    pub leases: Vec<tensorfs::lease::StoreLease>,
 }
 
 pub(crate) struct Request {
@@ -441,8 +443,14 @@ impl Publisher {
             "machine_disk_full" => (code, crate::reclaim::advised(&why, self.store.root(), 0)),
             _ => (code, why),
         })?;
-        // Its plan's checkpoints held before what its resolutions landed lets go.
+        // Its plan's checkpoints held and leased before what its resolutions landed lets go.
         if let (Some(plan), Some(gpu)) = (&prepared.plan, service.pool()) {
+            let owner = if request.run.is_empty() {
+                "prepared".to_owned()
+            } else {
+                format!("prepared:{}", request.run)
+            };
+            prepared.leases = gpu.lease_plan(plan, &owner).map_err(io_failure)?;
             prepared.held = gpu.hold(plan).map_err(io_failure)?;
         }
         Ok(prepared)
@@ -984,6 +992,7 @@ impl Publisher {
                 plan: None,
                 warnings: vec![],
                 held: vec![],
+                leases: vec![],
             }));
         }
         // A prepared plan's account does not prove this capability may read its model roots.
@@ -1009,6 +1018,14 @@ impl Publisher {
         let plan = gpu.plan(&preparation)?;
         // Its structure may have been reclaimed since; then the model resolves again. Held from here (tfs-302). An
         // object reclaimed is fetched again by whatever reads it.
+        let owner = if request.run.is_empty() {
+            "prepared".to_owned()
+        } else {
+            format!("prepared:{}", request.run)
+        };
+        let Ok(leases) = gpu.lease_plan(&plan, &owner) else {
+            return Ok(None);
+        };
         let Ok(held) = gpu.hold(&plan) else {
             return Ok(None);
         };
@@ -1025,6 +1042,7 @@ impl Publisher {
             plan: Some(plan),
             warnings: serde_json::from_str(&warnings).unwrap_or_default(),
             held,
+            leases,
         }))
     }
 
@@ -1055,6 +1073,7 @@ impl Publisher {
                 plan: None,
                 warnings: vec![],
                 held: vec![],
+                leases: vec![],
             });
         }
         // Cached installations may have lost their import-only parent. Restart the same
@@ -1073,6 +1092,7 @@ impl Publisher {
             plan: Some(plan),
             warnings,
             held: vec![],
+            leases: vec![],
         })
     }
 

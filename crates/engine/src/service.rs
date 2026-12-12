@@ -592,9 +592,15 @@ impl Service {
                 pid => format!("process {pid}"),
             };
             let mut held: Vec<(u64, String)> = (room.lanes.iter().filter(|lane| !crate::reclaim::frees(lane, &letting)))
-                .map(|lane| (room.freed(|l| std::ptr::eq(l, lane)).saturating_sub(room.spare), lane))
+                .map(|lane| (room.lane_exclusive_bytes(lane), lane))
                 .filter(|(bytes, _)| *bytes > 0)
-                .map(|(bytes, lane)| (bytes, format!("{} ({}, held by {})", lane.name, size(bytes), lane.holders.iter().map(|&pid| who(pid)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", "))))
+                .map(|(bytes, lane)| {
+                    let mut owners: BTreeSet<String> = lane.holders.iter().map(|&pid| who(pid)).collect();
+                    if lane.leased && owners.is_empty() {
+                        owners.insert("an active TensorFS lease".to_owned());
+                    }
+                    (bytes, format!("{} ({}, held by {})", lane.name, size(bytes), owners.into_iter().collect::<Vec<_>>().join(", ")))
+                })
                 .collect();
             held.sort_by(|a, b| b.0.cmp(&a.0));
             let held: Vec<String> = held.into_iter().take(3).map(|(_, said)| said).collect();

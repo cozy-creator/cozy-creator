@@ -617,6 +617,9 @@ pub(crate) fn every_idle(loaded: &BTreeMap<u32, crate::gpu_service::LoadedModels
 /// holds. The one rule (cl-1235) for Status's `reclaimable`, which the quote weighs a call's weights against, and `room_for`: a call
 /// the quote sends is one the machine makes room for.
 pub(crate) fn frees(lane: &tensorfs::store::retention::RoomLane, letting: &Letting) -> bool {
+    if lane.leased {
+        return false;
+    }
     lane.holders.iter().all(|pid| letting.ended.contains(pid) || letting.loaded.get(pid).is_some_and(|models| {
         let mut held = models.idle.iter().filter(|(_, headers)| headers.iter().any(|h| lane.keeps(h))).peekable();
         !models.live.iter().any(|h| lane.keeps(h)) && held.peek().is_some() && held.all(|(c, _)| letting.released.contains(&(*pid, c.clone())))
