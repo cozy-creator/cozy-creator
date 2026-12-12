@@ -10137,7 +10137,11 @@ fn open_invoke_source_checkpoints(
     }
     let mut candidate_stores: Vec<PathBuf> = Vec::new();
     let mut push_store = |p: &Path| {
-        if !p.as_os_str().is_empty() && !candidate_stores.iter().any(|existing| existing == p) {
+        if !p.as_os_str().is_empty()
+            && p.is_dir()
+            && p.join("format").is_file()
+            && !candidate_stores.iter().any(|existing| existing == p)
+        {
             candidate_stores.push(p.to_path_buf());
         }
     };
@@ -10146,11 +10150,11 @@ fn open_invoke_source_checkpoints(
             push_store(store);
         }
     }
-    if let Some(root) = store_root {
-        push_store(root);
-    }
     if let Some(ref inv_store) = invoke.store {
         push_store(inv_store);
+    }
+    if let Some(root) = store_root {
+        push_store(root);
     }
 
     let mut opened = Vec::new();
@@ -16742,5 +16746,37 @@ mod tests {
                 .expect("fallback to store_root");
         assert_eq!(via_root.len(), 1);
         assert_eq!(via_root[0].1.id().sha256, edit_ck.id().sha256);
+
+        // 4. A file-backed `loaded_slot.store_path` MUST be skipped (never triggering
+        //    `open_binding_checkpoint`'s `store_path.is_file()` shortcut) and fall through
+        //    to `invoke.store`.
+        let file_dir = tempfile::tempdir().unwrap();
+        let single_file_path = file_dir.path().join("model.cozytensors");
+        std::fs::write(&single_file_path, b"not-a-tensorfs-store").unwrap();
+        loaded_slots.get_mut("generate.models.model").unwrap().store_path = Some(single_file_path);
+        let mut invoke_with_store = invoke.clone();
+        invoke_with_store.store = Some(dir.path().to_path_buf());
+        let via_invoke_store =
+            open_invoke_source_checkpoints(&invoke_with_store, &loaded_slots, None)
+                .expect("file-backed slot store_path skipped in favor of invoke.store");
+        assert_eq!(via_invoke_store.len(), 1);
+        assert_eq!(via_invoke_store[0].1.id().sha256, edit_ck.id().sha256);
+
+        // 5. A non-store `store_root` directory (lacking a `format` file) MUST be skipped without
+        //    mutating it (no `format` file created inside) and fall through to `invoke.store`.
+        loaded_slots.get_mut("generate.models.model").unwrap().store_path = None;
+        let non_store_root = tempfile::tempdir().unwrap();
+        let via_invoke_over_root = open_invoke_source_checkpoints(
+            &invoke_with_store,
+            &loaded_slots,
+            Some(non_store_root.path()),
+        )
+        .expect("non-store store_root skipped in favor of invoke.store");
+        assert_eq!(via_invoke_over_root.len(), 1);
+        assert_eq!(via_invoke_over_root[0].1.id().sha256, edit_ck.id().sha256);
+        assert!(
+            !non_store_root.path().join("format").exists(),
+            "non-store store_root must never be mutated by Store::open"
+        );
     }
 }
