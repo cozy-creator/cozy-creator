@@ -1,0 +1,747 @@
+//! Pure-Rust `cozy run` benchmark orchestrator (`std::process::Command`).
+//!
+//! Executes real consumer `cozy run <target> --input <req.json> -o <export_dir> -y [--on <machine>]`
+//! commands inside an isolated scratch Cozy project, supporting:
+//! - Safe project-path guard (refuses protected user directories).
+//! - Resume-on-existing valid PNG outputs.
+//! - Multi-checkpoint / LoRA sweep targets (`CheckpointTarget`).
+//! - Lossless canonical PNG archival and structured `RunRecord` / `RunLog` persistence.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use strassen_media::{decode_image_file_rgb, write_image_rgb};
+
+use crate::manifest::{EvalItem, EvalTrack, ModelSpec};
+use crate::{EvalError, Result};
+
+/// Protected substrings refused for benchmark scratch project paths.
+const FORBIDDEN_PROJECT_SUBSTRINGS: &[&str] = &["luluka", "documents", "desktop"];
+
+/// Named model or fine-tune/training checkpoint to execute across a suite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointTarget {
+    /// Output folder label (e.g. `"flux-3-klein"`, `"base"`, `"step_500"`, `"lora_v2"`).
+    pub label: String,
+    /// Optional training step associated with this checkpoint (for trajectory analysis).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
+    /// Underlying Cozy CLI model specification (may include LoRA/checkpoint `--model` overrides).
+    pub model: ModelSpec,
+}
+
+impl CheckpointTarget {
+    /// Wrap a standard catalog [`ModelSpec`] as a runnable target.
+    pub fn from_model(model: ModelSpec) -> Self {
+        let label = model.name.clone();
+        Self {
+            label,
+            step: None,
+            model,
+        }
+    }
+}
+
+/// Configuration for [`run_suite`].
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    /// Path or binary name for the `cozy` CLI (`"cozy"` by default).
+    pub cozy_bin: String,
+    /// Isolated scratch Cozy project directory (e.g. `/tmp/cozy_eval_proj`).
+    pub project_dir: PathBuf,
+    /// Base directory for resolving relative dataset reference paths.
+    pub datasets_dir: PathBuf,
+    /// Root output directory where `<label>/<track>/<item_id>.png` and `.meta.json` are stored.
+    pub results_dir: PathBuf,
+    /// Optional Cozy machine name forwarded via `--on <machine>`.
+    pub machine: Option<String>,
+    /// Optional precision lane forwarded via `--lane <lane>`.
+    pub lane: Option<String>,
+    /// Default deterministic RNG seed when an item does not specify one.
+    pub seed: u64,
+    /// Optional megapixels override (clamped per model constraints).
+    pub megapixels_override: Option<f32>,
+    /// Per-invocation timeout in seconds.
+    pub timeout_secs: u64,
+    /// Re-run items even if a valid output PNG already exists.
+    pub overwrite: bool,
+    /// Build payloads and CLI invocations without executing `cozy run`.
+    pub dry_run: bool,
+    /// Extra `--model slot=ref` overrides applied to every executed target.
+    pub extra_model_overrides: BTreeMap<String, String>,
+    /// Extra `--lora <spec>` overrides applied to every executed target.
+    pub extra_lora_overrides: Vec<String>,
+}
+
+impl Default for RunnerConfig {
+    fn default() -> Self {
+        Self {
+            cozy_bin: "cozy".to_owned(),
+            project_dir: std::env::temp_dir().join("cozy_eval_proj"),
+            datasets_dir: PathBuf::from("."),
+            results_dir: PathBuf::from("eval_results"),
+            machine: None,
+            lane: None,
+            seed: 42,
+            megapixels_override: None,
+            timeout_secs: 600,
+            overwrite: false,
+            dry_run: false,
+            extra_model_overrides: BTreeMap::new(),
+            extra_lora_overrides: Vec::new(),
+        }
+    }
+}
+
+/// Execution outcome of a single `(target, item)` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Ok,
+    SkippedExisting,
+    DryRun,
+    Failed,
+    Timeout,
+    NoOutputImage,
+}
+
+impl RunStatus {
+    /// Whether an output image is available for downstream scoring.
+    pub fn has_output(self) -> bool {
+        matches!(self, Self::Ok | Self::SkippedExisting)
+    }
+}
+
+/// Persisted execution metadata for one `(target, item)` run (`<item_id>.meta.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub model: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
+    pub track: EvalTrack,
+    pub item_id: String,
+    pub status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    pub seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_size: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Value>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stdout_tail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stderr_tail: String,
+}
+
+/// Aggregate run log written to `<results_dir>/run_log.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunLog {
+    pub timestamp_utc: String,
+    pub machine: Option<String>,
+    pub lane: Option<String>,
+    pub seed: u64,
+    pub models: Vec<String>,
+    pub tracks: Vec<EvalTrack>,
+    pub total: usize,
+    pub ok: usize,
+    pub skipped_existing: usize,
+    pub failed: usize,
+    pub records: Vec<RunRecord>,
+}
+
+/// Resolve a path to an absolute, canonical-ancestor-normalized path even when the leaf directory
+/// does not exist yet (prevents bypassing protected-path checks via relative paths or symlinks).
+fn resolve_canonical_with_missing_tail(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    if let Ok(canon) = abs.canonicalize() {
+        return Ok(canon);
+    }
+    let mut existing = abs.as_path();
+    let mut missing_parts = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            missing_parts.push(name.to_os_string());
+        }
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != existing => {
+                existing = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_path_buf());
+    for part in missing_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+/// Resolve `cozy_bin` to an absolute path when it contains a path separator (e.g. `./target/debug/cozy`),
+/// while preserving bare PATH-resolved executable names like `"cozy"`.
+fn resolve_cozy_bin(cozy_bin: &str) -> Result<String> {
+    let p = Path::new(cozy_bin);
+    let has_separator = cozy_bin.contains('/') || cozy_bin.contains('\\') || p.components().count() > 1;
+    if has_separator && p.is_relative() {
+        let abs = std::path::absolute(p)?;
+        Ok(abs.to_string_lossy().into_owned())
+    } else {
+        Ok(cozy_bin.to_owned())
+    }
+}
+
+/// Reject empty labels, path separators, and `..` traversal components in target/checkpoint labels.
+pub fn validate_target_label(label: &str) -> Result<()> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return Err(EvalError::Config("target label must not be empty".into()));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(EvalError::Config(format!(
+            "target label `{label}` must not contain path separators"
+        )));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(EvalError::Config(format!(
+            "target label `{label}` must be a single safe path segment"
+        ))),
+    }
+}
+
+/// Verify that `project_dir` is not inside a protected user directory and initialize an
+/// unencrypted scratch Cozy project there when absent.
+pub fn ensure_isolated_project(project_dir: &Path, cozy_bin: &str, dry_run: bool) -> Result<()> {
+    let resolved = resolve_canonical_with_missing_tail(project_dir)?;
+    let resolved_str = resolved.to_string_lossy().to_ascii_lowercase();
+    let raw_str = project_dir.to_string_lossy().to_ascii_lowercase();
+    for bad in FORBIDDEN_PROJECT_SUBSTRINGS {
+        if resolved_str.contains(bad) || raw_str.contains(bad) {
+            return Err(EvalError::ProtectedProjectPath(format!(
+                "{} (resolved: {}, matches protected substring `{bad}`; use an isolated scratch directory)",
+                project_dir.display(),
+                resolved.display()
+            )));
+        }
+    }
+    if project_dir.join("project.db").exists() || project_dir.join(".cozy").exists() {
+        return Ok(());
+    }
+    if dry_run {
+        return Ok(());
+    }
+    let resolved_bin = resolve_cozy_bin(cozy_bin)?;
+    fs::create_dir_all(project_dir)?;
+    let output = Command::new(&resolved_bin)
+        .args(["new", "--unencrypted", "--no-open", "-y"])
+        .arg(project_dir)
+        .output()
+        .map_err(|e| EvalError::Runner(format!("failed to invoke `{resolved_bin} new`: {e}")))?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(EvalError::Runner(format!(
+            "`{resolved_bin} new` failed with {:?}\nSTDOUT: {stdout}\nSTDERR: {stderr}",
+            output.status.code()
+        )));
+    }
+    Ok(())
+}
+
+/// Construct the exact JSON input payload passed to `cozy run --input <request.json>`.
+pub fn build_request_payload(
+    spec: &ModelSpec,
+    item: &EvalItem,
+    datasets_dir: &Path,
+    default_seed: u64,
+    megapixels_override: Option<f32>,
+) -> Result<Value> {
+    let mut payload = Map::new();
+    let seed = item.seed.unwrap_or(default_seed);
+    payload.insert(spec.prompt_field.clone(), Value::String(item.prompt.clone()));
+    payload.insert("seed".to_owned(), json!(seed));
+
+    if spec.supports_aspect_ratio
+        && let Some(ar) = &item.aspect_ratio
+        && !ar.is_empty()
+    {
+        payload.insert("aspect_ratio".to_owned(), Value::String(ar.clone()));
+    }
+
+    if let Some(mut mp) = megapixels_override
+        && spec.supports_megapixels
+    {
+        if let Some(min_mp) = spec.megapixels_min {
+            mp = mp.max(min_mp);
+        }
+        if let Some(max_mp) = spec.megapixels_max {
+            mp = mp.min(max_mp);
+        }
+        if spec.name.starts_with("qwen-image-2") {
+            let discrete = [1.0_f32, 2.0, 4.0];
+            mp = discrete
+                .into_iter()
+                .min_by(|a, b| (a - mp).abs().total_cmp(&(b - mp).abs()))
+                .unwrap_or(1.0);
+        }
+        payload.insert("megapixels".to_owned(), json!(mp));
+    }
+
+    for (k, v) in &spec.extra_inputs {
+        payload.insert(k.clone(), v.clone());
+    }
+    if let Some(track_map) = spec.track_overrides.get(&item.track) {
+        for (k, v) in track_map {
+            payload.insert(k.clone(), v.clone());
+        }
+    }
+
+    if let Some(ref_rel) = item.reference_path() {
+        let candidate = Path::new(ref_rel);
+        let full = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            datasets_dir.join(candidate)
+        };
+        let abs = full.canonicalize().unwrap_or(full);
+        let abs_str = abs.to_string_lossy().into_owned();
+        payload.insert(
+            "references".to_owned(),
+            json!([{ "name": "ref1", "image": abs_str }]),
+        );
+        if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
+            payload.insert("image".to_owned(), Value::String(abs_str));
+            payload.insert("strength".to_owned(), json!(spec.edit_strength));
+        }
+    }
+
+    Ok(Value::Object(payload))
+}
+
+/// Build the exact `cozy run ...` argv vector for a request.
+#[allow(clippy::too_many_arguments)]
+pub fn build_cozy_command(
+    cozy_bin: &str,
+    spec: &ModelSpec,
+    request_path: &Path,
+    export_dir: &Path,
+    machine: Option<&str>,
+    lane: Option<&str>,
+    extra_model_overrides: &BTreeMap<String, String>,
+    extra_lora_overrides: &[String],
+) -> Vec<String> {
+    let mut cmd = vec![
+        cozy_bin.to_owned(),
+        "run".to_owned(),
+        spec.target.clone(),
+        "--input".to_owned(),
+        request_path.to_string_lossy().into_owned(),
+        "-o".to_owned(),
+        export_dir.to_string_lossy().into_owned(),
+        "-y".to_owned(),
+    ];
+    if let Some(m) = machine
+        && !m.trim().is_empty()
+    {
+        cmd.push("--on".to_owned());
+        cmd.push(m.to_owned());
+    }
+    if let Some(l) = lane
+        && !l.trim().is_empty()
+    {
+        cmd.push("--lane".to_owned());
+        cmd.push(l.to_owned());
+    }
+    let mut merged = spec.model_overrides.clone();
+    for (slot, reference) in extra_model_overrides {
+        merged.insert(slot.clone(), reference.clone());
+    }
+    for (slot, reference) in merged {
+        cmd.push("--model".to_owned());
+        cmd.push(format!("{slot}={reference}"));
+    }
+    for lora in spec.lora_overrides.iter().chain(extra_lora_overrides.iter()) {
+        if !lora.trim().is_empty() {
+            cmd.push("--lora".to_owned());
+            cmd.push(lora.clone());
+        }
+    }
+    cmd
+}
+
+/// Check whether `path` exists and decodes cleanly as a non-empty RGB image.
+pub fn is_valid_image_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 64 {
+        return false;
+    }
+    decode_image_file_rgb(path).is_ok()
+}
+
+/// Find the largest exported image file (`.png`, `.webp`, `.jpg`, `.jpeg`, `.ppm`) under `dir`.
+fn find_exported_image(dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
+    collect_images_recursive(dir, &mut candidates);
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
+fn collect_images_recursive(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_images_recursive(&path, out);
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase);
+            if matches!(
+                ext.as_deref(),
+                Some("png" | "webp" | "jpg" | "jpeg" | "ppm")
+            ) && let Ok(meta) = entry.metadata()
+                && meta.len() > 0
+            {
+                out.push((meta.len(), path));
+            }
+        }
+    }
+}
+
+fn tail_string(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_owned()
+    } else {
+        s.chars().skip(count - max_chars).collect()
+    }
+}
+
+/// Run a child process with a wall-clock timeout while concurrently draining stdout and stderr on
+/// dedicated reader threads (preventing OS pipe-buffer deadlocks on large outputs and avoiding
+/// hangs on orphaned grandchild pipe handles after timeout).
+pub(crate) fn run_command_with_timeout(
+    argv: &[String],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<(Option<i32>, String, String, bool)> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| EvalError::Runner("empty command argv".into()))?;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| EvalError::Runner(format!("failed to spawn `{program}`: {e}")))?;
+
+    let (tx_out, rx_out) = mpsc::channel();
+    if let Some(mut pipe) = child.stdout.take() {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx_out.send(buf);
+        });
+    } else {
+        let _ = tx_out.send(Vec::new());
+    }
+
+    let (tx_err, rx_err) = mpsc::channel();
+    if let Some(mut pipe) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx_err.send(buf);
+        });
+    } else {
+        let _ = tx_err.send(Vec::new());
+    }
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                let out_bytes = rx_out
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_default();
+                let err_bytes = rx_err
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_default();
+                return Ok((
+                    status.code(),
+                    String::from_utf8_lossy(&out_bytes).into_owned(),
+                    String::from_utf8_lossy(&err_bytes).into_owned(),
+                    false,
+                ));
+            }
+            None => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // Bounded drain so orphaned grandchild processes holding pipes cannot stall us.
+                    let out_bytes = rx_out
+                        .recv_timeout(Duration::from_millis(250))
+                        .unwrap_or_default();
+                    let err_bytes = rx_err
+                        .recv_timeout(Duration::from_millis(250))
+                        .unwrap_or_default();
+                    return Ok((
+                        None,
+                        String::from_utf8_lossy(&out_bytes).into_owned(),
+                        String::from_utf8_lossy(&err_bytes).into_owned(),
+                        true,
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+/// Execute one `(target, item)` pair via `cozy run` (or resume/dry-run).
+pub fn run_one(
+    target: &CheckpointTarget,
+    item: &EvalItem,
+    cfg: &RunnerConfig,
+) -> Result<RunRecord> {
+    validate_target_label(&target.label)?;
+    let track = item.track;
+    let out_dir = cfg.results_dir.join(&target.label).join(track.as_str());
+    let out_png = out_dir.join(format!("{}.png", item.id));
+    let meta_path = out_dir.join(format!("{}.meta.json", item.id));
+    let req_path = out_dir.join(format!("{}.request.json", item.id));
+    let seed = item.seed.unwrap_or(cfg.seed);
+
+    if !cfg.dry_run && !cfg.overwrite && is_valid_image_file(&out_png) {
+        let prev_elapsed = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<RunRecord>(&s).ok())
+            .and_then(|r| r.elapsed_s);
+        let out_size = decode_image_file_rgb(&out_png)
+            .ok()
+            .map(|(w, h, _)| [w, h]);
+        return Ok(RunRecord {
+            model: target.label.clone(),
+            target: target.model.target.clone(),
+            step: target.step,
+            track,
+            item_id: item.id.clone(),
+            status: RunStatus::SkippedExisting,
+            exit_code: Some(0),
+            elapsed_s: prev_elapsed,
+            machine: cfg.machine.clone(),
+            lane: cfg.lane.clone(),
+            seed,
+            output_image: Some(out_png.to_string_lossy().into_owned()),
+            output_size: out_size,
+            cmd: Vec::new(),
+            request: None,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+        });
+    }
+
+    let payload = build_request_payload(
+        &target.model,
+        item,
+        &cfg.datasets_dir,
+        cfg.seed,
+        cfg.megapixels_override,
+    )?;
+    let resolved_bin = resolve_cozy_bin(&cfg.cozy_bin)?;
+
+    if cfg.dry_run {
+        let abs_req_path = std::path::absolute(&req_path)?;
+        let fake_export =
+            std::env::temp_dir().join(format!("cozy_eval_export_{}_{}", target.label, item.id));
+        let cmd = build_cozy_command(
+            &resolved_bin,
+            &target.model,
+            &abs_req_path,
+            &fake_export,
+            cfg.machine.as_deref(),
+            cfg.lane.as_deref(),
+            &cfg.extra_model_overrides,
+            &cfg.extra_lora_overrides,
+        );
+        return Ok(RunRecord {
+            model: target.label.clone(),
+            target: target.model.target.clone(),
+            step: target.step,
+            track,
+            item_id: item.id.clone(),
+            status: RunStatus::DryRun,
+            exit_code: None,
+            elapsed_s: None,
+            machine: cfg.machine.clone(),
+            lane: cfg.lane.clone(),
+            seed,
+            output_image: None,
+            output_size: None,
+            cmd,
+            request: Some(payload),
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+        });
+    }
+
+    fs::create_dir_all(&out_dir)?;
+    fs::write(&req_path, serde_json::to_string_pretty(&payload)? + "\n")?;
+    let abs_req_path = req_path
+        .canonicalize()
+        .unwrap_or(std::path::absolute(&req_path)?);
+
+    let tmp_export = tempfile::Builder::new()
+        .prefix(&format!("cozy_eval_{}_", target.label))
+        .tempdir()?;
+    let cmd = build_cozy_command(
+        &resolved_bin,
+        &target.model,
+        &abs_req_path,
+        tmp_export.path(),
+        cfg.machine.as_deref(),
+        cfg.lane.as_deref(),
+        &cfg.extra_model_overrides,
+        &cfg.extra_lora_overrides,
+    );
+
+    let t0 = Instant::now();
+    let (exit_code, stdout, stderr, timed_out) =
+        run_command_with_timeout(&cmd, &cfg.project_dir, Duration::from_secs(cfg.timeout_secs))?;
+    let elapsed_s = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+
+    let mut status = RunStatus::Ok;
+    let mut output_size = None;
+    if timed_out {
+        status = RunStatus::Timeout;
+    } else if exit_code != Some(0) {
+        status = RunStatus::Failed;
+    } else if let Some(exported) = find_exported_image(tmp_export.path()) {
+        let (w, h, rgb) = decode_image_file_rgb(&exported)?;
+        write_image_rgb(&out_png, &rgb, w, h)?;
+        output_size = Some([w, h]);
+    } else {
+        status = RunStatus::NoOutputImage;
+    }
+
+    let record = RunRecord {
+        model: target.label.clone(),
+        target: target.model.target.clone(),
+        step: target.step,
+        track,
+        item_id: item.id.clone(),
+        status,
+        exit_code,
+        elapsed_s: Some(elapsed_s),
+        machine: cfg.machine.clone(),
+        lane: cfg.lane.clone(),
+        seed,
+        output_image: if status == RunStatus::Ok {
+            Some(out_png.to_string_lossy().into_owned())
+        } else {
+            None
+        },
+        output_size,
+        cmd,
+        request: Some(payload),
+        stdout_tail: tail_string(&stdout, 2000),
+        stderr_tail: tail_string(&stderr, 2000),
+    };
+    fs::write(&meta_path, serde_json::to_string_pretty(&record)? + "\n")?;
+    Ok(record)
+}
+
+/// Run a list of targets across filtered benchmark items and persist `<results_dir>/run_log.json`.
+pub fn run_suite(
+    targets: &[CheckpointTarget],
+    items: &[&EvalItem],
+    cfg: &RunnerConfig,
+) -> Result<RunLog> {
+    for target in targets {
+        validate_target_label(&target.label)?;
+    }
+    ensure_isolated_project(&cfg.project_dir, &cfg.cozy_bin, cfg.dry_run)?;
+
+    let mut records = Vec::with_capacity(targets.len() * items.len());
+    let mut tracks_set = std::collections::BTreeSet::new();
+    for item in items {
+        tracks_set.insert(item.track);
+    }
+
+    for target in targets {
+        for item in items {
+            let rec = run_one(target, item, cfg)?;
+            records.push(rec);
+        }
+    }
+
+    let ok = records.iter().filter(|r| r.status == RunStatus::Ok).count();
+    let skipped_existing = records
+        .iter()
+        .filter(|r| r.status == RunStatus::SkippedExisting)
+        .count();
+    let failed = records
+        .iter()
+        .filter(|r| {
+            !matches!(
+                r.status,
+                RunStatus::Ok | RunStatus::SkippedExisting | RunStatus::DryRun
+            )
+        })
+        .count();
+
+    let log = RunLog {
+        timestamp_utc: Timestamp::now().to_string(),
+        machine: cfg.machine.clone(),
+        lane: cfg.lane.clone(),
+        seed: cfg.seed,
+        models: targets.iter().map(|t| t.label.clone()).collect(),
+        tracks: tracks_set.into_iter().collect(),
+        total: records.len(),
+        ok,
+        skipped_existing,
+        failed,
+        records,
+    };
+
+    if !cfg.dry_run {
+        fs::create_dir_all(&cfg.results_dir)?;
+        let log_path = cfg.results_dir.join("run_log.json");
+        fs::write(&log_path, serde_json::to_string_pretty(&log)? + "\n")?;
+    }
+
+    Ok(log)
+}
