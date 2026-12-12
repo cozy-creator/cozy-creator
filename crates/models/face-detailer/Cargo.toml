@@ -1,0 +1,25 @@
+[package]
+name = "face-detailer"
+description = "Multi-face auto-crop and zoomed diffusion FaceDetailer with native Strassen YuNet detector (MIT)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "face_detailer"
+path = "src/lib.rs"
+
+[features]
+default = []
+cuda = ["strassen/cuda"]
+
+[dependencies]
+serde.workspace = true
+strassen = { path = "../../strassen" }
+strassen-media.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
