@@ -88,6 +88,19 @@ pub(crate) fn check_native_header(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Verifies that `path` has a valid Apple Metal shader library (`MTLB`) header.
+pub(crate) fn check_metallib_header(path: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut head = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if &head != b"MTLB" {
+        return Err("not an Apple Metal shader library: missing MTLB header".into());
+    }
+    Ok(())
+}
+
 /// Verifies a staged Strassen executable (`cozy-runtime`, `cozy-llama`, `cozy-llm`) before drain:
 /// host OS/arch + glibc compatibility, then `<staged> --version` with `Stdio::null()` stdin and a
 /// 5-second timeout. `lib_dirs` are prepended to the dynamic loader path so single-binary updates

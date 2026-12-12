@@ -7,36 +7,36 @@
 //! - [`sdxl::vae::VaeDecoder::decode_tiled`] + [`sdxl::vae::check_finite_rgb`] integrity gate!
 
 use std::collections::BTreeMap;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use std::io::Write;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use std::time::Instant;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::clip::{ClipTextConfig, ClipTextEncoder, SdxlClipTokenizerPair};
 use sdxl::clip::{
     CLIP_1_PAD_TOKEN_ID, CLIP_2_PAD_TOKEN_ID, SdxlPromptEncoder, load_clip_bpe_tokenizer,
 };
 use sdxl::controlnet::{ControlNetUnionMode, looks_like_sdxl_controlnet_union};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::controlnet::{
     ControlNetCondition, ControlNetResiduals, ControlNetUnionConfig, ControlNetUnionModel,
     preprocess_control_inpaint_rgba_u8, preprocess_control_rgb_u8,
 };
 use sdxl::inpaint::composite_inpaint_rgb_u8;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::inpaint::{
     PreparedInpaintMasks, SdxlInpaintConfig, inpaint_blend_dpmpp_step_f32,
     inpaint_blend_euler_step_f32, prepare_inpaint_masks,
 };
 use sdxl::ip_adapter::{looks_like_clip_vision_vit_h, reject_unsupported_ip_adapter_component};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::ip_adapter::{
     ClipVisionConfig, ClipVisionEncoder, IpAdapterAttnWeights, IpAdapterPlusEncoder,
     IpAdapterScale, IpAdapterSteering, PerceiverResampler, PerceiverResamplerConfig,
@@ -47,37 +47,37 @@ use sdxl::scheduler::{
     DpmSolverMultistepScheduler, SDXL_DPMPP_DEFAULT_STEPS, sdxl_pack_add_embedding_input_bf16,
     sdxl_time_ids,
 };
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::scheduler::{SdxlSchedulerConfig, build_sdxl_schedule, scale_model_input_factor};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::vae::VaeConfig;
 use sdxl::vae::{VaeDecoder, VaeEncoder, VaeTileConfig};
 #[cfg(test)]
 use sdxl::vae::check_finite_rgb;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::SDXL_DEFAULT_TEXT_TOKENS;
 use sdxl::SDXL_LATENT_SCALE;
 use serde_json::Value;
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::engine::Engine;
 use strassen::models::ModelFamily;
 use strassen::tokenizer::Tokenizer;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::v1::nn;
 use strassen::v1::tensor::{Layout, Tensor};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::v1::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::media_io::ImageInputSource;
 use crate::minimax_h3_app::MediaSource;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::WarmRunnerKey;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 /// Strip `<key>` Calcifer mention tags for SDXL reference images before CLIP text encoding
@@ -111,7 +111,7 @@ pub const SDXL_MAX_REFERENCES: usize = 8;
 /// Exact power-of-2 timestep delta used when extracting raw CFG-blended UNet noise prediction
 /// `pred` from `SdxlUnet::denoise_step(..., sigma = 0.0, sigma_next = 256.0)` for
 /// `DpmSolverMultistepScheduler` without precision loss in BF16.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 const DPM_PRED_EXTRACT_DT: f64 = 256.0;
 
 /// SDXL sampling scheduler choice parsed from the request payload.
@@ -393,7 +393,7 @@ impl SdxlRequestExtras {
 
 /// Discovered TensorFS checkpoints for SDXL IP-Adapter Plus (`ClipVisionEncoder` +
 /// `PerceiverResampler` + 70-site `IpAdapterAttnWeights`).
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct SdxlIpAdapterCheckpoints {
     pub(crate) vision_ck: Arc<Checkpoint>,
@@ -450,7 +450,7 @@ fn component_mentions_unsupported_face_adapter(comp: &tensorfs::format::Componen
 /// - Refuses FaceID / FaceID-PlusV2 / FaceLoRA loudly via
 ///   [`sdxl::ip_adapter::reject_unsupported_ip_adapter_component`] if the user explicitly overrides
 ///   `ip_adapter` with a FaceID checkpoint (no valid IP-Adapter Plus present).
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 pub(crate) fn discover_sdxl_ip_adapter_checkpoints(
     all_checkpoints: &[Arc<Checkpoint>],
 ) -> Result<Option<SdxlIpAdapterCheckpoints>> {
@@ -523,7 +523,7 @@ pub(crate) fn discover_sdxl_ip_adapter_checkpoints(
 
 /// Discover a bound SDXL ControlNet Union (`xinsir/controlnet-union-sdxl-promax`) checkpoint
 /// from `all_checkpoints`.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 pub(crate) fn discover_sdxl_controlnet_checkpoint(
     all_checkpoints: &[Arc<Checkpoint>],
 ) -> Option<(Arc<Checkpoint>, String)> {
@@ -650,7 +650,7 @@ pub fn encode_sdxl_conditioning(
 
 /// Discover dual CLIP towers (`text_encoder` + `text_encoder_2`) and tokenizers from loaded
 /// checkpoints and build a live [`SdxlPromptEncoder`].
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub fn try_load_sdxl_prompt_encoder(
     engine: Arc<Engine>,
     checkpoints: &[Arc<Checkpoint>],
@@ -790,7 +790,7 @@ where
     load_clip_bpe_tokenizer(&vocab_bytes, &merges_bytes, &pad_token, default_pad_id).ok()
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn load_component_tokenizer(ck: &Checkpoint, comp_name: &str) -> Option<Tokenizer> {
     let comp = ck.header().component(comp_name)?;
     let names: Vec<&str> = comp.assets.keys().map(String::as_str).collect();
@@ -813,7 +813,7 @@ pub(crate) fn upload_nchw_for_vae(
     data: &[f32],
     shape: [usize; 4],
 ) -> Result<Tensor> {
-    let t = if ctx.engine().is_cuda() {
+    let t = if ctx.engine().is_cuda() || ctx.engine().is_metal() {
         ctx.from_host_f32_as_bf16(data, shape)?
     } else {
         ctx.from_host_f32(data, shape)?
@@ -930,7 +930,7 @@ pub fn prepare_sdxl_img2img_latent(
 
 /// Decode `[1, 4, H/8, W/8]` SDXL latents via [`VaeDecoder::decode_tiled`], run [`check_finite_rgb`],
 /// optionally apply pixel-space feathered inpaint compositing, and encode PNG RGB bytes!
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn decode_sdxl_latent_tiled_to_png_with_inpaint(
     vae_decoder: &VaeDecoder,
@@ -1008,7 +1008,7 @@ pub fn deterministic_gaussian_f32(seed: u64, count: usize) -> Vec<f32> {
     out
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 struct WarmSdxlStepCache {
     batch: usize,
     h0: usize,
@@ -1021,7 +1021,7 @@ struct WarmSdxlStepCache {
 
 /// Build the exact [`WarmRunnerKey`] for SDXL (`SdxlPromptEncoder` + `SdxlUnet` + `VaeDecoder` +
 /// lazy `VaeEncoder` + `StepGraph`).
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_sdxl_warm_key(
     device: i32,
@@ -1057,7 +1057,7 @@ pub(crate) fn build_sdxl_warm_key(
 /// Cached resident SDXL GPU runner held on `LoadedConstruction` across warm invokes
 /// (`Engine` + `SdxlPromptEncoder` + `SdxlUnet` + `VaeDecoder` + lazy `VaeEncoder` + lazy
 /// IP-Adapter Plus & ControlNet Union + step graph).
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub(crate) struct WarmSdxlRunner {
     engine: Arc<Engine>,
     model_cfg: sdxl::SdxlConfig,
@@ -1075,7 +1075,7 @@ pub(crate) struct WarmSdxlRunner {
     step_cache: Option<WarmSdxlStepCache>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmSdxlRunner {
     /// Drop cached GPU step activation tensors and ephemeral scratch slabs before reclaiming VRAM
     /// on `Map(Level::Ram)`.
@@ -1086,14 +1086,14 @@ impl WarmSdxlRunner {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 struct SdxlDenoiseBatch {
     latents: Vec<(u64, Vec<f32>)>,
     cancelled: bool,
     global_step: u64,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 struct PreparedSdxlIpTokens {
     tokens_f32: Vec<f32>,
     batch: usize,
@@ -1101,21 +1101,21 @@ struct PreparedSdxlIpTokens {
     cross_dim: usize,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 struct PreparedSdxlInpaint {
     orig_rgb_u8: Vec<u8>,
     masks: PreparedInpaintMasks,
     clean_latent_f32: Vec<f32>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 struct PreparedSdxlControlInputs {
     /// `(mode, preprocessed_chw_f32 [3*H*W], strength)`
     entries: Vec<(ControlNetUnionMode, Vec<f32>, f32)>,
     inpaint_orig_rgb_and_masks: Option<(Vec<u8>, PreparedInpaintMasks)>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn load_sdxl_ip_adapter_encoder(
     engine: &Arc<Engine>,
     ip_cks: &SdxlIpAdapterCheckpoints,
@@ -1154,7 +1154,7 @@ fn load_sdxl_ip_adapter_encoder(
     IpAdapterPlusEncoder::new(vision, resampler).map_err(|e| Error::Config(e.to_string()))
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn load_sdxl_ip_adapter_attn(
     engine: &Arc<Engine>,
     model_cfg: &sdxl::SdxlConfig,
@@ -1179,7 +1179,7 @@ fn load_sdxl_ip_adapter_attn(
     IpAdapterAttnWeights::load(model_cfg.clone(), &attn_loader)
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn encode_sdxl_ip_adapter_tokens(
     engine: &Arc<Engine>,
     ip_encoder: &mut IpAdapterPlusEncoder,
@@ -1214,7 +1214,7 @@ fn encode_sdxl_ip_adapter_tokens(
     })
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn prepare_sdxl_control_inputs(
     controls: &[SdxlControlInput],
     width: u32,
@@ -1275,7 +1275,7 @@ fn prepare_sdxl_control_inputs(
     })
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn build_persistent_controlnet_conditions(
     ctx: &StepCtx,
     entries: &[(ControlNetUnionMode, Vec<f32>, f32)],
@@ -1298,7 +1298,7 @@ fn build_persistent_controlnet_conditions(
     Ok(out)
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn build_controlnet_sample(
     ctx: &StepCtx,
     latent_x: &Tensor,
@@ -1319,7 +1319,7 @@ fn build_controlnet_sample(
     Ok(out.with_layout(Layout::Nchw))
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 #[allow(clippy::too_many_arguments)]
 fn run_sdxl_denoise_loop<W: Write>(
     request_id: &str,
@@ -1601,7 +1601,7 @@ fn run_sdxl_denoise_loop<W: Write>(
     })
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn build_synthetic_sdxl_conditioning(
     model_cfg: &sdxl::SdxlConfig,
     params: &GenerationParams,
@@ -1640,7 +1640,7 @@ fn build_synthetic_sdxl_conditioning(
 /// [`DpmSolverMultistepScheduler`] (30-step DPM++ 2M Karras), [`VaeEncoder`] (img2img), and
 /// [`VaeDecoder::decode_tiled`] + [`check_finite_rgb`], with warm runner residency caching on
 /// `LoadedConstruction` when VRAM permits co-residency.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
     request_id: &str,
@@ -1662,7 +1662,6 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
     use sdxl::options::sdxl_unet_default_quant_policy;
     use sdxl::{SdxlConfig, SdxlModel, SdxlStepState, SdxlUnet};
-    use strassen::engine::EngineConfig;
     use strassen::v1::graph::StepGraph;
 
     // Dual CLIP + SDXL UNet + VAE fit comfortably co-resident in >= 10 GiB VRAM.
@@ -1711,17 +1710,16 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         );
         let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
         if let Some(ev_dev) = evicted_device {
-            let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+            crate::server::reclaim_gpu_idle(ev_dev);
         }
         let mut warm = match cached {
             Some(WarmRunner::Sdxl(runner)) => *runner,
             _ => {
-                let engine = Engine::cuda(
-                    EngineConfig::new()
-                        .with_device(device)
-                        .with_sidecar_path(sidecar_path)
-                        .with_vmm_streaming(true)
-                        .with_optional_vram_budget_bytes(vram_cap_bytes),
+                let engine = crate::server::build_gpu_engine(
+                    device,
+                    sidecar_path,
+                    vram_cap_bytes,
+                    true,
                 )?;
                 let model_cfg = SdxlConfig::from_component(
                     primary_checkpoint
@@ -1989,7 +1987,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     seq_len: conditioning.seq_len,
                     ctx,
                     state,
-                    graph: StepGraph::new(true),
+                    graph: StepGraph::new(warm.engine.is_cuda()),
                 });
             }
             let step_cache = warm
@@ -2137,15 +2135,9 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
 
     // Constrained-VRAM fallback (< 10 GiB): drop each phase before loading the next.
     if let Some(ev_dev) = warm_cache.clear() {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        crate::server::reclaim_gpu_idle(ev_dev);
     }
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(true)
-            .with_optional_vram_budget_bytes(vram_cap_bytes),
-    )?;
+    let engine = crate::server::build_gpu_engine(device, sidecar_path, vram_cap_bytes, true)?;
     let model_cfg = SdxlConfig::from_component(
         primary_checkpoint
             .component("unet")
@@ -2177,7 +2169,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         }
         // Release dual-CLIP weights before loading UNet so VRAM stays bounded.
         drop(prompt_encoder);
-        let _ = strassen::alloc::reclaim_idle(device, true);
+        crate::server::reclaim_gpu_idle(device);
         cond
     } else if allow_synthetic_conditioning {
         build_synthetic_sdxl_conditioning(&model_cfg, params)
@@ -2199,7 +2191,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     conditioning.batch == 2,
                 )?;
                 drop(ip_enc);
-                let _ = strassen::alloc::reclaim_idle(device, true);
+                crate::server::reclaim_gpu_idle(device);
                 (Some(toks), Some(ip_cks))
             } else {
                 tracing::warn!(
@@ -2287,7 +2279,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 None
             };
             drop(vae_enc);
-            let _ = strassen::alloc::reclaim_idle(device, true);
+            crate::server::reclaim_gpu_idle(device);
             (img2img_lat, inp)
         } else {
             (None, None)
@@ -2369,7 +2361,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         (Some(cn), true) => Some((cn, ctrl_conditions.as_slice())),
         _ => None,
     };
-    let mut graph = StepGraph::new(true);
+    let mut graph = StepGraph::new(engine.is_cuda());
 
     let SdxlDenoiseBatch {
         latents: denoised_latents,
@@ -2407,7 +2399,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
     drop(state);
     drop(ctx);
     drop(unet);
-    let _ = strassen::alloc::reclaim_idle(device, true);
+    crate::server::reclaim_gpu_idle(device);
 
     // Phase 5: Tiled VAE decode (`VaeDecoder::decode_tiled`) + `check_finite_rgb` integrity gate.
     let vae_cfg = VaeConfig::from_component(
@@ -2467,7 +2459,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
     Ok((images, false, peak_vram_bytes))
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn decode_sdxl_media_rgb(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
     match src {
         MediaSource::InlineRgb { width, height, rgb } => {

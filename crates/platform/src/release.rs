@@ -354,10 +354,20 @@ pub enum StrassenFileKind {
     Library,
 }
 
+/// Exact filename of the universal Apple Silicon Metal shader library bundled in macOS
+/// Strassen runtime releases (covers M1–M5 in a single ~100 KiB `.metallib`).
+pub const STRASSEN_APPLE_METALLIB: &str = "strassen_kernels_apple.metallib";
+
 /// Whether `name` refers to a protected per-SM CUDA kernel sidecar library.
 /// Per-SM CUDA sidecars (`libstrassen_kernels_sm*.so`, `strassen_kernels_sm*.dll`) are NEVER
 /// modified by live Strassen hot-swap updates.
+///
+/// The exact universal Apple Silicon Metal shader library (`strassen_kernels_apple.metallib`)
+/// is NOT a per-SM CUDA sidecar and is allowed as a bundled Strassen runtime library.
 pub fn is_strassen_sidecar_name(name: &str) -> bool {
+    if name == STRASSEN_APPLE_METALLIB {
+        return false;
+    }
     let lower = name.to_ascii_lowercase();
     lower.starts_with("libstrassen_kernels_sm")
         || lower.starts_with("strassen_kernels_sm")
@@ -385,6 +395,9 @@ pub fn classify_strassen_file(name: &str, allow_llama_libs: bool) -> Result<Stra
             "strassen_sidecar_protected",
             format!("refusing unsafe Strassen path {name:?}"),
         ));
+    }
+    if name == STRASSEN_APPLE_METALLIB {
+        return Ok(StrassenFileKind::Library);
     }
     if is_strassen_sidecar_name(name) {
         return Err(refused(
@@ -923,6 +936,15 @@ mod tests {
         assert_eq!(classify_strassen_file("libvarena.so", false).unwrap(), StrassenFileKind::Library);
         assert_eq!(classify_strassen_file("libvarena.dylib", false).unwrap(), StrassenFileKind::Library);
         assert_eq!(classify_strassen_file("varena.dll", false).unwrap(), StrassenFileKind::Library);
+        assert_eq!(
+            classify_strassen_file("strassen_kernels_apple.metallib", false).unwrap(),
+            StrassenFileKind::Library
+        );
+        assert_eq!(
+            classify_strassen_file("strassen_kernels_apple.metallib", true).unwrap(),
+            StrassenFileKind::Library
+        );
+        assert!(!is_strassen_sidecar_name("strassen_kernels_apple.metallib"));
 
         // Llama libs allowed only for verified releases.
         assert!(classify_strassen_file("libllama.so.0", false).is_err());
@@ -953,7 +975,7 @@ mod tests {
             );
         }
 
-        // Arbitrary .dylib names are always refused even when allow_llama_libs=true.
+        // Arbitrary .dylib and .metallib names are always refused even when allow_llama_libs=true.
         for arbitrary in [
             "libevil.dylib",
             "libSystem.B.dylib",
@@ -963,17 +985,24 @@ mod tests {
             "ggml-metal.dylib",
             "libllama.dylib.bak",
             "libllama bad.dylib",
+            "evil.metallib",
+            "custom_kernels.metallib",
         ] {
             let err = classify_strassen_file(arbitrary, true).unwrap_err();
             assert_eq!(err.code, "strassen_file_refused", "expected refusal for arbitrary {arbitrary}");
         }
 
-        // Per-SM CUDA sidecars and path traversal are explicitly refused with strassen_sidecar_protected.
+        // Per-SM CUDA sidecars, non-canonical strassen_kernels*.metallib names, and path traversal
+        // are explicitly refused with strassen_sidecar_protected.
         for bad in [
             "libstrassen_kernels_sm89.so",
             "libstrassen_kernels_sm120.so",
             "libstrassen_kernels_sm89.dylib",
             "strassen_kernels_sm86.dll",
+            "strassen_kernels_other.metallib",
+            "STRASSEN_KERNELS_APPLE.METALLIB",
+            "../strassen_kernels_apple.metallib",
+            "sub/strassen_kernels_apple.metallib",
             "../cozy-runtime",
             "../libvarena.dylib",
             "../libllama.dylib",
@@ -1000,6 +1029,7 @@ mod tests {
                 ("cozy-runtime", &b"rt"[..]),
                 ("cozy-llama", &b"ll"[..]),
                 ("libvarena.dylib", &b"va"[..]),
+                ("strassen_kernels_apple.metallib", &b"MTLBtest"[..]),
                 ("libllama.0.dylib", &b"l0"[..]),
                 ("libmtmd.0.dylib", &b"m0"[..]),
                 ("libggml-metal.0.dylib", &b"gm"[..]),
@@ -1028,8 +1058,9 @@ mod tests {
         }
         let out_ok = dir.path().join("out-ok");
         let entries = extract_strassen_archive(&macos_tar, &out_ok, true).unwrap();
-        assert_eq!(entries.len(), 12);
+        assert_eq!(entries.len(), 13);
         assert!(out_ok.join("libvarena.dylib").is_file());
+        assert!(out_ok.join("strassen_kernels_apple.metallib").is_file());
         assert!(out_ok.join("libllama.0.dylib").is_file());
         assert!(out_ok.join("libggml-metal.0.dylib").is_file());
         assert!(

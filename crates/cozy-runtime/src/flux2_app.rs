@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sdxl::png::{encode_png_rgb, f32_chw_to_rgb_u8};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::vae::VaeConfig;
 use sdxl::vae::{VaeDecoder, VaeTileConfig, check_finite_rgb, flux2_unpatchify_bn_f32};
 use strassen::adapter::{LoraSet, QuantPolicy, parse_lora_key};
@@ -32,16 +32,16 @@ use crate::media_io::ImageInputSource;
 use crate::sdxl_app::upload_nchw_for_vae;
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use std::io::Write;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use std::time::Instant;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{
     ConstructionWarmCache, SharedFlux2VaeCache, SharedFlux2VaeEntry, SharedVaeKey, WarmRunner,
 };
@@ -327,7 +327,7 @@ pub(crate) fn flux2_lora_cache_key(loras: &[Flux2LoraSlot]) -> Vec<(String, Stri
 
 /// Build the deterministic runtime adapter fingerprint list for hot-swapping `Arc<LoraSet>` on a
 /// warm [`WarmFlux2Runner`] without invalidating base DiT weights.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 pub(crate) fn flux2_adapter_keys(loras: &[Flux2LoraSlot]) -> Vec<WarmAdapterKey> {
     loras
         .iter()
@@ -341,7 +341,7 @@ pub(crate) fn flux2_adapter_keys(loras: &[Flux2LoraSlot]) -> Vec<WarmAdapterKey>
 /// Owner decision (2026-12-10, #4296): `loras` and `turbo` are intentionally excluded because
 /// `Flux2GpuRunner` keeps base DiT weights immutable and hot-swaps runtime `Arc<LoraSet>` in place
 /// (`<50 ms`, zero 10–30 GB base reload).
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_flux2_warm_key(
     device: i32,
@@ -373,7 +373,7 @@ pub(crate) fn build_flux2_warm_key(
 /// Resident GPU runner for `ModelFamily::Flux2` cached across warm invokes, holding the
 /// `Flux2GpuRunner` (DiT + captured `StepGraph` + hot-swappable `LoraSet`) and, when VRAM >= 24 GiB,
 /// co-resident VAE decoder & shared reference `Flux2Vae` encoder so warm invokes skip VAE reloads too.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub(crate) struct WarmFlux2Runner {
     pub(crate) runner: flux_2::runner::gpu::Flux2GpuRunner,
     pub(crate) active_adapters: Vec<WarmAdapterKey>,
@@ -382,7 +382,7 @@ pub(crate) struct WarmFlux2Runner {
     pub(crate) shared_vae: Option<SharedFlux2VaeEntry>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmFlux2Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
         self.runner.engine().release_ephemeral_buffers();
@@ -469,7 +469,7 @@ pub fn decode_flux2_latent_with_check_finite_rgb(
 
 /// Live CUDA GPU execution for `ModelFamily::Flux2` wired to real `cozy-llama` hidden states +
 /// `AutoencoderKLFlux2` (`sdxl::vae`) + `check_finite_rgb` integrity check!
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     request_id: &str,
@@ -494,7 +494,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     use flux_2::runner::gpu::Flux2GpuRunner;
     use flux_2::runner::{AttnBackend, BenchWeightLane, Flux2BenchConfig, Flux2BenchVariant};
     use sdxl::vae::gpu::AutoencoderKlGpuDecoder;
-    use strassen::engine::{Engine, EngineConfig};
+    use strassen::engine::Engine;
 
     const FLUX2_CORESIDENT_VAE_MIN_VRAM: u64 = 24 * 1024 * 1024 * 1024;
 
@@ -547,7 +547,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         seed: img_seed,
         vram_limit_bytes: vram_cap_bytes,
         use_vmm: true,
-        use_graphs: true,
+        use_graphs: cfg!(feature = "cuda"),
         attn_backend: AttnBackend::Auto,
         weight_lane: BenchWeightLane::Auto,
         load_inputs: None,
@@ -787,7 +787,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         );
         let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
         if let Some(ev_dev) = evicted_device {
-            let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+            crate::server::reclaim_gpu_idle(ev_dev);
         }
         let mut warm = match cached {
             Some(WarmRunner::Flux2(mut runner)) => {
@@ -826,11 +826,11 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                     let (entry, cache_hit) = shared_flux2_vae.get_or_try_insert_with(
                         vae_key.clone(),
                         || -> Result<SharedFlux2VaeEntry> {
-                            let engine = Engine::cuda(
-                                EngineConfig::new()
-                                    .with_device(device)
-                                    .with_sidecar_path(sidecar_path)
-                                    .with_vmm_streaming(false),
+                            let engine = crate::server::build_gpu_engine(
+                                device,
+                                sidecar_path,
+                                None,
+                                false,
                             )?;
                             let vae = flux_2::Flux2Vae::from_checkpoint(
                                 Arc::clone(&engine),
@@ -890,14 +890,14 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 .unwrap_or(u64::MAX);
             if free_before_vae < 4 * 1024 * 1024 * 1024 {
                 warm.runner.engine().release_ephemeral_buffers();
-                let _ = strassen::alloc::reclaim_idle(device, true);
+                crate::server::reclaim_gpu_idle(device);
             }
             if warm.vae_engine.is_none() {
-                warm.vae_engine = Some(Engine::cuda(
-                    EngineConfig::new()
-                        .with_device(device)
-                        .with_sidecar_path(sidecar_path)
-                        .with_vmm_streaming(false),
+                warm.vae_engine = Some(crate::server::build_gpu_engine(
+                    device,
+                    sidecar_path,
+                    None,
+                    false,
                 )?);
             }
             if warm.vae_decoder.is_none() {
@@ -956,7 +956,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     // Constrained-VRAM fallback (< 24 GiB): drop any cached runner and serialize VAE encode ->
     // DiT denoise -> drop DiT -> VAE decode so DiT and VAE never overlap in VRAM.
     if let Some(ev_dev) = warm_cache.clear() {
-        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
+        crate::server::reclaim_gpu_idle(ev_dev);
     }
 
     let (encoded_refs, start_latent_bf16): (Option<flux_2::EncodedReferences>, Option<Vec<u8>>) =
@@ -966,12 +966,8 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             for src in &extras.references {
                 decoded_refs.push(src.decode_rgb()?);
             }
-            let vae_enc_engine = Engine::cuda(
-                EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_vmm_streaming(false),
-            )?;
+            let vae_enc_engine =
+                crate::server::build_gpu_engine(device, sidecar_path, None, false)?;
             let flux2_vae = flux_2::Flux2Vae::encoder_from_checkpoint(
                 Arc::clone(&vae_enc_engine),
                 Arc::clone(&vae_source_ck),
@@ -985,7 +981,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             )?;
             drop(flux2_vae);
             drop(vae_enc_engine);
-            let _ = strassen::alloc::reclaim_idle(device, true);
+            crate::server::reclaim_gpu_idle(device);
             (Some(encoded), start_lat)
         } else {
             (None, None)
@@ -1000,17 +996,12 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         writer,
     )?;
     drop(runner);
-    let _ = strassen::alloc::reclaim_idle(device, true);
+    crate::server::reclaim_gpu_idle(device);
     if cancelled || cancel_flag.load(Ordering::Acquire) {
         return Ok((Vec::new(), true, peak_vram_bytes));
     }
 
-    let vae_engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(false),
-    )?;
+    let vae_engine = crate::server::build_gpu_engine(device, sidecar_path, None, false)?;
     let vae_decoder = AutoencoderKlGpuDecoder::from_checkpoint(vae_engine, vae_source_ck)
         .map_err(|e| Error::Config(format!("FLUX.2 VAE init: {e}")))?;
     let (images, dec_cancelled) = decode_batch(
@@ -1028,7 +1019,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     Ok((images, false, peak_vram_bytes))
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn deterministic_gaussian_bf16(seed: u64, count: usize, sigma: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(count * 2);
     let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);

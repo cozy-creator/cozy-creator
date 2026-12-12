@@ -1045,14 +1045,29 @@ jobs:
           LLAMA_PREBUILT_HIT: ${{ steps.llama-macos-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          # 1. Verify CPU/client IPC & executor protocol and build cozy-runtime.
-          cargo test --locked -p cozy-runtime --lib
-          cargo test --locked -p cozy-llm --lib --features metal
-          cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime
-
           stage="dist/strassen-runtime-$TARGET"
           rm -rf "$stage"
           mkdir -p "$stage"
+
+          # 1. Compile universal Apple Silicon Metal shader library (M1–M5, MSL 3.1).
+          bash ./crates/strassen/scripts/build_metallib.sh "$stage/strassen_kernels_apple.metallib"
+          chmod 0644 "$stage/strassen_kernels_apple.metallib"
+          metallib_magic="$(head -c 4 "$stage/strassen_kernels_apple.metallib" || true)"
+          if [ "$metallib_magic" != "MTLB" ]; then
+            echo "::error::strassen_kernels_apple.metallib missing MTLB header magic"
+            exit 1
+          fi
+
+          # 2. Verify Metal buffer pool, Strassen Metal kernels, cozy-runtime Metal dispatch, and cozy-llm.
+          cargo test --locked -p varena --features metal --lib -- metal
+          STRASSEN_METALLIB_PATH="$PWD/$stage/strassen_kernels_apple.metallib" \
+            cargo test --locked -p strassen --features metal --lib -- metal
+          cargo test --locked -p cozy-runtime --lib --features metal
+          cargo test --locked -p cozy-llm --lib --features metal
+
+          # 3. Build cozy-runtime with Apple Silicon Metal / MPS backend.
+          cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features metal
+
           cp "target/$TARGET/release/cozy-runtime" "$stage/cozy-runtime"
           chmod 0755 "$stage/cozy-runtime"
 

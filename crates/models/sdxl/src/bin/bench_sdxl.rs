@@ -195,7 +195,7 @@ fn run(cli: Cli, proc_t0: Instant) -> sdxl::Result<()> {
     run_gpu(cfg, cli.json)
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn run_gpu(cfg: SdxlBenchConfig, json: bool) -> sdxl::Result<()> {
     let report = if cfg.decode_only {
         sdxl::runner::gpu::run_decode_only(&cfg)?
@@ -238,10 +238,10 @@ fn run_gpu(cfg: SdxlBenchConfig, json: bool) -> sdxl::Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
 fn run_gpu(_cfg: SdxlBenchConfig, _json: bool) -> sdxl::Result<()> {
     Err(SdxlError::Cuda(
-        "bench_sdxl was built without `--features cuda`; rebuild with `cargo build --release -p sdxl --features cuda`"
+        "bench_sdxl was built without `--features cuda` or `--features metal`; rebuild with `cargo build --release -p sdxl --features cuda` (or `--features metal` on Apple Silicon)"
             .into(),
     ))
 }
