@@ -348,7 +348,9 @@ pub fn parse_sha256sums(sums: &str, asset: &str) -> Option<String> {
 pub enum StrassenFileKind {
     /// Native executor binary (`cozy-runtime[.exe]`, `cozy-llama[.exe]`, `cozy-llm[.exe]`).
     Executable,
-    /// Native shared library (`libvarena.so`/`libvarena.dylib`/`varena.dll`, or verified release `libllama*`/`libmtmd*`/`libggml*`).
+    /// Native shared library (`libvarena.so`/`libvarena.dylib`/`varena.dll`, or verified release
+    /// `libllama*`/`libmtmd*`/`libggml*` and Windows CUDA redistrib runtime DLLs `cublasLt64_*.dll`/
+    /// `cublas64_*.dll`/`cudart64_*.dll`).
     Library,
 }
 
@@ -395,7 +397,9 @@ pub fn classify_strassen_file(name: &str, allow_llama_libs: bool) -> Result<Stra
             Ok(StrassenFileKind::Executable)
         }
         "libvarena.so" | "libvarena.dylib" | "varena.dll" => Ok(StrassenFileKind::Library),
-        _ if allow_llama_libs && is_llama_shared_lib(name) => Ok(StrassenFileKind::Library),
+        _ if allow_llama_libs && (is_llama_shared_lib(name) || is_windows_cuda_runtime_dll(name)) => {
+            Ok(StrassenFileKind::Library)
+        }
         _ => Err(refused(
             "strassen_file_refused",
             format!("`{name}` is not an allowed Strassen runtime binary or library"),
@@ -417,6 +421,20 @@ fn is_llama_shared_lib(name: &str) -> bool {
     let win_dll = (name.starts_with("llama") || name.starts_with("mtmd") || name.starts_with("ggml"))
         && name.ends_with(".dll");
     unix_so || macos_dylib || win_dll
+}
+
+/// Verified-release Windows NVIDIA CUDA redistrib runtime DLLs bundled alongside `cozy-runtime.exe`
+/// and `cozy-llama.exe` so consumer hosts with only the display driver (`nvcuda.dll`) run without
+/// installing the CUDA Toolkit.
+fn is_windows_cuda_runtime_dll(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".dll") else {
+        return false;
+    };
+    let rest = stem
+        .strip_prefix("cublasLt64_")
+        .or_else(|| stem.strip_prefix("cublas64_"))
+        .or_else(|| stem.strip_prefix("cudart64_"));
+    rest.is_some_and(|ver| !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// One validated entry extracted from a Strassen runtime archive.
@@ -1067,6 +1085,107 @@ mod tests {
                 .unwrap_err()
                 .code,
             "strassen_sidecar_protected"
+        );
+    }
+
+    #[test]
+    fn strassen_windows_cuda_runtime_dll_allowlist_and_zip_extraction() {
+        // Verified-release Windows llama/ggml/mtmd and CUDA redistrib runtime DLLs are allowed only
+        // when `allow_llama_libs=true` and refused for unverified bundles (`allow_llama_libs=false`).
+        for dll in [
+            "llama.dll",
+            "mtmd.dll",
+            "ggml.dll",
+            "ggml-base.dll",
+            "ggml-cpu.dll",
+            "ggml-cuda.dll",
+            "cublasLt64_13.dll",
+            "cublas64_13.dll",
+            "cudart64_13.dll",
+            "cublasLt64_12.dll",
+            "cublas64_12.dll",
+            "cudart64_120.dll",
+        ] {
+            let err = classify_strassen_file(dll, false).unwrap_err();
+            assert_eq!(err.code, "strassen_file_refused", "expected refusal for {dll} when allow_llama_libs=false");
+            assert_eq!(
+                classify_strassen_file(dll, true).unwrap(),
+                StrassenFileKind::Library,
+                "expected {dll} to be allowed for verified releases"
+            );
+        }
+
+        // Arbitrary, malformed, or system driver DLLs are always refused even when allow_llama_libs=true.
+        for bad in [
+            "cublasLt64_.dll",
+            "cublas64_.dll",
+            "cudart64_.dll",
+            "cublasLt64_13_extra.dll",
+            "cublas64_abc.dll",
+            "cudart64_13.dll.bak",
+            "cublasLt64_13.so",
+            "nvcuda.dll",
+            "nvblas64_13.dll",
+            "evil.dll",
+        ] {
+            let err = classify_strassen_file(bad, true).unwrap_err();
+            assert_eq!(err.code, "strassen_file_refused", "expected refusal for {bad}");
+        }
+
+        // Sidecars and path traversal keep strict `strassen_sidecar_protected` refusal.
+        for protected in [
+            "strassen_kernels_sm86.dll",
+            "strassen_kernels_sm89.dll",
+            "strassen_kernels_sm120.dll",
+            "../cublasLt64_13.dll",
+            "sub/cudart64_13.dll",
+            "a\\cublas64_13.dll",
+        ] {
+            let err = classify_strassen_file(protected, true).unwrap_err();
+            assert_eq!(err.code, "strassen_sidecar_protected", "expected protected refusal for {protected}");
+        }
+
+        // Realistic verified Windows CUDA bundle zip extracts cleanly under allow_llama_libs=true
+        // and is refused under allow_llama_libs=false.
+        let dir = TempDir::new("win-cuda-zip");
+        let win_zip = dir.path().join("strassen-runtime-x86_64-pc-windows-msvc.zip");
+        let members = [
+            "strassen-runtime-x86_64-pc-windows-msvc/cozy-runtime.exe",
+            "strassen-runtime-x86_64-pc-windows-msvc/cozy-llama.exe",
+            "strassen-runtime-x86_64-pc-windows-msvc/varena.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/llama.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/mtmd.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/ggml.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/ggml-base.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/ggml-cpu.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/ggml-cuda.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/cublasLt64_13.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/cublas64_13.dll",
+            "strassen-runtime-x86_64-pc-windows-msvc/cudart64_13.dll",
+        ];
+        {
+            let f = fs::File::create(&win_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            for member in members {
+                zw.start_file(member, zip::write::SimpleFileOptions::default()).unwrap();
+                io::Write::write_all(&mut zw, b"MZ").unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let out_ok = dir.path().join("out-ok");
+        let entries = extract_strassen_archive(&win_zip, &out_ok, true).unwrap();
+        assert_eq!(entries.len(), members.len());
+        assert!(out_ok.join("cozy-llama.exe").is_file());
+        assert!(out_ok.join("ggml-cuda.dll").is_file());
+        assert!(out_ok.join("cublasLt64_13.dll").is_file());
+        assert!(out_ok.join("cublas64_13.dll").is_file());
+        assert!(out_ok.join("cudart64_13.dll").is_file());
+
+        assert_eq!(
+            extract_strassen_archive(&win_zip, &dir.path().join("out-unverified"), false)
+                .unwrap_err()
+                .code,
+            "strassen_file_refused"
         );
     }
 

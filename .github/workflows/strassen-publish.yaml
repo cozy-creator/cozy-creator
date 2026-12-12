@@ -32,7 +32,7 @@ on:
         default: ''
         type: string
       build_llama:
-        description: "Linux x86_64 and macOS aarch64: build patched llama.cpp (libllama/libmtmd/libggml) and link cozy-llama with --features cuda,llama or metal,llama"
+        description: "Linux x86_64, Windows x86_64, and macOS aarch64: build patched llama.cpp (llama/mtmd/ggml) and link cozy-llama with --features cuda,llama or metal,llama"
         required: false
         default: true
         type: boolean
@@ -526,7 +526,7 @@ jobs:
     if: ${{ always() && !cancelled() && needs.plan.result == 'success' && (needs.build-llama-linux.result == 'success' || needs.build-llama-linux.result == 'skipped') }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container && matrix.container.image || null }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.timeout || 90 }}
     permissions:
       attestations: write
       contents: read
@@ -554,6 +554,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             cuda: true
             archive: zip
+            timeout: 180
           - name: macos-aarch64
             runner: macos-15
             target: aarch64-apple-darwin
@@ -715,46 +716,309 @@ jobs:
           (cd dist && sha256sum "strassen-runtime-$TARGET.tar.gz" > "strassen-runtime-$TARGET.tar.gz.sha256")
           rm -rf "$stage"
 
+      - name: Restore/save prebuilt patched llama.cpp CUDA libraries (Windows)
+        id: llama-win-cache
+        if: ${{ runner.os == 'Windows' && (github.event_name == 'push' || inputs.build_llama) }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            build-llama-win/install/bin
+            build-llama-win/install/lib
+            build-llama-win/install/include
+          key: llama-b12466-win-cu132-msvc1444-sm86-89-120-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.ps1') }}
+
+      - name: Install CUDA 13.2 redistrib packages (Windows, SHA-256 verified)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BUILD_LLAMA: ${{ github.event_name == 'push' || inputs.build_llama }}
+          LLAMA_PREBUILT_HIT: ${{ steps.llama-win-cache.outputs.cache-hit }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $CudaRoot = Join-Path $env:RUNNER_TEMP "cuda-13.2"
+          New-Item -ItemType Directory -Force -Path $CudaRoot | Out-Null
+          $Base = "https://developer.download.nvidia.com/compute/cuda/redist"
+
+          # Always fetch cuda_cudart + libcublas so cublasLt64_13.dll, cublas64_13.dll, and
+          # cudart64_13.dll are bundled into strassen-runtime-x86_64-pc-windows-msvc.zip for
+          # consumer Windows hosts that only have the NVIDIA display driver (nvcuda.dll).
+          $Archives = @(
+            @{ Path = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip"; Sha256 = "906b430b53e6396f7cbaa6874fbe7f9307a184e830b119a4ad3f58dc6e0165c6" },
+            @{ Path = "libcublas/windows-x86_64/libcublas-windows-x86_64-13.3.0.5-archive.zip"; Sha256 = "438a88f07af3721eda15ed1f4d2b957ea810e29061b2a6292837f35520dbd212" }
+          )
+
+          # Fetch full CUDA compiler redistrib packages only on a cold llama.cpp build.
+          if ($env:BUILD_LLAMA -eq "true" -and $env:LLAMA_PREBUILT_HIT -ne "true") {
+            $Archives += @(
+              @{ Path = "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.2.51-archive.zip"; Sha256 = "a6bacac79adb923e310eb39f2b86d4d9e756c896d035dfead50c69403eca4661" },
+              @{ Path = "cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.2.51-archive.zip"; Sha256 = "02892bd6bc7ec832c5fc6fc794491803166ee8455bd87d52976c4b195b76c8e7" },
+              @{ Path = "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.2.27-archive.zip"; Sha256 = "fb61bbca384ea9e5722f3b77cfdd635c916f33593d187562510ce14831aa629a" },
+              @{ Path = "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.2.51-archive.zip"; Sha256 = "ef2a24cf40f9394e2f13df5a8a7315c65325103006a53692cd12b8c48431e372" },
+              @{ Path = "libnvfatbin/windows-x86_64/libnvfatbin-windows-x86_64-13.2.51-archive.zip"; Sha256 = "f566db14bf16c4a0400e2f93378e2adb11cfac63da2cefc34274093326f30b5a" }
+            )
+          }
+
+          foreach ($Item in $Archives) {
+            $ZipPath = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($Item.Path))
+            $StageDir = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileNameWithoutExtension($Item.Path))
+            curl.exe -fsSL --retry 5 --retry-all-errors -o $ZipPath "$Base/$($Item.Path)"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $($Item.Path)" }
+            $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($Actual -ne $Item.Sha256) { throw "SHA-256 mismatch for $($Item.Path): got $Actual expected $($Item.Sha256)" }
+            if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $StageDir)
+            $Inner = Get-ChildItem -Path $StageDir -Directory | Select-Object -First 1
+            if (-not $Inner) { throw "Unexpected archive layout in $($Item.Path)" }
+            Copy-Item -Path (Join-Path $Inner.FullName "*") -Destination $CudaRoot -Recurse -Force
+            Remove-Item -Recurse -Force $StageDir, $ZipPath -ErrorAction SilentlyContinue
+          }
+
+          $CudaBin = Join-Path $CudaRoot "bin"
+          $CudaBinX64 = Join-Path $CudaRoot "bin\x64"
+          $NvvmBin = Join-Path $CudaRoot "nvvm\bin"
+          foreach ($Dll in @("cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $CudaBinX64 $Dll) -PathType Leaf)) {
+              throw "Expected CUDA runtime DLL '$Dll' not found at $CudaBinX64 after redistrib extraction"
+            }
+          }
+          if ($env:BUILD_LLAMA -eq "true" -and $env:LLAMA_PREBUILT_HIT -ne "true") {
+            if (-not (Test-Path -LiteralPath (Join-Path $CudaBin "nvcc.exe") -PathType Leaf)) {
+              throw "nvcc.exe not found at $CudaBin after redistrib extraction"
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path $CudaRoot "include\crt\host_config.h") -PathType Leaf)) {
+              throw "include\crt\host_config.h not found under $CudaRoot"
+            }
+          }
+
+          "CUDA_PATH=$CudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $CudaBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $CudaBinX64 | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $NvvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Build native Rust binaries (Windows x86_64 CUDA)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
+          BUILD_LLAMA: ${{ github.event_name == 'push' || inputs.build_llama }}
+          LLAMA_PREBUILT_HIT: ${{ steps.llama-win-cache.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          # Load Visual Studio x64 MSVC 14.44 toolchain environment (matching build-sidecars-windows;
+          # avoids cudafe++ 0xC0000005 crash on MSVC 14.5x and ensures cl.exe/lib.exe/dumpbin.exe
+          # and ninja.exe are available for patched llama.cpp + llama_shim.cpp).
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $VsPath) { throw "Visual Studio x64 C++ tools not found" }
+          $VsDevCmd = Join-Path $VsPath "Common7\Tools\VsDevCmd.bat"
+          $EnvDump = cmd /c "`"$VsDevCmd`" -arch=amd64 -host_arch=amd64 -vcvars_ver=14.44 >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "VsDevCmd.bat failed with exit code $LASTEXITCODE" }
+          foreach ($Line in $EnvDump) {
+            if ($Line -match '^([^=]+)=(.*)$') {
+              [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process")
+            }
+          }
+
           # 1. Build cozy-runtime.exe with native Rust Strassen CUDA support.
           cargo build --release --locked --target $env:TARGET -p cozy-runtime --bin cozy-runtime --features cuda
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # 2. Build self-contained varena.dll (+ varena.dll.lib) via cdylib (statically linking std)
-          #    for cozy-llm linkage without a missing std-*.dll runtime dependency.
+          #    for cozy-llama linkage without a missing std-*.dll runtime dependency.
           cargo rustc --release --locked --target $env:TARGET -p varena --lib --features cuda --crate-type cdylib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # 3. Build cozy-llm.exe linked against varena.
-          #    On MSVC, `varena` (`--crate-type cdylib`) emits `varena.dll` + `varena.dll.lib`, whereas
-          #    `varena-client` links `#[link(name = "varena")]` (`varena.lib`). Copy the import lib
-          #    so MSVC's linker resolves `varena.lib` directly.
           $VarenaDir = Join-Path $PWD "target\$($env:TARGET)\release"
           $VarenaDllLib = Join-Path $VarenaDir "varena.dll.lib"
-          if (-not (Test-Path -LiteralPath $VarenaDllLib)) {
+          if (-not (Test-Path -LiteralPath $VarenaDllLib -PathType Leaf)) {
             throw "Expected varena import library at $VarenaDllLib"
           }
           Copy-Item -LiteralPath $VarenaDllLib -Destination (Join-Path $VarenaDir "varena.lib") -Force
-          $env:VARENA_LIB_DIR = $VarenaDir
-          cargo build --release --locked --target $env:TARGET -p cozy-llm --bin cozy-llm --features cuda
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # 4. Stage archive: strassen-runtime-x86_64-pc-windows-msvc.zip
+          # 3. Stage cozy-runtime.exe, varena.dll, and verified CUDA 13.2 redistrib runtime DLLs.
           $StageDir = Join-Path $PWD "dist\strassen-runtime-$($env:TARGET)"
+          if (Test-Path -LiteralPath $StageDir) { Remove-Item -Recurse -Force $StageDir }
           New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
           Copy-Item "target\$($env:TARGET)\release\cozy-runtime.exe" $StageDir
-          Copy-Item "target\$($env:TARGET)\release\cozy-llm.exe" $StageDir
           Copy-Item "target\$($env:TARGET)\release\varena.dll" $StageDir
 
-          $ZipName = "strassen-runtime-$($env:TARGET).zip"
+          $CudaRoot = $env:CUDA_PATH
+          $CudaBinX64 = Join-Path $CudaRoot "bin\x64"
+          $BundledCudaDlls = @("cublasLt64_13.dll", "cublas64_13.dll", "cudart64_13.dll")
+          foreach ($Dll in $BundledCudaDlls) {
+            $SrcDll = Join-Path $CudaBinX64 $Dll
+            if (-not (Test-Path -LiteralPath $SrcDll -PathType Leaf)) {
+              throw "Missing CUDA runtime DLL $SrcDll"
+            }
+            Copy-Item -LiteralPath $SrcDll -Destination (Join-Path $StageDir $Dll) -Force
+          }
+
+          $LlamaRoot = Join-Path $PWD "build-llama-win"
+          $LlamaInstallDir = Join-Path $LlamaRoot "install"
+          $StagedExecutables = @("cozy-runtime.exe")
+
+          if ($env:BUILD_LLAMA -eq "true") {
+            # 4a. Build (or verify cached) patched llama.cpp Windows CUDA DLLs + import libs.
+            $SkipIfBuilt = ($env:LLAMA_PREBUILT_HIT -eq "true")
+            & .\crates\llm\scripts\build_llama_cuda.ps1 `
+              -BuildRoot $LlamaRoot `
+              -InstallDir $LlamaInstallDir `
+              -CudaArch "86-real;89-real;120-real" `
+              -BuildTools:$false `
+              -SkipIfBuilt:$SkipIfBuilt `
+              -Jobs 4
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            # 4b. Build cozy-llama.exe against patched llama/mtmd/ggml + varena.
+            $env:LLAMA_SRC_DIR = $LlamaInstallDir
+            $env:LLAMA_LIB_DIR = Join-Path $LlamaInstallDir "lib"
+            $env:VARENA_LIB_DIR = $VarenaDir
+            cargo build --release --locked --target $env:TARGET -p cozy-llm --bin cozy-llama --features cuda,llama
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Copy-Item "target\$($env:TARGET)\release\cozy-llama.exe" $StageDir
+            $StagedExecutables += "cozy-llama.exe"
+
+            $LlamaDlls = @("llama.dll", "mtmd.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-cuda.dll")
+            $LlamaBinDir = Join-Path $LlamaInstallDir "bin"
+            foreach ($Dll in $LlamaDlls) {
+              $SrcDll = Join-Path $LlamaBinDir $Dll
+              if (-not (Test-Path -LiteralPath $SrcDll -PathType Leaf)) {
+                throw "Expected llama.cpp DLL missing at $SrcDll"
+              }
+              Copy-Item -LiteralPath $SrcDll -Destination (Join-Path $StageDir $Dll) -Force
+            }
+
+            # 4c. Verify PE dynamic dependencies via dumpbin /DEPENDENTS.
+            $InspectFiles = @("cozy-runtime.exe", "cozy-llama.exe", "varena.dll") + $LlamaDlls
+            $DepsByFile = @{}
+            foreach ($Name in $InspectFiles) {
+              $FullPath = Join-Path $StageDir $Name
+              $DumpOut = (& dumpbin /DEPENDENTS $FullPath | Out-String)
+              if ($LASTEXITCODE -ne 0) { throw "dumpbin /DEPENDENTS failed for $FullPath" }
+              Write-Host "=== dumpbin /DEPENDENTS $Name ==="
+              Write-Host $DumpOut
+              $Deps = @(
+                [regex]::Matches($DumpOut, '(?im)^\s+([A-Za-z0-9._+-]+\.dll)\s*$') |
+                ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() }
+              )
+              $DepsByFile[$Name] = $Deps
+              foreach ($Dep in $Deps) {
+                if ($Dep -match 'python|torch') {
+                  throw "$Name unexpectedly links Python or PyTorch ($Dep)"
+                }
+                if ($Dep -eq 'nvcuda.dll') {
+                  throw "$Name statically imports nvcuda.dll (breaks GPU-less --version probes)"
+                }
+                if ($Dep -match '^(llama|mtmd|ggml|varena|cublas|cudart).*\.dll$') {
+                  if (-not (Test-Path -LiteralPath (Join-Path $StageDir $Dep) -PathType Leaf)) {
+                    throw "$Name requires bundled DLL '$Dep' missing from $StageDir"
+                  }
+                }
+              }
+            }
+            foreach ($Req in @("llama.dll", "mtmd.dll", "ggml-base.dll", "ggml-cuda.dll", "varena.dll")) {
+              if ($DepsByFile["cozy-llama.exe"] -notcontains $Req) {
+                throw "cozy-llama.exe is missing expected dynamic dependency '$Req'"
+              }
+            }
+            foreach ($Req in @("ggml.dll", "ggml-base.dll")) {
+              if ($DepsByFile["llama.dll"] -notcontains $Req) {
+                throw "llama.dll is missing expected dynamic dependency '$Req'"
+              }
+            }
+            foreach ($Req in @("cudart64_13.dll", "cublas64_13.dll", "cublaslt64_13.dll")) {
+              if ($DepsByFile["ggml-cuda.dll"] -notcontains $Req) {
+                throw "ggml-cuda.dll is missing expected dynamic dependency '$Req'"
+              }
+            }
+          } else {
+            # Fallback when build_llama=false: build cozy-llm.exe linked against varena.
+            $env:VARENA_LIB_DIR = $VarenaDir
+            cargo build --release --locked --target $env:TARGET -p cozy-llm --bin cozy-llm --features cuda
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item "target\$($env:TARGET)\release\cozy-llm.exe" $StageDir
+            $StagedExecutables += "cozy-llm.exe"
+          }
+
+          # 5. Smoke-check staged executables in isolation (CUDA_PATH cleared and CUDA/build dirs
+          #    removed from PATH) to prove self-contained DLL resolution from $StageDir alone.
+          $SavedCudaPath = $env:CUDA_PATH
+          $SavedPath = $env:PATH
+          try {
+            Remove-Item Env:CUDA_PATH -ErrorAction SilentlyContinue
+            $ExcludedPrefixes = @($CudaRoot, $LlamaInstallDir, $VarenaDir) | Where-Object { $_ }
+            $FilteredPath = ($SavedPath -split ';') | Where-Object {
+              $Entry = $_.Trim()
+              if ([string]::IsNullOrWhiteSpace($Entry)) { return $false }
+              foreach ($Prefix in $ExcludedPrefixes) {
+                if ($Entry.StartsWith($Prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                  return $false
+                }
+              }
+              return $true
+            }
+            $env:PATH = ($FilteredPath -join ';')
+            foreach ($ExeName in $StagedExecutables) {
+              $ExePath = Join-Path $StageDir $ExeName
+              $VerOut = (& $ExePath --version | Out-String).Trim()
+              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($VerOut)) {
+                throw "Isolated smoke-check failed for $ExePath --version (exit=$LASTEXITCODE, out='$VerOut')"
+              }
+              Write-Host "[smoke-ok] $ExeName --version => $VerOut"
+            }
+          }
+          finally {
+            $env:CUDA_PATH = $SavedCudaPath
+            $env:PATH = $SavedPath
+          }
+
+          # 6. Package archive: strassen-runtime-x86_64-pc-windows-msvc.zip
+          #    Write forward-slash ZIP entry names explicitly (ZIP APPNOTE 4.4.17.1) so
+          #    platform::release::extract_strassen_zip never sees Windows backslash separators.
+          $TopDir = "strassen-runtime-$($env:TARGET)"
+          $ZipName = "$TopDir.zip"
           $ZipPath = Join-Path $PWD "dist\$ZipName"
-          Compress-Archive -Path $StageDir -DestinationPath $ZipPath -Force
+          if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+          $ZipArchive = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            $StagedFiles = Get-ChildItem -LiteralPath $StageDir -File | Sort-Object Name
+            foreach ($File in $StagedFiles) {
+              $EntryName = "$TopDir/$($File.Name)"
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $ZipArchive,
+                $File.FullName,
+                $EntryName,
+                [System.IO.Compression.CompressionLevel]::Optimal
+              ) | Out-Null
+            }
+          }
+          finally {
+            $ZipArchive.Dispose()
+          }
+
+          # Verify zip archive uses clean forward-slash paths compatible with release.rs::extract_strassen_zip.
+          $Archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+          try {
+            if ($Archive.Entries.Count -eq 0) {
+              throw "Zip archive $ZipPath is empty"
+            }
+            foreach ($Entry in $Archive.Entries) {
+              if ($Entry.FullName.Contains('\') -or $Entry.FullName.Contains('..')) {
+                throw "Unsafe zip entry path '$($Entry.FullName)' in $ZipPath"
+              }
+            }
+          }
+          finally {
+            $Archive.Dispose()
+          }
+
           $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText("$ZipPath.sha256", "$Hash  $ZipName`n", [System.Text.UTF8Encoding]::new($false))
           Remove-Item -Recurse -Force $StageDir
