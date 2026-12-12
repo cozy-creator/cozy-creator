@@ -464,6 +464,20 @@ impl Drop for LoadedConstruction {
     }
 }
 
+/// Resolve the user-facing MiniMax-H3 variant name for the active `Invoke` trunk so `Ref2va`
+/// errors and spool outputs report `"minimax-h3-ref2va"` instead of the construction's default
+/// `"minimax-h3-fl2va"` label.
+fn minimax_h3_active_variant_name(
+    fallback: &str,
+    trunk: minimax_h3::MinimaxH3Variant,
+) -> String {
+    match trunk {
+        minimax_h3::MinimaxH3Variant::Fl2va => "minimax-h3-fl2va".to_owned(),
+        minimax_h3::MinimaxH3Variant::Ref2va => "minimax-h3-ref2va".to_owned(),
+        minimax_h3::MinimaxH3Variant::Custom => fallback.to_owned(),
+    }
+}
+
 /// Normalized image-generation parameters validated during `PrepareRequest`.
 #[derive(Debug, Clone)]
 pub(crate) struct GenerationParams {
@@ -5221,13 +5235,15 @@ impl ExecutorSession {
             };
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
+            let active_variant_name =
+                minimax_h3_active_variant_name(&variant_name, minimax_h3::MinimaxH3Variant::Ref2va);
             let orbit_out = match orbit_res {
                 Ok(out) => out,
                 Err(err) => {
                     return invoke_error_to_frame(
                         err,
                         invoke.request_id,
-                        &variant_name,
+                        &active_variant_name,
                         block_count,
                         verified_peak_vram,
                         t0,
@@ -5238,7 +5254,7 @@ impl ExecutorSession {
                 return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
             }
             return Ok(finalize_spool_result(
-                write_orbit_spool_outputs(&invoke, &variant_name, &orbit_out),
+                write_orbit_spool_outputs(&invoke, &active_variant_name, &orbit_out),
                 &invoke,
                 orbit_out.peak_vram_bytes.max(verified_peak_vram),
                 !cpu_smoke_mode && !devices.is_empty(),
@@ -5404,13 +5420,15 @@ impl ExecutorSession {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
 
+            let active_variant_name =
+                minimax_h3_active_variant_name(&variant_name, h3_req.target_trunk());
             let h3_out = match h3_res {
                 Ok(out) => out,
                 Err(err) => {
                     return invoke_error_to_frame(
                         err,
                         invoke.request_id,
-                        &variant_name,
+                        &active_variant_name,
                         block_count,
                         verified_peak_vram,
                         t0,
@@ -5423,7 +5441,7 @@ impl ExecutorSession {
             }
 
             return Ok(finalize_spool_result(
-                write_minimax_h3_spool_outputs(&invoke, &variant_name, &h3_out),
+                write_minimax_h3_spool_outputs(&invoke, &active_variant_name, &h3_out),
                 &invoke,
                 h3_out.peak_vram_bytes.max(verified_peak_vram),
                 !cpu_smoke_mode && !devices.is_empty(),
@@ -6985,9 +7003,74 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
-        loaded.variant_name(),
+        minimax_h3_active_variant_name(&loaded.variant_name(), _req.target_trunk()),
         loaded.block_count(),
     )))
+}
+
+/// Select the active MiniMax-H3 checkpoints for `trunk`: when `Ref2va` is active (including
+/// `Orbit`), prefer explicit `ref2va_segment_base_model` / `ref2va_segment_turbo_lora` bindings
+/// if present and bound, falling back cleanly to `loaded.primary_checkpoint` / `pdd8_checkpoint`.
+/// When `ref2va_segment_base_model` resolves to a distinct checkpoint carrying its own `vae` /
+/// `audio_vae`, align implicitly inherited VAE checkpoints to that active checkpoint as well.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn select_minimax_h3_checkpoints(
+    loaded: &LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    trunk: minimax_h3::MinimaxH3Variant,
+) -> crate::minimax_h3_app::MinimaxH3Checkpoints {
+    let find_slot = |leaf: &str| -> Option<Arc<Checkpoint>> {
+        loaded
+            .slots
+            .iter()
+            .find(|(k, _)| slot_leaf_name(k) == leaf && !is_slot_unbound(invoke, k))
+            .map(|(_, s)| Arc::clone(&s.checkpoint))
+    };
+    let (primary, pdd8) = if trunk == minimax_h3::MinimaxH3Variant::Ref2va {
+        let ref_base = find_slot("ref2va_segment_base_model")
+            .unwrap_or_else(|| Arc::clone(&loaded.primary_checkpoint));
+        let ref_pdd8 =
+            find_slot("ref2va_segment_turbo_lora").or_else(|| loaded.pdd8_checkpoint.clone());
+        (ref_base, ref_pdd8)
+    } else {
+        (
+            Arc::clone(&loaded.primary_checkpoint),
+            loaded.pdd8_checkpoint.clone(),
+        )
+    };
+    let distinct_ref_base = trunk == minimax_h3::MinimaxH3Variant::Ref2va
+        && primary.id().sha256 != loaded.primary_checkpoint.id().sha256;
+    let video_vae = if distinct_ref_base
+        && primary.header().component("vae").is_some()
+        && loaded
+            .vae_checkpoint
+            .as_ref()
+            .is_some_and(|v| v.id().sha256 == loaded.primary_checkpoint.id().sha256)
+    {
+        Some(Arc::clone(&primary))
+    } else {
+        loaded.vae_checkpoint.clone()
+    };
+    let audio_vae = if distinct_ref_base
+        && primary.header().component("audio_vae").is_some()
+        && loaded
+            .audio_vae_checkpoint
+            .as_ref()
+            .is_some_and(|a| a.id().sha256 == loaded.primary_checkpoint.id().sha256)
+    {
+        Some(Arc::clone(&primary))
+    } else {
+        loaded.audio_vae_checkpoint.clone()
+    };
+    crate::minimax_h3_app::MinimaxH3Checkpoints {
+        primary: Some(primary),
+        video_vae,
+        audio_vae,
+        pdd8_overlay_bytes: None,
+        pdd8_checkpoint: pdd8,
+        regenerate_lora: loaded.regenerate_lora_checkpoint.clone(),
+        latent_upscaler: loaded.latent_upsampler_checkpoint.clone(),
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -7015,15 +7098,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         target_arch_explicit,
         sidecar_override,
     )?;
-    let checkpoints = crate::minimax_h3_app::MinimaxH3Checkpoints {
-        primary: Some(Arc::clone(&loaded.primary_checkpoint)),
-        video_vae: loaded.vae_checkpoint.clone(),
-        audio_vae: loaded.audio_vae_checkpoint.clone(),
-        pdd8_overlay_bytes: None,
-        pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
-        regenerate_lora: loaded.regenerate_lora_checkpoint.clone(),
-        latent_upscaler: loaded.latent_upsampler_checkpoint.clone(),
-    };
+    let checkpoints = select_minimax_h3_checkpoints(loaded, invoke, req.target_trunk());
     crate::minimax_h3_app::run_minimax_h3_gpu_pipeline_cached(
         &invoke.request_id,
         req,
@@ -7149,7 +7224,7 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute orbit over {}",
-        loaded.variant_name(),
+        minimax_h3_active_variant_name(&loaded.variant_name(), minimax_h3::MinimaxH3Variant::Ref2va),
     )))
 }
 
@@ -7178,15 +7253,8 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
         target_arch_explicit,
         sidecar_override,
     )?;
-    let checkpoints = crate::minimax_h3_app::MinimaxH3Checkpoints {
-        primary: Some(Arc::clone(&loaded.primary_checkpoint)),
-        video_vae: loaded.vae_checkpoint.clone(),
-        audio_vae: loaded.audio_vae_checkpoint.clone(),
-        pdd8_overlay_bytes: None,
-        pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
-        regenerate_lora: loaded.regenerate_lora_checkpoint.clone(),
-        latent_upscaler: loaded.latent_upsampler_checkpoint.clone(),
-    };
+    let checkpoints =
+        select_minimax_h3_checkpoints(loaded, invoke, minimax_h3::MinimaxH3Variant::Ref2va);
     crate::orbit_app::run_orbit_real_gpu_pipeline(
         &invoke.request_id,
         req,
@@ -15592,6 +15660,42 @@ mod tests {
     }
 
     #[test]
+    fn minimax_h3_active_variant_name_reports_ref2va_trunk_on_invoke_errors() {
+        use minimax_h3::MinimaxH3Variant;
+
+        assert_eq!(
+            minimax_h3_active_variant_name("minimax-h3-fl2va", MinimaxH3Variant::Ref2va),
+            "minimax-h3-ref2va"
+        );
+        assert_eq!(
+            minimax_h3_active_variant_name("minimax-h3-ref2va", MinimaxH3Variant::Fl2va),
+            "minimax-h3-fl2va"
+        );
+        assert_eq!(
+            minimax_h3_active_variant_name("minimax-h3-custom-30l-h40", MinimaxH3Variant::Custom),
+            "minimax-h3-custom-30l-h40"
+        );
+
+        let active = minimax_h3_active_variant_name("minimax-h3-fl2va", MinimaxH3Variant::Ref2va);
+        let frame = invoke_error_to_frame(
+            InvokeError::ExecutionFailed("missing transformer_ref chunk".into()),
+            "req-ref2va".into(),
+            &active,
+            30,
+            0,
+            Instant::now(),
+        )
+        .unwrap();
+        let outcome = frame.outcome.expect("outcome frame");
+        assert!(
+            outcome.message.contains("minimax-h3-ref2va")
+                && !outcome.message.contains("minimax-h3-fl2va"),
+            "Ref2va invoke error must report active trunk, got: {}",
+            outcome.message
+        );
+    }
+
+    #[test]
     fn vram_pressure_eviction_respects_streaming_verified_peak_caps_to_total_vram_and_spares_host_ram_siblings() {
         let gib = 1024u64 * 1024 * 1024;
         // 30 GiB streaming model whose `verify_schedule` peak on a 24 GiB GPU is 18 GiB:
@@ -15771,5 +15875,144 @@ mod tests {
                 .retained
                 .contains_key("incoming")
         );
+    }
+
+    #[test]
+    fn select_minimax_h3_checkpoints_prefers_ref2va_override_slots_on_ref2va_trunk() {
+        use minimax_h3::MinimaxH3Variant;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
+            Tensor as TfsTensor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let make_ckpt = |tag: &[u8], comp_names: &[&str]| -> Arc<Checkpoint> {
+            let obj = store.put_bytes(tag).unwrap();
+            let comps = comp_names
+                .iter()
+                .map(|name| Component {
+                    name: (*name).to_owned(),
+                    class: ClassRef::new("test", "1", "Comp"),
+                    config: Config::default(),
+                    tensors: vec![TfsTensor {
+                        key: "w".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![1],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: 2,
+                        }),
+                    }],
+                    assets: BTreeMap::new(),
+                    ..Default::default()
+                })
+                .collect();
+            let header = Header::new(vec![obj], None, comps, Metadata::new()).unwrap();
+            let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
+        };
+
+        let fl_base = make_ckpt(b"fl2va-base-ckpt!!", &["transformer", "vae", "audio_vae"]);
+        let ref_base = make_ckpt(b"ref2va-base-ckpt!", &["transformer_ref", "vae", "audio_vae"]);
+        let fl_turbo = make_ckpt(b"fl2va-turbo-lora!", &["fl2va_turbo"]);
+        let ref_turbo = make_ckpt(b"ref2va-turbo-lora", &["ref2va_turbo"]);
+
+        let mut slots = BTreeMap::new();
+        for (name, ck) in [
+            ("generate.models.base_model", &fl_base),
+            ("generate.models.turbo_lora", &fl_turbo),
+            ("generate.models.ref2va_segment_base_model", &ref_base),
+            ("generate.models.ref2va_segment_turbo_lora", &ref_turbo),
+        ] {
+            slots.insert(
+                name.to_owned(),
+                LoadedSlot {
+                    slot_name: name.to_owned(),
+                    checkpoint: Arc::clone(ck),
+                    store_path: None,
+                },
+            );
+        }
+
+        let loaded = LoadedConstruction {
+            application: "h3:app".into(),
+            package_interface: None,
+            model: ResolvedModel::Dit(Box::new(minimax_h3::MinimaxH3Model::fl2va())),
+            dit_plan: None,
+            primary_checkpoint: Arc::clone(&fl_base),
+            vae_checkpoint: Some(Arc::clone(&fl_base)),
+            vae_explicit: false,
+            audio_vae_checkpoint: Some(Arc::clone(&fl_base)),
+            pdd8_checkpoint: Some(Arc::clone(&fl_turbo)),
+            regenerate_lora_checkpoint: None,
+            connectors_checkpoint: None,
+            text_connector_checkpoint: None,
+            flash_vsr_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            vocoder_checkpoint: None,
+            text_encoder_binding: None,
+            text_encoder_weights_fingerprint: None,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            tokenizer: None,
+            tokenizer_2: None,
+            slots,
+            warm_level: None,
+            warm_runner: ConstructionWarmCache::new(),
+        };
+
+        let mut invoke = executor_api::Invoke {
+            tensorfs: None,
+            max_output_bytes: 0,
+            request_id: "req-h3".into(),
+            construction: "c-h3".into(),
+            entrypoint: "generate".into(),
+            spool: dir.path().to_path_buf(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 0,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: Vec::new(),
+            scratch: None,
+            store: None,
+        };
+
+        // 1. `Ref2va` selects `ref2va_segment_base_model` + `ref2va_segment_turbo_lora` and aligns
+        //    implicit video/audio VAE checkpoints to the active ref2va base checkpoint.
+        let ref_cks = select_minimax_h3_checkpoints(&loaded, &invoke, MinimaxH3Variant::Ref2va);
+        assert_eq!(ref_cks.primary.as_ref().unwrap().id().sha256, ref_base.id().sha256);
+        assert_eq!(ref_cks.video_vae.as_ref().unwrap().id().sha256, ref_base.id().sha256);
+        assert_eq!(ref_cks.audio_vae.as_ref().unwrap().id().sha256, ref_base.id().sha256);
+        assert_eq!(ref_cks.pdd8_checkpoint.as_ref().unwrap().id().sha256, ref_turbo.id().sha256);
+
+        // 2. `Fl2va` continues to use `primary_checkpoint` + `pdd8_checkpoint`.
+        let fl_cks = select_minimax_h3_checkpoints(&loaded, &invoke, MinimaxH3Variant::Fl2va);
+        assert_eq!(fl_cks.primary.as_ref().unwrap().id().sha256, fl_base.id().sha256);
+        assert_eq!(fl_cks.pdd8_checkpoint.as_ref().unwrap().id().sha256, fl_turbo.id().sha256);
+
+        // 3. When `ref2va_segment_*` slots are unbound, `Ref2va` falls back cleanly to primary.
+        invoke.unbound.insert(
+            "ref2va_segment_base_model".into(),
+            ("unbound".into(), "unbound".into()),
+        );
+        invoke.unbound.insert(
+            "ref2va_segment_turbo_lora".into(),
+            ("unbound".into(), "unbound".into()),
+        );
+        let fallback_cks =
+            select_minimax_h3_checkpoints(&loaded, &invoke, MinimaxH3Variant::Ref2va);
+        assert_eq!(fallback_cks.primary.as_ref().unwrap().id().sha256, fl_base.id().sha256);
+        assert_eq!(fallback_cks.pdd8_checkpoint.as_ref().unwrap().id().sha256, fl_turbo.id().sha256);
     }
 }

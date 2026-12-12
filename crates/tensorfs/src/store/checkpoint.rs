@@ -722,8 +722,33 @@ pub fn component_weights_fingerprint(checkpoint: &Checkpoint, component: &str) -
     Ok(sha256_hex(&hasher.finish()))
 }
 
+/// Whether a weightless checkpoint component holds companion tokenizer/processor/scheduler
+/// metadata or vocabulary assets needed when running weighted components of the same checkpoint
+/// (e.g. `processor` carrying `tokenizer.json`/`tokenizer_config.json`/`vocab.json`/`merges.txt`/
+/// `chat_template.jinja` alongside `text_encoder`, or `tokenizer`/`scheduler` alongside
+/// `transformer`).
+fn is_companion_asset_component(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "processor"
+            | "tokenizer"
+            | "tokenizer_2"
+            | "tokenizer_3"
+            | "t5_tokenizer"
+            | "tokenizer_config"
+            | "scheduler"
+            | "feature_extractor"
+            | "image_processor"
+    ) || lower.starts_with("tokenizer")
+        || lower.ends_with("_tokenizer")
+        || lower.starts_with("processor")
+        || lower.ends_with("_processor")
+}
+
 /// The chunks the tensors of `components` (every component when `None`) live in, then their
-/// assets; each once.
+/// assets — plus sibling weightless companion tokenizer/processor/scheduler assets when specific
+/// components are selected; each once.
 pub fn wanted(header: &Header, components: Option<&[String]>) -> Result<Vec<ObjectRef>> {
     let picked: Vec<&Component> = match components {
         None => header.components().iter().collect(),
@@ -736,6 +761,17 @@ pub fn wanted(header: &Header, components: Option<&[String]>) -> Result<Vec<Obje
                         let has: Vec<&str> =
                             header.components().iter().map(|c| c.name.as_str()).collect();
                         return Err(Error::Absent(format!("component {name:?} (has {has:?})")));
+                    }
+                }
+            }
+            if !out.is_empty() {
+                for c in header.components() {
+                    if c.tensors.is_empty()
+                        && !c.assets.is_empty()
+                        && is_companion_asset_component(&c.name)
+                        && !out.iter().any(|existing| existing.name == c.name)
+                    {
+                        out.push(c);
                     }
                 }
             }
@@ -1083,5 +1119,111 @@ mod tests {
             component_weights_fingerprint(&ck_b, "processor").is_err(),
             "empty-tensor component must be rejected to prevent hash collisions"
         );
+    }
+
+    #[test]
+    fn wanted_includes_weightless_companion_tokenizer_and_processor_assets() {
+        let fake_obj = |tag: u8, len: u64| ObjectRef {
+            sha256: format!("{tag:02x}").repeat(32),
+            length: len,
+        };
+        let te_chunk = fake_obj(0x11, 4096);
+        let dit_chunk = fake_obj(0x22, 8192);
+        let tok_json = fake_obj(0x33, 2048);
+        let proc_cfg = fake_obj(0x44, 512);
+        let sched_cfg = fake_obj(0x55, 256);
+        let extra_asset = fake_obj(0x66, 128);
+
+        let header = Header::new(
+            vec![te_chunk.clone(), dit_chunk.clone()],
+            None,
+            vec![
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLForConditionalGeneration"),
+                    tensors: vec![Tensor {
+                        key: "model.embed_tokens.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: 32,
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("diffusers", "0", "Transformer2DModel"),
+                    tensors: vec![Tensor {
+                        key: "blocks.0.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location {
+                            chunk: 1,
+                            offset: 0,
+                            length: 32,
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                Component {
+                    name: "tokenizer".into(),
+                    class: ClassRef::new("transformers", "5", "Tokenizer"),
+                    assets: [("tokenizer.json".into(), tok_json.clone())]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                Component {
+                    name: "processor".into(),
+                    class: ClassRef::new("transformers", "5", "Processor"),
+                    assets: [("chat_template.jinja".into(), proc_cfg.clone())]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                Component {
+                    name: "scheduler".into(),
+                    class: ClassRef::new("diffusers", "0", "Scheduler"),
+                    assets: [("scheduler_config.json".into(), sched_cfg.clone())]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                Component {
+                    name: "misc_weights_metadata".into(),
+                    class: ClassRef::new("custom", "1", "Misc"),
+                    assets: [("notes.txt".into(), extra_asset.clone())]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let te_only = wanted(&header, Some(&["text_encoder".to_string()])).unwrap();
+        assert!(te_only.contains(&te_chunk), "text_encoder weights must be included");
+        assert!(te_only.contains(&tok_json), "companion tokenizer asset must be included");
+        assert!(te_only.contains(&proc_cfg), "companion processor asset must be included");
+        assert!(te_only.contains(&sched_cfg), "companion scheduler asset must be included");
+        assert!(!te_only.contains(&dit_chunk), "unselected weighted sibling must be excluded");
+        assert!(!te_only.contains(&extra_asset), "non-companion asset component must be excluded");
+
+        let dit_only = wanted(&header, Some(&["transformer".to_string()])).unwrap();
+        assert!(dit_only.contains(&dit_chunk), "transformer weights must be included");
+        assert!(dit_only.contains(&tok_json), "companion tokenizer asset must be included");
+        assert!(dit_only.contains(&sched_cfg), "companion scheduler asset must be included");
+        assert!(!dit_only.contains(&te_chunk), "unselected text_encoder must be excluded");
+
+        // Explicit empty selection stays empty; absent component still errors.
+        assert!(wanted(&header, Some(&[])).unwrap().is_empty());
+        assert!(matches!(
+            wanted(&header, Some(&["nonexistent".to_string()])),
+            Err(Error::Absent(_))
+        ));
     }
 }
