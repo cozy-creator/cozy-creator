@@ -1279,3 +1279,236 @@ fn flash_decode_cached_step_graph_matches_eager_decode_bit_for_bit() {
         "expected hist_frames=1 blocks to capture and replay, got {stats1:?}"
     );
 }
+
+#[test]
+fn flash_condition_cached_step_graph_matches_eager_bit_for_bit() {
+    let cfg = FlashVsrConfig::tiny_test();
+    let loader = WeightLoader::synthetic(QuantLane::Bf16, 779);
+    let mut flash = FlashVsr::load(&loader, &cfg).expect("load tiny FlashVsr");
+
+    let mut ctx = StepCtx::new(8 * 1024 * 1024);
+    ctx.begin_step();
+
+    let (th, tw) = (2usize, 3usize);
+    let make_lat = |seed: usize| {
+        let vals: Vec<f32> = (0..(cfg.condition_channels * th * tw))
+            .map(|i| (((i * 7 + seed * 13 + 3) % 23) as f32 - 11.0) * 0.08)
+            .collect();
+        let t = ctx
+            .from_host_f32(&vals, [1, cfg.condition_channels, th, tw])
+            .unwrap();
+        crate::attention::persist_tensor(&ctx, &t).unwrap()
+    };
+    let lat0 = make_lat(0);
+    let lat1 = make_lat(1);
+    let lat2 = make_lat(2);
+
+    let eager0 = flash.condition(&mut ctx, &lat0).unwrap();
+    let eager1 = flash.condition(&mut ctx, &lat1).unwrap();
+
+    // 1. Eager-mode numerical parity + independent start/end coexistence.
+    let mut cond_cache = crate::FlashConditionCache::new(false);
+    let c0 = flash
+        .condition_cached(&mut ctx, &lat0, &mut cond_cache)
+        .unwrap();
+    let c1 = flash
+        .condition_cached(&mut ctx, &lat1, &mut cond_cache)
+        .unwrap();
+    for (eager, cached, label) in [(&eager0, &c0, "lat0"), (&eager1, &c1, "lat1")] {
+        for blk in 0..cfg.depth {
+            let (ek, ev) = eager.kv(blk).unwrap();
+            let (ck, cv) = cached.kv(blk).unwrap();
+            let dk = ctx
+                .to_host_f32(ek)
+                .unwrap()
+                .iter()
+                .zip(ctx.to_host_f32(ck).unwrap().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let dv = ctx
+                .to_host_f32(ev)
+                .unwrap()
+                .iter()
+                .zip(ctx.to_host_f32(cv).unwrap().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                dk < 1e-5 && dv < 1e-5,
+                "FlashVsr condition_cached {label} blk {blk} diverged: dk={dk}, dv={dv}"
+            );
+        }
+    }
+
+    // 2. StepGraph warmup (lat0) -> capture (lat1) -> replay (lat2) with disjoint slot namespace.
+    let mut graph_cache = crate::FlashConditionCache::new(true);
+    let _g0 = flash
+        .condition_cached(&mut ctx, &lat0, &mut graph_cache)
+        .unwrap();
+    let _g1 = flash
+        .condition_cached(&mut ctx, &lat1, &mut graph_cache)
+        .unwrap();
+    let _g2 = flash
+        .condition_cached(&mut ctx, &lat2, &mut graph_cache)
+        .unwrap();
+    let key = crate::FlashConditionKey {
+        batch: 1,
+        h: th,
+        w: tw,
+        dtype: DType::F32,
+    };
+    let ns = graph_cache
+        .slot_namespace(&key)
+        .expect("condition slot namespace");
+    assert!(
+        (0x4000..0x8000).contains(&ns),
+        "FlashConditionCache slot namespace {ns:#x} must stay disjoint from decode & wan caches"
+    );
+    let stats = graph_cache.graph_stats(&key).expect("condition graph stats");
+    assert!(
+        stats.captures >= cfg.depth as u64 && stats.replays >= cfg.depth as u64,
+        "expected FlashConditionCache capture + replay, got {stats:?}"
+    );
+    graph_cache.clear();
+    assert!(graph_cache.is_empty());
+}
+
+#[test]
+fn wan_keyframe_cached_step_graph_matches_eager_and_persists_across_reset_stream() {
+    let mut cfg = WanVsrConfig::tiny_test();
+    cfg.ring_keyframes = 3; // small context so 6 keyframes exercise fill + wraparound + replay!
+    let loader = WeightLoader::synthetic(QuantLane::Bf16, 881);
+    let mut wan = WanVsr::load(&loader, &cfg).expect("load tiny WanVsr");
+
+    let mut ctx = StepCtx::new(16 * 1024 * 1024);
+    ctx.begin_step();
+
+    let (h, w) = (32usize, 32usize);
+    let (lh, lw) = (h / 16, w / 16);
+    let make_pair = |kf: usize| {
+        let up_vals: Vec<f32> = (0..(3 * h * w))
+            .map(|i| (((i * 5 + kf * 19 + 7) % 29) as f32 - 14.0) * 0.04)
+            .collect();
+        let n_vals: Vec<f32> = (0..(cfg.in_channels * lh * lw))
+            .map(|i| (((i * 11 + kf * 23 + 3) % 31) as f32 - 15.0) * 0.05)
+            .collect();
+        let up = crate::attention::persist_tensor(
+            &ctx,
+            &ctx.from_host_f32(&up_vals, [1, 3, h, w]).unwrap(),
+        )
+        .unwrap();
+        let noise = crate::attention::persist_tensor(
+            &ctx,
+            &ctx.from_host_f32(&n_vals, [1, cfg.in_channels, lh, lw])
+                .unwrap(),
+        )
+        .unwrap();
+        (up, noise)
+    };
+    let inputs: Vec<_> = (0..6).map(make_pair).collect();
+
+    // 1. Eager reference across 6 keyframes (covering f = 0..5 with ring wraparound).
+    let mut ring = wan.new_ring().unwrap();
+    let mut eager_outs = Vec::new();
+    for (up, noise) in &inputs {
+        let out = wan.keyframe(&mut ctx, up, noise, &mut ring).unwrap();
+        eager_outs.push(ctx.to_host_f32(&out).unwrap());
+    }
+
+    // 2. Cached parity (use_graphs = false) across 6 keyframes + reset_stream() warm repeat.
+    let mut cache = crate::WanKeyframeCache::new(cfg.ring_keyframes, false).unwrap();
+    for run in 0..2 {
+        if run > 0 {
+            cache.reset_stream();
+        }
+        for (kf, (up, noise)) in inputs.iter().enumerate() {
+            let out = wan
+                .keyframe_cached(&mut ctx, up, noise, &mut cache)
+                .unwrap();
+            let got = ctx.to_host_f32(&out).unwrap();
+            let max_diff = eager_outs[kf]
+                .iter()
+                .zip(got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "WanVsr keyframe_cached run={run} kf={kf} diverged from eager: max_diff={max_diff}"
+            );
+        }
+    }
+
+    // 3. StepGraph capture & replay across steady-state ring depth (`num_slots == 3`).
+    //    Each keyframe runs inside a bounded `ctx.scope_mut` (matching `RelayVsrPipeline`) so
+    //    the scratch cursor entering `keyframe_cached` is identical across keyframes.
+    let mut gcache = crate::WanKeyframeCache::new(cfg.ring_keyframes, true).unwrap();
+    for (up, noise) in &inputs {
+        ctx.scope_mut(|s| {
+            let _ = wan.keyframe_cached(s, up, noise, &mut gcache)?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let ns_full = gcache
+        .slot_namespace(cfg.ring_keyframes)
+        .expect("full-ring slot namespace");
+    assert!(
+        ns_full >= 0x8000,
+        "WanKeyframeCache slot namespace {ns_full:#x} must be >= 0x8000"
+    );
+    let stats_full = gcache
+        .graph_stats(cfg.ring_keyframes)
+        .expect("full-ring graph stats");
+    assert!(
+        stats_full.captures >= cfg.num_layers as u64 && stats_full.replays >= cfg.num_layers as u64,
+        "expected WanKeyframeCache steady-state capture + replay across keyframes 2..5, got {stats_full:?}"
+    );
+    gcache.clear();
+    assert!(gcache.is_empty());
+}
+
+#[test]
+fn relayvsr_pipeline_retains_warm_caches_across_calls_and_clears_ephemera() {
+    let cfg = RelayVsrConfig::tiny_test();
+    let wan_loader = WeightLoader::synthetic(QuantLane::Bf16, 901);
+    let flash_loader = WeightLoader::synthetic(QuantLane::Bf16, 902);
+    let mut pipe = RelayVsrPipeline::load(&wan_loader, &flash_loader, &cfg, DType::F32).unwrap();
+    assert!(!pipe.has_warm_caches());
+
+    let mut ctx = StepCtx::new(16 * 1024 * 1024);
+    let frames = vec![
+        RgbFrame::new(8, 8, vec![64u8; 8 * 8 * 3]).unwrap(),
+        RgbFrame::new(8, 8, vec![128u8; 8 * 8 * 3]).unwrap(),
+        RgbFrame::new(8, 8, vec![192u8; 8 * 8 * 3]).unwrap(),
+    ];
+    let opts = UpscaleOptions {
+        resolution: Resolution::Hd1080p,
+        aspect_ratio: None,
+        window_size: 3,
+        seed: 42,
+    };
+
+    let r1 = pipe.upscale_rgb_frames(&mut ctx, &frames, &opts).unwrap();
+    assert!(
+        pipe.has_warm_caches(),
+        "RelayVsrPipeline must retain warm caches across invokes"
+    );
+
+    let r2 = pipe.upscale_rgb_frames(&mut ctx, &frames, &opts).unwrap();
+    assert!(pipe.has_warm_caches());
+    assert_eq!(r1.frames.len(), r2.frames.len());
+    for (f1, f2) in r1.frames.iter().zip(r2.frames.iter()) {
+        assert_eq!(
+            f1.rgb, f2.rgb,
+            "warm second invoke must match first invoke bit-for-bit"
+        );
+    }
+
+    pipe.clear_ephemera();
+    assert!(
+        !pipe.has_warm_caches(),
+        "clear_ephemera() must release all cached GPU staging & graph state"
+    );
+
+    let r3 = pipe.upscale_rgb_frames(&mut ctx, &frames, &opts).unwrap();
+    assert_eq!(r1.frames[0].rgb, r3.frames[0].rgb);
+}

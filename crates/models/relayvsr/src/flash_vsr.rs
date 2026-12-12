@@ -527,6 +527,119 @@ impl FlashVsr {
         })
     }
 
+    /// Prime one keyframe latent `[B, condition_channels, h, w]` through all `FlashVSR` blocks
+    /// using a reusable [`FlashConditionCache`] (fixed-VA persistent `x`, `out_kv`, cached 3D
+    /// RoPE, and `StepGraph` CUDA graph capture/replay across keyframes & warm requests).
+    pub fn condition_cached(
+        &mut self,
+        ctx: &mut StepCtx,
+        latent: &Tensor,
+        cache: &mut FlashConditionCache,
+    ) -> Result<FlashCondition> {
+        latent.validate_live()?;
+        if latent.ndim() != 4 {
+            return Err(Error::Config(format!(
+                "FlashVsr::condition_cached expects 4D [B, C, H, W] latent, got {:?}",
+                latent.shape()
+            )));
+        }
+        let (batch, c, h, w) = (latent.dim(0)?, latent.dim(1)?, latent.dim(2)?, latent.dim(3)?);
+        if batch == 0 || h == 0 || w == 0 {
+            return Err(Error::Config(format!(
+                "FlashVsr::condition_cached requires positive batch/height/width, got {:?}",
+                latent.shape()
+            )));
+        }
+        if c != self.config.condition_channels {
+            return Err(Error::Config(format!(
+                "FlashVsr::condition_cached latent channels {c} != configured {}",
+                self.config.condition_channels
+            )));
+        }
+        let _tokens = h
+            .checked_mul(w)
+            .ok_or_else(|| Error::Config("FlashVsr::condition_cached h * w overflow".into()))?;
+        let dtype = latent.dtype();
+        let dim = self.config.dim;
+
+        let key = FlashConditionKey { batch, h, w, dtype };
+        cache.ensure_state(ctx, &self.config, key)?;
+        let state = cache
+            .state
+            .as_mut()
+            .expect("FlashConditionState ensured above");
+
+        // 1. Encode keyframe latent into fixed-VA `state.x` inside a bounded scratch scope so
+        //    the scratch cursor entering `for_each_with_geometry` is invariant across calls.
+        self.shared.with_pinned(ctx, |shared| {
+            ctx.scope(|s| {
+                let encoded = shared.condition_encoder.forward(s, latent)?;
+                let typed = add_broadcast_token_bias(
+                    s,
+                    &encoded,
+                    shared.condition_type_embedding.as_tensor(),
+                )?;
+                nn::copy_into(s, &typed, &mut state.x)
+            })
+        })?;
+
+        // 2. Execute all `depth` blocks through `StepGraph` over fixed-VA `state.x` & `state.out_kv`.
+        let cond_windows = [self.config.cond_window];
+        let arena_id = ctx.scratch().arena_id();
+        let geom = geometry_hash(&[
+            (arena_id & 0xffff_ffff) as usize,
+            (arena_id >> 32) as usize,
+            ctx.scratch().capacity_bytes(),
+            ctx.scratch().cursor(),
+            batch,
+            h,
+            w,
+            dim,
+            self.config.depth,
+        ]);
+
+        let state_x = &mut state.x;
+        let out_kv = &mut state.out_kv;
+        let rope = &state.rope;
+        let graph = &mut state.graph;
+
+        self.blocks
+            .for_each_with_geometry(ctx, geom, Some(graph), |s, block_idx, block| {
+                s.scope(|bs| {
+                    let h_norm = block.attention_norm.forward(bs, state_x)?;
+                    let (mut q, mut k, v) = block.attention.project(bs, &h_norm, true)?;
+                    // Copy unrotated normalized `(k, v)` into fixed-VA `out_kv` (zero alloc inside graph).
+                    nn::copy_into(bs, &k, &mut out_kv[block_idx].0)?;
+                    nn::copy_into(bs, &v, &mut out_kv[block_idx].1)?;
+
+                    rope.apply_in_place(bs, &mut q, None)?;
+                    rope.apply_in_place(bs, &mut k, None)?;
+                    let y = local_attention(bs, &q, &k, &v, h, w, &cond_windows)?;
+                    let attn_out = block.attention.out_proj(bs, &y)?;
+                    nn::add_in_place(bs, state_x, &attn_out)?;
+
+                    let ff_in = block.feed_forward_norm.forward(bs, state_x)?;
+                    let ff_out = block.feed_forward.forward(bs, &ff_in)?;
+                    nn::add_in_place(bs, state_x, &ff_out)?;
+                    Ok(())
+                })
+            })?;
+
+        // 3. Copy fixed-VA `state.out_kv` into independent persistent `FlashCondition` tensors
+        //    outside graph capture so `start_cond` and `end_cond` coexist safely.
+        let mut cond_kv: Vec<(Tensor, Tensor)> = Vec::with_capacity(self.config.depth);
+        for (k, v) in &state.out_kv {
+            cond_kv.push((persist_tensor(ctx, k)?, persist_tensor(ctx, v)?));
+        }
+
+        Ok(FlashCondition {
+            id: NEXT_FLASH_CONDITION_ID.fetch_add(1, Ordering::Relaxed),
+            kv: cond_kv,
+            height: h,
+            width: w,
+        })
+    }
+
     /// Execute one streaming frame decode using a reusable [`FlashDecodeCache`] (fixed-VA
     /// persistent buffers, cached 3D RoPE tables, zero per-frame `cuMemAlloc`/`cuMemFree`
     /// history churn, and `StepGraph` CUDA graph capture/replay across frames `1..N`).
@@ -652,7 +765,19 @@ impl FlashVsr {
         for _ in 0..=hist_frames {
             windows.push(self.config.video_window);
         }
-        let geom = geometry_hash(&[batch, th, tw, hist_frames, dim, self.config.depth]);
+        let arena_id = ctx.scratch().arena_id();
+        let geom = geometry_hash(&[
+            (arena_id & 0xffff_ffff) as usize,
+            (arena_id >> 32) as usize,
+            ctx.scratch().capacity_bytes(),
+            ctx.scratch().cursor(),
+            batch,
+            th,
+            tw,
+            hist_frames,
+            dim,
+            self.config.depth,
+        ]);
 
         let state_x = &mut state.x;
         let start_kv = &state.start_kv;
@@ -947,6 +1072,149 @@ impl FlashVsr {
     }
 }
 
+/// Exclusive `StepGraph` slot-namespace ranges for RelayVSR caches sharing one `Engine`:
+/// - `FlashDecodeCache`: `0x0000..0x4000`
+/// - `FlashConditionCache`: `0x4000..0x8000`
+/// - `WanKeyframeCache`: `0x8000..0xFFFF`
+const FLASH_DECODE_NS_LIMIT: u16 = 0x4000;
+const FLASH_CONDITION_NS_BASE: u16 = 0x4000;
+const FLASH_CONDITION_NS_LIMIT: u16 = 0x8000;
+
+/// Geometry key for a cached fixed-VA [`FlashConditionCache`] entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FlashConditionKey {
+    pub batch: usize,
+    pub h: usize,
+    pub w: usize,
+    pub dtype: DType,
+}
+
+/// Field declaration order is safety-critical: `graph` MUST drop before persistent tensors so
+/// `cuGraphExecDestroy` always runs before freeing any device VAs baked into the graph.
+#[derive(Debug)]
+struct FlashConditionState {
+    graph: StepGraph,
+    key: FlashConditionKey,
+    x: Tensor,
+    out_kv: Vec<(Tensor, Tensor)>,
+    rope: RopeTable,
+}
+
+/// Persistent fixed-VA state & `StepGraph` cache for [`FlashVsr::condition_cached`].
+///
+/// Retains one fixed-VA state for the active `(batch, h, w, dtype)` geometry so repeated keyframe
+/// conditioning calls (within a video and across warm requests) capture and replay `FlashVSR`'s
+/// transformer blocks via CUDA graphs with zero per-block `cuMemAlloc` churn.
+#[derive(Debug)]
+pub struct FlashConditionCache {
+    state: Option<FlashConditionState>,
+    use_graphs: bool,
+    next_slot_namespace: u16,
+}
+
+impl FlashConditionCache {
+    /// Create a fresh condition cache with CUDA graph capture controlled by `use_graphs`.
+    pub fn new(use_graphs: bool) -> Self {
+        Self {
+            state: None,
+            use_graphs,
+            next_slot_namespace: FLASH_CONDITION_NS_BASE,
+        }
+    }
+
+    /// True when no persistent condition state is currently allocated.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.state.is_none()
+    }
+
+    /// Return the unique `StepGraph` slot namespace assigned to `key`, if currently cached.
+    pub fn slot_namespace(&self, key: &FlashConditionKey) -> Option<u16> {
+        self.state
+            .as_ref()
+            .filter(|st| &st.key == key)
+            .map(|st| st.graph.slot_namespace())
+    }
+
+    /// Return aggregate `StepGraph` statistics for `key`, if currently cached.
+    pub fn graph_stats(&self, key: &FlashConditionKey) -> Option<strassen::v1::graph::GraphStats> {
+        self.state
+            .as_ref()
+            .filter(|st| &st.key == key)
+            .map(|st| st.graph.stats())
+    }
+
+    /// Invalidate any captured `StepGraph` and release all persistent condition buffers cleanly.
+    pub fn clear(&mut self) {
+        if let Some(ref mut st) = self.state {
+            st.graph.invalidate_all();
+        }
+        self.state = None;
+        self.next_slot_namespace = FLASH_CONDITION_NS_BASE;
+    }
+
+    fn ensure_state(
+        &mut self,
+        ctx: &StepCtx,
+        cfg: &FlashVsrConfig,
+        key: FlashConditionKey,
+    ) -> Result<()> {
+        if let Some(ref st) = self.state
+            && st.key == key
+            && st.graph.is_enabled() == self.use_graphs
+        {
+            return Ok(());
+        }
+        if self.state.is_some() {
+            if ctx.engine().is_cuda() {
+                ctx.engine().sync_compute()?;
+            }
+            self.clear();
+        }
+
+        let tokens = key.h * key.w;
+        let x = ctx.alloc_persistent([key.batch, tokens, cfg.dim], key.dtype)?;
+        let mut out_kv = Vec::with_capacity(cfg.depth);
+        for _ in 0..cfg.depth {
+            out_kv.push((
+                ctx.alloc_persistent([key.batch, tokens, cfg.kv_heads, cfg.head_dim], key.dtype)?,
+                ctx.alloc_persistent([key.batch, tokens, cfg.kv_heads, cfg.head_dim], key.dtype)?,
+            ));
+        }
+        let rope = ctx.scope(|s| {
+            let r = build_flash_rope_table(
+                s,
+                cfg.rope_spans,
+                cfg.rope_theta,
+                key.h,
+                key.w,
+                &[0],
+            )?;
+            strassen_components::rope::persist_rope(s, &r)
+        })?;
+
+        let ns = self.next_slot_namespace;
+        let next_ns = ns.checked_add(1).ok_or_else(|| {
+            Error::Schedule("FlashConditionCache exhausted StepGraph slot namespaces".into())
+        })?;
+        if next_ns > FLASH_CONDITION_NS_LIMIT {
+            return Err(Error::Schedule(
+                "FlashConditionCache exhausted StepGraph slot namespace range".into(),
+            ));
+        }
+        self.next_slot_namespace = next_ns;
+
+        self.state = Some(FlashConditionState {
+            graph: StepGraph::with_slot_namespace(self.use_graphs, ns),
+            key,
+            x,
+            out_kv,
+            rope,
+        });
+        Ok(())
+    }
+}
+
 /// Geometry + history-depth key for a cached fixed-VA [`FlashDecodeState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FlashDecodeKey {
@@ -957,8 +1225,11 @@ pub struct FlashDecodeKey {
     pub dtype: DType,
 }
 
+/// Field declaration order is safety-critical: `graph` MUST drop before persistent tensors so
+/// `cuGraphExecDestroy` always runs before freeing any device VAs baked into the graph.
 #[derive(Debug)]
 struct FlashDecodeState {
+    graph: StepGraph,
     x: Tensor,
     start_kv: Vec<(Tensor, Tensor)>,
     end_kv: Vec<(Tensor, Tensor)>,
@@ -967,15 +1238,15 @@ struct FlashDecodeState {
     q_rope: RopeTable,
     k_rope: RopeTable,
     loaded_cond_ids: Option<(u64, u64)>,
-    graph: StepGraph,
 }
 
 /// Per-stream reusable fixed-VA persistent state & `StepGraph` cache for [`FlashVsr::decode_cached`].
 ///
-/// Holds at most one persistent state per `(batch, th, tw, hist_frames, dtype)` (typically 2 total:
-/// `hist_frames = 0` for window starts and `hist_frames = 1` for frames `1..N`), eliminating all
-/// per-frame `cuMemAlloc`/`cuMemFree` history churn, per-frame RoPE rebuilds, redundant endpoint
-/// condition copies, and eager CUDA launch overhead across frames `1..N`.
+/// Holds at most one persistent state per `(batch, th, tw, hist_frames, dtype)` for the active
+/// video geometry (typically 2 total: `hist_frames = 0` for window starts and `hist_frames = 1`
+/// for frames `1..N`), eliminating all per-frame `cuMemAlloc`/`cuMemFree` history churn, per-frame
+/// RoPE rebuilds, redundant endpoint condition copies, and eager CUDA launch overhead across
+/// frames `1..N` and across warm pipeline invokes.
 #[derive(Debug)]
 pub struct FlashDecodeCache {
     states: HashMap<FlashDecodeKey, FlashDecodeState>,
@@ -991,6 +1262,21 @@ impl FlashDecodeCache {
             use_graphs,
             next_slot_namespace: 0,
         }
+    }
+
+    /// True when no persistent decode states are currently cached.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    /// Invalidate all captured `StepGraph`s and release persistent decode buffers cleanly.
+    pub fn clear(&mut self) {
+        for st in self.states.values_mut() {
+            st.graph.invalidate_all();
+        }
+        self.states.clear();
+        self.next_slot_namespace = 0;
     }
 
     /// Return the unique `StepGraph` slot namespace assigned to `key`, if allocated.
@@ -1010,8 +1296,23 @@ impl FlashDecodeCache {
         key: FlashDecodeKey,
         next_hist_frames: usize,
     ) -> Result<()> {
-        if self.states.contains_key(&key) {
+        if let Some(existing) = self.states.get(&key)
+            && existing.graph.is_enabled() == self.use_graphs
+        {
             return Ok(());
+        }
+        // If resolution/batch/dtype changed across warm calls, evict stale resolution states so
+        // persistent VRAM stays bounded to one active video geometry.
+        if let Some(first_key) = self.states.keys().next().copied()
+            && (first_key.batch != key.batch
+                || first_key.th != key.th
+                || first_key.tw != key.tw
+                || first_key.dtype != key.dtype)
+        {
+            if ctx.engine().is_cuda() {
+                ctx.engine().sync_compute()?;
+            }
+            self.clear();
         }
         let tokens = key.th * key.tw;
         let x = ctx.alloc_persistent([key.batch, tokens, cfg.dim], key.dtype)?;
@@ -1081,13 +1382,20 @@ impl FlashDecodeCache {
         })?;
 
         let ns = self.next_slot_namespace;
-        self.next_slot_namespace = ns.checked_add(1).ok_or_else(|| {
+        let next_ns = ns.checked_add(1).ok_or_else(|| {
             Error::Schedule("FlashDecodeCache exhausted u16 StepGraph slot namespaces".into())
         })?;
+        if next_ns > FLASH_DECODE_NS_LIMIT {
+            return Err(Error::Schedule(
+                "FlashDecodeCache exhausted StepGraph slot namespace range".into(),
+            ));
+        }
+        self.next_slot_namespace = next_ns;
 
         self.states.insert(
             key,
             FlashDecodeState {
+                graph: StepGraph::with_slot_namespace(self.use_graphs, ns),
                 x,
                 start_kv,
                 end_kv,
@@ -1096,7 +1404,6 @@ impl FlashDecodeCache {
                 q_rope,
                 k_rope,
                 loaded_cond_ids: None,
-                graph: StepGraph::with_slot_namespace(self.use_graphs, ns),
             },
         );
         Ok(())

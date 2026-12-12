@@ -674,10 +674,27 @@ impl MinimaxH3Request {
 
         // Owner decision (2026-12-11): `minimax-h3` defaults to `InferenceProfile::Fast`
         // (4+4 Hybrid Sol on Turbo, 10+20 on Regular); callers can opt into lossless 16-bit via
-        // `profile = "quality"` or `"exact"`.
+        // `profile = "quality"` / `"exact"`, or via the `"quality"` alias (`"full"` -> `Quality`,
+        // `"standard"` -> `Fast`, `"draft"` -> `Aggressive`) when explicit `"profile"` is absent.
+        let default_profile = match obj.get("quality").filter(|v| !v.is_null()) {
+            None => InferenceProfile::Fast,
+            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "" | "standard" => InferenceProfile::Fast,
+                "full" => InferenceProfile::Quality,
+                "draft" => InferenceProfile::Aggressive,
+                other => {
+                    return Err(format!(
+                        "minimax-h3 `quality` must be full|standard|draft, got {other:?}"
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err("minimax-h3 `quality` must be a string (full|standard|draft)".into());
+            }
+        };
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention_with_default(
             obj,
-            InferenceProfile::Fast,
+            default_profile,
         )?;
 
         Ok(Self {
@@ -4267,10 +4284,16 @@ impl MinimaxH3UpscaleRequest {
             .map(PathBuf::from);
 
         // Owner decision (2026-12-11): `minimax-h3` upscale/regenerate defaults to
-        // `InferenceProfile::Fast` (`1+rest` Hybrid Sol); opt into lossless via `"quality"`/`"exact"`.
+        // `InferenceProfile::Fast` (`1+rest` Hybrid Sol); `"quality": "full"|"standard"|"draft"`
+        // maps cleanly when explicit `"profile"` is absent, and explicit `"profile"` overrides it.
+        let default_profile = match preset {
+            RegeneratePreset::Full => InferenceProfile::Quality,
+            RegeneratePreset::Standard => InferenceProfile::Fast,
+            RegeneratePreset::Draft => InferenceProfile::Aggressive,
+        };
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention_with_default(
             obj,
-            InferenceProfile::Fast,
+            default_profile,
         )?;
 
         Ok(Self {
@@ -7690,15 +7713,83 @@ mod tests {
         .unwrap();
         assert_eq!(pinned_sol_h100.min_sol_seq_len, 0);
 
-        // 3. Explicit `int8-dense` on Sm103 (B300) is refused loudly at policy resolution.
+        // 3. Explicit `int8-dense` on Sm103 (B300) is refused loudly at policy resolution,
+        //    and on supported arches (`Sm89`, `Sm120`) clears `dense_first_steps` to 0 so
+        //    explicit dense pins never flip backends mid-denoise at step 5.
         let int8_pin = MinimaxH3Request::from_payload(
             &json!({"prompt": "neon", "attention_backend": "int8-dense"}),
-            "generate",
+            "generate_turbo",
             &inputs,
         )
         .unwrap();
         assert!(int8_pin.resolve_attention_policy(SmArch::Sm103).is_err());
-        assert!(int8_pin.resolve_attention_policy(SmArch::Sm89).is_ok());
+        let int8_pol_4090 = int8_pin.resolve_attention_policy(SmArch::Sm89).unwrap();
+        assert_eq!(int8_pol_4090.backend, AttentionBackend::Int8Dense);
+        assert_eq!(int8_pol_4090.dense_first_steps, 0);
+        let int8_pol_5090 = int8_pin.resolve_attention_policy(SmArch::Sm120).unwrap();
+        assert_eq!(int8_pol_5090.backend, AttentionBackend::Int8Dense);
+        assert_eq!(int8_pol_5090.dense_first_steps, 0);
+        assert_eq!(
+            int8_pol_5090
+                .effective_backend(SmArch::Sm120, 5, 0, 8, 48000, 1000, false)
+                .unwrap(),
+            AttentionBackend::Int8Dense
+        );
+        assert_eq!(
+            int8_pol_5090
+                .effective_backend(SmArch::Sm120, 5, 4, 8, 48000, 1000, false)
+                .unwrap(),
+            AttentionBackend::Int8Dense
+        );
+
+        // 3b. `"quality"` shorthand maps to InferenceProfile when explicit `"profile"` is absent,
+        //     explicit `"profile"` overrides `"quality"`, and invalid `"quality"` fails loudly.
+        for (quality, expected_profile) in [
+            ("full", InferenceProfile::Quality),
+            ("standard", InferenceProfile::Fast),
+            ("draft", InferenceProfile::Aggressive),
+        ] {
+            let q_req = MinimaxH3Request::from_payload(
+                &json!({"prompt": "neon", "quality": quality}),
+                "generate_turbo",
+                &inputs,
+            )
+            .unwrap();
+            assert_eq!(q_req.profile, expected_profile, "quality={quality}");
+            let q_up = MinimaxH3UpscaleRequest::from_payload(
+                &json!({"video": "/tmp/in.mp4", "prompt": "neon", "quality": quality}),
+                &inputs,
+            )
+            .unwrap();
+            assert_eq!(q_up.profile, expected_profile, "upscale quality={quality}");
+        }
+        let full_pol = MinimaxH3Request::from_payload(
+            &json!({"prompt": "neon", "quality": "full"}),
+            "generate_turbo",
+            &inputs,
+        )
+        .unwrap()
+        .resolve_attention_policy(SmArch::Sm120)
+        .unwrap();
+        assert_eq!(full_pol.backend, AttentionBackend::Auto);
+        assert_eq!(full_pol.dense_first_steps, 0);
+
+        let override_req = MinimaxH3Request::from_payload(
+            &json!({"prompt": "neon", "quality": "full", "profile": "aggressive"}),
+            "generate_turbo",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(override_req.profile, InferenceProfile::Aggressive);
+
+        assert!(
+            MinimaxH3Request::from_payload(
+                &json!({"prompt": "neon", "quality": "ultra"}),
+                "generate_turbo",
+                &inputs,
+            )
+            .is_err()
+        );
 
         // 4. Retired backend names and unknown profiles fail loudly at `from_payload`.
         for retired in [

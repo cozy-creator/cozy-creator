@@ -794,3 +794,93 @@ fn fibo2_ffn_swiglu_split_prologue_matches_unfused_exact() {
 
     assert_eq!(fused, unfused);
 }
+
+#[test]
+fn fibo2_pipeline_warm_lru_caches_alternating_prompts_and_noise_gate_branches() {
+    let cfg = tiny_fibo2_config();
+    let engine = Engine::cpu(SmArch::Sm120);
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 73);
+    let tf = BriaFibo2Transformer2DModel::load(&cfg, &loader).unwrap();
+    let mut pipe = Fibo2Pipeline::new(Arc::clone(&engine), tf);
+
+    let params = Fibo2GenerateParams {
+        width: 32,
+        height: 32,
+        steps: 4,
+        guidance_scale: 4.0,
+        seed: 7,
+        text_images_max_noise_level: 0.9,
+    };
+    let noise: Vec<f32> = (0..(4 * cfg.patch_channels()))
+        .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.05)
+        .collect();
+
+    // 1. T2I noise-gate request with distinct `base` (len=5) and `prompt` (len=9):
+    //    First call misses twice (one per branch) and retains BOTH in the LRU.
+    let cond_gate = Fibo2DenoiseConditioning {
+        prompt: make_bundles(9, cfg.cap_feat_dim, 1.0),
+        base: Some(make_bundles(5, cfg.cap_feat_dim, 2.0)),
+        negative: Some(make_bundles(4, cfg.cap_feat_dim, 3.0)),
+        context_latents: Vec::new(),
+    };
+    let out1 = pipe
+        .denoise(&params, &cond_gate, noise.clone(), |_, _| {}, || false)
+        .unwrap();
+    assert_eq!(pipe.graph_cache_misses(), 2);
+    assert_eq!(pipe.graph_cache_hits(), 0);
+    assert_eq!(pipe.cached_graph_count(), 2);
+
+    // Second identical T2I noise-gate request MUST hit BOTH `base` and `prompt` with 0 misses
+    // and match bit-for-bit!
+    let out2 = pipe
+        .denoise(&params, &cond_gate, noise.clone(), |_, _| {}, || false)
+        .unwrap();
+    assert_eq!(pipe.graph_cache_misses(), 2);
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(out1.latents_f32, out2.latents_f32);
+
+    // 2. Alternating prompt lengths (len=6 -> len=8 -> len=6) stays hot in the 4-entry LRU.
+    let cond_6 = Fibo2DenoiseConditioning {
+        prompt: make_bundles(6, cfg.cap_feat_dim, 4.0),
+        base: None,
+        negative: Some(make_bundles(4, cfg.cap_feat_dim, 3.0)),
+        context_latents: Vec::new(),
+    };
+    let cond_8 = Fibo2DenoiseConditioning {
+        prompt: make_bundles(8, cfg.cap_feat_dim, 5.0),
+        base: None,
+        negative: Some(make_bundles(4, cfg.cap_feat_dim, 3.0)),
+        context_latents: Vec::new(),
+    };
+    let _ = pipe
+        .denoise(&params, &cond_6, noise.clone(), |_, _| {}, || false)
+        .unwrap();
+    let _ = pipe
+        .denoise(&params, &cond_8, noise.clone(), |_, _| {}, || false)
+        .unwrap();
+    assert_eq!(pipe.cached_graph_count(), 4);
+    assert_eq!(pipe.graph_cache_misses(), 4);
+
+    let hits_pre = pipe.graph_cache_hits();
+    let _ = pipe
+        .denoise(&params, &cond_6, noise.clone(), |_, _| {}, || false)
+        .unwrap();
+    assert_eq!(pipe.graph_cache_hits(), hits_pre + 1);
+    assert_eq!(pipe.graph_cache_misses(), 4);
+
+    // 3. Fifth distinct geometry evicts LRU cleanly (stays capped at 4).
+    let cond_10 = Fibo2DenoiseConditioning {
+        prompt: make_bundles(10, cfg.cap_feat_dim, 6.0),
+        base: None,
+        negative: Some(make_bundles(4, cfg.cap_feat_dim, 3.0)),
+        context_latents: Vec::new(),
+    };
+    let _ = pipe
+        .denoise(&params, &cond_10, noise, |_, _| {}, || false)
+        .unwrap();
+    assert_eq!(pipe.cached_graph_count(), 4);
+    assert_eq!(pipe.graph_cache_misses(), 5);
+
+    pipe.clear_graph_cache();
+    assert_eq!(pipe.cached_graph_count(), 0);
+}

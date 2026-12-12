@@ -712,14 +712,21 @@ impl AttentionPolicy {
 
     /// Apply an explicit caller-supplied backend override after validating arch compatibility.
     ///
-    /// When the caller explicitly pins a sparse Sol backend (`Sol | SolInt8 | SolFp8`), clears
-    /// `min_sol_seq_len` to `0` so the explicit pin is honored at any sequence length (including
-    /// 5s H100 clips).
+    /// - When the caller explicitly pins a sparse Sol backend (`Sol | SolInt8 | SolFp8`), clears
+    ///   `min_sol_seq_len` to `0` so the explicit pin is honored at any sequence length (including
+    ///   5s H100 clips) while preserving the hybrid dense warmup schedule (`dense_first_steps` /
+    ///   `dense_last_steps`).
+    /// - When the caller explicitly pins a non-sparse dense backend (`Auto | Cudnn9 | Fa2 |
+    ///   Int8Dense | Fp8Dense | Attn4 | Sage3`), clears `dense_first_steps` and `dense_last_steps`
+    ///   to `0` so explicit dense pins NEVER flip backends mid-denoise (e.g. step 5 on `sm_120`).
     pub fn with_validated_backend(mut self, backend: AttentionBackend, arch: SmArch) -> Result<Self> {
         backend.validate_for_arch(arch)?;
         self.backend = backend;
         if backend.is_sparse() {
             self.min_sol_seq_len = 0;
+        } else {
+            self.dense_first_steps = 0;
+            self.dense_last_steps = 0;
         }
         Ok(self)
     }
@@ -3613,6 +3620,50 @@ mod tests {
                 .unwrap(),
             AttentionBackend::SolInt8
         );
+
+        // 9. Explicit non-sparse backend pins MUST clear `dense_first_steps` / `dense_last_steps`
+        //    so callers never flip backends mid-denoise (e.g. step 5 on sm_120), while explicit
+        //    sparse Sol pins preserve `dense_first_steps` (4 on Turbo, 10 on Regular) and clear
+        //    only `min_sol_seq_len`.
+        for dense_pin in [
+            AttentionBackend::Auto,
+            AttentionBackend::Cudnn9,
+            AttentionBackend::Fa2,
+            AttentionBackend::Int8Dense,
+            AttentionBackend::Sage3,
+        ] {
+            let pinned = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm120)
+                .with_dense_windows(4, 2)
+                .with_validated_backend(dense_pin, SmArch::Sm120)
+                .unwrap();
+            assert_eq!(pinned.dense_first_steps, 0, "dense pin {dense_pin:?} must clear dense_first_steps");
+            assert_eq!(pinned.dense_last_steps, 0, "dense pin {dense_pin:?} must clear dense_last_steps");
+            for step in 0..8 {
+                assert_eq!(
+                    pinned
+                        .effective_backend(SmArch::Sm120, 5, step, 8, 48000, 1000, false)
+                        .unwrap(),
+                    dense_pin,
+                    "dense pin {dense_pin:?} must not flip mid-denoise at step {step}"
+                );
+            }
+            // Outlier layers (0, 1) still route to exact_backend for safety!
+            assert_eq!(
+                pinned
+                    .effective_backend(SmArch::Sm120, 0, 0, 8, 48000, 1000, false)
+                    .unwrap(),
+                AttentionBackend::Auto
+            );
+        }
+        let sparse_pin_turbo = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm120)
+            .with_validated_backend(AttentionBackend::SolInt8, SmArch::Sm120)
+            .unwrap();
+        assert_eq!(sparse_pin_turbo.dense_first_steps, 4);
+        let sparse_pin_reg = AttentionPolicy::for_h3_regular(InferenceProfile::Fast, SmArch::Sm90)
+            .with_validated_backend(AttentionBackend::SolInt8, SmArch::Sm90)
+            .unwrap();
+        assert_eq!(sparse_pin_reg.dense_first_steps, 10);
+        assert_eq!(sparse_pin_reg.min_sol_seq_len, 0);
     }
 
     fn make_test_lora_set(

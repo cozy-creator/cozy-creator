@@ -2304,3 +2304,87 @@ fn chinoll_moss_image_edit_model_component_loads_matches_all_dit_projections_and
         "transformer"
     );
 }
+
+#[test]
+fn moss_dit_block_forward_cfg_batched_shared_qkv_matches_single_stream_forward() {
+    let cfg = tiny_config(vec![]);
+    let engine = Engine::cpu(SmArch::Sm120);
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 123);
+    let dit = MOSSImageTransformer::load(cfg.clone(), &loader).unwrap();
+    let block = dit.blocks.get(0).unwrap();
+
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+    ctx.begin_step();
+
+    let mod_bytes = deterministic_bf16_vec(101, 6 * cfg.dim, 0.15);
+    let modulation = ctx.from_host_bf16(&mod_bytes, [1, 6 * cfg.dim]).unwrap();
+
+    for (s_cond, s_uncond, same_seq_and_rope) in [(6usize, 6usize, true), (7usize, 5usize, false)] {
+        let cond_bytes = deterministic_bf16_vec(201 + s_cond as u64, s_cond * cfg.dim, 0.25);
+        let uncond_bytes = deterministic_bf16_vec(301 + s_uncond as u64, s_uncond * cfg.dim, 0.25);
+
+        let pos_cond: Vec<[f32; 4]> = (0..s_cond)
+            .map(|i| [0.0, i as f32, (i / 2) as f32, (i % 2) as f32])
+            .collect();
+        let pos_uncond: Vec<[f32; 4]> = if same_seq_and_rope {
+            pos_cond.clone()
+        } else {
+            (0..s_uncond)
+                .map(|i| [1.0, i as f32, (i / 2) as f32, (i % 2) as f32])
+                .collect()
+        };
+        let rope_cond = build_moss_rope_table(&ctx, &cfg, &pos_cond).unwrap();
+        let rope_uncond = build_moss_rope_table(&ctx, &cfg, &pos_uncond).unwrap();
+
+        let mut h_cond = ctx.from_host_bf16(&cond_bytes, [s_cond, cfg.dim]).unwrap();
+        let mut h_uncond = ctx.from_host_bf16(&uncond_bytes, [s_uncond, cfg.dim]).unwrap();
+        block
+            .forward(&ctx, &mut h_cond, &modulation, &rope_cond, None, 0, 0, 4)
+            .unwrap();
+        block
+            .forward(&ctx, &mut h_uncond, &modulation, &rope_uncond, None, 0, 0, 4)
+            .unwrap();
+        let ref_cond = ctx.to_host_f32(&h_cond).unwrap();
+        let ref_uncond = ctx.to_host_f32(&h_uncond).unwrap();
+
+        let mut packed_bytes = Vec::with_capacity(cond_bytes.len() + uncond_bytes.len());
+        packed_bytes.extend_from_slice(&cond_bytes);
+        packed_bytes.extend_from_slice(&uncond_bytes);
+        let mut joint = ctx
+            .from_host_bf16(&packed_bytes, [s_cond + s_uncond, cfg.dim])
+            .unwrap();
+        block
+            .forward_cfg_batched(
+                &ctx,
+                &mut joint,
+                s_cond,
+                s_uncond,
+                &modulation,
+                &rope_cond,
+                &rope_uncond,
+                same_seq_and_rope,
+                None,
+                0,
+                0,
+                4,
+            )
+            .unwrap();
+        let got_all = ctx.to_host_f32(&joint).unwrap();
+        let (got_cond, got_uncond) = got_all.split_at(s_cond * cfg.dim);
+
+        let max_diff_c = ref_cond
+            .iter()
+            .zip(got_cond.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_diff_u = ref_uncond
+            .iter()
+            .zip(got_uncond.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_c < 1e-3 && max_diff_u < 1e-3,
+            "forward_cfg_batched (same_seq={same_seq_and_rope}) diverged from single-stream forward: max_diff_c={max_diff_c}, max_diff_u={max_diff_u}"
+        );
+    }
+}

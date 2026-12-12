@@ -562,9 +562,14 @@ impl MossDiTBlock {
         ctx.scope(|s| {
             let attn_out = s.scoped_out([total_seq, d], joint_packed.dtype(), |in_s, out| {
                 let norm_a = self.norm1.forward_adaln(in_s, joint_packed, &m[0], &m[1])?;
-                let q_all = self.proj_q.forward(in_s, &norm_a)?;
-                let k_all = self.proj_k.forward(in_s, &norm_a)?;
-                let v_all = self.proj_v.forward(in_s, &norm_a)?;
+                let prep_qkv = Linear::prepare_int8_input(
+                    in_s,
+                    &norm_a,
+                    &[&self.proj_q, &self.proj_k, &self.proj_v],
+                )?;
+                let q_all = self.proj_q.forward_prepared(in_s, &prep_qkv)?;
+                let k_all = self.proj_k.forward_prepared(in_s, &prep_qkv)?;
+                let v_all = self.proj_v.forward_prepared(in_s, &prep_qkv)?;
 
                 if same_seq_and_rope && s_cond == s_uncond {
                     let mut q = q_all.view([2, s_cond, h, hd])?;
