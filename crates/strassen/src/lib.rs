@@ -37,6 +37,9 @@ pub mod cuda_errors;
 #[cfg(feature = "cuda")]
 #[doc(hidden)]
 pub mod cuda_ffi;
+#[cfg(feature = "metal")]
+#[doc(hidden)]
+pub mod metal_ffi;
 pub mod dist;
 pub mod graph;
 pub mod kernels;

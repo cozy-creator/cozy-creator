@@ -10,11 +10,15 @@ use crate::v1::ctx::StepCtx;
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ops::{add_in_place, affine_modulate, copy_into, to_layout};
 use crate::v1::nn::ops::{contiguous, resolve_rows_per_mod};
+#[cfg(feature = "metal")]
+use crate::v1::nn::ops::to_dtype;
 #[cfg(feature = "cuda")]
 use crate::v1::tensor::DType;
 use crate::v1::tensor::{Layout, Tensor};
 use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
+#[cfg(feature = "metal")]
+use crate::metal_ffi::{MetalBufSlice, MetalDType};
 
 /// Root-Mean-Square normalization (`[... , dim] -> [..., dim]`), supporting optional affine
 /// `weight`, Gemma/Qwen-style `zero_center` (`1 + weight`), and fused AdaLN modulation
@@ -121,6 +125,56 @@ impl RMSNorm {
         } else {
             rows_per_scale
         };
+
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            let dt = MetalDType::from_dtype(x_c.dtype())?;
+            let sh_c = match shift {
+                Some(s) => Some(to_dtype(ctx, s, x_c.dtype())?),
+                None => None,
+            };
+            let sc_c = match scale {
+                Some(s) => Some(to_dtype(ctx, s, x_c.dtype())?),
+                None => None,
+            };
+            let metal = ctx.engine().metal_inner()?;
+            let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+            let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+            let w_res = match &self.weight {
+                Some(w) => {
+                    let w_dt = MetalDType::from_dtype(w.dtype)?;
+                    let (b, o) = metal.resolve_tensor(w.as_tensor())?;
+                    Some((b, o, w_dt))
+                }
+                None => None,
+            };
+            let sh_res = match &sh_c {
+                Some(s) => Some(metal.resolve_tensor(s)?),
+                None => None,
+            };
+            let sc_res = match &sc_c {
+                Some(s) => Some(metal.resolve_tensor(s)?),
+                None => None,
+            };
+            let mod_rows = if shift.is_some() { shift_rows } else { scale_rows };
+            metal.ctx().rms_norm(
+                MetalBufSlice::new(&x_buf, x_off),
+                w_res
+                    .as_ref()
+                    .map(|(b, o, w_dt)| (MetalBufSlice::new(b, *o), *w_dt)),
+                sh_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
+                sc_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
+                MetalBufSlice::new(&o_buf, o_off),
+                rows,
+                cols,
+                self.zero_center,
+                mod_rows,
+                rows_per_mod.max(1) as usize,
+                self.eps,
+                dt,
+            )?;
+            return Ok(out);
+        }
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -702,6 +756,66 @@ impl LayerNorm {
             rows_per_scale
         };
 
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            let dt = MetalDType::from_dtype(x_c.dtype())?;
+            let sh_c = match shift {
+                Some(s) => Some(to_dtype(ctx, s, x_c.dtype())?),
+                None => None,
+            };
+            let sc_c = match scale {
+                Some(s) => Some(to_dtype(ctx, s, x_c.dtype())?),
+                None => None,
+            };
+            let metal = ctx.engine().metal_inner()?;
+            let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+            let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+            let w_res = match &self.weight {
+                Some(w) => {
+                    let w_dt = MetalDType::from_dtype(w.dtype)?;
+                    let (b, o) = metal.resolve_tensor(w.as_tensor())?;
+                    Some((b, o, w_dt))
+                }
+                None => None,
+            };
+            let b_res = match &self.bias {
+                Some(b) => {
+                    let b_dt = MetalDType::from_dtype(b.dtype)?;
+                    let (buf, o) = metal.resolve_tensor(b.as_tensor())?;
+                    Some((buf, o, b_dt))
+                }
+                None => None,
+            };
+            let sh_res = match &sh_c {
+                Some(s) => Some(metal.resolve_tensor(s)?),
+                None => None,
+            };
+            let sc_res = match &sc_c {
+                Some(s) => Some(metal.resolve_tensor(s)?),
+                None => None,
+            };
+            let mod_rows = if shift.is_some() { shift_rows } else { scale_rows };
+            metal.ctx().layer_norm(
+                MetalBufSlice::new(&x_buf, x_off),
+                w_res
+                    .as_ref()
+                    .map(|(b, o, w_dt)| (MetalBufSlice::new(b, *o), *w_dt)),
+                b_res
+                    .as_ref()
+                    .map(|(b, o, b_dt)| (MetalBufSlice::new(b, *o), *b_dt)),
+                sh_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
+                sc_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
+                MetalBufSlice::new(&o_buf, o_off),
+                rows,
+                cols,
+                mod_rows,
+                rows_per_mod.max(1) as usize,
+                self.eps,
+                dt,
+            )?;
+            return Ok(out);
+        }
+
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             if x_c.dtype() == DType::F32 {
@@ -1033,6 +1147,59 @@ impl GroupNorm {
         };
 
         if is_nhwc {
+            #[cfg(feature = "metal")]
+            if ctx.engine().is_metal() {
+                let (h, w) = (x.dim(1)?, x.dim(2)?);
+                let dt = MetalDType::from_dtype(x.dtype())?;
+                let w_dt = MetalDType::from_dtype(self.weight.dtype)?;
+                let b_dt = MetalDType::from_dtype(self.bias.dtype)?;
+                return ctx
+                    .scoped_out([batch, h, w, channels], x.dtype(), |s, out| {
+                        let x_c = contiguous(s, x)?;
+                        let tmp_nchw = s.alloc([batch, channels, h, w], x.dtype())?;
+                        let tmp_norm = s.alloc([batch, channels, h, w], x.dtype())?;
+                        let metal = s.engine().metal_inner()?;
+                        let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+                        let (nchw_buf, nchw_off) = metal.resolve_tensor_mut(&tmp_nchw)?;
+                        let (norm_buf, norm_off) = metal.resolve_tensor_mut(&tmp_norm)?;
+                        let (w_buf, w_off) = metal.resolve_tensor(self.weight.as_tensor())?;
+                        let (b_buf, b_off) = metal.resolve_tensor(self.bias.as_tensor())?;
+                        let (o_buf, o_off) = metal.resolve_tensor_mut(out)?;
+                        metal.ctx().nhwc_to_nchw(
+                            MetalBufSlice::new(&x_buf, x_off),
+                            MetalBufSlice::new(&nchw_buf, nchw_off),
+                            batch,
+                            channels,
+                            h,
+                            w,
+                            dt,
+                        )?;
+                        metal.ctx().group_norm(
+                            MetalBufSlice::new(&nchw_buf, nchw_off),
+                            Some((MetalBufSlice::new(&w_buf, w_off), w_dt)),
+                            Some((MetalBufSlice::new(&b_buf, b_off), b_dt)),
+                            MetalBufSlice::new(&norm_buf, norm_off),
+                            batch,
+                            channels,
+                            self.groups,
+                            hw,
+                            apply_silu,
+                            self.eps,
+                            dt,
+                        )?;
+                        metal.ctx().nchw_to_nhwc(
+                            MetalBufSlice::new(&norm_buf, norm_off),
+                            MetalBufSlice::new(&o_buf, o_off),
+                            batch,
+                            channels,
+                            h,
+                            w,
+                            dt,
+                        )
+                    })
+                    .map(|t| t.with_layout(Layout::Nhwc));
+            }
+
             #[cfg(feature = "cuda")]
             if ctx.engine().is_cuda() {
                 let (h, w) = (x.dim(1)?, x.dim(2)?);
@@ -1129,6 +1296,32 @@ impl GroupNorm {
 
         let x_c = contiguous(ctx, x)?;
         let out = ctx.alloc_like(&x_c)?;
+
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            let dt = MetalDType::from_dtype(x_c.dtype())?;
+            let w_dt = MetalDType::from_dtype(self.weight.dtype)?;
+            let b_dt = MetalDType::from_dtype(self.bias.dtype)?;
+            let metal = ctx.engine().metal_inner()?;
+            let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+            let (w_buf, w_off) = metal.resolve_tensor(self.weight.as_tensor())?;
+            let (b_buf, b_off) = metal.resolve_tensor(self.bias.as_tensor())?;
+            let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+            metal.ctx().group_norm(
+                MetalBufSlice::new(&x_buf, x_off),
+                Some((MetalBufSlice::new(&w_buf, w_off), w_dt)),
+                Some((MetalBufSlice::new(&b_buf, b_off), b_dt)),
+                MetalBufSlice::new(&o_buf, o_off),
+                batch,
+                channels,
+                self.groups,
+                hw,
+                apply_silu,
+                self.eps,
+                dt,
+            )?;
+            return Ok(out);
+        }
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {

@@ -36,6 +36,7 @@ crates/platform/src/watch/macos.rs
 crates/platform/src/watch/windows.rs
 crates/strassen/src/cuda_ffi.rs
 crates/strassen/src/kernels/abi.rs
+crates/strassen/src/metal_ffi.rs
 crates/strassen/src/nccl_ffi.rs
 crates/tensorfs-cuda/src/cuda.rs
 crates/tensorfs-cuda/src/decode.rs
@@ -71,5 +72,6 @@ crates/varena/src/cuda.rs
 crates/varena/src/fork_guard.rs
 crates/varena/src/ledger/table.rs
 crates/varena/src/lib.rs
+crates/varena/src/metal.rs
 crates/varena/src/tensor_consumers.rs
 crates/varena/src/working.rs

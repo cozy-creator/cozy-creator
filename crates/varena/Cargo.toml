@@ -31,6 +31,7 @@ nvml-wrapper-sys = { workspace = true, optional = true }
 # one_process/1: ordinary same-process TLS threads; shared-VM child allocator use is unsupported.
 default = ["cuda", "kernel-fork-guard"]
 cuda = ["dep:libloading", "dep:thiserror", "dep:nvml-wrapper", "dep:nvml-wrapper-sys"]
+metal = ["dep:libloading"]
 kernel-fork-guard = []
 # Additive Cargo features require an explicit override, including in transitive dependencies.
 strict-pid-guard = []

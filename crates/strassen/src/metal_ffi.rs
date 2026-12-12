@@ -1,0 +1,2153 @@
+//! Localized dynamic Apple Silicon Metal & MetalPerformanceShaders (MPS) FFI boundary
+//! (`strassen::metal_ffi`).
+//!
+//! Architecture invariants:
+//! - **Zero external Objective-C crates**: loads `/System/Library/Frameworks/{Metal,
+//!   MetalPerformanceShaders,Foundation}.framework` and `/usr/lib/libobjc.A.dylib` dynamically via
+//!   `libloading`, following the exact pattern proven in `crates/platform/src/gpu/apple.rs`.
+//! - **Localized `unsafe`**: all `objc_msgSend` and raw pointer operations are strictly confined
+//!   to this module with explicit `// SAFETY:` comments (`#![deny(clippy::undocumented_unsafe_blocks)]`),
+//!   exposing a 100% safe [`MetalContext`] API to `strassen::v1`.
+//! - **Unified Memory (UMA)**: allocates `MTLResourceStorageModeShared` buffers through
+//!   [`varena::metal::MetalBufferPool`] with working-set budgeting and content-addressed SHA-256
+//!   deduplication (0 PCIe H2D copies).
+//! - **Command batching**: compute and MPS kernels encode sequentially onto an active
+//!   `MTLCommandBuffer` and flush on [`MetalContext::sync`] (or high command count), avoiding
+//!   per-op CPU-GPU roundtrip stalls.
+
+#![allow(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+#[cfg(target_os = "macos")]
+use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
+
+use varena::metal::{MetalBufferHandle, MetalBufferPool, MetalError};
+
+use crate::v1::tensor::DType;
+use crate::{Error, Result};
+
+/// Default precompiled Metal kernel library filename.
+pub const DEFAULT_METALLIB_FILENAME: &str = "strassen_kernels_apple.metallib";
+
+/// Default Metal shader source filename used as a dev fallback if no `.metallib` is present.
+pub const DEFAULT_METAL_SOURCE_FILENAME: &str = "strassen_kernels.metal";
+
+/// Convert a [`varena::metal::MetalError`] into [`crate::Error`].
+pub(crate) fn map_metal_err(err: MetalError) -> Error {
+    match err {
+        MetalError::OutOfMemory { .. } => Error::OutOfMemory(err.to_string()),
+        MetalError::Unavailable(msg) => Error::Unsupported(msg),
+        MetalError::AllocationFailed { .. } => Error::OutOfMemory(err.to_string()),
+        MetalError::Invalid(msg) => Error::Config(msg.to_owned()),
+    }
+}
+
+/// Convert a `usize` kernel dimension/count into `u32`, failing loudly on overflow.
+#[inline]
+pub(crate) fn to_u32(val: usize, name: &str) -> Result<u32> {
+    u32::try_from(val).map_err(|_| {
+        Error::Config(format!(
+            "Metal kernel parameter {name}={val} exceeds u32::MAX"
+        ))
+    })
+}
+
+/// Supported Metal compute element dtypes (all accumulate in FP32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MetalDType {
+    Bf16,
+    F16,
+    F32,
+}
+
+impl MetalDType {
+    pub(crate) fn from_dtype(dtype: DType) -> Result<Self> {
+        match dtype {
+            DType::Bf16 => Ok(Self::Bf16),
+            DType::Fp16 => Ok(Self::F16),
+            DType::F32 => Ok(Self::F32),
+            other => Err(Error::Unsupported(format!(
+                "Metal backend does not support dtype {other} (supported: bf16, f16, f32)"
+            ))),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::F16 => "f16",
+            Self::F32 => "f32",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Self::Bf16 => 0,
+            Self::F16 => 1,
+            Self::F32 => 2,
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn elem_bytes(self) -> usize {
+        match self {
+            Self::Bf16 | Self::F16 => 2,
+            Self::F32 => 4,
+        }
+    }
+
+    /// Apple `MPSDataType` bitmask constant for `MPSMatrixMultiplication` (`MPSCoreTypes.h`):
+    /// - `MPSDataTypeFloat32 = 0x1000_0020`
+    /// - `MPSDataTypeFloat16 = 0x1000_0010`
+    /// - `Bf16` returns `None`: Apple's `MPSMatrixMultiplication` asserts on `MPSDataTypeBFloat16`
+    ///   and must route exclusively to `gemm_tiled_bf16`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn mps_data_type(self) -> Option<u32> {
+        match self {
+            Self::F32 => Some(0x1000_0020),
+            Self::F16 => Some(0x1000_0010),
+            Self::Bf16 => None,
+        }
+    }
+}
+
+/// A buffer + byte offset binding into a unified-memory [`MetalBufferHandle`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub(crate) struct MetalBufSlice<'a> {
+    pub(crate) buf: &'a Arc<MetalBufferHandle>,
+    pub(crate) offset: usize,
+}
+
+impl<'a> MetalBufSlice<'a> {
+    #[inline]
+    pub(crate) fn new(buf: &'a Arc<MetalBufferHandle>, offset: usize) -> Self {
+        Self { buf, offset }
+    }
+}
+
+/// Metal 3D grid / threadgroup size (`MTLSize`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MTLSize {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) depth: usize,
+}
+
+impl MTLSize {
+    #[inline]
+    pub(crate) const fn d1(width: usize) -> Self {
+        Self {
+            width,
+            height: 1,
+            depth: 1,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn d2(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            depth: 1,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn d3(width: usize, height: usize, depth: usize) -> Self {
+        Self {
+            width,
+            height,
+            depth,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Uniform parameter structs (layout-identical to `strassen_kernels.metal`)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ElemParams {
+    pub(crate) count: u32,
+    pub(crate) mode: u32,
+    pub(crate) alpha: f32,
+    pub(crate) beta: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GatedParams {
+    pub(crate) rows: u32,
+    pub(crate) inner: u32,
+    pub(crate) gate_first: u32,
+    pub(crate) _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GateResidualParams {
+    pub(crate) rows: u32,
+    pub(crate) cols: u32,
+    pub(crate) gate_rows: u32,
+    pub(crate) rows_per_gate: u32,
+    pub(crate) has_gate: u32,
+    pub(crate) tanh_mode: u32,
+    pub(crate) _p0: u32,
+    pub(crate) _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BroadcastChanParams {
+    pub(crate) batch: u32,
+    pub(crate) channels: u32,
+    pub(crate) hw: u32,
+    pub(crate) is_nhwc: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CopyStridedParams {
+    pub(crate) count: u32,
+    pub(crate) ndim: u32,
+    pub(crate) shape: [u32; 6],
+    pub(crate) src_strides: [u32; 6],
+    pub(crate) dst_strides: [u32; 6],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CastParams {
+    pub(crate) count: u32,
+    pub(crate) src_dtype: u32,
+    pub(crate) dst_dtype: u32,
+    pub(crate) _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Upsample2dParams {
+    pub(crate) n: u32,
+    pub(crate) c: u32,
+    pub(crate) h_in: u32,
+    pub(crate) w_in: u32,
+    pub(crate) h_out: u32,
+    pub(crate) w_out: u32,
+    pub(crate) is_nhwc: u32,
+    pub(crate) _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Layout4dParams {
+    pub(crate) n: u32,
+    pub(crate) c: u32,
+    pub(crate) h: u32,
+    pub(crate) w: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NormParams {
+    pub(crate) rows: u32,
+    pub(crate) cols: u32,
+    pub(crate) has_weight: u32,
+    pub(crate) zero_center: u32,
+    pub(crate) has_bias: u32,
+    pub(crate) has_shift: u32,
+    pub(crate) has_scale: u32,
+    pub(crate) mod_rows: u32,
+    pub(crate) rows_per_mod: u32,
+    pub(crate) weight_dtype: u32,
+    pub(crate) eps: f32,
+    pub(crate) bias_dtype: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GroupNormParams {
+    pub(crate) batch: u32,
+    pub(crate) channels: u32,
+    pub(crate) groups: u32,
+    pub(crate) hw: u32,
+    pub(crate) has_weight: u32,
+    pub(crate) has_bias: u32,
+    pub(crate) apply_silu: u32,
+    pub(crate) weight_dtype: u32,
+    pub(crate) eps: f32,
+    pub(crate) bias_dtype: u32,
+    pub(crate) _p1: u32,
+    pub(crate) _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RopeParams {
+    pub(crate) batch: u32,
+    pub(crate) rot_seq: u32,
+    pub(crate) heads: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) rotary_dim: u32,
+    pub(crate) seq_stride: u32,
+    pub(crate) batch_stride: u32,
+    pub(crate) per_head: u32,
+    pub(crate) cos_seq_stride: u32,
+    pub(crate) cos_head_stride: u32,
+    pub(crate) _p0: u32,
+    pub(crate) _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SdpaParams {
+    pub(crate) batch: u32,
+    pub(crate) seq_q: u32,
+    pub(crate) seq_k: u32,
+    pub(crate) heads: u32,
+    pub(crate) kv_heads: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) causal: u32,
+    pub(crate) q_seq_stride: u32,
+    pub(crate) q_batch_stride: u32,
+    pub(crate) k_seq_stride: u32,
+    pub(crate) k_batch_stride: u32,
+    pub(crate) v_seq_stride: u32,
+    pub(crate) v_batch_stride: u32,
+    pub(crate) out_seq_stride: u32,
+    pub(crate) out_batch_stride: u32,
+    pub(crate) scale: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GemmParams {
+    pub(crate) m: u32,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+    pub(crate) has_bias: u32,
+    pub(crate) bias_dtype: u32,
+    pub(crate) _p0: u32,
+    pub(crate) _p1: u32,
+    pub(crate) _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Im2ColParams {
+    pub(crate) n: u32,
+    pub(crate) c_in: u32,
+    pub(crate) h_in: u32,
+    pub(crate) w_in: u32,
+    pub(crate) h_out: u32,
+    pub(crate) w_out: u32,
+    pub(crate) kh: u32,
+    pub(crate) kw: u32,
+    pub(crate) stride_h: u32,
+    pub(crate) stride_w: u32,
+    pub(crate) pad_h: u32,
+    pub(crate) pad_w: u32,
+    pub(crate) dil_h: u32,
+    pub(crate) dil_w: u32,
+    pub(crate) _p0: u32,
+    pub(crate) _p1: u32,
+}
+
+/// Ordered search paths for the precompiled `strassen_kernels_apple.metallib`.
+pub fn metallib_search_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(p) = explicit {
+        out.push(p.to_path_buf());
+    }
+    if let Ok(env_path) = std::env::var("STRASSEN_METALLIB_PATH")
+        && !env_path.is_empty()
+    {
+        out.push(PathBuf::from(env_path));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        out.push(dir.join(DEFAULT_METALLIB_FILENAME));
+        out.push(dir.join("lib").join(DEFAULT_METALLIB_FILENAME));
+    }
+    out.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("csrc")
+            .join("metal")
+            .join(DEFAULT_METALLIB_FILENAME),
+    );
+    out
+}
+
+/// Ordered search paths for the MSL source fallback (`strassen_kernels.metal`) in dev builds.
+pub fn metal_source_search_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(env_path) = std::env::var("STRASSEN_METAL_SOURCE_PATH")
+        && !env_path.is_empty()
+    {
+        out.push(PathBuf::from(env_path));
+    }
+    out.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("csrc")
+            .join("metal")
+            .join(DEFAULT_METAL_SOURCE_FILENAME),
+    );
+    out
+}
+
+#[cfg(target_os = "macos")]
+mod objc_metal {
+    use super::{MTLSize, MetalBufSlice, MetalDType};
+    use crate::{Error, Result};
+    use libloading::Library;
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    const METAL_FRAMEWORK: &str = "/System/Library/Frameworks/Metal.framework/Metal";
+    const MPS_FRAMEWORK: &str =
+        "/System/Library/Frameworks/MetalPerformanceShaders.framework/MetalPerformanceShaders";
+    const FOUNDATION_FRAMEWORK: &str =
+        "/System/Library/Frameworks/Foundation.framework/Foundation";
+    const OBJC_DYLIB: &str = "/usr/lib/libobjc.A.dylib";
+
+    /// `MTLGPUFamilyApple9` (M3/M4+ hardware BF16).
+    const MTL_GPU_FAMILY_APPLE9: i64 = 1009;
+    /// `MTLCommandBufferStatusError = 5`.
+    const MTL_CMD_BUF_STATUS_ERROR: usize = 5;
+
+    pub(crate) type Id = *mut c_void;
+    pub(crate) type Sel = *const c_void;
+
+    pub(crate) struct AutoreleasePool {
+        rt: &'static MetalObjc,
+        token: *mut c_void,
+    }
+
+    impl AutoreleasePool {
+        pub(crate) fn new(rt: &'static MetalObjc) -> Self {
+            // SAFETY: `objc_autoreleasePoolPush` creates a thread-local autorelease scope paired
+            // strictly with `objc_autoreleasePoolPop` in `Drop`.
+            let token = unsafe { (rt.pool_push)() };
+            Self { rt, token }
+        }
+    }
+
+    impl Drop for AutoreleasePool {
+        fn drop(&mut self) {
+            // SAFETY: `self.token` was returned by `objc_autoreleasePoolPush` on the current thread.
+            unsafe { (self.rt.pool_pop)(self.token) };
+        }
+    }
+
+    pub(crate) struct MetalObjc {
+        _metal: Library,
+        _mps: Option<Library>,
+        _foundation: Library,
+        _objc: Library,
+        pool_push: unsafe extern "C" fn() -> *mut c_void,
+        pool_pop: unsafe extern "C" fn(*mut c_void),
+        get_class: unsafe extern "C" fn(*const c_char) -> Id,
+        msg_id: unsafe extern "C" fn(Id, Sel) -> Id,
+        msg_void: unsafe extern "C" fn(Id, Sel),
+        msg_usize: unsafe extern "C" fn(Id, Sel) -> usize,
+        msg_cstr: unsafe extern "C" fn(Id, Sel) -> *const c_char,
+        msg_bool_i64: unsafe extern "C" fn(Id, Sel, i64) -> i8,
+        msg_id_cstr: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id,
+        msg_id_id: unsafe extern "C" fn(Id, Sel, Id) -> Id,
+        msg_id_id_err: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id,
+        msg_id_id_id_err: unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id,
+        msg_void_id: unsafe extern "C" fn(Id, Sel, Id),
+        msg_set_buf: unsafe extern "C" fn(Id, Sel, Id, usize, usize),
+        msg_set_bytes: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize),
+        msg_dispatch: unsafe extern "C" fn(Id, Sel, MTLSize, MTLSize),
+        msg_mps_desc: unsafe extern "C" fn(Id, Sel, usize, usize, usize, u32) -> Id,
+        msg_mps_matrix_init: unsafe extern "C" fn(Id, Sel, Id, usize, Id) -> Id,
+        msg_mps_matmul_init: unsafe extern "C" fn(
+            Id,
+            Sel,
+            Id,
+            bool,
+            bool,
+            usize,
+            usize,
+            usize,
+            f64,
+            f64,
+        ) -> Id,
+        msg_mps_encode: unsafe extern "C" fn(Id, Sel, Id, Id, Id, Id),
+        cls_ns_string: Id,
+        cls_ns_url: Id,
+        cls_mps_matrix_desc: Id,
+        cls_mps_matrix: Id,
+        cls_mps_matmul: Id,
+        sel_alloc: Sel,
+        sel_retain: Sel,
+        sel_release: Sel,
+        sel_supports_family: Sel,
+        sel_new_command_queue: Sel,
+        sel_command_buffer: Sel,
+        sel_compute_command_encoder: Sel,
+        sel_end_encoding: Sel,
+        sel_commit: Sel,
+        sel_wait_until_completed: Sel,
+        sel_status: Sel,
+        sel_error: Sel,
+        sel_localized_description: Sel,
+        sel_utf8_string: Sel,
+        sel_string_with_utf8: Sel,
+        sel_file_url_with_path: Sel,
+        sel_new_library_with_url: Sel,
+        sel_new_library_with_source: Sel,
+        sel_new_function_with_name: Sel,
+        sel_new_compute_pipeline: Sel,
+        sel_set_compute_pipeline: Sel,
+        sel_set_buffer: Sel,
+        sel_set_bytes: Sel,
+        sel_dispatch_threads: Sel,
+        sel_dispatch_threadgroups: Sel,
+        sel_max_total_threads_per_tg: Sel,
+        sel_mps_matrix_desc: Sel,
+        sel_mps_matrix_init: Sel,
+        sel_mps_matmul_init: Sel,
+        sel_mps_encode: Sel,
+    }
+
+    // SAFETY: Loaded Apple system frameworks, Objective-C classes, selectors, and function
+    // pointers are process-global immutable handles.
+    unsafe impl Send for MetalObjc {}
+    // SAFETY: Same immutable process-global Objective-C runtime symbols.
+    unsafe impl Sync for MetalObjc {}
+
+    static OBJC: OnceLock<std::result::Result<MetalObjc, String>> = OnceLock::new();
+
+    impl MetalObjc {
+        pub(crate) fn global() -> Result<&'static Self> {
+            OBJC.get_or_init(Self::load)
+                .as_ref()
+                .map_err(|msg| Error::Unsupported(msg.clone()))
+        }
+
+        fn load() -> std::result::Result<Self, String> {
+            // SAFETY: Loading documented macOS system frameworks at fixed system paths and
+            // transmuting `objc_msgSend` to exact C ABI signatures matching Apple headers.
+            unsafe {
+                let metal = Library::new(METAL_FRAMEWORK)
+                    .map_err(|e| format!("failed to load {METAL_FRAMEWORK}: {e}"))?;
+                let mps = Library::new(MPS_FRAMEWORK).ok();
+                let foundation = Library::new(FOUNDATION_FRAMEWORK)
+                    .map_err(|e| format!("failed to load {FOUNDATION_FRAMEWORK}: {e}"))?;
+                let objc = Library::new(OBJC_DYLIB)
+                    .map_err(|e| format!("failed to load {OBJC_DYLIB}: {e}"))?;
+
+                let sel_register = *objc
+                    .get::<unsafe extern "C" fn(*const c_char) -> Sel>(b"sel_registerName\0")
+                    .map_err(|e| format!("missing sel_registerName: {e}"))?;
+                let get_class = *objc
+                    .get::<unsafe extern "C" fn(*const c_char) -> Id>(b"objc_getClass\0")
+                    .map_err(|e| format!("missing objc_getClass: {e}"))?;
+                let pool_push = *objc
+                    .get::<unsafe extern "C" fn() -> *mut c_void>(b"objc_autoreleasePoolPush\0")
+                    .map_err(|e| format!("missing objc_autoreleasePoolPush: {e}"))?;
+                let pool_pop = *objc
+                    .get::<unsafe extern "C" fn(*mut c_void)>(b"objc_autoreleasePoolPop\0")
+                    .map_err(|e| format!("missing objc_autoreleasePoolPop: {e}"))?;
+                let send = *objc
+                    .get::<unsafe extern "C" fn()>(b"objc_msgSend\0")
+                    .map_err(|e| format!("missing objc_msgSend: {e}"))?;
+
+                let cls_ns_string = get_class(c"NSString".as_ptr());
+                let cls_ns_url = get_class(c"NSURL".as_ptr());
+                let cls_mps_matrix_desc = get_class(c"MPSMatrixDescriptor".as_ptr());
+                let cls_mps_matrix = get_class(c"MPSMatrix".as_ptr());
+                let cls_mps_matmul = get_class(c"MPSMatrixMultiplication".as_ptr());
+
+                Ok(Self {
+                    _metal: metal,
+                    _mps: mps,
+                    _foundation: foundation,
+                    _objc: objc,
+                    pool_push,
+                    pool_pop,
+                    get_class,
+                    msg_id: std::mem::transmute(send),
+                    msg_void: std::mem::transmute(send),
+                    msg_usize: std::mem::transmute(send),
+                    msg_cstr: std::mem::transmute(send),
+                    msg_bool_i64: std::mem::transmute(send),
+                    msg_id_cstr: std::mem::transmute(send),
+                    msg_id_id: std::mem::transmute(send),
+                    msg_id_id_err: std::mem::transmute(send),
+                    msg_id_id_id_err: std::mem::transmute(send),
+                    msg_void_id: std::mem::transmute(send),
+                    msg_set_buf: std::mem::transmute(send),
+                    msg_set_bytes: std::mem::transmute(send),
+                    msg_dispatch: std::mem::transmute(send),
+                    msg_mps_desc: std::mem::transmute(send),
+                    msg_mps_matrix_init: std::mem::transmute(send),
+                    msg_mps_matmul_init: std::mem::transmute(send),
+                    msg_mps_encode: std::mem::transmute(send),
+                    cls_ns_string,
+                    cls_ns_url,
+                    cls_mps_matrix_desc,
+                    cls_mps_matrix,
+                    cls_mps_matmul,
+                    sel_alloc: sel_register(c"alloc".as_ptr()),
+                    sel_retain: sel_register(c"retain".as_ptr()),
+                    sel_release: sel_register(c"release".as_ptr()),
+                    sel_supports_family: sel_register(c"supportsFamily:".as_ptr()),
+                    sel_new_command_queue: sel_register(c"newCommandQueue".as_ptr()),
+                    sel_command_buffer: sel_register(c"commandBuffer".as_ptr()),
+                    sel_compute_command_encoder: sel_register(c"computeCommandEncoder".as_ptr()),
+                    sel_end_encoding: sel_register(c"endEncoding".as_ptr()),
+                    sel_commit: sel_register(c"commit".as_ptr()),
+                    sel_wait_until_completed: sel_register(c"waitUntilCompleted".as_ptr()),
+                    sel_status: sel_register(c"status".as_ptr()),
+                    sel_error: sel_register(c"error".as_ptr()),
+                    sel_localized_description: sel_register(c"localizedDescription".as_ptr()),
+                    sel_utf8_string: sel_register(c"UTF8String".as_ptr()),
+                    sel_string_with_utf8: sel_register(c"stringWithUTF8String:".as_ptr()),
+                    sel_file_url_with_path: sel_register(c"fileURLWithPath:".as_ptr()),
+                    sel_new_library_with_url: sel_register(c"newLibraryWithURL:error:".as_ptr()),
+                    sel_new_library_with_source: sel_register(
+                        c"newLibraryWithSource:options:error:".as_ptr(),
+                    ),
+                    sel_new_function_with_name: sel_register(c"newFunctionWithName:".as_ptr()),
+                    sel_new_compute_pipeline: sel_register(
+                        c"newComputePipelineStateWithFunction:error:".as_ptr(),
+                    ),
+                    sel_set_compute_pipeline: sel_register(
+                        c"setComputePipelineState:".as_ptr(),
+                    ),
+                    sel_set_buffer: sel_register(c"setBuffer:offset:atIndex:".as_ptr()),
+                    sel_set_bytes: sel_register(c"setBytes:length:atIndex:".as_ptr()),
+                    sel_dispatch_threads: sel_register(
+                        c"dispatchThreads:threadsPerThreadgroup:".as_ptr(),
+                    ),
+                    sel_dispatch_threadgroups: sel_register(
+                        c"dispatchThreadgroups:threadsPerThreadgroup:".as_ptr(),
+                    ),
+                    sel_max_total_threads_per_tg: sel_register(
+                        c"maxTotalThreadsPerThreadgroup".as_ptr(),
+                    ),
+                    sel_mps_matrix_desc: sel_register(
+                        c"matrixDescriptorWithRows:columns:rowBytes:dataType:".as_ptr(),
+                    ),
+                    sel_mps_matrix_init: sel_register(
+                        c"initWithBuffer:offset:descriptor:".as_ptr(),
+                    ),
+                    sel_mps_matmul_init: sel_register(
+                        c"initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"
+                            .as_ptr(),
+                    ),
+                    sel_mps_encode: sel_register(
+                        c"encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:".as_ptr(),
+                    ),
+                })
+            }
+        }
+
+        pub(crate) fn has_mps(&self) -> bool {
+            !self.cls_mps_matrix_desc.is_null()
+                && !self.cls_mps_matrix.is_null()
+                && !self.cls_mps_matmul.is_null()
+        }
+
+        pub(crate) fn supports_apple9(&self, device: Id) -> bool {
+            // SAFETY: `device` is a valid `id<MTLDevice>`; Objective-C `BOOL` is `signed char`.
+            unsafe { (self.msg_bool_i64)(device, self.sel_supports_family, MTL_GPU_FAMILY_APPLE9) != 0 }
+        }
+
+        pub(crate) fn ns_string(&self, s: &str) -> Result<Id> {
+            let cstr = CString::new(s)
+                .map_err(|_| Error::Config("string contains interior NUL byte".into()))?;
+            // SAFETY: `cls_ns_string` is `NSString`, `cstr` is valid NUL-terminated UTF-8.
+            let obj = unsafe { (self.msg_id_cstr)(self.cls_ns_string, self.sel_string_with_utf8, cstr.as_ptr()) };
+            if obj.is_null() {
+                return Err(Error::Kernel("NSString stringWithUTF8String: returned null".into()));
+            }
+            Ok(obj)
+        }
+
+        pub(crate) fn format_ns_error(&self, err: Id) -> String {
+            if err.is_null() {
+                return "unknown Metal error".to_owned();
+            }
+            // SAFETY: `err` is a non-null `NSError*` returned by Metal.
+            unsafe {
+                let desc = (self.msg_id)(err, self.sel_localized_description);
+                if desc.is_null() {
+                    return "unknown Metal error".to_owned();
+                }
+                let ptr = (self.msg_cstr)(desc, self.sel_utf8_string);
+                if ptr.is_null() {
+                    "unknown Metal error".to_owned()
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                }
+            }
+        }
+
+        pub(crate) fn retain(&self, obj: Id) -> Id {
+            if !obj.is_null() {
+                // SAFETY: `obj` is a valid Objective-C object.
+                unsafe { (self.msg_id)(obj, self.sel_retain) }
+            } else {
+                obj
+            }
+        }
+
+        pub(crate) fn release(&self, obj: Id) {
+            if !obj.is_null() {
+                // SAFETY: `obj` is a retained Objective-C object owned by the caller.
+                unsafe { (self.msg_void)(obj, self.sel_release) };
+            }
+        }
+
+        pub(crate) fn new_command_queue(&self, device: Id) -> Result<Id> {
+            // SAFETY: `device` is a valid `id<MTLDevice>`.
+            let q = unsafe { (self.msg_id)(device, self.sel_new_command_queue) };
+            if q.is_null() {
+                return Err(Error::Kernel("MTLDevice newCommandQueue returned null".into()));
+            }
+            Ok(q)
+        }
+
+        pub(crate) fn load_library_from_url(&self, device: Id, path: &Path) -> Result<Id> {
+            let _pool = AutoreleasePool::new(self);
+            let path_str = path.to_string_lossy();
+            let ns_path = self.ns_string(&path_str)?;
+            // SAFETY: `cls_ns_url` is `NSURL` and `ns_path` is a valid `NSString*`.
+            let url = unsafe { (self.msg_id_id)(self.cls_ns_url, self.sel_file_url_with_path, ns_path) };
+            if url.is_null() {
+                return Err(Error::Kernel(format!(
+                    "NSURL fileURLWithPath: failed for {}",
+                    path.display()
+                )));
+            }
+            let mut err: Id = std::ptr::null_mut();
+            // SAFETY: `device` is `id<MTLDevice>`, `url` is `NSURL*`, `&mut err` receives `NSError*`.
+            let lib = unsafe {
+                (self.msg_id_id_err)(device, self.sel_new_library_with_url, url, &mut err)
+            };
+            if lib.is_null() {
+                return Err(Error::Kernel(format!(
+                    "newLibraryWithURL:error: failed for {}: {}",
+                    path.display(),
+                    self.format_ns_error(err)
+                )));
+            }
+            Ok(lib)
+        }
+
+        pub(crate) fn compile_library_from_source(&self, device: Id, source: &str) -> Result<Id> {
+            let _pool = AutoreleasePool::new(self);
+            let ns_src = self.ns_string(source)?;
+            let mut err: Id = std::ptr::null_mut();
+            // SAFETY: `device` is `id<MTLDevice>`, `ns_src` is `NSString*`, `options` is nil (defaults).
+            let lib = unsafe {
+                (self.msg_id_id_id_err)(
+                    device,
+                    self.sel_new_library_with_source,
+                    ns_src,
+                    std::ptr::null_mut(),
+                    &mut err,
+                )
+            };
+            if lib.is_null() {
+                return Err(Error::Kernel(format!(
+                    "Metal shader compilation failed: {}",
+                    self.format_ns_error(err)
+                )));
+            }
+            Ok(lib)
+        }
+
+        pub(crate) fn new_compute_pipeline(&self, device: Id, library: Id, fn_name: &str) -> Result<Id> {
+            let _pool = AutoreleasePool::new(self);
+            let ns_name = self.ns_string(fn_name)?;
+            // SAFETY: `library` is a valid `id<MTLLibrary>`; `newFunctionWithName:` returns +1 retained.
+            let func = unsafe { (self.msg_id_id)(library, self.sel_new_function_with_name, ns_name) };
+            if func.is_null() {
+                return Err(Error::Kernel(format!(
+                    "Metal kernel function {fn_name:?} not found in MTLLibrary"
+                )));
+            }
+            let mut err: Id = std::ptr::null_mut();
+            // SAFETY: `device` is `id<MTLDevice>` and `func` is a valid `id<MTLFunction>`.
+            let pso = unsafe {
+                (self.msg_id_id_err)(device, self.sel_new_compute_pipeline, func, &mut err)
+            };
+            self.release(func);
+            if pso.is_null() {
+                return Err(Error::Kernel(format!(
+                    "failed to build MTLComputePipelineState for {fn_name:?}: {}",
+                    self.format_ns_error(err)
+                )));
+            }
+            Ok(pso)
+        }
+
+        pub(crate) fn command_buffer_retained(&self, queue: Id) -> Result<Id> {
+            let _pool = AutoreleasePool::new(self);
+            // SAFETY: `queue` is a valid `id<MTLCommandQueue>`.
+            let cb = unsafe { (self.msg_id)(queue, self.sel_command_buffer) };
+            if cb.is_null() {
+                return Err(Error::Kernel("MTLCommandQueue commandBuffer returned null".into()));
+            }
+            Ok(self.retain(cb))
+        }
+
+        pub(crate) fn commit_and_wait(&self, cmd_buf: Id) -> Result<()> {
+            let _pool = AutoreleasePool::new(self);
+            // SAFETY: `cmd_buf` is a valid retained `id<MTLCommandBuffer>`.
+            unsafe {
+                (self.msg_void)(cmd_buf, self.sel_commit);
+                (self.msg_void)(cmd_buf, self.sel_wait_until_completed);
+                let status = (self.msg_usize)(cmd_buf, self.sel_status);
+                if status == MTL_CMD_BUF_STATUS_ERROR {
+                    let err = (self.msg_id)(cmd_buf, self.sel_error);
+                    let msg = self.format_ns_error(err);
+                    return Err(Error::Kernel(format!("Metal command buffer failed: {msg}")));
+                }
+            }
+            Ok(())
+        }
+
+        pub(crate) fn encode_compute<P: Copy>(
+            &self,
+            cmd_buf: Id,
+            pso: Id,
+            buffers: &[MetalBufSlice<'_>],
+            params: &P,
+            grid: MTLSize,
+            threadgroup: MTLSize,
+            use_threadgroups: bool,
+        ) -> Result<()> {
+            let _pool = AutoreleasePool::new(self);
+            // SAFETY: `cmd_buf` is an uncommitted `id<MTLCommandBuffer>`, `pso` is a valid
+            // `id<MTLComputePipelineState>`, and every `MetalBufSlice` holds a live `MTLBuffer`.
+            unsafe {
+                let enc = (self.msg_id)(cmd_buf, self.sel_compute_command_encoder);
+                if enc.is_null() {
+                    return Err(Error::Kernel(
+                        "MTLCommandBuffer computeCommandEncoder returned null".into(),
+                    ));
+                }
+                (self.msg_void_id)(enc, self.sel_set_compute_pipeline, pso);
+                for (idx, b) in buffers.iter().enumerate() {
+                    let raw_buf = b.buf.raw_mtl_buffer();
+                    if raw_buf.is_null() {
+                        (self.msg_void)(enc, self.sel_end_encoding);
+                        return Err(Error::Kernel(format!(
+                            "Metal compute buffer slot {idx} has null MTLBuffer handle"
+                        )));
+                    }
+                    (self.msg_set_buf)(enc, self.sel_set_buffer, raw_buf, b.offset, idx);
+                }
+                let param_ptr = (params as *const P).cast::<c_void>();
+                (self.msg_set_bytes)(
+                    enc,
+                    self.sel_set_bytes,
+                    param_ptr,
+                    std::mem::size_of::<P>(),
+                    buffers.len(),
+                );
+                if use_threadgroups {
+                    (self.msg_dispatch)(enc, self.sel_dispatch_threadgroups, grid, threadgroup);
+                } else {
+                    (self.msg_dispatch)(enc, self.sel_dispatch_threads, grid, threadgroup);
+                }
+                (self.msg_void)(enc, self.sel_end_encoding);
+            }
+            Ok(())
+        }
+
+        pub(crate) fn max_threads_per_threadgroup(&self, pso: Id) -> usize {
+            // SAFETY: `pso` is a valid `id<MTLComputePipelineState>`.
+            unsafe { (self.msg_usize)(pso, self.sel_max_total_threads_per_tg) }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn encode_mps_matmul_nt(
+            &self,
+            device: Id,
+            cmd_buf: Id,
+            a: MetalBufSlice<'_>,
+            b: MetalBufSlice<'_>,
+            c: MetalBufSlice<'_>,
+            m: usize,
+            n: usize,
+            k: usize,
+            dtype: MetalDType,
+        ) -> Result<()> {
+            if !self.has_mps() {
+                return Err(Error::Unsupported(
+                    "MetalPerformanceShaders classes unavailable on this host".into(),
+                ));
+            }
+            let Some(mps_dt) = dtype.mps_data_type() else {
+                return Err(Error::Unsupported(format!(
+                    "MPSMatrixMultiplication does not support {dtype:?}"
+                )));
+            };
+            let raw_a = a.buf.raw_mtl_buffer();
+            let raw_b = b.buf.raw_mtl_buffer();
+            let raw_c = c.buf.raw_mtl_buffer();
+            if raw_a.is_null() || raw_b.is_null() || raw_c.is_null() {
+                return Err(Error::Kernel(
+                    "MPSMatrixMultiplication received null MTLBuffer handle".into(),
+                ));
+            }
+            let _pool = AutoreleasePool::new(self);
+            let elem_bytes = dtype.elem_bytes();
+            // SAFETY: All MPS classes, descriptors, buffers, and dimensions are validated above;
+            // retained alloc+init objects are explicitly released before returning.
+            unsafe {
+                let desc_a = (self.msg_mps_desc)(
+                    self.cls_mps_matrix_desc,
+                    self.sel_mps_matrix_desc,
+                    m,
+                    k,
+                    k * elem_bytes,
+                    mps_dt,
+                );
+                let desc_b = (self.msg_mps_desc)(
+                    self.cls_mps_matrix_desc,
+                    self.sel_mps_matrix_desc,
+                    n,
+                    k,
+                    k * elem_bytes,
+                    mps_dt,
+                );
+                let desc_c = (self.msg_mps_desc)(
+                    self.cls_mps_matrix_desc,
+                    self.sel_mps_matrix_desc,
+                    m,
+                    n,
+                    n * elem_bytes,
+                    mps_dt,
+                );
+                if desc_a.is_null() || desc_b.is_null() || desc_c.is_null() {
+                    return Err(Error::Kernel(
+                        "MPSMatrixDescriptor creation returned null".into(),
+                    ));
+                }
+
+                let mat_a = (self.msg_mps_matrix_init)(
+                    (self.msg_id)(self.cls_mps_matrix, self.sel_alloc),
+                    self.sel_mps_matrix_init,
+                    raw_a,
+                    a.offset,
+                    desc_a,
+                );
+                let mat_b = (self.msg_mps_matrix_init)(
+                    (self.msg_id)(self.cls_mps_matrix, self.sel_alloc),
+                    self.sel_mps_matrix_init,
+                    raw_b,
+                    b.offset,
+                    desc_b,
+                );
+                let mat_c = (self.msg_mps_matrix_init)(
+                    (self.msg_id)(self.cls_mps_matrix, self.sel_alloc),
+                    self.sel_mps_matrix_init,
+                    raw_c,
+                    c.offset,
+                    desc_c,
+                );
+
+                let op = (self.msg_mps_matmul_init)(
+                    (self.msg_id)(self.cls_mps_matmul, self.sel_alloc),
+                    self.sel_mps_matmul_init,
+                    device,
+                    false, // transposeLeft = false (A is [M, K])
+                    true,  // transposeRight = true (B is [N, K])
+                    m,
+                    n,
+                    k,
+                    1.0f64,
+                    0.0f64,
+                );
+
+                let ok = !mat_a.is_null() && !mat_b.is_null() && !mat_c.is_null() && !op.is_null();
+                if ok {
+                    (self.msg_mps_encode)(op, self.sel_mps_encode, cmd_buf, mat_a, mat_b, mat_c);
+                }
+
+                self.release(op);
+                self.release(mat_c);
+                self.release(mat_b);
+                self.release(mat_a);
+
+                if !ok {
+                    return Err(Error::Kernel(
+                        "MPSMatrixMultiplication object creation returned null".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) struct RawHandle(pub(crate) Id);
+
+    // SAFETY: Metal queue, library, pipeline state, and command buffer handles are thread-safe
+    // when access to mutable command buffers is serialized by a `Mutex`.
+    unsafe impl Send for RawHandle {}
+    // SAFETY: Pipeline states and libraries are immutable after creation; command buffers are
+    // guarded by `Mutex`.
+    unsafe impl Sync for RawHandle {}
+
+    /// RAII guard for a retained Objective-C handle during initialization (releases on drop
+    /// unless explicitly transferred via `into_raw`).
+    pub(crate) struct OwnedObjc {
+        rt: &'static MetalObjc,
+        id: Id,
+    }
+
+    impl OwnedObjc {
+        pub(crate) fn new(rt: &'static MetalObjc, id: Id) -> Self {
+            Self { rt, id }
+        }
+
+        pub(crate) fn into_raw(mut self) -> RawHandle {
+            let id = self.id;
+            self.id = std::ptr::null_mut();
+            RawHandle(id)
+        }
+    }
+
+    impl Drop for OwnedObjc {
+        fn drop(&mut self) {
+            if !self.id.is_null() {
+                self.rt.release(self.id);
+                self.id = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub(crate) struct PendingCmdBuf {
+        pub(crate) handle: Option<RawHandle>,
+        pub(crate) encoded_ops: usize,
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MAX_BATCHED_OPS: usize = 512;
+
+/// Safe Apple Silicon Metal execution context holding the unified-memory [`MetalBufferPool`],
+/// `MTLCommandQueue`, `MTLLibrary`, pipeline-state cache, and batched `MTLCommandBuffer`.
+pub struct MetalContext {
+    pool: MetalBufferPool,
+    supports_apple9: bool,
+    dummy_buf: Arc<MetalBufferHandle>,
+    #[cfg(target_os = "macos")]
+    rt: &'static objc_metal::MetalObjc,
+    #[cfg(target_os = "macos")]
+    device: *mut c_void,
+    #[cfg(target_os = "macos")]
+    queue: objc_metal::RawHandle,
+    #[cfg(target_os = "macos")]
+    library: objc_metal::RawHandle,
+    #[cfg(target_os = "macos")]
+    pipelines: Mutex<HashMap<String, objc_metal::RawHandle>>,
+    #[cfg(target_os = "macos")]
+    commit_lock: Mutex<()>,
+    #[cfg(target_os = "macos")]
+    pending: Mutex<objc_metal::PendingCmdBuf>,
+}
+
+// SAFETY: All Metal object pointers inside `MetalContext` are thread-safe or guarded by `Mutex`.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MetalContext {}
+// SAFETY: Pipeline cache, commit serialization, and pending command buffer are protected by
+// `Mutex`; `MTLDevice` and `MTLCommandQueue` are thread-safe per Apple Metal specification.
+#[cfg(target_os = "macos")]
+unsafe impl Sync for MetalContext {}
+
+impl std::fmt::Debug for MetalContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalContext")
+            .field("device", &self.pool.device_name())
+            .field("supports_apple9", &self.supports_apple9)
+            .field("used_bytes", &self.pool.used_bytes())
+            .field("budget_bytes", &self.pool.budget_bytes())
+            .finish()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalContext {
+    fn drop(&mut self) {
+        let _ = self.sync();
+        if let Ok(mut cache) = self.pipelines.lock() {
+            for (_, pso) in cache.drain() {
+                self.rt.release(pso.0);
+            }
+        }
+        self.rt.release(self.library.0);
+        self.rt.release(self.queue.0);
+    }
+}
+
+impl MetalContext {
+    /// Initialize a live Apple Silicon Metal context (`MTLDevice`, `MTLCommandQueue`,
+    /// `MTLLibrary`, unified-memory [`MetalBufferPool`]).
+    ///
+    /// Loads precompiled `strassen_kernels_apple.metallib` if found, falling back cleanly to
+    /// runtime MSL compilation of `strassen_kernels.metal` for local development.
+    pub fn new(budget_override: Option<usize>, metallib_path: Option<&Path>) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let pool = MetalBufferPool::system_default(budget_override).map_err(map_metal_err)?;
+            let rt = objc_metal::MetalObjc::global()?;
+            let device = pool.raw_mtl_device();
+            if device.is_null() {
+                return Err(Error::Unsupported(
+                    "MetalBufferPool returned null MTLDevice".into(),
+                ));
+            }
+            let supports_apple9 = rt.supports_apple9(device);
+            let queue_guard = objc_metal::OwnedObjc::new(rt, rt.new_command_queue(device)?);
+
+            // Load precompiled `.metallib` first; fall back to runtime source compile in dev.
+            let mut library_guard: Option<objc_metal::OwnedObjc> = None;
+            let mut last_err = None;
+            for cand in metallib_search_candidates(metallib_path) {
+                if cand.is_file() {
+                    match rt.load_library_from_url(device, &cand) {
+                        Ok(lib) => {
+                            library_guard = Some(objc_metal::OwnedObjc::new(rt, lib));
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+            if library_guard.is_none() {
+                for src_path in metal_source_search_candidates() {
+                    if src_path.is_file() {
+                        let source = std::fs::read_to_string(&src_path)?;
+                        match rt.compile_library_from_source(device, &source) {
+                            Ok(lib) => {
+                                library_guard = Some(objc_metal::OwnedObjc::new(rt, lib));
+                                break;
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                }
+            }
+            let library_guard = library_guard.ok_or_else(|| {
+                last_err.unwrap_or_else(|| {
+                    Error::Kernel(format!(
+                        "could not find {DEFAULT_METALLIB_FILENAME} or {DEFAULT_METAL_SOURCE_FILENAME}; \
+                         build with crates/strassen/scripts/build_metallib.sh or set STRASSEN_METALLIB_PATH"
+                    ))
+                })
+            })?;
+
+            let dummy_buf = pool.alloc(256).map_err(map_metal_err)?;
+
+            Ok(Self {
+                pool,
+                supports_apple9,
+                dummy_buf,
+                rt,
+                device,
+                queue: queue_guard.into_raw(),
+                library: library_guard.into_raw(),
+                pipelines: Mutex::new(HashMap::new()),
+                commit_lock: Mutex::new(()),
+                pending: Mutex::new(objc_metal::PendingCmdBuf {
+                    handle: None,
+                    encoded_ops: 0,
+                }),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (budget_override, metallib_path);
+            Err(Error::Unsupported(
+                "Metal GPU execution is only available on macOS (Apple Silicon)".into(),
+            ))
+        }
+    }
+
+    /// Underlying unified-memory [`MetalBufferPool`].
+    #[inline]
+    pub fn pool(&self) -> &MetalBufferPool {
+        &self.pool
+    }
+
+    /// Metal GPU name (`MTLDevice.name`).
+    #[inline]
+    pub fn device_name(&self) -> &str {
+        self.pool.device_name()
+    }
+
+    /// Whether the active Apple Silicon GPU supports `MTLGPUFamilyApple9` (M3/M4+).
+    #[inline]
+    pub fn supports_apple9(&self) -> bool {
+        self.supports_apple9
+    }
+
+    /// Small zeroed placeholder buffer for optional shader bindings (`weight`/`bias`/`gate` = None).
+    #[inline]
+    pub(crate) fn dummy_slice(&self) -> MetalBufSlice<'_> {
+        MetalBufSlice::new(&self.dummy_buf, 0)
+    }
+
+    /// Commit any pending batched commands and block until the GPU finishes executing them.
+    ///
+    /// Serialized under `commit_lock` so concurrent callers cannot observe an earlier command
+    /// buffer still in flight and command buffers are never committed out of order.
+    pub fn sync(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let _commit_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cb = {
+                let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                guard.encoded_ops = 0;
+                guard.handle.take()
+            };
+            if let Some(raw) = cb {
+                let res = self.rt.commit_and_wait(raw.0);
+                self.rt.release(raw.0);
+                res?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pipeline_for(&self, kernel_name: &str) -> Result<*mut c_void> {
+        {
+            let cache = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pso) = cache.get(kernel_name) {
+                return Ok(pso.0);
+            }
+        }
+        let pso = self
+            .rt
+            .new_compute_pipeline(self.device, self.library.0, kernel_name)?;
+        let mut cache = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(kernel_name) {
+            self.rt.release(pso);
+            return Ok(existing.0);
+        }
+        cache.insert(kernel_name.to_owned(), objc_metal::RawHandle(pso));
+        Ok(pso)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn dispatch_kernel<P: Copy>(
+        &self,
+        kernel_name: &str,
+        buffers: &[MetalBufSlice<'_>],
+        params: &P,
+        grid: MTLSize,
+        threadgroup: MTLSize,
+        use_threadgroups: bool,
+    ) -> Result<()> {
+        let pso = self.pipeline_for(kernel_name)?;
+        let tg_threads = threadgroup
+            .width
+            .saturating_mul(threadgroup.height)
+            .saturating_mul(threadgroup.depth);
+        let max_tg = self.rt.max_threads_per_threadgroup(pso);
+        if tg_threads == 0 || tg_threads > max_tg {
+            return Err(Error::Kernel(format!(
+                "Metal kernel {kernel_name:?} threadgroup size {tg_threads} exceeds \
+                 pipeline maxTotalThreadsPerThreadgroup ({max_tg})"
+            )));
+        }
+        let should_flush = {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.handle.is_none() {
+                let cb = self.rt.command_buffer_retained(self.queue.0)?;
+                guard.handle = Some(objc_metal::RawHandle(cb));
+                guard.encoded_ops = 0;
+            }
+            let cb_id = guard.handle.as_ref().expect("just created").0;
+            self.rt.encode_compute(
+                cb_id,
+                pso,
+                buffers,
+                params,
+                grid,
+                threadgroup,
+                use_threadgroups,
+            )?;
+            guard.encoded_ops += 1;
+            guard.encoded_ops >= MAX_BATCHED_OPS
+        };
+        if should_flush {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn dispatch_kernel<P: Copy>(
+        &self,
+        _kernel_name: &str,
+        _buffers: &[MetalBufSlice<'_>],
+        _params: &P,
+        _grid: MTLSize,
+        _threadgroup: MTLSize,
+        _use_threadgroups: bool,
+    ) -> Result<()> {
+        Err(Error::Unsupported(
+            "Metal compute dispatch requires macOS (Apple Silicon)".into(),
+        ))
+    }
+
+    fn dispatch_1d<P: Copy>(
+        &self,
+        kernel_name: &str,
+        buffers: &[MetalBufSlice<'_>],
+        params: &P,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        let tg_w = {
+            let pso = self.pipeline_for(kernel_name)?;
+            self.rt.max_threads_per_threadgroup(pso).clamp(1, 256).min(count)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let tg_w = count.min(256);
+        self.dispatch_kernel(
+            kernel_name,
+            buffers,
+            params,
+            MTLSize::d1(count),
+            MTLSize::d1(tg_w),
+            false,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Typed Strassen kernel dispatch entrypoints
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn silu(
+        &self,
+        x: MetalBufSlice<'_>,
+        out: MetalBufSlice<'_>,
+        count: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let p = ElemParams {
+            count: to_u32(count, "silu.count")?,
+            mode: 0,
+            alpha: 0.0,
+            beta: 0.0,
+        };
+        self.dispatch_1d(&format!("silu_{}", dtype.suffix()), &[x, out], &p, count)
+    }
+
+    pub(crate) fn gelu(
+        &self,
+        x: MetalBufSlice<'_>,
+        out: MetalBufSlice<'_>,
+        count: usize,
+        tanh_approx: bool,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let p = ElemParams {
+            count: to_u32(count, "gelu.count")?,
+            mode: u32::from(tanh_approx),
+            alpha: 0.0,
+            beta: 0.0,
+        };
+        self.dispatch_1d(&format!("gelu_{}", dtype.suffix()), &[x, out], &p, count)
+    }
+
+    pub(crate) fn swiglu(
+        &self,
+        x: MetalBufSlice<'_>,
+        out: MetalBufSlice<'_>,
+        rows: usize,
+        inner: usize,
+        gate_first: bool,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let total = rows
+            .checked_mul(inner)
+            .ok_or_else(|| Error::Config("swiglu element count overflow".into()))?;
+        let p = GatedParams {
+            rows: to_u32(rows, "swiglu.rows")?,
+            inner: to_u32(inner, "swiglu.inner")?,
+            gate_first: u32::from(gate_first),
+            _pad: 0,
+        };
+        self.dispatch_1d(&format!("swiglu_{}", dtype.suffix()), &[x, out], &p, total)
+    }
+
+    pub(crate) fn swiglu_split(
+        &self,
+        gate: MetalBufSlice<'_>,
+        up: MetalBufSlice<'_>,
+        out: MetalBufSlice<'_>,
+        count: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let p = ElemParams {
+            count: to_u32(count, "swiglu_split.count")?,
+            mode: 0,
+            alpha: 0.0,
+            beta: 0.0,
+        };
+        self.dispatch_1d(
+            &format!("swiglu_split_{}", dtype.suffix()),
+            &[gate, up, out],
+            &p,
+            count,
+        )
+    }
+
+    pub(crate) fn geglu(
+        &self,
+        x: MetalBufSlice<'_>,
+        out: MetalBufSlice<'_>,
+        rows: usize,
+        inner: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let total = rows
+            .checked_mul(inner)
+            .ok_or_else(|| Error::Config("geglu element count overflow".into()))?;
+        let p = GatedParams {
+            rows: to_u32(rows, "geglu.rows")?,
+            inner: to_u32(inner, "geglu.inner")?,
+            gate_first: 0,
+            _pad: 0,
+        };
+        self.dispatch_1d(&format!("geglu_{}", dtype.suffix()), &[x, out], &p, total)
+    }
+
+    pub(crate) fn sigmoid_mul(
+        &self,
+        x: MetalBufSlice<'_>,
+        gate: MetalBufSlice<'_>,
+        out: MetalBufSlice<'_>,
+        count: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let p = ElemParams {
+            count: to_u32(count, "sigmoid_mul.count")?,
+            mode: 0,
+            alpha: 0.0,
+            beta: 0.0,
+        };
+        self.dispatch_1d(
+            &format!("sigmoid_mul_{}", dtype.suffix()),
+            &[x, gate, out],
+            &p,
+            count,
+        )
+    }
+
+    pub(crate) fn add_in_place(
+        &self,
+        x: MetalBufSlice<'_>,
+        y: MetalBufSlice<'_>,
+        count: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let p = ElemParams {
+            count: to_u32(count, "add_in_place.count")?,
+            mode: 0,
+            alpha: 0.0,
+            beta: 0.0,
+        };
+        self.dispatch_1d(
+            &format!("add_in_place_{}", dtype.suffix()),
+            &[x, y],
+            &p,
+            count,
+        )
+    }
+
+    pub(crate) fn scale_in_place(
+        &self,
+        x: MetalBufSlice<'_>,
+        scale: f32,
+        count: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let p = ElemParams {
+            count: to_u32(count, "scale_in_place.count")?,
+            mode: 0,
+            alpha: scale,
+            beta: 0.0,
+        };
+        self.dispatch_1d(
+            &format!("scale_in_place_{}", dtype.suffix()),
+            &[x],
+            &p,
+            count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gate_residual_in_place(
+        &self,
+        x: MetalBufSlice<'_>,
+        y: MetalBufSlice<'_>,
+        gate: Option<MetalBufSlice<'_>>,
+        rows: usize,
+        cols: usize,
+        gate_rows: usize,
+        rows_per_gate: usize,
+        tanh_mode: bool,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let total = rows
+            .checked_mul(cols)
+            .ok_or_else(|| Error::Config("gate_residual element count overflow".into()))?;
+        let p = GateResidualParams {
+            rows: to_u32(rows, "gate_residual.rows")?,
+            cols: to_u32(cols, "gate_residual.cols")?,
+            gate_rows: to_u32(gate_rows, "gate_residual.gate_rows")?,
+            rows_per_gate: to_u32(rows_per_gate.max(1), "gate_residual.rows_per_gate")?,
+            has_gate: u32::from(gate.is_some()),
+            tanh_mode: u32::from(tanh_mode),
+            _p0: 0,
+            _p1: 0,
+        };
+        let g = gate.unwrap_or_else(|| self.dummy_slice());
+        self.dispatch_1d(
+            &format!("gate_residual_in_place_{}", dtype.suffix()),
+            &[x, y, g],
+            &p,
+            total,
+        )
+    }
+
+    pub(crate) fn broadcast_channel_add_in_place(
+        &self,
+        x: MetalBufSlice<'_>,
+        bias: MetalBufSlice<'_>,
+        batch: usize,
+        channels: usize,
+        hw: usize,
+        is_nhwc: bool,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let total = batch
+            .checked_mul(channels)
+            .and_then(|v| v.checked_mul(hw))
+            .ok_or_else(|| Error::Config("broadcast_channel_add element count overflow".into()))?;
+        let p = BroadcastChanParams {
+            batch: to_u32(batch, "broadcast_channel_add.batch")?,
+            channels: to_u32(channels, "broadcast_channel_add.channels")?,
+            hw: to_u32(hw, "broadcast_channel_add.hw")?,
+            is_nhwc: u32::from(is_nhwc),
+        };
+        self.dispatch_1d(
+            &format!("broadcast_channel_add_in_place_{}", dtype.suffix()),
+            &[x, bias],
+            &p,
+            total,
+        )
+    }
+
+    pub(crate) fn cfg_blend(
+        &self,
+        uncond: MetalBufSlice<'_>,
+        cond: MetalBufSlice<'_>,
+        out: MetalBufSlice<'_>,
+        guidance: f32,
+        count: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let p = ElemParams {
+            count: to_u32(count, "cfg_blend.count")?,
+            mode: 0,
+            alpha: guidance,
+            beta: 0.0,
+        };
+        self.dispatch_1d(
+            &format!("cfg_blend_{}", dtype.suffix()),
+            &[uncond, cond, out],
+            &p,
+            count,
+        )
+    }
+
+    pub(crate) fn euler_step_in_place(
+        &self,
+        x: MetalBufSlice<'_>,
+        pred: MetalBufSlice<'_>,
+        dt: f32,
+        count: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let p = ElemParams {
+            count: to_u32(count, "euler_step.count")?,
+            mode: 0,
+            alpha: dt,
+            beta: 0.0,
+        };
+        self.dispatch_1d(
+            &format!("euler_step_in_place_{}", dtype.suffix()),
+            &[x, pred],
+            &p,
+            count,
+        )
+    }
+
+    pub(crate) fn copy_strided(
+        &self,
+        src: MetalBufSlice<'_>,
+        dst: MetalBufSlice<'_>,
+        shape: &[usize],
+        src_strides: &[usize],
+        dst_strides: &[usize],
+        dtype: MetalDType,
+    ) -> Result<()> {
+        if shape.len() > 6 || src_strides.len() != shape.len() || dst_strides.len() != shape.len() {
+            return Err(Error::Config(format!(
+                "Metal copy_strided invalid rank/strides: shape.len()={}, src_strides.len()={}, dst_strides.len()={} (max rank 6)",
+                shape.len(),
+                src_strides.len(),
+                dst_strides.len()
+            )));
+        }
+        let count: usize = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::Config("copy_strided element count overflow".into()))?;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut sh = [1u32; 6];
+        let mut ss = [0u32; 6];
+        let mut ds = [0u32; 6];
+        for i in 0..shape.len() {
+            sh[i] = to_u32(shape[i], "copy_strided.shape")?;
+            ss[i] = to_u32(src_strides[i], "copy_strided.src_strides")?;
+            ds[i] = to_u32(dst_strides[i], "copy_strided.dst_strides")?;
+        }
+        let p = CopyStridedParams {
+            count: to_u32(count, "copy_strided.count")?,
+            ndim: shape.len() as u32,
+            shape: sh,
+            src_strides: ss,
+            dst_strides: ds,
+        };
+        self.dispatch_1d(
+            &format!("copy_strided_{}", dtype.suffix()),
+            &[src, dst],
+            &p,
+            count,
+        )
+    }
+
+    pub(crate) fn cast_dtype(
+        &self,
+        src: MetalBufSlice<'_>,
+        dst: MetalBufSlice<'_>,
+        count: usize,
+        src_dtype: MetalDType,
+        dst_dtype: MetalDType,
+    ) -> Result<()> {
+        let p = CastParams {
+            count: to_u32(count, "cast_dtype.count")?,
+            src_dtype: src_dtype.code(),
+            dst_dtype: dst_dtype.code(),
+            _pad: 0,
+        };
+        self.dispatch_1d("cast_dtype", &[src, dst], &p, count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upsample_nearest_2d(
+        &self,
+        x: MetalBufSlice<'_>,
+        out: MetalBufSlice<'_>,
+        n: usize,
+        c: usize,
+        h_in: usize,
+        w_in: usize,
+        h_out: usize,
+        w_out: usize,
+        is_nhwc: bool,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let total = n
+            .checked_mul(c)
+            .and_then(|v| v.checked_mul(h_out))
+            .and_then(|v| v.checked_mul(w_out))
+            .ok_or_else(|| Error::Config("upsample_nearest_2d element count overflow".into()))?;
+        let p = Upsample2dParams {
+            n: to_u32(n, "upsample.n")?,
+            c: to_u32(c, "upsample.c")?,
+            h_in: to_u32(h_in, "upsample.h_in")?,
+            w_in: to_u32(w_in, "upsample.w_in")?,
+            h_out: to_u32(h_out, "upsample.h_out")?,
+            w_out: to_u32(w_out, "upsample.w_out")?,
+            is_nhwc: u32::from(is_nhwc),
+            _pad: 0,
+        };
+        self.dispatch_1d(
+            &format!("upsample_nearest_2d_{}", dtype.suffix()),
+            &[x, out],
+            &p,
+            total,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nchw_to_nhwc(
+        &self,
+        src: MetalBufSlice<'_>,
+        dst: MetalBufSlice<'_>,
+        n: usize,
+        c: usize,
+        h: usize,
+        w: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let total = n
+            .checked_mul(c)
+            .and_then(|v| v.checked_mul(h))
+            .and_then(|v| v.checked_mul(w))
+            .ok_or_else(|| Error::Config("nchw_to_nhwc element count overflow".into()))?;
+        let p = Layout4dParams {
+            n: to_u32(n, "nchw_to_nhwc.n")?,
+            c: to_u32(c, "nchw_to_nhwc.c")?,
+            h: to_u32(h, "nchw_to_nhwc.h")?,
+            w: to_u32(w, "nchw_to_nhwc.w")?,
+        };
+        self.dispatch_1d(
+            &format!("nchw_to_nhwc_{}", dtype.suffix()),
+            &[src, dst],
+            &p,
+            total,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nhwc_to_nchw(
+        &self,
+        src: MetalBufSlice<'_>,
+        dst: MetalBufSlice<'_>,
+        n: usize,
+        c: usize,
+        h: usize,
+        w: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let total = n
+            .checked_mul(c)
+            .and_then(|v| v.checked_mul(h))
+            .and_then(|v| v.checked_mul(w))
+            .ok_or_else(|| Error::Config("nhwc_to_nchw element count overflow".into()))?;
+        let p = Layout4dParams {
+            n: to_u32(n, "nhwc_to_nchw.n")?,
+            c: to_u32(c, "nhwc_to_nchw.c")?,
+            h: to_u32(h, "nhwc_to_nchw.h")?,
+            w: to_u32(w, "nhwc_to_nchw.w")?,
+        };
+        self.dispatch_1d(
+            &format!("nhwc_to_nchw_{}", dtype.suffix()),
+            &[src, dst],
+            &p,
+            total,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rms_norm(
+        &self,
+        x: MetalBufSlice<'_>,
+        weight: Option<(MetalBufSlice<'_>, MetalDType)>,
+        shift: Option<MetalBufSlice<'_>>,
+        scale: Option<MetalBufSlice<'_>>,
+        out: MetalBufSlice<'_>,
+        rows: usize,
+        cols: usize,
+        zero_center: bool,
+        mod_rows: usize,
+        rows_per_mod: usize,
+        eps: f32,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (w_slice, w_dt) = match weight {
+            Some((s, dt)) => (s, dt),
+            None => (self.dummy_slice(), dtype),
+        };
+        let p = NormParams {
+            rows: to_u32(rows, "rms_norm.rows")?,
+            cols: to_u32(cols, "rms_norm.cols")?,
+            has_weight: u32::from(weight.is_some()),
+            zero_center: u32::from(zero_center),
+            has_bias: 0,
+            has_shift: u32::from(shift.is_some()),
+            has_scale: u32::from(scale.is_some()),
+            mod_rows: to_u32(mod_rows, "rms_norm.mod_rows")?,
+            rows_per_mod: to_u32(rows_per_mod.max(1), "rms_norm.rows_per_mod")?,
+            weight_dtype: w_dt.code(),
+            eps,
+            bias_dtype: dtype.code(),
+        };
+        let sh = shift.unwrap_or_else(|| self.dummy_slice());
+        let sc = scale.unwrap_or_else(|| self.dummy_slice());
+        self.dispatch_kernel(
+            &format!("rms_norm_{}", dtype.suffix()),
+            &[x, w_slice, sh, sc, out],
+            &p,
+            MTLSize::d1(rows),
+            MTLSize::d1(256),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn layer_norm(
+        &self,
+        x: MetalBufSlice<'_>,
+        weight: Option<(MetalBufSlice<'_>, MetalDType)>,
+        bias: Option<(MetalBufSlice<'_>, MetalDType)>,
+        shift: Option<MetalBufSlice<'_>>,
+        scale: Option<MetalBufSlice<'_>>,
+        out: MetalBufSlice<'_>,
+        rows: usize,
+        cols: usize,
+        mod_rows: usize,
+        rows_per_mod: usize,
+        eps: f32,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (w_slice, w_dt) = match weight {
+            Some((s, dt)) => (s, dt),
+            None => (self.dummy_slice(), dtype),
+        };
+        let (b_slice, b_dt) = match bias {
+            Some((s, dt)) => (s, dt),
+            None => (self.dummy_slice(), dtype),
+        };
+        let p = NormParams {
+            rows: to_u32(rows, "layer_norm.rows")?,
+            cols: to_u32(cols, "layer_norm.cols")?,
+            has_weight: u32::from(weight.is_some()),
+            zero_center: 0,
+            has_bias: u32::from(bias.is_some()),
+            has_shift: u32::from(shift.is_some()),
+            has_scale: u32::from(scale.is_some()),
+            mod_rows: to_u32(mod_rows, "layer_norm.mod_rows")?,
+            rows_per_mod: to_u32(rows_per_mod.max(1), "layer_norm.rows_per_mod")?,
+            weight_dtype: w_dt.code(),
+            eps,
+            bias_dtype: b_dt.code(),
+        };
+        let sh = shift.unwrap_or_else(|| self.dummy_slice());
+        let sc = scale.unwrap_or_else(|| self.dummy_slice());
+        self.dispatch_kernel(
+            &format!("layer_norm_{}", dtype.suffix()),
+            &[x, w_slice, b_slice, sh, sc, out],
+            &p,
+            MTLSize::d1(rows),
+            MTLSize::d1(256),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn group_norm(
+        &self,
+        x: MetalBufSlice<'_>,
+        weight: Option<(MetalBufSlice<'_>, MetalDType)>,
+        bias: Option<(MetalBufSlice<'_>, MetalDType)>,
+        out: MetalBufSlice<'_>,
+        batch: usize,
+        channels: usize,
+        groups: usize,
+        hw: usize,
+        apply_silu: bool,
+        eps: f32,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        if batch == 0 || groups == 0 {
+            return Ok(());
+        }
+        let (w_slice, w_dt) = match weight {
+            Some((s, dt)) => (s, dt),
+            None => (self.dummy_slice(), dtype),
+        };
+        let (b_slice, b_dt) = match bias {
+            Some((s, dt)) => (s, dt),
+            None => (self.dummy_slice(), dtype),
+        };
+        let p = GroupNormParams {
+            batch: to_u32(batch, "group_norm.batch")?,
+            channels: to_u32(channels, "group_norm.channels")?,
+            groups: to_u32(groups, "group_norm.groups")?,
+            hw: to_u32(hw, "group_norm.hw")?,
+            has_weight: u32::from(weight.is_some()),
+            has_bias: u32::from(bias.is_some()),
+            apply_silu: u32::from(apply_silu),
+            weight_dtype: w_dt.code(),
+            eps,
+            bias_dtype: b_dt.code(),
+            _p1: 0,
+            _p2: 0,
+        };
+        self.dispatch_kernel(
+            &format!("group_norm_{}", dtype.suffix()),
+            &[x, w_slice, b_slice, out],
+            &p,
+            MTLSize::d2(groups, batch),
+            MTLSize::d1(256),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rope_in_place(
+        &self,
+        x: MetalBufSlice<'_>,
+        cos_tbl: MetalBufSlice<'_>,
+        sin_tbl: MetalBufSlice<'_>,
+        params: RopeParams,
+        interleaved: bool,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let half_rot = (params.rotary_dim as usize) / 2;
+        let total = (params.batch as usize)
+            .checked_mul(params.rot_seq as usize)
+            .and_then(|v| v.checked_mul(params.heads as usize))
+            .and_then(|v| v.checked_mul(half_rot))
+            .ok_or_else(|| Error::Config("rope_in_place element count overflow".into()))?;
+        if total == 0 {
+            return Ok(());
+        }
+        let name = if interleaved {
+            format!("rope_interleaved_{}", dtype.suffix())
+        } else {
+            format!("rope_split_half_{}", dtype.suffix())
+        };
+        self.dispatch_1d(&name, &[x, cos_tbl, sin_tbl], &params, total)
+    }
+
+    pub(crate) fn sdpa_forward(
+        &self,
+        q: MetalBufSlice<'_>,
+        k: MetalBufSlice<'_>,
+        v: MetalBufSlice<'_>,
+        out: MetalBufSlice<'_>,
+        params: SdpaParams,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        if params.head_dim > 256 {
+            return Err(Error::Unsupported(format!(
+                "Metal sdpa_forward supports head_dim <= 256 (got {})",
+                params.head_dim
+            )));
+        }
+        if params.batch == 0 || params.seq_q == 0 || params.heads == 0 {
+            return Ok(());
+        }
+        let q_groups = (params.seq_q as usize).div_ceil(4);
+        self.dispatch_kernel(
+            &format!("sdpa_forward_{}", dtype.suffix()),
+            &[q, k, v, out],
+            &params,
+            MTLSize::d3(q_groups, params.heads as usize, params.batch as usize),
+            MTLSize::d1(128),
+            true,
+        )
+    }
+
+    /// Matrix multiply `C[M, N] = A[M, K] * B[N, K]^T + bias?[N]`.
+    ///
+    /// Uses hardware-accelerated `MPSMatrixMultiplication` on Apple Silicon for 4-byte-aligned
+    /// FP16/FP32 GEMMs, routing BF16 (which `MPSMatrixMultiplication` does not support), small
+    /// shapes, and unaligned row-byte / offset cases to `gemm_tiled`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matmul_nt(
+        &self,
+        a: MetalBufSlice<'_>,
+        b: MetalBufSlice<'_>,
+        bias: Option<(MetalBufSlice<'_>, MetalDType)>,
+        c: MetalBufSlice<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let elem_bytes = dtype.elem_bytes();
+            let mps_ok = self.rt.has_mps() && dtype.mps_data_type().is_some();
+            let aligned_4 = (k * elem_bytes).is_multiple_of(4)
+                && (n * elem_bytes).is_multiple_of(4)
+                && a.offset.is_multiple_of(4)
+                && b.offset.is_multiple_of(4)
+                && c.offset.is_multiple_of(4);
+            let large_enough = m.saturating_mul(n).saturating_mul(k) >= 64 * 64 * 64;
+            let bias_matches = bias.is_none_or(|(_, bdt)| bdt == dtype);
+            if mps_ok && aligned_4 && large_enough && bias_matches {
+                let should_flush = {
+                    let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.handle.is_none() {
+                        let cb = self.rt.command_buffer_retained(self.queue.0)?;
+                        guard.handle = Some(objc_metal::RawHandle(cb));
+                        guard.encoded_ops = 0;
+                    }
+                    let cb_id = guard.handle.as_ref().expect("just created").0;
+                    self.rt.encode_mps_matmul_nt(
+                        self.device,
+                        cb_id,
+                        a,
+                        b,
+                        c,
+                        m,
+                        n,
+                        k,
+                        dtype,
+                    )?;
+                    guard.encoded_ops += 1;
+                    guard.encoded_ops >= MAX_BATCHED_OPS
+                };
+                if should_flush {
+                    self.sync()?;
+                }
+                if let Some((bias_slice, _)) = bias {
+                    self.broadcast_channel_add_in_place(c, bias_slice, 1, n, m, true, dtype)?;
+                }
+                return Ok(());
+            }
+        }
+
+        let (bias_slice, bias_dt) = match bias {
+            Some((s, dt)) => (s, dt),
+            None => (self.dummy_slice(), dtype),
+        };
+        let p = GemmParams {
+            m: to_u32(m, "gemm.m")?,
+            n: to_u32(n, "gemm.n")?,
+            k: to_u32(k, "gemm.k")?,
+            has_bias: u32::from(bias.is_some()),
+            bias_dtype: bias_dt.code(),
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+        };
+        self.dispatch_kernel(
+            &format!("gemm_tiled_{}", dtype.suffix()),
+            &[a, b, bias_slice, c],
+            &p,
+            MTLSize::d2(n.div_ceil(16), m.div_ceil(16)),
+            MTLSize::d2(16, 16),
+            true,
+        )
+    }
+
+    pub(crate) fn im2col_2d(
+        &self,
+        x: MetalBufSlice<'_>,
+        col: MetalBufSlice<'_>,
+        params: Im2ColParams,
+        dtype: MetalDType,
+    ) -> Result<()> {
+        let total = (params.n as usize)
+            .checked_mul(params.h_out as usize)
+            .and_then(|v| v.checked_mul(params.w_out as usize))
+            .and_then(|v| v.checked_mul(params.c_in as usize))
+            .and_then(|v| v.checked_mul(params.kh as usize))
+            .and_then(|v| v.checked_mul(params.kw as usize))
+            .ok_or_else(|| Error::Config("im2col_2d element count overflow".into()))?;
+        if total == 0 {
+            return Ok(());
+        }
+        self.dispatch_1d(
+            &format!("im2col_2d_{}", dtype.suffix()),
+            &[x, col],
+            &params,
+            total,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_dtype_mps_constants_and_suffixes() {
+        assert_eq!(MetalDType::F32.mps_data_type(), Some(0x1000_0020));
+        assert_eq!(MetalDType::F16.mps_data_type(), Some(0x1000_0010));
+        assert_eq!(MetalDType::Bf16.mps_data_type(), None);
+        assert_eq!(MetalDType::Bf16.suffix(), "bf16");
+        assert_eq!(MetalDType::F16.suffix(), "f16");
+        assert_eq!(MetalDType::F32.suffix(), "f32");
+        assert_eq!(MetalDType::from_dtype(DType::Bf16).unwrap(), MetalDType::Bf16);
+        assert_eq!(MetalDType::from_dtype(DType::Fp16).unwrap(), MetalDType::F16);
+        assert_eq!(MetalDType::from_dtype(DType::F32).unwrap(), MetalDType::F32);
+        assert!(MetalDType::from_dtype(DType::I64).is_err());
+        assert_eq!(to_u32(42, "ok").unwrap(), 42);
+        #[cfg(target_pointer_width = "64")]
+        assert!(to_u32((u32::MAX as usize) + 1, "overflow").is_err());
+    }
+
+    #[test]
+    fn metal_uniform_struct_sizes_are_16_byte_aligned_or_packed() {
+        assert_eq!(std::mem::size_of::<ElemParams>(), 16);
+        assert_eq!(std::mem::size_of::<GatedParams>(), 16);
+        assert_eq!(std::mem::size_of::<GateResidualParams>(), 32);
+        assert_eq!(std::mem::size_of::<BroadcastChanParams>(), 16);
+        assert_eq!(std::mem::size_of::<CastParams>(), 16);
+        assert_eq!(std::mem::size_of::<Upsample2dParams>(), 32);
+        assert_eq!(std::mem::size_of::<Layout4dParams>(), 16);
+        assert_eq!(std::mem::size_of::<NormParams>(), 48);
+        assert_eq!(std::mem::size_of::<GroupNormParams>(), 48);
+        assert_eq!(std::mem::size_of::<RopeParams>(), 48);
+        assert_eq!(std::mem::size_of::<SdpaParams>(), 64);
+        assert_eq!(std::mem::size_of::<GemmParams>(), 32);
+        assert_eq!(std::mem::size_of::<Im2ColParams>(), 64);
+    }
+
+    #[test]
+    fn metal_source_file_exists_in_manifest_dir() {
+        let candidates = metal_source_search_candidates();
+        assert!(
+            candidates.iter().any(|p| p.is_file()),
+            "expected strassen_kernels.metal in candidates: {candidates:?}"
+        );
+        let lib_candidates = metallib_search_candidates(Some(Path::new("/tmp/custom.metallib")));
+        assert_eq!(lib_candidates[0], PathBuf::from("/tmp/custom.metallib"));
+    }
+}

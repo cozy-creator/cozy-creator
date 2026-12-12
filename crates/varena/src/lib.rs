@@ -17,6 +17,11 @@ pub mod ledger;
 /// chunk SHA-256 (`#4301`, Part 2 of `#4300`).
 pub mod chunk_slab;
 
+/// Apple Silicon Metal unified-memory buffer pool (`MTLResourceStorageModeShared`) with
+/// working-set budgeting and content-addressed SHA-256 deduplication.
+#[cfg(feature = "metal")]
+pub mod metal;
+
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(feature = "cuda")]

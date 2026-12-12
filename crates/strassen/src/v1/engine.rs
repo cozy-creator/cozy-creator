@@ -44,6 +44,10 @@ use crate::dist::gpu::UlyssesRankWorkspace;
 use crate::nccl_ffi::{NcclDataType, NcclWorld};
 #[cfg(feature = "cuda")]
 use crate::weights::varena_bind::BoundBlockRegion;
+#[cfg(feature = "metal")]
+use crate::metal_ffi::{MetalContext, map_metal_err};
+#[cfg(feature = "metal")]
+use varena::metal::{MetalBufferHandle, MetalBufferPool};
 
 /// Default cuBLASLt workspace size (32 MiB — matches Ada/Hopper/Blackwell Tensor Core optimal tiles).
 pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
@@ -698,11 +702,88 @@ impl fmt::Debug for CudaEngineInner {
     }
 }
 
+#[cfg(feature = "metal")]
+pub(crate) struct MetalWeightGroup {
+    tensors: HashMap<String, (Arc<MetalBufferHandle>, usize, usize)>,
+}
+
+/// ABA-safe cache mapping live `Arc<Vec<u8>>` host buffers to unified-memory [`MetalBufferHandle`]s.
+///
+/// Each entry retains a `Weak<Vec<u8>>` alongside the GPU buffer so recycled heap addresses
+/// (after an earlier `Arc<Vec<u8>>` was dropped) can NEVER alias stale GPU bytes, and dead
+/// entries are pruned so dropped host tensors never leak `MetalBufferPool` working-set budget.
+#[cfg(feature = "metal")]
+#[derive(Default)]
+struct MetalHostBufCache {
+    entries: HashMap<usize, (Weak<Vec<u8>>, Arc<MetalBufferHandle>)>,
+}
+
+#[cfg(feature = "metal")]
+impl MetalHostBufCache {
+    fn get_or_insert(
+        &mut self,
+        host_vec: &Arc<Vec<u8>>,
+        pool: &MetalBufferPool,
+    ) -> Result<Arc<MetalBufferHandle>> {
+        let key = Arc::as_ptr(host_vec) as usize;
+        let target_weak = Arc::downgrade(host_vec);
+        if let Some((weak, existing)) = self.entries.get(&key)
+            && weak.strong_count() > 0
+            && Weak::ptr_eq(weak, &target_weak)
+            && existing.len() == host_vec.len()
+        {
+            return Ok(Arc::clone(existing));
+        }
+        // Prune dead host buffers before allocating so dropped `StorageRef::Host` tensors
+        // immediately return their bytes to `MetalBufferPool` and cannot cause ABA aliasing.
+        self.entries.retain(|_, (weak, _)| weak.strong_count() > 0);
+        let buf = pool.alloc_with_bytes(host_vec).map_err(map_metal_err)?;
+        self.entries.insert(key, (target_weak, Arc::clone(&buf)));
+        Ok(buf)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Live Apple Silicon Metal backend owned by [`Engine`] under `--features metal`.
+///
+/// Field declaration order guarantees buffers (`scratch_slabs`, `weight_groups`, `host_buf_cache`)
+/// drop while `ctx` (`MTLDevice` / `MTLCommandQueue` / `MetalBufferPool`) is still alive, and
+/// `Drop::drop` syncs any pending command buffer first.
+#[cfg(feature = "metal")]
+pub(crate) struct MetalEngineInner {
+    scratch_slabs: Mutex<HashMap<u64, Arc<MetalBufferHandle>>>,
+    weight_groups: Mutex<HashMap<String, MetalWeightGroup>>,
+    host_buf_cache: Mutex<MetalHostBufCache>,
+    scratch_generation: AtomicU64,
+    ctx: Arc<MetalContext>,
+}
+
+#[cfg(feature = "metal")]
+impl Drop for MetalEngineInner {
+    fn drop(&mut self) {
+        let _ = self.ctx.sync();
+    }
+}
+
+#[cfg(feature = "metal")]
+impl fmt::Debug for MetalEngineInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalEngineInner")
+            .field("ctx", &self.ctx)
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum EngineBackend {
     Cpu(CpuEngineInner),
     #[cfg(feature = "cuda")]
     Cuda(Box<CudaEngineInner>),
+    #[cfg(feature = "metal")]
+    Metal(Box<MetalEngineInner>),
 }
 
 /// Unified safe execution engine wrapping either a live CUDA runtime (`--features cuda`) or a
@@ -796,6 +877,8 @@ impl Engine {
                 .map(VmmSlabMachine::ptr),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => None,
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(_) => None,
         }
     }
 
@@ -812,6 +895,8 @@ impl Engine {
                 .map(VmmSlabMachine::mapped_bytes),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => None,
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(_) => None,
         }
     }
 
@@ -821,6 +906,8 @@ impl Engine {
             EngineBackend::Cpu(cpu) => cpu.vmm_test.as_ref().map(|t| t.ops.stats()),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => None,
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(_) => None,
         }
     }
 
@@ -942,6 +1029,40 @@ impl Engine {
         }))
     }
 
+    /// Initialize a live Apple Silicon Metal / MPS execution engine backed by unified memory
+    /// (`MTLResourceStorageModeShared`, 0 PCIe H2D copies) and `varena::metal::MetalBufferPool`.
+    #[cfg(feature = "metal")]
+    pub fn metal(config: EngineConfig) -> Result<Arc<Self>> {
+        let budget_override = match config.vram_budget_bytes {
+            Some(lim) => Some(usize::try_from(lim).map_err(|_| {
+                Error::Config(format!("vram_budget_bytes {lim} exceeds usize"))
+            })?),
+            None => None,
+        };
+        let ctx = Arc::new(MetalContext::new(
+            budget_override,
+            config.sidecar_path.as_deref(),
+        )?);
+        let vram_budget_bytes = ctx.pool().budget_bytes() as u64;
+        let arch = config.arch_override.unwrap_or(SmArch::Sm89);
+        Ok(Arc::new(Self {
+            arch,
+            device_ordinal: 0,
+            sm_count: 1,
+            vram_budget_bytes,
+            next_weight_group_token: AtomicU64::new(1),
+            scratch_slab_epoch: AtomicU64::new(0),
+            weight_group_tokens: Mutex::new(HashMap::new()),
+            backend: EngineBackend::Metal(Box::new(MetalEngineInner {
+                scratch_slabs: Mutex::new(HashMap::new()),
+                weight_groups: Mutex::new(HashMap::new()),
+                host_buf_cache: Mutex::new(MetalHostBufCache::default()),
+                scratch_generation: AtomicU64::new(0),
+                ctx,
+            })),
+        }))
+    }
+
     #[inline]
     pub fn arch(&self) -> SmArch {
         self.arch
@@ -975,8 +1096,20 @@ impl Engine {
     }
 
     #[inline]
+    pub fn is_metal(&self) -> bool {
+        #[cfg(feature = "metal")]
+        {
+            matches!(self.backend, EngineBackend::Metal(_))
+        }
+        #[cfg(not(feature = "metal"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
     pub fn is_cpu(&self) -> bool {
-        !self.is_cuda()
+        !self.is_cuda() && !self.is_metal()
     }
 
     /// Returns `true` when CUDA demand-paged VMM streaming is enabled on this engine.
@@ -1003,6 +1136,11 @@ impl Engine {
             && let Ok((free, total)) = rt.mem_info()
         {
             return Some((total.saturating_sub(free) as u64, total as u64));
+        }
+        #[cfg(feature = "metal")]
+        if let EngineBackend::Metal(m) = &self.backend {
+            let pool = m.ctx.pool();
+            return Some((pool.used_bytes() as u64, pool.budget_bytes() as u64));
         }
         None
     }
@@ -1039,6 +1177,8 @@ impl Engine {
                     .unwrap_or(0);
                 conv_gen.wrapping_add(cudnn_gen)
             }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => metal.scratch_generation.load(Ordering::Acquire),
         }
     }
 
@@ -1128,6 +1268,10 @@ impl Engine {
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+            }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                metal.scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
         }
         self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1372,6 +1516,21 @@ impl Engine {
                     cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                 }
             }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                let _ = metal.ctx.sync();
+                metal
+                    .scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                metal
+                    .host_buf_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                metal.scratch_generation.fetch_add(1, Ordering::AcqRel);
+            }
         }
         self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
     }
@@ -1440,6 +1599,21 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
+            }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                let _ = metal.ctx.sync();
+                metal
+                    .weight_groups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                metal
+                    .host_buf_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                metal.scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -1541,10 +1715,25 @@ impl Engine {
                     false
                 }
             }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                let removed = metal
+                    .weight_groups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(group);
+                if let Some(wg) = removed {
+                    let _ = metal.ctx.sync();
+                    drop(wg);
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
-    /// Number of currently bound weight regions (CUDA) or weight entries (CPU) on this engine.
+    /// Number of currently bound weight regions (CUDA/Metal) or weight entries (CPU) on this engine.
     pub fn weight_region_count(&self) -> usize {
         match &self.backend {
             EngineBackend::Cpu(cpu) => cpu
@@ -1555,6 +1744,12 @@ impl Engine {
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => cuda
                 .weight_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => metal
+                .weight_groups
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
@@ -1603,6 +1798,18 @@ impl Engine {
                     drop(buf);
                 }
             }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                let removed = metal
+                    .scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&arena_id);
+                if let Some(buf) = removed {
+                    let _ = metal.ctx.sync();
+                    drop(buf);
+                }
+            }
         }
     }
 
@@ -1620,6 +1827,12 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => metal
+                .scratch_slabs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
         }
     }
 
@@ -1629,6 +1842,8 @@ impl Engine {
             EngineBackend::Cpu(_) => Ok(()),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(c) => c.sync_compute_stream(),
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(m) => m.ctx.sync(),
         }
     }
 
@@ -1638,6 +1853,8 @@ impl Engine {
             EngineBackend::Cpu(_) => Ok(()),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(c) => c.driver.synchronize_stream(c.copy_stream),
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(m) => m.ctx.sync(),
         }
     }
 
@@ -1762,6 +1979,37 @@ impl Engine {
                 slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
                 Ok(())
             }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                let mut slabs = metal
+                    .scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = slabs.get(&arena_id) {
+                    if existing.allocated_bytes() >= capacity_bytes {
+                        return Ok(());
+                    }
+                    let prev_cap = existing.allocated_bytes();
+                    let alloc_len = capacity_bytes.max(prev_cap.saturating_mul(2)).max(256);
+                    let new_buf = metal.ctx.pool().alloc(alloc_len).map_err(map_metal_err)?;
+                    let copy_len = live_prefix_bytes.min(prev_cap).min(new_buf.allocated_bytes());
+                    if copy_len > 0 {
+                        metal.ctx.sync()?;
+                        new_buf
+                            .copy_from_handle(0, existing, 0, copy_len)
+                            .map_err(map_metal_err)?;
+                    } else {
+                        metal.ctx.sync()?;
+                    }
+                    slabs.insert(arena_id, new_buf);
+                    metal.scratch_generation.fetch_add(1, Ordering::AcqRel);
+                    return Ok(());
+                }
+                let alloc_len = capacity_bytes.max(256);
+                let new_buf = metal.ctx.pool().alloc(alloc_len).map_err(map_metal_err)?;
+                slabs.insert(arena_id, new_buf);
+                Ok(())
+            }
         }
     }
 
@@ -1781,11 +2029,16 @@ impl Engine {
                 let buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
                 Ok(PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self)))
             }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                let buf = metal.ctx.pool().alloc(byte_len).map_err(map_metal_err)?;
+                Ok(PersistentBacking::Metal(buf, Arc::clone(self)))
+            }
         }
     }
 
     /// Upload contiguous host bytes into persistent backing storage (GPU `DeviceBuf` on CUDA,
-    /// mutable CPU buffer on CPU).
+    /// zero-PCIe unified shared `MetalBufferHandle` on Metal, mutable CPU buffer on CPU).
     pub(crate) fn upload_persistent_bytes(
         self: &Arc<Self>,
         data: &[u8],
@@ -1802,6 +2055,15 @@ impl Engine {
                     buf.upload_sync(data, cuda.compute_stream)?;
                 }
                 Ok(PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self)))
+            }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                let buf = metal
+                    .ctx
+                    .pool()
+                    .alloc_with_bytes(data)
+                    .map_err(map_metal_err)?;
+                Ok(PersistentBacking::Metal(buf, Arc::clone(self)))
             }
         }
     }
@@ -1911,6 +2173,36 @@ impl Engine {
                     .ok_or_else(|| Error::Config("scratch upload offset overflow".into()))?;
                 buf.upload_at_sync(off, data, cuda.compute_stream)
             }
+            #[cfg(feature = "metal")]
+            (EngineBackend::Metal(metal), StorageRef::Persistent(handle)) => {
+                metal.ctx.sync()?;
+                let buf = handle.metal_buf().ok_or_else(|| {
+                    Error::Config("persistent tensor missing MetalBufferHandle backing".into())
+                })?;
+                buf.write_bytes(view_off, data).map_err(map_metal_err)
+            }
+            #[cfg(feature = "metal")]
+            (
+                EngineBackend::Metal(metal),
+                StorageRef::Scratch {
+                    arena_id,
+                    byte_offset,
+                    ..
+                },
+            ) => {
+                metal.ctx.sync()?;
+                let slabs = metal
+                    .scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let buf = slabs.get(arena_id).ok_or_else(|| {
+                    Error::Config(format!("missing Metal scratch slab for arena {arena_id}"))
+                })?;
+                let off = byte_offset
+                    .checked_add(view_off)
+                    .ok_or_else(|| Error::Config("scratch upload offset overflow".into()))?;
+                buf.write_bytes(off, data).map_err(map_metal_err)
+            }
             _ => Err(Error::Config(
                 "upload_into_tensor_bytes requires a mutable Persistent or Scratch destination tensor"
                     .into(),
@@ -1927,6 +2219,8 @@ impl Engine {
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => {}
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(_) => {}
         }
     }
 
@@ -1939,10 +2233,12 @@ impl Engine {
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => {}
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(_) => {}
         }
     }
 
-    /// Download a tensor's logical contiguous bytes to host memory (works on both CPU & CUDA).
+    /// Download a tensor's logical contiguous bytes to host memory (works on CPU, CUDA & Metal).
     pub(crate) fn download_tensor_bytes(&self, tensor: &Tensor) -> Result<Vec<u8>> {
         tensor.validate_live()?;
         if !tensor.is_contiguous() {
@@ -1978,6 +2274,29 @@ impl Engine {
                     Ok(out)
                 }
             },
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => match tensor.storage() {
+                StorageRef::Host(buf) => {
+                    let start = tensor.view_byte_offset();
+                    let end = start + byte_len;
+                    buf.get(start..end).map(|s| s.to_vec()).ok_or_else(|| {
+                        Error::Config(format!(
+                            "host tensor slice [{start}..{end}) out of bounds for {} B buffer",
+                            buf.len()
+                        ))
+                    })
+                }
+                _ => {
+                    if byte_len == 0 {
+                        return Ok(Vec::new());
+                    }
+                    metal.ctx.sync()?;
+                    let (buf, off) = metal.resolve_tensor(tensor)?;
+                    let mut out = vec![0u8; byte_len];
+                    buf.read_bytes(off, &mut out).map_err(map_metal_err)?;
+                    Ok(out)
+                }
+            },
         }
     }
 
@@ -1992,6 +2311,12 @@ impl Engine {
             EngineBackend::Cuda(_) => {
                 return Err(Error::Config(
                     "read_tensor_f32_cpu called on CUDA engine".into(),
+                ));
+            }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(_) => {
+                return Err(Error::Config(
+                    "read_tensor_f32_cpu called on Metal engine".into(),
                 ));
             }
         };
@@ -2020,6 +2345,12 @@ impl Engine {
                     "write_tensor_f32_cpu called on CUDA engine".into(),
                 ));
             }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(_) => {
+                return Err(Error::Config(
+                    "write_tensor_f32_cpu called on Metal engine".into(),
+                ));
+            }
         };
         write_strided_f32_cpu(cpu, tensor, values)
     }
@@ -2039,6 +2370,8 @@ impl Engine {
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => {}
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(_) => {}
         }
         // Deterministic well-conditioned synthetic weights for offline CPU forward passes.
         let numel = w.shape.numel()?;
@@ -2053,9 +2386,128 @@ impl Engine {
     pub(crate) fn cuda_inner(&self) -> Result<&CudaEngineInner> {
         match &self.backend {
             EngineBackend::Cuda(c) => Ok(c),
-            EngineBackend::Cpu(_) => Err(Error::CudaUnavailable(
-                "operation requires a CUDA Engine (this StepCtx is backed by Engine::cpu)".into(),
+            _ => Err(Error::CudaUnavailable(
+                "operation requires a CUDA Engine".into(),
             )),
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    pub(crate) fn metal_inner(&self) -> Result<&MetalEngineInner> {
+        match &self.backend {
+            EngineBackend::Metal(m) => Ok(m),
+            _ => Err(Error::Unsupported(
+                "operation requires a Metal Engine".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "metal")]
+impl MetalEngineInner {
+    #[inline]
+    pub(crate) fn ctx(&self) -> &MetalContext {
+        &self.ctx
+    }
+
+    #[inline]
+    pub(crate) fn pool(&self) -> &MetalBufferPool {
+        self.ctx.pool()
+    }
+
+    pub(crate) fn register_weight_group(
+        &self,
+        group: String,
+        tensors: HashMap<String, (Arc<MetalBufferHandle>, usize, usize)>,
+    ) {
+        self.weight_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(group, MetalWeightGroup { tensors });
+    }
+
+    /// Resolve a [`Tensor`] to its owning unified [`MetalBufferHandle`] and byte offset.
+    pub(crate) fn resolve_tensor(&self, tensor: &Tensor) -> Result<(Arc<MetalBufferHandle>, usize)> {
+        tensor.validate_live()?;
+        let view_off = tensor.view_byte_offset();
+        match tensor.storage() {
+            StorageRef::Persistent(handle) => {
+                let buf = handle.metal_buf().ok_or_else(|| {
+                    Error::Config(
+                        "persistent tensor missing MetalBufferHandle backing on Metal Engine"
+                            .into(),
+                    )
+                })?;
+                Ok((Arc::clone(buf), view_off))
+            }
+            StorageRef::Scratch {
+                arena_id,
+                byte_offset,
+                ..
+            } => {
+                let slabs = self
+                    .scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let buf = slabs.get(arena_id).ok_or_else(|| {
+                    Error::Config(format!("missing Metal scratch slab for arena {arena_id}"))
+                })?;
+                let off = byte_offset
+                    .checked_add(view_off)
+                    .ok_or_else(|| Error::Config("Metal scratch offset overflow".into()))?;
+                Ok((Arc::clone(buf), off))
+            }
+            StorageRef::Weight(ws) => {
+                let groups = self
+                    .weight_groups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let grp = groups.get(&ws.group).ok_or_else(|| {
+                    Error::Weights(format!(
+                        "Metal weight group {:?} (tensor {:?}) is not bound on this Engine",
+                        ws.group, ws.key
+                    ))
+                })?;
+                let (buf, base_off, _) = grp.tensors.get(&ws.key).ok_or_else(|| {
+                    Error::Weights(format!(
+                        "Metal weight tensor {:?} missing from bound group {:?}",
+                        ws.key, ws.group
+                    ))
+                })?;
+                let off = base_off
+                    .checked_add(view_off)
+                    .ok_or_else(|| Error::Config("Metal weight offset overflow".into()))?;
+                Ok((Arc::clone(buf), off))
+            }
+            StorageRef::Host(host_vec) => {
+                let mut cache = self
+                    .host_buf_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let buf = cache.get_or_insert(host_vec, self.ctx.pool())?;
+                Ok((buf, view_off))
+            }
+        }
+    }
+
+    /// Resolve a mutable / output [`Tensor`] to its owning unified [`MetalBufferHandle`] and
+    /// byte offset, rejecting immutable `StorageRef::Host` and `StorageRef::Weight` backings
+    /// loudly so in-place ops and outputs can never silently write into a detached or read-only
+    /// buffer.
+    pub(crate) fn resolve_tensor_mut(
+        &self,
+        tensor: &Tensor,
+    ) -> Result<(Arc<MetalBufferHandle>, usize)> {
+        match tensor.storage() {
+            StorageRef::Persistent(_) | StorageRef::Scratch { .. } => self.resolve_tensor(tensor),
+            StorageRef::Host(_) => Err(Error::Config(
+                "Metal mutable/output tensor cannot be backed by immutable StorageRef::Host"
+                    .into(),
+            )),
+            StorageRef::Weight(ws) => Err(Error::Config(format!(
+                "Metal mutable/output tensor cannot overwrite immutable StorageRef::Weight ({:?})",
+                ws.key
+            ))),
         }
     }
 }
@@ -3386,7 +3838,7 @@ fn f32_to_f16_bits(value: f32) -> u16 {
 
 /// Deterministic small well-conditioned synthetic weights for offline CPU forward passes.
 /// Norms (`*norm*.weight`) default near `1.0`; projections scale by `1 / sqrt(fan_in)`.
-fn synthesize_weight_f32(key: &str, seed: u64, numel: usize, shape: &[usize]) -> Vec<f32> {
+pub(crate) fn synthesize_weight_f32(key: &str, seed: u64, numel: usize, shape: &[usize]) -> Vec<f32> {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
     for b in key.bytes() {
         h ^= u64::from(b);
@@ -3499,6 +3951,7 @@ mod tests {
         let engine = Engine::cpu(SmArch::Sm89);
         assert!(engine.is_cpu());
         assert!(!engine.is_cuda());
+        assert!(!engine.is_metal());
         assert_eq!(engine.arch(), SmArch::Sm89);
         assert!(engine.sync_compute().is_ok());
         assert!(engine.sync_copy().is_ok());
@@ -3751,5 +4204,36 @@ mod tests {
         assert_eq!(st.live_handles, 0);
         assert_eq!(st.live_mapped_ranges, 0);
         assert_eq!(st.live_physical_bytes, 0);
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_host_buf_cache_prunes_dead_entries_and_prevents_aba() {
+        let pool = MetalBufferPool::new_in_memory(512);
+        let mut cache = MetalHostBufCache::default();
+
+        let h1 = Arc::new(vec![1u8; 256]);
+        let b1 = cache.get_or_insert(&h1, &pool).unwrap();
+        let b1_again = cache.get_or_insert(&h1, &pool).unwrap();
+        assert!(Arc::ptr_eq(&b1, &b1_again));
+        assert_eq!(pool.used_bytes(), 256);
+
+        // Drop the host Arc and our handles; next insert must prune the dead cache entry so
+        // budget (512 B) never leaks and a new host buffer with different contents gets fresh GPU
+        // bytes even if the allocator reuses the exact same heap address.
+        drop(b1);
+        drop(b1_again);
+        drop(h1);
+
+        let h2 = Arc::new(vec![2u8; 256]);
+        let b2 = cache.get_or_insert(&h2, &pool).unwrap();
+        let mut readback = [0u8; 4];
+        b2.read_bytes(0, &mut readback).unwrap();
+        assert_eq!(readback, [2, 2, 2, 2]);
+        assert_eq!(pool.used_bytes(), 256);
+
+        drop(b2);
+        cache.clear();
+        assert_eq!(pool.used_bytes(), 0);
     }
 }

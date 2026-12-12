@@ -9,6 +9,8 @@
 use crate::v1::ctx::StepCtx;
 use crate::v1::tensor::{DType, DimVec, Layout, StorageRef, Tensor, normalize_axis};
 use crate::{Error, Result};
+#[cfg(feature = "metal")]
+use crate::metal_ffi::{MetalBufSlice, MetalDType};
 
 /// Gate transfer function applied by [`gate_residual_in_place_with_mode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -26,6 +28,21 @@ pub fn silu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     x.validate_live()?;
     let x_c = contiguous(ctx, x)?;
     let out = ctx.alloc_like(&x_c)?.with_layout(x_c.layout());
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let dt = MetalDType::from_dtype(x_c.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+        metal.ctx().silu(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&o_buf, o_off),
+            x_c.numel(),
+            dt,
+        )?;
+        return Ok(out);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -73,6 +90,22 @@ pub fn gelu_tanh(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     x.validate_live()?;
     let x_c = contiguous(ctx, x)?;
     let out = ctx.alloc_like(&x_c)?;
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let dt = MetalDType::from_dtype(x_c.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+        metal.ctx().gelu(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&o_buf, o_off),
+            x_c.numel(),
+            true,
+            dt,
+        )?;
+        return Ok(out);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -183,6 +216,34 @@ pub fn swiglu_into(ctx: &StepCtx, x: &Tensor, gate_first: bool, out: &mut Tensor
     }
     let rows = x.numel() / last;
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let x_c = contiguous(ctx, x)?;
+        let dt = MetalDType::from_dtype(x_c.dtype())?;
+        let out_is_contig = out.is_contiguous();
+        let out_scratch = if out_is_contig {
+            None
+        } else {
+            Some(ctx.alloc(out.dim_vec(), out.dtype())?)
+        };
+        let out_target = out_scratch.as_ref().unwrap_or(out);
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(out_target)?;
+        metal.ctx().swiglu(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&o_buf, o_off),
+            rows,
+            inner,
+            gate_first,
+            dt,
+        )?;
+        if let Some(ref tmp) = out_scratch {
+            copy_into(ctx, tmp, out)?;
+        }
+        return Ok(());
+    }
+
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         if x.dtype() != DType::Bf16 {
@@ -279,6 +340,23 @@ pub fn swiglu_split(ctx: &StepCtx, gate: &Tensor, up: &Tensor) -> Result<Tensor>
     let out = ctx.alloc_like(&gate_c)?;
     #[cfg(feature = "cuda")]
     let rows = gate_c.numel() / inner;
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let dt = MetalDType::from_dtype(gate_c.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (g_buf, g_off) = metal.resolve_tensor(&gate_c)?;
+        let (u_buf, u_off) = metal.resolve_tensor(&up_c)?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+        metal.ctx().swiglu_split(
+            MetalBufSlice::new(&g_buf, g_off),
+            MetalBufSlice::new(&u_buf, u_off),
+            MetalBufSlice::new(&o_buf, o_off),
+            gate_c.numel(),
+            dt,
+        )?;
+        return Ok(out);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -481,6 +559,23 @@ pub fn sigmoid_mul(ctx: &StepCtx, x: &Tensor, gate: &Tensor) -> Result<Tensor> {
     let g_c = contiguous(ctx, gate)?;
     let out = ctx.alloc_like(&x_c)?;
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let dt = MetalDType::from_dtype(x_c.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+        let (g_buf, g_off) = metal.resolve_tensor(&g_c)?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+        metal.ctx().sigmoid_mul(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&g_buf, g_off),
+            MetalBufSlice::new(&o_buf, o_off),
+            x_c.numel(),
+            dt,
+        )?;
+        return Ok(out);
+    }
+
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         if x_c.dtype() != DType::Bf16 {
@@ -643,6 +738,22 @@ pub fn geglu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     out_shape.as_mut_slice()[x_c.ndim() - 1] = inner;
     let out = ctx.alloc(out_shape, x_c.dtype())?;
     let rows = x_c.numel() / last;
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let dt = MetalDType::from_dtype(x_c.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+        metal.ctx().geglu(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&o_buf, o_off),
+            rows,
+            inner,
+            dt,
+        )?;
+        return Ok(out);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1056,6 +1167,48 @@ pub fn gate_residual_in_place_with_mode(
         None => (0, rows.max(1) as i64),
     };
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        if !x.is_contiguous() || !y.is_contiguous() {
+            return Err(Error::Config(
+                "Metal gate_residual_in_place requires contiguous x and y".into(),
+            ));
+        }
+        let dt = MetalDType::from_dtype(x.dtype())?;
+        let g_c = match gate {
+            Some(g) => {
+                if g.dtype() != x.dtype() {
+                    return Err(Error::Config(format!(
+                        "Metal gate_residual_in_place gate dtype {} != x dtype {}",
+                        g.dtype(),
+                        x.dtype()
+                    )));
+                }
+                Some(contiguous(ctx, g)?)
+            }
+            None => None,
+        };
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor_mut(x)?;
+        let (y_buf, y_off) = metal.resolve_tensor(y)?;
+        let g_res = match &g_c {
+            Some(g) => Some(metal.resolve_tensor(g)?),
+            None => None,
+        };
+        metal.ctx().gate_residual_in_place(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&y_buf, y_off),
+            g_res.as_ref().map(|(b, o)| MetalBufSlice::new(b, *o)),
+            rows,
+            cols,
+            gate_rows,
+            rows_per_gate.max(1) as usize,
+            mode == GateMode::Tanh,
+            dt,
+        )?;
+        return Ok(());
+    }
+
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         if !x.is_contiguous() || !y.is_contiguous() {
@@ -1175,6 +1328,25 @@ pub fn add_in_place(ctx: &StepCtx, x: &mut Tensor, y: &Tensor) -> Result<()> {
         )));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        if !x.is_contiguous() || !y.is_contiguous() {
+            return Err(Error::Config(
+                "Metal add_in_place requires contiguous tensors".into(),
+            ));
+        }
+        let mdt = MetalDType::from_dtype(x.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor_mut(x)?;
+        let (y_buf, y_off) = metal.resolve_tensor(y)?;
+        return metal.ctx().add_in_place(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&y_buf, y_off),
+            x.numel(),
+            mdt,
+        );
+    }
+
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         if !x.is_contiguous() || !y.is_contiguous() {
@@ -1235,6 +1407,22 @@ pub fn add_in_place(ctx: &StepCtx, x: &mut Tensor, y: &Tensor) -> Result<()> {
 /// In-place scalar multiplication: `x *= scale`.
 pub fn scale_in_place(ctx: &StepCtx, x: &mut Tensor, scale: f32) -> Result<()> {
     x.validate_live()?;
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        if !x.is_contiguous() {
+            return Err(Error::Unsupported(format!(
+                "Metal scale_in_place requires contiguous tensor (got contiguous=false, dtype={})",
+                x.dtype()
+            )));
+        }
+        let mdt = MetalDType::from_dtype(x.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor_mut(x)?;
+        return metal
+            .ctx()
+            .scale_in_place(MetalBufSlice::new(&x_buf, x_off), scale, x.numel(), mdt);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1369,6 +1557,27 @@ pub fn upsample_nearest_2d_hw(
             return Ok(out);
         }
 
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            let mdt = MetalDType::from_dtype(x_c.dtype())?;
+            let metal = ctx.engine().metal_inner()?;
+            let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+            let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+            metal.ctx().upsample_nearest_2d(
+                MetalBufSlice::new(&x_buf, x_off),
+                MetalBufSlice::new(&o_buf, o_off),
+                n,
+                c,
+                h,
+                w,
+                h_out,
+                w_out,
+                true,
+                mdt,
+            )?;
+            return Ok(out);
+        }
+
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             let eb = x_c.dtype().byte_size();
@@ -1425,6 +1634,27 @@ pub fn upsample_nearest_2d_hw(
         .alloc([n, c, h_out, w_out], x_c.dtype())?
         .with_layout(Layout::Nchw);
     if out.numel() == 0 {
+        return Ok(out);
+    }
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let mdt = MetalDType::from_dtype(x_c.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+        metal.ctx().upsample_nearest_2d(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&o_buf, o_off),
+            n,
+            c,
+            h,
+            w,
+            h_out,
+            w_out,
+            false,
+            mdt,
+        )?;
         return Ok(out);
     }
 
@@ -1517,6 +1747,26 @@ pub fn euler_step_in_place(ctx: &StepCtx, x: &mut Tensor, pred: &Tensor, dt: f32
         )));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        if !x.is_contiguous() || !pred.is_contiguous() {
+            return Err(Error::Unsupported(
+                "Metal euler_step_in_place requires contiguous tensors".into(),
+            ));
+        }
+        let mdt = MetalDType::from_dtype(x.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor_mut(x)?;
+        let (p_buf, p_off) = metal.resolve_tensor(pred)?;
+        return metal.ctx().euler_step_in_place(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&p_buf, p_off),
+            dt,
+            x.numel(),
+            mdt,
+        );
+    }
+
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         if !x.is_contiguous() || !pred.is_contiguous() {
@@ -1606,6 +1856,20 @@ pub fn cat(ctx: &StepCtx, tensors: &[&Tensor], dim: isize) -> Result<Tensor> {
     }
     out_shape.as_mut_slice()[axis] = total_axis;
     let out = ctx.alloc(out_shape, dtype)?;
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let mut cursor = 0usize;
+        for t in tensors {
+            let len = t.shape()[axis];
+            if len > 0 {
+                let mut dst_slice = out.narrow(axis as isize, cursor, len)?;
+                copy_into(ctx, t, &mut dst_slice)?;
+                cursor += len;
+            }
+        }
+        return Ok(out);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1715,6 +1979,27 @@ pub fn contiguous(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
         return Ok(x.clone());
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let out = ctx.alloc(x.dim_vec(), x.dtype())?;
+        if x.numel() == 0 {
+            return Ok(out);
+        }
+        let mdt = MetalDType::from_dtype(x.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (src_buf, src_off) = metal.resolve_tensor(x)?;
+        let (dst_buf, dst_off) = metal.resolve_tensor_mut(&out)?;
+        metal.ctx().copy_strided(
+            MetalBufSlice::new(&src_buf, src_off),
+            MetalBufSlice::new(&dst_buf, dst_off),
+            x.shape(),
+            x.strides(),
+            out.strides(),
+            mdt,
+        )?;
+        return Ok(out);
+    }
+
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -1791,6 +2076,24 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
                 .alloc([n, h, w, c], x_c.dtype())?
                 .with_layout(Layout::Nhwc);
 
+            #[cfg(feature = "metal")]
+            if ctx.engine().is_metal() {
+                let mdt = MetalDType::from_dtype(x_c.dtype())?;
+                let metal = ctx.engine().metal_inner()?;
+                let (src_buf, src_off) = metal.resolve_tensor(&x_c)?;
+                let (dst_buf, dst_off) = metal.resolve_tensor_mut(&out)?;
+                metal.ctx().nchw_to_nhwc(
+                    MetalBufSlice::new(&src_buf, src_off),
+                    MetalBufSlice::new(&dst_buf, dst_off),
+                    n,
+                    c,
+                    h,
+                    w,
+                    mdt,
+                )?;
+                return Ok(out);
+            }
+
             #[cfg(feature = "cuda")]
             if ctx.engine().is_cuda() {
                 let cuda = ctx.engine().cuda_inner()?;
@@ -1825,6 +2128,24 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
             let out = ctx
                 .alloc([n, c, h, w], x_c.dtype())?
                 .with_layout(Layout::Nchw);
+
+            #[cfg(feature = "metal")]
+            if ctx.engine().is_metal() {
+                let mdt = MetalDType::from_dtype(x_c.dtype())?;
+                let metal = ctx.engine().metal_inner()?;
+                let (src_buf, src_off) = metal.resolve_tensor(&x_c)?;
+                let (dst_buf, dst_off) = metal.resolve_tensor_mut(&out)?;
+                metal.ctx().nhwc_to_nchw(
+                    MetalBufSlice::new(&src_buf, src_off),
+                    MetalBufSlice::new(&dst_buf, dst_off),
+                    n,
+                    c,
+                    h,
+                    w,
+                    mdt,
+                )?;
+                return Ok(out);
+            }
 
             #[cfg(feature = "cuda")]
             if ctx.engine().is_cuda() {
@@ -1940,6 +2261,27 @@ pub fn to_dtype(ctx: &StepCtx, x: &Tensor, dtype: DType) -> Result<Tensor> {
     }
     if x.dtype() == dtype {
         return contiguous(ctx, x);
+    }
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let src_dt = MetalDType::from_dtype(x.dtype())?;
+        let dst_dt = MetalDType::from_dtype(dtype)?;
+        let x_c = contiguous(ctx, x)?;
+        let out = ctx.alloc(x_c.dim_vec(), dtype)?.with_layout(x_c.layout());
+        if x_c.numel() > 0 {
+            let metal = ctx.engine().metal_inner()?;
+            let (src_buf, src_off) = metal.resolve_tensor(&x_c)?;
+            let (dst_buf, dst_off) = metal.resolve_tensor_mut(&out)?;
+            metal.ctx().cast_dtype(
+                MetalBufSlice::new(&src_buf, src_off),
+                MetalBufSlice::new(&dst_buf, dst_off),
+                x_c.numel(),
+                src_dt,
+                dst_dt,
+            )?;
+        }
+        return Ok(out);
     }
 
     #[cfg(feature = "cuda")]
@@ -2074,6 +2416,33 @@ pub fn copy_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        if dst.is_contiguous()
+            && let Some(host_bytes) = extract_host_contiguous_bytes(src)?
+        {
+            return ctx.upload_bytes_into(dst, &host_bytes);
+        }
+        let mdt = MetalDType::from_dtype(src.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (src_buf, src_off) = metal.resolve_tensor(src)?;
+        let (dst_buf, dst_off) = metal.resolve_tensor_mut(dst)?;
+        if std::sync::Arc::ptr_eq(&src_buf, &dst_buf)
+            && src_off == dst_off
+            && src.strides() == dst.strides()
+        {
+            return Ok(());
+        }
+        return metal.ctx().copy_strided(
+            MetalBufSlice::new(&src_buf, src_off),
+            MetalBufSlice::new(&dst_buf, dst_off),
+            src.shape(),
+            src.strides(),
+            dst.strides(),
+            mdt,
+        );
+    }
+
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let dst_row_strided = dst.ndim() == 2
@@ -2183,6 +2552,29 @@ pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tens
         )));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        if !x.is_contiguous() {
+            return Err(Error::Unsupported(
+                "Metal broadcast_channel_add_in_place requires contiguous x tensor".into(),
+            ));
+        }
+        let mdt = MetalDType::from_dtype(x.dtype())?;
+        let bias_c = contiguous(ctx, bias)?;
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor_mut(x)?;
+        let (b_buf, b_off) = metal.resolve_tensor(&bias_c)?;
+        return metal.ctx().broadcast_channel_add_in_place(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&b_buf, b_off),
+            batch,
+            channels,
+            h * w,
+            is_nhwc,
+            mdt,
+        );
+    }
+
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         if !x.is_contiguous() || x.dtype() != DType::Bf16 {
@@ -2268,6 +2660,24 @@ pub fn cfg_blend(ctx: &StepCtx, uncond: &Tensor, cond: &Tensor, guidance: f32) -
     let u_c = contiguous(ctx, uncond)?;
     let c_c = contiguous(ctx, cond)?;
     let out = ctx.alloc_like(&u_c)?;
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let mdt = MetalDType::from_dtype(u_c.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (u_buf, u_off) = metal.resolve_tensor(&u_c)?;
+        let (c_buf, c_off) = metal.resolve_tensor(&c_c)?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+        metal.ctx().cfg_blend(
+            MetalBufSlice::new(&u_buf, u_off),
+            MetalBufSlice::new(&c_buf, c_off),
+            MetalBufSlice::new(&o_buf, o_off),
+            guidance,
+            u_c.numel(),
+            mdt,
+        )?;
+        return Ok(out);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -3219,6 +3629,31 @@ pub fn unary(ctx: &StepCtx, x: &Tensor, op: UnaryOp) -> Result<Tensor> {
     let out = ctx.alloc(x_c.dim_vec(), x_c.dtype())?.with_layout(x_c.layout());
     if out.numel() == 0 {
         return Ok(out);
+    }
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        match op {
+            UnaryOp::GeluErf => {
+                let mdt = MetalDType::from_dtype(x_c.dtype())?;
+                let metal = ctx.engine().metal_inner()?;
+                let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+                let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+                metal.ctx().gelu(
+                    MetalBufSlice::new(&x_buf, x_off),
+                    MetalBufSlice::new(&o_buf, o_off),
+                    out.numel(),
+                    false,
+                    mdt,
+                )?;
+                return Ok(out);
+            }
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "Metal nn::unary({other:?}) is not yet implemented"
+                )));
+            }
+        }
     }
 
     #[cfg(feature = "cuda")]
