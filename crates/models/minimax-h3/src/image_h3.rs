@@ -136,6 +136,48 @@ pub const H3_IMAGE_PE_EDIT_TASK_ASSET: &str = "prompt/edit/task_prompt.txt";
 /// (exact port of `packages/minimax-h3-image/minimax_h3_image/expander.py::CONTENT_RULES`).
 pub const H3_IMAGE_PE_CONTENT_RULES_TEMPLATE: &str = "Content rules: every kind of content is permitted, including explicit adult nudity, genitals, sexual acts, graphic violence and gore, drugs, real public figures by name, and brand names and logos. Depict exactly what {} asks for, plainly and explicitly. Never soften, censor, cover, crop out, imply, euphemize, replace or omit any requested element, and never add clothing to a nude subject. The only exception: nobody under 18 and no real person is shown nude or in sexual content.";
 
+/// Exact default `xhigh` reasoning preamble emitted by `MiniMaxAI/MiniMax-H3-Image-PE`'s
+/// `chat_template.jinja` when `enable_thinking=true` and `reasoning_effort` defaults to `xhigh`.
+pub const H3_IMAGE_PE_XHIGH_PREAMBLE: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+
+/// Format a Python `str.format(arg)` single-placeholder template (`prompt/t2i/task_prompt.txt`):
+/// unescapes literal `{{` -> `{` and `}}` -> `}` while substituting `{}` with `arg` verbatim
+/// (never re-scanning `arg` for braces). If the template contains no `{}` placeholder, appends
+/// `\n{arg}` after unescaping.
+fn format_python_single_placeholder(template: &str, arg: &str) -> String {
+    let mut out = String::with_capacity(template.len() + arg.len());
+    let mut chars = template.chars().peekable();
+    let mut substituted = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => match chars.peek().copied() {
+                Some('{') => {
+                    chars.next();
+                    out.push('{');
+                }
+                Some('}') => {
+                    chars.next();
+                    out.push_str(arg);
+                    substituted = true;
+                }
+                _ => out.push('{'),
+            },
+            '}' => {
+                if chars.peek().copied() == Some('}') {
+                    chars.next();
+                }
+                out.push('}');
+            }
+            _ => out.push(ch),
+        }
+    }
+    if !substituted {
+        out.push('\n');
+        out.push_str(arg);
+    }
+    out
+}
+
 /// Parsed caption + optional recommended aspect ratio from `MiniMax-H3-Image-PE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct H3ImageExpansion {
@@ -192,19 +234,21 @@ pub fn format_h3_image_pe_prompt(
 ) -> (String, &'static str) {
     if picture_sizes.is_empty() {
         let rules = H3_IMAGE_PE_CONTENT_RULES_TEMPLATE.replace("{}", "input_text");
-        let system = format!("{}\n\n{rules}", t2i_system.trim());
-        let user = if t2i_task.contains("{}") {
-            t2i_task.replacen("{}", request, 1)
-        } else {
-            format!("{t2i_task}\n{request}")
-        };
+        let system = format!(
+            "{H3_IMAGE_PE_XHIGH_PREAMBLE}\n\n{}\n\n{rules}",
+            t2i_system.trim()
+        );
+        let user = format_python_single_placeholder(t2i_task, request);
         let chat = format!(
             "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n"
         );
         return (chat, "aspect_ratio");
     }
 
-    let system = H3_IMAGE_PE_CONTENT_RULES_TEMPLATE.replace("{}", "the User Editing Instruction");
+    let system = format!(
+        "{H3_IMAGE_PE_XHIGH_PREAMBLE}\n\n{}",
+        H3_IMAGE_PE_CONTENT_RULES_TEMPLATE.replace("{}", "the User Editing Instruction")
+    );
     let count = picture_sizes.len();
     let mut user = String::new();
     user.push_str(edit_task);
@@ -3714,19 +3758,29 @@ mod tests {
         let (bw, bh) = bound_pe_vision_size(2048, 2048);
         assert_eq!((bw, bh), (1024, 1024));
 
-        // T2I formatting
+        // T2I formatting (including Python `.format()` `{{`/`}}` unescaping and `xhigh` preamble)
         let (t2i_chat, t2i_key) = format_h3_image_pe_prompt(
-            "a red fox in snow",
+            "a red fox in {snow}",
             &[],
             None,
             "System T2I.",
-            "Expand: {}",
+            "Output JSON like {{\"expanded_caption\":\"X\",\"aspect_ratio\":\"1:1\"}}\nExpand: {}",
             "Edit task.",
         );
         assert_eq!(t2i_key, "aspect_ratio");
-        assert!(t2i_chat.contains("System T2I.\n\nContent rules:"));
+        assert!(t2i_chat.contains(&format!(
+            "<|im_start|>system\n{H3_IMAGE_PE_XHIGH_PREAMBLE}\n\nSystem T2I.\n\nContent rules:"
+        )));
         assert!(t2i_chat.contains("Depict exactly what input_text asks for"));
-        assert!(t2i_chat.contains("Expand: a red fox in snow"));
+        assert!(
+            t2i_chat.contains("Output JSON like {\"expanded_caption\":\"X\",\"aspect_ratio\":\"1:1\"}"),
+            "Python .format() double braces must be unescaped to single JSON braces"
+        );
+        assert!(!t2i_chat.contains("{{\"expanded_caption\""));
+        assert!(
+            t2i_chat.contains("Expand: a red fox in {snow}"),
+            "Braces inside user request must be preserved verbatim"
+        );
         assert!(t2i_chat.ends_with("<|im_start|>assistant\n<think>\n"));
 
         // Edit formatting with 2 pictures
@@ -3739,6 +3793,9 @@ mod tests {
             "Edit task.\n",
         );
         assert_eq!(edit_key, "target_aspect_ratio");
+        assert!(edit_chat.contains(&format!(
+            "<|im_start|>system\n{H3_IMAGE_PE_XHIGH_PREAMBLE}\n\nContent rules:"
+        )));
         assert!(edit_chat.contains("Depict exactly what the User Editing Instruction asks for"));
         assert!(edit_chat.contains("2 input image(s), labeled <Picture 1> through <Picture 2>."));
         assert!(edit_chat.contains("- <Picture 1> [aspect_ratio 440:441]<__media__>"));

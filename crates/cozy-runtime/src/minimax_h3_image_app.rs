@@ -662,6 +662,13 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     }
 
     // 1b. Optionally expand the prompt via MiniMax-H3-Image-PE (`prompt_upsampling: true`).
+    if req.prompt_upsampling
+        && !req.prompt.trim().is_empty()
+        && req.hidden_states_path.is_none()
+        && expander_slot.is_some()
+    {
+        let _ = send_stage_frame(writer, request_id, "expanding prompt");
+    }
     let expansion =
         maybe_expand_minimax_h3_image_prompt(req, &ref_decoded, llm_cfg, expander_slot, llm_cache);
     let effective_prompt = expansion

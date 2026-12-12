@@ -4209,6 +4209,19 @@ pub fn resolve_minimax_h3_image_expander_caption(
         {
             return Ok(Some(found));
         }
+        let tail_start = raw_text
+            .char_indices()
+            .rev()
+            .nth(240)
+            .map_or(0, |(idx, _)| idx);
+        tracing::warn!(
+            attempt = attempt + 1,
+            total_attempts = minimax_h3::image_h3::H3_IMAGE_PE_ATTEMPTS,
+            raw_chars = raw_text.chars().count(),
+            has_close_think = raw_text.contains("</think>"),
+            tail = &raw_text[tail_start..],
+            "minimax-h3-image prompt expander attempt produced no parseable caption"
+        );
     }
     Ok(None)
 }
