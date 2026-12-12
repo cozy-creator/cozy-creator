@@ -17,6 +17,8 @@ use crate::{Error, Result};
 
 #[cfg(feature = "cuda")]
 use crate::ops::{SdpaBackend, select_sdpa_backend};
+#[cfg(feature = "metal")]
+use crate::metal_ffi::{MetalBufSlice, MetalDType, SdpaParams, to_u32};
 use crate::v1::adapter::AttentionBackend;
 
 /// Ulysses Sequence Parallelism mode for [`Attention`].
@@ -359,7 +361,71 @@ impl Attention {
             return self.forward_cuda_into(ctx, q, &k_eff, &v_eff, &spec, scale, out);
         }
 
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            return self.forward_metal_into(ctx, q, &k_eff, &v_eff, &spec, scale, out);
+        }
+
         self.forward_cpu_into(ctx, q, &k_eff, &v_eff, &spec, scale, out)
+    }
+
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_metal_into(
+        &self,
+        ctx: &StepCtx,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        spec: &AttnSpec<'_>,
+        scale: f32,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        if spec.ulysses == UlyssesMode::Auto && ctx.world_size() > 1 {
+            return Err(Error::Unsupported(format!(
+                "multi-rank Ulysses Attention (world_size={}) is not supported on Metal",
+                ctx.world_size()
+            )));
+        }
+        if spec.head_gate.is_some() || spec.row_bias.is_some() {
+            return Err(Error::Unsupported(
+                "Metal Attention does not yet support head_gate or row_bias".into(),
+            ));
+        }
+        let dt = MetalDType::from_dtype(q.dtype())?;
+        let (b, s_q, h_q, d) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
+        let (s_k, h_kv) = (k.dim(1)?, k.dim(2)?);
+        let metal = ctx.engine().metal_inner()?;
+        let (q_buf, q_off) = metal.resolve_tensor(q)?;
+        let (k_buf, k_off) = metal.resolve_tensor(k)?;
+        let (v_buf, v_off) = metal.resolve_tensor(v)?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(out)?;
+        let params = SdpaParams {
+            batch: to_u32(b, "sdpa.batch")?,
+            seq_q: to_u32(s_q, "sdpa.seq_q")?,
+            seq_k: to_u32(s_k, "sdpa.seq_k")?,
+            heads: to_u32(h_q, "sdpa.heads")?,
+            kv_heads: to_u32(h_kv, "sdpa.kv_heads")?,
+            head_dim: to_u32(d, "sdpa.head_dim")?,
+            causal: u32::from(spec.causal),
+            q_seq_stride: to_u32(q.strides()[1], "sdpa.q_seq_stride")?,
+            q_batch_stride: to_u32(q.strides()[0], "sdpa.q_batch_stride")?,
+            k_seq_stride: to_u32(k.strides()[1], "sdpa.k_seq_stride")?,
+            k_batch_stride: to_u32(k.strides()[0], "sdpa.k_batch_stride")?,
+            v_seq_stride: to_u32(v.strides()[1], "sdpa.v_seq_stride")?,
+            v_batch_stride: to_u32(v.strides()[0], "sdpa.v_batch_stride")?,
+            out_seq_stride: to_u32(out.strides()[1], "sdpa.out_seq_stride")?,
+            out_batch_stride: to_u32(out.strides()[0], "sdpa.out_batch_stride")?,
+            scale,
+        };
+        metal.ctx().sdpa_forward(
+            MetalBufSlice::new(&q_buf, q_off),
+            MetalBufSlice::new(&k_buf, k_off),
+            MetalBufSlice::new(&v_buf, v_off),
+            MetalBufSlice::new(&o_buf, o_off),
+            params,
+            dt,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1331,6 +1397,11 @@ fn copy_tensor_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()>
             dst.shape(),
             dst.strides()
         )));
+    }
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        return crate::v1::nn::ops::copy_into(ctx, src, dst);
     }
 
     let vals = ctx.engine().read_tensor_f32_cpu(src)?;

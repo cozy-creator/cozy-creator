@@ -13,6 +13,8 @@ use crate::v1::ctx::StepCtx;
 use crate::v1::nn::norm::RMSNorm;
 use crate::v1::tensor::{DType, Tensor};
 use crate::{Error, Result};
+#[cfg(feature = "metal")]
+use crate::metal_ffi::{MetalBufSlice, MetalDType, RopeParams, to_u32};
 
 /// Pairing convention for rotary positional embeddings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -334,6 +336,56 @@ impl RopeTable {
             return Ok(());
         }
 
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            let dt = MetalDType::from_dtype(q.dtype())?;
+            let metal = ctx.engine().metal_inner()?;
+            let (cos_buf, cos_off) = metal.resolve_tensor(&self.cos)?;
+            let (sin_buf, sin_off) = metal.resolve_tensor(&self.sin)?;
+            let interleaved = self.layout == RopeLayout::Interleaved;
+            let (q_buf, q_off) = metal.resolve_tensor_mut(q)?;
+            let q_params = RopeParams {
+                batch: to_u32(batch, "rope.batch")?,
+                rot_seq: to_u32(rot_seq, "rope.rot_seq")?,
+                heads: to_u32(heads, "rope.heads")?,
+                head_dim: to_u32(head_dim, "rope.head_dim")?,
+                rotary_dim: to_u32(self.rotary_dim, "rope.rotary_dim")?,
+                seq_stride: to_u32(q.strides()[1], "rope.q_seq_stride")?,
+                batch_stride: to_u32(q.strides()[0], "rope.q_batch_stride")?,
+                per_head: 0,
+                cos_seq_stride: to_u32(self.cos.strides()[0], "rope.cos_seq_stride")?,
+                cos_head_stride: 0,
+                _p0: 0,
+                _p1: 0,
+            };
+            metal.ctx().rope_in_place(
+                MetalBufSlice::new(&q_buf, q_off),
+                MetalBufSlice::new(&cos_buf, cos_off),
+                MetalBufSlice::new(&sin_buf, sin_off),
+                q_params,
+                interleaved,
+                dt,
+            )?;
+            if let Some(kt) = k {
+                let (k_buf, k_off) = metal.resolve_tensor_mut(kt)?;
+                let k_params = RopeParams {
+                    heads: to_u32(kt.dim(2)?, "rope.k_heads")?,
+                    seq_stride: to_u32(kt.strides()[1], "rope.k_seq_stride")?,
+                    batch_stride: to_u32(kt.strides()[0], "rope.k_batch_stride")?,
+                    ..q_params
+                };
+                metal.ctx().rope_in_place(
+                    MetalBufSlice::new(&k_buf, k_off),
+                    MetalBufSlice::new(&cos_buf, cos_off),
+                    MetalBufSlice::new(&sin_buf, sin_off),
+                    k_params,
+                    interleaved,
+                    dt,
+                )?;
+            }
+            return Ok(());
+        }
+
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             let is_fp32 = match q.dtype() {
@@ -464,7 +516,7 @@ impl RopeTable {
         &self,
         ctx: &StepCtx,
         q: &mut Tensor,
-        k: Option<&mut Tensor>,
+        #[cfg_attr(not(feature = "metal"), allow(unused_mut))] mut k: Option<&mut Tensor>,
         norm_q: Option<&RMSNorm>,
         norm_k: Option<&RMSNorm>,
     ) -> Result<()> {
@@ -537,6 +589,84 @@ impl RopeTable {
             .map(|n| n.eps)
             .or_else(|| norm_k.map(|n| n.eps))
             .unwrap_or(1e-6);
+
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            if let Some(nq) = norm_q {
+                ctx.scope(|s| {
+                    let normed = if nq.dim == head_dim {
+                        nq.forward(s, q)?
+                    } else {
+                        let flat = q.contiguous(s)?.view([batch, seq, heads * head_dim])?;
+                        nq.forward(s, &flat)?.view([batch, seq, heads, head_dim])?
+                    };
+                    crate::v1::nn::ops::copy_into(s, &normed, q)
+                })?;
+            }
+            if let (Some(kt), Some(nk)) = (k.as_deref_mut(), norm_k) {
+                let k_heads = kt.dim(2)?;
+                ctx.scope(|s| {
+                    let normed = if nk.dim == head_dim {
+                        nk.forward(s, kt)?
+                    } else {
+                        let flat = kt.contiguous(s)?.view([batch, seq, k_heads * head_dim])?;
+                        nk.forward(s, &flat)?.view([batch, seq, k_heads, head_dim])?
+                    };
+                    crate::v1::nn::ops::copy_into(s, &normed, kt)
+                })?;
+            }
+            let dt = MetalDType::from_dtype(q.dtype())?;
+            let metal = ctx.engine().metal_inner()?;
+            let (cos_buf, cos_off) = metal.resolve_tensor(&self.cos)?;
+            let (sin_buf, sin_off) = metal.resolve_tensor(&self.sin)?;
+            let interleaved = self.layout == RopeLayout::Interleaved;
+            let cos_head_stride = if self.per_head {
+                to_u32(self.cos.strides()[1], "rope.cos_head_stride")?
+            } else {
+                0
+            };
+            let (q_buf, q_off) = metal.resolve_tensor_mut(q)?;
+            let q_params = RopeParams {
+                batch: to_u32(batch, "rope.batch")?,
+                rot_seq: to_u32(seq, "rope.rot_seq")?,
+                heads: to_u32(heads, "rope.heads")?,
+                head_dim: to_u32(head_dim, "rope.head_dim")?,
+                rotary_dim: to_u32(self.rotary_dim, "rope.rotary_dim")?,
+                seq_stride: to_u32(q.strides()[1], "rope.q_seq_stride")?,
+                batch_stride: to_u32(q.strides()[0], "rope.q_batch_stride")?,
+                per_head: u32::from(self.per_head),
+                cos_seq_stride: to_u32(self.cos.strides()[0], "rope.cos_seq_stride")?,
+                cos_head_stride,
+                _p0: 0,
+                _p1: 0,
+            };
+            metal.ctx().rope_in_place(
+                MetalBufSlice::new(&q_buf, q_off),
+                MetalBufSlice::new(&cos_buf, cos_off),
+                MetalBufSlice::new(&sin_buf, sin_off),
+                q_params,
+                interleaved,
+                dt,
+            )?;
+            if let Some(kt) = k {
+                let (k_buf, k_off) = metal.resolve_tensor_mut(kt)?;
+                let k_params = RopeParams {
+                    heads: to_u32(kt.dim(2)?, "rope.k_heads")?,
+                    seq_stride: to_u32(kt.strides()[1], "rope.k_seq_stride")?,
+                    batch_stride: to_u32(kt.strides()[0], "rope.k_batch_stride")?,
+                    ..q_params
+                };
+                metal.ctx().rope_in_place(
+                    MetalBufSlice::new(&k_buf, k_off),
+                    MetalBufSlice::new(&cos_buf, cos_off),
+                    MetalBufSlice::new(&sin_buf, sin_off),
+                    k_params,
+                    interleaved,
+                    dt,
+                )?;
+            }
+            return Ok(());
+        }
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {

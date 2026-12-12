@@ -28,12 +28,14 @@ use crate::v1::tensor::{DType, DimVec, IntoShape, Tensor, WeightSlice};
 use crate::weights::{align_up_256, quant_lane_from_tensor};
 use crate::{Error, Result};
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use tensorfs::format::Body;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use tensorfs::store::Checkpoint;
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
+#[cfg(feature = "metal")]
+use crate::metal_ffi::map_metal_err;
 #[cfg(feature = "cuda")]
 use crate::weights::varena_bind::{
     ActiveRegionPin, BoundBlockRegion, DEFAULT_PINNED_HOST_BUDGET_BYTES,
@@ -629,7 +631,7 @@ enum LoaderMode {
     Checkpoint {
         spec: Arc<CheckpointSpec>,
         policy: QuantPolicy,
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         live_checkpoint: Option<Arc<Checkpoint>>,
     },
 }
@@ -988,7 +990,7 @@ impl WeightLoader {
             LoaderMode::Checkpoint {
                 spec: Arc::new(checkpoint),
                 policy,
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "metal"))]
                 live_checkpoint: None,
             },
             None,
@@ -996,8 +998,9 @@ impl WeightLoader {
     }
 
     /// Live GPU checkpoint loader binding every `pinned_group` and `streamed_blocks` sequence
-    /// directly into `varena` VMM (or standalone `DeviceBuf`) regions on `engine`.
-    #[cfg(feature = "cuda")]
+    /// directly into `varena` VMM / standalone `DeviceBuf` regions (CUDA) or unified-memory
+    /// `MetalBufferHandle` regions (Metal) on `engine`.
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     pub fn from_checkpoint_live(
         engine: Arc<Engine>,
         checkpoint: Arc<Checkpoint>,
@@ -1874,23 +1877,33 @@ impl WeightLoader {
         let inner = build(self)?;
         let (manifest, entries) = guard.commit()?;
 
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        let maybe_engine = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.engine.clone()
+        };
+
         #[cfg(feature = "cuda")]
         let (cuda_region, engine_opt) = {
-            let maybe_engine = {
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.engine.clone()
-            };
-            if let Some(engine) = maybe_engine
+            if let Some(ref engine) = maybe_engine
                 && engine.is_cuda()
             {
-                let reg = self.bind_cuda_group(&engine, &manifest, &entries, is_pinned)?;
-                (Some(reg), Some(engine))
+                let reg = self.bind_cuda_group(engine, &manifest, &entries, is_pinned)?;
+                (Some(reg), Some(Arc::clone(engine)))
             } else {
                 (None, None)
             }
         };
+        #[cfg(feature = "metal")]
+        if let Some(ref engine) = maybe_engine
+            && engine.is_metal()
+        {
+            self.bind_metal_group(engine, &manifest, &entries)?;
+        }
         #[cfg(not(feature = "cuda"))]
-        let _ = (entries, is_pinned);
+        let _ = is_pinned;
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        let _ = entries;
 
         Ok(PinnedModule {
             manifest,
@@ -1971,6 +1984,15 @@ impl WeightLoader {
             select_streaming_policy(vram_budget, pinned_bytes, activation_budget, &block_sizes)?
         };
 
+        #[cfg(feature = "metal")]
+        if let Some(ref engine) = engine_opt
+            && engine.is_metal()
+        {
+            for (manifest, entries) in manifests.iter().zip(all_entries.iter()) {
+                self.bind_metal_group(engine, manifest, entries)?;
+            }
+        }
+
         #[cfg(feature = "cuda")]
         let cuda_streaming = if let Some(engine) = engine_opt
             && engine.is_cuda()
@@ -2010,7 +2032,7 @@ impl WeightLoader {
         } else {
             None
         };
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
         let _ = (all_entries, engine_opt);
 
         seq_guard.commit();
@@ -2058,11 +2080,20 @@ impl WeightLoader {
             }
         }
 
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         let engine_opt = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.engine.clone()
         };
+
+        #[cfg(feature = "metal")]
+        if let Some(ref engine) = engine_opt
+            && engine.is_metal()
+        {
+            for (manifest, entries) in manifests.iter().zip(all_entries.iter()) {
+                self.bind_metal_group(engine, manifest, entries)?;
+            }
+        }
 
         #[cfg(feature = "cuda")]
         let cuda_bank = if let Some(engine) = engine_opt
@@ -2082,7 +2113,7 @@ impl WeightLoader {
         } else {
             None
         };
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
         let _ = all_entries;
 
         seq_guard.commit();
@@ -2201,6 +2232,161 @@ impl WeightLoader {
         Ok(arc_reg)
     }
 
+    #[cfg(feature = "metal")]
+    fn bind_metal_group(
+        &self,
+        engine: &Arc<Engine>,
+        manifest: &BlockGroupManifest,
+        entries: &[ActiveWeightEntry],
+    ) -> Result<()> {
+        let metal = engine.metal_inner()?;
+        let mode_snapshot = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.mode.clone()
+        };
+        let mut bound = std::collections::HashMap::with_capacity(entries.len());
+
+        for entry in entries {
+            let expected_bytes = usize::try_from(entry.logical_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "weight {:?} byte length {} exceeds usize",
+                    entry.key, entry.logical_bytes
+                ))
+            })?;
+
+            let (bytes, chunk_sha) = match &mode_snapshot {
+                LoaderMode::Checkpoint {
+                    spec,
+                    live_checkpoint: Some(ck),
+                    ..
+                } => {
+                    let comp = ck.header().component(&spec.component).ok_or_else(|| {
+                        Error::Weights(format!(
+                            "checkpoint missing component {:?}",
+                            spec.component
+                        ))
+                    })?;
+                    let t_hdr = crate::weights::resolve_component_tensor(comp, &entry.key)
+                        .ok_or_else(|| {
+                            Error::Weights(format!(
+                                "Metal weight {:?} missing from component {:?}",
+                                entry.key, spec.component
+                            ))
+                        })?;
+                    let loc_sha = match &t_hdr.body {
+                        Body::Data(loc) => {
+                            let chunk_hdr = ck.header().chunks.get(loc.chunk as usize);
+                            chunk_hdr.and_then(|c| {
+                                if loc.offset == 0 && loc.length == c.length {
+                                    varena::chunk_slab::parse_chunk_sha256(&c.sha256)
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                        Body::Encoded { .. } => {
+                            return Err(Error::Unsupported(format!(
+                                "Metal Phase 1A does not yet decode quantized encoded weight {:?} (use BF16/FP16/FP32 checkpoint)",
+                                entry.key
+                            )));
+                        }
+                    };
+                    let src_dtype_name = t_hdr.dtype.name();
+                    validate_checkpoint_tensor_numel(
+                        &entry.key,
+                        &t_hdr.shape,
+                        &entry.shape,
+                        src_dtype_name,
+                        entry.dtype,
+                    )?;
+                    let raw = ck.read(&spec.component, &t_hdr.key)?;
+                    let src_dtype = match src_dtype_name {
+                        "BF16" => DType::Bf16,
+                        "F16" => DType::Fp16,
+                        "F32" => DType::F32,
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "Metal weight {:?} unsupported source dtype {other}",
+                                entry.key
+                            )));
+                        }
+                    };
+                    let converted = if src_dtype == entry.dtype {
+                        raw
+                    } else {
+                        let f32s = crate::v1::engine::decode_bytes_to_f32(&raw, src_dtype)?;
+                        crate::v1::engine::encode_f32_to_bytes(&f32s, entry.dtype)?
+                    };
+                    let sha = if src_dtype == entry.dtype {
+                        loc_sha
+                    } else {
+                        None
+                    };
+                    (converted, sha)
+                }
+                LoaderMode::HostMap { tensors, seed, .. } => {
+                    if let Some(buf) = tensors.get(&entry.key) {
+                        (buf.as_ref().clone(), None)
+                    } else {
+                        let numel = entry.shape.numel()?;
+                        let vals = crate::v1::engine::synthesize_weight_f32(
+                            &entry.key,
+                            seed.unwrap_or(0x57A5_5E11),
+                            numel,
+                            entry.shape.as_slice(),
+                        );
+                        (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
+                    }
+                }
+                LoaderMode::Synthetic { seed, .. } => {
+                    let numel = entry.shape.numel()?;
+                    let vals = crate::v1::engine::synthesize_weight_f32(
+                        &entry.key,
+                        *seed,
+                        numel,
+                        entry.shape.as_slice(),
+                    );
+                    (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
+                }
+                _ => {
+                    let numel = entry.shape.numel()?;
+                    let vals = crate::v1::engine::synthesize_weight_f32(
+                        &entry.key,
+                        0,
+                        numel,
+                        entry.shape.as_slice(),
+                    );
+                    (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
+                }
+            };
+
+            if bytes.len() != expected_bytes {
+                return Err(Error::Weights(format!(
+                    "Metal weight {:?} byte length {} != expected {expected_bytes}",
+                    entry.key,
+                    bytes.len()
+                )));
+            }
+
+            let handle = if let Some(sha) = chunk_sha {
+                metal
+                    .pool()
+                    .get_or_alloc_chunk(sha, &bytes)
+                    .map_err(map_metal_err)?
+                    .0
+            } else {
+                metal
+                    .pool()
+                    .alloc_with_bytes(&bytes)
+                    .map_err(map_metal_err)?
+            };
+            bound.insert(entry.key.clone(), (handle, 0usize, expected_bytes));
+        }
+
+        metal.register_weight_group(manifest.name.clone(), bound);
+        Ok(())
+    }
+
     /// Snapshot the complete single-source-of-truth [`WeightManifest`] collected so far.
     pub fn finish_manifest(&self) -> WeightManifest {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2211,7 +2397,7 @@ impl WeightLoader {
     }
 }
 
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 fn validate_checkpoint_tensor_numel(
     key: &str,
     ckpt_shape: &[u64],

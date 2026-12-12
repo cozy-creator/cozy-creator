@@ -27,6 +27,8 @@ use crate::kernels::QuantLane;
 use crate::ops::gpu as gpu_ops;
 #[cfg(feature = "cuda")]
 use crate::tensor::TensorView;
+#[cfg(feature = "metal")]
+use crate::metal_ffi::{Im2ColParams, MetalBufSlice, MetalDType, to_u32};
 
 /// Spatial overlap-tiling configuration for [`Conv2d::forward_tiled`] on 6 GiB VAEs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,8 +134,150 @@ impl Conv2d {
             return self.forward_cuda(ctx, &x_c, &out, is_nhwc, n, c_in, h_in, w_in, h_out, w_out);
         }
 
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            return self.forward_metal(ctx, &x_c, &out, is_nhwc, n, c_in, h_in, w_in, h_out, w_out);
+        }
+
         self.forward_cpu(ctx, &x_c, &out, is_nhwc, n, c_in, h_in, w_in, h_out, w_out)?;
         Ok(out)
+    }
+
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_metal(
+        &self,
+        ctx: &StepCtx,
+        x_c: &Tensor,
+        out: &Tensor,
+        is_nhwc: bool,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        h_out: usize,
+        w_out: usize,
+    ) -> Result<Tensor> {
+        let cfg = self.config;
+        if cfg.groups != 1 {
+            return Err(Error::Unsupported(format!(
+                "Metal Conv2d {:?} with groups={} is not yet implemented (only groups=1 supported)",
+                self.weight.key, cfg.groups
+            )));
+        }
+        let dt = MetalDType::from_dtype(x_c.dtype())?;
+        if self.weight.dtype != x_c.dtype() {
+            return Err(Error::Config(format!(
+                "Metal Conv2d {:?} weight dtype {} != input dtype {}",
+                self.weight.key,
+                self.weight.dtype,
+                x_c.dtype()
+            )));
+        }
+        let c_out = cfg.out_channels;
+        let (kh, kw) = cfg.kernel;
+        let k_cols = c_in * kh * kw;
+        let m_rows = n * h_out * w_out;
+
+        ctx.scope(|s| {
+            // Ensure input is NCHW for `im2col_2d`.
+            let x_nchw_opt = if is_nhwc {
+                let tmp = s.alloc([n, c_in, h_in, w_in], x_c.dtype())?;
+                let metal = s.engine().metal_inner()?;
+                let (src_b, src_o) = metal.resolve_tensor(x_c)?;
+                let (dst_b, dst_o) = metal.resolve_tensor_mut(&tmp)?;
+                metal.ctx().nhwc_to_nchw(
+                    MetalBufSlice::new(&src_b, src_o),
+                    MetalBufSlice::new(&dst_b, dst_o),
+                    n,
+                    c_in,
+                    h_in,
+                    w_in,
+                    dt,
+                )?;
+                Some(tmp)
+            } else {
+                None
+            };
+            let x_nchw = x_nchw_opt.as_ref().unwrap_or(x_c);
+
+            // im2col -> [N * H_out * W_out, C_in * Kh * Kw]
+            let col = s.alloc([m_rows, k_cols], x_c.dtype())?;
+            let out_nhwc_opt = if is_nhwc {
+                None
+            } else {
+                Some(s.alloc([n, h_out, w_out, c_out], x_c.dtype())?)
+            };
+            let gemm_out = out_nhwc_opt.as_ref().unwrap_or(out);
+
+            let metal = s.engine().metal_inner()?;
+            let (x_buf, x_off) = metal.resolve_tensor(x_nchw)?;
+            let (col_buf, col_off) = metal.resolve_tensor_mut(&col)?;
+            let (w_buf, w_off) = metal.resolve_tensor(self.weight.as_tensor())?;
+            let (g_buf, g_off) = metal.resolve_tensor_mut(gemm_out)?;
+            let bias_res = match &self.bias {
+                Some(b) => {
+                    let b_dt = MetalDType::from_dtype(b.dtype)?;
+                    let (b_buf, b_off) = metal.resolve_tensor(b.as_tensor())?;
+                    Some((b_buf, b_off, b_dt))
+                }
+                None => None,
+            };
+            let bias_arg = bias_res
+                .as_ref()
+                .map(|(b_buf, b_off, b_dt)| (MetalBufSlice::new(b_buf, *b_off), *b_dt));
+
+            metal.ctx().im2col_2d(
+                MetalBufSlice::new(&x_buf, x_off),
+                MetalBufSlice::new(&col_buf, col_off),
+                Im2ColParams {
+                    n: to_u32(n, "im2col.n")?,
+                    c_in: to_u32(c_in, "im2col.c_in")?,
+                    h_in: to_u32(h_in, "im2col.h_in")?,
+                    w_in: to_u32(w_in, "im2col.w_in")?,
+                    h_out: to_u32(h_out, "im2col.h_out")?,
+                    w_out: to_u32(w_out, "im2col.w_out")?,
+                    kh: to_u32(kh, "im2col.kh")?,
+                    kw: to_u32(kw, "im2col.kw")?,
+                    stride_h: to_u32(cfg.stride.0, "im2col.stride_h")?,
+                    stride_w: to_u32(cfg.stride.1, "im2col.stride_w")?,
+                    pad_h: to_u32(cfg.padding.0, "im2col.pad_h")?,
+                    pad_w: to_u32(cfg.padding.1, "im2col.pad_w")?,
+                    dil_h: to_u32(cfg.dilation.0, "im2col.dil_h")?,
+                    dil_w: to_u32(cfg.dilation.1, "im2col.dil_w")?,
+                    _p0: 0,
+                    _p1: 0,
+                },
+                dt,
+            )?;
+
+            metal.ctx().matmul_nt(
+                MetalBufSlice::new(&col_buf, col_off),
+                MetalBufSlice::new(&w_buf, w_off),
+                bias_arg,
+                MetalBufSlice::new(&g_buf, g_off),
+                m_rows,
+                c_out,
+                k_cols,
+                dt,
+            )?;
+
+            if !is_nhwc {
+                let (o_buf, o_off) = metal.resolve_tensor_mut(out)?;
+                metal.ctx().nhwc_to_nchw(
+                    MetalBufSlice::new(&g_buf, g_off),
+                    MetalBufSlice::new(&o_buf, o_off),
+                    n,
+                    c_out,
+                    h_out,
+                    w_out,
+                    dt,
+                )?;
+            }
+            Ok(())
+        })?;
+
+        Ok(out.clone())
     }
 
     /// Execute overlap-tiled 2D convolution over `[N, C_in, H, W]` with smooth linear ramp

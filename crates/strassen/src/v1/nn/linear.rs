@@ -31,6 +31,10 @@ use crate::ops::{
 use crate::tensor::TensorView;
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ops::resolve_rows_per_mod;
+#[cfg(feature = "metal")]
+use crate::metal_ffi::{MetalBufSlice, MetalDType};
+#[cfg(feature = "metal")]
+use crate::v1::nn::ops::{copy_into, to_dtype};
 
 /// Default GEMM tile/cluster config sentinel (`-1`) passed to Cozy's quantized GEMM launchers
 /// (`linear_int8_best`, `linear_fp8`, `linear_w4a8`) so each per-SM kernel invokes its shape-aware
@@ -724,7 +728,106 @@ impl Linear {
             return self.forward_cuda_into(ctx, x, prologue, out);
         }
 
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            return self.forward_metal_into(ctx, x, prologue, out);
+        }
+
         self.forward_cpu_into(ctx, x, prologue, out)
+    }
+
+    #[cfg(feature = "metal")]
+    fn forward_metal_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        prologue: LinearPrologue<'_>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        if !ctx.loras().deltas_for(self.name()).is_empty() {
+            return Err(Error::Unsupported(format!(
+                "runtime LoRA deltas on Linear {:?} are not yet implemented on Metal backend",
+                self.name()
+            )));
+        }
+        let x_eff = match prologue {
+            LinearPrologue::None => contiguous(ctx, x)?,
+            LinearPrologue::AdaLnLayerNorm { shift, scale, eps } => {
+                LayerNorm::no_affine(self.in_features, eps).forward_adaln(ctx, x, shift, scale)?
+            }
+            LinearPrologue::AdaLnRmsNorm {
+                weight,
+                shift,
+                scale,
+                eps,
+            } => match weight {
+                Some(w) => apply_adaln_rmsnorm_with_tensor_weight(ctx, x, w, shift, scale, eps)?,
+                None => RMSNorm::no_affine(self.in_features, eps)
+                    .forward_adaln(ctx, x, shift, scale)?,
+            },
+            LinearPrologue::SwiGlu { gate_first } => swiglu(ctx, x, gate_first)?,
+            LinearPrologue::SwiGluSplit { up } => swiglu_split(ctx, x, up)?,
+            LinearPrologue::GeluTanh => gelu_tanh(ctx, x)?,
+            LinearPrologue::Silu => silu(ctx, x)?,
+            LinearPrologue::SiTU => {
+                return Err(Error::Unsupported(
+                    "Metal LinearPrologue::SiTU is not yet implemented".into(),
+                ));
+            }
+        };
+
+        let dt = MetalDType::from_dtype(x_eff.dtype())?;
+        if self.weight.dtype != x_eff.dtype() {
+            return Err(Error::Config(format!(
+                "Metal Linear {:?} weight dtype {} != input dtype {}",
+                self.name(),
+                self.weight.dtype,
+                x_eff.dtype()
+            )));
+        }
+
+        let m = x_eff.numel() / self.in_features;
+        let k = self.in_features;
+        let n = self.out_features;
+        let out_is_contig = out.is_contiguous();
+        let out_scratch = if out_is_contig {
+            None
+        } else {
+            Some(ctx.alloc(out.dim_vec(), out.dtype())?)
+        };
+        let out_target = out_scratch.as_ref().unwrap_or(out);
+
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor(&x_eff)?;
+        let (w_buf, w_off) = metal.resolve_tensor(self.weight.as_tensor())?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(out_target)?;
+        let bias_resolved = match &self.bias {
+            Some(b) => {
+                let b_dt = MetalDType::from_dtype(b.dtype)?;
+                let (b_buf, b_off) = metal.resolve_tensor(b.as_tensor())?;
+                Some((b_buf, b_off, b_dt))
+            }
+            None => None,
+        };
+        let bias_arg = bias_resolved
+            .as_ref()
+            .map(|(b_buf, b_off, b_dt)| (MetalBufSlice::new(b_buf, *b_off), *b_dt));
+
+        metal.ctx().matmul_nt(
+            MetalBufSlice::new(&x_buf, x_off),
+            MetalBufSlice::new(&w_buf, w_off),
+            bias_arg,
+            MetalBufSlice::new(&o_buf, o_off),
+            m,
+            n,
+            k,
+            dt,
+        )?;
+
+        if let Some(ref tmp) = out_scratch {
+            copy_into(ctx, tmp, out)?;
+        }
+        Ok(())
     }
 
     fn validated_out_shape(
@@ -1630,6 +1733,36 @@ fn apply_adaln_rmsnorm_with_tensor_weight(
             rows_per_mod,
             eps,
             cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let w_c = contiguous(ctx, weight)?;
+        let sh_c = to_dtype(ctx, shift, x_c.dtype())?;
+        let sc_c = to_dtype(ctx, scale, x_c.dtype())?;
+        let dt = MetalDType::from_dtype(x_c.dtype())?;
+        let w_dt = MetalDType::from_dtype(w_c.dtype())?;
+        let metal = ctx.engine().metal_inner()?;
+        let (x_buf, x_off) = metal.resolve_tensor(&x_c)?;
+        let (w_buf, w_off) = metal.resolve_tensor(&w_c)?;
+        let (sh_buf, sh_off) = metal.resolve_tensor(&sh_c)?;
+        let (sc_buf, sc_off) = metal.resolve_tensor(&sc_c)?;
+        let (o_buf, o_off) = metal.resolve_tensor_mut(&out)?;
+        metal.ctx().rms_norm(
+            MetalBufSlice::new(&x_buf, x_off),
+            Some((MetalBufSlice::new(&w_buf, w_off), w_dt)),
+            Some(MetalBufSlice::new(&sh_buf, sh_off)),
+            Some(MetalBufSlice::new(&sc_buf, sc_off)),
+            MetalBufSlice::new(&o_buf, o_off),
+            rows,
+            cols,
+            false,
+            shift_rows,
+            rows_per_mod.max(1) as usize,
+            eps,
+            dt,
         )?;
         return Ok(out);
     }

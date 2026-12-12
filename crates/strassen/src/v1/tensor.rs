@@ -18,9 +18,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::cuda_ffi::DeviceBuf;
 pub use crate::tensor::DType;
 use crate::v1::ctx::{ScratchEpochTracker, StepCtx};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::v1::engine::Engine;
 use crate::{Error, Result};
+#[cfg(feature = "metal")]
+use varena::metal::MetalBufferHandle;
 
 /// Maximum supported tensor rank for inline stack-allocated [`DimVec`] shapes and strides.
 pub const MAX_NDIM: usize = 6;
@@ -580,6 +582,8 @@ pub(crate) enum PersistentBacking {
     Cpu(Arc<Mutex<Vec<u8>>>),
     #[cfg(feature = "cuda")]
     Cuda(Arc<DeviceBuf>, #[allow(dead_code)] Arc<Engine>),
+    #[cfg(feature = "metal")]
+    Metal(Arc<MetalBufferHandle>, #[allow(dead_code)] Arc<Engine>),
 }
 
 /// Safe opaque handle to a persistent allocation (no raw pointers exposed).
@@ -653,6 +657,14 @@ impl PersistentHandle {
     pub(crate) fn cuda_buf(&self) -> Option<&Arc<DeviceBuf>> {
         match &self.backing {
             PersistentBacking::Cuda(b, _) => Some(b),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    pub(crate) fn metal_buf(&self) -> Option<&Arc<MetalBufferHandle>> {
+        match &self.backing {
+            PersistentBacking::Metal(b, _) => Some(b),
             _ => None,
         }
     }
