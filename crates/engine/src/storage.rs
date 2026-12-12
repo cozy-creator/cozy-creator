@@ -292,61 +292,50 @@ pub(crate) fn present(store: &Store, id: &str) -> bool {
     tree.is_some_and(|tree| tree.header().is_ok_and(|(_, header)| store.holds(header)))
 }
 
-/// Whether a weightless checkpoint component holds companion tokenizer/processor/scheduler assets
-/// needed when running weighted components of the same checkpoint (e.g. `processor` carrying
-/// `tokenizer.json`/`tokenizer_config.json`/`vocab.json`/`merges.txt`/`chat_template.jinja`
-/// alongside `text_encoder`).
-fn is_companion_asset_component(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "processor"
-            | "tokenizer"
-            | "tokenizer_2"
-            | "tokenizer_3"
-            | "t5_tokenizer"
-            | "tokenizer_config"
-            | "scheduler"
-            | "feature_extractor"
-            | "image_processor"
-    ) || lower.starts_with("tokenizer")
-        || lower.ends_with("_tokenizer")
-        || lower.starts_with("processor")
-        || lower.ends_with("_processor")
-}
-
 /// The chunks and assets `components` of the checkpoint whose header object is `id` read (all components when empty), from its
 /// `header`, as [`chunks`].
 ///
-/// When specific `components` are requested (e.g. `["text_encoder"]`), sibling weightless companion
-/// asset-only components (`processor`, `tokenizer`, `t5_tokenizer`, `scheduler`, etc.) are included
-/// so native runtimes (`cozy-llama` / `cozy-runtime`) always have required tokenizer/processor
-/// metadata and vocab assets on disk.
+/// Companion weightless tokenizer/processor/scheduler assets are automatically included by
+/// `tensorfs::fetch::wanted` (`tensorfs::store::wanted`). Any requested component name absent from
+/// `header` is logged and filtered out rather than letting `Err(REF_NOT_FOUND)` collapse a mixed
+/// selection to `vec![]` (which would silently download 0 bytes and report `whole() == true`).
 pub(crate) fn chunks_of(id: &str, header: &tensorfs::format::Header, components: &[String]) -> Vec<ObjectRef> {
     let own: Vec<String> = view(id).map(|v| v.own.iter().map(|o| ObjectRef::of(o).sha256).collect()).unwrap_or_default();
-    let expanded: Vec<String>;
+    let present: Vec<String>;
     let query = if components.is_empty() {
         None
     } else {
-        expanded = components
-            .iter()
-            .cloned()
-            .chain(
-                header
-                    .components()
-                    .iter()
-                    .filter(|c| {
-                        c.tensors.is_empty()
-                            && !c.assets.is_empty()
-                            && is_companion_asset_component(&c.name)
-                            && !components.iter().any(|existing| existing == &c.name)
-                    })
-                    .map(|c| c.name.clone()),
-            )
-            .collect();
-        Some(expanded.as_slice())
+        let mut found = Vec::with_capacity(components.len());
+        let mut missing = Vec::new();
+        for name in components {
+            if header.component(name).is_some() {
+                found.push(name.clone());
+            } else {
+                missing.push(name.as_str());
+            }
+        }
+        if !missing.is_empty() {
+            let has: Vec<&str> = header.components().iter().map(|c| c.name.as_str()).collect();
+            tracing::warn!(
+                checkpoint = id,
+                ?missing,
+                ?has,
+                "ignoring absent component(s) in checkpoint chunk selection"
+            );
+        }
+        if found.is_empty() {
+            return Vec::new();
+        }
+        present = found;
+        Some(present.as_slice())
     };
-    let wanted = tensorfs::fetch::wanted(header, query).unwrap_or_default();
+    let wanted = match tensorfs::fetch::wanted(header, query) {
+        Ok(objects) => objects,
+        Err(error) => {
+            tracing::warn!(checkpoint = id, ?components, %error, "failed to resolve wanted checkpoint objects");
+            return Vec::new();
+        }
+    };
     wanted.into_iter().filter(|o| !own.contains(&o.sha256)).collect()
 }
 
@@ -465,5 +454,25 @@ mod tests {
         );
         // Unknown component selection still returns empty just as tensorfs::fetch::wanted does.
         assert!(chunks_of("test-header", &header, &["nonexistent".to_string()]).is_empty());
+
+        // Mixed selection with one absent component alongside a valid component MUST NOT silently
+        // collapse to `vec![]` (which would download 0 bytes and report `whole() == true`).
+        let mixed = chunks_of(
+            "test-header",
+            &header,
+            &["text_encoder".to_string(), "nonexistent".to_string()],
+        );
+        assert!(
+            mixed.contains(&te_chunk),
+            "valid text_encoder weights must still be returned when an absent sibling name is queried"
+        );
+        assert!(
+            mixed.contains(&tok_json),
+            "companion tokenizer assets must still be returned for mixed valid+absent selection"
+        );
+        assert!(
+            !mixed.contains(&dit_chunk),
+            "unselected weighted sibling transformer must remain excluded"
+        );
     }
 }
