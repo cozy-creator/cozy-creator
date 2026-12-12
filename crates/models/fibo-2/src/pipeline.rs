@@ -736,6 +736,7 @@ impl Fibo2Pipeline {
         let mut active_is_base = initial_use_base;
         let mut steps_executed = 0usize;
         let mut cancelled = false;
+        let _plan_guard = self.engine.denoise_plan_guard();
 
         for step_idx in 0..total_steps {
             if is_cancelled() {

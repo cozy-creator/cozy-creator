@@ -15,7 +15,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use executor_api::{
@@ -1839,17 +1839,16 @@ impl CozyLlamaClient<LocalStream> {
         config: &LlmClientConfig,
         query: &LlmHiddenStateQuery,
     ) -> Result<ExtractedHiddenStates> {
-        Self::with_reused_client(cache, config, |c| c.extract_hidden_states_inner(query))
-            .map_err(|e| match cache.as_mut() {
-                Some(c) => c.enrich_io_error("extract_hidden_states", e),
-                None => e,
-            })
+        Self::with_reused_client(cache, config, "extract_hidden_states", |c| {
+            c.extract_hidden_states_inner(query)
+        })
     }
     /// Ensure `cache` holds a live `CozyLlamaClient` matching `config` (reconnecting or reloading
     /// on device/snapshot/component/construction changes) and invoke `op`.
     fn with_reused_client<T>(
         cache: &mut Option<Self>,
         config: &LlmClientConfig,
+        context: &str,
         mut op: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<T> {
         let device_changed = cache
@@ -1953,14 +1952,19 @@ impl CozyLlamaClient<LocalStream> {
                 Err(Error::Io(_)) => {
                     *cache = None;
                     let mut fresh = Self::connect(config)?;
-                    let val = op(&mut fresh)?;
-                    *cache = Some(fresh);
-                    Ok(val)
+                    match op(&mut fresh) {
+                        Ok(val) => {
+                            *cache = Some(fresh);
+                            Ok(val)
+                        }
+                        Err(err) => Err(fresh.enrich_io_error(context, err)),
+                    }
                 }
                 Err(other) => Err(other),
             }
         } else {
-            let res = op(cache.as_mut().expect("client initialized above"));
+            let client = cache.as_mut().expect("client initialized above");
+            let res = op(client).map_err(|e| client.enrich_io_error(context, e));
             if res.is_err() {
                 *cache = None;
             }
@@ -1975,11 +1979,9 @@ impl CozyLlamaClient<LocalStream> {
         config: &LlmClientConfig,
         query: &LlmHiddenStateQuery,
     ) -> Result<ExtractedHiddenStatesF32> {
-        Self::with_reused_client(cache, config, |c| c.extract_hidden_states_f32_inner(query))
-            .map_err(|e| match cache.as_mut() {
-                Some(c) => c.enrich_io_error("extract_hidden_states_f32", e),
-                None => e,
-            })
+        Self::with_reused_client(cache, config, "extract_hidden_states_f32", |c| {
+            c.extract_hidden_states_f32_inner(query)
+        })
     }
 
     /// Execute one `generate` caption query (e.g. `briaai/fibo-vlm` / `briaai/fibo-edit-vlm`)
@@ -1989,11 +1991,9 @@ impl CozyLlamaClient<LocalStream> {
         config: &LlmClientConfig,
         query: &LlmGenerateQuery,
     ) -> Result<String> {
-        Self::with_reused_client(cache, config, |c| c.generate_caption_inner(query))
-            .map_err(|e| match cache.as_mut() {
-                Some(c) => c.enrich_io_error("generate_caption", e),
-                None => e,
-            })
+        Self::with_reused_client(cache, config, "generate_caption", |c| {
+            c.generate_caption_inner(query)
+        })
     }
 }
 
@@ -2246,6 +2246,46 @@ pub(crate) fn terminate_shared_daemon_pid(pid: u32, endpoint: Option<&Path>) -> 
     }
 }
 
+/// Decide whether idle `cozy-llama` VRAM must be reclaimed immediately after prompt encoding
+/// completes (`LlmClientCheckout::drop`):
+///
+/// Reclaims when `full_required_headroom > 0` AND EITHER:
+/// 1. `full_required_headroom + te_vram_bytes > total_vram_bytes - MIN_DRIVER_OVERHEAD_BYTES`
+///    (the full DiT peak + safety headroom and resident TE cannot both fit comfortably on this
+///    GPU, e.g. MOSS-Image 19.8 GiB + Qwen3.5-9B 9.5 GiB on 24 GiB, even if the DiT was already
+///    warm on GPU before TE ran), OR
+/// 2. `live_free_bytes + incoming_live_vmm_bytes < full_required_headroom`
+///    (even counting whatever VMM weight pages of the incoming DiT remain resident after TE
+///    allocation, live free VRAM cannot satisfy `full_required_headroom`).
+///
+/// Keeps the TE resident whenever BOTH checks pass (e.g. 8 GiB DiT + 4 GiB TE on 24 GiB, or
+/// 20 GiB DiT + 9.5 GiB TE on 80 GiB H100).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn should_reclaim_te_after_encode(
+    full_required_headroom: u64,
+    te_vram_bytes: u64,
+    total_vram_bytes: u64,
+    live_free_bytes: Option<u64>,
+    incoming_live_vmm_bytes: u64,
+) -> bool {
+    if full_required_headroom == 0 {
+        return false;
+    }
+    if total_vram_bytes > 0 && te_vram_bytes > 0 {
+        let usable_vram =
+            total_vram_bytes.saturating_sub(crate::server::MIN_DRIVER_OVERHEAD_BYTES);
+        if full_required_headroom.saturating_add(te_vram_bytes) > usable_vram {
+            return true;
+        }
+    }
+    if let Some(live_free) = live_free_bytes
+        && live_free.saturating_add(incoming_live_vmm_bytes) < full_required_headroom
+    {
+        return true;
+    }
+    false
+}
+
 #[derive(Clone)]
 pub struct SharedLlmClientCache {
     pub(crate) slot: Arc<Mutex<Option<CozyLlamaClient>>>,
@@ -2261,11 +2301,13 @@ pub struct SharedLlmClientCache {
     pub(crate) live_host_ram_bytes: Arc<AtomicU64>,
     /// Most recent authoritative [`LlmMemorySnapshot`] received from `cozy-llama` via RPC.
     pub(crate) last_memory_snapshot: Arc<Mutex<Option<LlmMemorySnapshot>>>,
-    /// Continuous post-text-encode free-VRAM headroom target (bytes) set by the active invoke
-    /// across ALL GPU sizes (zero `<= 40 GiB` magic cliffs). When `> 0` and live free VRAM after
-    /// prompt encoding falls below this target, idle `cozy-llama` weights are reclaimed
-    /// immediately before DiT allocation begins.
+    /// Continuous post-text-encode full un-discounted VRAM headroom target (bytes) set by the
+    /// active invoke across ALL GPU sizes (zero `<= 40 GiB` magic cliffs).
     pub(crate) required_post_te_headroom_bytes: Arc<AtomicU64>,
+    /// Weak handles to the active invoke's warm [`strassen::engine::Engine`]s so
+    /// `LlmClientCheckout::drop` can query live post-TE resident VMM weight bytes after TE
+    /// allocation (accounting for any `varena` pages evicted during prompt encoding).
+    pub(crate) incoming_engines: Arc<Mutex<Vec<Weak<strassen::engine::Engine>>>>,
 }
 
 impl Default for SharedLlmClientCache {
@@ -2287,6 +2329,7 @@ impl SharedLlmClientCache {
             live_host_ram_bytes: Arc::new(AtomicU64::new(0)),
             last_memory_snapshot: Arc::new(Mutex::new(None)),
             required_post_te_headroom_bytes: Arc::new(AtomicU64::new(0)),
+            incoming_engines: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -2302,6 +2345,58 @@ impl SharedLlmClientCache {
     pub fn set_required_post_te_headroom_bytes(&self, required_bytes: u64) {
         self.required_post_te_headroom_bytes
             .store(required_bytes, Ordering::Release);
+    }
+
+    /// Arm post-text-encode continuous headroom evaluation with the incoming invoke's full
+    /// un-discounted headroom target, effective GPU VRAM capacity, and warm `Engine` handles.
+    pub fn set_post_te_headroom_context(
+        &self,
+        full_required_bytes: u64,
+        total_vram_bytes: u64,
+        incoming_engines: Vec<Arc<strassen::engine::Engine>>,
+    ) {
+        self.required_post_te_headroom_bytes
+            .store(full_required_bytes, Ordering::Release);
+        if total_vram_bytes > 0 {
+            self.vram_budget_bytes
+                .store(total_vram_bytes, Ordering::Release);
+        }
+        *self
+            .incoming_engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = incoming_engines
+            .iter()
+            .map(Arc::downgrade)
+            .collect();
+    }
+
+    /// Disarm post-text-encode headroom context when the active invoke completes.
+    pub fn clear_post_te_headroom_context(&self) {
+        self.required_post_te_headroom_bytes
+            .store(0, Ordering::Release);
+        self.incoming_engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    fn incoming_live_vmm_bytes(&self, device: i32) -> u64 {
+        let mut guard = self
+            .incoming_engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut total = 0u64;
+        guard.retain(|weak| {
+            let Some(eng) = weak.upgrade() else {
+                return false;
+            };
+            if eng.device_ordinal() == device {
+                total = total.saturating_add(eng.vmm_weight_vram_bytes());
+            }
+            true
+        });
+        total
     }
 
     /// Record an authoritative [`LlmMemorySnapshot`] received over RPC from `cozy-llama`.
@@ -2772,32 +2867,53 @@ impl Drop for LlmClientCheckout {
         }
 
         // Continuous VRAM headroom reclaim across EVERY GPU size (12 GB – 192 GB; zero `<= 40 GiB`
-        // magic cliffs!): if the active invoke declared `required_post_te_headroom_bytes` and live
-        // free VRAM is currently below that target, reclaim idle `cozy-llama` VRAM right after
-        // prompt encoding so the DiT has clean headroom.
+        // magic cliffs!): verify whether the incoming DiT's full un-discounted headroom fits
+        // comfortably alongside the resident `cozy-llama` TE (accounting for both total GPU
+        // capacity and any `varena` pages evicted during prompt encoding).
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         if prev_in_flight == 1 {
             let dev = self.cache.reclaim_device.load(Ordering::Acquire);
-            let required_headroom = self
+            let full_required_headroom = self
                 .cache
                 .required_post_te_headroom_bytes
                 .load(Ordering::Acquire);
-            if dev >= 0
-                && required_headroom > 0
-                && varena::device_free_bytes(dev).is_some_and(|free| free < required_headroom)
-            {
-                let freed = self.cache.reclaim_idle_if_above(
-                    dev,
-                    SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
-                    false,
+            if dev >= 0 && full_required_headroom > 0 {
+                let total_vram = self.cache.vram_budget_bytes.load(Ordering::Acquire);
+                let live_free = varena::device_free_bytes(dev);
+                let incoming_live_vmm = self.cache.incoming_live_vmm_bytes(dev);
+                let te_pid = self.cache.child_pid.load(Ordering::Acquire);
+                let te_nvml = (te_pid != 0)
+                    .then(|| varena::nvml_process_used_bytes(dev, te_pid))
+                    .flatten();
+                let te_vram = effective_llm_reclaim_bytes_with_rpc(
+                    self.cache.last_memory_snapshot().as_ref(),
+                    te_nvml,
+                    self.cache.loaded_vram_bytes.load(Ordering::Acquire),
                 );
-                if freed > 0 {
-                    tracing::info!(
-                        device = dev,
-                        freed_mib = freed / (1024 * 1024),
-                        required_headroom_mib = required_headroom / (1024 * 1024),
-                        "reclaimed idle cozy-llama VRAM after prompt encode under continuous VRAM headroom pressure"
+                if should_reclaim_te_after_encode(
+                    full_required_headroom,
+                    te_vram,
+                    total_vram,
+                    live_free,
+                    incoming_live_vmm,
+                ) {
+                    let freed = self.cache.reclaim_idle_if_above(
+                        dev,
+                        SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
+                        false,
                     );
+                    if freed > 0 {
+                        tracing::info!(
+                            device = dev,
+                            freed_mib = freed / (1024 * 1024),
+                            full_required_headroom_mib = full_required_headroom / (1024 * 1024),
+                            te_vram_mib = te_vram / (1024 * 1024),
+                            incoming_live_vmm_mib = incoming_live_vmm / (1024 * 1024),
+                            live_free_mib = live_free.unwrap_or(0) / (1024 * 1024),
+                            total_vram_mib = total_vram / (1024 * 1024),
+                            "reclaimed idle cozy-llama VRAM after prompt encode under continuous VRAM headroom pressure"
+                        );
+                    }
                 }
             }
         }
@@ -4227,11 +4343,12 @@ pub fn resolve_krea2_hidden_states(
     )
 }
 
-/// Resolve `moss-image` Qwen3.5-9B `FinalNorm` hidden states via `cozy-llama` or precomputed
-/// `.safetensors` override (refusing silent fallback!).
-pub fn resolve_moss_image_hidden_states_cached(
+/// Resolve `moss-image` Qwen3.5-9B `FinalNorm` hidden states using an already-checked-out
+/// `Option<CozyLlamaClient>` (allowing CFG positive + negative prompt encoding to share one
+/// TE residency window without triggering post-TE reclaim between them).
+pub fn resolve_moss_image_hidden_states_with_client(
     config: &LlmClientConfig,
-    client_cache: Option<&SharedLlmClientCache>,
+    client: &mut Option<CozyLlamaClient>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     expected_hidden_dim: usize,
@@ -4242,13 +4359,7 @@ pub fn resolve_moss_image_hidden_states_cached(
     }
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::moss_image_qwen35(prompt, Some(expected_hidden_dim));
-        return match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
-            None => {
-                let mut client = CozyLlamaClient::connect(&eff)?;
-                client.extract_hidden_states(&query)
-            }
-        };
+        return CozyLlamaClient::extract_reusing(client, &eff, &query);
     }
     if eff.allow_synthetic_fallback {
         return Ok(synthetic_hidden_states(
@@ -4261,6 +4372,38 @@ pub fn resolve_moss_image_hidden_states_cached(
     Err(Error::Config(format!(
         "MOSS-Image Qwen3.5-9B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
     )))
+}
+
+/// Resolve `moss-image` Qwen3.5-9B `FinalNorm` hidden states via `cozy-llama` or precomputed
+/// `.safetensors` override (refusing silent fallback!).
+pub fn resolve_moss_image_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    match client_cache {
+        Some(slot) => slot.with_checked_out(|c| {
+            resolve_moss_image_hidden_states_with_client(
+                config,
+                c,
+                precomputed_override,
+                prompt,
+                expected_hidden_dim,
+            )
+        }),
+        None => {
+            let mut local = None;
+            resolve_moss_image_hidden_states_with_client(
+                config,
+                &mut local,
+                precomputed_override,
+                prompt,
+                expected_hidden_dim,
+            )
+        }
+    }
 }
 
 /// Convenience wrapper for [`resolve_moss_image_hidden_states_cached`] without a persistent cache.
@@ -8764,5 +8907,87 @@ pub(crate) mod tests {
 
         drop(client);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn post_te_headroom_reclaims_moss_24gb_even_when_warm_and_keeps_small_4b_te_resident() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let total_24g = 24 * gib;
+        let total_80g = 80 * gib;
+
+        // 1. MOSS-Image on 24 GiB GPU: DiT 19.8 GiB + 10% safety (~21.78 GiB) + Qwen3.5-9B TE (9.5 GiB)
+        //    exceeds usable 23 GiB -> MUST reclaim TE even when DiT was already warm on GPU!
+        let moss_full_headroom = (19_800 + 1_980) * mib;
+        let te_9b = 9_500 * mib;
+        assert!(
+            should_reclaim_te_after_encode(
+                moss_full_headroom,
+                te_9b,
+                total_24g,
+                Some(2_500 * mib),
+                19_800 * mib,
+            ),
+            "MOSS-Image (19.8 GiB) + Qwen3.5-9B TE (9.5 GiB) on 24 GiB MUST reclaim TE even if warm"
+        );
+        // Even if TE only offloaded 4 GiB to GPU (partial offload), 21.78 + 4 > 23 GiB -> MUST reclaim!
+        assert!(
+            should_reclaim_te_after_encode(
+                moss_full_headroom,
+                4 * gib,
+                total_24g,
+                Some(5 * gib),
+                14 * gib,
+            ),
+            "MOSS-Image (21.78 GiB headroom) + partial 4 GiB TE on 24 GiB MUST still reclaim TE"
+        );
+
+        // 2. Compact 8 GiB DiT (+ 1 GiB safety = 9 GiB) + 4 GiB 4B TE on 24 GiB GPU:
+        //    9 GiB + 4 GiB = 13 GiB <= 23 GiB -> MUST stay resident both cold and warm!
+        let small_full_headroom = 9 * gib;
+        let te_4b = 4 * gib;
+        assert!(
+            !should_reclaim_te_after_encode(
+                small_full_headroom,
+                te_4b,
+                total_24g,
+                Some(18 * gib),
+                0,
+            ),
+            "8 GiB DiT (cold) + 4 GiB TE on 24 GiB must keep TE resident"
+        );
+        assert!(
+            !should_reclaim_te_after_encode(
+                small_full_headroom,
+                te_4b,
+                total_24g,
+                Some(10 * gib),
+                8 * gib,
+            ),
+            "8 GiB DiT (warm) + 4 GiB TE on 24 GiB must keep TE resident"
+        );
+        // If another sibling ate VRAM so live_free (4 GiB) + incoming_live_vmm (0) < 9 GiB -> reclaim!
+        assert!(
+            should_reclaim_te_after_encode(
+                small_full_headroom,
+                te_4b,
+                total_24g,
+                Some(4 * gib),
+                0,
+            ),
+            "insufficient live_free + incoming_live_vmm must trigger TE reclaim"
+        );
+
+        // 3. MOSS-Image (21.78 GiB) + Qwen3.5-9B TE (9.5 GiB) on 80 GiB H100 -> stays resident!
+        assert!(
+            !should_reclaim_te_after_encode(
+                moss_full_headroom,
+                te_9b,
+                total_80g,
+                Some(48 * gib),
+                19_800 * mib,
+            ),
+            "MOSS-Image + Qwen3.5-9B TE on 80 GiB H100 must keep TE resident"
+        );
     }
 }

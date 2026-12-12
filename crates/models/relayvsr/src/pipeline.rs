@@ -688,6 +688,7 @@ impl RelayVsrPipeline {
             None => WanKeyframeCache::new(self.wan.config.ring_keyframes, use_graphs)?,
         };
 
+        let _plan_guard = ctx.engine().denoise_plan_guard();
         let result = (|| -> Result<usize> {
             let mut keyframes_generated = 0usize;
 

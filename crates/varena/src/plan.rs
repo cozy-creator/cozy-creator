@@ -161,6 +161,15 @@ impl Plan {
         }
         Ok(())
     }
+
+    /// Whether this plan is currently the active phase plan on its device.
+    pub fn is_active(&self) -> bool {
+        self.device
+            .plan
+            .lock()
+            .map(|active| active.as_ref().is_some_and(|a| a.id == self.id))
+            .unwrap_or(false)
+    }
 }
 
 impl Drop for Plan {
@@ -254,4 +263,48 @@ pub(crate) fn order(ordinal: i32) -> Result<Order> {
         }
     }
     Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_deactivate_allows_plan_b_and_clean_reactivation_of_plan_a() {
+        // Use a high device ordinal reserved for plan lifecycle testing to avoid clashing with
+        // other tests using ordinal 0 concurrently.
+        let ordinal = 7;
+        let plan_a = Plan::new(ordinal, vec![("denoise".to_owned(), Vec::new())]).unwrap();
+        let plan_b = Plan::new(ordinal, vec![("denoise".to_owned(), Vec::new())]).unwrap();
+
+        assert!(!plan_a.is_active());
+        assert!(!plan_b.is_active());
+
+        // Plan A activates cleanly; Plan B must be rejected while Plan A is active.
+        plan_a.activate("denoise").unwrap();
+        assert!(plan_a.is_active());
+        assert!(!plan_b.is_active());
+        let err = plan_b.activate("denoise").unwrap_err();
+        assert!(
+            err.to_string().contains("another phase plan is active"),
+            "unexpected conflict error: {err}"
+        );
+
+        // After Plan A deactivates, Plan B activates cleanly on the same GPU.
+        plan_a.deactivate().unwrap();
+        assert!(!plan_a.is_active());
+        plan_b.activate("denoise").unwrap();
+        assert!(plan_b.is_active());
+        assert!(!plan_a.is_active());
+
+        // After Plan B deactivates, Plan A re-activates cleanly on the next warm invoke.
+        plan_b.deactivate().unwrap();
+        assert!(!plan_b.is_active());
+        plan_a.activate("denoise").unwrap();
+        assert!(plan_a.is_active());
+
+        // Clean up active plan before test exit.
+        plan_a.deactivate().unwrap();
+        assert!(!plan_a.is_active());
+    }
 }

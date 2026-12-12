@@ -512,6 +512,7 @@ impl Kandinsky6Pipeline {
         };
 
         let steps = params.steps.max(1);
+        let _plan_guard = ctx.engine().denoise_plan_guard();
 
         // 5. Denoising loop: PiFlow (10-step CFG-free) vs Base SFT (50-step FlowMatch Euler + CFG).
         if let Some(n_grid) = cfg.piflow_n_grid {
@@ -687,6 +688,7 @@ impl Kandinsky6Pipeline {
                 on_step(i + 1, steps);
             }
         }
+        drop(_plan_guard);
 
         // 6. Crop tail reference frames before VAE decode (`[:, :T_gen]`).
         let gen_elems = t_gen * h_lat * w_lat * c_v;

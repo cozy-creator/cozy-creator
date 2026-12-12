@@ -1897,6 +1897,7 @@ impl Pipeline for Flux2Pipeline {
 
         let total_steps = timesteps.len().saturating_sub(1);
         let mut graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
+        let _plan_guard = self.engine.denoise_plan_guard();
 
         for (step_idx, win) in timesteps.windows(2).enumerate() {
             ctx.check_cancelled()?;
@@ -1925,6 +1926,7 @@ impl Pipeline for Flux2Pipeline {
             }
             cb.on_progress(step_idx + 1, total_steps, win[0]);
         }
+        drop(_plan_guard);
         self.engine.sync_compute()?;
         let lat_out = ctx.to_host_bytes(&state.latent_x)?;
         let lat_tensor =

@@ -743,6 +743,7 @@ impl Krea2Pipeline {
         };
 
         let total_steps = sigmas.len().saturating_sub(1);
+        let _plan_guard = ctx.engine().denoise_plan_guard();
         for (step_idx, win) in sigmas.windows(2).enumerate() {
             ctx.check_cancelled()?;
             let step_cond = Krea2ForwardConditioning {

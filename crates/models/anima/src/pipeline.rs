@@ -469,6 +469,7 @@ impl AnimaPipeline {
         };
 
         // 4. Denoising loop (strict-FP32 Euler integration + CFG interval + rectified-flow inpaint).
+        let _plan_guard = ctx.engine().denoise_plan_guard();
         for i in 0..total_steps {
             if let Some(ref flag) = cancel_flag
                 && flag.load(std::sync::atomic::Ordering::Relaxed)
@@ -598,6 +599,7 @@ impl AnimaPipeline {
         }
 
         // 5. Decode denoised latents via QwenImageRgb VAE (row-strip tiled).
+        drop(_plan_guard);
         let image = if let Some(ref vae) = self.vae {
             ctx.begin_step();
             let vae_dtype = vae.weight_dtype();

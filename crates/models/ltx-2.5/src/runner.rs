@@ -922,6 +922,7 @@ impl Ltx25Pipeline {
         let temb_ca_a = ctx.alloc_persistent([1, 5 * ad], DType::Bf16)?;
 
         let mut step_graph = StepGraph::new(self.use_graphs);
+        let _plan_guard = self.engine.denoise_plan_guard();
         let gh = geometry_hash(&[tv, ta, text_tokens, mod_frames, vd, ad]);
         let num_steps = sigmas.len().saturating_sub(1);
         let mut per_step_ms = Vec::with_capacity(num_steps);
@@ -1264,6 +1265,7 @@ impl Ltx25Pipeline {
         let temb_ca_a = ctx.alloc_persistent([1, 5 * ad], DType::Bf16)?;
 
         let mut step_graph = StepGraph::new(self.use_graphs);
+        let _plan_guard = self.engine.denoise_plan_guard();
         let gh = geometry_hash(&[tv, ta, text_tokens, mod_frames, mod_audio_frames, vd, ad]);
         let num_steps = sigmas.len().saturating_sub(1);
         let mut per_step_ms = Vec::with_capacity(num_steps);

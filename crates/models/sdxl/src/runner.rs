@@ -313,6 +313,7 @@ pub mod gpu {
             let mut cancelled = false;
 
             {
+                let _plan_guard = self.engine.denoise_plan_guard();
                 let loaded = self.loaded.as_mut().ok_or_else(|| {
                     SdxlError::Cuda("SDXL UNet state was already released for VAE decode".into())
                 })?;

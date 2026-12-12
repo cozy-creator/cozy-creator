@@ -2154,6 +2154,7 @@ impl Pipeline for MossImagePipeline {
 
         let total_steps = sigmas.len().saturating_sub(1);
         let time_scale = self.schedule.num_train_timesteps.max(1) as f64;
+        let _plan_guard = self.engine.denoise_plan_guard();
 
         for (step_idx, win) in sigmas.windows(2).enumerate() {
             warm.ctx.check_cancelled()?;
@@ -2186,6 +2187,7 @@ impl Pipeline for MossImagePipeline {
             warm.captured_scratch_capacity = warm.ctx.scratch().capacity_bytes();
             cb.on_progress(step_idx + 1, total_steps, win[0]);
         }
+        drop(_plan_guard);
 
         self.engine.sync_compute()?;
         self.last_graph_stats = warm.graph.stats();

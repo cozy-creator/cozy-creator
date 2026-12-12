@@ -1296,6 +1296,8 @@ impl Ltx25TextConnectors {
             })
         })?;
 
+        let _plan_guard = ctx.engine().denoise_plan_guard();
+
         // Stage 2: Video connector 1D transformer blocks + final weightless RMSNorm.
         ctx.scope_mut(|s| {
             let v_rope = build_connector_rope(

@@ -547,6 +547,7 @@ impl HiDreamO1Pipeline {
             .collect();
 
         // 8. Stage 2: Denoising loop.
+        let _plan_guard = self.engine.denoise_plan_guard();
         let mut steps_executed = 0usize;
         for (step_idx, &step_t_int) in timesteps.iter().enumerate() {
             if is_cancelled() {

@@ -465,6 +465,7 @@ impl HyNomasPipeline {
         // 2. Distilled FlowMatch Euler denoising loop (`shift = 5.0, CFG = 1.0`, FP32 accumulation).
         let steps = params.steps.max(1);
         let sigmas = hy_nomas_distilled_sigmas(steps, params.flow_shift);
+        let _plan_guard = self.engine.denoise_plan_guard();
 
         for step in 0..steps {
             if let Some(cb) = callback.as_deref_mut()
@@ -522,6 +523,7 @@ impl HyNomasPipeline {
         }
 
         // 4. Decode clean latents via default Apache/MIT `DC-AE-V` or opt-in `PixelUMM`.
+        drop(_plan_guard);
         ctx.begin_step();
         let clean_lat_t = upload_persistent_5d(&ctx, &latents_f32, lat_shape, self.compute_dtype)?;
         let decoded = self.decoder.decode(&mut ctx, &clean_lat_t, self.tile_config)?;

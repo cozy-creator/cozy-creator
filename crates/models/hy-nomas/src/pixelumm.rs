@@ -771,9 +771,11 @@ impl PixelUmmDecoder {
         })?;
 
         // 2. Stream all 36 Qwen3-8B layers (attention & MLP each run in separate `ctx.scope`s).
+        let _plan_guard = ctx.engine().denoise_plan_guard();
         self.layers.for_each(ctx, None, |s, _idx, blk| {
             blk.forward_in_place(s, &mut tokens, &mrope_cos, &mrope_sin, &tile_layout)
         })?;
+        drop(_plan_guard);
 
         // 3. Scoped epilogue: final_norm -> head.norm -> head.linear -> unpatchify.
         self.pinned.with_pinned(ctx, |p| {

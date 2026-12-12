@@ -1113,6 +1113,7 @@ impl MinimaxH3Pipeline {
         };
 
         let mut step_graph = StepGraph::new(self.use_graphs);
+        let _plan_guard = self.engine.denoise_plan_guard();
         let num_steps = schedule.num_evaluations();
         let protected_prefix =
             geom.text_tokens + geom.condition_video_tokens + geom.audio_tokens;
@@ -1128,6 +1129,7 @@ impl MinimaxH3Pipeline {
                 num_steps,
                 geom.total_tokens,
                 protected_prefix,
+                self.engine.has_sol_attn(),
             );
             let gh = h3_denoise_step_geometry_hash(
                 geom.total_tokens,
@@ -1544,6 +1546,7 @@ impl MinimaxH3Pipeline {
         )?;
 
         let mut step_graph = StepGraph::new(self.use_graphs);
+        let _plan_guard = self.engine.denoise_plan_guard();
         let mut graph_rebuilds = 0usize;
         let mut per_step_ms = Vec::with_capacity(num_steps);
         let mut seq_len_per_step = Vec::with_capacity(num_steps);
@@ -1659,6 +1662,7 @@ impl MinimaxH3Pipeline {
                 num_steps,
                 global_seq,
                 protected_prefix,
+                self.engine.has_sol_attn(),
             );
             let gh = ref2va_step_geometry_hash(
                 global_seq,
@@ -2046,15 +2050,17 @@ fn h3_step_attention_regime(
     num_steps: usize,
     global_seq: usize,
     protected_prefix: usize,
+    has_sol_attn: bool,
 ) -> (usize, usize) {
-    let is_sparse = policy.is_sparse_call(
-        2,
-        step_idx,
-        num_steps,
-        global_seq,
-        protected_prefix,
-        false,
-    );
+    let is_sparse = has_sol_attn
+        && policy.is_sparse_call(
+            2,
+            step_idx,
+            num_steps,
+            global_seq,
+            protected_prefix,
+            false,
+        );
     let sparse_regime = usize::from(is_sparse);
     // For sparse Sol policies, every non-sparse step (dense-first steps, prefix-heavy clips, or
     // H100 `< min_sol_seq_len` clips) executes the exact same dense fallback backend regardless of
@@ -3866,8 +3872,14 @@ mod tests {
         let num_steps = 8usize;
 
         let gh_for = |step_idx: usize| {
-            let (sparse_regime, dense_step) =
-                h3_step_attention_regime(&policy, step_idx, num_steps, total_tokens, protected_prefix);
+            let (sparse_regime, dense_step) = h3_step_attention_regime(
+                &policy,
+                step_idx,
+                num_steps,
+                total_tokens,
+                protected_prefix,
+                true,
+            );
             h3_denoise_step_geometry_hash(
                 total_tokens,
                 total_tokens,
@@ -3911,8 +3923,22 @@ mod tests {
             t_slot: 0,
             tag: H3_VIDEO_TAG,
         }];
-        let (sp3, dn3) = h3_step_attention_regime(&policy, 3, num_steps, total_tokens, protected_prefix);
-        let (sp4, dn4) = h3_step_attention_regime(&policy, 4, num_steps, total_tokens, protected_prefix);
+        let (sp3, dn3) = h3_step_attention_regime(
+            &policy,
+            3,
+            num_steps,
+            total_tokens,
+            protected_prefix,
+            true,
+        );
+        let (sp4, dn4) = h3_step_attention_regime(
+            &policy,
+            4,
+            num_steps,
+            total_tokens,
+            protected_prefix,
+            true,
+        );
         let ref_gh3 =
             ref2va_step_geometry_hash(total_tokens, total_tokens, 3072, total_tokens, 1, 4, &segs, sp3, dn3);
         let ref_gh4 =
@@ -3922,12 +3948,49 @@ mod tests {
             "ref2va StepGraph geometry hash MUST invalidate between Step 3 (dense) and Step 4 (Sol sparse)"
         );
 
+        // Legacy sidecars lacking `has_sol_attn` must NOT flip `sparse_regime` at Step 4 (avoiding
+        // a wasted StepGraph recapture when all 8 steps will execute dense attention).
+        let legacy_gh = |step_idx: usize| {
+            let (sparse_regime, dense_step) = h3_step_attention_regime(
+                &policy,
+                step_idx,
+                num_steps,
+                total_tokens,
+                protected_prefix,
+                false,
+            );
+            assert_eq!((sparse_regime, dense_step), (0, 1));
+            h3_denoise_step_geometry_hash(
+                total_tokens,
+                total_tokens,
+                3072,
+                total_tokens,
+                1,
+                sparse_regime,
+                dense_step,
+            )
+        };
+        let legacy_step0 = legacy_gh(0);
+        for s in 1..num_steps {
+            assert_eq!(
+                legacy_gh(s),
+                legacy_step0,
+                "legacy sidecar without Sol must share one dense StepGraph hash across all steps"
+            );
+        }
+
         // On Sm90 (H100) 5s video (`33_000 < H3_SM90_MIN_SOL_SEQ_LEN`), all 8 steps run dense FA3
         // and MUST share one StepGraph hash (no spurious recapture at Step 4).
         let h100_policy = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm90);
         let h100_gh = |seq: usize, step_idx: usize| {
-            let (sparse_regime, dense_step) =
-                h3_step_attention_regime(&h100_policy, step_idx, num_steps, seq, protected_prefix);
+            let (sparse_regime, dense_step) = h3_step_attention_regime(
+                &h100_policy,
+                step_idx,
+                num_steps,
+                seq,
+                protected_prefix,
+                true,
+            );
             h3_denoise_step_geometry_hash(seq, seq, 3072, seq, 1, sparse_regime, dense_step)
         };
         let h100_5s_step0 = h100_gh(33_000, 0);

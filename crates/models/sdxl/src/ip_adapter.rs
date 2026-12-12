@@ -860,6 +860,7 @@ impl ClipVisionEncoder {
             nn::copy_into(ctx, &cur, &mut penultimate)?;
         }
 
+        let _plan_guard = ctx.engine().denoise_plan_guard();
         self.layers.for_each(ctx, None, |c, idx, layer| {
             layer.forward_in_place(c, &mut cur)?;
             if penultimate_after_layer == Some(idx) {
@@ -867,6 +868,7 @@ impl ClipVisionEncoder {
             }
             Ok(())
         })?;
+        drop(_plan_guard);
 
         let (pooled_output, image_embeds) = self.pinned.with_pinned(ctx, |p| {
             let pooled = ctx.scoped_out([n, hidden], dtype, |s, out| {

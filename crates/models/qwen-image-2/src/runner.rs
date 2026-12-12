@@ -1135,6 +1135,7 @@ impl QwenImage2Pipeline {
         };
 
         let mut step_graph = StepGraph::new(self.use_graphs);
+        let _plan_guard = self.engine.denoise_plan_guard();
         let gh = geometry_hash(&[1, img_tokens, prefix_len, d]);
         let num_steps = active_sigmas.len().saturating_sub(1);
         let mut per_step_ms = Vec::with_capacity(num_steps);

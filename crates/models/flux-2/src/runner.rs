@@ -794,6 +794,7 @@ pub mod gpu {
             let (mut peak_vram_used, mut total_vram) = (0u64, 0u64);
             let mut cancelled = false;
             let denoise_t0 = Instant::now();
+            let _plan_guard = self.engine.denoise_plan_guard();
 
             for (step_idx, win) in timesteps.windows(2).enumerate() {
                 if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {

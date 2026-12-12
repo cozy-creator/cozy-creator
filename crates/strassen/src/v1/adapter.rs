@@ -467,6 +467,10 @@ pub struct AttentionPolicy {
     /// Safety guard for `Sage3`: MUST stay `false` on `sm_120`/`sm_121` (`cr-280` Xid 13 prevention).
     #[serde(default)]
     pub sage3_per_block_mean: bool,
+    /// Whether `backend` was explicitly pinned by the caller (e.g. via `--attn-backend` /
+    /// [`Self::with_validated_backend`]) rather than selected automatically by `profile`.
+    #[serde(default)]
+    pub explicit_backend: bool,
 }
 
 impl PartialEq for AttentionPolicy {
@@ -483,6 +487,7 @@ impl PartialEq for AttentionPolicy {
             && self.sol_block_size == other.sol_block_size
             && self.min_sol_seq_len == other.min_sol_seq_len
             && self.sage3_per_block_mean == other.sage3_per_block_mean
+            && self.explicit_backend == other.explicit_backend
     }
 }
 
@@ -503,6 +508,7 @@ impl Default for AttentionPolicy {
             sol_block_size: default_sol_block_size(),
             min_sol_seq_len: 0,
             sage3_per_block_mean: false,
+            explicit_backend: false,
         }
     }
 }
@@ -722,6 +728,7 @@ impl AttentionPolicy {
     pub fn with_validated_backend(mut self, backend: AttentionBackend, arch: SmArch) -> Result<Self> {
         backend.validate_for_arch(arch)?;
         self.backend = backend;
+        self.explicit_backend = true;
         if backend.is_sparse() {
             self.min_sol_seq_len = 0;
         } else {
