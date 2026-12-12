@@ -43,14 +43,15 @@ pub mod upscale_dat2_app;
 pub mod warm_cache;
 pub mod wasm_host;
 
-/// Parse optional `"profile"` (`exact | quality [default] | fast | aggressive`) and
-/// `"attention_backend"` (or alias `"attention_kernel"`) from a JSON request payload.
+/// Parse optional `"profile"` (`exact | quality | fast | aggressive`) and
+/// `"attention_backend"` (or alias `"attention_kernel"`) from a JSON request payload, falling back
+/// to `default_profile` when `"profile"` is omitted, null, or blank.
 ///
-/// Defaults strictly to lossless [`strassen::adapter::InferenceProfile::Quality`] with no
-/// explicit backend override. Fails loudly on retired backend names (`flash-attn3-fp8`,
-/// `sageattention-fp16pv`, `flashinfer-bf16-fp8`) and unknown profile/backend strings.
-pub fn parse_inference_profile_and_attention(
+/// Fails loudly on retired backend names (`flash-attn3-fp8`, `sageattention-fp16pv`,
+/// `flashinfer-bf16-fp8`) and unknown profile/backend strings.
+pub fn parse_inference_profile_and_attention_with_default(
     obj: &serde_json::Map<String, serde_json::Value>,
+    default_profile: strassen::adapter::InferenceProfile,
 ) -> std::result::Result<
     (
         strassen::adapter::InferenceProfile,
@@ -59,10 +60,8 @@ pub fn parse_inference_profile_and_attention(
     String,
 > {
     let profile = match obj.get("profile").filter(|v| !v.is_null()) {
-        None => strassen::adapter::InferenceProfile::Quality,
-        Some(serde_json::Value::String(s)) if s.trim().is_empty() => {
-            strassen::adapter::InferenceProfile::Quality
-        }
+        None => default_profile,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => default_profile,
         Some(serde_json::Value::String(s)) => {
             strassen::adapter::InferenceProfile::parse(s).map_err(|e| e.to_string())?
         }
@@ -89,6 +88,26 @@ pub fn parse_inference_profile_and_attention(
     };
 
     Ok((profile, attention_backend))
+}
+
+/// Parse optional `"profile"` (`exact | quality [default] | fast | aggressive`) and
+/// `"attention_backend"` (or alias `"attention_kernel"`) from a JSON request payload.
+///
+/// Defaults strictly to lossless [`strassen::adapter::InferenceProfile::Quality`] with no
+/// explicit backend override (used by image models).
+pub fn parse_inference_profile_and_attention(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<
+    (
+        strassen::adapter::InferenceProfile,
+        Option<strassen::adapter::AttentionBackend>,
+    ),
+    String,
+> {
+    parse_inference_profile_and_attention_with_default(
+        obj,
+        strassen::adapter::InferenceProfile::Quality,
+    )
 }
 
 /// Resolve an image-model [`strassen::adapter::AttentionPolicy`] (with block-0 16-bit guard)
