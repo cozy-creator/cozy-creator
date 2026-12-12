@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -908,6 +908,272 @@ pub const fn choose_lora_execution_mode(
     }
 }
 
+/// Default maximum consecutive in-place algebraic unbake cycles (`W -= s * B @ A`) permitted when
+/// clean host-RAM base weights were evicted before forcing a selective clean NVMe reload of only
+/// the touched tensors (`Owner decision 2026-12-12`).
+///
+/// Bounding consecutive BF16/FP16 unbakes prevents cumulative round-to-nearest-even ULP drift over
+/// long-running worker lifetimes while keeping untouched layers resident.
+pub const DEFAULT_MAX_IN_PLACE_UNBAKE_CYCLES: u32 = 8;
+
+/// Strategy selected to revert eagerly baked BF16/FP16 LoRA weights back to the clean base model
+/// (`Owner decision 2026-12-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LoraRevertStrategy {
+    /// Clean immutable base weights are still resident in host RAM / OS page cache: selectively
+    /// DMA-copy **only** the touched tensors back to VRAM (`0` drift on every revert).
+    SelectiveHostRamDma,
+    /// Host RAM base weights were evicted, adapters contain no DoRA rescaling, and the
+    /// consecutive in-place unbake count is below the drift cap: reverse `W -= s * B @ A`
+    /// in-place using deterministic round-to-nearest-even (RNE).
+    InPlaceUnbake,
+    /// Host RAM base weights were evicted AND either DoRA is present or the in-place unbake
+    /// drift cap was reached: force a clean selective NVMe reload of **only** the touched
+    /// tensors, resetting consecutive unbake drift to `0`.
+    SelectiveNvmeReload,
+}
+
+/// Actionable revert plan returned by [`BakedLoraTracker::plan_revert`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LoraRevertPlan {
+    /// Chosen revert mechanism.
+    pub strategy: LoraRevertStrategy,
+    /// Sorted, deduplicated module keys to revert. For [`LoraRevertStrategy::InPlaceUnbake`],
+    /// contains only the modules touched by the currently active baked LoRA set. For clean
+    /// restores ([`LoraRevertStrategy::SelectiveHostRamDma`] and
+    /// [`LoraRevertStrategy::SelectiveNvmeReload`]), also unions any previously in-place-unbaked
+    /// `dirty_modules` so every drifted tensor is restored to exact base bits while untouched
+    /// layers remain untouched.
+    pub touched_modules: Vec<String>,
+    /// Value that `consecutive_in_place_unbakes` will take once this plan is committed.
+    pub cycles_after_revert: u32,
+}
+
+/// Cumulative revert telemetry tracked by [`BakedLoraTracker`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct BakedLoraStats {
+    /// Reverts satisfied via zero-drift selective host-RAM DMA of touched tensors.
+    pub host_ram_restores: u64,
+    /// Reverts satisfied via bounded in-place algebraic unbake (`W -= s * B @ A`).
+    pub in_place_unbakes: u64,
+    /// Reverts that triggered a clean selective NVMe reload (DoRA or drift cap reached).
+    pub nvme_clean_refreshes: u64,
+}
+
+/// Tracks active eagerly baked BF16/FP16 LoRA state and enforces the zero-drift / bounded-unbake
+/// revert policy (`Owner decision 2026-12-12`):
+///
+/// 1. When clean base weights remain in host RAM / OS page cache (`host_base_resident == true`),
+///    always choose [`LoraRevertStrategy::SelectiveHostRamDma`] on only the touched tensors
+///    (`0` ULP drift on every revert, resetting any prior in-place unbake counter to `0`).
+/// 2. When host RAM was evicted (`host_base_resident == false`), allow up to
+///    `max_in_place_unbake_cycles` (default [`DEFAULT_MAX_IN_PLACE_UNBAKE_CYCLES`] = `8`)
+///    consecutive [`LoraRevertStrategy::InPlaceUnbake`] reverts for standard (non-DoRA) LoRAs.
+/// 3. Once the drift cap is reached — or whenever DoRA magnitude rescaling is present — force
+///    [`LoraRevertStrategy::SelectiveNvmeReload`] on only the touched tensors and reset the
+///    drift counter to `0`.
+#[derive(Debug, Clone)]
+pub struct BakedLoraTracker {
+    active_baked: Option<Arc<LoraSet>>,
+    touched_modules: BTreeSet<String>,
+    /// Modules that have undergone at least one [`LoraRevertStrategy::InPlaceUnbake`] since the
+    /// last clean host-RAM or NVMe refresh. Included in the next clean restore (`SelectiveHostRamDma`
+    /// or `SelectiveNvmeReload`) so switching across distinct LoRAs never leaves drifted modules
+    /// unrefreshed when the cycle counter resets.
+    dirty_modules: BTreeSet<String>,
+    consecutive_in_place_unbakes: u32,
+    max_in_place_unbake_cycles: u32,
+    stats: BakedLoraStats,
+}
+
+impl Default for BakedLoraTracker {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_IN_PLACE_UNBAKE_CYCLES)
+    }
+}
+
+impl BakedLoraTracker {
+    /// Construct a new tracker with an explicit cap on consecutive in-place unbake cycles when
+    /// host-RAM base weights are evicted. Pass `0` to forbid in-place unbake entirely.
+    pub const fn new(max_in_place_unbake_cycles: u32) -> Self {
+        Self {
+            active_baked: None,
+            touched_modules: BTreeSet::new(),
+            dirty_modules: BTreeSet::new(),
+            consecutive_in_place_unbakes: 0,
+            max_in_place_unbake_cycles,
+            stats: BakedLoraStats {
+                host_ram_restores: 0,
+                in_place_unbakes: 0,
+                nvme_clean_refreshes: 0,
+            },
+        }
+    }
+
+    /// Configured cap on consecutive in-place unbake cycles before a clean selective NVMe reload.
+    #[inline]
+    pub const fn max_in_place_unbake_cycles(&self) -> u32 {
+        self.max_in_place_unbake_cycles
+    }
+
+    /// Number of consecutive in-place unbake cycles accumulated since the last clean base refresh.
+    #[inline]
+    pub const fn consecutive_in_place_unbakes(&self) -> u32 {
+        self.consecutive_in_place_unbakes
+    }
+
+    /// Currently active eagerly baked [`LoraSet`], if any.
+    #[inline]
+    pub fn active_baked(&self) -> Option<&Arc<LoraSet>> {
+        self.active_baked.as_ref()
+    }
+
+    /// Sorted, deduplicated module keys touched by the active baked LoRA set.
+    pub fn touched_modules(&self) -> Vec<String> {
+        self.touched_modules.iter().cloned().collect()
+    }
+
+    /// Cumulative revert telemetry.
+    #[inline]
+    pub const fn stats(&self) -> BakedLoraStats {
+        self.stats
+    }
+
+    /// Record that `loras` has been eagerly baked into the runner's base weights.
+    ///
+    /// Computes and returns the exact sorted subset of touched module keys:
+    /// - Rejects any adapter with non-finite `strength` (`NaN`, `±inf`).
+    /// - When `available_modules` is non-empty, matches each candidate module via
+    ///   `!loras.deltas_for(m).is_empty()` (preserving Kohya underscore-key lookup) so only
+    ///   weights actually present in this component are tracked.
+    /// - When `available_modules` is empty, tracks all active target modules in `loras`.
+    /// - If no modules are touched (e.g., empty set or all strengths are `±0.0`), returns an empty
+    ///   `Vec` without marking any baked state active.
+    ///
+    /// Returns an error if another baked `LoraSet` is still active (callers must revert before
+    /// baking a new adapter stack to prevent losing track of the original touched tensor set).
+    pub fn record_bake(
+        &mut self,
+        loras: Arc<LoraSet>,
+        available_modules: &[&str],
+    ) -> Result<Vec<String>> {
+        if self.active_baked.is_some() {
+            return Err(Error::Config(
+                "cannot record a new baked LoRA before reverting the currently active baked LoRA"
+                    .into(),
+            ));
+        }
+        if let Some(bad) = loras.adapters().iter().find(|a| !a.strength.is_finite()) {
+            return Err(Error::Weights(format!(
+                "LoRA adapter {:?} has non-finite strength {}",
+                bad.name, bad.strength
+            )));
+        }
+        let filtered: BTreeSet<String> = if available_modules.is_empty() {
+            loras.touched_modules().into_iter().collect()
+        } else {
+            available_modules
+                .iter()
+                .filter(|&&m| !loras.deltas_for(m).is_empty())
+                .map(|&m| m.to_owned())
+                .collect()
+        };
+        if filtered.is_empty() {
+            return Ok(Vec::new());
+        }
+        let out: Vec<String> = filtered.iter().cloned().collect();
+        self.active_baked = Some(loras);
+        self.touched_modules = filtered;
+        Ok(out)
+    }
+
+    /// Compute the revert plan for the currently active baked LoRA set, or `None` if no baked
+    /// LoRA is active.
+    pub fn plan_revert(&self, host_base_resident: bool) -> Option<LoraRevertPlan> {
+        let active = self.active_baked.as_ref()?;
+        let (strategy, cycles_after_revert, touched_modules) = if host_base_resident {
+            let union: BTreeSet<&String> = self
+                .touched_modules
+                .iter()
+                .chain(self.dirty_modules.iter())
+                .collect();
+            (
+                LoraRevertStrategy::SelectiveHostRamDma,
+                0,
+                union.into_iter().cloned().collect(),
+            )
+        } else if active.has_dora()
+            || self.consecutive_in_place_unbakes >= self.max_in_place_unbake_cycles
+        {
+            let union: BTreeSet<&String> = self
+                .touched_modules
+                .iter()
+                .chain(self.dirty_modules.iter())
+                .collect();
+            (
+                LoraRevertStrategy::SelectiveNvmeReload,
+                0,
+                union.into_iter().cloned().collect(),
+            )
+        } else {
+            (
+                LoraRevertStrategy::InPlaceUnbake,
+                self.consecutive_in_place_unbakes.saturating_add(1),
+                self.touched_modules(),
+            )
+        };
+        Some(LoraRevertPlan {
+            strategy,
+            touched_modules,
+            cycles_after_revert,
+        })
+    }
+
+    /// Commit completion of a revert using `strategy`, clearing active baked state and updating
+    /// the consecutive in-place unbake counter, dirty-module set, and telemetry.
+    ///
+    /// No-ops safely if no baked LoRA is currently active (preventing double-commit stat/drift
+    /// corruption).
+    pub fn commit_revert(&mut self, strategy: LoraRevertStrategy) {
+        if self.active_baked.take().is_none() {
+            return;
+        }
+        let just_reverted = std::mem::take(&mut self.touched_modules);
+        match strategy {
+            LoraRevertStrategy::SelectiveHostRamDma => {
+                self.dirty_modules.clear();
+                self.consecutive_in_place_unbakes = 0;
+                self.stats.host_ram_restores += 1;
+            }
+            LoraRevertStrategy::InPlaceUnbake => {
+                self.dirty_modules.extend(just_reverted);
+                self.consecutive_in_place_unbakes =
+                    self.consecutive_in_place_unbakes.saturating_add(1);
+                self.stats.in_place_unbakes += 1;
+            }
+            LoraRevertStrategy::SelectiveNvmeReload => {
+                self.dirty_modules.clear();
+                self.consecutive_in_place_unbakes = 0;
+                self.stats.nvme_clean_refreshes += 1;
+            }
+        }
+    }
+
+    /// Reset drift tracking when the runner performs an out-of-band full clean base reload from
+    /// host RAM or TensorFS (e.g., after `Map(Level::Ram)` restore or runner recreation).
+    pub fn record_clean_base_refresh(&mut self) {
+        self.active_baked = None;
+        self.touched_modules.clear();
+        self.dirty_modules.clear();
+        self.consecutive_in_place_unbakes = 0;
+    }
+}
+
 /// Recognized LoRA / adapter checkpoint format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1615,6 +1881,22 @@ impl LoraSet {
                     .values()
                     .any(|layer| layer.dora_magnitude.is_some())
         })
+    }
+
+    /// Sorted, deduplicated canonical module keys touched by at least one active (non-zero finite
+    /// strength) adapter in this set. Used by [`BakedLoraTracker`] so reverts DMA-copy, unbake,
+    /// or reload **only** the touched tensors rather than the entire model.
+    pub fn touched_modules(&self) -> Vec<String> {
+        let mut keys = BTreeSet::new();
+        for adapter in &self.adapters {
+            if !adapter.strength.is_finite() || adapter.strength.abs() == 0.0 {
+                continue;
+            }
+            for k in adapter.target_modules() {
+                keys.insert(k.to_owned());
+            }
+        }
+        keys.into_iter().collect()
     }
 
     /// Return all active (non-zero strength) low-rank [`LoraDelta`] descriptors targeting
@@ -3318,5 +3600,258 @@ mod tests {
                 .unwrap(),
             AttentionBackend::SolInt8
         );
+    }
+
+    fn make_test_lora_set(
+        name: &str,
+        modules: &[&str],
+        strength: f32,
+        with_dora: bool,
+    ) -> Arc<LoraSet> {
+        let format = if with_dora {
+            LoraFormat::Dora
+        } else {
+            LoraFormat::StandardLora
+        };
+        let layers: Vec<LoraLayerDelta> = modules
+            .iter()
+            .map(|&m| {
+                LoraLayerDelta::new(
+                    m,
+                    2,
+                    2,
+                    1,
+                    1.0,
+                    vec![0.1, -0.2],
+                    vec![0.3, 0.4],
+                    with_dora.then(|| vec![1.0, 1.0]),
+                    format,
+                )
+                .unwrap()
+            })
+            .collect();
+        Arc::new(
+            LoraSet::empty()
+                .with_adapter(LoraAdapter::from_layers(name, format, strength, layers)),
+        )
+    }
+
+    #[test]
+    fn baked_lora_tracker_prefers_zero_drift_selective_host_ram_dma() {
+        let mut tracker = BakedLoraTracker::default();
+        assert_eq!(
+            tracker.max_in_place_unbake_cycles(),
+            DEFAULT_MAX_IN_PLACE_UNBAKE_CYCLES
+        );
+        assert!(tracker.plan_revert(true).is_none());
+
+        let available = [
+            "blk.0.attn.qkv",
+            "blk.0.attn.out",
+            "blk.0.mlp.fc1",
+            "blk.0.mlp.fc2",
+        ];
+        let attn_only = make_test_lora_set(
+            "attn_lora",
+            &["blk.0.attn.qkv", "blk.0.attn.out", "blk.99.missing"],
+            1.0,
+            false,
+        );
+
+        // Over 20 swaps with clean base resident in host RAM: always selective host-RAM DMA of
+        // ONLY the 2 touched attention layers (never the untouched MLP layers), 0 drift forever.
+        for _ in 0..20 {
+            let touched = tracker
+                .record_bake(Arc::clone(&attn_only), &available)
+                .unwrap();
+            assert_eq!(touched, vec!["blk.0.attn.out", "blk.0.attn.qkv"]);
+            let plan = tracker.plan_revert(true).expect("active revert plan");
+            assert_eq!(plan.strategy, LoraRevertStrategy::SelectiveHostRamDma);
+            assert_eq!(
+                plan.touched_modules,
+                vec!["blk.0.attn.out", "blk.0.attn.qkv"]
+            );
+            assert_eq!(plan.cycles_after_revert, 0);
+            tracker.commit_revert(plan.strategy);
+            assert_eq!(tracker.consecutive_in_place_unbakes(), 0);
+        }
+        assert_eq!(tracker.stats().host_ram_restores, 20);
+        assert_eq!(tracker.stats().in_place_unbakes, 0);
+        assert_eq!(tracker.stats().nvme_clean_refreshes, 0);
+    }
+
+    #[test]
+    fn baked_lora_tracker_caps_evicted_in_place_unbakes_and_forces_selective_nvme_refresh() {
+        let mut tracker = BakedLoraTracker::default();
+        let lora = make_test_lora_set("style_lora", &["blk.0.qkv", "blk.1.qkv"], 0.8, false);
+
+        // First 8 evicted reverts use fast in-place unbake (`cycles 1..=8`).
+        for expected_cycle in 1..=DEFAULT_MAX_IN_PLACE_UNBAKE_CYCLES {
+            let touched = tracker.record_bake(Arc::clone(&lora), &[]).unwrap();
+            assert_eq!(touched, vec!["blk.0.qkv", "blk.1.qkv"]);
+            let plan = tracker.plan_revert(false).expect("active revert plan");
+            assert_eq!(plan.strategy, LoraRevertStrategy::InPlaceUnbake);
+            assert_eq!(plan.touched_modules, vec!["blk.0.qkv", "blk.1.qkv"]);
+            assert_eq!(plan.cycles_after_revert, expected_cycle);
+            tracker.commit_revert(plan.strategy);
+            assert_eq!(tracker.consecutive_in_place_unbakes(), expected_cycle);
+        }
+
+        // 9th evicted revert hits the cap (8 >= 8) and MUST force a clean selective NVMe reload
+        // of only the touched tensors, resetting consecutive_in_place_unbakes back to 0.
+        tracker.record_bake(Arc::clone(&lora), &[]).unwrap();
+        let refresh_plan = tracker.plan_revert(false).expect("refresh plan");
+        assert_eq!(
+            refresh_plan.strategy,
+            LoraRevertStrategy::SelectiveNvmeReload
+        );
+        assert_eq!(refresh_plan.touched_modules, vec!["blk.0.qkv", "blk.1.qkv"]);
+        assert_eq!(refresh_plan.cycles_after_revert, 0);
+        tracker.commit_revert(refresh_plan.strategy);
+        assert_eq!(tracker.consecutive_in_place_unbakes(), 0);
+
+        // Next evicted revert resumes fast in-place unbake from cycle 1.
+        tracker.record_bake(Arc::clone(&lora), &[]).unwrap();
+        let resumed = tracker.plan_revert(false).expect("resumed plan");
+        assert_eq!(resumed.strategy, LoraRevertStrategy::InPlaceUnbake);
+        assert_eq!(resumed.cycles_after_revert, 1);
+        tracker.commit_revert(resumed.strategy);
+
+        assert_eq!(tracker.stats().in_place_unbakes, 9);
+        assert_eq!(tracker.stats().nvme_clean_refreshes, 1);
+    }
+
+    #[test]
+    fn baked_lora_tracker_refuses_in_place_unbake_for_dora_zero_cap_and_double_bake() {
+        let mut tracker = BakedLoraTracker::default();
+        let dora = make_test_lora_set("dora_lora", &["blk.0.qkv"], 1.0, true);
+
+        // DoRA with evicted host RAM MUST force SelectiveNvmeReload even at cycle 0.
+        tracker.record_bake(Arc::clone(&dora), &[]).unwrap();
+        // Recording a second bake before reverting must fail loudly.
+        assert!(tracker.record_bake(Arc::clone(&dora), &[]).is_err());
+
+        let plan = tracker.plan_revert(false).expect("dora revert plan");
+        assert_eq!(plan.strategy, LoraRevertStrategy::SelectiveNvmeReload);
+        assert_eq!(plan.cycles_after_revert, 0);
+        tracker.commit_revert(plan.strategy);
+
+        // Zero-strength LoRA touches nothing -> no active baked state.
+        let zero_lora = make_test_lora_set("noop", &["blk.0.qkv"], 0.0, false);
+        assert!(zero_lora.touched_modules().is_empty());
+        assert!(tracker.record_bake(zero_lora, &[]).unwrap().is_empty());
+        assert!(tracker.plan_revert(false).is_none());
+
+        // Cap = 0 forbids in-place unbake whenever host RAM is evicted.
+        let mut zero_cap = BakedLoraTracker::new(0);
+        let std_lora = make_test_lora_set("std", &["blk.0.qkv"], 1.0, false);
+        zero_cap.record_bake(std_lora, &[]).unwrap();
+        assert_eq!(
+            zero_cap.plan_revert(false).unwrap().strategy,
+            LoraRevertStrategy::SelectiveNvmeReload
+        );
+
+        // Switching across distinct LoRAs unions previously unbaked dirty modules into the
+        // forced clean selective NVMe refresh so zero drifted modules are left behind.
+        let mut multi = BakedLoraTracker::new(2);
+        let lora_a = make_test_lora_set("a", &["blk.0.qkv"], 1.0, false);
+        let lora_b = make_test_lora_set("b", &["blk.1.qkv"], 1.0, false);
+        let lora_c = make_test_lora_set("c", &["blk.2.qkv"], 1.0, false);
+
+        multi.record_bake(lora_a, &[]).unwrap();
+        let p1 = multi.plan_revert(false).unwrap();
+        assert_eq!(p1.strategy, LoraRevertStrategy::InPlaceUnbake);
+        assert_eq!(p1.touched_modules, vec!["blk.0.qkv"]);
+        multi.commit_revert(p1.strategy);
+
+        multi.record_bake(lora_b, &[]).unwrap();
+        let p2 = multi.plan_revert(false).unwrap();
+        assert_eq!(p2.strategy, LoraRevertStrategy::InPlaceUnbake);
+        assert_eq!(p2.touched_modules, vec!["blk.1.qkv"]);
+        multi.commit_revert(p2.strategy);
+
+        multi.record_bake(lora_c, &[]).unwrap();
+        let p3 = multi.plan_revert(false).unwrap();
+        assert_eq!(p3.strategy, LoraRevertStrategy::SelectiveNvmeReload);
+        assert_eq!(
+            p3.touched_modules,
+            vec!["blk.0.qkv", "blk.1.qkv", "blk.2.qkv"]
+        );
+        assert_eq!(p3.cycles_after_revert, 0);
+        multi.commit_revert(p3.strategy);
+        assert_eq!(multi.consecutive_in_place_unbakes(), 0);
+
+        // Double-commit when no bake is active MUST be a clean no-op (preserving stats/state).
+        let stats_before = multi.stats();
+        multi.commit_revert(LoraRevertStrategy::InPlaceUnbake);
+        assert_eq!(multi.stats(), stats_before);
+        assert_eq!(multi.consecutive_in_place_unbakes(), 0);
+    }
+
+    #[test]
+    fn baked_lora_tracker_edge_cases_host_dma_union_dora_kohya_nonfinite_and_clean_refresh() {
+        // 1. DoRA with clean host-RAM base MUST pick SelectiveHostRamDma (not NVMe reload).
+        let mut tracker = BakedLoraTracker::default();
+        let dora = make_test_lora_set("dora_host", &["blk.0.qkv"], 1.0, true);
+        tracker.record_bake(dora, &[]).unwrap();
+        let dora_host_plan = tracker.plan_revert(true).unwrap();
+        assert_eq!(
+            dora_host_plan.strategy,
+            LoraRevertStrategy::SelectiveHostRamDma
+        );
+        assert_eq!(dora_host_plan.touched_modules, vec!["blk.0.qkv"]);
+        tracker.commit_revert(dora_host_plan.strategy);
+
+        // 2. Evicted InPlaceUnbake on LoRA A, then host RAM becomes resident for LoRA B ->
+        //    SelectiveHostRamDma unions A + B and resets consecutive_in_place_unbakes to 0.
+        let lora_a = make_test_lora_set("a", &["blk.0.qkv"], 1.0, false);
+        let lora_b = make_test_lora_set("b", &["blk.1.qkv"], 1.0, false);
+        tracker.record_bake(lora_a, &[]).unwrap();
+        let p_evicted = tracker.plan_revert(false).unwrap();
+        assert_eq!(p_evicted.strategy, LoraRevertStrategy::InPlaceUnbake);
+        tracker.commit_revert(p_evicted.strategy);
+        assert_eq!(tracker.consecutive_in_place_unbakes(), 1);
+
+        tracker.record_bake(lora_b, &[]).unwrap();
+        let p_host = tracker.plan_revert(true).unwrap();
+        assert_eq!(p_host.strategy, LoraRevertStrategy::SelectiveHostRamDma);
+        assert_eq!(p_host.touched_modules, vec!["blk.0.qkv", "blk.1.qkv"]);
+        assert_eq!(p_host.cycles_after_revert, 0);
+        tracker.commit_revert(p_host.strategy);
+        assert_eq!(tracker.consecutive_in_place_unbakes(), 0);
+
+        // 3. `record_clean_base_refresh()` clears active bake, dirty modules, and cycle count
+        //    while preserving cumulative stats.
+        let lora_c = make_test_lora_set("c", &["blk.2.qkv"], 1.0, false);
+        tracker.record_bake(Arc::clone(&lora_c), &[]).unwrap();
+        tracker.commit_revert(LoraRevertStrategy::InPlaceUnbake);
+        assert_eq!(tracker.consecutive_in_place_unbakes(), 1);
+        tracker.record_bake(lora_c, &[]).unwrap();
+        let stats_before_refresh = tracker.stats();
+        tracker.record_clean_base_refresh();
+        assert!(tracker.active_baked().is_none());
+        assert!(tracker.touched_modules().is_empty());
+        assert_eq!(tracker.consecutive_in_place_unbakes(), 0);
+        assert_eq!(tracker.stats(), stats_before_refresh);
+
+        // 4. Non-finite strengths (NaN / +inf / -inf) fail loudly regardless of available_modules;
+        //    -0.0 is treated cleanly as a no-op.
+        for bad_strength in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let bad = make_test_lora_set("bad", &["blk.0.qkv"], bad_strength, false);
+            assert!(tracker.record_bake(Arc::clone(&bad), &[]).is_err());
+            assert!(tracker.record_bake(bad, &["blk.0.qkv"]).is_err());
+        }
+        let neg_zero = make_test_lora_set("neg_zero", &["blk.0.qkv"], -0.0, false);
+        assert!(neg_zero.touched_modules().is_empty());
+        assert!(tracker.record_bake(neg_zero, &["blk.0.qkv"]).unwrap().is_empty());
+        assert!(tracker.active_baked().is_none());
+
+        // 5. Kohya underscore-flattened adapter keys match dotted `available_modules`.
+        let kohya = make_test_lora_set("kohya", &["down_blocks_0_to_q"], 1.0, false);
+        let touched = tracker
+            .record_bake(kohya, &["down.blocks.0.to.q", "up.blocks.0.to.v"])
+            .unwrap();
+        assert_eq!(touched, vec!["down.blocks.0.to.q"]);
+        tracker.commit_revert(LoraRevertStrategy::SelectiveHostRamDma);
     }
 }
