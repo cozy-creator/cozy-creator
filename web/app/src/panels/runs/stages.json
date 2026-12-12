@@ -69,6 +69,12 @@
     { "match": "nvfp4-{component}", "says": "Quantizing {component} to NVFP4", "phase": "working" },
 
     { "match": "loading the models", "says": "Loading the models", "phase": "loading" },
+    { "match": "loading {what} on {where}", "says": "Loading {what} on {where}", "phase": "loading" },
+    { "match": "loading {what} onto {where}", "says": "Loading {what} onto {where}", "phase": "loading" },
+    { "match": "loading {#n} model ({size})", "says": "Loading {n} model ({size})", "phase": "loading" },
+    { "match": "loading {#n} models ({size})", "says": "Loading {n} models ({size})", "phase": "loading" },
+    { "match": "loading {#n} model", "says": "Loading {n} model", "phase": "loading" },
+    { "match": "loading {#n} models", "says": "Loading {n} models", "phase": "loading" },
     { "match": "loading {what}", "says": "Loading the model", "phase": "loading", "counts": "bytes" },
     { "match": "compiling {what}", "says": "Optimizing for this GPU", "phase": "compiling", "counts": "item" },
     { "match": "copying {set} kernels", "says": "Optimizing for this GPU", "phase": "compiling" },

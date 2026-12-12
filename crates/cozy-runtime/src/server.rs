@@ -7192,6 +7192,25 @@ fn run_birefnet_gpu_dispatch<W: Write>(
     .map_err(map_strassen_invoke_err)
 }
 
+/// Emit a stage-only `Event::Progress` (`Kind::Progress`) frame with no step count or fraction,
+/// used to surface GPU weight loading, prompt encoding, and reference encoding sub-stages cleanly.
+pub fn send_stage_frame<W: Write>(
+    writer: &mut W,
+    request_id: &str,
+    stage: &str,
+) -> io::Result<()> {
+    let frame = Frame {
+        event: Some(Event::Progress),
+        kind: Kind::Progress,
+        request_id: request_id.to_owned(),
+        stage: stage.to_owned(),
+        step_ms: Some(0.0),
+        advance: 0,
+        ..Frame::default()
+    };
+    write_frame(writer, &frame)
+}
+
 /// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately.
 pub fn send_progress_frame<W: Write>(
     writer: &mut W,

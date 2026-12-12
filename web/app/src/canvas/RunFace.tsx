@@ -260,8 +260,8 @@ export function RunFace({ view, name, number, above = false }: { view: ElementVi
   const installing = useInstalling(run || waits ? undefined : installsOf && (installsOf.installs ?? installsOf.package), store.projectId)
   useElement(store.mentionOf(waits ?? name, "")?.name ?? name)
   useSignal(store.ahead)
-  // Its clock ticks only while it has a time to show.
-  const now = useNow(run !== undefined && leftOf(run) !== undefined)
+  // Its clock ticks while it has an estimate or live elapsed work time to show.
+  const now = useNow(run !== undefined && (leftOf(run) !== undefined || (run.status === "in_progress" && run.started_at_ms != null)))
   const slot = later ? `${name}\0${number}` : name
   const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: Boolean(view.canceling), boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
   // A phase held back is drawn once it has lasted, though nothing else changes by then.
@@ -274,7 +274,8 @@ export function RunFace({ view, name, number, above = false }: { view: ElementVi
   }, [settles])
   const since = run ? (now - run.created_at_ms) / 1000 : undefined
   const left = run ? leftOf(run) : undefined
-  const time = since !== undefined && left != null ? ` · ${short(since)} of ${short(since + left)}` : ""
+  const elapsed = run?.status === "in_progress" && run.started_at_ms != null && face.phase === "work" ? Math.max(0, (now - run.started_at_ms) / 1000) : undefined
+  const time = since !== undefined && left != null ? ` · ${short(since)} of ${short(since + left)}` : elapsed !== undefined ? ` · ${short(elapsed)}` : ""
   const cancel = !["canceling", "failed", "result"].includes(face.phase)
   return (
     <div className={`prog run-face ${above ? "above" : "lines"} ${face.phase}`} role="status" aria-label={`${name}'s render`} data-phase={face.phase} data-run={number}>

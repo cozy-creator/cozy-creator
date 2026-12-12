@@ -48,7 +48,7 @@ use crate::llm_client::{
 };
 use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
 use crate::sdxl_app::deterministic_gaussian_f32;
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{
@@ -521,6 +521,13 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
     };
 
     // 2. Resolve optional VLM caption upsampling (per first seed).
+    let will_upsample = extras.prompt_upsampling
+        && edit_images.len() <= 1
+        && ((edit_images.is_empty() && upsampler_binding.is_some())
+            || (!edit_images.is_empty() && edit_upsampler_binding.is_some()));
+    if will_upsample {
+        let _ = send_stage_frame(writer, request_id, "upsampling prompt");
+    }
     let caption = resolve_caption(
         &params.prompt,
         &edit_images,
@@ -577,6 +584,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         prompt_llm_images.push(to_llm_rgb(strip)?);
     }
 
+    let _ = send_stage_frame(writer, request_id, "encoding prompt");
     let prompt_bundles: Fibo2TextBundles = resolve_fibo2_bundles_cached(
         llm_cfg,
         llm_cache,
@@ -626,6 +634,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
     let context_latents = if vae_crops.is_empty() {
         Vec::new()
     } else {
+        let _ = send_stage_frame(writer, request_id, "encoding reference images");
         pipeline.encode_reference_crops(&vae_crops)?
     };
 
@@ -654,6 +663,17 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
             text_images_max_noise_level: FIBO2_TEXT_IMAGES_MAX_NOISE_LEVEL,
         };
         let mut last_step = Instant::now();
+        if !cancel_flag.load(Ordering::Relaxed) {
+            let _ = send_progress_frame(
+                writer,
+                request_id,
+                "denoising",
+                0,
+                params.steps.max(1) as u64,
+                0.0,
+                0,
+            );
+        }
         let out = pipeline.generate_png(
             &gen_params,
             &cond,
@@ -838,6 +858,7 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
             *runner
         }
         _ => {
+            let _ = send_stage_frame(writer, request_id, &format!("loading transformer on GPU {device}"));
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)

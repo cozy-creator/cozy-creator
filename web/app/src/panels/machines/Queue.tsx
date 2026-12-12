@@ -6,9 +6,9 @@ import { projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useProjectReadable, useTo } from "../../app/project"
 import { Icon } from "../../ui/Icon"
-import { Bar, Section } from "../common"
+import { Bar, Section, useNow } from "../common"
 import { ordinal } from "../format"
-import { downloadWait, runName as runLabel, waitWords, workWords } from "../runs/words"
+import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
 import { anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchedWords, fetchesWords, fractionOf, namedOf, operationName, ownActivity, runName, showRow, waitersWords, waitingWords, waitsOnOf } from "./activity"
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
@@ -44,7 +44,7 @@ function OperationRow({ operation }: { operation: Operation }) {
   )
 }
 
-function RunRow({ held, activity, project, boxes }: { held: LiveRun; activity: Operation[]; project: string | null; boxes: Map<number, string> }) {
+function RunRow({ held, activity, project, boxes, now }: { held: LiveRun; activity: Operation[]; project: string | null; boxes: Map<number, string>; now: number }) {
   const to = useTo()
   const run: Run | null | undefined = held.run
   const state = held.state
@@ -66,7 +66,7 @@ function RunRow({ held, activity, project, boxes }: { held: LiveRun; activity: O
   const said = waited.length
     ? waitingWords(waited)
     : going || downloadWait(run)
-      ? workWords(run) || waitWords(waiting) || "Running"
+      ? workWords(run, now) || waitWords(waiting) || "Running"
       : state === "queued"
         ? run.queue_position
           ? `Queued, ${ordinal(run.queue_position)} in line`
@@ -96,7 +96,7 @@ function RunRow({ held, activity, project, boxes }: { held: LiveRun; activity: O
 }
 
 /** A run another computer sent, as the machine says it (cl-1193): what it runs, from which computer, how far. */
-function ClientRow({ other }: { other: ClientRun }) {
+function ClientRow({ other, now }: { other: ClientRun; now: number }) {
   const fraction = clientFraction(other)
   return (
     <li className="qrow" data-queue="client" data-state={other.running ? "running" : "queued"}>
@@ -104,7 +104,7 @@ function ClientRow({ other }: { other: ClientRun }) {
       <b title={other.function}>{clientFunction(other)}</b>
       <span className="kind">{clientFrom(other)}</span>
       {fraction !== undefined && <Bar fraction={fraction} />}
-      <span className="said">{clientWords(other, Date.now())}</span>
+      <span className="said">{clientWords(other, now)}</span>
     </li>
   )
 }
@@ -124,6 +124,7 @@ export function Queue({ machine, status }: { machine: Machine; status: MachineSt
   const operations = [...activity].sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
   const runs = [...(status.runs ?? [])].sort(order)
   const others = [...(status.others ?? [])].sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)))
+  const now = useNow(runs.some((held) => held.run && !settled(held.run)) || others.length > 0)
   return (
     <Section title="Queue">
       {operations.length || runs.length || others.length ? (
@@ -132,10 +133,10 @@ export function Queue({ machine, status }: { machine: Machine; status: MachineSt
             <OperationRow key={operation.id} operation={operation} />
           ))}
           {runs.map((held, at) => (
-            <RunRow key={held.id || `locked ${at}`} held={held} activity={activity} project={activeProject} boxes={boxes} />
+            <RunRow key={held.id || `locked ${at}`} held={held} activity={activity} project={activeProject} boxes={boxes} now={now} />
           ))}
           {others.map((other, at) => (
-            <ClientRow key={`client ${at}`} other={other} />
+            <ClientRow key={`client ${at}`} other={other} now={now} />
           ))}
         </ul>
       ) : (

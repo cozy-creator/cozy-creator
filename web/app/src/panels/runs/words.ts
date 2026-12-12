@@ -38,10 +38,10 @@ export const secondsLeft = (run: Run): number | undefined => run.progress?.eta_s
 /** That nothing like it has run anywhere this computer knows, and it has no step of its own yet, to tell how long it takes. */
 const firstRun = (run: Run) => run.progress?.eta_s === undefined && run.progress?.eta_basis === "first_run"
 
-/** How long is left: `41s left`, `about 3m10s left` while that's little trusted; or that it isn't known yet. */
+/** How long is left: `41s left`, `about 3m 10s left` while that's little trusted; or `estimating (first run)` before its first step. */
 export function eta(run: Run): string | null {
   const progress = run.progress
-  if (firstRun(run)) return "time left unknown: this is its first run"
+  if (firstRun(run)) return "estimating (first run)"
   if (progress?.eta_s == null) return null
   // Only the bytes it moves are known: at least that.
   if (progress.eta_basis === "bytes") return `at least ${span(progress.eta_s)} left`
@@ -148,7 +148,7 @@ export function size(n: number): string {
  *  `2.1GB of 7GB`, `173 of 350` for a count of anything else (`stages.json`'s items), a share. */
 export function countWords(progress: Progress): string {
   const counts = countsOf(progress)
-  if (counts === "token") return `${progress.completed} token${progress.completed === 1 ? "" : "s"}`
+  if (counts === "token") return progress.completed > 0 ? `${progress.completed} token${progress.completed === 1 ? "" : "s"}` : ""
   if (progress.bytes_total) return `${size(progress.bytes_done)} of ${size(progress.bytes_total)}`
   if (progress.total) return `${counts === "step" ? "step " : counts === "frame" ? "frame " : ""}${progress.completed} of ${progress.total}`
   if (progress.stage_fraction != null) return `${Math.round(progress.stage_fraction * 100)}%`
@@ -205,15 +205,23 @@ export function waitLine(run: Run): string {
 
 /** What it's doing, as a person reads it: what it waits for while it waits (cl-1197; Paul read a 96 s wait for GPUs, shown as its stage
  *  "Preparing, time left unknown", as stuck), else its stage and what it counts, `Rendering, step 6 of 8, 3s left`, `Rewriting the
- *  prompt, 65 tokens`. The time is the whole run's, Calcifer's estimate. */
-export function workWords(run: Run): string {
+ *  prompt, 65 tokens`. When no time left is known yet (e.g. a first run before its first step), show first-run context and live
+ *  elapsed time rather than "time left unknown". */
+export function workWords(run: Run, now?: number): string {
   const wait = downloadWait(run) ? "" : waitWords(run.waiting)
   if (wait) return wait
   const progress = run.progress
   if (!progress?.stage && !progress?.total) return ""
+  const line = stageLine(progress)
   const left = secondsLeft(run)
-  const after = left !== undefined ? `, ${span(left)} left` : firstRun(run) ? ", time left unknown" : ""
-  return `${stageLine(progress)}${after}`
+  const rate = progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""
+  if (left !== undefined) {
+    return rate ? `${line} · ${rate} · ${span(left)} left` : `${line}, ${span(left)} left`
+  }
+  const began = run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms
+  const elapsed = now !== undefined && began != null ? span(Math.max(0, now - began) / 1000) : ""
+  const timing = elapsed && firstRun(run) ? `${elapsed} (first run)` : elapsed || (firstRun(run) ? "first run" : "")
+  return [line, rate, timing].filter(Boolean).join(" · ")
 }
 
 /** Worth saying more than a bar: it has run over 10 s, or has over 10 s to go. */

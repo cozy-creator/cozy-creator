@@ -39,7 +39,7 @@ use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
 };
 use crate::minimax_h3_app::resize_rgb8;
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
@@ -403,6 +403,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     }
 
     // 2. Extract real Qwen3-VL layer-50 conditioning via `cozy-llama` or precomputed override.
+    let _ = send_stage_frame(writer, request_id, "encoding prompt");
     let text_hs = prepare_minimax_h3_image_conditioning_cached(
         &req.prompt,
         &ref_decoded,
@@ -434,6 +435,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
             Vec::with_capacity(ref_vae_resized.len());
         let mut ref_even_grids: Vec<(u32, u32)> = Vec::with_capacity(ref_vae_resized.len());
         if !ref_vae_resized.is_empty() {
+            let _ = send_stage_frame(writer, request_id, "encoding reference images");
             let enc_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
             for (idx, (vw, vh, vae_rgb)) in ref_vae_resized.iter().enumerate() {
                 let (lh, lw, vals) = enc_ctx.scope(|s| {
@@ -490,6 +492,9 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         let (ref_rows_f32, target_rows_f32) = packed_image_rows.split_at(ref_row_count * patch_dim);
 
         // 5. Execute 6-step PDD denoising.
+        if img_idx == 0 && !cancel_flag.load(Ordering::Acquire) {
+            let _ = send_progress_frame(writer, request_id, "denoising", 0, total_steps_all, 0.0, 0);
+        }
         let mut cbs = IpcStepCallbacks::new(
             request_id,
             "denoising",
@@ -718,6 +723,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
             *runner
         }
         _ => {
+            let _ = send_stage_frame(writer, request_id, &format!("loading transformer on GPU {device}"));
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -744,6 +750,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
             let pipeline =
                 MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights).with_loras(lora_set);
 
+            let _ = send_stage_frame(writer, request_id, &format!("loading decoder on GPU {device}"));
             let dec_comp = dec_ck
                 .component(&dec_comp_name)
                 .map_err(|e| Error::Weights(e.to_string()))?;
