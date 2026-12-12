@@ -24,7 +24,9 @@ pub use catalog::{
     cublaslt_library_candidates_for_os, cuda_driver_library_candidates,
     cuda_driver_library_candidates_for_os, cudnn_library_candidates,
     cudnn_library_candidates_for_os, discover_sidecar_path, sidecar_search_candidates,
-    sidecar_search_candidates_with,
+    sidecar_search_candidates_with, windows_cublaslt_library_candidates,
+    windows_cuda_dll_search_dirs, windows_cudnn_gqa_candidate_groups,
+    windows_cudnn_gqa_candidate_groups_with, windows_dll_candidates_with,
 };
 
 use serde::{Deserialize, Serialize};

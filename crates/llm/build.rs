@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,6 +16,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LLAMA_MTMD");
     println!("cargo:rerun-if-env-changed=VARENA_LIB_DIR");
     println!("cargo:rerun-if-env-changed=CXX");
+    println!("cargo:rerun-if-env-changed=AR");
     println!("cargo:rerun-if-changed=csrc/llama_shim.cpp");
 
     let llama_lib_dir = std::env::var_os("LLAMA_LIB_DIR").map(PathBuf::from);
@@ -101,48 +103,125 @@ fn compile_llama_shim(llama_src: PathBuf, has_mtmd: bool) {
     let manifest_dir =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set"));
     let shim_src = manifest_dir.join("csrc").join("llama_shim.cpp");
-    let obj_path = out_dir.join("llama_shim.o");
-    let lib_path = out_dir.join("libcozy_llama_shim.a");
-
-    let cxx = std::env::var_os("CXX").unwrap_or_else(|| "c++".into());
-    let mut cmd = Command::new(&cxx);
-    cmd.arg("-std=c++17")
-        .arg("-O2")
-        .arg("-fPIC")
-        .arg("-c")
-        .arg(&shim_src)
-        .arg("-I")
-        .arg(llama_src.join("include"))
-        .arg("-I")
-        .arg(llama_src.join("src"))
-        .arg("-I")
-        .arg(llama_src.join("ggml").join("include"));
-
+    let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let mtmd_inc = llama_src.join("tools").join("mtmd");
-    if has_mtmd && mtmd_inc.join("mtmd.h").exists() {
-        cmd.arg("-I").arg(&mtmd_inc).arg("-DCOZY_HAS_MTMD=1");
+    let use_mtmd = has_mtmd && mtmd_inc.join("mtmd.h").exists();
+
+    if is_msvc {
+        let obj_path = out_dir.join("llama_shim.obj");
+        let lib_path = out_dir.join("cozy_llama_shim.lib");
+        let crt_flag = if std::env::var("CARGO_CFG_TARGET_FEATURE")
+            .is_ok_and(|features| features.split(',').any(|feat| feat == "crt-static"))
+        {
+            "/MT"
+        } else {
+            "/MD"
+        };
+
+        let cxx = std::env::var_os("CXX").unwrap_or_else(|| "cl.exe".into());
+        let mut cmd = Command::new(&cxx);
+        cmd.arg("/nologo")
+            .arg("/std:c++17")
+            .arg("/O2")
+            .arg("/EHsc")
+            .arg(crt_flag)
+            .arg("/c")
+            .arg("/I")
+            .arg(llama_src.join("include"))
+            .arg("/I")
+            .arg(llama_src.join("src"))
+            .arg("/I")
+            .arg(llama_src.join("ggml").join("include"));
+
+        if use_mtmd {
+            cmd.arg("/I").arg(&mtmd_inc).arg("/DCOZY_HAS_MTMD=1");
+        }
+
+        let mut fo = OsString::from("/Fo");
+        fo.push(&obj_path);
+        let status = cmd
+            .arg(fo)
+            .arg(&shim_src)
+            .status()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to invoke MSVC C++ compiler {:?} for llama_shim.cpp: {e}",
+                    cxx
+                )
+            });
+        assert!(
+            status.success(),
+            "compiling {} against {} failed (check static_assert ABI layout errors above)",
+            shim_src.display(),
+            llama_src.display()
+        );
+
+        let ar = std::env::var_os("AR").unwrap_or_else(|| "lib.exe".into());
+        let mut out_flag = OsString::from("/OUT:");
+        out_flag.push(&lib_path);
+        let ar_status = Command::new(&ar)
+            .arg("/nologo")
+            .arg(out_flag)
+            .arg(&obj_path)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to invoke MSVC archiver {:?}: {e}", ar));
+        assert!(
+            ar_status.success(),
+            "archiving {} failed",
+            lib_path.display()
+        );
+    } else {
+        let obj_path = out_dir.join("llama_shim.o");
+        let lib_path = out_dir.join("libcozy_llama_shim.a");
+
+        let cxx = std::env::var_os("CXX").unwrap_or_else(|| "c++".into());
+        let mut cmd = Command::new(&cxx);
+        cmd.arg("-std=c++17")
+            .arg("-O2")
+            .arg("-fPIC")
+            .arg("-c")
+            .arg(&shim_src)
+            .arg("-I")
+            .arg(llama_src.join("include"))
+            .arg("-I")
+            .arg(llama_src.join("src"))
+            .arg("-I")
+            .arg(llama_src.join("ggml").join("include"));
+
+        if use_mtmd {
+            cmd.arg("-I").arg(&mtmd_inc).arg("-DCOZY_HAS_MTMD=1");
+        }
+
+        let status = cmd
+            .arg("-o")
+            .arg(&obj_path)
+            .status()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to invoke C++ compiler {:?} for llama_shim.cpp: {e}",
+                    cxx
+                )
+            });
+        assert!(
+            status.success(),
+            "compiling {} against {} failed (check static_assert ABI layout errors above)",
+            shim_src.display(),
+            llama_src.display()
+        );
+
+        let ar = std::env::var_os("AR").unwrap_or_else(|| "ar".into());
+        let ar_status = Command::new(&ar)
+            .arg("rcs")
+            .arg(&lib_path)
+            .arg(&obj_path)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to invoke archiver {:?}: {e}", ar));
+        assert!(
+            ar_status.success(),
+            "archiving {} failed",
+            lib_path.display()
+        );
     }
-
-    let status = cmd
-        .arg("-o")
-        .arg(&obj_path)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to invoke C++ compiler {:?} for llama_shim.cpp: {e}", cxx));
-    assert!(
-        status.success(),
-        "compiling {} against {} failed (check static_assert ABI layout errors above)",
-        shim_src.display(),
-        llama_src.display()
-    );
-
-    let ar = std::env::var_os("AR").unwrap_or_else(|| "ar".into());
-    let ar_status = Command::new(&ar)
-        .arg("rcs")
-        .arg(&lib_path)
-        .arg(&obj_path)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to invoke archiver {:?}: {e}", ar));
-    assert!(ar_status.success(), "archiving {} failed", lib_path.display());
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=cozy_llama_shim");

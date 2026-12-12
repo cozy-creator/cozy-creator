@@ -268,6 +268,128 @@ pub const fn cudnn_library_candidates() -> &'static [&'static str] {
     }
 }
 
+/// Ordered cuDNN 9 GQA SDPA DLL names loaded together on Windows (`cudnn_ops64_9.dll` before
+/// `cudnn_graph64_9.dll` to match Linux load order so ops symbols are resident first).
+const WINDOWS_CUDNN_GQA_DLLS: &[&str] = &[
+    "cudnn64_9.dll",
+    "cudnn_ops64_9.dll",
+    "cudnn_graph64_9.dll",
+];
+
+/// Ordered Windows search directories for CUDA / cuBLASLt / cuDNN runtime DLLs using explicit
+/// inputs (testable across OSes without mutating process environment variables):
+///
+/// 1. Executable directory (`<exe_dir>`)
+/// 2. Adjacent library directory (`<exe_dir>/../lib/cozy/strassen`)
+/// 3. CUDA Toolkit `bin` directory (`<cuda_path>/bin`, CUDA 12.x & legacy layout)
+/// 4. CUDA Toolkit `bin/x64` directory (`<cuda_path>/bin/x64`, CUDA 13.x layout)
+pub fn windows_cuda_dll_search_dirs(
+    exe_dir: Option<&Path>,
+    cuda_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(dir) = exe_dir
+        && !dir.as_os_str().is_empty()
+    {
+        push_unique(dir.to_path_buf());
+        let prefix = match dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => dir.join(".."),
+        };
+        push_unique(prefix.join("lib").join("cozy").join("strassen"));
+    }
+    if let Some(cuda) = cuda_path
+        && !cuda.as_os_str().is_empty()
+    {
+        push_unique(cuda.join("bin"));
+        push_unique(cuda.join("bin").join("x64"));
+    }
+    dirs
+}
+
+/// Ordered candidate DLL paths for Windows dynamic loading, probing each explicit directory from
+/// [`windows_cuda_dll_search_dirs`] before falling back to bare DLL filenames for standard OS
+/// loader search (`PATH` / System32).
+pub fn windows_dll_candidates_with(
+    dll_names: &[&str],
+    exe_dir: Option<&Path>,
+    cuda_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    };
+    for dir in windows_cuda_dll_search_dirs(exe_dir, cuda_path) {
+        for &dll in dll_names {
+            push_unique(dir.join(dll));
+        }
+    }
+    for &dll in dll_names {
+        push_unique(PathBuf::from(dll));
+    }
+    out
+}
+
+/// Ordered Windows cuBLASLt DLL candidate paths for the current host process (`<current_exe_dir>`,
+/// `<current_exe_dir>/../lib/cozy/strassen`, `%CUDA_PATH%\bin`, `%CUDA_PATH%\bin\x64`, and bare
+/// fallback names).
+pub fn windows_cublaslt_library_candidates() -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cuda_path = std::env::var_os("CUDA_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    windows_dll_candidates_with(
+        cublaslt_library_candidates_for_os(true),
+        exe_dir.as_deref(),
+        cuda_path.as_deref(),
+    )
+}
+
+/// Grouped Windows cuDNN 9 GQA DLL candidates (`cudnn64_9.dll`, `cudnn_ops64_9.dll`,
+/// `cudnn_graph64_9.dll`) per search directory, with a final bare-filename fallback group so split
+/// cuDNN 9 DLLs are loaded consistently from a single installation directory.
+pub fn windows_cudnn_gqa_candidate_groups_with(
+    exe_dir: Option<&Path>,
+    cuda_path: Option<&Path>,
+) -> Vec<Vec<PathBuf>> {
+    let mut groups: Vec<Vec<PathBuf>> = windows_cuda_dll_search_dirs(exe_dir, cuda_path)
+        .into_iter()
+        .map(|dir| {
+            WINDOWS_CUDNN_GQA_DLLS
+                .iter()
+                .map(|dll| dir.join(dll))
+                .collect()
+        })
+        .collect();
+    groups.push(
+        WINDOWS_CUDNN_GQA_DLLS
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+    );
+    groups
+}
+
+/// Grouped Windows cuDNN 9 GQA DLL candidates for the current host process.
+pub fn windows_cudnn_gqa_candidate_groups() -> Vec<Vec<PathBuf>> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cuda_path = std::env::var_os("CUDA_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    windows_cudnn_gqa_candidate_groups_with(exe_dir.as_deref(), cuda_path.as_deref())
+}
+
 /// Build the ordered list of Strassen kernel sidecar search paths for `arch` using explicit
 /// inputs (for deterministic cross-OS testing without mutating process environment variables):
 ///
@@ -1223,6 +1345,95 @@ mod tests {
                 .unwrap()
                 .id,
             "attn.sage3_fp4"
+        );
+    }
+
+    #[test]
+    fn windows_cublaslt_dll_candidates_probe_exe_strassen_cuda_path_and_bare_fallback() {
+        let exe_dir = Path::new("/opt/cozy/bin");
+        let cuda_path = Path::new("/opt/cuda/v13.0");
+        let candidates = windows_dll_candidates_with(
+            cublaslt_library_candidates_for_os(true),
+            Some(exe_dir),
+            Some(cuda_path),
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/opt/cozy/bin/cublasLt64_13.dll"),
+                PathBuf::from("/opt/cozy/bin/cublasLt64_12.dll"),
+                PathBuf::from("/opt/cozy/lib/cozy/strassen/cublasLt64_13.dll"),
+                PathBuf::from("/opt/cozy/lib/cozy/strassen/cublasLt64_12.dll"),
+                PathBuf::from("/opt/cuda/v13.0/bin/cublasLt64_13.dll"),
+                PathBuf::from("/opt/cuda/v13.0/bin/cublasLt64_12.dll"),
+                PathBuf::from("/opt/cuda/v13.0/bin/x64/cublasLt64_13.dll"),
+                PathBuf::from("/opt/cuda/v13.0/bin/x64/cublasLt64_12.dll"),
+                PathBuf::from("cublasLt64_13.dll"),
+                PathBuf::from("cublasLt64_12.dll"),
+            ]
+        );
+
+        // Missing exe_dir and CUDA_PATH still falls back cleanly to bare DLL names.
+        let bare_only = windows_dll_candidates_with(
+            cublaslt_library_candidates_for_os(true),
+            None,
+            None,
+        );
+        assert_eq!(
+            bare_only,
+            vec![
+                PathBuf::from("cublasLt64_13.dll"),
+                PathBuf::from("cublasLt64_12.dll"),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_cudnn_gqa_dll_candidate_groups_probe_exe_strassen_cuda_path_and_bare_fallback() {
+        let exe_dir = Path::new("/opt/cozy/bin");
+        let cuda_path = Path::new("/opt/cuda/v13.0");
+        let groups = windows_cudnn_gqa_candidate_groups_with(Some(exe_dir), Some(cuda_path));
+        assert_eq!(
+            groups,
+            vec![
+                vec![
+                    PathBuf::from("/opt/cozy/bin/cudnn64_9.dll"),
+                    PathBuf::from("/opt/cozy/bin/cudnn_ops64_9.dll"),
+                    PathBuf::from("/opt/cozy/bin/cudnn_graph64_9.dll"),
+                ],
+                vec![
+                    PathBuf::from("/opt/cozy/lib/cozy/strassen/cudnn64_9.dll"),
+                    PathBuf::from("/opt/cozy/lib/cozy/strassen/cudnn_ops64_9.dll"),
+                    PathBuf::from("/opt/cozy/lib/cozy/strassen/cudnn_graph64_9.dll"),
+                ],
+                vec![
+                    PathBuf::from("/opt/cuda/v13.0/bin/cudnn64_9.dll"),
+                    PathBuf::from("/opt/cuda/v13.0/bin/cudnn_ops64_9.dll"),
+                    PathBuf::from("/opt/cuda/v13.0/bin/cudnn_graph64_9.dll"),
+                ],
+                vec![
+                    PathBuf::from("/opt/cuda/v13.0/bin/x64/cudnn64_9.dll"),
+                    PathBuf::from("/opt/cuda/v13.0/bin/x64/cudnn_ops64_9.dll"),
+                    PathBuf::from("/opt/cuda/v13.0/bin/x64/cudnn_graph64_9.dll"),
+                ],
+                vec![
+                    PathBuf::from("cudnn64_9.dll"),
+                    PathBuf::from("cudnn_ops64_9.dll"),
+                    PathBuf::from("cudnn_graph64_9.dll"),
+                ],
+            ]
+        );
+
+        // Empty path inputs are ignored and fall back to bare DLL group only.
+        let bare_only =
+            windows_cudnn_gqa_candidate_groups_with(Some(Path::new("")), Some(Path::new("")));
+        assert_eq!(
+            bare_only,
+            vec![vec![
+                PathBuf::from("cudnn64_9.dll"),
+                PathBuf::from("cudnn_ops64_9.dll"),
+                PathBuf::from("cudnn_graph64_9.dll"),
+            ]]
         );
     }
 }
