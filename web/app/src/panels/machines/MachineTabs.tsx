@@ -8,7 +8,7 @@ import { useConnection } from "../../app/Connection"
 import type { Machine, Operation } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { POPOVER_TRANSITION } from "../../ui/motion"
-import { Bar } from "../common"
+import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, waitWords, workWords } from "../runs/words"
 import { Checks, Spec } from "./RenderHere"
@@ -75,7 +75,7 @@ function Face({ machine, doing }: { machine: Machine; doing: Doing[] }) {
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
-function Row({ doing, boxes, to, activity }: { doing: Doing; boxes: Map<number, string>; to: (rest?: string) => string; activity: Operation[] }) {
+function Row({ doing, boxes, to, activity, now }: { doing: Doing; boxes: Map<number, string>; to: (rest?: string) => string; activity: Operation[]; now: number }) {
   if (doing.kind === "boot")
     return (
       <li className="doing">
@@ -100,7 +100,7 @@ function Row({ doing, boxes, to, activity }: { doing: Doing; boxes: Map<number, 
         <b title={other.function}>{clientFunction(other)}</b>
         <span className="kind">{clientFrom(other)}</span>
         {fraction !== undefined && <Bar fraction={fraction} />}
-        <span className="said">{clientWords(other, Date.now())}</span>
+        <span className="said">{clientWords(other, now)}</span>
       </li>
     )
   }
@@ -136,7 +136,7 @@ function Row({ doing, boxes, to, activity }: { doing: Doing; boxes: Map<number, 
     ? waitingWords(waited)
     : waits(run) && !downloadWait(run)
       ? waitWords(run.waiting) || (run.queue_position ? `Queued, ${ordinal(run.queue_position)} in line` : "Queued")
-      : workWords(run)
+      : workWords(run, now)
   return (
     <li className="doing" data-doing="run" data-run={run.number}>
       <MarkOf mark={going ? "work" : "idle"} />
@@ -165,6 +165,7 @@ function Row({ doing, boxes, to, activity }: { doing: Doing; boxes: Map<number, 
 function Activity({ machine, doing, boxes, to, chip, projectId, readable, locked, close }: { machine: Machine; doing: Doing[]; boxes: Map<number, string>; to: (rest?: string) => string; chip: HTMLElement; projectId: string | null; readable: boolean; locked: boolean; close: () => void }) {
   const held = useRef<HTMLDivElement>(null)
   const isPresent = useIsPresent()
+  const now = useNow(doing.some((one) => one.kind === "run" || one.kind === "client" || one.kind === "hold"))
   const [at, setAt] = useState<{ top: number; right: number } | null>(null)
   useLayoutEffect(() => {
     const place = () => {
@@ -214,7 +215,7 @@ function Activity({ machine, doing, boxes, to, chip, projectId, readable, locked
       }}
     >
       <header>
-        <Spec machine={machine} now={Date.now()} />
+        <Spec machine={machine} now={now} />
       </header>
       {slowWords(machine).map((line) => (
         <p className="warn slow" key={line}>
@@ -224,7 +225,7 @@ function Activity({ machine, doing, boxes, to, chip, projectId, readable, locked
       {doing.length ? (
         <ul>
           {doing.map((one) => (
-            <Row key={one.key} doing={one} boxes={boxes} to={to} activity={ownActivity(machine, readable ? projectId : null)} />
+            <Row key={one.key} doing={one} boxes={boxes} to={to} activity={ownActivity(machine, readable ? projectId : null)} now={now} />
           ))}
         </ul>
       ) : (

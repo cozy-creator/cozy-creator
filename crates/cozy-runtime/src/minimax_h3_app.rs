@@ -99,7 +99,7 @@ use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
     LlmVideoClip, Qwen3VlMode, decode_base64, resolve_minimax_h3_hidden_states_cached,
 };
-use crate::server::send_progress_frame;
+use crate::server::{send_progress_frame, send_stage_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, local_file_fingerprint};
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
@@ -1733,6 +1733,9 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     let mut owned_aud_conds: Vec<Vec<f32>> = Vec::new();
     let mut llm_refs: Vec<LlmRefMedia> = Vec::new();
 
+    if !decoded_refs.is_empty() {
+        let _ = send_stage_frame(writer, request_id, "encoding reference images");
+    }
     for dr in &decoded_refs {
         let aud_rows_vec: Option<Vec<f32>> = if let Some((ref l, ref r)) = dr.audio_stereo {
             Some(encode_audio_condition_rows(
@@ -1869,6 +1872,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         }
     }
 
+    let _ = send_stage_frame(writer, request_id, "encoding prompt");
     let hs: ExtractedHiddenStates = resolve_minimax_h3_hidden_states_cached(
         llm_cfg,
         llm_cache,
@@ -2865,6 +2869,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
             *runner
         }
         _ => {
+            let _ = send_stage_frame(writer, request_id, &format!("loading transformer on GPU {device}"));
             let comp = primary_ck
                 .component(trunk_name)
                 .map_err(|e| Error::Weights(e.to_string()))?;
@@ -2895,6 +2900,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
                 pipeline = pipeline.with_dist(Arc::clone(pg));
             }
 
+            let _ = send_stage_frame(writer, request_id, &format!("loading video decoder on GPU {device}"));
             let vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
                 minimax_h3::video_vae::H3DecoderMode::Video3d,
                 minimax_h3::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
@@ -2910,6 +2916,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
             let video_decoder = H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
                 .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
 
+            let _ = send_stage_frame(writer, request_id, &format!("loading audio decoder on GPU {device}"));
             let audio_ctx = build_audio_vae_step_ctx(&engine)?;
             let audio_vae = load_audio_vae_from_checkpoint(audio_vae_ck, &audio_ctx)?;
 

@@ -976,6 +976,36 @@ fn say(engine: &Engine, id: &str, stage: &str) {
     let _ = engine.observe_progress(id, units, serde_json::json!({"stage": stage, "step_ms": 0.0}).to_string());
 }
 
+/// Describe the model load ahead of `Command::Load` with concrete context (model count,
+/// total encoded size when known, and target GPU lane) so the UI shows useful progress
+/// instead of a generic `"loading the models"`. Matches `stages.json` non-byte-counted entries.
+fn loading_models_stage(slots: &[PlanSlot], start: usize, degree: u32) -> String {
+    let eager: Vec<&PlanSlot> = slots.iter().filter(|s| !s.on_demand).collect();
+    let count = if eager.is_empty() { slots.len() } else { eager.len() };
+    if count == 0 {
+        return "loading the models".into();
+    }
+    let total_bytes: u64 = if eager.is_empty() {
+        slots.iter().map(|s| s.selected_encoded_bytes).sum()
+    } else {
+        eager.iter().map(|s| s.selected_encoded_bytes).sum()
+    };
+    let noun = if count == 1 { "model" } else { "models" };
+    let size = if total_bytes >= 1_000_000_000 {
+        format!(" ({:.1}GB)", total_bytes as f64 / 1e9)
+    } else if total_bytes >= 1_000_000 {
+        format!(" ({:.0}MB)", total_bytes as f64 / 1e6)
+    } else {
+        String::new()
+    };
+    let target = match degree {
+        0 => String::new(),
+        1 => format!(" on GPU {start}"),
+        n => format!(" on {n} GPUs"),
+    };
+    format!("loading {count} {noun}{size}{target}")
+}
+
 /// What one more import-only parent may hold of the host: torch, Diffusers and Transformers
 /// imported come to 0.73–0.85 GB resident (SDXL, Qwen-Image, Krea 2, Anima, H3 on CPU).
 const PARENT_BYTES: i64 = 1 << 30;
@@ -4886,7 +4916,7 @@ impl Pool {
                 }
             }
             if !load_only && !plan.slots.is_empty() {
-                say(engine, id, "loading the models");
+                say(engine, id, &loading_models_stage(&plan.slots, start, degree));
             }
             // The request's signer, whose capability the Runtime keeps apart.
             let actor = engine.get(id).ok().and_then(|record| record.submission).map(|s| s.actor).unwrap_or_default();
@@ -6714,5 +6744,49 @@ mod gpu_affinity_tests {
         assert!(pool.gpu_affinity("model-keep").ram_lanes.is_empty());
 
         pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn loading_models_stage_reports_count_size_and_gpu_lane() {
+        let slot = |bytes: u64, on_demand: bool| PlanSlot {
+            binding: Binding::default(),
+            lane: String::new(),
+            precision: String::new(),
+            selected_encoded_bytes: bytes,
+            on_demand,
+            placeable: vec![],
+            adapted: None,
+            view: None,
+        };
+        assert_eq!(loading_models_stage(&[], 0, 1), "loading the models");
+        assert_eq!(
+            loading_models_stage(&[slot(12_400_000_000, false)], 0, 1),
+            "loading 1 model (12.4GB) on GPU 0"
+        );
+        assert_eq!(
+            loading_models_stage(
+                &[slot(16_000_000_000, false), slot(8_500_000_000, false), slot(4_000_000_000, true)],
+                1,
+                1
+            ),
+            "loading 2 models (24.5GB) on GPU 1"
+        );
+        assert_eq!(
+            loading_models_stage(&[slot(10_000_000_000, false), slot(14_500_000_000, false)], 0, 2),
+            "loading 2 models (24.5GB) on 2 GPUs"
+        );
+        assert_eq!(
+            loading_models_stage(&[slot(450_000_000, false)], 0, 0),
+            "loading 1 model (450MB)"
+        );
+        assert_eq!(
+            loading_models_stage(&[slot(0, false), slot(0, false)], 0, 1),
+            "loading 2 models on GPU 0"
+        );
+        // When all slots are on-demand, count all declared slots instead of falling back to 0.
+        assert_eq!(
+            loading_models_stage(&[slot(2_500_000_000, true)], 0, 1),
+            "loading 1 model (2.5GB) on GPU 0"
+        );
     }
 }
