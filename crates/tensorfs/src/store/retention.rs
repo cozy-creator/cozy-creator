@@ -418,6 +418,12 @@ impl Store {
                 self.closure(tree)?.into_iter().for_each(|o| root(o.sha256, 0));
             }
         }
+        // Active in-process GC leases atomically pin their objects under this process's PID so
+        // every mark/sweep, room calculation, model removal, and custody retirement respects them.
+        let pid = std::process::id();
+        for digest in self.leases.leased_objects() {
+            root(digest, pid);
+        }
         Ok(roots)
     }
 
@@ -562,6 +568,7 @@ impl Store {
     pub fn room(&self) -> Result<Room> {
         let _fence = acquire(self)?;
         let holders = self.holders_except(None, false)?;
+        let leased = self.leases.leased_objects();
         let roots: BTreeSet<String> = holders.keys().cloned().collect();
         let uses = self.uses(&roots, false)?;
         let objects = self.objects()?;
@@ -589,10 +596,11 @@ impl Store {
                 .unwrap_or_else(|| format!("cache entry {}", &lane.uses[0].name[..12])),
             used: lane.used,
             holders: holders.iter().filter(|(digest, _)| lane.held_by(digest, &count)).flat_map(|(_, pids)| pids.iter().copied()).collect(),
+            leased: leased.iter().any(|digest| lane.held_by(digest, &count)),
             digests: lane.digests.iter().map(|d| d.to_string()).collect(),
         }).collect();
         let lengths = objects.into_iter().map(|(sha, (length, _))| (sha, length)).collect();
-        Ok(Room { lanes, spare, lengths })
+        Ok(Room { lanes, spare, lengths, leased })
     }
 
     /// When a collection last removed an object (`stamp_eviction`), in any process: what was
@@ -641,6 +649,7 @@ pub struct Room {
     /// What nothing keeps, freed by any collection.
     pub spare: u64,
     lengths: HashMap<String, u64>,
+    leased: BTreeSet<String>,
 }
 
 /// One lane of a `Room`: its model as people name it, its last use, and the processes whose live
@@ -649,6 +658,8 @@ pub struct RoomLane {
     pub name: String,
     pub used: SystemTime,
     pub holders: BTreeSet<u32>,
+    /// True when an active in-process [`crate::lease::StoreLease`] pins this lane.
+    pub leased: bool,
     digests: BTreeSet<String>,
 }
 
@@ -661,11 +672,34 @@ impl RoomLane {
 
 impl Room {
     /// The bytes dropping every lane `may` takes would free, with what nothing keeps: an object
-    /// goes only once no other lane keeps it.
+    /// goes only once no other lane keeps it and no active lease pins it.
     pub fn freed(&self, may: impl Fn(&RoomLane) -> bool) -> u64 {
         let kept: BTreeSet<&str> = self.lanes.iter().filter(|l| !may(l)).flat_map(|l| l.digests.iter().map(String::as_str)).collect();
-        let gone: BTreeSet<&str> = self.lanes.iter().filter(|l| may(l)).flat_map(|l| l.digests.iter().map(String::as_str)).filter(|d| !kept.contains(d)).collect();
+        let gone: BTreeSet<&str> = self
+            .lanes
+            .iter()
+            .filter(|l| may(l))
+            .flat_map(|l| l.digests.iter().map(String::as_str))
+            .filter(|d| !kept.contains(d) && !self.leased.contains(*d))
+            .collect();
         self.spare + gone.iter().map(|d| self.lengths.get(*d).copied().unwrap_or(0)).sum::<u64>()
+    }
+
+    /// Bytes exclusively kept by `lane` (not kept by any other lane in this `Room`), ignoring
+    /// active leases so diagnostics ("Still in use: ...") attribute leased models accurately.
+    pub fn lane_exclusive_bytes(&self, lane: &RoomLane) -> u64 {
+        let kept: BTreeSet<&str> = self
+            .lanes
+            .iter()
+            .filter(|l| !std::ptr::eq(*l, lane))
+            .flat_map(|l| l.digests.iter().map(String::as_str))
+            .collect();
+        lane.digests
+            .iter()
+            .map(String::as_str)
+            .filter(|d| !kept.contains(d))
+            .map(|d| self.lengths.get(d).copied().unwrap_or(0))
+            .sum()
     }
 }
 

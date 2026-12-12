@@ -2977,6 +2977,13 @@ impl Pool {
     pub(crate) fn hold(&self, plan: &Plan) -> io::Result<Vec<tensorfs::store::Checkpoint>> {
         plan.selections().iter().map(|selected| crate::storage::checkpoint(&self.store, &selected.manifest)).collect()
     }
+    /// Acquire atomic GC [`tensorfs::lease::StoreLease`]s pinning every checkpoint `plan` binds.
+    pub(crate) fn lease_plan(&self, plan: &Plan, owner: &str) -> io::Result<Vec<tensorfs::lease::StoreLease>> {
+        plan.selections()
+            .iter()
+            .map(|selected| crate::storage::lease_checkpoint(&self.store, &selected.manifest, owner))
+            .collect()
+    }
     /// Every object its calls may read is here, on-demand slots' too: `downloaded`.
     pub(crate) fn downloaded(&self, plan: &Plan) -> bool {
         plan.read().iter().all(|(manifest, components)| crate::access::whole(&self.store, manifest, components))

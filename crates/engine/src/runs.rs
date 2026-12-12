@@ -1220,8 +1220,8 @@ impl Runs {
             true => vec![],
             false => spec.models.iter().filter(|c| own_choice(c, &spec.entrypoint)).cloned().collect(),
         };
-        // Its plan's models are held from their resolution (`Prepared::held`) until its call's fetch holds them (tfs-302).
-        let crate::published::Prepared { installation, plan, warnings: precision, held: resolved } = self.resolve(
+        // Its plan's models are held and leased from their resolution (`Prepared::{held,leases}`) until its call's fetch holds them (tfs-302).
+        let crate::published::Prepared { installation, plan, warnings: precision, held: resolved, leases: prepared_leases } = self.resolve(
             actor,
             id,
             held,
@@ -1319,6 +1319,7 @@ impl Runs {
                     fetch.replaces(before);
                 }
                 fetch.hold(resolved);
+                fetch.hold_leases(prepared_leases);
                 fetch
             });
             // The weights of the functions a root calls come while it starts and imports (cl-905), if not already. Another package's it
@@ -1838,8 +1839,9 @@ impl Runs {
     ) -> Result<Option<ResultRecord>, Refused> {
         let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
         let (mut members, mut kept, mut rows) = (vec![], vec![], vec![]);
-        // Every member's models, held from their resolution until the set's own fetches hold them (tfs-302).
+        // Every member's models, held and leased from their resolution until the set's own fetches hold them (tfs-302).
         let mut resolving = vec![];
+        let mut _resolving_leases = vec![];
         for item in items {
             let (held, release) = match &item.source {
                 Source::Installation(alias) => {
@@ -1856,7 +1858,7 @@ impl Runs {
                 _ => (item.entrypoint.as_str(), &item.models[..]),
             };
             let report = observe.clone();
-            let crate::published::Prepared { installation, plan, held: resolved, .. } = self.resolve(
+            let crate::published::Prepared { installation, plan, held: resolved, leases: resolved_leases, .. } = self.resolve(
                 actor,
                 id,
                 held,
@@ -1876,6 +1878,7 @@ impl Runs {
                 ));
             }
             resolving.extend(resolved);
+            _resolving_leases.extend(resolved_leases);
             // A request prepares a function's own GPU model; one with none warms what it calls, as ever.
             let unbound = item.payload.is_some() && plan.is_none();
             if unbound {
@@ -1891,7 +1894,7 @@ impl Runs {
                 for callee in internal_models(&installation, &[], &item.entrypoint, &BTreeSet::new())? {
                     let own: Vec<_> = item.models.iter().filter(|c| own_choice(c, &callee)).cloned().collect();
                     let report = observe.clone();
-                    let crate::published::Prepared { plan, held: more, .. } = self.resolve(
+                    let crate::published::Prepared { plan, held: more, leases: more_leases, .. } = self.resolve(
                         actor,
                         id,
                         Some(installation.clone()),
@@ -1906,6 +1909,7 @@ impl Runs {
                     )?;
                     plans.push(plan);
                     resolving.extend(more);
+                    _resolving_leases.extend(more_leases);
                 }
             }
             rows.push((json!({"package": installation.package, "release": installation.release,
@@ -2334,7 +2338,7 @@ impl Runs {
                     runs.resolve(&actor, "", held, None, hub, &runs.asker("", &spec), &spec.entrypoint, &models, &spec.lane, None, None)
                 })();
             match prepared {
-                Ok(crate::published::Prepared { installation, plan: Some(plan), held: resolved, .. }) if plan.degree > 0 && !plan.slots.is_empty() => {
+                Ok(crate::published::Prepared { installation, plan: Some(plan), held: resolved, leases: prepared_leases, .. }) if plan.degree > 0 && !plan.slots.is_empty() => {
                     // A called function's own rules read its own request, which only its call brings: none answers here.
                     let interface: Value = serde_json::from_slice(&installation.interface).unwrap_or_default();
                     let wants = needs::wants(&interface, &[], &entrypoint, &needs::Answers::default());
@@ -2346,6 +2350,7 @@ impl Runs {
                             let order = if family.is_some() { crate::origin::priority::STARTED } else { root };
                             let fetch = crate::access::Fetch::new(runs.publisher.machine().clone(), hub, order);
                             fetch.hold(resolved);
+                            fetch.hold_leases(prepared_leases);
                             // What the call it names needs comes now, at its run's place in the download line (cl-1102): its run
                             // said it will call it (H3's `prefetch(ref2va_segment)` while a text-only segment renders), and nothing
                             // was wanted for it until its call came. No one waits on it yet.
@@ -2377,15 +2382,15 @@ impl Runs {
     /// fallback when `components` is empty; all components when both are empty) now: what of them
     /// isn't here comes at once, before every other download (`priority::EMERGENCY`, cl-966), and
     /// this returns once it has landed, so its executor reads it from disk. Nothing to fetch when
-    /// it's all here or never came from a Hub. Answers it open, for its call to hold until its
-    /// executor has it (tfs-302).
+    /// it's all here or never came from a Hub. Answers it open with an atomic GC [`tensorfs::lease::StoreLease`]
+    /// acquired *before* fetching, for its call to hold until its executor has it (tfs-302).
     pub(crate) fn need(
         &self,
         id: &str,
         manifest: &str,
         components: &[String],
         object: &str,
-    ) -> Result<tensorfs::store::Checkpoint, Refused> {
+    ) -> Result<(tensorfs::store::Checkpoint, tensorfs::lease::StoreLease), Refused> {
         // Its rule said this request doesn't read it (cl-1103), so nothing of it came ahead: that rule's miss.
         let missed = self.contexts.lock().unwrap().get(id).and_then(|context| {
             context.unneeded.iter().find(|(held, read, _)| held == manifest && read.as_slice() == components).map(|(_, _, parameter)| parameter.clone())
@@ -2396,13 +2401,20 @@ impl Runs {
         let store = self.publisher.store();
         let checkpoint = crate::storage::checkpoint(store, manifest)?;
         crate::ahead::brought(store, &[(manifest.to_owned(), vec![])], false);
-        let absent: Vec<ObjectRef> = need_wanted_objects(&checkpoint, components, object)
+        let wanted = need_wanted_objects(&checkpoint, components, object);
+        // Acquire an atomic GC lease BEFORE downloading so GC/LRU eviction can never race the
+        // arrival of emergency read-through blobs.
+        let lease_owner = format!("model_need:{id}");
+        let lease = crate::storage::lease_components(store, &checkpoint.id().sha256, components, &lease_owner)
+            .or_else(|_| crate::storage::lease_checkpoint(store, &checkpoint.id().sha256, &lease_owner))?;
+        let _ = lease.extend_objects(wanted.iter().map(|o| o.sha256.clone()));
+        let absent: Vec<ObjectRef> = wanted
             .into_iter()
             .filter(|object| !store.holds(object))
             .collect();
-        let Some(hub) = self.hub(id).filter(|_| !absent.is_empty()) else { return Ok(checkpoint) };
+        let Some(hub) = self.hub(id).filter(|_| !absent.is_empty()) else { return Ok((checkpoint, lease)) };
         let machine = self.publisher.machine();
-        let Some(remote) = crate::access::remote(machine, &hub, checkpoint.id())? else { return Ok(checkpoint) };
+        let Some(remote) = crate::access::remote(machine, &hub, checkpoint.id())? else { return Ok((checkpoint, lease)) };
         let base_model = crate::access::hub_pull(store, checkpoint.id())?.map_or_else(|| manifest.to_string(), |pulled| pulled.model);
         let model = if components.is_empty() {
             base_model
@@ -2456,7 +2468,7 @@ impl Runs {
         })?;
         let seconds = began.elapsed().as_secs_f64();
         crate::private_io::info(engine, id, format_args!("emergency: {model} is here: {bytes} bytes in {seconds:.1} s"));
-        Ok(checkpoint)
+        Ok((checkpoint, lease))
     }
 
     /// Observe required-input readiness without consuming the existing fetch owner.

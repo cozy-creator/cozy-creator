@@ -26,7 +26,7 @@ pub(crate) mod file;
 mod folder;
 pub use folder::{copy_checked, files as folder_files};
 mod gc;
-pub use gc::{RemovedModel, RetiredObjects};
+pub use gc::{Collected, Evicted, RemovedModel, RetiredObjects};
 mod records;
 pub mod retention;
 
@@ -192,6 +192,8 @@ pub struct Store {
     collections: Arc<Mutex<u64>>,
     /// What frees the machine's garbage before this store evicts a model (`on_short`).
     reclaim: Arc<OnceLock<Reclaim>>,
+    /// Atomic in-process GC lease table shared across every handle on this canonical root.
+    leases: Arc<crate::lease::LeaseTable>,
 }
 
 /// What frees disk outside a store for bytes coming in, before it evicts a model.
@@ -251,6 +253,7 @@ impl Store {
         Ok(Store {
             durability: Durability::of(&root),
             grace: GRACE,
+            leases: crate::lease::for_root(&root),
             root,
             cache: true,
             collections: Arc::default(),
@@ -275,6 +278,146 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Atomic GC lease table shared across every handle on this canonical store root.
+    pub fn leases(&self) -> &Arc<crate::lease::LeaseTable> {
+        &self.leases
+    }
+
+    /// Acquire an atomic RAII [`crate::lease::StoreLease`] pinning `scope` against GC and LRU
+    /// eviction for `owner` (with optional `ttl`).
+    ///
+    /// Resolves checkpoint/component closures under the store's shared GC fence and backs the
+    /// in-memory lease with an OS-level [`retention::Hold`] so both in-process and cross-process
+    /// GC atomically respect the pin.
+    pub fn acquire_lease(
+        &self,
+        scope: crate::lease::LeaseScope,
+        owner: impl Into<String>,
+        ttl: Option<Duration>,
+    ) -> Result<crate::lease::StoreLease> {
+        let _fence = retention::acquire(self)?;
+        let digests = self.resolve_lease_objects(&scope)?;
+        // Always back store leases with an OS `Hold` (even if initially empty) so subsequent
+        // `StoreLease::extend_objects` calls also protect newly added digests cross-process.
+        let hold = Some(retention::Hold::new(self, digests.iter().cloned())?);
+        Ok(self.leases.acquire_with_hold(scope, digests, owner, ttl, hold))
+    }
+
+    /// Run a synchronous GC pass under the store's exclusive GC fence.
+    ///
+    /// Never deletes any object pinned by an active [`crate::lease::StoreLease`], live
+    /// [`retention::Hold`], file root, or `local/` ref, and reports skipped leased objects and
+    /// bytes honestly in [`Collected`].
+    pub fn collect_garbage(&self, need: u64, older_than: Duration) -> Result<Collected> {
+        if !self.cache {
+            return Ok(Collected::default());
+        }
+        let mut collections = self
+            .collections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fence = retention::exclusive(self)?;
+        let collected = self.collect_locked(need, older_than)?;
+        *collections += 1;
+        Ok(collected)
+    }
+
+    /// Resolve a [`crate::lease::LeaseScope`] into the concrete set of object SHA-256 digests
+    /// to pin. Must be called under `retention::acquire(self)`.
+    fn resolve_lease_objects(
+        &self,
+        scope: &crate::lease::LeaseScope,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let mut digests = std::collections::BTreeSet::new();
+        match scope {
+            crate::lease::LeaseScope::Objects(objects) => {
+                for raw in objects {
+                    let sha = crate::lease::normalize_digest(raw);
+                    self.blob(&sha)?;
+                    digests.insert(sha);
+                }
+            }
+            crate::lease::LeaseScope::Checkpoint(raw) => {
+                let sha = crate::lease::normalize_digest(raw);
+                self.blob(&sha)?;
+                digests.insert(sha.clone());
+                if let Ok((length, _)) = self.blob_length(&sha) {
+                    let root = ObjectRef { sha256: sha, length };
+                    for obj in self.closure(&root)? {
+                        digests.insert(obj.sha256);
+                    }
+                }
+            }
+            crate::lease::LeaseScope::Components { digest: raw, components } => {
+                let sha = crate::lease::normalize_digest(raw);
+                self.blob(&sha)?;
+                digests.insert(sha.clone());
+                if let Some((header_ref, header, tree_files)) = self.read_manifest_header(&sha)? {
+                    digests.insert(header_ref.sha256);
+                    for file in tree_files {
+                        digests.insert(file.sha256);
+                    }
+                    let comp_vec: Vec<String> = components.iter().cloned().collect();
+                    let query = (!comp_vec.is_empty()).then_some(comp_vec.as_slice());
+                    for obj in wanted(&header, query)? {
+                        digests.insert(obj.sha256);
+                    }
+                }
+            }
+        }
+        Ok(digests)
+    }
+
+    fn blob_length(&self, sha256: &str) -> Result<(u64, PathBuf)> {
+        let path = self.blob(sha256)?;
+        let file = self.open_blob(sha256)?;
+        let length = file.metadata().map_err(fail("stat", &path))?.len();
+        Ok((length, path))
+    }
+
+    /// Read a checkpoint header (or commit tree -> header) by digest without failing when the
+    /// manifest blob itself is not yet downloaded locally (`Ok(None)` on `Error::Absent`).
+    pub(crate) fn read_manifest_header(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<(ObjectRef, format::Header, Vec<ObjectRef>)>> {
+        let path = self.blob(sha256)?;
+        let mut file = match self.open_blob(sha256) {
+            Ok(file) => file,
+            Err(Error::Absent(_)) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        let length = file.metadata().map_err(fail("stat", &path))?.len();
+        if length > gc::MAX_DOCUMENT {
+            return Err(invalid(
+                &path,
+                format!("checkpoint manifest exceeds {} bytes", gc::MAX_DOCUMENT),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(length as usize);
+        file.read_to_end(&mut bytes).map_err(fail("read", &path))?;
+        drop(file);
+        if bytes.first() == Some(&b'{') {
+            if let Ok(tree) = format::Tree::from_json(&bytes) {
+                let header_ref = tree.header()?.1.clone();
+                let header_bytes = match self.read(&header_ref) {
+                    Ok(b) => b,
+                    Err(Error::Absent(_)) => return Ok(None),
+                    Err(other) => return Err(other),
+                };
+                let header = format::Header::from_cbor(&header_bytes)?;
+                let files = tree.files.values().cloned().collect();
+                return Ok(Some((header_ref, header, files)));
+            }
+        }
+        let header = format::Header::from_cbor(&bytes)?;
+        let header_ref = ObjectRef {
+            sha256: sha256.to_owned(),
+            length: bytes.len() as u64,
+        };
+        Ok(Some((header_ref, header, Vec::new())))
     }
 
     /// Where `object` lives. A malformed digest has no path.

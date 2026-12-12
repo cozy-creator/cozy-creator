@@ -26,6 +26,7 @@ use std::{
 use tensorfs::{
     err::{Code, Refusal},
     format::ObjectRef,
+    lease::StoreLease,
     store::Checkpoint,
 };
 
@@ -340,6 +341,8 @@ pub(crate) struct Fetch {
     kept: Mutex<Vec<tokio::task::JoinHandle<tensorfs::err::Result<tensorfs::fetch::Landed>>>>,
     /// Its checkpoints, open until it ends: the store keeps their bytes.
     held: Mutex<Vec<Checkpoint>>,
+    /// Atomic GC leases pinning active/in-flight run checkpoints and components until `Fetch::end`.
+    leases: Mutex<Vec<StoreLease>>,
     /// What fetched for this call before it started: ended with it.
     replaced: Mutex<Option<Arc<Fetch>>>,
     /// Each wanted checkpoint not all here when it was wanted.
@@ -393,6 +396,7 @@ impl Fetch {
             stop: Stop::default(),
             kept: Mutex::default(),
             held: Mutex::default(),
+            leases: Mutex::default(),
             replaced: Mutex::default(),
             arriving: Mutex::default(),
             hinted: Mutex::default(),
@@ -416,7 +420,21 @@ impl Fetch {
 
     /// `checkpoints` held until it ends, as its own: a run's models from their resolution on, before it wants any (tfs-302).
     pub(crate) fn hold(&self, checkpoints: Vec<Checkpoint>) {
+        let owner = format!("run_fetch:{}", self.order);
+        let new_leases: Vec<StoreLease> = checkpoints
+            .iter()
+            .filter_map(|ck| storage::lease_checkpoint(self.store(), &ck.id().sha256, &owner).ok())
+            .collect();
         self.held.lock().unwrap().extend(checkpoints);
+        self.leases.lock().unwrap().extend(new_leases);
+    }
+
+    /// Attach existing atomic GC `StoreLease`s (e.g. from `Prepared` or `ModelNeed`) so they stay
+    /// pinned continuously until this fetch ends.
+    pub(crate) fn hold_leases(&self, leases: Vec<StoreLease>) {
+        if !leases.is_empty() {
+            self.leases.lock().unwrap().extend(leases);
+        }
     }
 
     /// `previous` (a run's preparation's fetches) ends with the call.
@@ -700,7 +718,13 @@ impl Fetch {
                     // What of its needs is here already, each object once.
                     let whole: u64 = (parts.iter().flat_map(|part| &part.objects)).filter(|o| all.insert(o.sha256.clone())).map(|o| o.length).sum();
                     lined.account = Account { has: whole.saturating_sub(absent), needs: absent, extras: 0 };
+                    let owner = format!("run_needed:{}", self.order);
+                    let new_leases: Vec<StoreLease> = held
+                        .iter()
+                        .filter_map(|ck| storage::lease_checkpoint(self.store(), &ck.id().sha256, &owner).ok())
+                        .collect();
                     self.held.lock().unwrap().extend(held);
+                    self.leases.lock().unwrap().extend(new_leases);
                     (&mut lined.wants, sure)
                 }
                 Some(_) => {
@@ -875,6 +899,7 @@ impl Fetch {
             want.abort();
         }
         self.held.lock().unwrap().clear();
+        self.leases.lock().unwrap().clear();
         if let Some(replaced) = self.replaced.lock().unwrap().take() {
             replaced.end();
         }
