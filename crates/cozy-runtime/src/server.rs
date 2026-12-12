@@ -300,6 +300,8 @@ struct LoadedConstruction {
     upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     edit_upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    expander_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)>,
     tokenizer: Option<Arc<Tokenizer>>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     tokenizer_2: Option<Arc<Tokenizer>>,
@@ -2099,6 +2101,7 @@ impl ExecutorSession {
         let mut text_encoder_explicit = false;
         let mut upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
         let mut edit_upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
+        let mut expander_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)> = None;
         let mut tokenizer: Option<Arc<Tokenizer>> = None;
         let mut tokenizer_2: Option<Arc<Tokenizer>> = None;
         let mut first_arch_err: Option<Error> = None;
@@ -2118,7 +2121,9 @@ impl ExecutorSession {
                 || slot_lower == "video_vae"
                 || slot_lower == "vae_decoder"
                 || slot_lower == "vae_encoder"
-                || slot_lower.ends_with(".vae");
+                || slot_lower.ends_with(".vae")
+                || slot_lower.ends_with(".vae_decoder")
+                || slot_lower.ends_with(".vae_encoder");
             let has_vae_comp = ck.header().component("vae").is_some()
                 || ck.header().component("video_vae").is_some()
                 || ck.header().component("vae_decoder").is_some()
@@ -2313,6 +2318,21 @@ impl ExecutorSession {
                     PathBuf::from(&binding.snapshot),
                     store_path.clone().or_else(|| self.config.root.clone()),
                     comp.name.clone(),
+                ));
+            }
+            if expander_binding.is_none()
+                && slot_leaf_name(&slot_name) == "expander"
+                && !binding.snapshot.is_empty()
+                && let Some(comp) = ck
+                    .header()
+                    .component("model")
+                    .or_else(|| ck.header().components().first())
+            {
+                expander_binding = Some((
+                    PathBuf::from(&binding.snapshot),
+                    store_path.clone().or_else(|| self.config.root.clone()),
+                    comp.name.clone(),
+                    Arc::clone(&ck),
                 ));
             }
             if tokenizer.is_none()
@@ -2514,6 +2534,7 @@ impl ExecutorSession {
                 text_encoder_weights_fingerprint,
                 upsampler_binding,
                 edit_upsampler_binding,
+                expander_binding,
                 tokenizer,
                 tokenizer_2,
                 slots,
@@ -8186,7 +8207,32 @@ fn run_gpu_pipeline<W: Write + Send>(
                     })
                     .map(|(k, s)| (k.as_str(), &s.checkpoint)),
             );
-            let (images, cancelled, peak_vram_bytes) =
+            let active_expander = loaded
+                .expander_binding
+                .as_ref()
+                .filter(|_| {
+                    !loaded
+                        .slots
+                        .keys()
+                        .any(|k| slot_leaf_name(k) == "expander" && is_slot_unbound(invoke, k))
+                })
+                .and_then(|(snap, store, comp, ck)| {
+                    match crate::minimax_h3_image_app::H3ImageExpanderSlot::from_checkpoint(
+                        snap.clone(),
+                        store.clone(),
+                        comp.clone(),
+                        ck,
+                    ) {
+                        Ok(slot) => Some(slot),
+                        Err(err) => {
+                            tracing::warn!(
+                                "minimax-h3-image expander asset load failed ({err}); rendering prompt as written"
+                            );
+                            None
+                        }
+                    }
+                });
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::minimax_h3_image_app::run_minimax_h3_image_real_gpu_pipeline(
                     &invoke.request_id,
                     req_ref,
@@ -8199,6 +8245,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     vram_cap_bytes,
                     &sidecar_path,
                     llm_cfg,
+                    active_expander.as_ref(),
                     llm_cache,
                     cancel_flag,
                     writer,
@@ -8206,7 +8253,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
-                rewritten_prompt: None,
+                rewritten_prompt,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -14248,6 +14295,7 @@ mod tests {
             text_encoder_weights_fingerprint: None,
             upsampler_binding: None,
             edit_upsampler_binding: None,
+            expander_binding: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,

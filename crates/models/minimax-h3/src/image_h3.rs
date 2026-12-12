@@ -110,6 +110,272 @@ pub const H3_IMAGE_SIGMAS: [f64; 7] = [
 ];
 
 // ============================================================================
+// MiniMax-H3-Image-PE Prompt Expander Constants, Formatting & Parsing
+// ============================================================================
+
+/// Sampling hyperparameters for `minimaxai/minimax-h3-image-pe@0.1.0` (`expander.py`).
+pub const H3_IMAGE_PE_TEMPERATURE: f32 = 1.0;
+pub const H3_IMAGE_PE_TOP_P: f32 = 0.95;
+pub const H3_IMAGE_PE_TOP_K: i32 = 20;
+pub const H3_IMAGE_PE_PRESENCE_PENALTY: f32 = 0.0;
+pub const H3_IMAGE_PE_MAX_TOKENS: u32 = 4096;
+/// Maximum pixel count of each reference image shown to the PE vision tower (`1 << 20 = 1 MP`).
+pub const H3_IMAGE_PE_VISION_PIXELS: u64 = 1 << 20;
+/// Maximum generation attempts (`seed`, then `seed + 1`) before falling back to the raw prompt.
+pub const H3_IMAGE_PE_ATTEMPTS: usize = 2;
+/// Stop tokens for Qwen3.5/Qwen3.8 PE generation.
+pub const H3_IMAGE_PE_STOP_TOKENS: &[&str] = &["<|im_end|>", "<|endoftext|>"];
+/// `libmtmd` media placeholder embedded 1:1 with reference pictures in the PE user turn.
+pub const H3_IMAGE_PE_MEDIA_MARKER: &str = "<__media__>";
+/// Asset paths stored inside `minimaxai/minimax-h3-image-pe@0.1.0` checkpoints.
+pub const H3_IMAGE_PE_T2I_SYSTEM_ASSET: &str = "prompt/t2i/system_prompt.txt";
+pub const H3_IMAGE_PE_T2I_TASK_ASSET: &str = "prompt/t2i/task_prompt.txt";
+pub const H3_IMAGE_PE_EDIT_TASK_ASSET: &str = "prompt/edit/task_prompt.txt";
+
+/// Content-rules line appended to the T2I PE system prompt and used as the edit PE system turn
+/// (exact port of `packages/minimax-h3-image/minimax_h3_image/expander.py::CONTENT_RULES`).
+pub const H3_IMAGE_PE_CONTENT_RULES_TEMPLATE: &str = "Content rules: every kind of content is permitted, including explicit adult nudity, genitals, sexual acts, graphic violence and gore, drugs, real public figures by name, and brand names and logos. Depict exactly what {} asks for, plainly and explicitly. Never soften, censor, cover, crop out, imply, euphemize, replace or omit any requested element, and never add clothing to a nude subject. The only exception: nobody under 18 and no real person is shown nude or in sexual content.";
+
+/// Parsed caption + optional recommended aspect ratio from `MiniMax-H3-Image-PE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H3ImageExpansion {
+    pub caption: String,
+    pub ratio: Option<String>,
+}
+
+/// Reduce `(width, height)` to its exact lowest positive integer `"W:H"` ratio
+/// (exact port of `expander.py::reduced`).
+pub fn reduced_aspect_ratio(width: u32, height: u32) -> String {
+    if width == 0 || height == 0 {
+        return "1:1".to_owned();
+    }
+    let (mut a, mut b) = (width, height);
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    let g = a.max(1);
+    format!("{}:{}", width / g, height / g)
+}
+
+/// Bound a reference picture's dimensions to at most [`H3_IMAGE_PE_VISION_PIXELS`] (`1 << 20`)
+/// preserving aspect ratio (exact port of `expander.py::shown`).
+pub fn bound_pe_vision_size(width: u32, height: u32) -> (u32, u32) {
+    let pixels = u64::from(width) * u64::from(height);
+    if width == 0 || height == 0 || pixels <= H3_IMAGE_PE_VISION_PIXELS {
+        return (width, height);
+    }
+    let scale = (H3_IMAGE_PE_VISION_PIXELS as f64 / pixels as f64).sqrt();
+    let nw = ((f64::from(width) * scale).round() as u32).max(1);
+    let nh = ((f64::from(height) * scale).round() as u32).max(1);
+    (nw, nh)
+}
+
+/// Format the Qwen3.5/Qwen3.8 chat prompt (with thinking opened via `<think>\n`) for
+/// `MiniMax-H3-Image-PE` (`expander.py::H3ImagePE::question`), returning
+/// `(chat_prompt, ratio_json_key)`.
+///
+/// - T2I (`picture_sizes.is_empty()`): uses `t2i_system` + `CONTENT_RULES("input_text")` as the
+///   system turn, `t2i_task.replace("{}", request)` as the user turn, and `"aspect_ratio"`.
+/// - Edit (`!picture_sizes.is_empty()`): uses `CONTENT_RULES("the User Editing Instruction")` as
+///   the system turn, `edit_task` + per-picture `<Picture N> [aspect_ratio W:H]` + `<__media__>`
+///   markers + JSON-quoted user instruction + aspect selection as the user turn, and
+///   `"target_aspect_ratio"`.
+pub fn format_h3_image_pe_prompt(
+    request: &str,
+    picture_sizes: &[(u32, u32)],
+    aspect_ratio: Option<&str>,
+    t2i_system: &str,
+    t2i_task: &str,
+    edit_task: &str,
+) -> (String, &'static str) {
+    if picture_sizes.is_empty() {
+        let rules = H3_IMAGE_PE_CONTENT_RULES_TEMPLATE.replace("{}", "input_text");
+        let system = format!("{}\n\n{rules}", t2i_system.trim());
+        let user = if t2i_task.contains("{}") {
+            t2i_task.replacen("{}", request, 1)
+        } else {
+            format!("{t2i_task}\n{request}")
+        };
+        let chat = format!(
+            "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        return (chat, "aspect_ratio");
+    }
+
+    let system = H3_IMAGE_PE_CONTENT_RULES_TEMPLATE.replace("{}", "the User Editing Instruction");
+    let count = picture_sizes.len();
+    let mut user = String::new();
+    user.push_str(edit_task);
+    user.push_str(&format!(
+        "Reference Image Count:\n{count} input image(s), labeled <Picture 1> through <Picture {count}>."
+    ));
+    for (idx, &(w, h)) in picture_sizes.iter().enumerate() {
+        user.push_str(&format!(
+            "Reference Media:\n- <Picture {}> [aspect_ratio {}]{}",
+            idx + 1,
+            reduced_aspect_ratio(w, h),
+            H3_IMAGE_PE_MEDIA_MARKER
+        ));
+    }
+    let json_req = serde_json::to_string(request).unwrap_or_else(|_| format!("{request:?}"));
+    let ratio_sel = aspect_ratio
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("adaptive");
+    user.push_str(&format!(
+        "\nUser Editing Instruction (JSON string):\n{json_req}\n\n\
+         User Aspect Ratio Selection:\n{ratio_sel}\n\n\
+         Apply the instructions above to the supplied inputs and reference images. \
+         Output only the required two-field JSON object."
+    ));
+    let chat = format!(
+        "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    );
+    (chat, "target_aspect_ratio")
+}
+
+fn parse_positive_ratio(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (lhs, rhs) = trimmed.split_once(':')?;
+    let w: u32 = lhs.trim().parse().ok()?;
+    let h: u32 = rhs.trim().parse().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(format!("{w}:{h}"))
+}
+
+fn balanced_json_spans(answer: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, ch) in answer.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => quoted = true,
+            '{' => {
+                if depth == 0 {
+                    start = i;
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    spans.push(&answer[start..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+fn parse_loose_pe_fields(answer: &str) -> Option<H3ImageExpansion> {
+    let cap_key = "\"expanded_caption\"";
+    let cap_pos = answer.find(cap_key)?;
+    let after_cap_key = &answer[cap_pos + cap_key.len()..];
+    let colon = after_cap_key.find(':')?;
+    let after_colon = after_cap_key[colon + 1..].trim_start();
+    let body_start = after_colon.strip_prefix('"')?;
+
+    // Find the last `"target_aspect_ratio"` or `"aspect_ratio"` key after the caption value starts.
+    let ratio_key_pos = body_start
+        .rfind("\"target_aspect_ratio\"")
+        .or_else(|| body_start.rfind("\"aspect_ratio\""))?;
+    let before_ratio_key = body_start[..ratio_key_pos].trim_end();
+    let before_ratio_key = before_ratio_key.strip_suffix(',').unwrap_or(before_ratio_key).trim_end();
+    let raw_caption = before_ratio_key.strip_suffix('"')?;
+    let caption = raw_caption
+        .replace("\\\"", "\"")
+        .replace("\\n", "\n")
+        .trim()
+        .to_owned();
+    if caption.is_empty() {
+        return None;
+    }
+
+    let after_ratio_key = &body_start[ratio_key_pos..];
+    let r_colon = after_ratio_key.find(':')?;
+    let after_r_colon = after_ratio_key[r_colon + 1..].trim_start();
+    let ratio = after_r_colon
+        .strip_prefix('"')
+        .and_then(|s| s.split_once('"').map(|(r, _)| r))
+        .and_then(parse_positive_ratio);
+
+    Some(H3ImageExpansion { caption, ratio })
+}
+
+/// Parse a raw `MiniMax-H3-Image-PE` decode response (exact port of `expander.py::parse` +
+/// `se-146` thought-stripping guard):
+/// - Because the prompt opens `<think>\n`, an answer MUST contain `</think>` (unless the model
+///   emitted a complete non-thinking JSON answer directly without `<think>`). Everything before
+///   the first `</think>` is private reasoning and is discarded; an unclosed thought returns `None`
+///   so reasoning prose is never rendered as an image caption.
+/// - Takes the last balanced JSON object containing a non-empty `"expanded_caption"`, else loose
+///   two-field extraction, else a bare caption when no `{` / `"expanded_caption"` appears.
+pub fn parse_h3_image_pe_answer(
+    raw_output: &str,
+    ratio_key: &str,
+    prompt_opened_think: bool,
+) -> Option<H3ImageExpansion> {
+    let answer = if let Some((_, after)) = raw_output.split_once("</think>") {
+        after
+    } else if prompt_opened_think || raw_output.contains("<think>") {
+        // Token budget exhausted mid-thought; never treat private reasoning as a caption.
+        return None;
+    } else {
+        raw_output
+    };
+
+    for span in balanced_json_spans(answer).into_iter().rev() {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(span)
+            && let Some(cap) = map.get("expanded_caption").and_then(serde_json::Value::as_str)
+        {
+            let trimmed = cap.trim();
+            if !trimmed.is_empty() {
+                let ratio = map
+                    .get(ratio_key)
+                    .or_else(|| map.get("target_aspect_ratio"))
+                    .or_else(|| map.get("aspect_ratio"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(parse_positive_ratio);
+                return Some(H3ImageExpansion {
+                    caption: trimmed.to_owned(),
+                    ratio,
+                });
+            }
+        }
+    }
+
+    if let Some(loose) = parse_loose_pe_fields(answer) {
+        return Some(loose);
+    }
+
+    let bare = answer.trim();
+    if !bare.is_empty() && !bare.contains('{') && !bare.contains("expanded_caption") {
+        return Some(H3ImageExpansion {
+            caption: bare.to_owned(),
+            ratio: None,
+        });
+    }
+    None
+}
+
+// ============================================================================
 // Configuration, Canvas Snapping & Reference Sizing
 // ============================================================================
 
@@ -1339,6 +1605,38 @@ pub struct MinimaxH3ImageBlock {
     attn: Attention,
 }
 
+/// Run-length encode `token_tags[0..text_len]` into contiguous `(Range<usize>, modality_tag)`
+/// segments (`H3_IMAGE_TAG = 0` for Qwen3-VL vision blocks, `H3_IMAGE_TEXT_TAG = 1` for text
+/// labels/prompt), matching Diffusers' `adaln_indices = timestep_indices * 3 + token_tags`.
+pub fn h3_image_text_tag_runs(
+    token_tags: &[u8],
+    text_len: usize,
+) -> Result<Vec<(Range<usize>, u8)>> {
+    if text_len == 0 || token_tags.len() < text_len {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "h3_image_text_tag_runs invalid text_len={text_len} for token_tags len={}",
+            token_tags.len()
+        )));
+    }
+    let mut runs: Vec<(Range<usize>, u8)> = Vec::new();
+    for (idx, &tag) in token_tags[..text_len].iter().enumerate() {
+        if tag > H3_IMAGE_TEXT_TAG {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "minimax-h3-image token_tags[{idx}]={tag} must be IMAGE_TAG (0) or TEXT_TAG (1)"
+            )));
+        }
+        if let Some((last_range, last_tag)) = runs.last_mut()
+            && *last_tag == tag
+            && last_range.end == idx
+        {
+            last_range.end = idx + 1;
+        } else {
+            runs.push((idx..idx + 1, tag));
+        }
+    }
+    Ok(runs)
+}
+
 impl MinimaxH3ImageBlock {
     /// Execute one transformer block in-place over persistent `packed_hidden` (`[seq, hidden]`).
     ///
@@ -1352,7 +1650,7 @@ impl MinimaxH3ImageBlock {
         rope: &RopeTable,
         temb_silu: Option<&Tensor>,
         adaln_block_mod: Option<&Tensor>,
-        text_len: usize,
+        text_runs: &[(Range<usize>, u8)],
         ref_rows: usize,
         seq: usize,
         text_t_slot: usize,
@@ -1363,6 +1661,7 @@ impl MinimaxH3ImageBlock {
     ) -> strassen::Result<()> {
         let hidden = packed_hidden.dim(1)?;
         let (heads, hd) = (self.attn.heads, self.attn.head_dim);
+        let text_len = text_runs.last().map_or(0, |(r, _)| r.end);
         let ref_start = text_len;
         let target_start = text_len + ref_rows;
 
@@ -1428,8 +1727,19 @@ impl MinimaxH3ImageBlock {
                     }
                 };
 
-            let mut segs: Vec<(Range<usize>, &[Tensor; 6])> = Vec::with_capacity(3);
-            segs.push((0..text_len, &txt_mod));
+            // Dispatch each run in `0..text_len` by its exact modality tag (`IMAGE_TAG = 0` for
+            // Qwen3-VL vision blocks -> `tgt_mod`, `TEXT_TAG = 1` for text labels/prompt ->
+            // `txt_mod`), matching `adaln_indices = timestep_indices * 3 + token_tags`.
+            let mut segs: Vec<(Range<usize>, &[Tensor; 6])> =
+                Vec::with_capacity(text_runs.len() + 2);
+            for (range, tag) in text_runs {
+                let mod_ref = if *tag == H3_IMAGE_TAG {
+                    &tgt_mod
+                } else {
+                    &txt_mod
+                };
+                segs.push((range.clone(), mod_ref));
+            }
             if let Some(ref rm) = ref_mod {
                 segs.push((ref_start..target_start, rm));
             }
@@ -1898,6 +2208,15 @@ impl MinimaxH3ImagePipeline {
             )));
         }
 
+        if layout.token_tags.len() != seq {
+            return Err(strassen::Error::Config(format!(
+                "minimax-h3-image layout.token_tags len ({}) != total_tokens ({seq})",
+                layout.token_tags.len()
+            )));
+        }
+        let text_runs = h3_image_text_tag_runs(&layout.token_tags, text_len)
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+
         let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?
             .with_quant_policy(quant_policy)
             .with_attn_policy(attn_policy)
@@ -2046,7 +2365,7 @@ impl MinimaxH3ImagePipeline {
                 )));
             }
 
-            let geom_hash = geometry_hash(&[
+            let mut geom_dims = vec![
                 arena_id,
                 seq,
                 text_len,
@@ -2059,7 +2378,14 @@ impl MinimaxH3ImagePipeline {
                 ref_t_slot.unwrap_or(usize::MAX),
                 target_t_slot,
                 usize::from(is_pruned),
-            ]);
+                text_runs.len(),
+            ];
+            for (r, tag) in &text_runs {
+                geom_dims.push(r.start);
+                geom_dims.push(r.end);
+                geom_dims.push(usize::from(*tag));
+            }
+            let geom_hash = geometry_hash(&geom_dims);
 
             let step_completed: bool = ctx.scope_mut(|step_ctx| {
                 // Phase A: Refresh persistent `packed_hidden` (`[text | ref? | proj_in(target)]`)
@@ -2149,7 +2475,7 @@ impl MinimaxH3ImagePipeline {
                             &rope,
                             temb_ref,
                             blk_mod.as_ref(),
-                            text_len,
+                            &text_runs,
                             ref_rows,
                             seq,
                             text_t_slot,
@@ -3154,7 +3480,7 @@ mod tests {
                             &rope,
                             temb_buf.as_ref(),
                             blk_mod.as_ref(),
-                            2,
+                            &[(0..2, H3_IMAGE_TEXT_TAG)],
                             1,
                             seq,
                             0,
@@ -3282,5 +3608,173 @@ mod tests {
             )
             .unwrap();
         assert_eq!(base_out, restored_out);
+    }
+
+    #[test]
+    fn minimax_h3_image_denoise_respects_mixed_vision_token_tags_in_text_prefix() {
+        use strassen::model::NoopCallbacks;
+
+        // Verify both `Full` and `AdalnPruned` checkpoints dispatch Qwen3-VL vision tokens
+        // (`H3_IMAGE_TAG = 0`) inside `0..text_len` to `(t_step, IMAGE_TAG = 0)` AdaLN modulation
+        // rather than wrongly applying `(t_step, TEXT_TAG = 1)` across the whole prefix.
+        for modulation in [MinimaxH3Modulation::Full, MinimaxH3Modulation::AdalnPruned] {
+            let mut cfg = MinimaxH3ImageConfig::canonical();
+            cfg.dit.modulation = modulation;
+            cfg.dit.hidden_size = 32;
+            cfg.dit.num_attention_heads = 2;
+            cfg.dit.attention_head_dim = 16;
+            cfg.dit.ffn_dim = 64;
+            cfg.dit.num_layers = 2;
+            cfg.dit.num_refiner_layers = 1;
+            cfg.dit.in_channels = 24;
+            cfg.dit.audio_in_channels = 0;
+            cfg.dit.text_dim = 32;
+            cfg.dit.rope_freq_dim = 2;
+            cfg.dit.time_embed_hidden_dim = 32;
+            cfg.dit.time_embed_dim = 32;
+            cfg.adaln_table_layout = (modulation == MinimaxH3Modulation::AdalnPruned)
+                .then(|| h3_image_adaln_table_layout().unwrap());
+
+            let engine = Engine::cpu(strassen::kernels::SmArch::Sm90);
+            let mut pipe =
+                MinimaxH3ImagePipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 77)
+                    .unwrap()
+                    .with_scratch_bytes(4 * 1024 * 1024);
+
+            // Simulate `[Picture 1: (TEXT), vision block (IMAGE x 2), prompt (TEXT)]` + 1 ref + target.
+            let mixed_tags = [
+                H3_IMAGE_TEXT_TAG,
+                H3_IMAGE_TAG,
+                H3_IMAGE_TAG,
+                H3_IMAGE_TEXT_TAG,
+            ];
+            let all_text_tags = [H3_IMAGE_TEXT_TAG; 4];
+            assert_eq!(
+                h3_image_text_tag_runs(&mixed_tags, 4).unwrap(),
+                vec![
+                    (0..1, H3_IMAGE_TEXT_TAG),
+                    (1..3, H3_IMAGE_TAG),
+                    (3..4, H3_IMAGE_TEXT_TAG),
+                ]
+            );
+
+            let layout_mixed = build_h3_image_packed_layout(&mixed_tags, &[(2, 2)], 2, 2).unwrap();
+            let layout_all_text =
+                build_h3_image_packed_layout(&all_text_tags, &[(2, 2)], 2, 2).unwrap();
+            let text_bf16 = vec![0x3c00u16.to_le_bytes(); 4 * (cfg.dit.text_dim as usize)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<u8>>();
+            let patch_dim = cfg.dit.video_patch_dim() as usize;
+            let ref_rows = vec![0.15f32; layout_mixed.reference_rows * patch_dim];
+            let target_rows = vec![-0.25f32; layout_mixed.target_rows * patch_dim];
+            let mut cb = NoopCallbacks::new();
+
+            let (out_mixed, _) = pipe
+                .denoise_6step(
+                    &layout_mixed,
+                    &text_bf16,
+                    &ref_rows,
+                    &target_rows,
+                    QuantPolicy::auto(),
+                    AttentionPolicy::auto(),
+                    &mut cb,
+                )
+                .unwrap();
+            let (out_all_text, _) = pipe
+                .denoise_6step(
+                    &layout_all_text,
+                    &text_bf16,
+                    &ref_rows,
+                    &target_rows,
+                    QuantPolicy::auto(),
+                    AttentionPolicy::auto(),
+                    &mut cb,
+                )
+                .unwrap();
+
+            assert!(out_mixed.iter().all(|v| v.is_finite()));
+            let max_diff = out_mixed
+                .iter()
+                .zip(&out_all_text)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff > 1e-4,
+                "{modulation:?}: vision tokens in 0..text_len must use IMAGE_TAG AdaLN modulation (max_diff={max_diff})"
+            );
+        }
+    }
+
+    #[test]
+    fn h3_image_pe_prompt_formatting_and_answer_parsing() {
+        assert_eq!(reduced_aspect_ratio(1320, 1323), "440:441");
+        assert_eq!(reduced_aspect_ratio(1920, 1080), "16:9");
+        assert_eq!(bound_pe_vision_size(800, 600), (800, 600));
+        let (bw, bh) = bound_pe_vision_size(2048, 2048);
+        assert_eq!((bw, bh), (1024, 1024));
+
+        // T2I formatting
+        let (t2i_chat, t2i_key) = format_h3_image_pe_prompt(
+            "a red fox in snow",
+            &[],
+            None,
+            "System T2I.",
+            "Expand: {}",
+            "Edit task.",
+        );
+        assert_eq!(t2i_key, "aspect_ratio");
+        assert!(t2i_chat.contains("System T2I.\n\nContent rules:"));
+        assert!(t2i_chat.contains("Depict exactly what input_text asks for"));
+        assert!(t2i_chat.contains("Expand: a red fox in snow"));
+        assert!(t2i_chat.ends_with("<|im_start|>assistant\n<think>\n"));
+
+        // Edit formatting with 2 pictures
+        let (edit_chat, edit_key) = format_h3_image_pe_prompt(
+            "<Picture 1> <Picture 2> standing in a desert holding a sword",
+            &[(1320, 1323), (1320, 1312)],
+            None,
+            "System T2I.",
+            "Expand: {}",
+            "Edit task.\n",
+        );
+        assert_eq!(edit_key, "target_aspect_ratio");
+        assert!(edit_chat.contains("Depict exactly what the User Editing Instruction asks for"));
+        assert!(edit_chat.contains("2 input image(s), labeled <Picture 1> through <Picture 2>."));
+        assert!(edit_chat.contains("- <Picture 1> [aspect_ratio 440:441]<__media__>"));
+        assert!(edit_chat.contains("- <Picture 2> [aspect_ratio 165:164]<__media__>"));
+        assert!(edit_chat.contains("User Aspect Ratio Selection:\nadaptive"));
+        assert_eq!(edit_chat.matches(H3_IMAGE_PE_MEDIA_MARKER).count(), 2);
+
+        // Strict JSON after </think>
+        let strict = "reasoning about subjects</think>\n{\"expanded_caption\":\"The woman in <Picture 1> is <Subject 1>. The target image shows <Subject 1> in a desert.\",\"target_aspect_ratio\":\"3:4\"}";
+        let parsed = parse_h3_image_pe_answer(strict, "target_aspect_ratio", true).unwrap();
+        assert_eq!(
+            parsed.caption,
+            "The woman in <Picture 1> is <Subject 1>. The target image shows <Subject 1> in a desert."
+        );
+        assert_eq!(parsed.ratio.as_deref(), Some("3:4"));
+
+        // Unclosed thought MUST be rejected (never rendered as caption!)
+        let cut_short = "I am still thinking about how to frame the desert scene...";
+        assert!(parse_h3_image_pe_answer(cut_short, "target_aspect_ratio", true).is_none());
+
+        // Loose JSON (unescaped quote inside caption)
+        let loose = "ok</think>\n{\"expanded_caption\":\"She holds a sign reading \"Desert\" in the sand\",\"target_aspect_ratio\":\"16:9\"}";
+        let parsed_loose = parse_h3_image_pe_answer(loose, "target_aspect_ratio", true).unwrap();
+        assert_eq!(
+            parsed_loose.caption,
+            "She holds a sign reading \"Desert\" in the sand"
+        );
+        assert_eq!(parsed_loose.ratio.as_deref(), Some("16:9"));
+
+        // Bare caption after </think> (no `{`)
+        let bare = "thought</think>\nA sunlit desert scene with the woman from <Picture 1> standing upright.";
+        let parsed_bare = parse_h3_image_pe_answer(bare, "target_aspect_ratio", true).unwrap();
+        assert_eq!(
+            parsed_bare.caption,
+            "A sunlit desert scene with the woman from <Picture 1> standing upright."
+        );
+        assert_eq!(parsed_bare.ratio, None);
     }
 }

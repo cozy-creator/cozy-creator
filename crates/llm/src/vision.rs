@@ -145,6 +145,11 @@ pub enum Qwen3VlPromptMode {
     /// Multi-reference conditioning: `<Audio j>: ` (text-only BEFORE `<Video k>: `),
     /// `<Picture i>: `, `<Video k>: ` with 2 fps timestamped frame pairs, then prompt verbatim.
     Ref2Va,
+    /// MiniMax-H3-Image reference conditioning (`Diffusers::MiniMaxH3ImageEditTextEncoderStep`):
+    /// `Picture i: ` (no angle brackets, `tag=1`) + image vision block (`tag=0`) per reference,
+    /// then prompt verbatim (`tag=1`, where prompt mentions use `<Picture i>`).
+    #[serde(rename = "minimax_h3_image")]
+    MinimaxH3Image,
     /// Qwen-Image 2.1 T2I & TI2I chat template with canonical system prefix and optional
     /// `<image1>{media_marker} ... <imageN>{media_marker}` reference-image prefix.
     #[serde(rename = "qwen_image_2")]
@@ -157,9 +162,10 @@ impl Qwen3VlPromptMode {
             "t2va" | "t2va_turbo" => Ok(Self::T2Va),
             "fl2va" | "fl2va_turbo" | "fl2va_regenerate" => Ok(Self::Fl2Va),
             "ref2va" | "ref2va_turbo" => Ok(Self::Ref2Va),
+            "minimax_h3_image" => Ok(Self::MinimaxH3Image),
             "qwen_image_2" => Ok(Self::QwenImage2),
             other => Err(VisionError::InvalidPrompt(format!(
-                "unsupported qwen3vl_mode `{other}` (expected `t2va`, `fl2va`, `ref2va`, or `qwen_image_2`)"
+                "unsupported qwen3vl_mode `{other}` (expected `t2va`, `fl2va`, `ref2va`, `minimax_h3_image`, or `qwen_image_2`)"
             ))),
         }
     }
@@ -548,6 +554,15 @@ pub fn build_qwen3vl_multimodal_prompt(
             }
         }
         Qwen3VlPromptMode::Ref2Va => {}
+        Qwen3VlPromptMode::MinimaxH3Image => {
+            for r in references {
+                if !matches!(r, Qwen3VlReferenceSpec::Image) {
+                    return Err(VisionError::InvalidPrompt(
+                        "minimax_h3_image mode only accepts image references".into(),
+                    ));
+                }
+            }
+        }
         Qwen3VlPromptMode::QwenImage2 => {
             for r in references {
                 if !matches!(r, Qwen3VlReferenceSpec::Image) {
@@ -638,7 +653,11 @@ pub fn build_qwen3vl_multimodal_prompt(
             }
             Qwen3VlReferenceSpec::Image => {
                 picture_count += 1;
-                let label = format!("<Picture {picture_count}>: ");
+                let label = if mode == Qwen3VlPromptMode::MinimaxH3Image {
+                    format!("Picture {picture_count}: ")
+                } else {
+                    format!("<Picture {picture_count}>: ")
+                };
                 prompt_text.push_str(&label);
                 segments.push(PromptSegment::Text {
                     text: label,
@@ -1659,6 +1678,65 @@ mod tests {
         assert_eq!(
             built,
             "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\nsunlit studio<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn build_qwen3vl_prompt_minimax_h3_image_uses_unbracketed_picture_labels_and_vision_tags() {
+        assert_eq!(
+            Qwen3VlPromptMode::parse("minimax_h3_image").unwrap(),
+            Qwen3VlPromptMode::MinimaxH3Image
+        );
+        assert_eq!(
+            serde_json::to_string(&Qwen3VlPromptMode::MinimaxH3Image).unwrap(),
+            "\"minimax_h3_image\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Qwen3VlPromptMode>("\"minimax_h3_image\"").unwrap(),
+            Qwen3VlPromptMode::MinimaxH3Image
+        );
+
+        let plan = build_qwen3vl_multimodal_prompt(
+            Qwen3VlPromptMode::MinimaxH3Image,
+            "Put the woman from <Picture 1> in a desert holding the sword from <Picture 2>.",
+            &[Qwen3VlReferenceSpec::Image, Qwen3VlReferenceSpec::Image],
+            DEFAULT_MEDIA_MARKER,
+        )
+        .expect("minimax_h3_image plan");
+        assert_eq!(
+            plan.prompt_text,
+            "Picture 1: <__media__>Picture 2: <__media__>Put the woman from <Picture 1> in a desert holding the sword from <Picture 2>."
+        );
+        assert!(!plan.add_special_tokens);
+        assert!(plan.parse_special);
+        assert!(!plan.use_chat_template);
+        assert_eq!(plan.picture_count, 2);
+        assert_eq!(plan.media_bitmap_count, 2);
+        let tags = plan
+            .align_token_tags(&[3, 3, 12], &[4, 5])
+            .expect("align tags");
+        assert_eq!(
+            tags,
+            vec![
+                TOKEN_TAG_TEXT, TOKEN_TAG_TEXT, TOKEN_TAG_TEXT,
+                TOKEN_TAG_VISION, TOKEN_TAG_VISION, TOKEN_TAG_VISION, TOKEN_TAG_VISION,
+                TOKEN_TAG_TEXT, TOKEN_TAG_TEXT, TOKEN_TAG_TEXT,
+                TOKEN_TAG_VISION, TOKEN_TAG_VISION, TOKEN_TAG_VISION, TOKEN_TAG_VISION, TOKEN_TAG_VISION,
+                TOKEN_TAG_TEXT, TOKEN_TAG_TEXT, TOKEN_TAG_TEXT, TOKEN_TAG_TEXT,
+                TOKEN_TAG_TEXT, TOKEN_TAG_TEXT, TOKEN_TAG_TEXT, TOKEN_TAG_TEXT,
+                TOKEN_TAG_TEXT, TOKEN_TAG_TEXT, TOKEN_TAG_TEXT, TOKEN_TAG_TEXT,
+            ]
+        );
+
+        // Rejects non-image references loudly.
+        assert!(
+            build_qwen3vl_multimodal_prompt(
+                Qwen3VlPromptMode::MinimaxH3Image,
+                "bad",
+                &[Qwen3VlReferenceSpec::Audio],
+                DEFAULT_MEDIA_MARKER,
+            )
+            .is_err()
         );
     }
 
