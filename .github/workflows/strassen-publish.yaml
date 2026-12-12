@@ -933,7 +933,10 @@ jobs:
                 throw "llama.dll is missing expected dynamic dependency '$Req'"
               }
             }
-            foreach ($Req in @("cudart64_13.dll", "cublas64_13.dll", "cublaslt64_13.dll")) {
+            # ggml-cuda.dll statically links cudart_static.lib on Windows (llama.cpp CMake default)
+            # and dynamically imports ggml-base.dll + cuBLAS 13.x; cudart64_13.dll is still staged
+            # in $StageDir for CUDA sidecars and runtime libraries.
+            foreach ($Req in @("ggml-base.dll", "cublas64_13.dll", "cublaslt64_13.dll")) {
               if ($DepsByFile["ggml-cuda.dll"] -notcontains $Req) {
                 throw "ggml-cuda.dll is missing expected dynamic dependency '$Req'"
               }
