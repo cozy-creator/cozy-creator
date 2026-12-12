@@ -115,6 +115,100 @@ impl Krea2RowBias {
     }
 }
 
+/// One reference image's RoPE grid geometry, sequence placement, and attention logit boost inside
+/// Krea 2's single-stream sequence (`[text | before_refs | target | after_refs]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Krea2RefSpec {
+    /// Patch grid height (`h / 16`).
+    pub grid_h: usize,
+    /// Patch grid width (`w / 16`).
+    pub grid_w: usize,
+    /// RoPE frame coordinate (`1.0`, `2.0`, ...).
+    pub frame: f32,
+    /// Row origin offset in patch tokens (fractional centered origin for Identity Edit's `fit`).
+    pub origin_row: f32,
+    /// Column origin offset in patch tokens (`target_grid_w as f32` for Identity Edit's `beside`).
+    pub origin_col: f32,
+    /// `true` places reference tokens BEFORE target (`conradlocke/identity-edit` `Branch.before`);
+    /// `false` places reference tokens AFTER target (`ai-toolkit` `Branch.after`).
+    pub before_target: bool,
+    /// Multiplicative attention boost on target query rows over this reference's keys
+    /// (`2.0` -> `+ln(2.0)` additive logit bias for Identity Edit's person reference; `1.0` = neutral).
+    pub boost: f32,
+}
+
+impl Krea2RefSpec {
+    /// Identity Edit (`Branch.before`) reference spec placed before target at `(frame, origin_row, origin_col)`.
+    pub fn before(
+        grid_h: usize,
+        grid_w: usize,
+        frame: f32,
+        origin_row: f32,
+        origin_col: f32,
+        boost: f32,
+    ) -> Self {
+        Self {
+            grid_h,
+            grid_w,
+            frame,
+            origin_row,
+            origin_col,
+            before_target: true,
+            boost,
+        }
+    }
+
+    /// ai-toolkit (`Branch.after`) reference spec placed after target at `(frame, 0.0, 0.0)`.
+    pub fn after(grid_h: usize, grid_w: usize, frame: f32) -> Self {
+        Self {
+            grid_h,
+            grid_w,
+            frame,
+            origin_row: 0.0,
+            origin_col: 0.0,
+            before_target: false,
+            boost: 1.0,
+        }
+    }
+
+    /// Token count (`grid_h * grid_w`), rejecting zero dims or overflow.
+    pub fn tokens(&self) -> Result<usize> {
+        if self.grid_h == 0 || self.grid_w == 0 {
+            return Err(Error::Config(format!(
+                "Krea2RefSpec grid ({}, {}) must be positive",
+                self.grid_h, self.grid_w
+            )));
+        }
+        self.grid_h
+            .checked_mul(self.grid_w)
+            .ok_or_else(|| Error::Config("Krea2RefSpec grid_h * grid_w overflow".into()))
+    }
+
+    /// Deterministic integer tuple for `StepGraph` geometry hashing and cache keys.
+    pub fn cache_key(&self) -> (usize, usize, u32, u32, u32, bool, u32) {
+        let canon = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+        (
+            self.grid_h,
+            self.grid_w,
+            canon(self.frame),
+            canon(self.origin_row),
+            canon(self.origin_col),
+            self.before_target,
+            canon(self.boost),
+        )
+    }
+}
+
+/// One contiguous query-row segment with an optional 1D `[S_k]` additive attention logit bias,
+/// avoiding dense `[S_q, S_k]` allocation on 2 MP+ sequences (exact match with `krea_2/model.py::RowBias`).
+#[derive(Debug, Clone)]
+pub struct Krea2RowBiasSegment {
+    pub q_start: usize,
+    pub q_end: usize,
+    /// Optional 1D `[S_k]` F32 additive logit bias applied to query rows `q_start..q_end`.
+    pub bias_1d: Option<Tensor>,
+}
+
 /// Optional per-forward conditioning inputs for [`Krea2Transformer2DModel`].
 #[derive(Debug, Default)]
 pub struct Krea2ForwardConditioning<'a> {
@@ -124,10 +218,21 @@ pub struct Krea2ForwardConditioning<'a> {
     /// `128` ch projected through `img_in.modules_to_save [6144, 128]`).
     pub channel_control: Option<&'a Tensor>,
     /// Optional sequence-concatenated reference image latents `[B, S_ref, in_channels]`
-    /// (e.g. `edit`, `pose`, `lineart`, `inpaint` reference tokens with `t >= 1` 3D RoPE).
+    /// (all `before_target` references followed by all `after_target` references).
     pub ref_latents: Option<&'a Tensor>,
     /// Patch grid `(grid_h, grid_w)` for each concatenated reference image in `ref_latents`.
+    /// Used directly when `ref_specs` is empty (legacy after-target `(t = i + 1, 0, 0)` behavior).
     pub ref_grid_shapes: Vec<(usize, usize)>,
+    /// Detailed per-reference placement, RoPE origin, and `ref_boost` metadata matching
+    /// `krea_2/adapters.py` (`before` target for Identity Edit, `after` target for ai-toolkit controls).
+    /// When empty, defaults to `ref_grid_shapes` placed after target with `origin = (0, 0)` and `boost = 1.0`.
+    pub ref_specs: Vec<Krea2RefSpec>,
+    /// When `true` and `after` references are present, `after` query rows receive `-inf` attention
+    /// bias over `[0 .. target_end]` so they attend only among themselves (ai-toolkit `kv_cache`).
+    pub isolate_after_refs: bool,
+    /// When `true` and `after` references are present, `after` tokens receive `t = 0.0` adaLN
+    /// modulation while `[text, before, target]` receive the step's noisy `t` modulation.
+    pub after_refs_zero_timestep: bool,
     /// Optional additive attention logit bias for DiT self-attention (`AttnSpec::with_row_bias`).
     ///
     /// Under CFG with equal positive and negative text lengths (`pos_text_len == neg_text_len`),
@@ -177,6 +282,31 @@ impl<'a> Krea2ForwardConditioning<'a> {
         self.ref_latents = Some(ref_latents);
         self.ref_grid_shapes = ref_grid_shapes;
         self
+    }
+
+    pub fn with_ref_specs(mut self, ref_specs: Vec<Krea2RefSpec>) -> Self {
+        self.ref_grid_shapes = ref_specs.iter().map(|s| (s.grid_h, s.grid_w)).collect();
+        self.ref_specs = ref_specs;
+        self
+    }
+
+    pub fn with_isolated_after_refs(mut self, isolated: bool, zero_timestep: bool) -> Self {
+        self.isolate_after_refs = isolated;
+        self.after_refs_zero_timestep = zero_timestep;
+        self
+    }
+
+    /// Resolve effective per-reference specs: explicit `ref_specs` when provided, otherwise
+    /// legacy after-target specs synthesized from `ref_grid_shapes`.
+    pub fn resolved_ref_specs(&self) -> Vec<Krea2RefSpec> {
+        if !self.ref_specs.is_empty() {
+            return self.ref_specs.clone();
+        }
+        self.ref_grid_shapes
+            .iter()
+            .enumerate()
+            .map(|(i, &(gh, gw))| Krea2RefSpec::after(gh, gw, (i + 1) as f32))
+            .collect()
     }
 
     pub fn with_row_bias(mut self, row_bias: &'a Tensor) -> Self {
@@ -266,16 +396,17 @@ pub fn sinusoidal_timestep_emb_f32(timesteps: &[f32], embed_dim: usize) -> Resul
     )
 }
 
-/// Build Krea 2 3D `(t, h, w)` position IDs for `[text, target_image, ref_images...]`.
+/// Build Krea 2 3D `(t, h, w)` position IDs for `[text | before_refs... | target_image | after_refs...]`.
 ///
 /// - Text tokens: `(0, 0, 0)`.
+/// - `before_target` references (Identity Edit `Branch.before`): `(spec.frame, y + origin_row, x + origin_col)`.
 /// - Target image tokens (`grid_h * grid_w`): `(0, y, x)`.
-/// - Reference image `r` (`ref_grid_shapes[r] = (rh, rw)`): `(r + 1, y, x)`.
-pub fn krea2_position_ids(
+/// - `after_target` references (ai-toolkit `Branch.after`): `(spec.frame, y + origin_row, x + origin_col)`.
+pub fn krea2_position_ids_with_specs(
     text_seq_len: usize,
     grid_h: usize,
     grid_w: usize,
-    ref_grid_shapes: &[(usize, usize)],
+    ref_specs: &[Krea2RefSpec],
 ) -> Result<Vec<Vec<f32>>> {
     if grid_h == 0 || grid_w == 0 {
         return Err(Error::Config(format!(
@@ -285,16 +416,19 @@ pub fn krea2_position_ids(
     let img_tokens = grid_h
         .checked_mul(grid_w)
         .ok_or_else(|| Error::Config("krea2_position_ids grid_h * grid_w overflow".into()))?;
+    let mut seen_after = false;
     let mut ref_tokens = 0usize;
-    for &(rh, rw) in ref_grid_shapes {
-        if rh == 0 || rw == 0 {
-            return Err(Error::Config(format!(
-                "krea2_position_ids reference grid ({rh}, {rw}) must be positive"
-            )));
+    for (idx, spec) in ref_specs.iter().enumerate() {
+        if spec.before_target {
+            if seen_after {
+                return Err(Error::Config(format!(
+                    "Krea2RefSpec[{idx}] has before_target=true after an after-target reference; all before_target refs must precede after_target refs"
+                )));
+            }
+        } else {
+            seen_after = true;
         }
-        let n = rh
-            .checked_mul(rw)
-            .ok_or_else(|| Error::Config("krea2_position_ids reference grid overflow".into()))?;
+        let n = spec.tokens()?;
         ref_tokens = ref_tokens
             .checked_add(n)
             .ok_or_else(|| Error::Config("krea2_position_ids total token overflow".into()))?;
@@ -308,20 +442,74 @@ pub fn krea2_position_ids(
     for _ in 0..text_seq_len {
         positions.push(vec![0.0, 0.0, 0.0]);
     }
+    for spec in ref_specs.iter().filter(|s| s.before_target) {
+        for y in 0..spec.grid_h {
+            for x in 0..spec.grid_w {
+                positions.push(vec![
+                    spec.frame,
+                    y as f32 + spec.origin_row,
+                    x as f32 + spec.origin_col,
+                ]);
+            }
+        }
+    }
     for y in 0..grid_h {
         for x in 0..grid_w {
             positions.push(vec![0.0, y as f32, x as f32]);
         }
     }
-    for (ref_idx, &(rh, rw)) in ref_grid_shapes.iter().enumerate() {
-        let t_coord = (ref_idx + 1) as f32;
-        for y in 0..rh {
-            for x in 0..rw {
-                positions.push(vec![t_coord, y as f32, x as f32]);
+    for spec in ref_specs.iter().filter(|s| !s.before_target) {
+        for y in 0..spec.grid_h {
+            for x in 0..spec.grid_w {
+                positions.push(vec![
+                    spec.frame,
+                    y as f32 + spec.origin_row,
+                    x as f32 + spec.origin_col,
+                ]);
             }
         }
     }
     Ok(positions)
+}
+
+/// Build Krea 2 3D `(t, h, w)` position IDs for `[text, target_image, ref_images...]`.
+///
+/// - Text tokens: `(0, 0, 0)`.
+/// - Target image tokens (`grid_h * grid_w`): `(0, y, x)`.
+/// - Reference image `r` (`ref_grid_shapes[r] = (rh, rw)`): `(r + 1, y, x)`.
+pub fn krea2_position_ids(
+    text_seq_len: usize,
+    grid_h: usize,
+    grid_w: usize,
+    ref_grid_shapes: &[(usize, usize)],
+) -> Result<Vec<Vec<f32>>> {
+    let specs: Vec<Krea2RefSpec> = ref_grid_shapes
+        .iter()
+        .enumerate()
+        .map(|(i, &(rh, rw))| Krea2RefSpec::after(rh, rw, (i + 1) as f32))
+        .collect();
+    krea2_position_ids_with_specs(text_seq_len, grid_h, grid_w, &specs)
+}
+
+/// Build Krea 2's 3D interleaved [`RopeTable`] (`axes_dims_rope = [32, 48, 48]`, `theta = 1000.0`)
+/// using explicit [`Krea2RefSpec`] placement and fractional RoPE origins.
+pub fn build_krea2_rope_with_specs(
+    ctx: &StepCtx,
+    config: &Krea2Config,
+    text_seq_len: usize,
+    grid_h: usize,
+    grid_w: usize,
+    ref_specs: &[Krea2RefSpec],
+) -> Result<RopeTable> {
+    config.validate()?;
+    let positions = krea2_position_ids_with_specs(text_seq_len, grid_h, grid_w, ref_specs)?;
+    RopeTable::from_nd_axes(
+        ctx,
+        &positions,
+        &config.axes_dims_rope,
+        config.rope_theta,
+        RopeLayout::Interleaved,
+    )
 }
 
 /// Build Krea 2's 3D interleaved [`RopeTable`] (`axes_dims_rope = [32, 48, 48]`, `theta = 1000.0`).
@@ -408,6 +596,21 @@ impl Krea2Attention {
         step_idx: usize,
         total_steps: usize,
     ) -> Result<Tensor> {
+        self.forward_with_segments(ctx, x, rope, row_bias, &[], layer_idx, step_idx, total_steps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_segments(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        rope: Option<&RopeTable>,
+        row_bias: Option<&Tensor>,
+        bias_segments: &[Krea2RowBiasSegment],
+        layer_idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> Result<Tensor> {
         let (b, seq, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
         if d != self.dim {
             return Err(Error::Config(format!(
@@ -439,16 +642,41 @@ impl Krea2Attention {
                 r.apply_qk_in_place(s, &mut q, &mut k, None, None)?;
             }
 
-            let mut spec = AttnSpec::new()
-                .with_layer(layer_idx)
-                .with_step(step_idx)
-                .with_total_steps(total_steps);
-            if let Some(bias) = row_bias {
-                spec = spec.with_row_bias(bias);
-            }
+            let attn_4d = if row_bias.is_none() && !bias_segments.is_empty() {
+                let mut seg_outs: Vec<Tensor> = Vec::with_capacity(bias_segments.len());
+                for seg in bias_segments {
+                    let seg_len = seg.q_end.saturating_sub(seg.q_start);
+                    if seg_len == 0 {
+                        continue;
+                    }
+                    let q_seg = nn::contiguous(s, &q.narrow(1, seg.q_start, seg_len)?)?;
+                    let mut spec = AttnSpec::new()
+                        .with_layer(layer_idx)
+                        .with_step(step_idx)
+                        .with_total_steps(total_steps);
+                    if let Some(ref b1d) = seg.bias_1d {
+                        spec = spec.with_row_bias(b1d);
+                    }
+                    seg_outs.push(self.attn.forward(s, &q_seg, &k, &v_4d, spec)?);
+                }
+                if seg_outs.len() == 1 {
+                    seg_outs.pop().expect("len == 1")
+                } else {
+                    let refs: Vec<&Tensor> = seg_outs.iter().collect();
+                    nn::cat(s, &refs, 1)?
+                }
+            } else {
+                let mut spec = AttnSpec::new()
+                    .with_layer(layer_idx)
+                    .with_step(step_idx)
+                    .with_total_steps(total_steps);
+                if let Some(bias) = row_bias {
+                    spec = spec.with_row_bias(bias);
+                }
 
-            // Native cuDNN 9 GQA on CUDA (zero KV expansion) with transparent fallback in Attention.
-            let attn_4d = self.attn.forward(s, &q, &k, &v_4d, spec)?;
+                // Native cuDNN 9 GQA on CUDA (zero KV expansion) with transparent fallback in Attention.
+                self.attn.forward(s, &q, &k, &v_4d, spec)?
+            };
 
             let attn_flat = attn_4d.view([b, seq, self.dim])?;
             let gated = nn::sigmoid_mul(s, &attn_flat, &gate)?;
@@ -882,6 +1110,45 @@ impl Krea2TransformerBlock {
         }
     }
 
+    fn apply_split_adaln(
+        ctx: &StepCtx,
+        norm: &RMSNorm,
+        hidden: &Tensor,
+        split_idx: usize,
+        shift_main: &Tensor,
+        scale_main: &Tensor,
+        shift_zero: &Tensor,
+        scale_zero: &Tensor,
+    ) -> Result<Tensor> {
+        let seq = hidden.dim(1)?;
+        let main_in = nn::contiguous(ctx, &hidden.narrow(1, 0, split_idx)?)?;
+        let zero_in = nn::contiguous(ctx, &hidden.narrow(1, split_idx, seq - split_idx)?)?;
+        let main_out = norm.forward_adaln(ctx, &main_in, shift_main, scale_main)?;
+        let zero_out = norm.forward_adaln(ctx, &zero_in, shift_zero, scale_zero)?;
+        nn::cat(ctx, &[&main_out, &zero_out], 1)
+    }
+
+    fn apply_split_gate_residual_in_place(
+        ctx: &StepCtx,
+        hidden: &mut Tensor,
+        residual: &Tensor,
+        split_idx: usize,
+        gate_main: &Tensor,
+        gate_zero: &Tensor,
+    ) -> Result<()> {
+        let seq = hidden.dim(1)?;
+        let mut main_h = nn::contiguous(ctx, &hidden.narrow(1, 0, split_idx)?)?;
+        let main_r = nn::contiguous(ctx, &residual.narrow(1, 0, split_idx)?)?;
+        nn::gate_residual_in_place(ctx, &mut main_h, &main_r, Some(gate_main))?;
+
+        let mut zero_h = nn::contiguous(ctx, &hidden.narrow(1, split_idx, seq - split_idx)?)?;
+        let zero_r = nn::contiguous(ctx, &residual.narrow(1, split_idx, seq - split_idx)?)?;
+        nn::gate_residual_in_place(ctx, &mut zero_h, &zero_r, Some(gate_zero))?;
+
+        let merged = nn::cat(ctx, &[&main_h, &zero_h], 1)?;
+        nn::copy_into(ctx, &merged, hidden)
+    }
+
     /// Execute one Krea 2 DiT block in-place on `hidden` (`[B, S_total, D]`), wrapped in a lexical
     /// scratch scope so `StepGraph` cursor alignment (`cursor_end == cursor_start`) always holds.
     #[allow(clippy::too_many_arguments)]
@@ -896,24 +1163,229 @@ impl Krea2TransformerBlock {
         step_idx: usize,
         total_steps: usize,
     ) -> Result<()> {
+        self.forward_in_place_ex(
+            ctx,
+            hidden,
+            temb_mod,
+            None,
+            rope,
+            row_bias,
+            &[],
+            layer_idx,
+            step_idx,
+            total_steps,
+        )
+    }
+
+    /// Extended Krea 2 DiT block execution supporting segmented 1D [`Krea2RowBiasSegment`] attention
+    /// bias (`ref_boost` / isolated `after` tokens) and optional split `t = 0.0` adaLN modulation
+    /// for ai-toolkit `after` tokens starting at `split_idx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_in_place_ex(
+        &self,
+        ctx: &StepCtx,
+        hidden: &mut Tensor,
+        temb_mod: &Tensor,
+        split_zero_mod: Option<(usize, &Tensor)>,
+        rope: &RopeTable,
+        row_bias: Option<&Tensor>,
+        bias_segments: &[Krea2RowBiasSegment],
+        layer_idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> Result<()> {
         let batch = hidden.dim(0)?;
+        let seq = hidden.dim(1)?;
         ctx.scope(|s| {
             let [prescale, preshift, pregate, postscale, postshift, postgate] =
                 self.unpack_modulation(s, temb_mod, batch)?;
 
-            // Attention sub-block: `h += pregate * attn((1 + prescale) * norm1(h) + preshift)`
-            let h1 = self.norm1.forward_adaln(s, hidden, &preshift, &prescale)?;
-            let attn_out =
-                self.attn
-                    .forward(s, &h1, Some(rope), row_bias, layer_idx, step_idx, total_steps)?;
-            nn::gate_residual_in_place(s, hidden, &attn_out, Some(&pregate))?;
+            if let Some((split_idx, temb_mod_zero)) = split_zero_mod
+                && split_idx > 0
+                && split_idx < seq
+            {
+                let [
+                    z_prescale,
+                    z_preshift,
+                    z_pregate,
+                    z_postscale,
+                    z_postshift,
+                    z_postgate,
+                ] = self.unpack_modulation(s, temb_mod_zero, batch)?;
 
-            // SwiGLU FFN sub-block: `h += postgate * ff((1 + postscale) * norm2(h) + postshift)`
-            let h2 = self.norm2.forward_adaln(s, hidden, &postshift, &postscale)?;
-            let ff_out = self.ff.forward(s, &h2)?;
-            nn::gate_residual_in_place(s, hidden, &ff_out, Some(&postgate))
+                let h1 = Self::apply_split_adaln(
+                    s,
+                    &self.norm1,
+                    hidden,
+                    split_idx,
+                    &preshift,
+                    &prescale,
+                    &z_preshift,
+                    &z_prescale,
+                )?;
+                let attn_out = self.attn.forward_with_segments(
+                    s,
+                    &h1,
+                    Some(rope),
+                    row_bias,
+                    bias_segments,
+                    layer_idx,
+                    step_idx,
+                    total_steps,
+                )?;
+                Self::apply_split_gate_residual_in_place(
+                    s,
+                    hidden,
+                    &attn_out,
+                    split_idx,
+                    &pregate,
+                    &z_pregate,
+                )?;
+
+                let h2 = Self::apply_split_adaln(
+                    s,
+                    &self.norm2,
+                    hidden,
+                    split_idx,
+                    &postshift,
+                    &postscale,
+                    &z_postshift,
+                    &z_postscale,
+                )?;
+                let ff_out = self.ff.forward(s, &h2)?;
+                Self::apply_split_gate_residual_in_place(
+                    s,
+                    hidden,
+                    &ff_out,
+                    split_idx,
+                    &postgate,
+                    &z_postgate,
+                )
+            } else {
+                // Attention sub-block: `h += pregate * attn((1 + prescale) * norm1(h) + preshift)`
+                let h1 = self.norm1.forward_adaln(s, hidden, &preshift, &prescale)?;
+                let attn_out = self.attn.forward_with_segments(
+                    s,
+                    &h1,
+                    Some(rope),
+                    row_bias,
+                    bias_segments,
+                    layer_idx,
+                    step_idx,
+                    total_steps,
+                )?;
+                nn::gate_residual_in_place(s, hidden, &attn_out, Some(&pregate))?;
+
+                // SwiGLU FFN sub-block: `h += postgate * ff((1 + postscale) * norm2(h) + postshift)`
+                let h2 = self.norm2.forward_adaln(s, hidden, &postshift, &postscale)?;
+                let ff_out = self.ff.forward(s, &h2)?;
+                nn::gate_residual_in_place(s, hidden, &ff_out, Some(&postgate))
+            }
         })
     }
+}
+
+/// Upload a 1D F32 slice into the deterministic scratch arena (`StorageRef::Scratch`) so CUDA
+/// `StepGraph` replay always binds the exact same scratch-arena VA across steps (never a transient
+/// `StorageRef::Persistent` `DeviceBuf` that would be freed at step end).
+fn upload_f32_to_scratch(ctx: &StepCtx, vals: &[f32]) -> Result<Tensor> {
+    let mut buf = ctx.alloc([vals.len()], DType::F32)?;
+    let host = Tensor::from_host_f32(vals, [vals.len()])?;
+    nn::copy_into(ctx, &host, &mut buf)?;
+    Ok(buf)
+}
+
+/// Build memory-efficient segmented 1D `[total_seq]` attention logit biases matching
+/// `krea_2/model.py::RowBias`:
+/// - Target query rows receive `+ln(boost)` over each boosted reference's keys (`ref_boost = 2.0`
+///   for Identity Edit person references).
+/// - Isolated `after` query rows receive `-inf` over `[0 .. target_end]` so they attend only among
+///   themselves (ai-toolkit `kv_cache`).
+/// - Adjacent unbiased query ranges are merged into a single `None` segment; returns empty when no
+///   boost or isolation is active.
+/// - Every `bias_1d` tensor is allocated in `StorageRef::Scratch` (never `StorageRef::Persistent`)
+///   for CUDA `StepGraph` VA stability across steps.
+pub(crate) fn build_branch_bias_segments(
+    ctx: &StepCtx,
+    text_seq_len: usize,
+    img_seq_len: usize,
+    specs: &[Krea2RefSpec],
+    isolate_after_refs: bool,
+) -> Result<Vec<Krea2RowBiasSegment>> {
+    let mut at = text_seq_len;
+    let mut boosts: Vec<(usize, usize, f32)> = Vec::with_capacity(specs.len());
+    for spec in specs.iter().filter(|s| s.before_target) {
+        let n = spec.tokens()?;
+        boosts.push((at, at + n, spec.boost));
+        at += n;
+    }
+    let target_start = at;
+    let target_end = target_start + img_seq_len;
+    at = target_end;
+    let mut has_after = false;
+    for spec in specs.iter().filter(|s| !s.before_target) {
+        has_after = true;
+        let n = spec.tokens()?;
+        boosts.push((at, at + n, spec.boost));
+        at += n;
+    }
+    let total_seq = at;
+
+    let isolated = isolate_after_refs && has_after;
+    let has_boost = boosts.iter().any(|&(_, _, b)| (b - 1.0).abs() > 1e-6);
+    if !isolated && !has_boost {
+        return Ok(Vec::new());
+    }
+
+    let boosted = if has_boost {
+        let mut vals = vec![0.0f32; total_seq];
+        for (start, end, boost) in &boosts {
+            if (boost - 1.0).abs() > 1e-6 {
+                let log_b = boost.max(1e-4).ln();
+                for v in &mut vals[*start..*end] {
+                    *v = log_b;
+                }
+            }
+        }
+        Some(upload_f32_to_scratch(ctx, &vals)?)
+    } else {
+        None
+    };
+
+    let blind = if isolated {
+        let mut vals = vec![0.0f32; total_seq];
+        for v in &mut vals[..target_end] {
+            *v = f32::NEG_INFINITY;
+        }
+        Some(upload_f32_to_scratch(ctx, &vals)?)
+    } else {
+        None
+    };
+
+    let raw = [
+        (0usize, target_start, None),
+        (target_start, target_end, boosted),
+        (target_end, total_seq, blind),
+    ];
+    let mut merged: Vec<Krea2RowBiasSegment> = Vec::with_capacity(3);
+    for (q_start, q_end, bias_1d) in raw {
+        if q_end <= q_start {
+            continue;
+        }
+        if bias_1d.is_none()
+            && let Some(prev) = merged.last_mut()
+            && prev.bias_1d.is_none()
+        {
+            prev.q_end = q_end;
+            continue;
+        }
+        merged.push(Krea2RowBiasSegment {
+            q_start,
+            q_end,
+            bias_1d,
+        });
+    }
+    Ok(merged)
 }
 
 /// Deterministic fingerprint of active runtime `LoraSet` adapters for `StepGraph` invalidation.
@@ -1062,7 +1534,8 @@ impl Krea2Transformer2DModel {
             .as_ref()
             .map_or(0, |ov| ov.adapter.mode_id());
         let arena_id = ctx.scratch().arena_id();
-        let mut dims = Vec::with_capacity(28);
+        let resolved_specs = cond.resolved_ref_specs();
+        let mut dims = Vec::with_capacity(32 + resolved_specs.len() * 7);
         dims.extend_from_slice(&[
             (arena_id & 0xffff_ffff) as usize,
             (arena_id >> 32) as usize,
@@ -1075,11 +1548,26 @@ impl Krea2Transformer2DModel {
             eff_in_channels,
             cond.mode.mode_id(),
             usize::from(cond.channel_control.is_some()),
+            usize::from(cond.isolate_after_refs),
+            usize::from(cond.after_refs_zero_timestep),
             ov_channels,
             ov_adapter,
             ctx.loras().len(),
             lora_set_fingerprint(ctx),
+            resolved_specs.len(),
         ]);
+        for spec in &resolved_specs {
+            let (gh, gw, fb, orb, ocb, before, bb) = spec.cache_key();
+            dims.extend_from_slice(&[
+                gh,
+                gw,
+                fb as usize,
+                orb as usize,
+                ocb as usize,
+                usize::from(before),
+                bb as usize,
+            ]);
+        }
         match cond.row_bias {
             Some(rb) => {
                 dims.push(1);
@@ -1335,8 +1823,11 @@ impl Krea2Transformer2DModel {
             }
         };
 
-        // Validate optional sequence-concatenated reference latents and matching `ref_grid_shapes`.
-        let ref_seq_len = if let Some(ref_lat) = cond.ref_latents {
+        // Validate optional sequence-concatenated reference latents and matching `ref_specs` /
+        // `ref_grid_shapes`. All `before_target` references MUST precede `after_target` references
+        // so `ref_latents` splits cleanly into `[0..before_seq_len]` and `[before_seq_len..rlen]`.
+        let specs = cond.resolved_ref_specs();
+        let (ref_seq_len, before_seq_len, after_seq_len) = if let Some(ref_lat) = cond.ref_latents {
             ref_lat.validate_live()?;
             if ref_lat.ndim() != 3
                 || ref_lat.dim(0)? != b
@@ -1357,38 +1848,60 @@ impl Krea2Transformer2DModel {
                     "Krea2 ref_latents sequence length must be > 0 when ref_latents is Some".into(),
                 ));
             }
-            if cond.ref_grid_shapes.is_empty() {
+            if specs.is_empty() {
                 return Err(Error::Config(
-                    "Krea2 ref_latents requires non-empty cond.ref_grid_shapes summing to ref_seq_len".into(),
+                    "Krea2 ref_latents requires non-empty cond.ref_specs or cond.ref_grid_shapes summing to ref_seq_len".into(),
                 ));
             }
-            let mut grid_total = 0usize;
-            for &(rh, rw) in &cond.ref_grid_shapes {
-                if rh == 0 || rw == 0 {
+            let mut seen_after = false;
+            let mut before_total = 0usize;
+            let mut after_total = 0usize;
+            for (idx, spec) in specs.iter().enumerate() {
+                if !spec.frame.is_finite()
+                    || !spec.origin_row.is_finite()
+                    || !spec.origin_col.is_finite()
+                    || !spec.boost.is_finite()
+                    || spec.boost <= 0.0
+                {
                     return Err(Error::Config(format!(
-                        "Krea2 ref_grid_shapes entry ({rh}, {rw}) must be positive"
+                        "Krea2 ref_specs[{idx}] has non-finite coordinate or non-positive boost: {spec:?}"
                     )));
                 }
-                let n = rh.checked_mul(rw).ok_or_else(|| {
-                    Error::Config("Krea2 ref_grid_shapes product overflow".into())
-                })?;
-                grid_total = grid_total.checked_add(n).ok_or_else(|| {
-                    Error::Config("Krea2 ref_grid_shapes sum overflow".into())
-                })?;
+                let n = spec.tokens()?;
+                if spec.before_target {
+                    if seen_after {
+                        return Err(Error::Config(
+                            "Krea2 ref_specs must place all before_target specs before after_target specs"
+                                .into(),
+                        ));
+                    }
+                    before_total = before_total.checked_add(n).ok_or_else(|| {
+                        Error::Config("Krea2 before ref_specs sum overflow".into())
+                    })?;
+                } else {
+                    seen_after = true;
+                    after_total = after_total.checked_add(n).ok_or_else(|| {
+                        Error::Config("Krea2 after ref_specs sum overflow".into())
+                    })?;
+                }
             }
+            let grid_total = before_total
+                .checked_add(after_total)
+                .ok_or_else(|| Error::Config("Krea2 ref_specs sum overflow".into()))?;
             if grid_total != rlen {
                 return Err(Error::Config(format!(
-                    "Krea2 ref_grid_shapes total tokens ({grid_total}) != ref_latents seq_len ({rlen})"
+                    "Krea2 ref_specs total tokens ({grid_total}) != ref_latents seq_len ({rlen})"
                 )));
             }
-            rlen
+            (rlen, before_total, after_total)
         } else {
-            if !cond.ref_grid_shapes.is_empty() {
+            if !specs.is_empty() {
                 return Err(Error::Config(
-                    "Krea2 cond.ref_grid_shapes must be empty when cond.ref_latents is None".into(),
+                    "Krea2 cond.ref_specs/ref_grid_shapes must be empty when cond.ref_latents is None"
+                        .into(),
                 ));
             }
-            0
+            (0, 0, 0)
         };
 
         let total_pos_seq = text_seq_len + img_seq_len + ref_seq_len;
@@ -1423,11 +1936,20 @@ impl Krea2Transformer2DModel {
 
         ctx.scope_mut(|s| {
             // 1. Timestep embedding & shared 6-param modulation vector (shared across CFG branches).
-            let (temb, temb_mod) = self.pinned.with_pinned(s, |p| {
+            let need_zero_mod = after_seq_len > 0 && cond.after_refs_zero_timestep;
+            let (temb, temb_mod, temb_mod_zero) = self.pinned.with_pinned(s, |p| {
                 let temb = p.time_embed.forward(s, timesteps, dtype)?;
                 let temb_act = nn::gelu_tanh(s, &temb)?;
                 let temb_mod = p.time_mod_proj.forward(s, &temb_act)?;
-                Ok((temb, temb_mod))
+                let temb_mod_zero = if need_zero_mod {
+                    let zero_ts = vec![0.0f32; b];
+                    let t0 = p.time_embed.forward(s, &zero_ts, dtype)?;
+                    let t0_act = nn::gelu_tanh(s, &t0)?;
+                    Some(p.time_mod_proj.forward(s, &t0_act)?)
+                } else {
+                    None
+                };
+                Ok((temb, temb_mod, temb_mod_zero))
             })?;
 
             // 2. Project image latents once (shared across CFG branches).
@@ -1447,27 +1969,87 @@ impl Krea2Transformer2DModel {
                 self.pinned.with_pinned(s, |p| p.img_in.forward(s, latents))?
             };
 
-            let ref_proj = if let Some(ref_lat) = cond.ref_latents {
-                Some(
-                    self.pinned
-                        .with_pinned(s, |p| p.img_in.forward(s, ref_lat))?,
-                )
+            let (before_proj, after_proj) = if let Some(ref_lat) = cond.ref_latents {
+                let ref_proj = self
+                    .pinned
+                    .with_pinned(s, |p| p.img_in.forward(s, ref_lat))?;
+                match (before_seq_len > 0, after_seq_len > 0) {
+                    (true, false) => (Some(ref_proj), None),
+                    (false, true) => (None, Some(ref_proj)),
+                    (true, true) => (
+                        Some(nn::contiguous(s, &ref_proj.narrow(1, 0, before_seq_len)?)?),
+                        Some(nn::contiguous(
+                            s,
+                            &ref_proj.narrow(1, before_seq_len, after_seq_len)?,
+                        )?),
+                    ),
+                    (false, false) => (None, None),
+                }
             } else {
-                None
+                (None, None)
             };
 
-            // 3. Build single-stream `[text, image, ref?]` sequence(s).
-            let mut hidden_pos = match &ref_proj {
-                Some(rp) => nn::cat(s, &[fused_pos, &img_proj, rp], 1)?,
-                None => nn::cat(s, &[fused_pos, &img_proj], 1)?,
-            };
+            // 3. Build single-stream `[text, before_refs?, target, after_refs?]` sequence(s).
+            let mut pos_parts: Vec<&Tensor> = Vec::with_capacity(4);
+            pos_parts.push(fused_pos);
+            if let Some(ref bp) = before_proj {
+                pos_parts.push(bp);
+            }
+            pos_parts.push(&img_proj);
+            if let Some(ref ap) = after_proj {
+                pos_parts.push(ap);
+            }
+            let mut hidden_pos = nn::cat(s, &pos_parts, 1)?;
+
             let mut hidden_neg = match fused_neg {
-                Some(f_neg) => Some(match &ref_proj {
-                    Some(rp) => nn::cat(s, &[f_neg, &img_proj, rp], 1)?,
-                    None => nn::cat(s, &[f_neg, &img_proj], 1)?,
-                }),
+                Some(f_neg) => {
+                    let mut neg_parts: Vec<&Tensor> = Vec::with_capacity(4);
+                    neg_parts.push(f_neg);
+                    if let Some(ref bp) = before_proj {
+                        neg_parts.push(bp);
+                    }
+                    neg_parts.push(&img_proj);
+                    if let Some(ref ap) = after_proj {
+                        neg_parts.push(ap);
+                    }
+                    Some(nn::cat(s, &neg_parts, 1)?)
+                }
                 None => None,
             };
+
+            // Build segmented 1D row biases (`ref_boost` / isolated `after` tokens) when no
+            // caller-supplied explicit `row_bias` overrides them.
+            let pos_bias_segments = if cond.row_bias.is_none() {
+                build_branch_bias_segments(
+                    s,
+                    text_seq_len,
+                    img_seq_len,
+                    &specs,
+                    cond.isolate_after_refs,
+                )?
+            } else {
+                Vec::new()
+            };
+            let neg_bias_segments = if fused_neg.is_some() && effective_neg_row_bias.is_none() {
+                build_branch_bias_segments(
+                    s,
+                    neg_text_seq_len,
+                    img_seq_len,
+                    &specs,
+                    cond.isolate_after_refs,
+                )?
+            } else {
+                Vec::new()
+            };
+
+            let pos_target_start = text_seq_len + before_seq_len;
+            let neg_target_start = neg_text_seq_len + before_seq_len;
+            let pos_split_zero = temb_mod_zero
+                .as_ref()
+                .map(|z| (pos_target_start + img_seq_len, z));
+            let neg_split_zero = temb_mod_zero
+                .as_ref()
+                .map(|z| (neg_target_start + img_seq_len, z));
 
             // 4. Stream through all 28 GQA gated DiT blocks ONCE per step (both CFG branches in turn).
             let step_idx = cond.step_idx;
@@ -1475,23 +2057,27 @@ impl Krea2Transformer2DModel {
             let pos_row_bias = cond.row_bias;
             self.blocks
                 .for_each_with_geometry(s, geom_hash, graph, |c, idx, blk| {
-                    blk.forward_in_place(
+                    blk.forward_in_place_ex(
                         c,
                         &mut hidden_pos,
                         &temb_mod,
+                        pos_split_zero,
                         rope_pos,
                         pos_row_bias,
+                        &pos_bias_segments,
                         idx,
                         step_idx,
                         total_steps,
                     )?;
                     if let (Some(hn), Some(r_neg)) = (hidden_neg.as_mut(), effective_neg_rope) {
-                        blk.forward_in_place(
+                        blk.forward_in_place_ex(
                             c,
                             hn,
                             &temb_mod,
+                            neg_split_zero,
                             r_neg,
                             effective_neg_row_bias,
+                            &neg_bias_segments,
                             idx,
                             step_idx,
                             total_steps,
@@ -1500,9 +2086,10 @@ impl Krea2Transformer2DModel {
                     Ok(())
                 })?;
 
-            // 5. Slice image tokens and run `final_layer` for positive (and optional negative) branch.
+            // 5. Slice target image tokens (`[text, before_refs, TARGET, after_refs]`) and run
+            //    `final_layer` for positive (and optional negative) branch.
             let img_hidden_pos =
-                nn::contiguous(s, &hidden_pos.narrow(1, text_seq_len, img_seq_len)?)?;
+                nn::contiguous(s, &hidden_pos.narrow(1, pos_target_start, img_seq_len)?)?;
             let vel_pos = self
                 .pinned
                 .with_pinned(s, |p| p.final_layer.forward(s, &img_hidden_pos, &temb))?;
@@ -1510,7 +2097,7 @@ impl Krea2Transformer2DModel {
 
             if let (Some(hn), Some(u_out)) = (hidden_neg.as_ref(), v_uncond_out) {
                 let img_hidden_neg =
-                    nn::contiguous(s, &hn.narrow(1, neg_text_seq_len, img_seq_len)?)?;
+                    nn::contiguous(s, &hn.narrow(1, neg_target_start, img_seq_len)?)?;
                 let vel_neg = self
                     .pinned
                     .with_pinned(s, |p| p.final_layer.forward(s, &img_hidden_neg, &temb))?;
@@ -1548,15 +2135,16 @@ impl Krea2Transformer2DModel {
         let out_c = self.config.out_channels;
         let dtype = latents.dtype();
         let mut out = ctx.alloc([b, img_seq_len, out_c], dtype)?;
+        let specs = cond.resolved_ref_specs();
         ctx.scope_mut(|s| {
             let fused = self.fuse_text(s, encoder_hidden_states, cond.text_row_bias)?;
-            let rope = build_krea2_rope(
+            let rope = build_krea2_rope_with_specs(
                 s,
                 &self.config,
                 text_seq_len,
                 grid_h,
                 grid_w,
-                &cond.ref_grid_shapes,
+                &specs,
             )?;
             let vel =
                 self.forward_with_fused_text(s, latents, &fused, timesteps, &rope, cond, graph)?;

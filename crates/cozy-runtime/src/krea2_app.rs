@@ -20,7 +20,8 @@ use std::time::Instant;
 use krea_2::{
     KREA2_RAW_DEFAULT_GUIDANCE, KREA2_RAW_DEFAULT_STEPS, KREA2_TURBO_DEFAULT_GUIDANCE,
     KREA2_TURBO_DEFAULT_STEPS, Krea2BuiltinAdapter, Krea2ControlMode, Krea2ForwardConditioning,
-    Krea2GenerateParams, Krea2ImgInOverride, Krea2Pipeline, build_krea2_rope, pack_krea2_latents,
+    Krea2GenerateParams, Krea2ImgInOverride, Krea2Pipeline, Krea2RefSpec,
+    build_krea2_rope_with_specs, pack_krea2_latents,
 };
 use serde_json::Value;
 use strassen::adapter::{
@@ -63,6 +64,12 @@ use strassen::engine::EngineConfig;
 /// Maximum reference image pixel area (1 MP = `1024 * 1024`) before Krea 2 VAE encoding so
 /// 4K/multi-reference inputs never blow up `AutoencoderKLQwenImage` activation VRAM.
 pub const KREA2_MAX_REF_PIXELS: u64 = 1024 * 1024;
+/// Maximum number of Identity Edit references supported by `conradlocke/identity-edit@0.1.0`
+/// (`krea_2/adapters.py::EDIT_PICTURES`).
+pub const KREA2_EDIT_MAX_PICTURES: usize = 2;
+/// Attention logit boost factor (`+ln(2.0)`) applied to target query rows attending to Identity
+/// Edit's primary person reference (`krea_2/adapters.py::BOOST`).
+pub const KREA2_EDIT_REF_BOOST: f32 = 2.0;
 /// Maximum longest side for Krea 2 Identity Edit reference images fed to Qwen3-VL-4B.
 const KREA2_VLM_EDIT_MAX_SIDE: u32 = 768;
 /// Maximum longest side for Krea 2 ai-toolkit control maps fed to Qwen3-VL-4B.
@@ -1025,9 +1032,112 @@ struct EncodedKrea2Conditioning {
     channel_control: Option<Tensor>,
     ref_latents: Option<Tensor>,
     ref_grid_shapes: Vec<(usize, usize)>,
+    ref_specs: Vec<Krea2RefSpec>,
+    isolate_after_refs: bool,
+    after_refs_zero_timestep: bool,
     init_latents: Option<Tensor>,
     vlm_images: Vec<LlmRgbImage>,
     vlm_labels: bool,
+}
+
+/// Fit an Identity Edit reference image into the output `(out_w, out_h)` patch grid matching
+/// `packages/krea-2/krea_2/adapters.py::fitted` (`_fit_encode_image` / `_fit_prep`):
+/// - Within 8% of the output aspect ratio: minimal center-crop to cover and resize to `(out_w, out_h)`.
+/// - Otherwise: fit inside `(out_w, out_h)` snapped down to positive multiples of `stride` (`16 px`),
+///   center-cropped at the same scale so aspect ratio is preserved without stretching.
+///
+/// Returns `(new_w, new_h, resized_rgb, (origin_row, origin_col))` with centered fractional patch
+/// origins inside the output grid.
+pub fn fit_krea2_edit_image(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    stride: u32,
+) -> Result<(u32, u32, Vec<u8>, (f32, f32))> {
+    let stride = stride.max(1);
+    if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        return Err(Error::Config(format!(
+            "fit_krea2_edit_image requires positive dims, got src={src_w}x{src_h}, out={out_w}x{out_h}"
+        )));
+    }
+    let ih = f64::from(src_h);
+    let iw = f64::from(src_w);
+    let h = f64::from(out_h);
+    let w = f64::from(out_w);
+    let scale = (h / ih).min(w / iw);
+
+    let (new_w, new_h, crop_w, crop_h) = if ih * scale >= h * 0.92 && iw * scale >= w * 0.92 {
+        let cover = (h / ih).max(w / iw);
+        let ch = ((h / cover).round_ties_even() as u32).clamp(1, src_h);
+        let cw = ((w / cover).round_ties_even() as u32).clamp(1, src_w);
+        (out_w, out_h, cw, ch)
+    } else {
+        let snap_down = |v: u32| (v / stride * stride).max(stride);
+        let nh = snap_down((ih * scale).floor() as u32).min(snap_down(out_h));
+        let nw = snap_down((iw * scale).floor() as u32).min(snap_down(out_w));
+        let ch = ((f64::from(nh) / scale).round_ties_even() as u32).clamp(1, src_h);
+        let cw = ((f64::from(nw) / scale).round_ties_even() as u32).clamp(1, src_w);
+        (nw, nh, cw, ch)
+    };
+
+    let cropped = if crop_w == src_w && crop_h == src_h {
+        rgb.to_vec()
+    } else {
+        strassen_media::resize::center_crop_rgb_u8(rgb, src_w, src_h, crop_w, crop_h)
+            .map_err(|e| Error::Config(e.to_string()))?
+    };
+    let resized = if crop_w == new_w && crop_h == new_h {
+        cropped
+    } else {
+        resize_rgb8(&cropped, crop_w, crop_h, new_w, new_h)
+    };
+    let origin_row = ((f64::from(out_h) - f64::from(new_h)) / f64::from(stride) / 2.0).max(0.0) as f32;
+    let origin_col = ((f64::from(out_w) - f64::from(new_w)) / f64::from(stride) / 2.0).max(0.0) as f32;
+    Ok((new_w, new_h, resized, (origin_row, origin_col)))
+}
+
+/// Build Identity Edit V2 `Krea2RefSpec` entries matching `packages/krea-2/krea_2/adapters.py::edit_references`:
+/// - All edit references are placed **before** target (`before_target = true`).
+/// - 1 reference: `frame = 1`, `origin = (origin_row, target_grid_w)` when `free_layout` (control
+///   map active) else `origin`, `boost = 2.0`.
+/// - 2 references: ref 0 (`scene`) at `frame = 1, origin = o0, boost = 1.0`; ref 1 (`person`) at
+///   `frame = 2, origin = (o1.0, target_grid_w)` (`beside` the canvas), `boost = 2.0`.
+pub fn build_krea2_edit_ref_specs(
+    grids_and_origins: &[((usize, usize), (f32, f32))],
+    target_grid_w: usize,
+    free_layout: bool,
+) -> Vec<Krea2RefSpec> {
+    match grids_and_origins {
+        [] => Vec::new(),
+        [((gh, gw), (or, oc))] => {
+            let origin_col = if free_layout {
+                target_grid_w as f32
+            } else {
+                *oc
+            };
+            vec![Krea2RefSpec::before(
+                *gh,
+                *gw,
+                1.0,
+                *or,
+                origin_col,
+                KREA2_EDIT_REF_BOOST,
+            )]
+        }
+        [((gh0, gw0), (or0, oc0)), ((gh1, gw1), (or1, _oc1)), ..] => vec![
+            Krea2RefSpec::before(*gh0, *gw0, 1.0, *or0, *oc0, 1.0),
+            Krea2RefSpec::before(
+                *gh1,
+                *gw1,
+                2.0,
+                *or1,
+                target_grid_w as f32,
+                KREA2_EDIT_REF_BOOST,
+            ),
+        ],
+    }
 }
 
 /// Zero transparent RGBA pixels (`alpha < 128`) to black RGB8 (matching Krea 2's inpaint-edit
@@ -1155,9 +1265,12 @@ fn encode_krea2_conditioning(
     };
 
     // 2. Sequence-concatenated reference latents:
-    //    - Edit / reference_images go first (`before`), capped to 1 MP and encoded in `ctx.scope`.
-    //    - Context-concat control maps (Pose/Lineart/Inpaint without `img_in_override`) go after.
-    let edit_sources: Vec<&ImageInputSource> =
+    //    - Identity Edit / `reference_images` go BEFORE target (`Branch.before`), capped to
+    //      `KREA2_EDIT_MAX_PICTURES = 2`, fitted into the output patch grid via `fit_krea2_edit_image`
+    //      with centered fractional RoPE origins, `beside` column placement, and `boost = 2.0`.
+    //    - ai-toolkit context-concat control maps (Pose/Lineart/Inpaint without `img_in_override`)
+    //      go AFTER target (`Branch.after`) with `t = 0.0` modulation and `-inf` isolation mask.
+    let mut edit_sources: Vec<&ImageInputSource> =
         if extras.control_mode == Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit) {
             extras
                 .control_image
@@ -1167,6 +1280,14 @@ fn encode_krea2_conditioning(
         } else {
             extras.reference_images.iter().collect()
         };
+    if edit_sources.len() > KREA2_EDIT_MAX_PICTURES {
+        tracing::warn!(
+            requested = edit_sources.len(),
+            max = KREA2_EDIT_MAX_PICTURES,
+            "krea-2 Identity Edit supports at most 2 reference pictures; truncating extra references"
+        );
+        edit_sources.truncate(KREA2_EDIT_MAX_PICTURES);
+    }
 
     let context_control_source: Option<(&ImageInputSource, Krea2BuiltinAdapter)> =
         match extras.control_mode {
@@ -1178,9 +1299,14 @@ fn encode_krea2_conditioning(
             _ => None,
         };
 
+    let target_grid_w = (width / stride) as usize;
+    let has_control_map = channel_control.is_some() || context_control_source.is_some();
+
     let mut encoded_refs: Vec<Tensor> =
         Vec::with_capacity(edit_sources.len() + usize::from(context_control_source.is_some()));
     let mut grids: Vec<(usize, usize)> = Vec::with_capacity(encoded_refs.capacity());
+    let mut edit_grids_and_origins: Vec<((usize, usize), (f32, f32))> =
+        Vec::with_capacity(edit_sources.len());
     let mut edit_vlm_images: Vec<LlmRgbImage> = Vec::with_capacity(edit_sources.len());
     let mut control_vlm_images: Vec<LlmRgbImage> = Vec::new();
 
@@ -1189,20 +1315,22 @@ fn encode_krea2_conditioning(
         let (vw, vh, vrgb) = resize_for_vlm_max_side(&rrgb, rw, rh, KREA2_VLM_EDIT_MAX_SIDE);
         edit_vlm_images.push(LlmRgbImage::new(vw, vh, vrgb)?);
 
-        let (tw, th) = cap_krea2_reference_dimensions(rw, rh, stride);
-        let sized = if tw == rw && th == rh {
-            rrgb
-        } else {
-            resize_rgb8(&rrgb, rw, rh, tw, th)
-        };
+        let (tw, th, sized, origin) = fit_krea2_edit_image(&rrgb, rw, rh, width, height, stride)?;
         let lat = ctx.scope(|s| {
             let pixels = upload_rgb8_nchw_bf16(s, &sized, tw as usize, th as usize, None)?;
             let raw_lat = pipeline.encode_image_to_latents(s, &pixels)?;
             persist_krea2_tensor(s, &raw_lat)
         })?;
-        grids.push(((th / stride) as usize, (tw / stride) as usize));
+        let grid = ((th / stride) as usize, (tw / stride) as usize);
+        grids.push(grid);
+        edit_grids_and_origins.push((grid, origin));
         encoded_refs.push(lat);
     }
+
+    let mut ref_specs =
+        build_krea2_edit_ref_specs(&edit_grids_and_origins, target_grid_w, has_control_map);
+    let mut isolate_after_refs = false;
+    let mut after_refs_zero_timestep = false;
 
     if let Some((ctrl_src, adapter)) = context_control_source {
         let (rw, rh, rrgb) = if adapter == Krea2BuiltinAdapter::Inpaint {
@@ -1225,7 +1353,16 @@ fn encode_krea2_conditioning(
             let raw_lat = pipeline.encode_image_to_latents(s, &pixels)?;
             persist_krea2_tensor(s, &raw_lat)
         })?;
-        grids.push(((th / stride) as usize, (tw / stride) as usize));
+        let gh = (th / stride) as usize;
+        let gw = (tw / stride) as usize;
+        grids.push((gh, gw));
+        ref_specs.push(Krea2RefSpec::after(
+            gh,
+            gw,
+            (edit_grids_and_origins.len() + 1) as f32,
+        ));
+        isolate_after_refs = true;
+        after_refs_zero_timestep = true;
         encoded_refs.push(lat);
     }
 
@@ -1276,6 +1413,9 @@ fn encode_krea2_conditioning(
         channel_control,
         ref_latents,
         ref_grid_shapes,
+        ref_specs,
+        isolate_after_refs,
+        after_refs_zero_timestep,
         init_latents,
         vlm_images,
         vlm_labels,
@@ -1453,6 +1593,9 @@ fn execute_krea2_with_ctx<W: Write + Send>(
         channel_control: encoded_cond.channel_control.as_ref(),
         ref_latents: encoded_cond.ref_latents.as_ref(),
         ref_grid_shapes: encoded_cond.ref_grid_shapes,
+        ref_specs: encoded_cond.ref_specs,
+        isolate_after_refs: encoded_cond.isolate_after_refs,
+        after_refs_zero_timestep: encoded_cond.after_refs_zero_timestep,
         ..Krea2ForwardConditioning::default()
     };
 
@@ -1496,14 +1639,15 @@ fn execute_krea2_with_ctx<W: Write + Send>(
                     .fuse_text(denoise_ctx, &pos_t, cond.text_row_bias)?;
                 persist_krea2_tensor(denoise_ctx, &tmp)?
             };
+            let resolved_specs = cond.resolved_ref_specs();
             let rope_pos = {
-                let tmp = build_krea2_rope(
+                let tmp = build_krea2_rope_with_specs(
                     denoise_ctx,
                     &pipeline.transformer.config,
                     pos_t.dim(1)?,
                     grid_h,
                     grid_w,
-                    &cond.ref_grid_shapes,
+                    &resolved_specs,
                 )?;
                 persist_rope(denoise_ctx, &tmp)?
             };
@@ -1512,13 +1656,13 @@ fn execute_krea2_with_ctx<W: Write + Send>(
                     .transformer
                     .fuse_text(denoise_ctx, neg_in, cond.neg_text_row_bias)?;
                 let f_neg = persist_krea2_tensor(denoise_ctx, &f_tmp)?;
-                let r_tmp = build_krea2_rope(
+                let r_tmp = build_krea2_rope_with_specs(
                     denoise_ctx,
                     &pipeline.transformer.config,
                     neg_in.dim(1)?,
                     grid_h,
                     grid_w,
-                    &cond.ref_grid_shapes,
+                    &resolved_specs,
                 )?;
                 let r_neg = persist_rope(denoise_ctx, &r_tmp)?;
                 (Some(f_neg), Some(r_neg))
@@ -1545,6 +1689,9 @@ fn execute_krea2_with_ctx<W: Write + Send>(
                     channel_control: cond.channel_control,
                     ref_latents: cond.ref_latents,
                     ref_grid_shapes: cond.ref_grid_shapes.clone(),
+                    ref_specs: resolved_specs.clone(),
+                    isolate_after_refs: cond.isolate_after_refs,
+                    after_refs_zero_timestep: cond.after_refs_zero_timestep,
                     row_bias: cond.row_bias,
                     neg_row_bias: cond.neg_row_bias,
                     text_row_bias: cond.text_row_bias,
@@ -2508,5 +2655,69 @@ mod tests {
         let prefixed_ov = prefixed_ov.expect("prefixed transformer.img_in.modules_to_save loaded");
         assert_eq!(prefixed_ov.adapter, Krea2BuiltinAdapter::Depth);
         assert_eq!(prefixed_ov.control_in_channels, 8);
+    }
+
+    #[test]
+    fn fit_krea2_edit_image_matches_python_fitted_protocol() {
+        // 1. Within 8% of output aspect ratio (1040x1000 into 1024x1024) -> cover-crop to (1024, 1024), origin (0, 0).
+        let sq_rgb = vec![120u8; 1040 * 1000 * 3];
+        let (nw, nh, out, origin) =
+            fit_krea2_edit_image(&sq_rgb, 1040, 1000, 1024, 1024, 16).unwrap();
+        assert_eq!((nw, nh), (1024, 1024));
+        assert_eq!(out.len(), 1024 * 1024 * 3);
+        assert_eq!(origin, (0.0, 0.0));
+
+        // 2. Portrait 3:4 (750x1000 into 1024x1024) -> fits inside at (768, 1024), centered origin (0.0, 8.0).
+        let port_rgb = vec![90u8; 750 * 1000 * 3];
+        let (nw, nh, out, origin) =
+            fit_krea2_edit_image(&port_rgb, 750, 1000, 1024, 1024, 16).unwrap();
+        assert_eq!((nw, nh), (768, 1024));
+        assert_eq!(out.len(), 768 * 1024 * 3);
+        assert_eq!(origin, (0.0, 8.0));
+
+        // 3. Odd-patch portrait (500x900 into 1024x1024) -> 560x1024 (35 patches wide), fractional origin_col = 14.5!
+        let odd_rgb = vec![64u8; 500 * 900 * 3];
+        let (nw, nh, _, origin) =
+            fit_krea2_edit_image(&odd_rgb, 500, 900, 1024, 1024, 16).unwrap();
+        assert_eq!((nw, nh), (560, 1024));
+        assert_eq!(origin, (0.0, 14.5));
+
+        // 4. Landscape 16:9 (1600x900 into 1024x1024) -> fits inside at (1024, 576), centered origin (14.0, 0.0).
+        let wide_rgb = vec![200u8; 1600 * 900 * 3];
+        let (nw, nh, _, origin) =
+            fit_krea2_edit_image(&wide_rgb, 1600, 900, 1024, 1024, 16).unwrap();
+        assert_eq!((nw, nh), (1024, 576));
+        assert_eq!(origin, (14.0, 0.0));
+    }
+
+    #[test]
+    fn build_krea2_edit_ref_specs_matches_identity_edit_placement() {
+        // 1 ref without control map -> aligned at origin, before_target=true, frame=1, boost=2.0.
+        let one_aligned = build_krea2_edit_ref_specs(&[((64, 48), (0.0, 8.0))], 64, false);
+        assert_eq!(
+            one_aligned,
+            vec![Krea2RefSpec::before(64, 48, 1.0, 0.0, 8.0, 2.0)]
+        );
+
+        // 1 ref WITH control map (`free_layout = true`) -> placed beside canvas at origin_col = 64.0, boost=2.0.
+        let one_free = build_krea2_edit_ref_specs(&[((64, 48), (0.0, 8.0))], 64, true);
+        assert_eq!(
+            one_free,
+            vec![Krea2RefSpec::before(64, 48, 1.0, 0.0, 64.0, 2.0)]
+        );
+
+        // 2 refs -> ref 0 (scene) pinned at frame=1, boost=1.0; ref 1 (person) beside at frame=2, origin_col=64.0, boost=2.0.
+        let two = build_krea2_edit_ref_specs(
+            &[((64, 64), (0.0, 0.0)), ((64, 48), (0.0, 8.0))],
+            64,
+            false,
+        );
+        assert_eq!(
+            two,
+            vec![
+                Krea2RefSpec::before(64, 64, 1.0, 0.0, 0.0, 1.0),
+                Krea2RefSpec::before(64, 48, 2.0, 0.0, 64.0, 2.0),
+            ]
+        );
     }
 }

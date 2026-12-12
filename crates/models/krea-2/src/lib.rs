@@ -40,9 +40,10 @@ pub use config::{
 };
 pub use model::{
     Krea2Attention, Krea2ControlMode, Krea2FinalLayer, Krea2ForwardConditioning, Krea2ImgInOverride,
-    Krea2Pinned, Krea2RowBias, Krea2SwiGLU, Krea2TextFusion, Krea2TextFusionBlock,
-    Krea2TextProjection, Krea2TimestepEmbedding, Krea2Transformer2DModel, Krea2TransformerBlock,
-    RowBiasRange, build_krea2_rope, krea2_position_ids, sinusoidal_timestep_emb_f32,
+    Krea2Pinned, Krea2RefSpec, Krea2RowBias, Krea2RowBiasSegment, Krea2SwiGLU, Krea2TextFusion,
+    Krea2TextFusionBlock, Krea2TextProjection, Krea2TimestepEmbedding, Krea2Transformer2DModel,
+    Krea2TransformerBlock, RowBiasRange, build_krea2_rope, build_krea2_rope_with_specs,
+    krea2_position_ids, krea2_position_ids_with_specs, sinusoidal_timestep_emb_f32,
 };
 pub use pipeline::{
     Krea2DenoiseOutput, Krea2GenerateOutput, Krea2GenerateParams, Krea2Pipeline, Krea2Vae,
