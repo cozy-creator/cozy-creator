@@ -258,25 +258,31 @@ pub(crate) fn ask_idle_peers(device: i32, bytes: usize) -> bool {
     service(device).is_some_and(|service| service.table.ask_idle_peers(service.row, bytes as u64, Instant::now() + PEER_WAIT))
 }
 
-/// Ensure at least `needed_bytes` of VRAM are free on `device` by asking idle peers (including
-/// peers holding external `cozy-llama` sidecars on Linux, or local external donors on Windows)
-/// to release idle holdings before an external non-`varena` allocation (such as spawning a
-/// `cozy-llama` child process) begins.
+/// Ensure at least `needed_bytes` of VRAM are free on `device` by reclaiming local external
+/// donors (such as an idle `cozy-llama` sidecar registered via [`register_external_vram_donor`])
+/// and asking idle cross-process peers on Linux before a non-`varena` GPU allocation (`cuMemAlloc_v2`,
+/// `cuMemCreate`, or spawning an external CUDA child) fails with OOM.
 pub(crate) fn ensure_free_from_idle_peers(device: i32, needed_bytes: u64) -> bool {
     let mut reclaimed_any = false;
     for _ in 0..8 {
         let Some(free) = card_free(device) else {
-            break;
+            // Even when NVML is unavailable, still ask local external donors once.
+            return reclaimed_any || reclaim_external(device, needed_bytes) > 0;
         };
         if (free as u64) >= needed_bytes {
             break;
         }
         let short = needed_bytes - free as u64;
+        let gave_external = reclaim_external(device, short) > 0;
         #[cfg(target_os = "linux")]
-        let gave = ask_idle_peers(device, short as usize);
+        let gave_peers = if gave_external {
+            false
+        } else {
+            ask_idle_peers(device, short as usize)
+        };
         #[cfg(not(target_os = "linux"))]
-        let gave = reclaim_external(device, short) > 0;
-        if !gave {
+        let gave_peers = false;
+        if !gave_external && !gave_peers {
             break;
         }
         reclaimed_any = true;
@@ -724,6 +730,12 @@ mod tests {
         donor.busy.store(false, Ordering::Release);
         assert_eq!(external_holdings(dev), (30 << 30, 30 << 30));
         assert_eq!(reclaim_external(dev, 8 << 30), 30 << 30);
+        assert_eq!(external_holdings(dev), (0, 0));
+
+        // Re-arm and verify `ensure_free_from_idle_peers` also reclaims local external donors
+        // on Linux (including when NVML is unavailable for a synthetic ordinal).
+        donor.bytes.store(12 << 30, Ordering::Release);
+        assert!(ensure_free_from_idle_peers(dev, 8 << 30));
         assert_eq!(external_holdings(dev), (0, 0));
 
         // Re-arm and drop guard: must unregister cleanly.

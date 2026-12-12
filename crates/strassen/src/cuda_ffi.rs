@@ -620,7 +620,7 @@ impl CudaDriver {
     fn reclaim_for_cuda_oom(device: CuDevice, needed_bytes: usize, blocking: bool) {
         let _ = varena::reclaim_idle(device, blocking);
         let _ = varena::make_driver_room(device);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             let target = (needed_bytes as u64).max(512 * 1024 * 1024);
             let _ = varena::ensure_free_from_idle_peers(device, target);

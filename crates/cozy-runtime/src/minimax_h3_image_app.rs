@@ -56,6 +56,96 @@ use strassen::engine::{Engine, EngineConfig};
 use strassen::v1::weights::WeightLoader;
 use tensorfs::store::Checkpoint;
 
+/// Estimate the GPU working-set bytes required by `H3ViTDecoder(Image2d)` for a `(width, height)`
+/// canvas directly from its actual tile geometry, hidden dimension, and FFN expansion (zero
+/// hardcoded magic thresholds):
+/// - ViT tile batch activations in BF16: `tile_batch * tokens_per_tile * (6 * hidden + 2 * ffn) * 2`
+/// - Decoded tiles + stitched RGB output + FP32 host-download buffer: `pixels * out_channels * 8`
+/// - `StepCtx` initial scratch arena (`64 MiB`), scaled 2x for allocator/tiling peak headroom.
+#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+fn estimate_h3_image_vae_decode_bytes(
+    dec_cfg: &minimax_h3::video_vae::decoder::H3ViTDecoderConfig,
+    target_width: u32,
+    target_height: u32,
+) -> u64 {
+    let ratio = (dec_cfg.patch_size_s as u64).max(1);
+    let max_side = u64::from(target_width.max(target_height).max(1));
+    let tile_px = (dec_cfg.tile_size.max(dec_cfg.patch_size_s.max(1)) as u64).min(max_side);
+    let tile_lat = tile_px.div_ceil(ratio).max(1);
+    let tokens_per_tile = tile_lat
+        .saturating_mul(tile_lat)
+        .saturating_add(dec_cfg.num_register_tokens as u64);
+    let hidden = (dec_cfg.num_attention_heads as u64)
+        .saturating_mul(dec_cfg.attention_head_dim as u64);
+    let ffn = hidden.saturating_mul(dec_cfg.ffn_mult.max(1) as u64);
+    let tile_batch = dec_cfg.tile_batch_size.max(1) as u64;
+    let vit_act_bytes = tile_batch
+        .saturating_mul(tokens_per_tile)
+        .saturating_mul(hidden.saturating_mul(6).saturating_add(ffn.saturating_mul(2)))
+        .saturating_mul(2);
+    let pixels = u64::from(target_width).saturating_mul(u64::from(target_height));
+    let output_bytes = pixels
+        .saturating_mul(dec_cfg.out_channels.max(3) as u64)
+        .saturating_mul(8);
+    vit_act_bytes
+        .saturating_add(output_bytes)
+        .saturating_add(64 * 1024 * 1024)
+        .saturating_mul(2)
+}
+
+#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+fn is_vram_oom_error(err: &Error) -> bool {
+    if matches!(err, Error::OutOfMemory(_)) {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("cuda_error_out_of_memory") || msg.contains("out of memory")
+}
+
+#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+fn map_h3_image_vae_decode_err(err: minimax_h3::MinimaxH3Error) -> Error {
+    match err {
+        minimax_h3::MinimaxH3Error::Strassen(Error::OutOfMemory(msg)) => {
+            Error::OutOfMemory(format!("minimax-h3-image VAE decode: {msg}"))
+        }
+        other => Error::Kernel(format!("minimax-h3-image VAE decode: {other}")),
+    }
+}
+
+/// Run a VAE decode closure with a pre-decode free-VRAM guard (`< min_free_bytes` triggers soft
+/// reclaim before allocating decode scratch) and a single aggressive-reclaim retry on
+/// `Error::OutOfMemory`.
+#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+fn decode_with_vram_guard_and_retry<T>(
+    min_free_bytes: u64,
+    query_free: impl Fn() -> Option<u64>,
+    mut reclaim: impl FnMut(bool),
+    mut decode: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    if let Some(free) = query_free()
+        && free < min_free_bytes
+    {
+        tracing::info!(
+            free_mib = free >> 20,
+            min_free_mib = min_free_bytes >> 20,
+            "minimax-h3-image pre-VAE-decode VRAM guard: free VRAM below threshold, reclaiming idle pages and cozy-llama VRAM"
+        );
+        reclaim(false);
+    }
+    match decode() {
+        Ok(val) => Ok(val),
+        Err(err) if is_vram_oom_error(&err) => {
+            tracing::warn!(
+                error = %err,
+                "minimax-h3-image VAE decode hit OOM; aggressively reclaiming idle VRAM + cozy-llama and retrying once"
+            );
+            reclaim(true);
+            decode()
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Validated `minimax-h3-image` request parsed during `PrepareRequest` / `Invoke`.
 #[derive(Debug, Clone)]
 pub struct MinimaxH3ImageRequest {
@@ -524,20 +614,59 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
 
         // 6. Unpatchify -> shared `H3ViTDecoder(Image2d)` decode -> PNG/WebP encode inside a
         //    per-image StepCtx so multi-image batches never accumulate VAE scratch.
+        //    Compare live free VRAM against the actual estimated decode working set for this
+        //    canvas; if tight (or if decode hits OOM), reclaim DiT ephemera, idle `varena` pages,
+        //    and idle `cozy-llama` VRAM (text encoding is already finished) and retry once cleanly.
         let decode_t0 = Instant::now();
         let latent_4d = unpatchify_h3_image_rows(&denoised_rows, target_lat_h, target_lat_w)
             .map_err(|e| Error::Kernel(e.to_string()))?;
         let lc = cfg.dit.in_channels as usize;
-        let chunk = {
-            let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
-            let z_t = dec_ctx.from_host_f32(
-                &latent_4d,
-                [1, lc, target_lat_h as usize, target_lat_w as usize],
-            )?;
-            vae_bridge
-                .decode_image_rgb8(&mut dec_ctx, &z_t, true)
-                .map_err(|e| Error::Kernel(format!("minimax-h3-image VAE decode: {e}")))?
-        };
+        let needed_decode_bytes =
+            estimate_h3_image_vae_decode_bytes(&cfg.vae_decoder, target_width, target_height);
+        let chunk = decode_with_vram_guard_and_retry(
+            needed_decode_bytes,
+            || {
+                engine
+                    .mem_info()
+                    .map(|(used, total)| total.saturating_sub(used))
+            },
+            |force_llm| {
+                engine.release_ephemeral_buffers();
+                #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+                {
+                    let dev = engine.device_ordinal();
+                    if dev >= 0 {
+                        let _ = strassen::alloc::reclaim_idle(dev, true);
+                        if let Some(cache) = llm_cache {
+                            let threshold = if force_llm {
+                                0
+                            } else {
+                                crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
+                            };
+                            let _ = cache.reclaim_idle_if_above(dev, threshold, force_llm);
+                        }
+                    }
+                }
+                #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+                {
+                    engine.reclaim_driver_room();
+                    let _ = (force_llm, llm_cache);
+                }
+            },
+            || {
+                let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+                let z_t = dec_ctx.from_host_f32(
+                    &latent_4d,
+                    [1, lc, target_lat_h as usize, target_lat_w as usize],
+                )?;
+                vae_bridge
+                    .decode_image_rgb8(&mut dec_ctx, &z_t, true)
+                    .map_err(map_h3_image_vae_decode_err)
+            },
+        )?;
+        if let Some((used, _)) = engine.mem_info() {
+            peak_vram_bytes = peak_vram_bytes.max(used);
+        }
         let encoded = encode_rgb_with_format(
             &chunk.data,
             chunk.width as u32,
@@ -1237,5 +1366,111 @@ mod tests {
             resolve_minimax_h3_image_target_canvas(&req_square, Some((1080, 1920)), H3_IMAGE_GRID)
                 .unwrap();
         assert_eq!(sw, sh);
+    }
+
+    #[test]
+    fn pre_vae_decode_vram_guard_uses_actual_decode_working_set_and_retries_once_on_oom() {
+        let gib = 1024u64 * 1024 * 1024;
+        let dec_cfg = MinimaxH3ImageConfig::canonical().vae_decoder;
+        let need_4mp = estimate_h3_image_vae_decode_bytes(&dec_cfg, 2048, 2048);
+        let need_16mp = estimate_h3_image_vae_decode_bytes(&dec_cfg, 4096, 4096);
+        assert!(need_4mp > 128 * 1024 * 1024, "expected non-trivial 4 MP decode estimate, got {need_4mp}");
+        assert!(
+            need_16mp > need_4mp,
+            "16 MP decode working set ({need_16mp}) must exceed 4 MP ({need_4mp})"
+        );
+
+        // 1. Free VRAM above estimated decode working set and decode succeeds -> zero reclaims, 1 attempt.
+        let mut reclaims = Vec::new();
+        let mut attempts = 0usize;
+        let out = decode_with_vram_guard_and_retry(
+            need_4mp,
+            || Some(need_4mp + 2 * gib),
+            |force| reclaims.push(force),
+            || {
+                attempts += 1;
+                Ok::<_, Error>("decoded-ok")
+            },
+        )
+        .unwrap();
+        assert_eq!(out, "decoded-ok");
+        assert!(reclaims.is_empty());
+        assert_eq!(attempts, 1);
+
+        // 2. Free VRAM below estimated decode working set -> pre-decode soft reclaim (`force = false`).
+        let mut reclaims = Vec::new();
+        let mut attempts = 0usize;
+        let out = decode_with_vram_guard_and_retry(
+            need_4mp,
+            || Some(need_4mp / 2),
+            |force| reclaims.push(force),
+            || {
+                attempts += 1;
+                Ok::<_, Error>("decoded-after-soft-reclaim")
+            },
+        )
+        .unwrap();
+        assert_eq!(out, "decoded-after-soft-reclaim");
+        assert_eq!(reclaims, vec![false]);
+        assert_eq!(attempts, 1);
+
+        // 3. First decode returns `Error::OutOfMemory` -> aggressive reclaim (`force = true`) + single retry succeeds.
+        let mut reclaims = Vec::new();
+        let mut attempts = 0usize;
+        let out = decode_with_vram_guard_and_retry(
+            need_4mp,
+            || Some(need_4mp + 2 * gib),
+            |force| reclaims.push(force),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(map_h3_image_vae_decode_err(
+                        minimax_h3::MinimaxH3Error::Strassen(Error::OutOfMemory(
+                            "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY".into(),
+                        )),
+                    ))
+                } else {
+                    Ok("decoded-on-retry")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(out, "decoded-on-retry");
+        assert_eq!(reclaims, vec![true]);
+        assert_eq!(attempts, 2);
+
+        // 4. Non-OOM error is NOT retried.
+        let mut reclaims = Vec::new();
+        let mut attempts = 0usize;
+        let err = decode_with_vram_guard_and_retry(
+            need_4mp,
+            || Some(need_4mp + 2 * gib),
+            |force| reclaims.push(force),
+            || {
+                attempts += 1;
+                Err::<(), _>(Error::Kernel("bad tensor shape".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(!is_vram_oom_error(&err));
+        assert!(reclaims.is_empty());
+        assert_eq!(attempts, 1);
+
+        // 5. Persistent OOM stops cleanly after 1 retry (returns Error::OutOfMemory).
+        let mut reclaims = Vec::new();
+        let mut attempts = 0usize;
+        let err = decode_with_vram_guard_and_retry(
+            need_4mp,
+            || Some(need_4mp / 2),
+            |force| reclaims.push(force),
+            || {
+                attempts += 1;
+                Err::<(), _>(Error::OutOfMemory("still oom".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::OutOfMemory(_)));
+        assert_eq!(reclaims, vec![false, true]);
+        assert_eq!(attempts, 2);
     }
 }
