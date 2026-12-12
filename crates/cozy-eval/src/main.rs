@@ -14,7 +14,7 @@ use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use cozy_eval::manifest::{
     BenchmarkSuite, ChangeKind, EvalLane, EvalTrack, default_benchmark_suite,
-    default_model_catalog, resolve_models,
+    default_model_catalog, resolve_hub_dataset, resolve_models,
 };
 use cozy_eval::metrics::similarity::{
     ColorHistogramScorer, SubjectSimilarityScorer, compute_set_diversity,
@@ -91,8 +91,11 @@ enum Commands {
         #[arg(long)]
         project_dir: Option<PathBuf>,
         /// Base directory for resolving relative dataset reference paths.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dataset")]
         datasets_dir: Option<PathBuf>,
+        /// TensorHub dataset reference (`<org>/<name>[@<release|sha256:...>]`) to pull, verify, and materialize into the local cache.
+        #[arg(long, value_name = "ORG/NAME[@REV]", conflicts_with = "datasets_dir")]
+        dataset: Option<String>,
         /// Output directory for generated images and `.meta.json` records.
         #[arg(long, default_value = "eval_results")]
         results_dir: PathBuf,
@@ -125,8 +128,11 @@ enum Commands {
         #[arg(long)]
         manifest: Option<PathBuf>,
         /// Base directory for resolving relative dataset reference paths.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dataset")]
         datasets_dir: Option<PathBuf>,
+        /// TensorHub dataset reference (`<org>/<name>[@<release|sha256:...>]`) to pull, verify, and materialize into the local cache.
+        #[arg(long, value_name = "ORG/NAME[@REV]", conflicts_with = "datasets_dir")]
+        dataset: Option<String>,
         /// Directory containing `<model>/<track>/<item_id>.png` results.
         #[arg(long, default_value = "eval_results")]
         results_dir: PathBuf,
@@ -179,8 +185,11 @@ enum Commands {
         #[arg(long)]
         manifest: Option<PathBuf>,
         /// Base directory for resolving relative dataset reference paths.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dataset")]
         datasets_dir: Option<PathBuf>,
+        /// TensorHub dataset reference (`<org>/<name>[@<release|sha256:...>]`) to pull, verify, and materialize into the local cache.
+        #[arg(long, value_name = "ORG/NAME[@REV]", conflicts_with = "datasets_dir")]
+        dataset: Option<String>,
         /// Directory containing `<model>/<track>/<item_id>.png` results.
         #[arg(long, default_value = "eval_results")]
         results_dir: PathBuf,
@@ -252,7 +261,26 @@ fn main() -> ExitCode {
 fn load_suite_and_datasets_dir(
     manifest: Option<&Path>,
     datasets_dir: Option<&Path>,
+    dataset: Option<&str>,
 ) -> Result<(BenchmarkSuite, PathBuf)> {
+    if let Some(spec) = dataset {
+        let (suite, dir, pulled) = resolve_hub_dataset(spec, manifest)?;
+        eprintln!(
+            "Dataset {}{} ({}) materialized at {} ({} files, {} downloaded, {} cached)",
+            pulled.dataset,
+            pulled
+                .release
+                .as_deref()
+                .map(|r| format!("@{r}"))
+                .unwrap_or_default(),
+            pulled.snapshot,
+            dir.display(),
+            pulled.total_files,
+            pulled.downloaded_objects,
+            pulled.cached_objects,
+        );
+        return Ok((suite, dir));
+    }
     match manifest {
         Some(path) => {
             let suite = BenchmarkSuite::load_from_path(path)?;
@@ -356,6 +384,7 @@ fn run_cli() -> Result<ExitCode> {
             timeout,
             project_dir,
             datasets_dir,
+            dataset,
             results_dir,
             cozy_bin,
             model_overrides,
@@ -365,8 +394,11 @@ fn run_cli() -> Result<ExitCode> {
             overwrite,
             dry_run,
         } => {
-            let (suite, ds_dir) =
-                load_suite_and_datasets_dir(manifest.as_deref(), datasets_dir.as_deref())?;
+            let (suite, ds_dir) = load_suite_and_datasets_dir(
+                manifest.as_deref(),
+                datasets_dir.as_deref(),
+                dataset.as_deref(),
+            )?;
             let catalog = suite.model_catalog();
             let selected_models = resolve_models(&models, &catalog)?;
             if label.is_some() && selected_models.len() > 1 {
@@ -434,6 +466,7 @@ fn run_cli() -> Result<ExitCode> {
         Commands::Score {
             manifest,
             datasets_dir,
+            dataset,
             results_dir,
             out_dir,
             eval_lane,
@@ -450,8 +483,11 @@ fn run_cli() -> Result<ExitCode> {
             gpu,
             seed,
         } => {
-            let (suite, ds_dir) =
-                load_suite_and_datasets_dir(manifest.as_deref(), datasets_dir.as_deref())?;
+            let (suite, ds_dir) = load_suite_and_datasets_dir(
+                manifest.as_deref(),
+                datasets_dir.as_deref(),
+                dataset.as_deref(),
+            )?;
             let lane: EvalLane = eval_lane.parse()?;
             let parsed_tracks = parse_tracks(&tracks)?;
             let filtered = suite.filter_items(Some(&parsed_tracks), None);
@@ -651,13 +687,17 @@ fn run_cli() -> Result<ExitCode> {
         Commands::Sheet {
             manifest,
             datasets_dir,
+            dataset,
             results_dir,
             scores,
             out_dir,
             models,
         } => {
-            let (suite, ds_dir) =
-                load_suite_and_datasets_dir(manifest.as_deref(), datasets_dir.as_deref())?;
+            let (suite, ds_dir) = load_suite_and_datasets_dir(
+                manifest.as_deref(),
+                datasets_dir.as_deref(),
+                dataset.as_deref(),
+            )?;
             let eval_rows = match scores {
                 Some(ref p) if p.is_file() => load_json_report(p)?.items,
                 _ => Vec::new(),

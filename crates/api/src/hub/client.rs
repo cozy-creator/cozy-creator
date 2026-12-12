@@ -12,6 +12,11 @@ use platform::paths::Home;
 use crate::{config::Origin, error::Error as Refusal};
 
 use crate::hub::Error;
+use crate::hub::datasets::{
+    DatasetAnswer, DatasetCard, DatasetDeleted, DatasetGrantsRequest, DatasetGrantsResponse,
+    DatasetRelease, DatasetSearch, DatasetSnapshot, DatasetUnpublished, DatasetUpdate,
+    normalize_sha256,
+};
 use crate::hub::device::UserSession;
 use crate::hub::types::*;
 
@@ -44,6 +49,8 @@ pub fn worker_message(method: &str, uri: &str, worker: &str, unix: u64, body: &[
 pub struct Client {
     origin: String,
     http: reqwest::Client,
+    /// Optional dedicated bulk-transfer client (no 30s read_timeout) for presigned object PUT/GET.
+    bulk_http: Option<reqwest::Client>,
     credential: Credential,
 }
 
@@ -71,8 +78,16 @@ impl Client {
         Self {
             origin,
             http,
+            bulk_http: None,
             credential,
         }
+    }
+
+    /// Attaches a dedicated bulk-transfer HTTP client (from [`crate::hub::bulk_http`], without a
+    /// 30 s `read_timeout`) used for presigned object-storage PUTs and GETs.
+    pub fn with_bulk_http(mut self, bulk_http: reqwest::Client) -> Self {
+        self.bulk_http = Some(bulk_http);
+        self
     }
 
     /// `hub` as this computer's signed-in user, over `http`; refused when it holds no device key
@@ -98,7 +113,12 @@ impl Client {
 
     /// The same Hub as another credential, over the same connections.
     pub fn with(&self, credential: Credential) -> Self {
-        Self::connect(&self.origin, self.http.clone(), credential)
+        Self {
+            origin: self.origin.clone(),
+            http: self.http.clone(),
+            bulk_http: self.bulk_http.clone(),
+            credential,
+        }
     }
 
     pub(crate) fn origin(&self) -> &str {
@@ -108,6 +128,11 @@ impl Client {
     /// The HTTP client it calls the Hub over, with the Hub's roots.
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    /// The HTTP client for bulk presigned storage transfers (no short `read_timeout` when configured).
+    pub(crate) fn bulk_http(&self) -> &reqwest::Client {
+        self.bulk_http.as_ref().unwrap_or(&self.http)
     }
 
     pub fn credential(&self) -> &Credential {
@@ -371,6 +396,256 @@ impl Client {
     pub async fn unpublish_model_release(&self, org: &str, name: &str, release: &str) -> Result<crate::calcifer::hub::ModelUnpublished, Error> {
         let request = self.at(Method::POST, "/v1/models/{org}/{name}/releases/{release}/unpublish", &[org, name, release]);
         self.json(model_media(request)).await
+    }
+
+    // ---------------------------------------------------------------- datasets (`tensorhub#1701`)
+
+    /// Lists public datasets, and (when signed in) the caller's and its orgs' private datasets.
+    pub async fn list_datasets(
+        &self,
+        q: Option<&str>,
+        tags: &[String],
+        no_tags: &[String],
+        limit: u32,
+        offset: u32,
+    ) -> Result<DatasetSearch, Error> {
+        let request = self.at(Method::GET, "/v1/datasets", &[]);
+        let tagged = tags
+            .iter()
+            .map(|t| ("tag", t.as_str()))
+            .chain(no_tags.iter().map(|t| ("no_tag", t.as_str())));
+        self.json(
+            request
+                .query(&[("q", q)])
+                .query(&tagged.collect::<Vec<_>>())
+                .query(&[("limit", limit), ("offset", offset)]),
+        )
+        .await
+    }
+
+    /// Returns a dataset card, its releases, and (to authorized readers) its snapshots.
+    pub async fn get_dataset(&self, org: &str, name: &str) -> Result<DatasetCard, Error> {
+        self.json(self.at(Method::GET, "/v1/datasets/{org}/{name}", &[org, name]))
+            .await
+    }
+
+    /// Updates a dataset's description, license, and tags.
+    pub async fn update_dataset(
+        &self,
+        org: &str,
+        name: &str,
+        edit: &DatasetUpdate,
+    ) -> Result<DatasetAnswer, Error> {
+        let request = self.at(Method::PATCH, "/v1/datasets/{org}/{name}", &[org, name]);
+        self.json(request.json(edit)).await
+    }
+
+    /// Deletes a dataset from TensorHub.
+    pub async fn delete_dataset(&self, org: &str, name: &str) -> Result<DatasetDeleted, Error> {
+        self.json(self.at(Method::DELETE, "/v1/datasets/{org}/{name}", &[org, name]))
+            .await
+    }
+
+    /// Commits an uploaded `cozy.dataset.tree/1` blob as an immutable snapshot of `{org}/{name}`.
+    pub async fn commit_dataset_snapshot(
+        &self,
+        org: &str,
+        name: &str,
+        sha256: &str,
+        length: i64,
+    ) -> Result<DatasetSnapshot, Error> {
+        let bare = normalize_sha256(sha256).map_err(Error::Answer)?;
+        let request = self.at(
+            Method::POST,
+            "/v1/datasets/{org}/{name}/snapshots",
+            &[org, name],
+        );
+        self.json(request.json(&json!({"snapshot": {"sha256": bare, "length": length}})))
+            .await
+    }
+
+    /// Deletes an unreleased snapshot from `{org}/{name}`.
+    pub async fn delete_dataset_snapshot(
+        &self,
+        org: &str,
+        name: &str,
+        snapshot: &str,
+    ) -> Result<(), Error> {
+        let request = self.at(
+            Method::DELETE,
+            "/v1/datasets/{org}/{name}/snapshots/{snapshot}",
+            &[org, name, snapshot],
+        );
+        self.send(request).await.map(drop)
+    }
+
+    /// Publishes `{release}` pointing to `snapshot` (`sha256:<64 hex>`).
+    pub async fn publish_dataset_release(
+        &self,
+        org: &str,
+        name: &str,
+        release: &str,
+        snapshot: &str,
+    ) -> Result<DatasetRelease, Error> {
+        let bare = normalize_sha256(snapshot).map_err(Error::Answer)?;
+        let request = self.at(
+            Method::PUT,
+            "/v1/datasets/{org}/{name}/releases/{release}",
+            &[org, name, release],
+        );
+        self.json(request.json(&json!({"snapshot": format!("sha256:{bare}")})))
+            .await
+    }
+
+    /// Deletes release `{release}` from `{org}/{name}`; its version is retired permanently.
+    pub async fn delete_dataset_release(
+        &self,
+        org: &str,
+        name: &str,
+        release: &str,
+    ) -> Result<(), Error> {
+        let request = self.at(
+            Method::DELETE,
+            "/v1/datasets/{org}/{name}/releases/{release}",
+            &[org, name, release],
+        );
+        self.send(request).await.map(drop)
+    }
+
+    /// Makes a dataset's public releases (or a named release) private while retaining snapshots.
+    pub async fn unpublish_dataset(
+        &self,
+        org: &str,
+        name: &str,
+        release: Option<&str>,
+    ) -> Result<DatasetUnpublished, Error> {
+        match release {
+            Some(rel) => {
+                let request = self.at(
+                    Method::POST,
+                    "/v1/datasets/{org}/{name}/releases/{release}/unpublish",
+                    &[org, name, rel],
+                );
+                self.json(request).await
+            }
+            None => {
+                let request = self.at(
+                    Method::POST,
+                    "/v1/datasets/{org}/{name}/unpublish",
+                    &[org, name],
+                );
+                self.json(request.json(&json!({}))).await
+            }
+        }
+    }
+
+    /// Requests batch presigned `dataset_cas` GET URLs for one or more datasets/snapshots.
+    pub async fn dataset_grants(
+        &self,
+        req: &DatasetGrantsRequest,
+    ) -> Result<DatasetGrantsResponse, Error> {
+        let request = self.at(Method::POST, "/v1/datasets/grants", &[]);
+        self.json(request.json(req)).await
+    }
+
+    /// Uploads an in-memory blob into `dataset_cas` using TensorHub's HEAD -> presigned PUT -> HEAD
+    /// promotion protocol. Returns `Ok(true)` if bytes were uploaded, `Ok(false)` if already held.
+    pub async fn upload_dataset_blob(&self, sha256: &str, bytes: &[u8]) -> Result<bool, Error> {
+        let sha = normalize_sha256(sha256).map_err(Error::Answer)?;
+        let len = bytes.len() as u64;
+        self.upload_dataset_blob_with(&sha, len, || Ok(reqwest::Body::from(bytes.to_vec())))
+            .await
+    }
+
+    /// Streams a local file into `dataset_cas` using TensorHub's HEAD -> presigned PUT -> HEAD
+    /// promotion protocol. Returns `Ok(true)` if bytes were uploaded, `Ok(false)` if already held.
+    pub async fn upload_dataset_blob_file(
+        &self,
+        sha256: &str,
+        length: u64,
+        path: &std::path::Path,
+    ) -> Result<bool, Error> {
+        let sha = normalize_sha256(sha256).map_err(Error::Answer)?;
+        let path = path.to_path_buf();
+        self.upload_dataset_blob_with(&sha, length, move || {
+            let file = std::fs::File::open(&path)
+                .map_err(|e| Error::Call(format!("open {}: {e}", path.display())))?;
+            Ok(reqwest::Body::from(tokio::fs::File::from_std(file)))
+        })
+        .await
+    }
+
+    /// Executes the `dataset_cas` upload protocol (`HEAD /dataset-blobs/{aa}/{bb}/{sha}` ->
+    /// `404` + `Location` -> presigned `PUT` with `if-none-match: *` and `x-amz-checksum-sha256` ->
+    /// confirming `HEAD` promotion). Uses raw `http.request` (not `.at`) since `openapi.yaml`
+    /// documents `GET`/`PUT` on the blob endpoint while `HEAD` shares `GET`'s route.
+    async fn upload_dataset_blob_with(
+        &self,
+        sha: &str,
+        length: u64,
+        mut make_body: impl FnMut() -> Result<reqwest::Body, Error>,
+    ) -> Result<bool, Error> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let raw_digest = hex::decode(sha).map_err(|e| Error::Answer(e.to_string()))?;
+        let checksum_b64 = STANDARD.encode(raw_digest);
+        let blob_url = format!("{}/dataset-blobs/{}/{}/{sha}", self.origin, &sha[..2], &sha[2..4]);
+
+        let mut sent_places: Vec<String> = Vec::new();
+        loop {
+            let head_req = self.http.request(Method::HEAD, &blob_url);
+            let head_resp = self.send_raw(head_req).await?;
+            match head_resp.status() {
+                StatusCode::OK => return Ok(!sent_places.is_empty()),
+                StatusCode::NOT_FOUND | StatusCode::GONE => {
+                    let location = head_resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            Error::Answer(format!(
+                                "HEAD {blob_url} returned {} without upload Location header",
+                                head_resp.status()
+                            ))
+                        })?;
+                    let target = resolve_location(&self.origin, &location)?;
+                    let place = target.split('?').next().unwrap_or_default().to_owned();
+                    if sent_places.contains(&place) {
+                        return Err(Error::Answer(format!(
+                            "confirming HEAD {blob_url} did not promote blob sha256:{sha}"
+                        )));
+                    }
+                    let body = make_body()?;
+                    // Presigned storage URLs carry their own signature; NEVER attach Hub
+                    // credentials (even on same-origin MinIO/S3, which rejects Authorization +
+                    // X-Amz-Signature) and NEVER apply a 30s read_timeout to multi-GB uploads.
+                    let put_req = self
+                        .bulk_http()
+                        .request(Method::PUT, &target)
+                        .header(reqwest::header::CONTENT_LENGTH, length)
+                        .header("x-amz-checksum-sha256", &checksum_b64)
+                        .header(IF_NONE_MATCH, "*")
+                        .body(body)
+                        .build()
+                        .map_err(|e| Error::Call(e.to_string()))?;
+                    let put_resp = self
+                        .bulk_http()
+                        .execute(put_req)
+                        .await
+                        .map_err(|e| Error::unanswered(&e))?;
+                    match put_resp.status() {
+                        StatusCode::OK
+                        | StatusCode::CREATED
+                        | StatusCode::NO_CONTENT
+                        | StatusCode::PRECONDITION_FAILED => {
+                            sent_places.push(place);
+                        }
+                        _ => return Err(Error::refused(put_resp).await),
+                    }
+                }
+                _ => return Err(Error::refused(head_resp).await),
+            }
+        }
     }
 
     pub async fn search_packages(
@@ -663,6 +938,23 @@ impl Client {
     /// Sends `request` as the credential. A refused Bearer logs in again, once; the first answer
     /// stands when the second Bearer cannot be had. A 4xx or 5xx is the Hub's refusal.
     async fn send(&self, request: RequestBuilder) -> Result<Response, Error> {
+        let response = self.send_raw(request).await?;
+        match response.status().is_client_error() || response.status().is_server_error() {
+            true => {
+                let (status, path) = (response.status(), response.url().path().to_owned());
+                let error = Error::refused(response).await;
+                if status.is_server_error() {
+                    tracing::warn!(%status, path, "the Hub failed: {error}");
+                }
+                Err(error)
+            }
+            false => Ok(response),
+        }
+    }
+
+    /// Sends `request` with credential presentation and a single 401 refresh retry for `Credential::User`,
+    /// returning the raw HTTP response regardless of status code.
+    async fn send_raw(&self, request: RequestBuilder) -> Result<Response, Error> {
         let request = request.build().map_err(|e| Error::Call(e.to_string()))?;
         let again = request.try_clone();
         let (request, bearer) = self.present(request).await?;
@@ -677,17 +969,7 @@ impl Client {
                 Err(error) => tracing::warn!(%error, "presenting the credential again"),
             }
         }
-        match response.status().is_client_error() || response.status().is_server_error() {
-            true => {
-                let (status, path) = (response.status(), response.url().path().to_owned());
-                let error = Error::refused(response).await;
-                if status.is_server_error() {
-                    tracing::warn!(%status, path, "the Hub failed: {error}");
-                }
-                Err(error)
-            }
-            false => Ok(response),
-        }
+        Ok(response)
     }
 
     async fn execute(&self, request: Request) -> Result<Response, Error> {
@@ -750,6 +1032,17 @@ impl Client {
 /// first value authoritative to a server using Header.Get.
 fn model_media(request: RequestBuilder) -> RequestBuilder {
     request.headers(HeaderMap::from_iter([(ACCEPT, HeaderValue::from_static(MODEL_MEDIA_TYPE))]))
+}
+
+fn resolve_location(origin: &str, location: &str) -> Result<String, Error> {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Ok(location.to_owned());
+    }
+    let base = url::Url::parse(origin)
+        .map_err(|e| Error::Answer(format!("invalid Hub origin {origin:?}: {e}")))?;
+    base.join(location)
+        .map(|u| u.to_string())
+        .map_err(|e| Error::Answer(format!("invalid upload Location {location:?}: {e}")))
 }
 
 /// An answer's body as `T`; a shape it cannot read names its field (`lanes.bf16.bytes: …`).

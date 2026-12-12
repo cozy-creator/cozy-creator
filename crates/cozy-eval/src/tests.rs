@@ -1175,3 +1175,216 @@ fn markdown_table_escapes_pipes_and_newlines_cleanly() {
     assert!(md.contains("mod\\|pipe name"));
     assert!(md.contains("bad \\| reason line2"));
 }
+
+// ============================================================================
+// TensorHub Datasets (`--dataset`) Pull, Materialization & SHA-256 Verification
+// ============================================================================
+
+#[tokio::test]
+async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
+    use crate::{ReferenceAsset, resolve_hub_dataset_with, verify_suite_references};
+    use api::hub::datasets::{DatasetTree, DatasetTreeFile, LocalDatasetCas};
+    use api::hub::{Client, Credential};
+    use sha2::{Digest as _, Sha256};
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let ref_bytes = b"SYNTHETIC-PNG-REF-ASSET-BYTES";
+    let ref_sha = hex::encode(Sha256::digest(ref_bytes));
+
+    let suite = BenchmarkSuite {
+        schema_version: 1,
+        suite_name: "hub_eval_suite_v1".to_owned(),
+        description: "Mock TensorHub dataset benchmark".to_owned(),
+        sources: vec!["acme/eval-bench".to_owned()],
+        items: vec![EvalItem {
+            id: "ref_01_hero".to_owned(),
+            track: EvalTrack::ReferenceIdentity,
+            category: "identity".to_owned(),
+            prompt: "A portrait of <ref1> in a neon studio".to_owned(),
+            prompt_plain: "A portrait of the subject in a neon studio".to_owned(),
+            reference: Some(ReferenceAsset {
+                path: Some("images/ref/hero.png".to_owned()),
+                url: None,
+                sha256: Some(ref_sha.clone()),
+                width: Some(64),
+                height: Some(64),
+            }),
+            input_image: None,
+            aspect_ratio: Some("1:1".to_owned()),
+            seed: Some(42),
+            is_human: true,
+            expect_scene_change: true,
+            diagnostic_priority: false,
+            expected_checks: vec![],
+            dpg_questions: vec![],
+            source_dataset: "acme/eval-bench".to_owned(),
+            source_id: "001".to_owned(),
+        }],
+        models: vec![],
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&suite).unwrap();
+    let manifest_sha = hex::encode(Sha256::digest(&manifest_bytes));
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "manifest.json".to_owned(),
+        DatasetTreeFile {
+            sha256: manifest_sha.clone(),
+            length: manifest_bytes.len() as i64,
+            media_type: Some("application/json".to_owned()),
+        },
+    );
+    files.insert(
+        "images/ref/hero.png".to_owned(),
+        DatasetTreeFile {
+            sha256: ref_sha.clone(),
+            length: ref_bytes.len() as i64,
+            media_type: Some("image/png".to_owned()),
+        },
+    );
+    let tree = DatasetTree::new(files);
+    let (tree_sha, tree_bytes) = tree.digest_and_bytes().unwrap();
+
+    let mut blobs = BTreeMap::new();
+    blobs.insert(tree_sha.clone(), tree_bytes.clone());
+    blobs.insert(manifest_sha.clone(), manifest_bytes.clone());
+    blobs.insert(ref_sha.clone(), ref_bytes.to_vec());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let origin_srv = origin.clone();
+    let tree_sha_srv = tree_sha.clone();
+    let tree_len_srv = tree_bytes.len();
+    let manifest_sha_srv = manifest_sha.clone();
+    let manifest_len_srv = manifest_bytes.len();
+    let ref_sha_srv = ref_sha.clone();
+    let ref_len_srv = ref_bytes.len();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if content_len > 0 {
+                let mut discard = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut discard);
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+            if path == "/v1/datasets/grants" {
+                let body = serde_json::json!({
+                    "expires_at": "2026-12-13T00:00:00Z",
+                    "max_objects": 10000,
+                    "objects": [
+                        {"digest": format!("sha256:{tree_sha_srv}"), "size": tree_len_srv, "kind": "tree", "url": format!("{origin_srv}/blob/{tree_sha_srv}")},
+                        {"digest": format!("sha256:{manifest_sha_srv}"), "size": manifest_len_srv, "kind": "file", "url": format!("{origin_srv}/blob/{manifest_sha_srv}")},
+                        {"digest": format!("sha256:{ref_sha_srv}"), "size": ref_len_srv, "kind": "file", "url": format!("{origin_srv}/blob/{ref_sha_srv}")},
+                    ],
+                    "resolved": [{
+                        "want": 0,
+                        "dataset": "acme/eval-bench",
+                        "release": "1.0.0",
+                        "snapshot": {"sha256": tree_sha_srv, "length": tree_len_srv}
+                    }],
+                    "refused": [],
+                    "next": null
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if let Some(sha) = path.strip_prefix("/blob/") {
+                if let Some(data) = blobs.get(sha) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(data);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        }
+    });
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cas = LocalDatasetCas::new(cache_dir.path());
+    let client = Client::connect(&origin, reqwest::Client::new(), Credential::Anonymous);
+
+    let (loaded_suite, mat_dir, pulled) =
+        resolve_hub_dataset_with(&client, &cas, "acme/eval-bench@1.0.0", None)
+            .await
+            .unwrap();
+
+    assert_eq!(loaded_suite.suite_name, "hub_eval_suite_v1");
+    assert_eq!(loaded_suite.items.len(), 1);
+    assert_eq!(pulled.release.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        mat_dir,
+        cache_dir
+            .path()
+            .join("datasets/acme/eval-bench")
+            .join(&tree_sha)
+    );
+    assert_eq!(
+        std::fs::read(mat_dir.join("images/ref/hero.png")).unwrap(),
+        ref_bytes
+    );
+
+    // Tampered expected sha256 must fail verify_suite_references loudly.
+    let mut tampered = loaded_suite.clone();
+    tampered.items[0].reference.as_mut().unwrap().sha256 = Some("0".repeat(64));
+    let err = verify_suite_references(&tampered, &mat_dir).unwrap_err();
+    assert!(
+        err.to_string().contains("SHA-256 mismatch"),
+        "unexpected error: {err}"
+    );
+
+    // Regression (#7): untrusted manifests with absolute or traversal paths MUST be rejected
+    // even when `sha256` is `None` (both `reference.path` and legacy `input_image`).
+    for bad_path in ["/etc/passwd", "../../../secret.png", r"images\..\secret.png"] {
+        let mut bad_ref = loaded_suite.clone();
+        bad_ref.items[0].reference = Some(ReferenceAsset {
+            path: Some(bad_path.to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        });
+        let err = verify_suite_references(&bad_ref, &mat_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("unsafe reference path"),
+            "expected unsafe path refusal for {bad_path:?}, got: {err}"
+        );
+
+        let mut bad_legacy = loaded_suite.clone();
+        bad_legacy.items[0].reference = None;
+        bad_legacy.items[0].input_image = Some(bad_path.to_owned());
+        let err2 = verify_suite_references(&bad_legacy, &mat_dir).unwrap_err();
+        assert!(
+            err2.to_string().contains("unsafe reference path"),
+            "expected unsafe legacy input_image refusal for {bad_path:?}, got: {err2}"
+        );
+    }
+}

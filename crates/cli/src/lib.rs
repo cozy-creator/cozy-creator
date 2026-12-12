@@ -14,6 +14,7 @@ mod calcifer_client;
 mod completion;
 mod context;
 mod daemon;
+mod dataset;
 mod dev;
 mod doctor;
 mod machine;
@@ -97,6 +98,8 @@ enum Command {
     Lora(model::LoraArgs),
     /// Browse and install packages.
     Package(package::Args),
+    /// Browse, push, clone, pull, and publish TensorHub datasets.
+    Dataset(dataset::Args),
     /// Live interactive dashboard of machines, GPUs, and runs.
     Top(top::Args),
     /// Print the CLI command, flag, and exit-code manifest as JSON.
@@ -216,6 +219,7 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Delete(args) => node::delete(ctx, args).await,
         Command::Machine(args) => machine::exec(ctx, args).await,
         Command::Package(args) => package::exec(ctx, args).await,
+        Command::Dataset(args) => dataset::exec(ctx, args).await,
         Command::Top(args) => top::exec(ctx, args).await,
         Command::Schema(args) => schema::exec(ctx, args).await,
         Command::Model(args) => model::exec(ctx, args).await,
