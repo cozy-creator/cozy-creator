@@ -3176,7 +3176,13 @@ impl Pool {
             .ok_or_else(|| invalid("declared application absent"))?;
         let models = api::interface::models(entry).to_vec();
         let prefix = format!("{entrypoint}.models.");
-        let slot_of = |model: &serde_json::Value| -> io::Result<(String, String, Option<String>)> {
+        let slot_of = |model: &serde_json::Value| -> io::Result<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> {
             let path = model
                 .get("path")
                 .and_then(serde_json::Value::as_str)
@@ -3189,14 +3195,30 @@ impl Pool {
                 .get("source_path")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
-            Ok((path.to_string(), parameter.to_string(), source_path))
+            let canonical_path = model
+                .get("canonical_path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let canonical_param = model
+                .get("canonical_param")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Ok((
+                path.to_string(),
+                parameter.to_string(),
+                source_path,
+                canonical_path,
+                canonical_param,
+            ))
         };
         let slots = models.iter().map(slot_of).collect::<io::Result<Vec<_>>>()?;
         for choice in choices {
-            if !slots.iter().any(|(path, parameter, source_path)| {
+            if !slots.iter().any(|(path, parameter, source_path, canonical_path, canonical_param)| {
                 choice.parameter == *path
                     || choice.parameter == *parameter
                     || source_path.as_deref().is_some_and(|sp| choice.parameter == sp)
+                    || canonical_path.as_deref().is_some_and(|cp| choice.parameter == cp)
+                    || canonical_param.as_deref().is_some_and(|cp| choice.parameter == cp)
             }) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -3206,7 +3228,9 @@ impl Pool {
         }
         let degree = self.degree_capped(entry, degree, multi_gpu_group);
         let (mut planned, mut sources) = (vec![], vec![]);
-        for (model, (path, parameter, source_path)) in models.iter().zip(&slots) {
+        for (model, (path, parameter, source_path, canonical_path, canonical_param)) in
+            models.iter().zip(&slots)
+        {
             if unbound.contains_key(parameter) {
                 continue;
             }
@@ -3214,11 +3238,26 @@ impl Pool {
                 .get("class")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| invalid("declared model class absent"))?;
-            let chosen = choices.iter().find(|c| {
-                c.parameter == *path
-                    || c.parameter == *parameter
-                    || source_path.as_deref().is_some_and(|sp| c.parameter == sp)
-            });
+            let has_model_override = |c: &&crate::stored::ModelChoice| {
+                !c.model.is_empty() || c.manifest.is_some() || !c.source.is_empty()
+            };
+            let chosen = choices
+                .iter()
+                .find(|c| {
+                    (c.parameter == *path
+                        || c.parameter == *parameter
+                        || source_path.as_deref().is_some_and(|sp| c.parameter == sp))
+                        && has_model_override(c)
+                })
+                .or_else(|| {
+                    (canonical_path.is_some() || canonical_param.is_some()).then(|| {
+                        choices.iter().find(|c| {
+                            (canonical_path.as_deref().is_some_and(|cp| c.parameter == cp)
+                                || canonical_param.as_deref().is_some_and(|cp| c.parameter == cp))
+                                && has_model_override(c)
+                        })
+                    })?
+                });
             let grant = grants
                 .iter()
                 .find(|grant| grant.package == installed.package && grant.slot == *path)
