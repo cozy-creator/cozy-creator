@@ -66,6 +66,10 @@ pub trait DeviceBackend: Send + Sync {
     fn reclaim_idle(&self, _device: i32) -> u64 {
         0
     }
+    /// Query `(free_bytes, capacity_bytes)` on `device` when backed by a real GPU allocator.
+    fn device_vram_room(&self, _device: i32) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +129,22 @@ impl AllocatorBridge {
     /// Return all idle, unpinned physical VRAM pages on `device` back to the CUDA driver.
     pub fn reclaim_idle(&self, device: i32) -> u64 {
         self.backend.reclaim_idle(device)
+    }
+
+    /// Query effective `(free_bytes, capacity_bytes)` available on `device`, clamping the
+    /// underlying GPU allocator room to any explicit bridge `budget_bytes`.
+    pub fn device_vram_room(&self, device: i32) -> Option<(u64, u64)> {
+        let backend_room = self.backend.device_vram_room(device);
+        let st = self.state.lock().expect("allocator lock poisoned");
+        match (backend_room, st.budget_bytes) {
+            (Some((free, cap)), Some(budget)) => {
+                let budget_free = budget.saturating_sub(st.live_bytes);
+                Some((free.min(budget_free), cap.min(budget)))
+            }
+            (Some(room), None) => Some(room),
+            (None, Some(budget)) => Some((budget.saturating_sub(st.live_bytes), budget)),
+            (None, None) => None,
+        }
     }
 
     /// Current accounting snapshot.
@@ -855,6 +875,11 @@ impl DeviceBackend for VarenaBackend {
         } else {
             0
         }
+    }
+
+    fn device_vram_room(&self, device: i32) -> Option<(u64, u64)> {
+        let room = self.room(device).ok()?;
+        Some((room.free, room.capacity))
     }
 }
 
