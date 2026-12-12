@@ -708,12 +708,18 @@ impl Pool {
         if gpu_request_queued(engine, None) {
             return Err(("a run is waiting for the GPU".into(), true));
         }
-        // The lanes a call of it would take (one its environment's executor is on first), those with room for it. Room is looked
-        // at before any GPU is taken: a call slot taken and given back wakes every waiter, this one too.
+        // Rank candidate lanes for `load_ahead`: prefer a lane already hosting this exact
+        // construction, otherwise spread to the lane with the most free VRAM (so multi-GPU
+        // hosts like 2x H100 balance preloaded unified-executor models across GPUs instead of
+        // crowding GPU 0 while GPU 1 sits empty). Room is checked before taking any GPU permit.
         let degree = plan.degree as usize;
-        let hosts: Vec<usize> = self.hosting(plan).into_iter().map(|(start, _)| start).collect();
-        let others = (0..(self.width() + 1).saturating_sub(degree)).filter(|start| !hosts.contains(start));
-        let starts: Vec<usize> = hosts.iter().copied().chain(others).collect();
+        let hosting = self.hosting(plan);
+        let all_starts = 0..(self.width() + 1).saturating_sub(degree);
+        let free_by_start: BTreeMap<usize, u64> = all_starts
+            .clone()
+            .filter_map(|start| self.free(&(start..start + degree)).map(|free| (start, free)))
+            .collect();
+        let starts = rank_load_ahead_starts(all_starts, &hosting, &free_by_start);
         let fit = |level: Level, short: &mut Option<String>| -> Vec<usize> {
             starts.iter().copied().filter(|&start| match self.room(item, start..start + degree, listed, level) {
                 Ok(()) => true,
@@ -924,6 +930,39 @@ fn serve(pool: &Weak<Pool>, woken: &Weak<Engine>) {
         drop(this);
         engine.wait_activity(epoch, None);
     }
+}
+
+/// Rank candidate starting GPU indices for `load_ahead`:
+/// 1. Lane already hosting this exact construction (`loaded == true`),
+/// 2. Most free VRAM (with a 1 GiB `IDLE_USE` virtual bonus for an existing compatible executor so
+///    an idle ~500 MiB CUDA context with no models loaded is reused rather than spawning a second
+///    empty process, while any GPU actually holding models spreads the next preload to a freer GPU),
+/// 3. Existing compatible executor environment (`same_env`),
+/// 4. Exact free VRAM, then lowest GPU index.
+fn rank_load_ahead_starts(
+    candidates: impl IntoIterator<Item = usize>,
+    hosting: &[(usize, bool)],
+    free_by_start: &BTreeMap<usize, u64>,
+) -> Vec<usize> {
+    let mut starts: Vec<usize> = candidates.into_iter().collect();
+    starts.sort_by(|&a, &b| {
+        let key = |start: usize| {
+            let host = hosting.iter().find(|&&(s, _)| s == start);
+            let loaded_here = host.is_some_and(|&(_, loaded)| loaded);
+            let same_env = host.is_some();
+            let free_exact = free_by_start.get(&start).copied().unwrap_or(0);
+            let effective_free = free_exact.saturating_add(if same_env { IDLE_USE } else { 0 });
+            (
+                loaded_here,
+                effective_free,
+                same_env,
+                free_exact,
+                std::cmp::Reverse(start),
+            )
+        };
+        key(b).cmp(&key(a))
+    });
+    starts
 }
 
 /// Decision for overlapped background staging of the next queued GPU job (`P1 #4`).
@@ -1247,6 +1286,38 @@ mod tests {
                 margin
             ),
             QueuedPrewarmDecision::Cancel
+        );
+    }
+
+    #[test]
+    fn rank_load_ahead_starts_spreads_across_multi_gpu_by_free_vram() {
+        let gib = 1u64 << 30;
+
+        // 2x H100 `luluka` scenario: GPU 0 hosts the unified `cozy-runtime` executor with 4 other
+        // models loaded (28.3 GiB free), while GPU 1 is empty (80 GiB free). Must pick GPU 1!
+        let free = BTreeMap::from([(0, 28 * gib), (1, 80 * gib)]);
+        assert_eq!(rank_load_ahead_starts(0..2, &[(0, false)], &free), vec![1, 0]);
+
+        // Both GPUs host unified executors with models loaded: pick the freer GPU (GPU 1: 60 GiB vs GPU 0: 35 GiB).
+        let free = BTreeMap::from([(0, 35 * gib), (1, 60 * gib)]);
+        assert_eq!(
+            rank_load_ahead_starts(0..2, &[(0, false), (1, false)], &free),
+            vec![1, 0]
+        );
+
+        // Construction is already loaded on GPU 0 (`loaded = true`): keep affinity on GPU 0.
+        let free = BTreeMap::from([(0, 28 * gib), (1, 80 * gib)]);
+        assert_eq!(rank_load_ahead_starts(0..2, &[(0, true)], &free), vec![0, 1]);
+
+        // Both GPUs empty, GPU 0 only holds an idle ~500 MiB CUDA context (`same_env = true`):
+        // reuse GPU 0 rather than spawning an unnecessary duplicate process on GPU 1.
+        let free = BTreeMap::from([(0, 80 * gib - (512 << 20)), (1, 80 * gib)]);
+        assert_eq!(rank_load_ahead_starts(0..2, &[(0, false)], &free), vec![0, 1]);
+
+        // Free VRAM unknown: fall back to compatible executor, then lowest GPU index.
+        assert_eq!(
+            rank_load_ahead_starts(0..3, &[(1, false)], &BTreeMap::new()),
+            vec![1, 0, 2]
         );
     }
 }

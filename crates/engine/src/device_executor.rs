@@ -1053,7 +1053,14 @@ impl DeviceExecutor {
                 None if frame.reply == "prepare_request" => {
                     let mut state = self.lookahead.lock().unwrap();
                     let Some(queued) = state.queued.as_mut().filter(|q| q.command.request_id == frame.request_id) else {
-                        return Err(io::Error::other("unexpected queued preparation reply"));
+                        return Err(io::Error::other(format!(
+                            "unexpected queued preparation reply (reply_request_id={:?}, expected_request_id={:?}, ok={}, code={:?}, detail={:?})",
+                            frame.request_id,
+                            request.unwrap_or(""),
+                            frame.ok,
+                            frame.code,
+                            frame.detail,
+                        )));
                     };
                     tracing::info!(request = %frame.request_id, ok = frame.ok, "request lookahead ready");
                     if queued.canceled {
@@ -1062,7 +1069,16 @@ impl DeviceExecutor {
                         queued.reply = Some(frame);
                     }
                 }
-                None => return Err(io::Error::other("out-of-order stock executor reply")),
+                None => return Err(io::Error::other(format!(
+                    "out-of-order stock executor reply (reply={:?}, expected={:?}, reply_request_id={:?}, expected_request_id={:?}, ok={}, code={:?}, detail={:?})",
+                    frame.reply,
+                    command.name(),
+                    frame.request_id,
+                    request.unwrap_or(""),
+                    frame.ok,
+                    frame.code,
+                    frame.detail,
+                ))),
             }
         }
     }

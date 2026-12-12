@@ -398,7 +398,8 @@ fn theirs(device: i32, came: usize) -> usize {
 
 fn idle_peers_gave(device: i32, bytes: usize) -> bool {
     #[cfg(target_os = "linux")]
-    return crate::cooperative::peers_idle(device) && crate::cooperative::ask_idle_peers(device, bytes);
+    return crate::cooperative::reclaim_external(device, bytes as u64) > 0
+        || (crate::cooperative::peers_idle(device) && crate::cooperative::ask_idle_peers(device, bytes));
     #[cfg(target_os = "windows")]
     return crate::cooperative::reclaim_external(device, bytes as u64) > 0;
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
