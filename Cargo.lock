@@ -1666,6 +1666,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "face-swap"
+version = "0.29.0-dev"
+dependencies = [
+ "face-detailer",
+ "serde",
+ "strassen",
+ "strassen-media",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "faer"
 version = "0.24.4"
 dependencies = [
