@@ -15,6 +15,7 @@ import { useCanvasStore, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, heldBeyond, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { Answer, Spread, Thumb, useWords } from "./Media"
 import { MentionText } from "./MentionText"
+import { promptPlaceholder } from "./promptTemplates"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { RenderTime } from "./RenderTime"
 import { makes, makingRun, watched } from "./shown"
@@ -100,7 +101,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       field={field}
       value={said(bound.value)}
       label={label}
-      placeholder={field.placeholder ?? undefined}
+      placeholder={promptPlaceholder(view.asset?.tool, place, field.placeholder)}
       missing={view.asset?.missing ?? []}
       focus={focus}
       thumbs={!inFrame}

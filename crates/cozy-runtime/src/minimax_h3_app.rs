@@ -346,7 +346,11 @@ impl MinimaxH3Request {
                             if beats.len() == 1 && summary_txt.is_empty() {
                                 raw_single_beat = Some(txt.clone());
                             }
-                            let prefix = if beat_lines.is_empty() { "[Shot 1] " } else { "" };
+                            let prefix = if beat_lines.is_empty() && !txt.starts_with("[Shot ") {
+                                "[Shot 1] "
+                            } else {
+                                ""
+                            };
                             if total_dur_s > 0 {
                                 let mins = total_dur_s / 60;
                                 let secs = total_dur_s % 60;
@@ -7793,5 +7797,20 @@ mod tests {
         assert!(req_9_16.prompt.contains("summary:\nNeon rain in Tokyo"));
         assert!(req_9_16.prompt.contains("[Shot 1] Wide shot of wet crosswalk"));
         assert!(req_9_16.prompt.contains("At 00:04.000, Close-up of ripples in a puddle"));
+
+        // A beat that already begins with `[Shot 1]` alongside a `summary` must not double-prefix `[Shot 1] [Shot 1]`.
+        let req_prefixed = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": {"text": "A sunlit harbor pier at golden hour"},
+                "beats": [
+                    {"duration": 15, "description": {"text": "[Shot 1] Medium shot of a sailor coiling rope."}}
+                ]
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert!(req_prefixed.prompt.contains("[Shot 1] Medium shot of a sailor coiling rope."));
+        assert!(!req_prefixed.prompt.contains("[Shot 1] [Shot 1]"));
     }
 }

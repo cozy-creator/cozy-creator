@@ -5,6 +5,7 @@ import { say } from "../ui/notes"
 import type { Asset, Imported, Card, Tool, Opened } from "../api/calcifer"
 import { CARD_WIDTH, type CanvasStore, type CarriedFile, type MediaKind, type Pushes, type Stage } from "./CanvasStore"
 import { startingFields, TEXT_TOOL } from "./controls"
+import { starterPromptFields } from "./promptTemplates"
 import { type CopiedBox, copyOf } from "./copy"
 import { asName, nameKey, stemName } from "./names"
 import { pictureSize } from "./pictureSize"
@@ -107,7 +108,8 @@ export class Placer {
     const at = { x: Math.round(point.x - CARD_WIDTH / 2), y: Math.round(point.y - 16) }
     const text = tool.id === TEXT_TOOL.id
     const timeline = tool.fields.some((field) => field.type === "timeline") ? { fps: 24, tracks: [{ clips: [] }] } : undefined
-    return this.box(asName(tool.name ?? tool.label), { kind: tool.makes, tool: text ? undefined : tool.id, fields: text ? { text: "", node_kind: "text" } : { ...startingFields(tool), ...fields, node_kind: tool.makes }, timeline }, at, `Couldn't place ${tool.label}`)
+    const initial = { ...startingFields(tool), ...starterPromptFields(tool) }
+    return this.box(asName(tool.name ?? tool.label), { kind: tool.makes, tool: text ? undefined : tool.id, fields: text ? { text: "", node_kind: "text" } : { ...initial, ...fields, node_kind: tool.makes }, timeline }, at, `Couldn't place ${tool.label}`)
   }
 
   /** An asset that holds these, there at once, with nothing made yet. */

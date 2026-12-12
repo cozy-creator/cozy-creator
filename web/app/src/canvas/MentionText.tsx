@@ -258,7 +258,12 @@ export function MentionText({
   }, [])
 
   const emit = useCallback(() => {
-    if (box.current) onDraft(read(box.current))
+    const el = box.current
+    if (!el) return
+    const text = read(el)
+    // Chromium leaves a trailing `<br>` after clearing multi-line contentEditable text, hiding `:empty::before` placeholders.
+    if (!text && el.childNodes.length) el.replaceChildren()
+    onDraft(text)
   }, [onDraft])
 
   /** Words where `at` says, else at the end, spaced from what's beside them: a trigger clicked on its LoRA's row. */
