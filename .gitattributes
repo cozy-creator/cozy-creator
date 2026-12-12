@@ -1,2 +1,5 @@
 # Preserve upstream bytes and license text in the pinned numerical dependency.
 vendor/faer/** -whitespace linguist-vendored
+
+# Keep patch files LF-only across Windows checkouts (core.autocrlf=true) so `git apply` matches LF upstreams.
+*.patch text eol=lf
