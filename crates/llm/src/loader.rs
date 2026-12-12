@@ -1039,7 +1039,7 @@ pub struct GgufMetadataPlan {
     pub version: u32,
     pub kv: Vec<(String, GgufValue)>,
     pub tensors: Vec<MappedTensor>,
-    tensor_index: BTreeMap<String, usize>,
+    pub(crate) tensor_index: BTreeMap<String, usize>,
 }
 
 /// Wire layout of `tfs import`'s `<file>.gguf.json` asset (mirrors `tensorfs::import::gguf::Meta`).
@@ -1835,15 +1835,24 @@ impl GgufMetadataPlan {
                 cozy_key,
                 logical_dtype,
             } => {
-                if info.qwen35_v_reorder.is_none()
-                    && (info.permute_heads.is_none() || info.ne.len() == 2)
-                {
-                    let handled = try_transcode_fp8_rowwise_to_q8_0(
+                let fast_eligible = (info.permute_heads.is_none() || info.ne.len() == 2)
+                    && (info.permute_heads.is_none() || info.qwen35_v_reorder.is_none());
+                if fast_eligible {
+                    let col_reorder = match info.qwen35_v_reorder {
+                        Some(Qwen35VReorder::Cols {
+                            num_k_heads,
+                            num_v_per_k,
+                            head_dim,
+                        }) => Some((num_k_heads, num_v_per_k, head_dim)),
+                        _ => None,
+                    };
+                    let handled = try_transcode_fp8_to_q8_0(
                         ck,
                         component,
                         cozy_key,
                         logical_dtype,
                         &info.ne,
+                        col_reorder,
                         dst,
                     )? || try_transcode_int8_to_q8_0(
                         ck,
@@ -1851,6 +1860,7 @@ impl GgufMetadataPlan {
                         cozy_key,
                         logical_dtype,
                         &info.ne,
+                        col_reorder,
                         dst,
                     )?;
                     if handled {
@@ -1858,6 +1868,25 @@ impl GgufMetadataPlan {
                             let rows = info.ne[1];
                             let permuted = permute_qk_rows(dst, rows, heads)?;
                             dst.copy_from_slice(&permuted);
+                        }
+                        if let Some(reorder @ Qwen35VReorder::Rows { .. }) = info.qwen35_v_reorder {
+                            let rows = info.ne[1];
+                            let row_dst_bytes = (dst.len() as u64)
+                                .checked_div(rows)
+                                .and_then(|v| usize::try_from(v).ok())
+                                .ok_or_else(|| {
+                                    LoadError::Metadata(format!(
+                                        "qwen35 row byte width overflow for `{llama_name}`"
+                                    ))
+                                })?;
+                            let reordered = reorder_qwen35_v_heads(
+                                dst,
+                                &[1, rows],
+                                row_dst_bytes,
+                                reorder,
+                                llama_name,
+                            )?;
+                            dst.copy_from_slice(&reordered);
                         }
                         return Ok(());
                     }
@@ -2122,19 +2151,89 @@ fn round_logical_finite(logical_dtype: &Dtype, f: f32) -> f32 {
     if rounded.is_finite() { rounded } else { 0.0 }
 }
 
-/// Fused multi-threaded fast path for `fp8.rowwise` (`F8_E4M3` / `F8_E5M2` weights +
-/// `F32` / `BF16` / `F16` per-row scales) straight into `GGML_TYPE_Q8_0` blocks, bypassing the
-/// intermediate full-tensor logical decode allocation while remaining bit-identical to
-/// `ck.read` + `pack_logical_to_q8_0`.
+/// Validate an optional `Qwen35VReorder::Cols` descriptor `(num_k_heads, num_v_per_k, head_dim)`
+/// against a 2D matrix width `cols`, returning `Some((k_heads, v_per_k, h_dim))` in `usize` when
+/// column reordering should be applied per row before Q8_0 block packing.
+fn validate_qwen35_col_reorder(
+    ne: &[u64],
+    cols: usize,
+    col_reorder: Option<(u64, u64, u64)>,
+) -> Option<Option<(usize, usize, usize)>> {
+    let Some((num_k_heads, num_v_per_k, head_dim)) = col_reorder else {
+        return Some(None);
+    };
+    if ne.len() != 2 {
+        return None;
+    }
+    let k_heads = usize::try_from(num_k_heads).ok()?;
+    let v_per_k = usize::try_from(num_v_per_k).ok()?;
+    let h_dim = usize::try_from(head_dim).ok()?;
+    let total = k_heads.checked_mul(v_per_k)?.checked_mul(h_dim)?;
+    if total != cols {
+        return None;
+    }
+    Some(Some((k_heads, v_per_k, h_dim)))
+}
+
+/// Pack one L1-resident decoded `row_vals` slice (`len == cols`, multiple of 32) into `row_dst`,
+/// applying optional Qwen3.5 V-head column permutation `(k, r) -> (r, k)` before Q8_0 packing.
+#[inline]
+fn pack_f32_row_to_q8_0(
+    row_vals: &[f32],
+    row_reordered: &mut Vec<f32>,
+    col_reorder: Option<(usize, usize, usize)>,
+    row_dst: &mut [u8],
+) {
+    let packed_src: &[f32] = if let Some((k_heads, v_per_k, h_dim)) = col_reorder {
+        row_reordered.resize(row_vals.len(), 0.0);
+        for k in 0..k_heads {
+            for r in 0..v_per_k {
+                let src_off = (k * v_per_k + r) * h_dim;
+                let dst_off = (r * k_heads + k) * h_dim;
+                row_reordered[dst_off..dst_off + h_dim]
+                    .copy_from_slice(&row_vals[src_off..src_off + h_dim]);
+            }
+        }
+        row_reordered.as_slice()
+    } else {
+        row_vals
+    };
+    for (src_blk, dst_blk) in packed_src
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(row_dst.as_chunks_mut::<34>().0)
+    {
+        pack_q8_0_block_f32(src_blk, dst_blk);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Fp8FastMode {
+    Rowwise,
+    Tensorwise,
+    Columnwise,
+    Blockwise {
+        tile_r: usize,
+        tile_c: usize,
+        scale_cols: usize,
+    },
+}
+
+/// Fused multi-threaded fast path for `fp8.rowwise`, `fp8.tensorwise`, `fp8.columnwise`, and
+/// `fp8.blockwise` straight into `GGML_TYPE_Q8_0` blocks (including optional Qwen3.5 V-head
+/// column reorder), bypassing single-threaded full-tensor `ck.read` allocations while remaining
+/// bit-identical to `ck.read` + `reorder_qwen35_v_heads` + `pack_logical_to_q8_0`.
 ///
 /// Returns `Ok(true)` if the fast path handled the tensor, or `Ok(false)` to fall back to the
 /// generic `ck.read` + `pack_logical_to_q8_0` path.
-fn try_transcode_fp8_rowwise_to_q8_0(
+fn try_transcode_fp8_to_q8_0(
     ck: &Checkpoint,
     component: &str,
     cozy_key: &str,
     logical_dtype: &Dtype,
     ne: &[u64],
+    col_reorder: Option<(u64, u64, u64)>,
     dst: &mut [u8],
 ) -> Result<bool> {
     if !matches!(logical_dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) || ne.len() < 2 {
@@ -2149,28 +2248,15 @@ fn try_transcode_fp8_rowwise_to_q8_0(
     let Body::Encoded { encoding, parts } = &tensor.body else {
         return Ok(false);
     };
-    if encoding.scheme != "fp8.rowwise" || !encoding.params.is_empty() || parts.len() != 2 {
-        return Ok(false);
-    }
-    let Some(wp) = parts.iter().find(|p| p.role == "weight") else {
-        return Ok(false);
-    };
-    let Some(sp) = parts.iter().find(|p| p.role == "scale") else {
-        return Ok(false);
-    };
-    if wp.shape != tensor.shape
-        || !matches!(wp.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2)
-        || !matches!(sp.dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16)
-    {
-        return Ok(false);
-    }
-
     let Ok(cols) = usize::try_from(ne[0]) else {
         return Ok(false);
     };
     if cols == 0 || !cols.is_multiple_of(32) {
         return Ok(false);
     }
+    let Some(col_reorder_usize) = validate_qwen35_col_reorder(ne, cols, col_reorder) else {
+        return Ok(false);
+    };
     let Some(rows) = ne[1..].iter().try_fold(1usize, |acc, &d| {
         usize::try_from(d).ok().and_then(|v| acc.checked_mul(v))
     }) else {
@@ -2179,18 +2265,91 @@ fn try_transcode_fp8_rowwise_to_q8_0(
     if rows == 0 {
         return Ok(false);
     }
+
+    let (mode, expected_scales) = match encoding.scheme.as_str() {
+        "fp8.rowwise" => {
+            if !encoding.params.is_empty() || parts.len() != 2 {
+                return Ok(false);
+            }
+            (Fp8FastMode::Rowwise, rows)
+        }
+        "fp8.tensorwise" => {
+            let valid_parts = parts.len() == 2
+                || (parts.len() == 3 && parts.iter().any(|p| p.role == "input_scale"));
+            if !encoding.params.is_empty() || !valid_parts {
+                return Ok(false);
+            }
+            (Fp8FastMode::Tensorwise, 1)
+        }
+        "fp8.columnwise" => {
+            if !encoding.params.is_empty() || parts.len() != 2 {
+                return Ok(false);
+            }
+            (Fp8FastMode::Columnwise, cols)
+        }
+        "fp8.blockwise" => {
+            if encoding.params.len() != 1 || parts.len() != 2 || ne.len() != 2 {
+                return Ok(false);
+            }
+            let Some(tensorfs::format::Value::List(bs)) = encoding.params.get("block_size") else {
+                return Ok(false);
+            };
+            if bs.len() != 2 {
+                return Ok(false);
+            }
+            let (Some(tile_r), Some(tile_c)) = (
+                bs[0].as_u64().and_then(|v| usize::try_from(v).ok()),
+                bs[1].as_u64().and_then(|v| usize::try_from(v).ok()),
+            ) else {
+                return Ok(false);
+            };
+            if tile_r == 0 || tile_c == 0 {
+                return Ok(false);
+            }
+            let scale_rows = rows.div_ceil(tile_r);
+            let scale_cols = cols.div_ceil(tile_c);
+            let Some(expected) = scale_rows.checked_mul(scale_cols) else {
+                return Ok(false);
+            };
+            (
+                Fp8FastMode::Blockwise {
+                    tile_r,
+                    tile_c,
+                    scale_cols,
+                },
+                expected,
+            )
+        }
+        _ => return Ok(false),
+    };
+
+    let Some(wp) = parts.iter().find(|p| p.role == "weight") else {
+        return Ok(false);
+    };
+    let Some(sp) = parts.iter().find(|p| p.role == "scale") else {
+        return Ok(false);
+    };
+    let weight_dtype_ok = match mode {
+        Fp8FastMode::Blockwise { .. } => wp.dtype == Dtype::F8_E4M3,
+        _ => matches!(wp.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2),
+    };
+    let scale_elem_bytes = match sp.dtype {
+        Dtype::F32 => 4usize,
+        Dtype::BF16 | Dtype::F16 => 2usize,
+        Dtype::F8_E8M0 if matches!(mode, Fp8FastMode::Blockwise { .. }) => 1usize,
+        _ => return Ok(false),
+    };
+    if wp.shape != tensor.shape || !weight_dtype_ok {
+        return Ok(false);
+    }
+
     let Some(total_elems) = rows.checked_mul(cols) else {
         return Ok(false);
     };
     if wp.length != total_elems as u64 {
         return Ok(false);
     }
-    let scale_elem_bytes = match sp.dtype {
-        Dtype::F32 => 4usize,
-        Dtype::BF16 | Dtype::F16 => 2usize,
-        _ => return Ok(false),
-    };
-    let Some(expected_scale_bytes) = rows.checked_mul(scale_elem_bytes) else {
+    let Some(expected_scale_bytes) = expected_scales.checked_mul(scale_elem_bytes) else {
         return Ok(false);
     };
     if sp.length != expected_scale_bytes as u64 {
@@ -2217,28 +2376,10 @@ fn try_transcode_fp8_rowwise_to_q8_0(
     ])
     .map_err(|e| wrap_checkpoint_tensor_err(ck, Some(component), cozy_key, e))?;
 
-    let scales: Vec<f32> = match sp.dtype {
-        Dtype::F32 => scale_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect(),
-        Dtype::BF16 => scale_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| decode::elem::bf16(u16::from_le_bytes(*b)))
-            .collect(),
-        Dtype::F16 => scale_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| decode::elem::f16(u16::from_le_bytes(*b)))
-            .collect(),
-        _ => unreachable!(),
+    let Some(scales) = decode_scales_f32(&sp.dtype, &scale_bytes) else {
+        return Ok(false);
     };
-    if scales.len() != rows {
+    if scales.len() != expected_scales {
         return Ok(false);
     }
 
@@ -2248,23 +2389,179 @@ fn try_transcode_fp8_rowwise_to_q8_0(
         _ => unreachable!(),
     };
 
-    let pack_rows = |w_slice: &[u8], s_slice: &[f32], d_slice: &mut [u8]| {
-        for ((row_w, &row_scale), row_dst) in w_slice
-            .chunks_exact(cols)
-            .zip(s_slice.iter())
-            .zip(d_slice.chunks_exact_mut(row_dst_bytes))
-        {
-            for (src_blk, dst_blk) in row_w
-                .as_chunks::<32>()
-                .0
-                .iter()
-                .zip(row_dst.as_chunks_mut::<34>().0)
-            {
-                let mut vals = [0.0f32; 32];
-                for (v, &code) in vals.iter_mut().zip(src_blk.iter()) {
-                    *v = round_logical_finite(logical_dtype, lut[code as usize] * row_scale);
+    let pack_rows = |row_start: usize, w_slice: &[u8], s_slice: &[f32], d_slice: &mut [u8]| {
+        let mut row_vals = if col_reorder_usize.is_some() {
+            vec![0.0f32; cols]
+        } else {
+            Vec::new()
+        };
+        let mut row_reordered = Vec::new();
+        match mode {
+            Fp8FastMode::Rowwise => {
+                for ((row_w, &row_scale), row_dst) in w_slice
+                    .chunks_exact(cols)
+                    .zip(s_slice.iter())
+                    .zip(d_slice.chunks_exact_mut(row_dst_bytes))
+                {
+                    if col_reorder_usize.is_some() {
+                        for (v, &code) in row_vals.iter_mut().zip(row_w.iter()) {
+                            *v = round_logical_finite(logical_dtype, lut[code as usize] * row_scale);
+                        }
+                        pack_f32_row_to_q8_0(
+                            &row_vals,
+                            &mut row_reordered,
+                            col_reorder_usize,
+                            row_dst,
+                        );
+                    } else {
+                        for (src_blk, dst_blk) in row_w
+                            .as_chunks::<32>()
+                            .0
+                            .iter()
+                            .zip(row_dst.as_chunks_mut::<34>().0)
+                        {
+                            let mut vals = [0.0f32; 32];
+                            for (v, &code) in vals.iter_mut().zip(src_blk.iter()) {
+                                *v = round_logical_finite(
+                                    logical_dtype,
+                                    lut[code as usize] * row_scale,
+                                );
+                            }
+                            pack_q8_0_block_f32(&vals, dst_blk);
+                        }
+                    }
                 }
-                pack_q8_0_block_f32(&vals, dst_blk);
+            }
+            Fp8FastMode::Tensorwise => {
+                let tensor_scale = s_slice[0];
+                for (row_w, row_dst) in w_slice
+                    .chunks_exact(cols)
+                    .zip(d_slice.chunks_exact_mut(row_dst_bytes))
+                {
+                    if col_reorder_usize.is_some() {
+                        for (v, &code) in row_vals.iter_mut().zip(row_w.iter()) {
+                            *v = round_logical_finite(
+                                logical_dtype,
+                                lut[code as usize] * tensor_scale,
+                            );
+                        }
+                        pack_f32_row_to_q8_0(
+                            &row_vals,
+                            &mut row_reordered,
+                            col_reorder_usize,
+                            row_dst,
+                        );
+                    } else {
+                        for (src_blk, dst_blk) in row_w
+                            .as_chunks::<32>()
+                            .0
+                            .iter()
+                            .zip(row_dst.as_chunks_mut::<34>().0)
+                        {
+                            let mut vals = [0.0f32; 32];
+                            for (v, &code) in vals.iter_mut().zip(src_blk.iter()) {
+                                *v = round_logical_finite(
+                                    logical_dtype,
+                                    lut[code as usize] * tensor_scale,
+                                );
+                            }
+                            pack_q8_0_block_f32(&vals, dst_blk);
+                        }
+                    }
+                }
+            }
+            Fp8FastMode::Columnwise => {
+                for (row_w, row_dst) in w_slice
+                    .chunks_exact(cols)
+                    .zip(d_slice.chunks_exact_mut(row_dst_bytes))
+                {
+                    if col_reorder_usize.is_some() {
+                        for ((v, &code), &cs) in
+                            row_vals.iter_mut().zip(row_w.iter()).zip(s_slice.iter())
+                        {
+                            *v = round_logical_finite(logical_dtype, lut[code as usize] * cs);
+                        }
+                        pack_f32_row_to_q8_0(
+                            &row_vals,
+                            &mut row_reordered,
+                            col_reorder_usize,
+                            row_dst,
+                        );
+                    } else {
+                        for ((src_blk, col_scales), dst_blk) in row_w
+                            .as_chunks::<32>()
+                            .0
+                            .iter()
+                            .zip(s_slice.as_chunks::<32>().0.iter())
+                            .zip(row_dst.as_chunks_mut::<34>().0)
+                        {
+                            let mut vals = [0.0f32; 32];
+                            for ((v, &code), &cs) in vals
+                                .iter_mut()
+                                .zip(src_blk.iter())
+                                .zip(col_scales.iter())
+                            {
+                                *v = round_logical_finite(logical_dtype, lut[code as usize] * cs);
+                            }
+                            pack_q8_0_block_f32(&vals, dst_blk);
+                        }
+                    }
+                }
+            }
+            Fp8FastMode::Blockwise {
+                tile_r,
+                tile_c,
+                scale_cols,
+            } => {
+                for (local_r, (row_w, row_dst)) in w_slice
+                    .chunks_exact(cols)
+                    .zip(d_slice.chunks_exact_mut(row_dst_bytes))
+                    .enumerate()
+                {
+                    let scale_row = &s_slice[((row_start + local_r) / tile_r) * scale_cols..];
+                    if col_reorder_usize.is_some() {
+                        for (c, (v, &code)) in row_vals.iter_mut().zip(row_w.iter()).enumerate() {
+                            let sc = scale_row[c / tile_c];
+                            *v = round_logical_finite(logical_dtype, lut[code as usize] * sc);
+                        }
+                        pack_f32_row_to_q8_0(
+                            &row_vals,
+                            &mut row_reordered,
+                            col_reorder_usize,
+                            row_dst,
+                        );
+                    } else {
+                        for (blk_idx, (src_blk, dst_blk)) in row_w
+                            .as_chunks::<32>()
+                            .0
+                            .iter()
+                            .zip(row_dst.as_chunks_mut::<34>().0)
+                            .enumerate()
+                        {
+                            let col_base = blk_idx * 32;
+                            let mut vals = [0.0f32; 32];
+                            if tile_c >= 32 && (col_base / tile_c) == ((col_base + 31) / tile_c) {
+                                let sc = scale_row[col_base / tile_c];
+                                for (v, &code) in vals.iter_mut().zip(src_blk.iter()) {
+                                    *v = round_logical_finite(
+                                        logical_dtype,
+                                        lut[code as usize] * sc,
+                                    );
+                                }
+                            } else {
+                                for (k, (v, &code)) in vals.iter_mut().zip(src_blk.iter()).enumerate()
+                                {
+                                    let sc = scale_row[(col_base + k) / tile_c];
+                                    *v = round_logical_finite(
+                                        logical_dtype,
+                                        lut[code as usize] * sc,
+                                    );
+                                }
+                            }
+                            pack_q8_0_block_f32(&vals, dst_blk);
+                        }
+                    }
+                }
             }
         }
     };
@@ -2281,23 +2578,59 @@ fn try_transcode_fp8_rowwise_to_q8_0(
     };
 
     if threads <= 1 {
-        pack_rows(&weight_bytes, &scales, dst);
+        pack_rows(0, &weight_bytes, &scales, dst);
     } else {
         let rows_per_chunk = rows.div_ceil(threads);
         let w_chunk_bytes = rows_per_chunk * cols;
         let d_chunk_bytes = rows_per_chunk * row_dst_bytes;
-        std::thread::scope(|scope| {
-            for ((w_chunk, s_chunk), d_chunk) in weight_bytes
-                .chunks(w_chunk_bytes)
-                .zip(scales.chunks(rows_per_chunk))
-                .zip(dst.chunks_mut(d_chunk_bytes))
-            {
-                scope.spawn(move || pack_rows(w_chunk, s_chunk, d_chunk));
+        let scales_ref = &scales;
+        std::thread::scope(|scope| match mode {
+            Fp8FastMode::Rowwise => {
+                for (chunk_idx, ((w_chunk, s_chunk), d_chunk)) in weight_bytes
+                    .chunks(w_chunk_bytes)
+                    .zip(scales_ref.chunks(rows_per_chunk))
+                    .zip(dst.chunks_mut(d_chunk_bytes))
+                    .enumerate()
+                {
+                    let row_start = chunk_idx * rows_per_chunk;
+                    scope.spawn(move || pack_rows(row_start, w_chunk, s_chunk, d_chunk));
+                }
+            }
+            Fp8FastMode::Tensorwise | Fp8FastMode::Columnwise | Fp8FastMode::Blockwise { .. } => {
+                for (chunk_idx, (w_chunk, d_chunk)) in weight_bytes
+                    .chunks(w_chunk_bytes)
+                    .zip(dst.chunks_mut(d_chunk_bytes))
+                    .enumerate()
+                {
+                    let row_start = chunk_idx * rows_per_chunk;
+                    scope.spawn(move || pack_rows(row_start, w_chunk, scales_ref, d_chunk));
+                }
             }
         });
     }
 
     Ok(true)
+}
+
+#[cfg(test)]
+fn try_transcode_fp8_rowwise_to_q8_0(
+    ck: &Checkpoint,
+    component: &str,
+    cozy_key: &str,
+    logical_dtype: &Dtype,
+    ne: &[u64],
+    dst: &mut [u8],
+) -> Result<bool> {
+    try_transcode_fp8_to_q8_0(ck, component, cozy_key, logical_dtype, ne, None, dst)
+}
+
+#[inline]
+fn decode_e8m0(b: u8) -> f32 {
+    match b {
+        255 => f32::NAN,
+        0 => f32::from_bits(1 << 22),
+        _ => f32::from_bits((b as u32) << 23),
+    }
 }
 
 #[inline]
@@ -2327,6 +2660,7 @@ fn decode_scales_f32(dtype: &Dtype, scale_bytes: &[u8]) -> Option<Vec<f32>> {
                 .map(|b| decode::elem::f16(u16::from_le_bytes(*b)))
                 .collect(),
         ),
+        Dtype::F8_E8M0 => Some(scale_bytes.iter().copied().map(decode_e8m0).collect()),
         _ => None,
     }
 }
@@ -2368,14 +2702,16 @@ enum Int8FastMode {
 
 /// Fused multi-threaded fast path for `int8.rowwise`, `int8.tensorwise`, `int8.columnwise`, and
 /// `int8.convrot` (`I8` weights + `F32` / `BF16` / `F16` scales) straight into `GGML_TYPE_Q8_0`
-/// blocks, bypassing single-threaded full-tensor `ck.read` allocations while remaining
-/// bit-identical to `ck.read` + `pack_logical_to_q8_0`.
+/// blocks (including optional Qwen3.5 V-head column reorder), bypassing single-threaded full-tensor
+/// `ck.read` allocations while remaining bit-identical to `ck.read` + `reorder_qwen35_v_heads` +
+/// `pack_logical_to_q8_0`.
 fn try_transcode_int8_to_q8_0(
     ck: &Checkpoint,
     component: &str,
     cozy_key: &str,
     logical_dtype: &Dtype,
     ne: &[u64],
+    col_reorder: Option<(u64, u64, u64)>,
     dst: &mut [u8],
 ) -> Result<bool> {
     if !matches!(logical_dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) || ne.len() < 2 {
@@ -2397,6 +2733,9 @@ fn try_transcode_int8_to_q8_0(
     if cols == 0 || !cols.is_multiple_of(32) {
         return Ok(false);
     }
+    let Some(col_reorder_usize) = validate_qwen35_col_reorder(ne, cols, col_reorder) else {
+        return Ok(false);
+    };
     let Some(rows) = ne[1..].iter().try_fold(1usize, |acc, &d| {
         usize::try_from(d).ok().and_then(|v| acc.checked_mul(v))
     }) else {
@@ -2510,98 +2849,171 @@ fn try_transcode_int8_to_q8_0(
         return Ok(false);
     }
 
-    let pack_rows = |w_slice: &[u8], s_slice: &[f32], d_slice: &mut [u8]| match mode {
-        Int8FastMode::Rowwise => {
-            for ((row_w, &row_scale), row_dst) in w_slice
-                .chunks_exact(cols)
-                .zip(s_slice.iter())
-                .zip(d_slice.chunks_exact_mut(row_dst_bytes))
-            {
-                for (src_blk, dst_blk) in row_w
-                    .as_chunks::<32>()
-                    .0
-                    .iter()
-                    .zip(row_dst.as_chunks_mut::<34>().0)
+    let pack_rows = |w_slice: &[u8], s_slice: &[f32], d_slice: &mut [u8]| {
+        let mut row_vals = if col_reorder_usize.is_some() {
+            vec![0.0f32; cols]
+        } else {
+            Vec::new()
+        };
+        let mut row_reordered = Vec::new();
+        match mode {
+            Int8FastMode::Rowwise => {
+                for ((row_w, &row_scale), row_dst) in w_slice
+                    .chunks_exact(cols)
+                    .zip(s_slice.iter())
+                    .zip(d_slice.chunks_exact_mut(row_dst_bytes))
                 {
-                    let mut vals = [0.0f32; 32];
-                    for (v, &code) in vals.iter_mut().zip(src_blk.iter()) {
-                        *v = round_logical_finite(logical_dtype, f32::from(code as i8) * row_scale);
-                    }
-                    pack_q8_0_block_f32(&vals, dst_blk);
-                }
-            }
-        }
-        Int8FastMode::Tensorwise => {
-            let tensor_scale = s_slice[0];
-            for (row_w, row_dst) in w_slice
-                .chunks_exact(cols)
-                .zip(d_slice.chunks_exact_mut(row_dst_bytes))
-            {
-                for (src_blk, dst_blk) in row_w
-                    .as_chunks::<32>()
-                    .0
-                    .iter()
-                    .zip(row_dst.as_chunks_mut::<34>().0)
-                {
-                    let mut vals = [0.0f32; 32];
-                    for (v, &code) in vals.iter_mut().zip(src_blk.iter()) {
-                        *v = round_logical_finite(
-                            logical_dtype,
-                            f32::from(code as i8) * tensor_scale,
+                    if col_reorder_usize.is_some() {
+                        for (v, &code) in row_vals.iter_mut().zip(row_w.iter()) {
+                            *v = round_logical_finite(
+                                logical_dtype,
+                                f32::from(code as i8) * row_scale,
+                            );
+                        }
+                        pack_f32_row_to_q8_0(
+                            &row_vals,
+                            &mut row_reordered,
+                            col_reorder_usize,
+                            row_dst,
                         );
+                    } else {
+                        for (src_blk, dst_blk) in row_w
+                            .as_chunks::<32>()
+                            .0
+                            .iter()
+                            .zip(row_dst.as_chunks_mut::<34>().0)
+                        {
+                            let mut vals = [0.0f32; 32];
+                            for (v, &code) in vals.iter_mut().zip(src_blk.iter()) {
+                                *v = round_logical_finite(
+                                    logical_dtype,
+                                    f32::from(code as i8) * row_scale,
+                                );
+                            }
+                            pack_q8_0_block_f32(&vals, dst_blk);
+                        }
                     }
-                    pack_q8_0_block_f32(&vals, dst_blk);
                 }
             }
-        }
-        Int8FastMode::Columnwise => {
-            for (row_w, row_dst) in w_slice
-                .chunks_exact(cols)
-                .zip(d_slice.chunks_exact_mut(row_dst_bytes))
-            {
-                for ((src_blk, col_scales), dst_blk) in row_w
-                    .as_chunks::<32>()
-                    .0
-                    .iter()
-                    .zip(s_slice.as_chunks::<32>().0.iter())
-                    .zip(row_dst.as_chunks_mut::<34>().0)
+            Int8FastMode::Tensorwise => {
+                let tensor_scale = s_slice[0];
+                for (row_w, row_dst) in w_slice
+                    .chunks_exact(cols)
+                    .zip(d_slice.chunks_exact_mut(row_dst_bytes))
                 {
-                    let mut vals = [0.0f32; 32];
-                    for ((v, &code), &cs) in vals
-                        .iter_mut()
-                        .zip(src_blk.iter())
-                        .zip(col_scales.iter())
-                    {
-                        *v = round_logical_finite(logical_dtype, f32::from(code as i8) * cs);
+                    if col_reorder_usize.is_some() {
+                        for (v, &code) in row_vals.iter_mut().zip(row_w.iter()) {
+                            *v = round_logical_finite(
+                                logical_dtype,
+                                f32::from(code as i8) * tensor_scale,
+                            );
+                        }
+                        pack_f32_row_to_q8_0(
+                            &row_vals,
+                            &mut row_reordered,
+                            col_reorder_usize,
+                            row_dst,
+                        );
+                    } else {
+                        for (src_blk, dst_blk) in row_w
+                            .as_chunks::<32>()
+                            .0
+                            .iter()
+                            .zip(row_dst.as_chunks_mut::<34>().0)
+                        {
+                            let mut vals = [0.0f32; 32];
+                            for (v, &code) in vals.iter_mut().zip(src_blk.iter()) {
+                                *v = round_logical_finite(
+                                    logical_dtype,
+                                    f32::from(code as i8) * tensor_scale,
+                                );
+                            }
+                            pack_q8_0_block_f32(&vals, dst_blk);
+                        }
                     }
-                    pack_q8_0_block_f32(&vals, dst_blk);
                 }
             }
-        }
-        Int8FastMode::ConvRot { block, unit } => {
-            let mut row_q = vec![0i32; cols];
-            for ((row_w, &row_scale), row_dst) in w_slice
-                .chunks_exact(cols)
-                .zip(s_slice.iter())
-                .zip(d_slice.chunks_exact_mut(row_dst_bytes))
-            {
-                for (q, &code) in row_q.iter_mut().zip(row_w.iter()) {
-                    *q = i32::from(code as i8);
-                }
-                for h_blk in row_q.chunks_exact_mut(block) {
-                    kron_regular_h4_in_place(h_blk);
-                }
-                for (src_blk, dst_blk) in row_q
-                    .as_chunks::<32>()
-                    .0
-                    .iter()
-                    .zip(row_dst.as_chunks_mut::<34>().0)
+            Int8FastMode::Columnwise => {
+                for (row_w, row_dst) in w_slice
+                    .chunks_exact(cols)
+                    .zip(d_slice.chunks_exact_mut(row_dst_bytes))
                 {
-                    let mut vals = [0.0f32; 32];
-                    for (v, &y) in vals.iter_mut().zip(src_blk.iter()) {
-                        *v = round_logical_finite(logical_dtype, ((y as f32) * row_scale) * unit);
+                    if col_reorder_usize.is_some() {
+                        for ((v, &code), &cs) in
+                            row_vals.iter_mut().zip(row_w.iter()).zip(s_slice.iter())
+                        {
+                            *v = round_logical_finite(logical_dtype, f32::from(code as i8) * cs);
+                        }
+                        pack_f32_row_to_q8_0(
+                            &row_vals,
+                            &mut row_reordered,
+                            col_reorder_usize,
+                            row_dst,
+                        );
+                    } else {
+                        for ((src_blk, col_scales), dst_blk) in row_w
+                            .as_chunks::<32>()
+                            .0
+                            .iter()
+                            .zip(s_slice.as_chunks::<32>().0.iter())
+                            .zip(row_dst.as_chunks_mut::<34>().0)
+                        {
+                            let mut vals = [0.0f32; 32];
+                            for ((v, &code), &cs) in vals
+                                .iter_mut()
+                                .zip(src_blk.iter())
+                                .zip(col_scales.iter())
+                            {
+                                *v = round_logical_finite(logical_dtype, f32::from(code as i8) * cs);
+                            }
+                            pack_q8_0_block_f32(&vals, dst_blk);
+                        }
                     }
-                    pack_q8_0_block_f32(&vals, dst_blk);
+                }
+            }
+            Int8FastMode::ConvRot { block, unit } => {
+                let mut row_q = vec![0i32; cols];
+                for ((row_w, &row_scale), row_dst) in w_slice
+                    .chunks_exact(cols)
+                    .zip(s_slice.iter())
+                    .zip(d_slice.chunks_exact_mut(row_dst_bytes))
+                {
+                    for (q, &code) in row_q.iter_mut().zip(row_w.iter()) {
+                        *q = i32::from(code as i8);
+                    }
+                    for h_blk in row_q.chunks_exact_mut(block) {
+                        kron_regular_h4_in_place(h_blk);
+                    }
+                    if col_reorder_usize.is_some() {
+                        for (v, &y) in row_vals.iter_mut().zip(row_q.iter()) {
+                            *v = round_logical_finite(
+                                logical_dtype,
+                                ((y as f32) * row_scale) * unit,
+                            );
+                        }
+                        pack_f32_row_to_q8_0(
+                            &row_vals,
+                            &mut row_reordered,
+                            col_reorder_usize,
+                            row_dst,
+                        );
+                    } else {
+                        for (src_blk, dst_blk) in row_q
+                            .as_chunks::<32>()
+                            .0
+                            .iter()
+                            .zip(row_dst.as_chunks_mut::<34>().0)
+                        {
+                            let mut vals = [0.0f32; 32];
+                            for (v, &y) in vals.iter_mut().zip(src_blk.iter()) {
+                                *v = round_logical_finite(
+                                    logical_dtype,
+                                    ((y as f32) * row_scale) * unit,
+                                );
+                            }
+                            pack_q8_0_block_f32(&vals, dst_blk);
+                        }
+                    }
                 }
             }
         }
@@ -4667,7 +5079,7 @@ mod tests {
 
             let mut fast_dst = vec![0u8; nbytes];
             let handled =
-                try_transcode_int8_to_q8_0(&ck, "model", &key, l_dtype, &ne, &mut fast_dst)
+                try_transcode_int8_to_q8_0(&ck, "model", &key, l_dtype, &ne, None, &mut fast_dst)
                     .expect("int8 fast path should succeed");
             assert!(handled, "case {name} must hit fused int8 fast path");
 
@@ -4681,6 +5093,189 @@ mod tests {
                 "case {name}: fused int8 -> Q8_0 must be bit-identical to ck.read + pack_logical_to_q8_0"
             );
         }
+    }
+
+    #[test]
+    fn fused_fp8_blockwise_and_qwen35_v_reorder_match_reference_bit_for_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let mut chunk = Vec::<u8>::new();
+        let mut tensors = Vec::<Tensor>::new();
+        let mut push_bytes = |data: &[u8]| -> (u64, u64) {
+            let pad = (4096 - (chunk.len() % 4096)) % 4096;
+            chunk.resize(chunk.len() + pad, 0);
+            let off = chunk.len() as u64;
+            chunk.extend_from_slice(data);
+            (off, data.len() as u64)
+        };
+
+        // 1. fp8.blockwise [12, 64] with block_size=[4, 32] (F32 scales) + Qwen35VReorder::Cols (k=2, v_per_k=2, head_dim=16)
+        let rows = 12usize;
+        let cols = 64usize;
+        let w_fp8: Vec<u8> = (0..rows * cols)
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0x7e) as u8)
+            .collect();
+        let (w_off, w_len) = push_bytes(&w_fp8);
+        let scale_vals: Vec<f32> = (0..(rows / 4) * (cols / 32))
+            .map(|i| 0.05 + (i as f32) * 0.03)
+            .collect();
+        let scale_bytes: Vec<u8> = scale_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (s_off, s_len) = push_bytes(&scale_bytes);
+        tensors.push(Tensor {
+            key: "blk.0.ssm_out.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![rows as u64, cols as u64],
+            body: Body::Encoded {
+                encoding: Encoding {
+                    scheme: "fp8.blockwise".into(),
+                    params: BTreeMap::from([(
+                        "block_size".into(),
+                        tensorfs::format::Value::List(vec![
+                            tensorfs::format::Value::Int(4),
+                            tensorfs::format::Value::Int(32),
+                        ]),
+                    )]),
+                },
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: Dtype::F8_E4M3,
+                        shape: vec![rows as u64, cols as u64],
+                        chunk: 0,
+                        offset: w_off,
+                        length: w_len,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![(rows / 4) as u64, (cols / 32) as u64],
+                        chunk: 0,
+                        offset: s_off,
+                        length: s_len,
+                    },
+                ],
+            },
+        });
+
+        // 2. int8.convrot [12, 64] (rotation_size=16) + Qwen35VReorder::Cols (k=2, v_per_k=2, head_dim=16)
+        let w_i8: Vec<u8> = (0..rows * cols)
+            .map(|i| (((i.wrapping_mul(29) % 200) as i32) - 100) as i8 as u8)
+            .collect();
+        let (wi_off, wi_len) = push_bytes(&w_i8);
+        let s_row_bytes: Vec<u8> = (0..rows)
+            .flat_map(|r| (0.02 + r as f32 * 0.005).to_le_bytes())
+            .collect();
+        let (si_off, si_len) = push_bytes(&s_row_bytes);
+        tensors.push(Tensor {
+            key: "blk.1.ssm_out.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![rows as u64, cols as u64],
+            body: Body::Encoded {
+                encoding: Encoding {
+                    scheme: "int8.convrot".into(),
+                    params: BTreeMap::from([
+                        (
+                            "rotation".into(),
+                            tensorfs::format::Value::Str("kron_regular_h4".into()),
+                        ),
+                        ("rotation_size".into(), tensorfs::format::Value::Int(16)),
+                    ]),
+                },
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: Dtype::I8,
+                        shape: vec![rows as u64, cols as u64],
+                        chunk: 0,
+                        offset: wi_off,
+                        length: wi_len,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![rows as u64],
+                        chunk: 0,
+                        offset: si_off,
+                        length: si_len,
+                    },
+                ],
+            },
+        });
+
+        let chunk_obj = store.put_bytes(&chunk).unwrap();
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "1", "TestModel"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(
+            vec![chunk_obj],
+            None,
+            vec![comp],
+            tensorfs::format::Metadata::new(),
+        )
+        .unwrap();
+        let header_obj = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&header_obj).unwrap();
+
+        let ne = vec![cols as u64, rows as u64];
+        let nbytes = rows * (cols / 32) * 34;
+        let col_reorder = Some((2u64, 2u64, 16u64));
+        let v_cols = Qwen35VReorder::Cols {
+            num_k_heads: 2,
+            num_v_per_k: 2,
+            head_dim: 16,
+        };
+
+        // Verify fp8.blockwise + Qwen35VReorder::Cols bit-for-bit
+        let mut fast_fp8 = vec![0u8; nbytes];
+        assert!(
+            try_transcode_fp8_to_q8_0(
+                &ck,
+                "model",
+                "blk.0.ssm_out.weight",
+                &Dtype::BF16,
+                &ne,
+                col_reorder,
+                &mut fast_fp8,
+            )
+            .unwrap()
+        );
+        let ref_fp8_decoded = ck.read("model", "blk.0.ssm_out.weight").unwrap();
+        let ref_fp8_reordered =
+            reorder_qwen35_v_heads(&ref_fp8_decoded, &ne, 2, v_cols, "blk.0.ssm_out.weight")
+                .unwrap();
+        let mut ref_fp8 = vec![0u8; nbytes];
+        pack_logical_to_q8_0(&Dtype::BF16, &ref_fp8_reordered, &mut ref_fp8, "blk.0.ssm_out.weight")
+            .unwrap();
+        assert_eq!(fast_fp8, ref_fp8);
+
+        // Verify int8.convrot + Qwen35VReorder::Cols bit-for-bit
+        let mut fast_i8 = vec![0u8; nbytes];
+        assert!(
+            try_transcode_int8_to_q8_0(
+                &ck,
+                "model",
+                "blk.1.ssm_out.weight",
+                &Dtype::BF16,
+                &ne,
+                col_reorder,
+                &mut fast_i8,
+            )
+            .unwrap()
+        );
+        let ref_i8_decoded = ck.read("model", "blk.1.ssm_out.weight").unwrap();
+        let ref_i8_reordered =
+            reorder_qwen35_v_heads(&ref_i8_decoded, &ne, 2, v_cols, "blk.1.ssm_out.weight")
+                .unwrap();
+        let mut ref_i8 = vec![0u8; nbytes];
+        pack_logical_to_q8_0(&Dtype::BF16, &ref_i8_reordered, &mut ref_i8, "blk.1.ssm_out.weight")
+            .unwrap();
+        assert_eq!(fast_i8, ref_i8);
     }
 
     #[test]

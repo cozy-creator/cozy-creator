@@ -503,6 +503,7 @@ fn run_generate(cli: &Cli) -> Result<(), String> {
         seed: cli.seed,
         stop: cli.stop.clone(),
         multimodal: None,
+        n_ctx: None,
     };
 
     let emit_json = cli.json;
