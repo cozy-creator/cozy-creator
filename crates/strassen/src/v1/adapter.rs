@@ -1359,8 +1359,13 @@ fn parse_role_suffix(key: &str) -> Option<(&str, LoraTensorRole, Option<String>,
         }
     }
 
-    // 2. Direct terminal markers without `.weight` (alpha, dora_scale, lora_magnitude_vector)
+    // 2. Direct terminal markers without `.weight` (bare lora_A/B/down/up as in
+    //    `chinoll/Moss-Image-Edit`, alpha, dora_scale, lora_magnitude_vector)
     for (suffix, role, fmt) in [
+        (".lora_A", LoraTensorRole::Down, LoraFormat::StandardLora),
+        (".lora_B", LoraTensorRole::Up, LoraFormat::StandardLora),
+        (".lora_down", LoraTensorRole::Down, LoraFormat::StandardLora),
+        (".lora_up", LoraTensorRole::Up, LoraFormat::StandardLora),
         (
             ".lora_alpha",
             LoraTensorRole::Alpha,
@@ -2451,6 +2456,14 @@ mod tests {
         let k11 = parse_lora_key("blocks.0.ff.linear_in.lokr_w1").unwrap();
         assert_eq!(k11.role, LoraTensorRole::LokrW1);
         assert_eq!(k11.format, LoraFormat::LycorisLokr);
+
+        // 6. Bare `.lora_A` / `.lora_B` without `.weight` (e.g. `chinoll/Moss-Image-Edit`)
+        let k12 = parse_lora_key("layers.0.proj.ffn_down.lora_A").unwrap();
+        assert_eq!(k12.target_module, "layers.0.proj.ffn_down");
+        assert_eq!(k12.role, LoraTensorRole::Down);
+        let k13 = parse_lora_key("layers.0.proj.ffn_down.lora_B").unwrap();
+        assert_eq!(k13.target_module, "layers.0.proj.ffn_down");
+        assert_eq!(k13.role, LoraTensorRole::Up);
     }
 
     #[test]
