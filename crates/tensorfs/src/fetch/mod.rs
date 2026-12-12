@@ -443,7 +443,8 @@ fn invalid(object: &ObjectRef, error: format::Error) -> Refusal {
 }
 
 /// The chunks the tensors of `components` (every component when `None`) live in, then their
-/// assets; each once.
+/// assets (including weightless companion tokenizer/processor/scheduler assets when specific
+/// components are selected); each once.
 pub fn wanted(header: &Header, components: Option<&[String]>) -> Result<Vec<ObjectRef>> {
     if let Some(name) = components.into_iter().flatten().find(|n| header.component(n).is_none()) {
         let has: Vec<&str> = header.components().iter().map(|c| c.name.as_str()).collect();

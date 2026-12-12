@@ -1709,13 +1709,7 @@ impl Publisher {
             if grant.components.is_empty() && !grant.model.is_empty() {
                 grant.components = self.components(&grant.manifest)?;
             }
-            let parameter = grant.slot.rsplit('.').next().unwrap_or_default().to_string();
-            let source_path = slot.get("source_path").and_then(Value::as_str);
-            if let Some(choice) = request.choices.iter().find(|c| {
-                c.parameter == grant.slot
-                    || c.parameter == parameter
-                    || source_path.is_some_and(|sp| c.parameter == sp)
-            }) {
+            if let Some(choice) = find_slot_choice(slot, &request.choices, |c| !c.adapters.is_empty()) {
                 // An adapter resolves for the run's hardware: `--lane` is the main model's.
                 let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, crate::ahead::hidden(&job.caller));
                 // It adapts a component this call runs (`components=`; none declared: any).
@@ -1991,6 +1985,69 @@ fn held_local(store: &Store, model: &str) -> Result<storage::Local, Failure> {
          machine as {model} first.")))
 }
 
+/// Sorted, deduplicated component names declared on a model slot (empty means whole checkpoint).
+fn slot_components_key(slot: &Value) -> Vec<String> {
+    let mut comps: Vec<String> = slot
+        .get("components")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str().map(str::to_owned))
+        .collect();
+    comps.sort();
+    comps.dedup();
+    comps
+}
+
+/// Union `incoming`'s declared `components` into `existing` (if either omits `components` or is
+/// empty, the whole checkpoint is needed so `components` is cleared).
+fn merge_slot_components(existing: &mut Value, incoming: &Value) {
+    let Some(existing_obj) = existing.as_object_mut() else {
+        return;
+    };
+    let incoming_comps: Vec<String> = incoming
+        .get("components")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str().map(str::to_owned))
+        .collect();
+    if incoming_comps.is_empty() {
+        existing_obj.remove("components");
+        return;
+    }
+    let Some(existing_arr) = existing_obj
+        .get_mut("components")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    if existing_arr.is_empty() {
+        return;
+    }
+    for comp in incoming_comps {
+        if !existing_arr.iter().any(|v| v.as_str() == Some(comp.as_str())) {
+            existing_arr.push(Value::String(comp));
+        }
+    }
+}
+
+/// Combine two CEL `needs` rules when identical `(param, default, components)` slots from two
+/// callees deduplicate into one promoted slot. Returns `None` when unconditional (either rule is
+/// `None` or the combined expression exceeds CEL's 1024-byte rule budget).
+fn combine_needs_rules(existing: Option<&str>, incoming: Option<&str>) -> Option<String> {
+    const MAX_COMBINED_RULE: usize = 1024;
+    let (Some(a), Some(b)) = (existing, incoming) else {
+        return None;
+    };
+    let (a, b) = (a.trim(), b.trim());
+    if a == b {
+        return Some(a.to_owned());
+    }
+    let combined = format!("({a}) || ({b})");
+    (combined.len() <= MAX_COMBINED_RULE).then_some(combined)
+}
+
 /// Promote transitive same-package GPU child model slots onto CPU-orchestrated parent entrypoints
 /// (`accelerator: false` with non-empty `calls` to internal GPU tasks — e.g.
 /// `_/moss-image/generate` / `image` -> `text_to_image`, `_/minimax-h3/upscale` -> `regenerate_shot`,
@@ -2008,7 +2065,9 @@ fn held_local(store: &Store, model: &str) -> Result<storage::Local, Failure> {
 /// alongside them. GPU entrypoints that already declare `models`, internal entrypoints, and
 /// `quantize` are left untouched. The primary callee's slots preserve their original `on_demand`
 /// flags; secondary callees' additional slots are marked `on_demand: true` so plain T2I does not
-/// eagerly download optional edit/controlnet/upscaler weights.
+/// eagerly download optional edit/controlnet/upscaler weights. Direct callees' CEL `needs` rules
+/// are preserved on promoted slots so `Plan::needs` waits on the active callee's exact component
+/// subset without downloading unused secondary trunks.
 pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: &Value) -> Value {
     let mut normalized = interface.clone();
     let Some(entries_snapshot) = interface.get("entrypoints").and_then(Value::as_array) else {
@@ -2111,12 +2170,14 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
         }
 
         // Collect same-package GPU callees transitively from `calls` (cycle-safe via `visited`).
-        let mut collected: Vec<(String, Vec<Value>, bool)> = Vec::new();
+        // Direct calls preserve their CEL `needs` rule (which references the parent's request
+        // schema); statically disabled direct calls (`needs: "false"`) are skipped.
+        let mut collected: Vec<(String, Vec<Value>, Option<String>)> = Vec::new();
         let mut visited: HashSet<String> = HashSet::from([parent_name.clone()]);
-        let mut queue: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
-        queue.push_back(entry.clone());
+        let mut queue: std::collections::VecDeque<(Value, bool)> = std::collections::VecDeque::new();
+        queue.push_back((entry.clone(), true));
 
-        while let Some(cur) = queue.pop_front() {
+        while let Some((cur, is_direct)) = queue.pop_front() {
             let Some(calls) = cur.get("calls").and_then(Value::as_array) else {
                 continue;
             };
@@ -2129,13 +2190,20 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 if call_fn.is_empty() || !same_package(call_pkg, call_fn) {
                     continue;
                 }
+                let raw_needs = if is_direct {
+                    call.get("needs").and_then(Value::as_str).map(str::trim)
+                } else {
+                    None
+                };
+                if raw_needs == Some("false") {
+                    continue;
+                }
+                let call_needs = raw_needs
+                    .filter(|rule| !rule.is_empty() && *rule != "true")
+                    .map(str::to_owned);
                 if !visited.insert(call_fn.to_owned()) {
                     continue;
                 }
-                let call_disabled = call
-                    .get("needs")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.trim() == "false");
                 let callee_entry = by_name.get(call_fn);
                 if let Some(ce) = callee_entry {
                     if api::interface::cpu(ce) {
@@ -2144,7 +2212,7 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                             .and_then(Value::as_array)
                             .is_some_and(|c| !c.is_empty())
                         {
-                            queue.push_back(ce.clone());
+                            queue.push_back((ce.clone(), false));
                         }
                         continue;
                     }
@@ -2163,14 +2231,14 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                     call_models
                 };
                 if !slots.is_empty() {
-                    collected.push((call_fn.to_owned(), slots, call_disabled));
+                    collected.push((call_fn.to_owned(), slots, call_needs));
                 } else if let Some(ce) = callee_entry {
                     if ce
                         .get("calls")
                         .and_then(Value::as_array)
                         .is_some_and(|c| !c.is_empty())
                     {
-                        queue.push_back(ce.clone());
+                        queue.push_back((ce.clone(), false));
                     }
                 }
             }
@@ -2189,7 +2257,7 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 }
                 let slots = api::interface::models(other);
                 if !slots.is_empty() {
-                    collected.push((other_name.to_owned(), slots.to_vec(), false));
+                    collected.push((other_name.to_owned(), slots.to_vec(), None));
                 }
             }
         }
@@ -2198,14 +2266,15 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
             continue;
         }
 
-        collected.sort_by_key(|(callee_fn, _, disabled)| {
-            (*disabled, callee_priority(&parent_name, callee_fn))
-        });
+        collected.sort_by_key(|(callee_fn, _, _)| callee_priority(&parent_name, callee_fn));
 
         let existing_count = existing_models.len();
         let mut promoted: Vec<Value> = existing_models;
         let mut used_params: HashSet<String> = HashSet::new();
-        let mut seen_param_default: HashSet<(String, String)> = HashSet::new();
+        let mut seen_parent_param_default: HashSet<(String, String)> = HashSet::new();
+        let mut promoted_by_exact: HashMap<(String, String, Vec<String>), usize> = HashMap::new();
+        let mut promoted_unconditional: HashMap<(String, String), usize> = HashMap::new();
+        let mut promoted_canonical: HashMap<(String, String), (String, String)> = HashMap::new();
 
         // Seed existing parent slot parameter names & defaults so promoted child slots never
         // clobber parent declarations.
@@ -2226,11 +2295,11 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                seen_param_default.insert((raw_param.to_owned(), default_str));
+                seen_parent_param_default.insert((raw_param.to_owned(), default_str));
             }
         }
 
-        for (callee_idx, (callee_fn, slots, _disabled)) in collected.into_iter().enumerate() {
+        for (callee_idx, (callee_fn, slots, call_needs)) in collected.into_iter().enumerate() {
             let is_primary_callee = callee_idx == 0;
             for mut slot in slots {
                 let Some(slot_obj) = slot.as_object_mut() else {
@@ -2255,11 +2324,46 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                if !seen_param_default.insert((raw_param.clone(), default_str)) {
+                if seen_parent_param_default.contains(&(raw_param.clone(), default_str.clone())) {
                     continue;
                 }
+                let comp_key = slot_components_key(&Value::Object(slot_obj.clone()));
+                if let Some(&idx) =
+                    promoted_by_exact.get(&(raw_param.clone(), default_str.clone(), comp_key.clone()))
+                {
+                    let existing_needs = promoted[idx]
+                        .get("needs")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let combined =
+                        combine_needs_rules(existing_needs.as_deref(), call_needs.as_deref());
+                    if let Some(obj) = promoted[idx].as_object_mut() {
+                        match combined {
+                            Some(rule) => {
+                                obj.insert("needs".into(), Value::String(rule));
+                            }
+                            None => {
+                                obj.remove("needs");
+                                promoted_unconditional
+                                    .entry((raw_param.clone(), default_str.clone()))
+                                    .or_insert(idx);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if call_needs.is_none() {
+                    if let Some(&idx) =
+                        promoted_unconditional.get(&(raw_param.clone(), default_str.clone()))
+                    {
+                        merge_slot_components(&mut promoted[idx], &slot);
+                        let merged_key = slot_components_key(&promoted[idx]);
+                        promoted_by_exact.insert((raw_param, default_str, merged_key), idx);
+                        continue;
+                    }
+                }
                 let param = if !used_params.contains(&raw_param) {
-                    raw_param
+                    raw_param.clone()
                 } else {
                     let prefix: String = callee_fn
                         .chars()
@@ -2272,12 +2376,31 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                     disambiguated
                 };
                 used_params.insert(param.clone());
-                slot_obj.insert(
-                    "path".into(),
-                    Value::String(format!("{parent_name}.models.{param}")),
-                );
+                let promoted_path = format!("{parent_name}.models.{param}");
+                slot_obj.insert("path".into(), Value::String(promoted_path.clone()));
                 if !orig_path.is_empty() {
                     slot_obj.insert("source_path".into(), Value::String(orig_path));
+                }
+                if !default_str.is_empty() {
+                    if let Some((canonical_path, canonical_param)) =
+                        promoted_canonical.get(&(raw_param.clone(), default_str.clone()))
+                    {
+                        if canonical_param != &param {
+                            slot_obj.insert(
+                                "canonical_path".into(),
+                                Value::String(canonical_path.clone()),
+                            );
+                            slot_obj.insert(
+                                "canonical_param".into(),
+                                Value::String(canonical_param.clone()),
+                            );
+                        }
+                    } else {
+                        promoted_canonical.insert(
+                            (raw_param.clone(), default_str.clone()),
+                            (promoted_path, param.clone()),
+                        );
+                    }
                 }
                 if slot_obj
                     .get("class")
@@ -2286,10 +2409,23 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 {
                     slot_obj.insert("class".into(), Value::String("Model".into()));
                 }
+                match &call_needs {
+                    Some(rule) => {
+                        slot_obj.insert("needs".into(), Value::String(rule.clone()));
+                    }
+                    None => {
+                        slot_obj.remove("needs");
+                    }
+                }
                 if !is_primary_callee {
                     slot_obj.insert("on_demand".into(), Value::Bool(true));
                 }
+                let idx = promoted.len();
                 promoted.push(slot);
+                promoted_by_exact.insert((raw_param.clone(), default_str.clone(), comp_key), idx);
+                if call_needs.is_none() {
+                    promoted_unconditional.insert((raw_param, default_str), idx);
+                }
             }
         }
 
@@ -2826,19 +2962,43 @@ pub(crate) fn default_choice(slot: &Value, path: &str) -> Option<stored::ModelCh
     Some(stored::ModelChoice { parameter: path.into(), model, release: release.into(), lane, ..Default::default() })
 }
 
-/// The model a run's `slot` takes: the run's choice for it, else its declared default.
-fn slot_choice(slot: &Value, choices: &[stored::ModelChoice]) -> Option<stored::ModelChoice> {
+/// Match a run's `ModelChoice` for `slot`, preferring exact `path` / `parameter` / `source_path`
+/// matches and falling back to `canonical_path` / `canonical_param` only on disambiguated promoted
+/// sibling slots sharing the same `(raw_param, default)` checkpoint.
+fn find_slot_choice<'a>(
+    slot: &Value,
+    choices: &'a [stored::ModelChoice],
+    mut predicate: impl FnMut(&stored::ModelChoice) -> bool,
+) -> Option<&'a stored::ModelChoice> {
     let path = slot["path"].as_str().unwrap_or_default();
     let parameter = path.rsplit('.').next().unwrap_or_default();
     let source_path = slot.get("source_path").and_then(Value::as_str);
-    let asked = choices
-        .iter()
-        .find(|c| {
-            c.parameter == path
-                || c.parameter == parameter
-                || source_path.is_some_and(|sp| c.parameter == sp)
-        })
-        .filter(|c| !c.model.is_empty() || c.manifest.is_some() || !c.source.is_empty());
+    if let Some(specific) = choices.iter().find(|c| {
+        (c.parameter == path
+            || c.parameter == parameter
+            || source_path.is_some_and(|sp| c.parameter == sp))
+            && predicate(c)
+    }) {
+        return Some(specific);
+    }
+    let canonical_path = slot.get("canonical_path").and_then(Value::as_str);
+    let canonical_param = slot.get("canonical_param").and_then(Value::as_str);
+    if canonical_path.is_some() || canonical_param.is_some() {
+        return choices.iter().find(|c| {
+            (canonical_path.is_some_and(|cp| c.parameter == cp)
+                || canonical_param.is_some_and(|cp| c.parameter == cp))
+                && predicate(c)
+        });
+    }
+    None
+}
+
+/// The model a run's `slot` takes: the run's choice for it, else its declared default.
+fn slot_choice(slot: &Value, choices: &[stored::ModelChoice]) -> Option<stored::ModelChoice> {
+    let path = slot["path"].as_str().unwrap_or_default();
+    let asked = find_slot_choice(slot, choices, |c| {
+        !c.model.is_empty() || c.manifest.is_some() || !c.source.is_empty()
+    });
     asked.cloned().or_else(|| default_choice(slot, path))
 }
 
@@ -2918,9 +3078,10 @@ fn installation_supports_multi_gpu_group(service: &Service, installation: &Insta
 }
 
 /// Installation alias for a native Rust executor (`cozy-runtime` / `cozy-llm`) at `(origin, package, release)`.
-/// Versioned as `native-v3:` so pre-fix cached native installations (both unpromoted `native:` and
-/// `native-v2:` where CPU parents with optional/adapter slots were skipped, or multi-GPU plans were
-/// cached for Strassen) are invalidated for both pinned and unpinned requests.
+/// Versioned as `native-v4:` so pre-fix cached native installations (`native:`, `native-v2:`, and
+/// `native-v3:` where conditionally gated secondary callee component subsets like `transformer_ref`
+/// / `ref2va_turbo` were dropped on promotion) are invalidated for both pinned and unpinned
+/// requests.
 fn native_release_alias_for(
     origin: &str,
     package: &str,
@@ -2929,12 +3090,12 @@ fn native_release_alias_for(
 ) -> String {
     let key = match native.wasm_module() {
         Some((_, sha)) => format!(
-            "{origin}\0{package}\0{release}\0native-v3:{}:{}:wasm:{sha}",
+            "{origin}\0{package}\0{release}\0native-v4:{}:{}:wasm:{sha}",
             native.kind_str(),
             native.binary().display()
         ),
         None => format!(
-            "{origin}\0{package}\0{release}\0native-v3:{}:{}",
+            "{origin}\0{package}\0{release}\0native-v4:{}:{}",
             native.kind_str(),
             native.binary().display()
         ),
@@ -2944,7 +3105,8 @@ fn native_release_alias_for(
 
 /// Pick the newest cached installation for an unpinned request (`request.release.is_empty()`),
 /// filtering out installations whose executor differs OR whose native alias does not match the
-/// current `native-v3:` schema (invalidating stale pre-fix `native:` / `native-v2:` installations).
+/// current `native-v4:` schema (invalidating stale pre-fix `native:` / `native-v2:` / `native-v3:`
+/// installations).
 fn select_unpinned_installation<'a>(
     held: &'a [Installation],
     package: &str,
@@ -2972,7 +3134,7 @@ mod tests {
     use crate::native_executor::NativeExecutor;
 
     #[test]
-    fn unpinned_native_lookup_ignores_stale_v1_and_v2_aliases_and_matches_native_v3() {
+    fn unpinned_native_lookup_ignores_stale_v1_v2_v3_aliases_and_matches_native_v4() {
         let dir = tempfile::tempdir().unwrap();
         let fake_bin = dir.path().join("cozy-runtime");
         fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
@@ -2993,12 +3155,14 @@ mod tests {
         let gen_v1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let gen_v2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let gen_v3 = "cccccccccccccccccccccccccccccccc";
+        let gen_v4 = "dddddddddddddddddddddddddddddddd";
         publish_native_generation(dir.path(), gen_v1, package, "0.14.0", &interface, "sha256:v1", &native).unwrap();
         publish_native_generation(dir.path(), gen_v2, package, "0.14.0", &interface, "sha256:v2", &native).unwrap();
         publish_native_generation(dir.path(), gen_v3, package, "0.14.0", &interface, "sha256:v3", &native).unwrap();
+        publish_native_generation(dir.path(), gen_v4, package, "0.14.0", &interface, "sha256:v4", &native).unwrap();
         let catalog = crate::catalog::Catalog::new(dir.path()).unwrap();
 
-        // Both pre-fix `native:` and `native-v2:` aliases MUST be ignored.
+        // Pre-fix `native:`, `native-v2:`, and `native-v3:` aliases MUST all be ignored.
         let stale_v1_key = format!(
             "{origin}\0{package}\00.14.0\0native:{}:{}",
             native.kind_str(),
@@ -3009,11 +3173,18 @@ mod tests {
             native.kind_str(),
             native.binary().display()
         );
+        let stale_v3_key = format!(
+            "{origin}\0{package}\00.14.0\0native-v3:{}:{}",
+            native.kind_str(),
+            native.binary().display()
+        );
         let stale_v1_alias = format!("hub-{}", &sha256::hex_digest(stale_v1_key.as_bytes())[..32]);
         let stale_v2_alias = format!("hub-{}", &sha256::hex_digest(stale_v2_key.as_bytes())[..32]);
+        let stale_v3_alias = format!("hub-{}", &sha256::hex_digest(stale_v3_key.as_bytes())[..32]);
         let current_alias = native_release_alias_for(origin, package, "0.14.0", &native);
         assert_ne!(stale_v1_alias, current_alias);
         assert_ne!(stale_v2_alias, current_alias);
+        assert_ne!(stale_v3_alias, current_alias);
 
         let stale_v1_install = Installation {
             actor: "a".into(),
@@ -3030,24 +3201,29 @@ mod tests {
             generation: gen_v2.into(),
             ..stale_v1_install.clone()
         };
+        let stale_v3_install = Installation {
+            alias: stale_v3_alias,
+            generation: gen_v3.into(),
+            ..stale_v1_install.clone()
+        };
         assert!(
             select_unpinned_installation(
-                &[stale_v1_install.clone(), stale_v2_install.clone()],
+                &[stale_v1_install.clone(), stale_v2_install.clone(), stale_v3_install.clone()],
                 package,
                 origin,
                 Some(&native),
                 &catalog
             )
             .is_none(),
-            "stale pre-fix native: and native-v2: installations must be ignored on unpinned lookup"
+            "stale pre-fix native:, native-v2:, and native-v3: installations must be ignored on unpinned lookup"
         );
 
         let current_install = Installation {
             alias: current_alias.clone(),
-            generation: gen_v3.into(),
+            generation: gen_v4.into(),
             ..stale_v1_install.clone()
         };
-        let held = [stale_v1_install, stale_v2_install, current_install];
+        let held = [stale_v1_install, stale_v2_install, stale_v3_install, current_install];
         let picked = select_unpinned_installation(
             &held,
             package,
@@ -3055,9 +3231,9 @@ mod tests {
             Some(&native),
             &catalog,
         )
-        .expect("current native-v3: installation must match unpinned lookup");
+        .expect("current native-v4: installation must match unpinned lookup");
         assert_eq!(picked.alias, current_alias);
-        assert_eq!(picked.generation, gen_v3);
+        assert_eq!(picked.generation, gen_v4);
     }
 
     #[test]
@@ -3175,5 +3351,282 @@ mod tests {
         // Transient errors & integrity refusals must never be swallowed.
         assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("release_changed", "tampered".into())).is_err());
         assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("catalog_read_failed", "timeout".into())).is_err());
+    }
+
+    #[test]
+    fn promoted_minimax_h3_generate_preserves_ref2va_components_and_needs_selectivity() {
+        use crate::gpu_service::{Plan, PlanSlot};
+
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
+        let promoted =
+            promote_native_parent_entrypoint_models("_/minimax-h3", &h3_builtin.interface_value());
+
+        // Every promoted CEL `needs` rule must validate cleanly against the parent's request schema.
+        let faults = needs::faults(&promoted);
+        assert!(faults.is_empty(), "promoted minimax-h3 interface has invalid needs rules: {faults:?}");
+
+        let generate = api::interface::entrypoint(&promoted, "generate").unwrap();
+        assert!(!api::interface::cpu(generate));
+        let slots = api::interface::models(generate);
+
+        // Build a real `Plan` matching `generate`'s promoted slots (same checkpoint shas as real H3).
+        let h3_sha = "11".repeat(32);
+        let te_sha = "22".repeat(32);
+        let turbo_sha = "33".repeat(32);
+        let plan_slots: Vec<PlanSlot> = slots
+            .iter()
+            .map(|slot| {
+                let path = slot["path"].as_str().unwrap().to_owned();
+                let param = path.rsplit('.').next().unwrap().to_owned();
+                let default = slot["default"].as_str().unwrap_or_default();
+                let snapshot = if default.contains("qwen3-vl") {
+                    te_sha.clone()
+                } else if default.contains("turbo-lora") {
+                    turbo_sha.clone()
+                } else {
+                    h3_sha.clone()
+                };
+                let components: Vec<String> = slot["components"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let on_demand = slot["on_demand"].as_bool() == Some(true);
+                PlanSlot {
+                    binding: executor_api::Binding {
+                        application: "h3:app".into(),
+                        model_binding_path: path,
+                        model_parameter_name: param,
+                        components,
+                        snapshot,
+                        ..Default::default()
+                    },
+                    lane: "bf16".into(),
+                    precision: "bf16".into(),
+                    selected_encoded_bytes: 1024,
+                    on_demand,
+                    placeable: vec![],
+                    adapted: None,
+                    view: None,
+                }
+            })
+            .collect();
+        let plan = Plan {
+            id: "plan-h3-test".into(),
+            construction: "gpu-h3-test".into(),
+            executor: "env-h3-test".into(),
+            executor_binary: None,
+            installation: "inst-h3".into(),
+            generation: "gen-h3".into(),
+            entrypoint: "generate".into(),
+            slots: plan_slots,
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+
+        let comps_for = |selected: &crate::access::Selected, sha: &str| -> Vec<String> {
+            selected
+                .iter()
+                .find(|(s, _)| s == sha)
+                .map(|(_, c)| c.clone())
+                .unwrap_or_default()
+        };
+
+        // 1. `shot_1` request with references -> `ref2va_segment` active, `fl2va_segment` inactive.
+        //    `plan.needs(&wants)` (fed into `Fetch::ahead` before GPU dispatch!) MUST include
+        //    `transformer_ref` and `ref2va_turbo`, and MUST NOT force downloading 21 GB `transformer`.
+        let ref2va_req = json!({
+            "summary": {
+                "text": "hero walks into frame",
+                "references": [{ "id": "ref_1", "type": "image" }]
+            },
+            "beats": [{
+                "description": { "text": "beat 1", "references": [] },
+                "duration": 5.0
+            }]
+        });
+        let ref2va_answers = needs::answers(generate, &ref2va_req);
+        assert!(ref2va_answers.unanswered.is_empty(), "unanswered: {:?}", ref2va_answers.unanswered);
+        let ref2va_wants = needs::wants(&promoted, &[], "generate", &ref2va_answers);
+        let ref2va_needs = plan.needs(&ref2va_wants);
+        let h3_ref_comps = comps_for(&ref2va_needs.needed, &h3_sha);
+        let te_ref_comps = comps_for(&ref2va_needs.needed, &te_sha);
+        let turbo_ref_comps = comps_for(&ref2va_needs.needed, &turbo_sha);
+        assert!(h3_ref_comps.contains(&"transformer_ref".to_string()), "got {h3_ref_comps:?}");
+        assert!(h3_ref_comps.contains(&"vae".to_string()), "got {h3_ref_comps:?}");
+        assert!(h3_ref_comps.contains(&"audio_vae".to_string()), "got {h3_ref_comps:?}");
+        assert!(!h3_ref_comps.contains(&"transformer".to_string()), "ref2va-only must not pull fl2va transformer: {h3_ref_comps:?}");
+        assert_eq!(te_ref_comps, vec!["text_encoder".to_string()]);
+        assert_eq!(turbo_ref_comps, vec!["ref2va_turbo".to_string()]);
+
+        // 2. Plain FL2VA-only request (no references, 1 beat) -> MUST pull `transformer` +
+        //    `fl2va_turbo` and MUST NOT pull 21 GB `transformer_ref` or `ref2va_turbo`.
+        let fl2va_req = json!({
+            "summary": { "text": "waves on a beach", "references": [] },
+            "beats": [{
+                "description": { "text": "beat 1", "references": [] },
+                "duration": 5.0
+            }]
+        });
+        let fl2va_answers = needs::answers(generate, &fl2va_req);
+        assert!(fl2va_answers.unanswered.is_empty(), "unanswered: {:?}", fl2va_answers.unanswered);
+        let fl2va_wants = needs::wants(&promoted, &[], "generate", &fl2va_answers);
+        let fl2va_needs = plan.needs(&fl2va_wants);
+        let h3_fl_comps = comps_for(&fl2va_needs.needed, &h3_sha);
+        let te_fl_comps = comps_for(&fl2va_needs.needed, &te_sha);
+        let turbo_fl_comps = comps_for(&fl2va_needs.needed, &turbo_sha);
+        assert!(h3_fl_comps.contains(&"transformer".to_string()), "got {h3_fl_comps:?}");
+        assert!(!h3_fl_comps.contains(&"transformer_ref".to_string()), "fl2va-only must not pull transformer_ref: {h3_fl_comps:?}");
+        assert_eq!(te_fl_comps, vec!["text_encoder".to_string()]);
+        assert_eq!(turbo_fl_comps, vec!["fl2va_turbo".to_string()]);
+
+        // 3. Multi-beat request (beat 0 without refs + beat 1 -> BOTH trunks needed).
+        let both_req = json!({
+            "summary": { "text": "two-beat scene", "references": [] },
+            "beats": [
+                { "description": { "text": "beat 1", "references": [] }, "duration": 5.0 },
+                { "description": { "text": "beat 2", "references": [] }, "duration": 5.0 }
+            ]
+        });
+        let both_answers = needs::answers(generate, &both_req);
+        let both_wants = needs::wants(&promoted, &[], "generate", &both_answers);
+        let both_needs = plan.needs(&both_wants);
+        let h3_both_comps = comps_for(&both_needs.needed, &h3_sha);
+        let turbo_both_comps = comps_for(&both_needs.needed, &turbo_sha);
+        assert!(h3_both_comps.contains(&"transformer".to_string()), "got {h3_both_comps:?}");
+        assert!(h3_both_comps.contains(&"transformer_ref".to_string()), "got {h3_both_comps:?}");
+        assert!(turbo_both_comps.contains(&"fl2va_turbo".to_string()), "got {turbo_both_comps:?}");
+        assert!(turbo_both_comps.contains(&"ref2va_turbo".to_string()), "got {turbo_both_comps:?}");
+    }
+
+    #[test]
+    fn canonical_slot_overrides_propagate_model_and_lora_to_ref2va_siblings_without_leaking() {
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
+        let promoted =
+            promote_native_parent_entrypoint_models("_/minimax-h3", &h3_builtin.interface_value());
+        let generate = api::interface::entrypoint(&promoted, "generate").unwrap();
+        let slots = api::interface::models(generate);
+
+        let base_slot = slots
+            .iter()
+            .find(|s| s["path"] == "generate.models.base_model")
+            .expect("base_model slot");
+        let ref_base_slot = slots
+            .iter()
+            .find(|s| s["path"] == "generate.models.ref2va_segment_base_model")
+            .expect("ref2va_segment_base_model slot");
+        let ref_turbo_slot = slots
+            .iter()
+            .find(|s| s["path"] == "generate.models.ref2va_segment_turbo_lora")
+            .expect("ref2va_segment_turbo_lora slot");
+
+        assert!(base_slot.get("canonical_param").is_none());
+        assert_eq!(ref_base_slot["canonical_param"], "base_model");
+        assert_eq!(ref_base_slot["canonical_path"], "generate.models.base_model");
+        assert_eq!(ref_turbo_slot["canonical_param"], "turbo_lora");
+        assert_eq!(ref_turbo_slot["canonical_path"], "generate.models.turbo_lora");
+
+        // 1. Bare `--model base_model=<custom>` + `--lora` propagates to `ref2va_segment_base_model`.
+        let lora = stored::DownloadAdapterRef {
+            model: "alice/custom-h3-lora".into(),
+            release: "0.1.0".into(),
+            ..Default::default()
+        };
+        let bare_override = vec![stored::ModelChoice {
+            parameter: "base_model".into(),
+            model: "alice/custom-h3".into(),
+            release: "0.2.0".into(),
+            adapters: vec![lora.clone()],
+            ..Default::default()
+        }];
+        let chosen_ref = slot_choice(ref_base_slot, &bare_override).expect("ref base choice");
+        assert_eq!(chosen_ref.model, "alice/custom-h3");
+        assert_eq!(chosen_ref.release, "0.2.0");
+        let chosen_adapters = find_slot_choice(ref_base_slot, &bare_override, |c| !c.adapters.is_empty())
+            .expect("ref base lora choice");
+        assert_eq!(chosen_adapters.adapters.len(), 1);
+        assert_eq!(chosen_adapters.adapters[0].model, "alice/custom-h3-lora");
+
+        // 2. Explicit `--model ref2va_segment_base_model=<specific>` wins over bare `base_model`.
+        let specific_override = vec![
+            stored::ModelChoice {
+                parameter: "base_model".into(),
+                model: "alice/custom-fl2va".into(),
+                release: "0.2.0".into(),
+                ..Default::default()
+            },
+            stored::ModelChoice {
+                parameter: "ref2va_segment_base_model".into(),
+                model: "alice/custom-ref2va".into(),
+                release: "0.3.0".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            slot_choice(base_slot, &specific_override).unwrap().model,
+            "alice/custom-fl2va"
+        );
+        assert_eq!(
+            slot_choice(ref_base_slot, &specific_override).unwrap().model,
+            "alice/custom-ref2va"
+        );
+
+        // 3. Unrelated disambiguated slots with DIFFERENT defaults MUST NOT inherit bare overrides.
+        let distinct_defaults = json!({
+            "format": "cozy.package.interface/1",
+            "application": "demo:app",
+            "entrypoints": [
+                {
+                    "name": "generate",
+                    "accelerator": false,
+                    "models": [],
+                    "calls": [
+                        { "package": "_/demo", "function": "text_to_image", "needs": "true" },
+                        { "package": "_/demo", "function": "edit", "needs": "request.edit" }
+                    ]
+                },
+                {
+                    "name": "text_to_image",
+                    "internal": true,
+                    "models": [
+                        { "path": "text_to_image.models.model", "class": "Model", "default": "org/base-t2i@1.0.0", "components": ["transformer"] }
+                    ]
+                },
+                {
+                    "name": "edit",
+                    "internal": true,
+                    "models": [
+                        { "path": "edit.models.model", "class": "Model", "default": "org/different-edit@1.0.0", "components": ["transformer"] }
+                    ]
+                }
+            ]
+        });
+        let promoted_demo = promote_native_parent_entrypoint_models("_/demo", &distinct_defaults);
+        let demo_slots = api::interface::models(
+            api::interface::entrypoint(&promoted_demo, "generate").unwrap(),
+        );
+        let edit_slot = demo_slots
+            .iter()
+            .find(|s| s["path"] == "generate.models.edit_model")
+            .expect("disambiguated edit_model slot");
+        assert!(
+            edit_slot.get("canonical_param").is_none() && edit_slot.get("canonical_path").is_none(),
+            "unrelated slot with different default must not get canonical alias: {edit_slot:?}"
+        );
+        let bare_model = vec![stored::ModelChoice {
+            parameter: "model".into(),
+            model: "alice/custom-t2i".into(),
+            release: "0.1.0".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            slot_choice(edit_slot, &bare_model).unwrap().model,
+            "org/different-edit",
+            "unrelated slot with different default must keep its own default"
+        );
     }
 }
