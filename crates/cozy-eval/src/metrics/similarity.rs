@@ -57,7 +57,7 @@ pub fn cosine_similarity_f64(a: &[f64], b: &[f64]) -> f64 {
         nb += y * y;
     }
     let denom = (na * nb).sqrt();
-    if denom < 1e-12 {
+    if !dot.is_finite() || !denom.is_finite() || denom < 1e-12 {
         0.0
     } else {
         (dot / denom).clamp(-1.0, 1.0)

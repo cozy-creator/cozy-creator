@@ -16,7 +16,7 @@ use strassen_media::{
 
 use crate::manifest::{EvalItem, EvalTrack};
 use crate::validity::{FailureFlag, ItemEvalScore};
-use crate::Result;
+use crate::{EvalError, Result};
 
 const BG_COLOR: [u8; 3] = [18, 20, 26];
 const CARD_BG: [u8; 3] = [28, 31, 40];
@@ -128,16 +128,22 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(width: usize, height: usize, bg: [u8; 3]) -> Self {
-        let mut data = vec![0u8; width * height * 3];
+    fn new(width: usize, height: usize, bg: [u8; 3]) -> Result<Self> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let bytes = w
+            .checked_mul(h)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| EvalError::Sheet(format!("contact sheet dimensions overflow: {w}x{h}")))?;
+        let mut data = vec![0u8; bytes];
         for px in data.as_chunks_mut::<3>().0 {
             *px = bg;
         }
-        Self {
-            width,
-            height,
+        Ok(Self {
+            width: w,
+            height: h,
             data,
-        }
+        })
     }
 
     #[inline]
@@ -151,8 +157,8 @@ impl Canvas {
     }
 
     fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, rgb: [u8; 3]) {
-        let x2 = (x + w).min(self.width);
-        let y2 = (y + h).min(self.height);
+        let x2 = x.saturating_add(w).min(self.width);
+        let y2 = y.saturating_add(h).min(self.height);
         for py in y.min(self.height)..y2 {
             let row = py * self.width;
             for px in x.min(self.width)..x2 {
@@ -175,9 +181,9 @@ impl Canvas {
     ) {
         let t = thickness.max(1);
         self.fill_rect(x, y, w, t, rgb);
-        self.fill_rect(x, y + h.saturating_sub(t), w, t, rgb);
+        self.fill_rect(x, y.saturating_add(h.saturating_sub(t)), w, t, rgb);
         self.fill_rect(x, y, t, h, rgb);
-        self.fill_rect(x + w.saturating_sub(t), y, t, h, rgb);
+        self.fill_rect(x.saturating_add(w.saturating_sub(t)), y, t, h, rgb);
     }
 
     fn blit(&mut self, src: &RgbImage, dst_x: usize, dst_y: usize) {
@@ -247,7 +253,9 @@ impl Canvas {
     }
 
     fn save_png(&self, out_path: &Path) -> Result<()> {
-        if let Some(parent) = out_path.parent() {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
         write_image_rgb(out_path, &self.data, self.width as u32, self.height as u32)?;
@@ -261,27 +269,18 @@ fn fit_image_or_placeholder(
     box_h: usize,
     placeholder: &str,
 ) -> RgbImage {
-    let mut tile = Canvas::new(box_w, box_h, PLACEHOLDER_BG);
+    let box_w = box_w.max(16);
+    let box_h = box_h.max(16);
+    let mut tile = Canvas::new(box_w, box_h, PLACEHOLDER_BG).expect("valid bounded tile");
+    let text_x = 12usize.min(box_w.saturating_sub(4));
+    let text_y = (box_h / 2).saturating_sub(4);
+    let text_max_w = box_w.saturating_sub(text_x.saturating_mul(2));
     let Some(p) = path else {
-        tile.draw_text(
-            12,
-            box_h / 2 - 4,
-            placeholder,
-            1,
-            BADGE_BAD,
-            box_w.saturating_sub(24),
-        );
+        tile.draw_text(text_x, text_y, placeholder, 1, BADGE_BAD, text_max_w);
         return RgbImage::new(box_w, box_h, tile.data).expect("valid tile");
     };
     if !p.exists() {
-        tile.draw_text(
-            12,
-            box_h / 2 - 4,
-            placeholder,
-            1,
-            BADGE_BAD,
-            box_w.saturating_sub(24),
-        );
+        tile.draw_text(text_x, text_y, placeholder, 1, BADGE_BAD, text_max_w);
         return RgbImage::new(box_w, box_h, tile.data).expect("valid tile");
     }
     match decode_image_file_rgb(p) {
@@ -306,14 +305,7 @@ fn fit_image_or_placeholder(
             }
         }
         Err(_) => {
-            tile.draw_text(
-                12,
-                box_h / 2 - 4,
-                "DECODE ERR",
-                1,
-                BADGE_BAD,
-                box_w.saturating_sub(24),
-            );
+            tile.draw_text(text_x, text_y, "DECODE ERR", 1, BADGE_BAD, text_max_w);
         }
     }
     RgbImage::new(box_w, box_h, tile.data).expect("valid tile")
@@ -333,23 +325,29 @@ pub fn render_model_track_sheet(
 ) -> Result<PathBuf> {
     let paired = track.expects_reference_image();
     let img_w = if paired {
-        cfg.paired_tile_size
+        cfg.paired_tile_size.max(16)
     } else {
-        cfg.single_tile_size
+        cfg.single_tile_size.max(16)
     };
     let img_h = img_w;
     let gap = 6;
     let tile_w = if paired { img_w * 2 + gap } else { img_w };
     let tile_h = img_h;
-    let header_h = 46;
-    let footer_h = 56;
-    let pad = cfg.padding;
+    let header_h: usize = 46;
+    let footer_h: usize = 56;
+    let pad = cfg.padding.max(4);
     let cols = if paired { 2 } else { 3 };
     let rows = items.len().div_ceil(cols).max(1);
 
-    let sheet_w = cols * (tile_w + pad) + pad;
-    let sheet_h = header_h + rows * (tile_h + footer_h + pad) + pad;
-    let mut canvas = Canvas::new(sheet_w, sheet_h, BG_COLOR);
+    let sheet_w = cols
+        .checked_mul(tile_w.saturating_add(pad))
+        .and_then(|v| v.checked_add(pad))
+        .ok_or_else(|| EvalError::Sheet("contact sheet width overflow".into()))?;
+    let sheet_h = rows
+        .checked_mul(tile_h.saturating_add(footer_h).saturating_add(pad))
+        .and_then(|v| v.checked_add(header_h.saturating_add(pad)))
+        .ok_or_else(|| EvalError::Sheet("contact sheet height overflow".into()))?;
+    let mut canvas = Canvas::new(sheet_w, sheet_h, BG_COLOR)?;
 
     let title = format!(
         "COZY EVAL - {} | {} ({} items)",
@@ -495,17 +493,23 @@ pub fn render_item_comparison_sheet(
         });
     }
 
-    let tw = cfg.compare_tile_size;
+    let tw = cfg.compare_tile_size.max(16);
     let th = tw;
-    let header_h = 54;
-    let footer_h = 46;
-    let pad = cfg.padding;
+    let header_h: usize = 54;
+    let footer_h: usize = 46;
+    let pad = cfg.padding.max(4);
     let cols = cells.len().clamp(1, 6);
     let rows = cells.len().div_ceil(cols).max(1);
 
-    let sheet_w = cols * (tw + pad) + pad;
-    let sheet_h = header_h + rows * (th + footer_h + pad) + pad;
-    let mut canvas = Canvas::new(sheet_w, sheet_h, BG_COLOR);
+    let sheet_w = cols
+        .checked_mul(tw.saturating_add(pad))
+        .and_then(|v| v.checked_add(pad))
+        .ok_or_else(|| EvalError::Sheet("comparison sheet width overflow".into()))?;
+    let sheet_h = rows
+        .checked_mul(th.saturating_add(footer_h).saturating_add(pad))
+        .and_then(|v| v.checked_add(header_h.saturating_add(pad)))
+        .ok_or_else(|| EvalError::Sheet("comparison sheet height overflow".into()))?;
+    let mut canvas = Canvas::new(sheet_w, sheet_h, BG_COLOR)?;
 
     let header = format!(
         "{} ({} / {})",

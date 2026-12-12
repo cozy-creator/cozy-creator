@@ -93,7 +93,7 @@ pub use manifest::{
 };
 pub use metrics::face_id::{
     FaceIdScore, FaceIdScorer, FaceIdStatus, MatchedFacePair, NativeFaceIdScorer,
-    select_primary_face,
+    PreAlignedArcFaceEmbedder, select_primary_face,
 };
 pub use metrics::similarity::{
     ColorHistogramScorer, DistributionScorer, ImageTextScorer, PairwiseDiversityReport,
@@ -119,7 +119,7 @@ pub use report::{
 };
 pub use runner::{
     CheckpointTarget, RunLog, RunRecord, RunStatus, RunnerConfig, build_cozy_command,
-    build_request_payload, ensure_isolated_project, run_suite,
+    build_request_payload, ensure_isolated_project, run_suite, validate_target_label,
 };
 pub use sheet::{
     ContactSheetConfig, SheetTileScore, generate_all_contact_sheets, render_item_comparison_sheet,

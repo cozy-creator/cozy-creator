@@ -26,8 +26,8 @@ use crate::metrics::ssim::{
     compute_psnr, compute_ssim_luma, compute_ssim_rgb, edge_preservation_diff,
 };
 use crate::metrics::vlm_judge::{
-    CozyLlamaJudge, VieScore, VieScoreJudge, VlmJudgeBackend, VlmRequest, build_viescore_prompt,
-    parse_viescore_response, strip_think_blocks,
+    VieScore, VieScoreJudge, VlmJudgeBackend, VlmRequest, build_viescore_prompt,
+    parse_viescore_response, read_reply, strip_think_blocks,
 };
 use crate::metrics::{MetricInput, MetricRegistry};
 use crate::report::{
@@ -36,7 +36,7 @@ use crate::report::{
 };
 use crate::runner::{
     CheckpointTarget, RunStatus, RunnerConfig, build_cozy_command, build_request_payload,
-    ensure_isolated_project, run_suite,
+    ensure_isolated_project, run_command_with_timeout, run_suite, validate_target_label,
 };
 use crate::sheet::{ContactSheetConfig, generate_all_contact_sheets};
 use crate::validity::{
@@ -263,37 +263,101 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(edit_payload.get("image").is_some());
     assert_eq!(edit_payload["strength"], json!(0.75));
 
-    // Command building with --on, --lane, --model override
-    let extra = BTreeMap::from([("lora".to_owned(), "org/my-lora@step1000".to_owned())]);
-    let flux2 = catalog.iter().find(|m| m.name == "flux-2-klein-4b").unwrap();
+    // Command building with --on, --lane, --model, and --lora overrides
+    let extra_models = BTreeMap::from([("vae".to_owned(), "org/custom-vae@1.0".to_owned())]);
+    let extra_loras = vec!["org/my-lora@step1000:0.8".to_owned()];
+    let flux2 = catalog
+        .iter()
+        .find(|m| m.name == "flux-2-klein-4b")
+        .unwrap()
+        .clone()
+        .with_lora_override("org/style-lora@1.0");
     let cmd = build_cozy_command(
         "cozy",
-        flux2,
+        &flux2,
         Path::new("/tmp/req.json"),
         Path::new("/tmp/out"),
         Some("h100-pod"),
         Some("fp8"),
-        &extra,
+        &extra_models,
+        &extra_loras,
     );
     assert!(cmd.windows(2).any(|w| w == ["--on", "h100-pod"]));
     assert!(cmd.windows(2).any(|w| w == ["--lane", "fp8"]));
-    assert!(cmd.iter().any(|a| a == "lora=org/my-lora@step1000"));
+    assert!(cmd.windows(2).any(|w| w == ["--model", "vae=org/custom-vae@1.0"]));
     assert!(cmd
-        .iter()
-        .any(|a| a == "model=black-forest-labs/flux-2-klein-4b@0.1.0"));
+        .windows(2)
+        .any(|w| w == ["--model", "model=black-forest-labs/flux-2-klein-4b@0.1.0"]));
+    assert!(cmd.windows(2).any(|w| w == ["--lora", "org/style-lora@1.0"]));
+    assert!(cmd
+        .windows(2)
+        .any(|w| w == ["--lora", "org/my-lora@step1000:0.8"]));
 
-    // Dry-run suite execution
-    let targets = vec![CheckpointTarget::from_model(flux2.clone())];
+    // Target label validation rejects traversal / separators
+    assert!(validate_target_label("step_1000").is_ok());
+    assert!(validate_target_label("../escape").is_err());
+    assert!(validate_target_label("a/b").is_err());
+    assert!(validate_target_label("").is_err());
+
+    // Dry-run suite execution with relative results_dir & relative cozy_bin produces absolute paths
+    let targets = vec![CheckpointTarget::from_model(flux2)];
     let cfg = RunnerConfig {
+        cozy_bin: "./bin/cozy".to_owned(),
         project_dir: dir.path().join("scratch_proj"),
         datasets_dir: dir.path().to_path_buf(),
-        results_dir: dir.path().join("results"),
+        results_dir: std::path::PathBuf::from("rel_eval_results"),
         dry_run: true,
         ..RunnerConfig::default()
     };
     let log = run_suite(&targets, &[ref_item], &cfg).unwrap();
     assert_eq!(log.total, 1);
     assert_eq!(log.records[0].status, RunStatus::DryRun);
+    assert!(
+        Path::new(&log.records[0].cmd[0]).is_absolute(),
+        "relative cozy_bin with separator must be absolutized: {:?}",
+        log.records[0].cmd[0]
+    );
+    let input_idx = log.records[0]
+        .cmd
+        .iter()
+        .position(|a| a == "--input")
+        .unwrap();
+    assert!(
+        Path::new(&log.records[0].cmd[input_idx + 1]).is_absolute(),
+        "relative req_path must be absolutized before --input: {:?}",
+        log.records[0].cmd[input_idx + 1]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_drains_large_stdout_and_stderr_without_pipe_deadlock_and_guards_missing_protected_leaf() {
+    use std::time::Duration;
+
+    // 1. >128 KiB stdout + >128 KiB stderr simultaneously must complete cleanly without deadlock
+    let dir = tempfile::tempdir().unwrap();
+    let argv = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "head -c 163840 /dev/zero | tr '\\0' 'A'; head -c 163840 /dev/zero | tr '\\0' 'B' >&2"
+            .to_owned(),
+    ];
+    let (code, stdout, stderr, timed_out) =
+        run_command_with_timeout(&argv, dir.path(), Duration::from_secs(10)).unwrap();
+    assert!(!timed_out);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout.len(), 163_840);
+    assert_eq!(stderr.len(), 163_840);
+
+    // 2. Non-existent nested leaf under a symlink pointing to a protected directory must be refused
+    let protected_real = dir.path().join("Documents");
+    std::fs::create_dir_all(&protected_real).unwrap();
+    let link = dir.path().join("innocent_alias");
+    std::os::unix::fs::symlink(&protected_real, &link).unwrap();
+    let missing_leaf = link.join("new_sub/proj");
+    let err = ensure_isolated_project(&missing_leaf, "cozy", true)
+        .expect_err("symlinked non-existent leaf inside Documents must be refused");
+    assert!(matches!(err, EvalError::ProtectedProjectPath(_)));
 }
 
 // ============================================================================
@@ -487,6 +551,41 @@ fn native_face_id_pipeline_detect_align_embed_cosine_end_to_end() {
     assert_eq!(score_multi.out_faces_detected, 2);
     assert_eq!(score_multi.matched_pairs.len(), 2);
     assert!(score_multi.similarity.unwrap() > 0.99);
+
+    // Multi-face dimension mismatch / NaN embedding returns FaceIdStatus::Error (never Scored(0.0))
+    struct BadEmbedder {
+        call: AtomicUsize,
+    }
+    impl face_detailer::FaceEmbedder for BadEmbedder {
+        fn embed(
+            &self,
+            _crop: &RgbImage,
+            _face: &DetectedFace,
+        ) -> face_detailer::Result<Vec<f32>> {
+            let n = self.call.fetch_add(1, Ordering::Relaxed);
+            if n < 2 {
+                Ok(vec![1.0, 0.0, 0.0])
+            } else {
+                Ok(vec![1.0, 0.0]) // mismatched dimension -> matcher error!
+            }
+        }
+    }
+    let f1 = make_face(36.0, 64.0, 44.0, 52.0, 0.98);
+    let f2 = make_face(92.0, 64.0, 44.0, 52.0, 0.96);
+    let det_bad = ScriptedDetector::new(vec![vec![f1.clone(), f2.clone()], vec![f1, f2]]);
+    let scorer_bad = FaceIdScorer::new(
+        det_bad,
+        BadEmbedder {
+            call: AtomicUsize::new(0),
+        },
+    );
+    let score_bad = scorer_bad.score_pair(&img_a, &img_a);
+    assert!(
+        matches!(score_bad.status, FaceIdStatus::Error(_)),
+        "mismatched multi-face embeddings must return FaceIdStatus::Error, got {:?}",
+        score_bad.status
+    );
+    assert!(score_bad.similarity.is_none());
 }
 
 // ============================================================================
@@ -541,8 +640,24 @@ fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
     assert_eq!(clamped.overall, 0.0);
     assert!(clamped.copy_paste_detected);
 
-    // 4. Invalid payload returns error
+    // 4. Invalid payload returns error; preamble with `{ref1}` before valid JSON succeeds!
     assert!(parse_viescore_response("no json here at all").is_err());
+    let preamble = r#"Evaluating subject {ref1} against target prompt: {"SC": 7.5, "PQ": 8.0, "copy_paste_detected": false, "rationale": "Good subject match."}"#;
+    let parsed_preamble = parse_viescore_response(preamble).unwrap();
+    assert_eq!(parsed_preamble.sc, 7.5);
+    assert_eq!(parsed_preamble.pq, 8.0);
+    assert_eq!(parsed_preamble.rationale, "Good subject match.");
+
+    // 4b. `read_reply` fails immediately on `{"reply":"","ok":false}` error frame instead of hanging
+    let mut err_buf = Vec::new();
+    executor_api::write_frame(
+        &mut err_buf,
+        &json!({ "reply": "", "ok": false, "code": "protocol_error", "detail": "bad frame" }),
+    )
+    .unwrap();
+    let mut cursor = std::io::Cursor::new(err_buf);
+    let reply_err = read_reply(&mut cursor, "hello").expect_err("empty-reply error frame must fail");
+    assert!(reply_err.to_string().contains("protocol_error"));
 
     // 5. VieScoreJudge deterministic temperature=0.0 and 2-image ordering on Ref track
     let mock = MockVlmBackend::new(
@@ -562,7 +677,10 @@ fn cozy_llama_ipc_judge_speaks_executor_api_multimodal_protocol() {
     use std::io::BufReader;
     use std::os::unix::net::UnixListener;
     use std::thread;
+
     use executor_api::{Command, Frame, read_frame, write_frame};
+
+    use crate::metrics::vlm_judge::CozyLlamaJudge;
 
     let dir = tempfile::tempdir().unwrap();
     let sock_path = dir.path().join("mock_llama.sock");
@@ -669,6 +787,13 @@ fn cozy_llama_ipc_judge_speaks_executor_api_multimodal_protocol() {
 fn similarity_metrics_and_mode_collapse_diversity_detection() {
     assert!((cosine_similarity_f64(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-9);
     assert!(cosine_similarity_f64(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-9);
+    // NaN / Inf / overflow inputs return 0.0 safely instead of propagating NaN
+    assert_eq!(cosine_similarity_f64(&[f64::NAN, 1.0], &[1.0, 1.0]), 0.0);
+    assert_eq!(
+        cosine_similarity_f64(&[f64::INFINITY, 1.0], &[1.0, 1.0]),
+        0.0
+    );
+    assert_eq!(cosine_similarity_f64(&[1e308, 1e308], &[1e308, 1e308]), 0.0);
 
     let a = gradient_image(64, 64, 0);
     let b = checkerboard_image(64, 64, 8, [240, 20, 20], [10, 220, 40]);
@@ -805,7 +930,18 @@ fn validity_gating_null_controls_regression_compare_and_training_trajectory() {
     let capped_gate = evaluate_gate(&p_base, &base_agg, &thresholds, Some(&nc)).unwrap();
     assert_eq!(capped_gate.verdict, Verdict::Indeterminate);
 
-    // Baseline vs candidate report comparison + JSON persistence + Markdown rendering
+    // Empty null control (0 matched items) MUST cap verdict at INDETERMINATE (never vacuous PASS)
+    let empty_nc = measure_null_control(&[], &[], &nc_proto, 0.5, 0.05).unwrap();
+    assert_eq!(empty_nc.sample_count, 0);
+    let empty_nc_gate = evaluate_gate(&p_base, &base_agg, &thresholds, Some(&empty_nc)).unwrap();
+    assert_eq!(empty_nc_gate.verdict, Verdict::Indeterminate);
+
+    // Non-finite (NaN) null-control score MUST be refused explicitly
+    let mut nan_items = base_items.clone();
+    nan_items[0].vlm.as_mut().unwrap().overall = f64::NAN;
+    assert!(measure_null_control(&base_items, &nan_items, &nc_proto, 0.5, 0.05).is_err());
+
+    // Baseline vs candidate report comparison + protocol drift warning + JSON persistence + Markdown rendering
     let base_report = EvalReport::build(
         p_base.clone(),
         models.clone(),
@@ -815,8 +951,10 @@ fn validity_gating_null_controls_regression_compare_and_training_trajectory() {
         base_items,
     )
     .unwrap();
+    let mut p_cand = p_base;
+    p_cand.vlm_judge = "http:other-judge".to_owned();
     let cand_report = EvalReport::build(
-        p_base,
+        p_cand,
         models,
         tracks,
         cand_agg,
@@ -828,6 +966,11 @@ fn validity_gating_null_controls_regression_compare_and_training_trajectory() {
     let cmp = compare_reports(&base_report, &cand_report, &ComparisonConfig::default()).unwrap();
     assert_eq!(cmp.verdict, Verdict::Fail);
     assert!(!cmp.regressions.is_empty());
+    assert!(
+        cmp.warnings.iter().any(|w| w.contains("VLM judge drift")),
+        "expected VLM judge drift warning, got {:?}",
+        cmp.warnings
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let report_path = dir.path().join("scores.json");
@@ -982,4 +1125,53 @@ fn pure_rust_contact_sheet_generator_writes_valid_decodable_pngs() {
 
     // Verify `FailureFlag::VerbatimCopy` was set on the collapsed model
     assert!(scores[3].failure_flags.contains(&FailureFlag::VerbatimCopy));
+
+    // Verify tiny/zero tile config does not underflow or panic
+    let tiny_cfg = ContactSheetConfig {
+        paired_tile_size: 0,
+        single_tile_size: 2,
+        compare_tile_size: 4,
+        padding: 0,
+    };
+    let tiny_out = dir.path().join("tiny_sheets");
+    let tiny_written = generate_all_contact_sheets(
+        &items,
+        &models,
+        &ds_dir,
+        &res_dir,
+        &scores,
+        &tiny_out,
+        &tiny_cfg,
+    )
+    .unwrap();
+    assert_eq!(tiny_written.len(), 6);
+    for path in &tiny_written {
+        assert!(decode_image_file_rgb(path).is_ok());
+    }
+}
+
+#[test]
+fn markdown_table_escapes_pipes_and_newlines_cleanly() {
+    let proto = EvalProtocol::new("suite_v1", EvalLane::QualityBenchmark, vec![ChangeKind::NewWeights], 42);
+    let mut row = make_scored_item("mod|pipe\nname", EvalTrack::ReferenceIdentity, "item|1\nid", 1.0, 8.0, Some(0.5), true);
+    row.copy_paste = Some(crate::metrics::ssim::CopyPasteReport {
+        ssim_luma: 0.99,
+        ssim_rgb: 0.99,
+        ms_ssim: 0.99,
+        norm_l1: 0.001,
+        mse: 0.0,
+        psnr_db: 99.0,
+        frac_changed: 0.0,
+        edge_diff: 0.0,
+        hist_sim: 1.0,
+        verbatim_copy_suspected: true,
+        reason: Some("bad | reason\nline2".to_owned()),
+    });
+    let models = vec!["mod|pipe\nname".to_owned()];
+    let agg = aggregate_report(&[row.clone()], &models, &BTreeMap::new());
+    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+    let report = EvalReport::build(proto, models, vec![EvalTrack::ReferenceIdentity], agg, gate, vec![row]).unwrap();
+    let md = render_markdown_scorecard(&report);
+    assert!(md.contains("mod\\|pipe name"));
+    assert!(md.contains("bad \\| reason line2"));
 }

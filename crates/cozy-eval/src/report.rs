@@ -51,7 +51,9 @@ impl EvalReport {
 
 /// Save an [`EvalReport`] as formatted JSON.
 pub fn save_json_report(report: &EvalReport, path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let body = serde_json::to_string_pretty(report)? + "\n";
@@ -74,6 +76,15 @@ fn fmt_opt(v: Option<f64>, digits: usize) -> String {
 
 fn fmt_stat(s: &Option<MetricStats>, digits: usize) -> String {
     fmt_opt(s.as_ref().map(|x| x.mean), digits)
+}
+
+/// Escape pipes and collapse newlines so arbitrary model/item/reason strings never break Markdown
+/// tables.
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_owned()
 }
 
 /// Render a complete Markdown Quality Scorecard for an [`EvalReport`].
@@ -161,7 +172,8 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         let div = s.diversity.as_ref().map(|d| d.diversity_score);
 
         lines.push(format!(
-            "| `{m}` | {}/{} ({:.0}%) | **{}** | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| `{}` | {}/{} ({:.0}%) | **{}** | {} | {} | {} | {} | {} | {} | {} | {} |",
+            md_cell(m),
             s.passed,
             s.total,
             s.pass_rate * 100.0,
@@ -195,7 +207,8 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                         .as_ref()
                         .map_or("—".to_owned(), |x| format!("{:.2} / {:.2}", x.mean, x.p10));
                     lines.push(format!(
-                        "| `{m}` | {}/{} | {sc} | {pq} | **{}** | {} | {} |",
+                        "| `{}` | {}/{} | {sc} | {pq} | **{}** | {} | {} |",
+                        md_cell(m),
                         t.passed,
                         t.total,
                         fmt_stat(&t.vlm_overall, 2),
@@ -220,7 +233,8 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                         "0".to_owned()
                     };
                     lines.push(format!(
-                        "| `{m}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} |",
+                        "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} |",
+                        md_cell(m),
                         t.passed,
                         t.total,
                         fmt_stat(&t.vlm_sc, 2),
@@ -261,13 +275,13 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 .unwrap_or("vlm_copy_paste_detected");
             lines.push(format!(
                 "| `{}` | `{}` | `{}` | {} | {} | {} | {} |",
-                r.model,
+                md_cell(&r.model),
                 r.track,
-                r.item_id,
+                md_cell(&r.item_id),
                 fmt_opt(ssim, 3),
                 fmt_opt(l1, 3),
                 fmt_opt(edge, 3),
-                reason,
+                md_cell(reason),
             ));
         }
     }
@@ -322,7 +336,7 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
         };
         lines.push(format!(
             "| `{}` | {:.2} -> {:.2} ({:+.2}) | {} | {} | {} | {} | {} -> {} |",
-            m.model,
+            md_cell(&m.model),
             m.pass_rate.baseline,
             m.pass_rate.candidate,
             m.pass_rate.delta,
@@ -390,7 +404,7 @@ pub fn render_trajectory_markdown(traj: &TrajectoryReport) -> String {
         lines.push(format!(
             "| {} | `{}` | {} | {} | {} | {} | {} | {} | {} | {:.1}% |",
             c.step,
-            c.label,
+            md_cell(&c.label),
             on_pareto,
             fmt_opt(c.identity_score, 3),
             fmt_opt(c.adherence_sc, 2),

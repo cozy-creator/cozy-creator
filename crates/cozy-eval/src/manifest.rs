@@ -316,6 +316,9 @@ pub struct ModelSpec {
     /// Optional `--model slot=ref` overrides forwarded to `cozy run`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_overrides: BTreeMap<String, String>,
+    /// Optional `--lora <spec>` overrides forwarded to `cozy run` (e.g. LoRA/fine-tune sweeps).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lora_overrides: Vec<String>,
     /// Static extra JSON keys merged into every request payload.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_inputs: BTreeMap<String, serde_json::Value>,
@@ -368,6 +371,7 @@ impl ModelSpec {
             target: target.into(),
             prompt_field: "prompt".to_owned(),
             model_overrides: BTreeMap::new(),
+            lora_overrides: Vec::new(),
             extra_inputs: BTreeMap::new(),
             track_overrides: BTreeMap::new(),
             edit_use_img2img: false,
@@ -381,14 +385,20 @@ impl ModelSpec {
         }
     }
 
-    /// Return a cloned `ModelSpec` with an additional `--model slot=ref` override (useful for
-    /// LoRA/fine-tune checkpoint sweeps).
+    /// Return a cloned `ModelSpec` with an additional `--model slot=ref` override.
     pub fn with_model_override(
         mut self,
         slot: impl Into<String>,
         model_ref: impl Into<String>,
     ) -> Self {
         self.model_overrides.insert(slot.into(), model_ref.into());
+        self
+    }
+
+    /// Return a cloned `ModelSpec` with an additional `--lora <spec>` override (useful for
+    /// LoRA/fine-tune checkpoint sweeps).
+    pub fn with_lora_override(mut self, lora_spec: impl Into<String>) -> Self {
+        self.lora_overrides.push(lora_spec.into());
         self
     }
 }
@@ -429,7 +439,9 @@ impl BenchmarkSuite {
     /// Persist this suite as formatted JSON.
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         self.validate()?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
         let body = serde_json::to_string_pretty(self)? + "\n";

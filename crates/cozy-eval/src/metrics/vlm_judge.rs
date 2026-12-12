@@ -197,109 +197,147 @@ pub fn strip_think_blocks(raw: &str) -> String {
     out.trim().to_owned()
 }
 
-/// Extract the first balanced `{ ... }` JSON object from `text`, preferring fenced ```` ```json ````
-/// blocks when present.
-fn extract_json_object(text: &str) -> Option<&str> {
-    if let Some(fence_start) = text.find("```") {
-        let after_fence = &text[fence_start + 3..];
+/// Collect all candidate balanced `{ ... }` JSON objects from `text`, trying fenced code blocks
+/// first and then scanning the full string so non-JSON `{ref1}` tokens in preambles are skipped.
+fn collect_json_candidates(text: &str) -> Vec<&str> {
+    let mut candidates = Vec::new();
+    let mut rest = text;
+    while let Some(fence_start) = rest.find("```") {
+        let after_fence = &rest[fence_start + 3..];
         let body_start = after_fence.find('\n').map_or(0, |i| i + 1);
         let body = &after_fence[body_start..];
-        let fenced_slice = match body.find("```") {
-            Some(end) => &body[..end],
-            None => body,
+        let (fenced_slice, next_rest) = match body.find("```") {
+            Some(end) => (&body[..end], &body[end + 3..]),
+            None => (body, ""),
         };
-        if let Some(obj) = find_balanced_braces(fenced_slice) {
-            return Some(obj);
-        }
+        collect_balanced_braces(fenced_slice, &mut candidates);
+        rest = next_rest;
     }
-    find_balanced_braces(text)
+    collect_balanced_braces(text, &mut candidates);
+    candidates
 }
 
-fn find_balanced_braces(s: &str) -> Option<&str> {
-    let start = s.find('{')?;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (offset, ch) in s[start..].char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(&s[start..=start + offset]);
+fn collect_balanced_braces<'a>(s: &'a str, out: &mut Vec<&'a str>) {
+    let bytes = s.as_bytes();
+    let mut search_from = 0usize;
+    while search_from < bytes.len() {
+        let Some(rel_start) = s[search_from..].find('{') else {
+            break;
+        };
+        let start = search_from + rel_start;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut matched_end = None;
+        for (offset, ch) in s[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
                 }
+                continue;
             }
-            _ => {}
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        matched_end = Some(start + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = matched_end {
+            let slice = &s[start..=end];
+            if !out.contains(&slice) {
+                out.push(slice);
+            }
+            search_from = end + 1;
+        } else {
+            search_from = start + 1;
         }
     }
-    None
 }
 
 /// Strictly parse a VIEScore JSON response (after stripping `<think>` blocks and Markdown fences)
 /// and compute `O = sqrt(SC * PQ)`.
 pub fn parse_viescore_response(raw: &str) -> Result<VieScore> {
     let cleaned = strip_think_blocks(raw);
-    let candidate = extract_json_object(&cleaned).ok_or_else(|| {
-        EvalError::Judge(format!(
+    let candidates = collect_json_candidates(&cleaned);
+    if candidates.is_empty() {
+        return Err(EvalError::Judge(format!(
             "VLM response contained no JSON object: {}",
             truncate_chars(&cleaned, 240)
-        ))
-    })?;
-
-    let val: Value = serde_json::from_str(candidate).map_err(|e| {
-        EvalError::Judge(format!(
-            "failed to parse VIEScore JSON `{}`: {e}",
-            truncate_chars(candidate, 240)
-        ))
-    })?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| EvalError::Judge("VIEScore JSON root must be an object".into()))?;
-
-    let sc_raw = extract_numeric_field(obj, &["SC", "sc", "semantic_consistency"]).ok_or_else(
-        || EvalError::Judge("VIEScore JSON missing numeric `SC` field".into()),
-    )?;
-    let pq_raw = extract_numeric_field(obj, &["PQ", "pq", "perceptual_quality"]).ok_or_else(
-        || EvalError::Judge("VIEScore JSON missing numeric `PQ` field".into()),
-    )?;
-
-    if !sc_raw.is_finite() || !pq_raw.is_finite() {
-        return Err(EvalError::Judge("VIEScore SC/PQ must be finite numbers".into()));
+        )));
     }
 
-    let sc = round2(sc_raw.clamp(0.0, 10.0));
-    let pq = round2(pq_raw.clamp(0.0, 10.0));
-    let overall = round2((sc * pq).sqrt());
-    let copy_paste_detected = obj
-        .get("copy_paste_detected")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let rationale = obj
-        .get("rationale")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
+    let mut last_err = None;
+    for candidate in candidates {
+        let val: Value = match serde_json::from_str(candidate) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(format!(
+                    "failed to parse VIEScore JSON `{}`: {e}",
+                    truncate_chars(candidate, 240)
+                ));
+                continue;
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            last_err = Some("VIEScore JSON root must be an object".to_owned());
+            continue;
+        };
+        let Some(sc_raw) = extract_numeric_field(obj, &["SC", "sc", "semantic_consistency"]) else {
+            last_err = Some("VIEScore JSON missing numeric `SC` field".to_owned());
+            continue;
+        };
+        let Some(pq_raw) = extract_numeric_field(obj, &["PQ", "pq", "perceptual_quality"]) else {
+            last_err = Some("VIEScore JSON missing numeric `PQ` field".to_owned());
+            continue;
+        };
 
-    Ok(VieScore {
-        sc,
-        pq,
-        overall,
-        copy_paste_detected,
-        rationale: truncate_chars(&rationale, 400),
-        raw_response: truncate_chars(raw, 1000),
-    })
+        if !sc_raw.is_finite() || !pq_raw.is_finite() {
+            return Err(EvalError::Judge(
+                "VIEScore SC/PQ must be finite numbers".into(),
+            ));
+        }
+
+        let sc = round2(sc_raw.clamp(0.0, 10.0));
+        let pq = round2(pq_raw.clamp(0.0, 10.0));
+        let overall = round2((sc * pq).sqrt());
+        let copy_paste_detected = obj
+            .get("copy_paste_detected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rationale = obj
+            .get("rationale")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+
+        return Ok(VieScore {
+            sc,
+            pq,
+            overall,
+            copy_paste_detected,
+            rationale: truncate_chars(&rationale, 400),
+            raw_response: truncate_chars(raw, 1000),
+        });
+    }
+
+    Err(EvalError::Judge(last_err.unwrap_or_else(|| {
+        format!(
+            "VLM response contained no valid VIEScore JSON object: {}",
+            truncate_chars(&cleaned, 240)
+        )
+    })))
 }
 
 fn extract_numeric_field(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
@@ -422,6 +460,7 @@ pub enum CozyLlamaTransport {
         model_snapshot: Option<PathBuf>,
         model_store: Option<PathBuf>,
         model_component: Option<String>,
+        timeout_secs: u64,
     },
     /// OpenAI-compatible HTTP endpoint (e.g. `http://127.0.0.1:8080/v1`, OpenRouter, OpenAI).
     OpenAiHttp {
@@ -454,6 +493,7 @@ impl CozyLlamaJudge {
                 model_snapshot: None,
                 model_store: None,
                 model_component: None,
+                timeout_secs: 120,
             },
         }
     }
@@ -494,6 +534,7 @@ impl CozyLlamaJudge {
             model_snapshot,
             model_store,
             model_component,
+            timeout_secs,
         } = &self.transport
         else {
             unreachable!();
@@ -505,6 +546,16 @@ impl CozyLlamaJudge {
                 endpoint.display()
             ))
         })?;
+        #[cfg(unix)]
+        {
+            let timeout = Some(Duration::from_secs((*timeout_secs).max(1)));
+            stream
+                .set_read_timeout(timeout)
+                .map_err(|e| EvalError::Judge(format!("ipc set_read_timeout failed: {e}")))?;
+            stream
+                .set_write_timeout(timeout)
+                .map_err(|e| EvalError::Judge(format!("ipc set_write_timeout failed: {e}")))?;
+        }
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut writer = stream;
 
@@ -626,7 +677,7 @@ impl CozyLlamaJudge {
                 construction: construction.clone(),
                 entrypoint: "generate".to_owned(),
                 spool: spool_path.clone(),
-                deadline_s: None,
+                deadline_s: Some((*timeout_secs).max(1) as f64),
                 attention_kernel: String::new(),
                 attention_capture: String::new(),
                 bits: 0,
@@ -652,13 +703,13 @@ impl CozyLlamaJudge {
             if let Some(ref tf) = frame.text {
                 accumulated.push_str(&tf.delta);
             }
+            if frame.event.is_none() && !frame.ok {
+                return Err(EvalError::Judge(format!(
+                    "cozy-llama IPC invoke failed (reply=`{}`, code=`{}`): {}",
+                    frame.reply, frame.code, frame.detail
+                )));
+            }
             if frame.reply == "invoke" {
-                if !frame.ok {
-                    return Err(EvalError::Judge(format!(
-                        "cozy-llama IPC invoke failed ({}): {}",
-                        frame.code, frame.detail
-                    )));
-                }
                 if !accumulated.is_empty() {
                     return Ok(accumulated);
                 }
@@ -723,53 +774,65 @@ impl CozyLlamaJudge {
             }],
         });
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| EvalError::Judge(format!("failed to create tokio runtime: {e}")))?;
-
-        rt.block_on(async move {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(*timeout_secs))
+        let timeout = Duration::from_secs((*timeout_secs).max(1));
+        let api_key_owned = api_key.clone();
+        let run_http = move || -> Result<String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
                 .build()
-                .map_err(|e| EvalError::Judge(format!("http client init failed: {e}")))?;
+                .map_err(|e| EvalError::Judge(format!("failed to create tokio runtime: {e}")))?;
 
-            let mut builder = client.post(&url).json(&body);
-            if let Some(key) = api_key
-                && !key.is_empty()
-            {
-                builder = builder.bearer_auth(key);
-            }
+            rt.block_on(async move {
+                let client = reqwest::Client::builder()
+                    .timeout(timeout)
+                    .build()
+                    .map_err(|e| EvalError::Judge(format!("http client init failed: {e}")))?;
 
-            let resp = builder
-                .send()
-                .await
-                .map_err(|e| EvalError::Judge(format!("HTTP VLM request to {url} failed: {e}")))?;
-            let status = resp.status();
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| EvalError::Judge(format!("failed to read HTTP VLM body: {e}")))?;
-            if !status.is_success() {
-                return Err(EvalError::Judge(format!(
-                    "HTTP VLM judge returned {status}: {}",
-                    truncate_chars(&text, 300)
-                )));
-            }
-            let parsed: Value = serde_json::from_str(&text).map_err(|e| {
-                EvalError::Judge(format!("invalid JSON from HTTP VLM endpoint: {e}"))
-            })?;
-            let content_text = parsed
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    EvalError::Judge(format!(
-                        "HTTP VLM response missing /choices/0/message/content: {}",
-                        truncate_chars(&text, 240)
-                    ))
+                let mut builder = client.post(&url).json(&body);
+                if let Some(key) = api_key_owned
+                    && !key.is_empty()
+                {
+                    builder = builder.bearer_auth(key);
+                }
+
+                let resp = builder.send().await.map_err(|e| {
+                    EvalError::Judge(format!("HTTP VLM request to {url} failed: {e}"))
                 })?;
-            Ok(content_text.to_owned())
-        })
+                let status = resp.status();
+                let text = resp
+                    .text()
+                    .await
+                    .map_err(|e| EvalError::Judge(format!("failed to read HTTP VLM body: {e}")))?;
+                if !status.is_success() {
+                    return Err(EvalError::Judge(format!(
+                        "HTTP VLM judge returned {status}: {}",
+                        truncate_chars(&text, 300)
+                    )));
+                }
+                let parsed: Value = serde_json::from_str(&text).map_err(|e| {
+                    EvalError::Judge(format!("invalid JSON from HTTP VLM endpoint: {e}"))
+                })?;
+                let content_text = parsed
+                    .pointer("/choices/0/message/content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        EvalError::Judge(format!(
+                            "HTTP VLM response missing /choices/0/message/content: {}",
+                            truncate_chars(&text, 240)
+                        ))
+                    })?;
+                Ok(content_text.to_owned())
+            })
+        };
+
+        // Never panic if a caller invokes this synchronous trait inside an active Tokio runtime.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(run_http)
+                .join()
+                .map_err(|_| EvalError::Judge("HTTP VLM worker thread panicked".into()))?
+        } else {
+            run_http()
+        }
     }
 }
 
@@ -783,16 +846,19 @@ fn read_next_frame<R: std::io::Read>(reader: &mut R, stage: &str) -> Result<Fram
         .map_err(|e| EvalError::Judge(format!("invalid executor-api Frame during {stage}: {e}")))
 }
 
-fn read_reply<R: std::io::Read>(reader: &mut R, expected_reply: &str) -> Result<Frame> {
+pub(crate) fn read_reply<R: std::io::Read>(reader: &mut R, expected_reply: &str) -> Result<Frame> {
     loop {
         let frame = read_next_frame(reader, expected_reply)?;
+        if frame.event.is_some() {
+            continue;
+        }
+        if !frame.ok {
+            return Err(EvalError::Judge(format!(
+                "cozy-llama IPC `{expected_reply}` refused (reply=`{}`, code=`{}`): {}",
+                frame.reply, frame.code, frame.detail
+            )));
+        }
         if frame.reply == expected_reply {
-            if !frame.ok {
-                return Err(EvalError::Judge(format!(
-                    "cozy-llama IPC `{expected_reply}` refused ({}): {}",
-                    frame.code, frame.detail
-                )));
-            }
             return Ok(frame);
         }
     }

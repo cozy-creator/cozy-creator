@@ -549,6 +549,12 @@ pub fn measure_null_control(
             protocol.changes
         )));
     }
+    if !max_vlm_noise_budget.is_finite() || !max_face_noise_budget.is_finite() {
+        return Err(EvalError::Config(
+            "null control noise budgets must be finite".into(),
+        ));
+    }
+
     let map_b: BTreeMap<(&str, &str), &ItemEvalScore> = arm_b
         .iter()
         .map(|r| ((r.model.as_str(), r.item_id.as_str()), r))
@@ -562,13 +568,27 @@ pub fn measure_null_control(
         if let Some(b) = map_b.get(&(a.model.as_str(), a.item_id.as_str())) {
             matched += 1;
             if let (Some(va), Some(vb)) = (&a.vlm, &b.vlm) {
-                vlm_deltas.push((va.overall - vb.overall).abs());
+                let d = (va.overall - vb.overall).abs();
+                if !d.is_finite() {
+                    return Err(EvalError::Metric(format!(
+                        "non-finite VIEScore null-control delta on {}/{}",
+                        a.model, a.item_id
+                    )));
+                }
+                vlm_deltas.push(d);
             }
             if let (Some(fa), Some(fb)) = (
                 a.face_id.as_ref().and_then(|f| f.similarity),
                 b.face_id.as_ref().and_then(|f| f.similarity),
             ) {
-                face_deltas.push((fa - fb).abs());
+                let d = (fa - fb).abs();
+                if !d.is_finite() {
+                    return Err(EvalError::Metric(format!(
+                        "non-finite FaceID null-control delta on {}/{}",
+                        a.model, a.item_id
+                    )));
+                }
+                face_deltas.push(d);
             }
         }
     }
@@ -583,6 +603,9 @@ pub fn measure_null_control(
         .map(round4);
 
     let mut disregarded_checks = Vec::new();
+    if matched == 0 {
+        disregarded_checks.push("null_control_empty".to_owned());
+    }
     if vlm_max.is_some_and(|d| d > max_vlm_noise_budget) {
         disregarded_checks.push("vlm_overall".to_owned());
     }
@@ -722,6 +745,13 @@ pub fn evaluate_gate(
                 }
             }
         }
+    }
+
+    if let Some(nc) = null_control
+        && nc.sample_count == 0
+    {
+        any_indeterminate = true;
+        reasons.push("null control matched 0 paired items; verdict capped at INDETERMINATE".to_owned());
     }
 
     if !disregarded.is_empty() {
@@ -864,6 +894,24 @@ pub fn compare_reports(
         warnings.push(format!(
             "different GPU models: baseline={} vs candidate={}",
             baseline.protocol.gpu_model, candidate.protocol.gpu_model
+        ));
+    }
+    if baseline.protocol.vlm_judge != candidate.protocol.vlm_judge {
+        warnings.push(format!(
+            "VLM judge drift: baseline={} vs candidate={}",
+            baseline.protocol.vlm_judge, candidate.protocol.vlm_judge
+        ));
+    }
+    if baseline.protocol.face_id_backend != candidate.protocol.face_id_backend {
+        warnings.push(format!(
+            "FaceID backend drift: baseline={} vs candidate={}",
+            baseline.protocol.face_id_backend, candidate.protocol.face_id_backend
+        ));
+    }
+    if baseline.protocol.metric_impls != candidate.protocol.metric_impls {
+        warnings.push(format!(
+            "metric implementation version drift: baseline={:?} vs candidate={:?}",
+            baseline.protocol.metric_impls, candidate.protocol.metric_impls
         ));
     }
 

@@ -9,8 +9,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -75,13 +78,15 @@ pub struct RunnerConfig {
     pub dry_run: bool,
     /// Extra `--model slot=ref` overrides applied to every executed target.
     pub extra_model_overrides: BTreeMap<String, String>,
+    /// Extra `--lora <spec>` overrides applied to every executed target.
+    pub extra_lora_overrides: Vec<String>,
 }
 
 impl Default for RunnerConfig {
     fn default() -> Self {
         Self {
             cozy_bin: "cozy".to_owned(),
-            project_dir: PathBuf::from("/tmp/cozy_eval_proj"),
+            project_dir: std::env::temp_dir().join("cozy_eval_proj"),
             datasets_dir: PathBuf::from("."),
             results_dir: PathBuf::from("eval_results"),
             machine: None,
@@ -92,6 +97,7 @@ impl Default for RunnerConfig {
             overwrite: false,
             dry_run: false,
             extra_model_overrides: BTreeMap::new(),
+            extra_lora_overrides: Vec::new(),
         }
     }
 }
@@ -164,19 +170,80 @@ pub struct RunLog {
     pub records: Vec<RunRecord>,
 }
 
+/// Resolve a path to an absolute, canonical-ancestor-normalized path even when the leaf directory
+/// does not exist yet (prevents bypassing protected-path checks via relative paths or symlinks).
+fn resolve_canonical_with_missing_tail(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    if let Ok(canon) = abs.canonicalize() {
+        return Ok(canon);
+    }
+    let mut existing = abs.as_path();
+    let mut missing_parts = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            missing_parts.push(name.to_os_string());
+        }
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != existing => {
+                existing = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_path_buf());
+    for part in missing_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+/// Resolve `cozy_bin` to an absolute path when it contains a path separator (e.g. `./target/debug/cozy`),
+/// while preserving bare PATH-resolved executable names like `"cozy"`.
+fn resolve_cozy_bin(cozy_bin: &str) -> Result<String> {
+    let p = Path::new(cozy_bin);
+    let has_separator = cozy_bin.contains('/') || cozy_bin.contains('\\') || p.components().count() > 1;
+    if has_separator && p.is_relative() {
+        let abs = std::path::absolute(p)?;
+        Ok(abs.to_string_lossy().into_owned())
+    } else {
+        Ok(cozy_bin.to_owned())
+    }
+}
+
+/// Reject empty labels, path separators, and `..` traversal components in target/checkpoint labels.
+pub fn validate_target_label(label: &str) -> Result<()> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return Err(EvalError::Config("target label must not be empty".into()));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(EvalError::Config(format!(
+            "target label `{label}` must not contain path separators"
+        )));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(EvalError::Config(format!(
+            "target label `{label}` must be a single safe path segment"
+        ))),
+    }
+}
+
 /// Verify that `project_dir` is not inside a protected user directory and initialize an
 /// unencrypted scratch Cozy project there when absent.
 pub fn ensure_isolated_project(project_dir: &Path, cozy_bin: &str, dry_run: bool) -> Result<()> {
-    let resolved_str = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf())
-        .to_string_lossy()
-        .to_ascii_lowercase();
+    let resolved = resolve_canonical_with_missing_tail(project_dir)?;
+    let resolved_str = resolved.to_string_lossy().to_ascii_lowercase();
+    let raw_str = project_dir.to_string_lossy().to_ascii_lowercase();
     for bad in FORBIDDEN_PROJECT_SUBSTRINGS {
-        if resolved_str.contains(bad) {
+        if resolved_str.contains(bad) || raw_str.contains(bad) {
             return Err(EvalError::ProtectedProjectPath(format!(
-                "{} (matches protected substring `{bad}`; use a scratch directory like /tmp/cozy_eval_proj)",
-                project_dir.display()
+                "{} (resolved: {}, matches protected substring `{bad}`; use an isolated scratch directory)",
+                project_dir.display(),
+                resolved.display()
             )));
         }
     }
@@ -186,17 +253,18 @@ pub fn ensure_isolated_project(project_dir: &Path, cozy_bin: &str, dry_run: bool
     if dry_run {
         return Ok(());
     }
+    let resolved_bin = resolve_cozy_bin(cozy_bin)?;
     fs::create_dir_all(project_dir)?;
-    let output = Command::new(cozy_bin)
+    let output = Command::new(&resolved_bin)
         .args(["new", "--unencrypted", "--no-open", "-y"])
         .arg(project_dir)
         .output()
-        .map_err(|e| EvalError::Runner(format!("failed to invoke `{cozy_bin} new`: {e}")))?;
+        .map_err(|e| EvalError::Runner(format!("failed to invoke `{resolved_bin} new`: {e}")))?;
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(EvalError::Runner(format!(
-            "`{cozy_bin} new` failed with {:?}\nSTDOUT: {stdout}\nSTDERR: {stderr}",
+            "`{resolved_bin} new` failed with {:?}\nSTDOUT: {stdout}\nSTDERR: {stderr}",
             output.status.code()
         )));
     }
@@ -274,6 +342,7 @@ pub fn build_request_payload(
 }
 
 /// Build the exact `cozy run ...` argv vector for a request.
+#[allow(clippy::too_many_arguments)]
 pub fn build_cozy_command(
     cozy_bin: &str,
     spec: &ModelSpec,
@@ -282,6 +351,7 @@ pub fn build_cozy_command(
     machine: Option<&str>,
     lane: Option<&str>,
     extra_model_overrides: &BTreeMap<String, String>,
+    extra_lora_overrides: &[String],
 ) -> Vec<String> {
     let mut cmd = vec![
         cozy_bin.to_owned(),
@@ -312,6 +382,12 @@ pub fn build_cozy_command(
     for (slot, reference) in merged {
         cmd.push("--model".to_owned());
         cmd.push(format!("{slot}={reference}"));
+    }
+    for lora in spec.lora_overrides.iter().chain(extra_lora_overrides.iter()) {
+        if !lora.trim().is_empty() {
+            cmd.push("--lora".to_owned());
+            cmd.push(lora.clone());
+        }
     }
     cmd
 }
@@ -372,8 +448,10 @@ fn tail_string(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Run a child process with a wall-clock timeout, polling without external crates.
-fn run_command_with_timeout(
+/// Run a child process with a wall-clock timeout while concurrently draining stdout and stderr on
+/// dedicated reader threads (preventing OS pipe-buffer deadlocks on large outputs and avoiding
+/// hangs on orphaned grandchild pipe handles after timeout).
+pub(crate) fn run_command_with_timeout(
     argv: &[String],
     cwd: &Path,
     timeout: Duration,
@@ -390,30 +468,64 @@ fn run_command_with_timeout(
         .spawn()
         .map_err(|e| EvalError::Runner(format!("failed to spawn `{program}`: {e}")))?;
 
+    let (tx_out, rx_out) = mpsc::channel();
+    if let Some(mut pipe) = child.stdout.take() {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx_out.send(buf);
+        });
+    } else {
+        let _ = tx_out.send(Vec::new());
+    }
+
+    let (tx_err, rx_err) = mpsc::channel();
+    if let Some(mut pipe) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx_err.send(buf);
+        });
+    } else {
+        let _ = tx_err.send(Vec::new());
+    }
+
     let start = Instant::now();
     loop {
         match child.try_wait()? {
-            Some(_) => {
-                let output = child.wait_with_output()?;
+            Some(status) => {
+                let out_bytes = rx_out
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_default();
+                let err_bytes = rx_err
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_default();
                 return Ok((
-                    output.status.code(),
-                    String::from_utf8_lossy(&output.stdout).into_owned(),
-                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                    status.code(),
+                    String::from_utf8_lossy(&out_bytes).into_owned(),
+                    String::from_utf8_lossy(&err_bytes).into_owned(),
                     false,
                 ));
             }
             None => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
-                    let output = child.wait_with_output()?;
+                    let _ = child.wait();
+                    // Bounded drain so orphaned grandchild processes holding pipes cannot stall us.
+                    let out_bytes = rx_out
+                        .recv_timeout(Duration::from_millis(250))
+                        .unwrap_or_default();
+                    let err_bytes = rx_err
+                        .recv_timeout(Duration::from_millis(250))
+                        .unwrap_or_default();
                     return Ok((
                         None,
-                        String::from_utf8_lossy(&output.stdout).into_owned(),
-                        String::from_utf8_lossy(&output.stderr).into_owned(),
+                        String::from_utf8_lossy(&out_bytes).into_owned(),
+                        String::from_utf8_lossy(&err_bytes).into_owned(),
                         true,
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(25));
             }
         }
     }
@@ -425,6 +537,7 @@ pub fn run_one(
     item: &EvalItem,
     cfg: &RunnerConfig,
 ) -> Result<RunRecord> {
+    validate_target_label(&target.label)?;
     let track = item.track;
     let out_dir = cfg.results_dir.join(&target.label).join(track.as_str());
     let out_png = out_dir.join(format!("{}.png", item.id));
@@ -468,17 +581,21 @@ pub fn run_one(
         cfg.seed,
         cfg.megapixels_override,
     )?;
+    let resolved_bin = resolve_cozy_bin(&cfg.cozy_bin)?;
 
     if cfg.dry_run {
-        let fake_export = PathBuf::from(format!("/tmp/cozy_eval_export_{}_{}", target.label, item.id));
+        let abs_req_path = std::path::absolute(&req_path)?;
+        let fake_export =
+            std::env::temp_dir().join(format!("cozy_eval_export_{}_{}", target.label, item.id));
         let cmd = build_cozy_command(
-            &cfg.cozy_bin,
+            &resolved_bin,
             &target.model,
-            &req_path,
+            &abs_req_path,
             &fake_export,
             cfg.machine.as_deref(),
             cfg.lane.as_deref(),
             &cfg.extra_model_overrides,
+            &cfg.extra_lora_overrides,
         );
         return Ok(RunRecord {
             model: target.label.clone(),
@@ -503,18 +620,22 @@ pub fn run_one(
 
     fs::create_dir_all(&out_dir)?;
     fs::write(&req_path, serde_json::to_string_pretty(&payload)? + "\n")?;
+    let abs_req_path = req_path
+        .canonicalize()
+        .unwrap_or(std::path::absolute(&req_path)?);
 
     let tmp_export = tempfile::Builder::new()
         .prefix(&format!("cozy_eval_{}_", target.label))
         .tempdir()?;
     let cmd = build_cozy_command(
-        &cfg.cozy_bin,
+        &resolved_bin,
         &target.model,
-        &req_path,
+        &abs_req_path,
         tmp_export.path(),
         cfg.machine.as_deref(),
         cfg.lane.as_deref(),
         &cfg.extra_model_overrides,
+        &cfg.extra_lora_overrides,
     );
 
     let t0 = Instant::now();
@@ -569,6 +690,9 @@ pub fn run_suite(
     items: &[&EvalItem],
     cfg: &RunnerConfig,
 ) -> Result<RunLog> {
+    for target in targets {
+        validate_target_label(&target.label)?;
+    }
     ensure_isolated_project(&cfg.project_dir, &cfg.cozy_bin, cfg.dry_run)?;
 
     let mut records = Vec::with_capacity(targets.len() * items.len());

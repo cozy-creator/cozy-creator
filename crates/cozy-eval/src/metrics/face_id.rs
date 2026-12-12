@@ -12,16 +12,16 @@
 use std::sync::Arc;
 
 use face_detailer::{
-    DetectedFace, FaceDetector, FaceEmbedder, MatcherConfig, YuNet, YuNetConfig, YuNetDetector,
-    cosine_similarity, match_faces_with_embeddings,
+    DetectedFace, FaceDetailerError, FaceDetector, FaceEmbedder, MatcherConfig, YuNet, YuNetConfig,
+    YuNetDetector, cosine_similarity, match_faces_with_embeddings,
 };
 use face_swap::{
-    AlignTemplate, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet, warp_face_align,
+    AlignTemplate, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet, FaceSwapError, warp_face_align,
 };
 use serde::{Deserialize, Serialize};
 use strassen::v1::engine::Engine;
 use strassen::v1::weights::WeightLoader;
-use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
+use strassen_media::{CropRegion, RgbImage, RoundingMode, crop_rgb_u8, resize_bilinear_rgb8};
 
 use crate::Result;
 
@@ -93,11 +93,29 @@ pub fn align_detected_face(
     ) {
         Ok(aligned) => aligned.image,
         Err(_) => {
-            // Fallback crop + bilinear resize if synthetic/degenerate 5-point landmarks fail Umeyama.
-            let data = resize_bilinear_rgb8(
+            // Fallback: crop to the clamped face bounding box before bilinear resize rather than
+            // squashing the entire scene frame.
+            let x1 = (face.bbox[0].floor().max(0.0) as usize).min(image.width.saturating_sub(1));
+            let y1 = (face.bbox[1].floor().max(0.0) as usize).min(image.height.saturating_sub(1));
+            let x2 = (face.bbox[2].ceil().max((x1 + 1) as f32) as usize).min(image.width);
+            let y2 = (face.bbox[3].ceil().max((y1 + 1) as f32) as usize).min(image.height);
+            let crop_w = x2.saturating_sub(x1).max(1);
+            let crop_h = y2.saturating_sub(y1).max(1);
+            let cropped = crop_rgb_u8(
                 &image.data,
                 image.width,
                 image.height,
+                CropRegion {
+                    x: x1,
+                    y: y1,
+                    width: crop_w,
+                    height: crop_h,
+                },
+            )?;
+            let data = resize_bilinear_rgb8(
+                &cropped,
+                crop_w,
+                crop_h,
                 align_size,
                 align_size,
                 RoundingMode::HalfAwayFromZero,
@@ -226,7 +244,16 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
 
         if ref_faces.len() == 1 && out_faces.len() == 1 {
             let sim_f32 = match cosine_similarity(&ref_embs[0], &out_embs[0]) {
-                Ok(v) => v,
+                Ok(v) if v.is_finite() => v,
+                Ok(_) => {
+                    return FaceIdScore {
+                        similarity: None,
+                        ref_faces_detected: 1,
+                        out_faces_detected: 1,
+                        status: FaceIdStatus::Error("non-finite face cosine similarity".into()),
+                        matched_pairs: Vec::new(),
+                    };
+                }
                 Err(err) => {
                     return FaceIdScore {
                         similarity: None,
@@ -270,19 +297,63 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
         );
 
         let matched_pairs: Vec<MatchedFacePair> = match match_res {
-            Ok(report) if !report.matches.is_empty() => report
-                .matches
-                .into_iter()
-                .map(|m| MatchedFacePair {
-                    ref_index: m.ref_index,
-                    out_index: m.target_index,
-                    cosine_similarity: (f64::from(m.similarity) * 10_000.0).round() / 10_000.0,
-                })
-                .collect(),
-            _ => {
+            Err(err) => {
+                return FaceIdScore {
+                    similarity: None,
+                    ref_faces_detected: ref_faces.len(),
+                    out_faces_detected: out_faces.len(),
+                    status: FaceIdStatus::Error(err.to_string()),
+                    matched_pairs: Vec::new(),
+                };
+            }
+            Ok(report) if !report.matches.is_empty() => {
+                let mut pairs = Vec::with_capacity(report.matches.len());
+                for m in report.matches {
+                    if !m.similarity.is_finite() {
+                        return FaceIdScore {
+                            similarity: None,
+                            ref_faces_detected: ref_faces.len(),
+                            out_faces_detected: out_faces.len(),
+                            status: FaceIdStatus::Error(
+                                "non-finite matched face cosine similarity".into(),
+                            ),
+                            matched_pairs: Vec::new(),
+                        };
+                    }
+                    pairs.push(MatchedFacePair {
+                        ref_index: m.ref_index,
+                        out_index: m.target_index,
+                        cosine_similarity: (f64::from(m.similarity) * 10_000.0).round() / 10_000.0,
+                    });
+                }
+                pairs
+            }
+            Ok(_) => {
                 let (ri, _) = select_primary_face(&ref_faces).expect("non-empty ref faces");
                 let (oi, _) = select_primary_face(&out_faces).expect("non-empty out faces");
-                let sim_f32 = cosine_similarity(&ref_embs[ri], &out_embs[oi]).unwrap_or(0.0);
+                let sim_f32 = match cosine_similarity(&ref_embs[ri], &out_embs[oi]) {
+                    Ok(v) if v.is_finite() => v,
+                    Ok(_) => {
+                        return FaceIdScore {
+                            similarity: None,
+                            ref_faces_detected: ref_faces.len(),
+                            out_faces_detected: out_faces.len(),
+                            status: FaceIdStatus::Error(
+                                "non-finite primary face cosine similarity".into(),
+                            ),
+                            matched_pairs: Vec::new(),
+                        };
+                    }
+                    Err(err) => {
+                        return FaceIdScore {
+                            similarity: None,
+                            ref_faces_detected: ref_faces.len(),
+                            out_faces_detected: out_faces.len(),
+                            status: FaceIdStatus::Error(err.to_string()),
+                            matched_pairs: Vec::new(),
+                        };
+                    }
+                };
                 let sim = (f64::from(sim_f32) * 10_000.0).round() / 10_000.0;
                 vec![MatchedFacePair {
                     ref_index: ri,
@@ -297,6 +368,15 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
             .map(|p| p.cosine_similarity)
             .sum::<f64>()
             / (matched_pairs.len().max(1) as f64);
+        if !mean_sim.is_finite() {
+            return FaceIdScore {
+                similarity: None,
+                ref_faces_detected: ref_faces.len(),
+                out_faces_detected: out_faces.len(),
+                status: FaceIdStatus::Error("non-finite mean face cosine similarity".into()),
+                matched_pairs: Vec::new(),
+            };
+        }
 
         FaceIdScore {
             similarity: Some((mean_sim * 10_000.0).round() / 10_000.0),
@@ -308,8 +388,28 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
     }
 }
 
+/// Wrapper around [`ArcFaceEmbedder`] that invokes [`ArcFaceEmbedder::embed_aligned`] directly
+/// on the Umeyama-aligned crop produced by [`FaceIdScorer`], avoiding a redundant second warp.
+#[derive(Debug, Clone)]
+pub struct PreAlignedArcFaceEmbedder(pub ArcFaceEmbedder);
+
+impl FaceEmbedder for PreAlignedArcFaceEmbedder {
+    fn embed(
+        &self,
+        aligned_crop: &RgbImage,
+        _face_in_crop: &DetectedFace,
+    ) -> face_detailer::Result<Vec<f32>> {
+        self.0.embed_aligned(aligned_crop).map_err(|e| match e {
+            FaceSwapError::Detailer(de) => de,
+            FaceSwapError::Strassen(se) => FaceDetailerError::Strassen(se),
+            FaceSwapError::Media(me) => FaceDetailerError::Media(me),
+            other => FaceDetailerError::Config(other.to_string()),
+        })
+    }
+}
+
 /// Concrete type alias for the production native Strassen YuNet + ArcFace identity scorer.
-pub type NativeFaceIdScorer = FaceIdScorer<YuNetDetector, ArcFaceEmbedder>;
+pub type NativeFaceIdScorer = FaceIdScorer<YuNetDetector, PreAlignedArcFaceEmbedder>;
 
 impl NativeFaceIdScorer {
     /// Load both YuNet (`face-detailer`) and ArcFace (`face-swap`) directly from Strassen
@@ -325,7 +425,7 @@ impl NativeFaceIdScorer {
         let yunet = YuNet::from_loader(yunet_wl, yunet_cfg)?;
         let arcface = ArcFaceResNet::from_loader(arcface_wl, arcface_cfg)?;
         let detector = YuNetDetector::new(yunet, engine.clone());
-        let embedder = ArcFaceEmbedder::new(arcface, engine);
+        let embedder = PreAlignedArcFaceEmbedder(ArcFaceEmbedder::new(arcface, engine));
         Ok(Self::new(detector, embedder).with_align_size(align_size))
     }
 }

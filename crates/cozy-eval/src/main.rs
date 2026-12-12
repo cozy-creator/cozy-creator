@@ -87,9 +87,9 @@ enum Commands {
         /// Per-invocation timeout in seconds.
         #[arg(long, default_value_t = 600)]
         timeout: u64,
-        /// Isolated scratch Cozy project directory.
-        #[arg(long, default_value = "/tmp/cozy_eval_proj")]
-        project_dir: PathBuf,
+        /// Isolated scratch Cozy project directory (defaults to `<temp_dir>/cozy_eval_proj`).
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
         /// Base directory for resolving relative dataset reference paths.
         #[arg(long)]
         datasets_dir: Option<PathBuf>,
@@ -99,10 +99,13 @@ enum Commands {
         /// Path to the `cozy` binary.
         #[arg(long, default_value = "cozy")]
         cozy_bin: String,
-        /// Repeatable `--model-override slot=ref` forwarded to `cozy run` (e.g. LoRA checkpoint).
+        /// Repeatable `--model-override slot=ref` forwarded to `cozy run`.
         #[arg(long = "model-override")]
         model_overrides: Vec<String>,
-        /// Optional custom output label (useful when running one model with a LoRA override, e.g. `step_1000`).
+        /// Repeatable `--lora <spec>` forwarded to `cozy run` (e.g. LoRA/fine-tune sweeps).
+        #[arg(long = "lora")]
+        lora_overrides: Vec<String>,
+        /// Optional custom output label (requires exactly 1 selected model, e.g. `step_1000`).
         #[arg(long)]
         label: Option<String>,
         /// Optional training step number recorded in `.meta.json`.
@@ -356,6 +359,7 @@ fn run_cli() -> Result<ExitCode> {
             results_dir,
             cozy_bin,
             model_overrides,
+            lora_overrides,
             label,
             step,
             overwrite,
@@ -365,6 +369,11 @@ fn run_cli() -> Result<ExitCode> {
                 load_suite_and_datasets_dir(manifest.as_deref(), datasets_dir.as_deref())?;
             let catalog = suite.model_catalog();
             let selected_models = resolve_models(&models, &catalog)?;
+            if label.is_some() && selected_models.len() > 1 {
+                return Err(EvalError::Config(
+                    "--label can only be used when running a single model (otherwise outputs would collide)".into(),
+                ));
+            }
             let parsed_tracks = parse_tracks(&tracks)?;
             let item_ids = items.as_deref().map(parse_csv_list);
             let filtered = suite.filter_items(Some(&parsed_tracks), item_ids.as_deref());
@@ -383,7 +392,8 @@ fn run_cli() -> Result<ExitCode> {
 
             let cfg = RunnerConfig {
                 cozy_bin,
-                project_dir,
+                project_dir: project_dir
+                    .unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_proj")),
                 datasets_dir: ds_dir,
                 results_dir: results_dir.clone(),
                 machine,
@@ -394,6 +404,7 @@ fn run_cli() -> Result<ExitCode> {
                 overwrite,
                 dry_run,
                 extra_model_overrides: extra_overrides,
+                extra_lora_overrides: lora_overrides,
             };
 
             let log = run_suite(&targets, &filtered, &cfg)?;
@@ -699,13 +710,17 @@ fn run_cli() -> Result<ExitCode> {
             let cmp = compare_reports(&base, &cand, &cfg)?;
             let md = render_comparison_markdown(&cmp);
             if let Some(p) = out_md {
-                if let Some(parent) = p.parent() {
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
                     fs::create_dir_all(parent)?;
                 }
                 fs::write(&p, &md)?;
             }
             if let Some(p) = out_json {
-                if let Some(parent) = p.parent() {
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
                     fs::create_dir_all(parent)?;
                 }
                 fs::write(&p, serde_json::to_string_pretty(&cmp)? + "\n")?;
@@ -759,13 +774,17 @@ fn run_cli() -> Result<ExitCode> {
             let traj = analyze_trajectory(&series);
             let md = render_trajectory_markdown(&traj);
             if let Some(p) = out_md {
-                if let Some(parent) = p.parent() {
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
                     fs::create_dir_all(parent)?;
                 }
                 fs::write(&p, &md)?;
             }
             if let Some(p) = out_json {
-                if let Some(parent) = p.parent() {
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
                     fs::create_dir_all(parent)?;
                 }
                 fs::write(&p, serde_json::to_string_pretty(&traj)? + "\n")?;
