@@ -7438,12 +7438,24 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &owned_req
                 }
             };
+            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+                &loaded.primary_checkpoint,
+                loaded
+                    .slots
+                    .iter()
+                    .filter(|(k, _)| {
+                        !is_slot_unbound(invoke, k)
+                            && !matches!(slot_leaf_name(k), "full" | "model")
+                    })
+                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+            );
             let (images, cancelled, peak_vram_bytes) =
                 crate::minimax_h3_image_app::run_minimax_h3_image_real_gpu_pipeline(
                     &invoke.request_id,
                     req_ref,
                     Arc::clone(&loaded.primary_checkpoint),
                     loaded.vae_checkpoint.clone(),
+                    &lora_slots,
                     &loaded.warm_runner,
                     device_ordinal,
                     vram_budget_bytes,
@@ -7504,11 +7516,23 @@ fn run_gpu_pipeline<W: Write + Send>(
         ModelFamily::Flux3Klein => {
             let (active_dit, active_vae) =
                 select_active_dit_and_vae(loaded, invoke, params.turbo);
+            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+                &active_dit,
+                loaded
+                    .slots
+                    .iter()
+                    .filter(|(k, _)| {
+                        !is_slot_unbound(invoke, k)
+                            && !matches!(slot_leaf_name(k), "full" | "model")
+                    })
+                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+            );
             let (images, cancelled, peak_vram_bytes) =
                 crate::flux3_klein_app::run_flux3_klein_real_gpu_pipeline(
                     &invoke.request_id,
                     active_dit,
                     active_vae,
+                    &lora_slots,
                     &loaded.warm_runner,
                     shared_flux2_vae,
                     device_ordinal,

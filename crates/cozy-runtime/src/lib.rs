@@ -27,6 +27,7 @@ pub mod ideogram_4_6_app;
 pub mod kandinsky_6_app;
 pub mod krea2_app;
 pub mod llm_client;
+pub mod lora_slots;
 pub mod ltx25_app;
 pub mod media_io;
 pub mod minimax_h3_app;

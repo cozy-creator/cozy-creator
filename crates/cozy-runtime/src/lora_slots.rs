@@ -1,0 +1,767 @@
+//! Shared TensorFS `"transformer"` LoRA slot extraction and loading for DiT apps
+//! (e.g. `minimax-h3-image`, `flux-3-klein`).
+//!
+//! Transparently supports BOTH:
+//! - Cozy composed adapter views (`transformer/model_adapters.json` created by UI/CLI `--lora`),
+//!   loading every grafted `adapter_N` with its exact `rank`, `alpha`, `strength`, and optional
+//!   DoRA magnitude vector.
+//! - Standalone bound PEFT / Diffusers / Kohya LoRA checkpoints in `Load.models`, honoring
+//!   per-tensor `.alpha` / `.lora_alpha` first, then component config / `adapter_config.json`
+//!   `lora_alpha`, falling back to `rank`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde::Deserialize;
+use serde_json::Value;
+use strassen::v1::adapter::{
+    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, parse_lora_key,
+};
+use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
+use strassen::{Error, Result};
+use strassen_components::fixture::convert_bytes_to_f32;
+use tensorfs::format::config_json;
+use tensorfs::store::Checkpoint;
+
+use crate::warm_cache::{WarmAdapterKey, canonical_f32_bits};
+
+#[derive(Debug, Deserialize)]
+struct ComposedAdapterGraph {
+    #[serde(default)]
+    layers: Vec<ComposedAdapterLayer>,
+    #[serde(default)]
+    adapters: Vec<ComposedAdapterRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ComposedAdapterLayer {
+    component: String,
+    target: String,
+    adapter: String,
+    rank: usize,
+    alpha: f64,
+    strength: f64,
+    #[serde(default)]
+    dora: bool,
+    #[serde(default)]
+    kron: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ComposedAdapterRef {
+    #[serde(rename = "ref", default)]
+    reference: String,
+    #[serde(default)]
+    scale: f64,
+    #[serde(default)]
+    component: String,
+}
+
+fn decode_lora_tensor_f32(dtype_name: &str, raw: &[u8]) -> Result<Vec<f32>> {
+    match dtype_name {
+        "F64" | "f64" => {
+            if !raw.len().is_multiple_of(8) {
+                return Err(Error::Weights(format!(
+                    "F64 tensor byte length {} is not a multiple of 8",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&b| f64::from_le_bytes(b) as f32)
+                .collect())
+        }
+        "I32" | "i32" => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(Error::Weights(format!(
+                    "I32 tensor byte length {} is not a multiple of 4",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| i32::from_le_bytes(b) as f32)
+                .collect())
+        }
+        "I64" | "i64" => {
+            if !raw.len().is_multiple_of(8) {
+                return Err(Error::Weights(format!(
+                    "I64 tensor byte length {} is not a multiple of 8",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&b| i64::from_le_bytes(b) as f32)
+                .collect())
+        }
+        other => convert_bytes_to_f32(other, raw).map_err(|e| Error::Weights(e.to_string())),
+    }
+}
+
+/// Extract active `"transformer"` LoRA slots `(slot_name, checkpoint, strength)` from
+/// `primary_checkpoint` (when it is a Cozy composed `--lora` adapter view carrying
+/// `transformer/model_adapters.json`) and bound `Load.models` slots.
+///
+/// Callers in `server.rs` should filter out unbound slots (`!is_slot_unbound(invoke, k)`) before
+/// passing `slots`.
+pub fn extract_transformer_lora_slots<'a>(
+    primary_checkpoint: &Arc<Checkpoint>,
+    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
+) -> Vec<(String, Arc<Checkpoint>, f32)> {
+    let primary_sha = &primary_checkpoint.id().sha256;
+    let mut out: Vec<(String, Arc<Checkpoint>, f32)> = Vec::new();
+
+    if primary_checkpoint
+        .header()
+        .component("transformer")
+        .is_some_and(|tf| tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+    {
+        out.push((
+            "__composed_view__".to_owned(),
+            Arc::clone(primary_checkpoint),
+            1.0,
+        ));
+    }
+
+    for (slot_name, ck) in slots {
+        let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
+        if Arc::ptr_eq(ck, primary_checkpoint)
+            || &ck.id().sha256 == primary_sha
+            || matches!(leaf, "full" | "model")
+            || crate::server::is_optional_companion_slot(slot_name)
+        {
+            continue;
+        }
+        let Some(tf) = ck.header().component("transformer") else {
+            continue;
+        };
+        let has_lora = tf.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
+            || tf.tensors.iter().any(|t| parse_lora_key(&t.key).is_some());
+        if !has_lora {
+            continue;
+        }
+        out.push((slot_name.to_owned(), Arc::clone(ck), 1.0));
+    }
+
+    out.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.id().sha256.cmp(&b.1.id().sha256))
+            .then_with(|| canonical_f32_bits(a.2).cmp(&canonical_f32_bits(b.2)))
+    });
+    out
+}
+
+/// Build deterministic [`WarmAdapterKey`] fingerprints for hot-swapping `Arc<LoraSet>` on a warm
+/// base runner without reloading base DiT / VAE weights.
+pub fn transformer_adapter_keys(
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
+) -> Vec<WarmAdapterKey> {
+    lora_slots
+        .iter()
+        .map(|(slot_name, ck, strength)| {
+            WarmAdapterKey::new(slot_name.clone(), ck.id().sha256.clone(), "lora", *strength)
+        })
+        .collect()
+}
+
+fn load_composed_view_loras(
+    checkpoint: &Checkpoint,
+    model_label: &str,
+    strength_scale: f32,
+) -> Result<Vec<LoraAdapter>> {
+    if !strength_scale.is_finite() {
+        return Err(Error::Weights(format!(
+            "{model_label} composed LoRA view: non-finite strength scale {strength_scale}"
+        )));
+    }
+    let comp = checkpoint.component("transformer").map_err(|e| {
+        Error::Weights(format!(
+            "{model_label} composed adapter view missing 'transformer' component: {e}"
+        ))
+    })?;
+    let graph_bytes = checkpoint
+        .asset("transformer", COMPOSED_ADAPTER_GRAPH_ASSET)
+        .map_err(|e| {
+            Error::Weights(format!(
+                "{model_label} composed adapter view missing 'transformer/{COMPOSED_ADAPTER_GRAPH_ASSET}': {e}"
+            ))
+        })?;
+    let graph: ComposedAdapterGraph = serde_json::from_slice(&graph_bytes).map_err(|e| {
+        Error::Weights(format!(
+            "invalid `{COMPOSED_ADAPTER_GRAPH_ASSET}` in {model_label} composed view: {e}"
+        ))
+    })?;
+
+    let mut layers_by_alias: BTreeMap<String, Vec<&ComposedAdapterLayer>> = BTreeMap::new();
+    for layer in &graph.layers {
+        if layer.component != "transformer" {
+            continue;
+        }
+        if layer.kron.is_some() {
+            return Err(Error::Weights(format!(
+                "{model_label} composed view layer {:?} ({}) uses LoKr which is not supported",
+                layer.target, layer.adapter
+            )));
+        }
+        layers_by_alias
+            .entry(layer.adapter.clone())
+            .or_default()
+            .push(layer);
+    }
+    if layers_by_alias.is_empty() {
+        let relevant_adapters: Vec<&ComposedAdapterRef> = graph
+            .adapters
+            .iter()
+            .filter(|a| a.component.is_empty() || a.component == "transformer")
+            .collect();
+        if !relevant_adapters.is_empty()
+            && relevant_adapters.iter().all(|a| a.scale == 0.0)
+        {
+            return Ok(Vec::new());
+        }
+        return Err(Error::Weights(format!(
+            "{model_label} composed adapter view contains no 'transformer' LoRA layers"
+        )));
+    }
+
+    let tensor_meta: BTreeMap<&str, &tensorfs::format::Tensor> =
+        comp.tensors.iter().map(|t| (t.key.as_str(), t)).collect();
+
+    let mut ordered_aliases: Vec<(String, String, f32)> = Vec::new();
+    for (idx, ad) in graph.adapters.iter().enumerate() {
+        if !ad.component.is_empty() && ad.component != "transformer" {
+            continue;
+        }
+        let alias = format!("adapter_{idx}");
+        if layers_by_alias.contains_key(&alias) {
+            ordered_aliases.push((alias, ad.reference.clone(), ad.scale as f32));
+        }
+    }
+    for alias in layers_by_alias.keys() {
+        if !ordered_aliases.iter().any(|(a, _, _)| a == alias) {
+            let strength = layers_by_alias[alias]
+                .first()
+                .map_or(1.0, |l| l.strength as f32);
+            ordered_aliases.push((alias.clone(), alias.clone(), strength));
+        }
+    }
+
+    let mut out = Vec::with_capacity(ordered_aliases.len());
+    for (alias, reference, fallback_strength) in ordered_aliases {
+        let Some(entries) = layers_by_alias.get(&alias) else {
+            continue;
+        };
+        let raw_strength = entries
+            .first()
+            .map_or(fallback_strength, |l| l.strength as f32);
+        let eff_strength = raw_strength * strength_scale;
+        if !eff_strength.is_finite() {
+            return Err(Error::Weights(format!(
+                "{model_label} composed adapter {alias:?} has non-finite strength {eff_strength}"
+            )));
+        }
+
+        let mut layer_deltas = Vec::with_capacity(entries.len());
+        let mut adapter_format = LoraFormat::StandardLora;
+        for entry in entries {
+            let a_key = format!("{}.lora_A.{alias}.weight", entry.target);
+            let b_key = format!("{}.lora_B.{alias}.weight", entry.target);
+            let a_t = tensor_meta.get(a_key.as_str()).ok_or_else(|| {
+                Error::Weights(format!(
+                    "{model_label} composed view missing grafted tensor {a_key:?}"
+                ))
+            })?;
+            let b_t = tensor_meta.get(b_key.as_str()).ok_or_else(|| {
+                Error::Weights(format!(
+                    "{model_label} composed view missing grafted tensor {b_key:?}"
+                ))
+            })?;
+            let a_raw = checkpoint
+                .read("transformer", &a_key)
+                .map_err(|e| Error::Weights(format!("read composed tensor {a_key:?}: {e}")))?;
+            let b_raw = checkpoint
+                .read("transformer", &b_key)
+                .map_err(|e| Error::Weights(format!("read composed tensor {b_key:?}: {e}")))?;
+            let a_vals = decode_lora_tensor_f32(a_t.dtype.name(), &a_raw)?;
+            let b_vals = decode_lora_tensor_f32(b_t.dtype.name(), &b_raw)?;
+            let a_shape: Vec<usize> = a_t.shape.iter().map(|&d| d as usize).collect();
+            let b_shape: Vec<usize> = b_t.shape.iter().map(|&d| d as usize).collect();
+            if a_shape.len() != 2 || b_shape.len() != 2 {
+                return Err(Error::Weights(format!(
+                    "{model_label} composed LoRA target {:?} ({alias}): expected 2D A/B shapes, got {a_shape:?} and {b_shape:?}",
+                    entry.target
+                )));
+            }
+            let (rank, in_features) = (a_shape[0], a_shape[1]);
+            let out_features = b_shape[0];
+            if b_shape[1] != rank || (entry.rank > 0 && entry.rank != rank) {
+                return Err(Error::Weights(format!(
+                    "{model_label} composed LoRA target {:?} ({alias}): rank mismatch A={a_shape:?} B={b_shape:?} declared={}",
+                    entry.target, entry.rank
+                )));
+            }
+            let dora_mag = if entry.dora {
+                let m_key = format!("{}.lora_magnitude_vector.{alias}.weight", entry.target);
+                let m_t = tensor_meta.get(m_key.as_str()).ok_or_else(|| {
+                    Error::Weights(format!(
+                        "{model_label} composed DoRA view missing magnitude tensor {m_key:?}"
+                    ))
+                })?;
+                let m_raw = checkpoint.read("transformer", &m_key).map_err(|e| {
+                    Error::Weights(format!("read composed DoRA tensor {m_key:?}: {e}"))
+                })?;
+                let m_vals = decode_lora_tensor_f32(m_t.dtype.name(), &m_raw)?;
+                adapter_format = LoraFormat::Dora;
+                Some(m_vals)
+            } else {
+                None
+            };
+            let layer_fmt = if dora_mag.is_some() {
+                LoraFormat::Dora
+            } else {
+                LoraFormat::StandardLora
+            };
+            layer_deltas.push(LoraLayerDelta::new(
+                entry.target.clone(),
+                in_features,
+                out_features,
+                rank,
+                entry.alpha as f32,
+                a_vals,
+                b_vals,
+                dora_mag,
+                layer_fmt,
+            )?);
+        }
+
+        let adapter_name = if reference.is_empty() {
+            format!("composed:{alias}")
+        } else {
+            format!("composed:{alias}:{reference}")
+        };
+        out.push(LoraAdapter::from_layers(
+            adapter_name,
+            adapter_format,
+            eff_strength,
+            layer_deltas,
+        ));
+    }
+
+    Ok(out)
+}
+
+fn load_standalone_transformer_lora(
+    checkpoint: &Checkpoint,
+    model_label: &str,
+    adapter_name: &str,
+    strength: f32,
+) -> Result<LoraAdapter> {
+    if !strength.is_finite() {
+        return Err(Error::Weights(format!(
+            "{model_label} LoRA {adapter_name:?}: non-finite strength {strength}"
+        )));
+    }
+    let comp = checkpoint.component("transformer").map_err(|e| {
+        Error::Weights(format!(
+            "{model_label} LoRA {adapter_name:?} missing 'transformer' component: {e}"
+        ))
+    })?;
+
+    let cfg_json: Value = serde_json::from_slice(&config_json(&comp.config))
+        .unwrap_or_else(|_| Value::Object(Default::default()));
+    let config_alpha = cfg_json
+        .get("lora_alpha")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .or_else(|| {
+            for asset_name in ["adapter_config.json", "transformer/adapter_config.json"] {
+                if let Ok(bytes) = checkpoint.asset("transformer", asset_name)
+                    && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                    && let Some(a) = val.get("lora_alpha").and_then(Value::as_f64)
+                {
+                    return Some(a as f32);
+                }
+            }
+            None
+        });
+
+    struct Partial {
+        down: Option<(Vec<usize>, Vec<f32>)>,
+        up: Option<(Vec<usize>, Vec<f32>)>,
+        alpha: Option<f32>,
+        dora_mag: Option<Vec<f32>>,
+        format: LoraFormat,
+    }
+
+    let mut partials: BTreeMap<String, Partial> = BTreeMap::new();
+    for t in &comp.tensors {
+        let Some(parsed) = parse_lora_key(&t.key) else {
+            continue;
+        };
+        let raw = checkpoint
+            .read("transformer", &t.key)
+            .map_err(|e| Error::Weights(format!("read {}: {e}", t.key)))?;
+        let vals = decode_lora_tensor_f32(t.dtype.name(), &raw)
+            .map_err(|e| Error::Weights(format!("decode {}: {e}", t.key)))?;
+        let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+        let entry = partials.entry(parsed.target_module).or_insert(Partial {
+            down: None,
+            up: None,
+            alpha: None,
+            dora_mag: None,
+            format: parsed.format,
+        });
+        match parsed.role {
+            LoraTensorRole::Down => entry.down = Some((shape, vals)),
+            LoraTensorRole::Up => entry.up = Some((shape, vals)),
+            LoraTensorRole::Alpha if vals.len() == 1 => entry.alpha = Some(vals[0]),
+            LoraTensorRole::DoraMagnitude => {
+                entry.dora_mag = Some(vals);
+                entry.format = LoraFormat::Dora;
+            }
+            _ => {}
+        }
+    }
+
+    if partials.is_empty() {
+        return Err(Error::Weights(format!(
+            "{model_label} LoRA {adapter_name:?}: checkpoint 'transformer' component has no LoRA factors"
+        )));
+    }
+
+    let mut layers = Vec::with_capacity(partials.len());
+    let mut adapter_format = LoraFormat::DiffusersLora;
+    for (target, p) in partials {
+        let (down_shape, down) = p.down.ok_or_else(|| {
+            Error::Weights(format!(
+                "{model_label} LoRA {adapter_name:?} target {target:?} has no stored lora_A/lora_down factor"
+            ))
+        })?;
+        let (up_shape, up) = p.up.ok_or_else(|| {
+            Error::Weights(format!(
+                "{model_label} LoRA {adapter_name:?} target {target:?} has no stored lora_B/lora_up factor"
+            ))
+        })?;
+        if down_shape.len() != 2 || up_shape.len() != 2 || down_shape[0] != up_shape[1] {
+            return Err(Error::Weights(format!(
+                "{model_label} LoRA {adapter_name:?} target {target:?} has invalid factor shapes down={down_shape:?} up={up_shape:?}"
+            )));
+        }
+        let (rank, in_features) = (down_shape[0], down_shape[1]);
+        let out_features = up_shape[0];
+        let alpha = p.alpha.or(config_alpha).unwrap_or(rank as f32);
+        let layer_fmt = if p.dora_mag.is_some() {
+            adapter_format = LoraFormat::Dora;
+            LoraFormat::Dora
+        } else {
+            p.format
+        };
+        layers.push(LoraLayerDelta::new(
+            target,
+            in_features,
+            out_features,
+            rank,
+            alpha,
+            down,
+            up,
+            p.dora_mag,
+            layer_fmt,
+        )?);
+    }
+
+    Ok(LoraAdapter::from_layers(
+        adapter_name.to_owned(),
+        adapter_format,
+        strength,
+        layers,
+    ))
+}
+
+/// Load all active TensorFS `"transformer"` LoRA slots (Cozy composed `model_adapters.json`
+/// views and/or standalone PEFT/Diffusers/Kohya LoRA checkpoints) into a runtime `Arc<LoraSet>`.
+pub fn load_transformer_lora_set(
+    model_label: &str,
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
+) -> Result<Arc<LoraSet>> {
+    if lora_slots.is_empty() {
+        return Ok(LoraSet::empty_arc());
+    }
+    let mut set = LoraSet::empty();
+    for (slot_name, ck, strength) in lora_slots {
+        let sha = &ck.id().sha256;
+        let is_composed = ck
+            .header()
+            .component("transformer")
+            .is_some_and(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET));
+        let adapters = if is_composed {
+            load_composed_view_loras(ck, model_label, *strength)?
+        } else {
+            vec![load_standalone_transformer_lora(
+                ck,
+                model_label,
+                slot_name.as_str(),
+                *strength,
+            )?]
+        };
+        for (idx, mut adapter) in adapters.into_iter().enumerate() {
+            // Globally distinct `adapter.name` so `Engine::lora_cache` never collides across slots.
+            adapter.name = if idx == 0 && !adapter.name.starts_with("composed:") {
+                format!("{slot_name}:{sha}")
+            } else {
+                format!("{slot_name}:{sha}:{idx}:{}", adapter.name)
+            };
+            set.push(adapter);
+        }
+    }
+    Ok(Arc::new(set))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tensorfs::format::{
+        Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+        Tensor as TfTensor,
+    };
+    use tensorfs::store::Store;
+
+    use super::*;
+
+    #[test]
+    fn extract_and_load_standalone_and_composed_loras_for_h3_image_and_flux3_klein() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let d = 8usize;
+        let r = 2usize;
+        let mut chunk = Vec::new();
+        let mut push_f32 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            for &v in vals {
+                chunk.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, (vals.len() * 4) as u64)
+        };
+        let (base_off, base_len) = push_f32(&vec![0.1f32; d * d]);
+        let (a_off, a_len) = push_f32(&vec![0.25f32; r * d]);
+        let (b_off, b_len) = push_f32(&vec![0.5f32; d * r]);
+        let (alpha_off, alpha_len) = push_f32(&[16.0f32]);
+        let obj = store.put_bytes(&chunk).unwrap();
+
+        let make_ck = |comp: Component| -> Arc<Checkpoint> {
+            let hdr = Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let r = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&r.sha256).unwrap())
+        };
+
+        let loc = |offset, length| Body::Data(Location { chunk: 0, offset, length });
+
+        // Plain base checkpoint without LoRAs.
+        let base_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("h3.image", "1", "MiniMaxH3ImageTransformer2DModel"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "transformer_blocks.0.attn.to_q.weight".into(),
+                dtype: TfDtype::F32,
+                shape: vec![d as u64, d as u64],
+                body: loc(base_off, base_len),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        // Standalone LoRA matching `banyenbkk/h3-image-reference-fidelity@0.1.0` keys + per-tensor alpha.
+        let mut h3_cfg = Config::new();
+        h3_cfg.insert("lora_alpha".into(), json!(16));
+        let h3_lora_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("h3.lora", "1", "H3ImageRefFidelity"),
+            config: h3_cfg,
+            tensors: vec![
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_A.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![r as u64, d as u64],
+                    body: loc(a_off, a_len),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_B.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, r as u64],
+                    body: loc(b_off, b_len),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.alpha".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![1],
+                    body: loc(alpha_off, alpha_len),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        // Standalone LoRA matching `anwoj/flux3-klein-identity-v1@0.1.0` keys (config `lora_alpha` only).
+        let mut f3_cfg = Config::new();
+        f3_cfg.insert("lora_alpha".into(), json!(16));
+        let flux3_lora_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("flux3klein.lora", "1", "Flux3KleinIdentity"),
+            config: f3_cfg,
+            tensors: vec![
+                TfTensor {
+                    key: "mode_blocks.image.0.attn.to_q.lora_A.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![r as u64, d as u64],
+                    body: loc(a_off, a_len),
+                },
+                TfTensor {
+                    key: "mode_blocks.image.0.attn.to_q.lora_B.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, r as u64],
+                    body: loc(b_off, b_len),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        // Optional companion slot ("edit_lora") must be skipped even if passed in `slots`.
+        let slots = extract_transformer_lora_slots(
+            &base_ck,
+            [
+                ("model", &base_ck),
+                ("h3_fidelity", &h3_lora_ck),
+                ("flux3_identity", &flux3_lora_ck),
+                ("edit_lora", &h3_lora_ck),
+            ],
+        );
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].0, "flux3_identity");
+        assert_eq!(slots[1].0, "h3_fidelity");
+
+        let set = load_transformer_lora_set("test", &slots).unwrap();
+        assert_eq!(set.len(), 2);
+        let h3_deltas = set.deltas_for("transformer_blocks.0.attn.to_q");
+        assert_eq!(h3_deltas.len(), 1);
+        assert!((h3_deltas[0].effective_scale - 8.0).abs() < 1e-6); // strength 1.0 * alpha 16 / rank 2
+        let f3_deltas = set.deltas_for("mode_blocks.image.0.attn.to_q");
+        assert_eq!(f3_deltas.len(), 1);
+        assert!((f3_deltas[0].effective_scale - 8.0).abs() < 1e-6);
+
+        // Composed adapter view (`transformer/model_adapters.json` created by UI/CLI `--lora`).
+        let graph = json!({
+            "adapters": [{"ref": "anwoj/flux3-klein-identity-v1@0.1.0", "scale": 0.85, "component": "transformer"}],
+            "layers": [{
+                "component": "transformer",
+                "target": "mode_blocks.image.0.ff.linear_in",
+                "adapter": "adapter_0",
+                "rank": r,
+                "alpha": 16.0,
+                "strength": 0.85,
+                "dora": false
+            }]
+        });
+        let graph_obj = store.put_bytes(&serde_json::to_vec(&graph).unwrap()).unwrap();
+        let mut comp_assets = BTreeMap::new();
+        comp_assets.insert(COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(), graph_obj);
+        let composed_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("flux3", "1", "Flux3Transformer2DModel"),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "mode_blocks.image.0.ff.linear_in.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, d as u64],
+                    body: loc(base_off, base_len),
+                },
+                TfTensor {
+                    key: "mode_blocks.image.0.ff.linear_in.lora_A.adapter_0.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![r as u64, d as u64],
+                    body: loc(a_off, a_len),
+                },
+                TfTensor {
+                    key: "mode_blocks.image.0.ff.linear_in.lora_B.adapter_0.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, r as u64],
+                    body: loc(b_off, b_len),
+                },
+            ],
+            assets: comp_assets,
+            ..Default::default()
+        });
+        let comp_slots = extract_transformer_lora_slots(&composed_ck, [("model", &composed_ck)]);
+        assert_eq!(comp_slots.len(), 1);
+        assert_eq!(comp_slots[0].0, "__composed_view__");
+        let comp_set = load_transformer_lora_set("FLUX.3 Klein", &comp_slots).unwrap();
+        assert_eq!(comp_set.len(), 1);
+        let comp_deltas = comp_set.deltas_for("mode_blocks.image.0.ff.linear_in");
+        assert_eq!(comp_deltas.len(), 1);
+        assert!((comp_deltas[0].strength - 0.85).abs() < 1e-6);
+        assert!((comp_deltas[0].effective_scale - 6.8).abs() < 1e-5); // strength 0.85 * alpha 16 / rank 2
+
+        // Adapter keys are deterministic and distinguish strength changes.
+        let keys_a = transformer_adapter_keys(&comp_slots);
+        let mut comp_slots_b = comp_slots.clone();
+        comp_slots_b[0].2 = 0.5;
+        let keys_b = transformer_adapter_keys(&comp_slots_b);
+        assert_ne!(keys_a, keys_b);
+
+        // Regression test: inactive `full`/`model` DiT slot carrying a composed view must NEVER
+        // leak onto `active_dit` or double-apply LoRAs when both `model` and `full` are bound.
+        let dual_slots = extract_transformer_lora_slots(
+            &composed_ck,
+            [
+                ("image.models.model", &composed_ck),
+                ("image.models.full", &h3_lora_ck),
+                ("image.models.identity_lora", &flux3_lora_ck),
+            ],
+        );
+        assert_eq!(dual_slots.len(), 2);
+        assert_eq!(dual_slots[0].0, "__composed_view__");
+        assert_eq!(dual_slots[1].0, "image.models.identity_lora");
+
+        // Regression test: zero-strength composed view (`--lora foo:0.0` -> `layers: []`,
+        // `scale: 0.0`) must load cleanly as an empty `LoraSet` instead of failing.
+        let zero_graph = json!({
+            "adapters": [{"ref": "anwoj/flux3-klein-identity-v1@0.1.0", "scale": 0.0, "component": "transformer"}],
+            "layers": []
+        });
+        let zero_graph_obj = store
+            .put_bytes(&serde_json::to_vec(&zero_graph).unwrap())
+            .unwrap();
+        let mut zero_assets = BTreeMap::new();
+        zero_assets.insert(COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(), zero_graph_obj);
+        let zero_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("flux3", "1", "Flux3Transformer2DModel"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "mode_blocks.image.0.ff.linear_in.weight".into(),
+                dtype: TfDtype::F32,
+                shape: vec![d as u64, d as u64],
+                body: loc(base_off, base_len),
+            }],
+            assets: zero_assets,
+            ..Default::default()
+        });
+        let zero_slots = extract_transformer_lora_slots(&zero_ck, [("model", &zero_ck)]);
+        assert_eq!(zero_slots.len(), 1);
+        let zero_set = load_transformer_lora_set("FLUX.3 Klein", &zero_slots).unwrap();
+        assert!(zero_set.is_empty());
+    }
+}
