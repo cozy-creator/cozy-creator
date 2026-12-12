@@ -33,6 +33,8 @@ use tensorfs::format::Body;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use tensorfs::store::Checkpoint;
 #[cfg(feature = "cuda")]
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "cuda")]
 use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::map_metal_err;
@@ -2002,6 +2004,7 @@ impl WeightLoader {
                 .iter()
                 .filter_map(|r| r.varena_region())
                 .collect();
+            let plan_activated = Arc::new(AtomicBool::new(false));
             let plan = if !strict_single_slot
                 && policy == StreamingPolicy::DoubleBuffered
                 && !plan_regions.is_empty()
@@ -2011,6 +2014,7 @@ impl WeightLoader {
                     vec![("denoise".to_owned(), plan_regions)],
                 )
                 .map_err(map_varena_err)?;
+                cuda.register_vmm_plan(&p, &plan_activated);
                 Some(p)
             } else {
                 None
@@ -2019,7 +2023,7 @@ impl WeightLoader {
                 plan,
                 regions,
                 upload: cuda.varena_upload(),
-                plan_activated: false,
+                plan_activated,
                 strict_single_slot,
                 engine,
             })
@@ -2704,6 +2708,16 @@ fn build_cuda_region_layout(
     })
 }
 
+#[cfg(any(feature = "cuda", test))]
+#[inline]
+fn should_activate_plan_before_loop(
+    graphs_enabled: bool,
+    all_captured_before: bool,
+    plan_active: bool,
+) -> bool {
+    (!graphs_enabled || all_captured_before) && !plan_active
+}
+
 /// Live CUDA `varena` streaming state owned by [`StreamedBlocks`].
 ///
 /// Field declaration order guarantees exact safe Rust `Drop` teardown:
@@ -2713,9 +2727,18 @@ struct CudaStreamedState {
     plan: Option<Arc<varena::plan::Plan>>,
     regions: Vec<Arc<BoundBlockRegion>>,
     upload: Option<Arc<VarenaUploadContext>>,
-    plan_activated: bool,
+    plan_activated: Arc<AtomicBool>,
     strict_single_slot: bool,
     engine: Arc<Engine>,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaStreamedState {
+    #[inline]
+    fn is_plan_active(&self) -> bool {
+        self.plan_activated.load(Ordering::Acquire)
+            && self.plan.as_ref().is_none_or(|p| p.is_active())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -2724,6 +2747,7 @@ impl Drop for CudaStreamedState {
         if let Some(ref plan) = self.plan {
             let _ = plan.deactivate();
         }
+        self.plan_activated.store(false, Ordering::Release);
         if let Some(ref upload) = self.upload {
             let _ = upload.sync_copy_stream();
         }
@@ -2807,15 +2831,15 @@ impl<B> StreamedBlocks<B> {
             let new_strict = self.policy == StreamingPolicy::SingleSlot;
             cs.strict_single_slot = new_strict;
             if self.policy != StreamingPolicy::DoubleBuffered {
-                if cs.plan_activated {
-                    if let Some(ref plan) = cs.plan {
-                        let _ = plan.deactivate();
-                    }
+                if let Some(ref plan) = cs.plan
+                    && (cs.plan_activated.load(Ordering::Acquire) || plan.is_active())
+                {
+                    let _ = plan.deactivate();
                     if let Some(ref upload) = cs.upload {
                         let _ = upload.sync_copy_stream();
                     }
-                    cs.plan_activated = false;
                 }
+                cs.plan_activated.store(false, Ordering::Release);
                 if let Some(ref upload) = cs.upload {
                     upload.set_ahead_enabled(false);
                 }
@@ -2833,6 +2857,7 @@ impl<B> StreamedBlocks<B> {
                         vec![("denoise".to_owned(), plan_regions)],
                     )
                     .map_err(map_varena_err)?;
+                    cuda.register_vmm_plan(&p, &cs.plan_activated);
                     cs.plan = Some(p);
                 }
             }
@@ -2880,12 +2905,12 @@ impl<B> StreamedBlocks<B> {
     pub fn deactivate_plan(&mut self) {
         #[cfg(feature = "cuda")]
         if let Some(ref mut cs) = self.cuda_streaming {
-            if cs.plan_activated {
-                if let Some(ref plan) = cs.plan {
-                    let _ = plan.deactivate();
-                }
-                cs.plan_activated = false;
+            if let Some(ref plan) = cs.plan
+                && (cs.plan_activated.load(Ordering::Acquire) || plan.is_active())
+            {
+                let _ = plan.deactivate();
             }
+            cs.plan_activated.store(false, Ordering::Release);
             if let Some(ref upload) = cs.upload {
                 upload.set_ahead_enabled(false);
                 let _ = upload.sync_copy_stream();
@@ -2927,15 +2952,18 @@ impl<B> StreamedBlocks<B> {
         #[cfg(feature = "cuda")]
         if let Some(ref mut cs) = self.cuda_streaming {
             let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
+            let current_scratch_gen = cs.engine.graph_scratch_generation();
             let all_captured_before = graphs_enabled
                 && (0..self.blocks.len()).all(|i| {
                     let gid = block_id_offset + i;
                     graphs.as_ref().is_some_and(|g| {
                         g.state_of(gid, phase_id) == Some(GraphState::Captured)
                             && g.geometry_of(gid, phase_id) == Some(geometry_hash)
+                            && g.scratch_gen_of(gid, phase_id) == Some(current_scratch_gen)
                     })
                 });
-            if !graphs_enabled && !cs.plan_activated {
+            let plan_active = cs.is_plan_active();
+            if should_activate_plan_before_loop(graphs_enabled, all_captured_before, plan_active) {
                 if let Some(ref upload) = cs.upload {
                     upload.set_async_enabled(true);
                     upload.set_ahead_enabled(!cs.strict_single_slot);
@@ -2943,22 +2971,28 @@ impl<B> StreamedBlocks<B> {
                 if !cs.strict_single_slot
                     && let Some(ref plan) = cs.plan
                 {
+                    if let Ok(cuda) = cs.engine.cuda_inner() {
+                        cuda.deactivate_other_vmm_plans(plan);
+                    }
                     plan.activate("denoise").map_err(map_varena_err)?;
                 }
-                cs.plan_activated = true;
+                cs.plan_activated.store(true, Ordering::Release);
             } else if graphs_enabled && !all_captured_before {
                 // Keep async commit + lookahead disabled (and deactivate any previously active
-                // lookahead plan after a geometry change!) so `varena::enter_capture` NEVER races
-                // with `varena-ahead` producers!
-                if cs.plan_activated {
+                // lookahead plan after a geometry change or from a sibling `StreamedBlocks` on the
+                // same engine!) so `varena::enter_capture` NEVER races with `varena-ahead`!
+                if let Ok(cuda) = cs.engine.cuda_inner() {
+                    cuda.deactivate_vmm_plans();
+                }
+                if plan_active {
                     if let Some(ref plan) = cs.plan {
                         plan.deactivate().map_err(map_varena_err)?;
                     }
                     if let Some(ref upload) = cs.upload {
                         upload.sync_copy_stream()?;
                     }
-                    cs.plan_activated = false;
                 }
+                cs.plan_activated.store(false, Ordering::Release);
                 if let Some(ref upload) = cs.upload {
                     upload.set_async_enabled(false);
                     upload.set_ahead_enabled(false);
@@ -3007,14 +3041,16 @@ impl<B> StreamedBlocks<B> {
         // for the active `geometry_hash`!
         #[cfg(feature = "cuda")]
         if let Some(ref mut cs) = self.cuda_streaming
-            && !cs.plan_activated
+            && !cs.is_plan_active()
             && let Some(ref g) = graphs
             && g.is_enabled()
         {
+            let post_scratch_gen = cs.engine.graph_scratch_generation();
             let all_captured = (0..self.blocks.len()).all(|i| {
                 let gid = block_id_offset + i;
                 g.state_of(gid, phase_id) == Some(GraphState::Captured)
                     && g.geometry_of(gid, phase_id) == Some(geometry_hash)
+                    && g.scratch_gen_of(gid, phase_id) == Some(post_scratch_gen)
             });
             if all_captured {
                 if let Some(ref upload) = cs.upload {
@@ -3024,9 +3060,12 @@ impl<B> StreamedBlocks<B> {
                 if !cs.strict_single_slot
                     && let Some(ref plan) = cs.plan
                 {
+                    if let Ok(cuda) = cs.engine.cuda_inner() {
+                        cuda.deactivate_other_vmm_plans(plan);
+                    }
                     plan.activate("denoise").map_err(map_varena_err)?;
                 }
-                cs.plan_activated = true;
+                cs.plan_activated.store(true, Ordering::Release);
             }
         }
 
@@ -3879,5 +3918,22 @@ mod tests {
             .with_pinned(&stage_ctx, |l| Ok(l.weight.key.clone()))
             .unwrap();
         assert_eq!(k, "vae.proj.weight");
+    }
+
+    #[test]
+    fn plan_activates_before_loop_on_eager_and_warm_captured_reinvoke_but_never_during_capture() {
+        // Eager (graphs disabled): activate before loop when inactive.
+        assert!(should_activate_plan_before_loop(false, false, false));
+        assert!(!should_activate_plan_before_loop(false, false, true));
+
+        // Graphs enabled, blocks still need warmup/capture: MUST stay disabled before loop.
+        assert!(!should_activate_plan_before_loop(true, false, false));
+        assert!(!should_activate_plan_before_loop(true, false, true));
+
+        // Graphs enabled, all blocks already captured at matching (geometry, scratch_gen)
+        // (warm re-invoke after DenoisePlanGuard drop, or steady-state multi-StreamedBlocks):
+        // MUST activate BEFORE Step 0's block loop!
+        assert!(should_activate_plan_before_loop(true, true, false));
+        assert!(!should_activate_plan_before_loop(true, true, true));
     }
 }

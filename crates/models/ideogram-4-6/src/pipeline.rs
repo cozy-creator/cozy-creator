@@ -813,6 +813,7 @@ impl Ideogram46Pipeline {
         let mut steps_executed = 0usize;
         let mut cancelled = false;
 
+        let _plan_guard = self.engine.denoise_plan_guard();
         for step_idx in 0..steps {
             if is_cancelled() {
                 cancelled = true;

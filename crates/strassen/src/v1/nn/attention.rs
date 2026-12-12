@@ -15,6 +15,9 @@ use crate::v1::tensor::DType;
 use crate::v1::tensor::{Layout, Tensor};
 use crate::{Error, Result};
 
+#[cfg(any(feature = "cuda", test))]
+use std::sync::Once;
+
 #[cfg(feature = "cuda")]
 use crate::ops::{SdpaBackend, select_sdpa_backend};
 #[cfg(feature = "metal")]
@@ -175,6 +178,35 @@ impl<'a> AttnSpec<'a> {
         self.is_exact_layer = is_exact_layer;
         self
     }
+}
+
+/// Emit a loud one-time warning when the loaded CUDA sidecar (`libstrassen_kernels_sm*.so`) is
+/// missing the kernel symbol required by `backend`, and return an actionable [`Error::Unsupported`]
+/// when the caller explicitly pinned `backend` (`explicit_backend == true`).
+#[cfg(any(feature = "cuda", test))]
+fn handle_missing_attn_sidecar_symbol(
+    backend: AttentionBackend,
+    symbol: &'static str,
+    arch: crate::kernels::SmArch,
+    explicit_backend: bool,
+    warn_once: &'static Once,
+) -> Result<()> {
+    let sm = arch.sm_code();
+    let msg = format!(
+        "loaded sidecar libstrassen_kernels_sm{sm}.so is missing '{symbol}' required for {backend:?} attention; rebuild/update the strassen kernel sidecar"
+    );
+    if explicit_backend {
+        return Err(Error::Unsupported(msg));
+    }
+    warn_once.call_once(|| {
+        tracing::warn!(
+            backend = ?backend,
+            symbol,
+            sm,
+            "{msg}; falling back to dense attention"
+        );
+    });
+    Ok(())
 }
 
 /// Multi-Head / Grouped-Query / Cross-Attention module (`[B, S_q, H, D]` × `[B, S_k, H_kv, D]`).
@@ -1000,106 +1032,125 @@ impl Attention {
                                     )
                                 })?;
                                 dispatched_cat_b = true;
+                            } else {
+                                static WARN_MISSING_INT8_ATTN: Once = Once::new();
+                                handle_missing_attn_sidecar_symbol(
+                                    resolved_backend,
+                                    "strassen_attn_int8_dense_bf16",
+                                    ctx.engine().arch(),
+                                    policy.explicit_backend,
+                                    &WARN_MISSING_INT8_ATTN,
+                                )?;
                             }
                         }
                         AttentionBackend::Sol | AttentionBackend::SolInt8 | AttentionBackend::SolFp8 => {
                             if b == 1
                                 && s_q == s_k
-                                && cuda.ops().has_sol_attn()
                                 && ctx.engine().arch() != crate::kernels::SmArch::Sm103
                             {
-                                let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
-                                    b as i32,
-                                    h_q as i32,
-                                    s_q as i32,
-                                    s_k as i32,
-                                    d as i32,
-                                    true,
-                                    policy.int8_pv,
-                                    false,
-                                )?;
-                                let prefix_clamped = eff_prefix.min(s_q);
-                                ctx.scope(|ws_ctx| {
-                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
-                                    cuda.ops().attn_sol_bf16(
-                                        q_va,
-                                        k_va,
-                                        v_va,
-                                        out_va,
-                                        None,
-                                        cuda.resolve_va(&ws)?,
-                                        ws_bytes,
+                                if cuda.ops().has_sol_attn() {
+                                    let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
                                         b as i32,
                                         h_q as i32,
                                         s_q as i32,
                                         s_k as i32,
                                         d as i32,
-                                        q_stride,
-                                        k_stride,
-                                        v_stride,
-                                        o_stride,
-                                        scale,
-                                        policy.tau,
-                                        0,
-                                        prefix_clamped as i32,
+                                        true,
                                         policy.int8_pv,
-                                        None,
-                                        None,
-                                        cuda.compute_stream(),
-                                    )
-                                })?;
-                                // Recompute protected prefix query rows with exact lossless dense attention!
-                                if prefix_clamped > 0 {
-                                    let use_cudnn_pref = match policy.exact_backend {
-                                        AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
-                                        AttentionBackend::Fa2 => false,
-                                        _ => {
-                                            select_sdpa_backend(
-                                                ctx.engine().arch(),
-                                                d,
-                                                cuda.ops().cudnn_sdpa_available(),
-                                            ) == SdpaBackend::Cudnn9Flash
+                                        false,
+                                    )?;
+                                    let prefix_clamped = eff_prefix.min(s_q);
+                                    ctx.scope(|ws_ctx| {
+                                        let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                        cuda.ops().attn_sol_bf16(
+                                            q_va,
+                                            k_va,
+                                            v_va,
+                                            out_va,
+                                            None,
+                                            cuda.resolve_va(&ws)?,
+                                            ws_bytes,
+                                            b as i32,
+                                            h_q as i32,
+                                            s_q as i32,
+                                            s_k as i32,
+                                            d as i32,
+                                            q_stride,
+                                            k_stride,
+                                            v_stride,
+                                            o_stride,
+                                            scale,
+                                            policy.tau,
+                                            0,
+                                            prefix_clamped as i32,
+                                            policy.int8_pv,
+                                            None,
+                                            None,
+                                            cuda.compute_stream(),
+                                        )
+                                    })?;
+                                    // Recompute protected prefix query rows with exact lossless dense attention!
+                                    if prefix_clamped > 0 {
+                                        let use_cudnn_pref = match policy.exact_backend {
+                                            AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
+                                            AttentionBackend::Fa2 => false,
+                                            _ => {
+                                                select_sdpa_backend(
+                                                    ctx.engine().arch(),
+                                                    d,
+                                                    cuda.ops().cudnn_sdpa_available(),
+                                                ) == SdpaBackend::Cudnn9Flash
+                                            }
+                                        };
+                                        if use_cudnn_pref {
+                                            cuda.ops().cudnn_sdpa_bf16(
+                                                q_va,
+                                                k_va,
+                                                v_va,
+                                                out_va,
+                                                b as i32,
+                                                h_q as i32,
+                                                prefix_clamped as i32,
+                                                s_k as i32,
+                                                d as i32,
+                                                q_stride,
+                                                k_stride,
+                                                v_stride,
+                                                o_stride,
+                                                scale,
+                                                cuda.compute_stream(),
+                                            )?;
+                                        } else {
+                                            cuda.ops().flash_sdpa_bf16(
+                                                q_va,
+                                                k_va,
+                                                v_va,
+                                                out_va,
+                                                b as i32,
+                                                h_q as i32,
+                                                prefix_clamped as i32,
+                                                s_k as i32,
+                                                d as i32,
+                                                q_stride,
+                                                k_stride,
+                                                v_stride,
+                                                o_stride,
+                                                scale,
+                                                cuda.compute_stream(),
+                                            )?;
                                         }
-                                    };
-                                    if use_cudnn_pref {
-                                        cuda.ops().cudnn_sdpa_bf16(
-                                            q_va,
-                                            k_va,
-                                            v_va,
-                                            out_va,
-                                            b as i32,
-                                            h_q as i32,
-                                            prefix_clamped as i32,
-                                            s_k as i32,
-                                            d as i32,
-                                            q_stride,
-                                            k_stride,
-                                            v_stride,
-                                            o_stride,
-                                            scale,
-                                            cuda.compute_stream(),
-                                        )?;
-                                    } else {
-                                        cuda.ops().flash_sdpa_bf16(
-                                            q_va,
-                                            k_va,
-                                            v_va,
-                                            out_va,
-                                            b as i32,
-                                            h_q as i32,
-                                            prefix_clamped as i32,
-                                            s_k as i32,
-                                            d as i32,
-                                            q_stride,
-                                            k_stride,
-                                            v_stride,
-                                            o_stride,
-                                            scale,
-                                            cuda.compute_stream(),
-                                        )?;
                                     }
+                                    dispatched_cat_b = true;
+                                } else {
+                                    static WARN_MISSING_SOL_ATTN: Once = Once::new();
+                                    handle_missing_attn_sidecar_symbol(
+                                        resolved_backend,
+                                        "strassen_attn_sol_bf16",
+                                        ctx.engine().arch(),
+                                        policy.explicit_backend,
+                                        &WARN_MISSING_SOL_ATTN,
+                                    )?;
                                 }
-                                dispatched_cat_b = true;
                             }
                         }
                         AttentionBackend::Attn4 => {
@@ -1149,49 +1200,69 @@ impl Attention {
                                     )
                                 })?;
                                 dispatched_cat_b = true;
-                            } else if cuda.ops().has_int8_attn() {
-                                let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
-                                    b as i32,
-                                    h_q as i32,
-                                    s_q as i32,
-                                    s_k as i32,
-                                    d as i32,
-                                    false,
-                                    policy.int8_pv,
-                                    false,
+                            } else {
+                                static WARN_MISSING_ATTN4: Once = Once::new();
+                                handle_missing_attn_sidecar_symbol(
+                                    resolved_backend,
+                                    "strassen_attn4_fwd",
+                                    ctx.engine().arch(),
+                                    policy.explicit_backend,
+                                    &WARN_MISSING_ATTN4,
                                 )?;
-                                ctx.scope(|ws_ctx| {
-                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
-                                    cuda.ops().attn_int8_dense_bf16(
-                                        q_va,
-                                        k_va,
-                                        v_va,
-                                        out_va,
-                                        None,
-                                        cuda.resolve_va(&ws)?,
-                                        ws_bytes,
+                                if cuda.ops().has_int8_attn() {
+                                    let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
                                         b as i32,
                                         h_q as i32,
                                         s_q as i32,
                                         s_k as i32,
                                         d as i32,
-                                        q_stride,
-                                        k_stride,
-                                        v_stride,
-                                        o_stride,
-                                        scale,
+                                        false,
                                         policy.int8_pv,
-                                        None,
-                                        None,
-                                        cuda.compute_stream(),
-                                    )
-                                })?;
-                                dispatched_cat_b = true;
+                                        false,
+                                    )?;
+                                    ctx.scope(|ws_ctx| {
+                                        let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                        cuda.ops().attn_int8_dense_bf16(
+                                            q_va,
+                                            k_va,
+                                            v_va,
+                                            out_va,
+                                            None,
+                                            cuda.resolve_va(&ws)?,
+                                            ws_bytes,
+                                            b as i32,
+                                            h_q as i32,
+                                            s_q as i32,
+                                            s_k as i32,
+                                            d as i32,
+                                            q_stride,
+                                            k_stride,
+                                            v_stride,
+                                            o_stride,
+                                            scale,
+                                            policy.int8_pv,
+                                            None,
+                                            None,
+                                            cuda.compute_stream(),
+                                        )
+                                    })?;
+                                    dispatched_cat_b = true;
+                                }
                             }
                         }
                         AttentionBackend::Sage3 => {
                             // Sage3 per_block_mean=false was already validated by `effective_backend`.
-                            // Fall back cleanly to INT8 dense when sidecar lacks sage3, else lossless dense.
+                            // Warn/refuse when sidecar lacks sage3, else fall back to INT8/lossless dense.
+                            if !cuda.ops().has_sage3() {
+                                static WARN_MISSING_SAGE3: Once = Once::new();
+                                handle_missing_attn_sidecar_symbol(
+                                    resolved_backend,
+                                    "strassen_sage3_fwd",
+                                    ctx.engine().arch(),
+                                    policy.explicit_backend,
+                                    &WARN_MISSING_SAGE3,
+                                )?;
+                            }
                             if cuda.ops().has_int8_attn() {
                                 let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
                                     b as i32,
@@ -1933,6 +2004,45 @@ mod gqa_tests {
         assert!(
             max_exact_layer_diff < 1e-4,
             "is_exact_layer=true must force exact dense attention, got max_diff={max_exact_layer_diff}"
+        );
+    }
+
+    #[test]
+    fn missing_attn_sidecar_symbol_warns_on_auto_and_errors_on_explicit_pin() {
+        use crate::kernels::SmArch;
+        use crate::v1::adapter::{AttentionPolicy, InferenceProfile};
+
+        static TEST_ONCE: Once = Once::new();
+        let auto_policy = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm89);
+        assert!(!auto_policy.explicit_backend);
+        assert!(
+            handle_missing_attn_sidecar_symbol(
+                AttentionBackend::SolInt8,
+                "strassen_attn_sol_bf16",
+                SmArch::Sm89,
+                auto_policy.explicit_backend,
+                &TEST_ONCE,
+            )
+            .is_ok(),
+            "profile-auto Sol backend should warn and fall back cleanly to dense"
+        );
+
+        let pinned_policy = auto_policy
+            .with_validated_backend(AttentionBackend::SolInt8, SmArch::Sm89)
+            .unwrap();
+        assert!(pinned_policy.explicit_backend);
+        let err = handle_missing_attn_sidecar_symbol(
+            AttentionBackend::SolInt8,
+            "strassen_attn_sol_bf16",
+            SmArch::Sm89,
+            pinned_policy.explicit_backend,
+            &TEST_ONCE,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("libstrassen_kernels_sm89.so") && msg.contains("strassen_attn_sol_bf16"),
+            "explicit pin missing sidecar symbol must return actionable error, got: {msg}"
         );
     }
 }

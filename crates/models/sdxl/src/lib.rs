@@ -1687,6 +1687,7 @@ impl Pipeline for SdxlPipeline {
 
         let total_steps = sched.timesteps.len();
         let mut graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
+        let _plan_guard = self.engine.denoise_plan_guard();
         for (step_idx, &t_val) in sched.timesteps.iter().enumerate() {
             ctx.check_cancelled()?;
             self.unet.denoise_step(

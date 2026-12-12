@@ -35,8 +35,8 @@ use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, SharedLlmClientCache,
-    resolve_moss_image_hidden_states_cached,
+    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, SharedLlmClientCache,
+    resolve_moss_image_hidden_states_cached, resolve_moss_image_hidden_states_with_client,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
@@ -479,6 +479,29 @@ pub fn load_moss_image_lora_set(
 
 /// Fetch and validate real MOSS-Image Qwen3.5-9B `FinalNorm` hidden states via `cozy-llama` IPC
 /// or precomputed `.safetensors` override (refusing silent fallback!).
+fn prepare_moss_image_conditioning_with_client(
+    prompt: &str,
+    expected_hidden_dim: usize,
+    llm_cfg: &LlmClientConfig,
+    client: &mut Option<CozyLlamaClient>,
+    precomputed_override: Option<&Path>,
+) -> Result<ExtractedHiddenStates> {
+    let hs = resolve_moss_image_hidden_states_with_client(
+        llm_cfg,
+        client,
+        precomputed_override,
+        prompt,
+        expected_hidden_dim,
+    )?;
+    if hs.hidden_dim != expected_hidden_dim {
+        return Err(Error::Config(format!(
+            "MOSS-Image Qwen3.5 hidden_dim ({}) != expected ({expected_hidden_dim})",
+            hs.hidden_dim
+        )));
+    }
+    Ok(hs)
+}
+
 pub fn prepare_moss_image_conditioning_cached(
     prompt: &str,
     expected_hidden_dim: usize,
@@ -577,25 +600,40 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         )?
     };
 
-    // 3. Extract positive (and optional negative for CFG) Qwen3.5-9B conditioning.
-    let pos_hs = prepare_moss_image_conditioning_cached(
-        &compiled_prompt,
-        expected_dim,
-        llm_cfg,
-        llm_cache,
-        extras.hidden_states_path.as_deref(),
-    )?;
+    // 3. Extract positive (and optional negative for CFG) Qwen3.5-9B conditioning within ONE
+    //    `SharedLlmClientCache` checkout so CFG runs encode both prompts in a single TE residency
+    //    window without triggering post-TE VRAM reclaim between `pos_hs` and `neg_hs`.
     let use_cfg = effective_guidance > 1.0;
-    let neg_hs = if use_cfg {
-        Some(prepare_moss_image_conditioning_cached(
-            &params.negative_prompt,
+    let encode_pair = |client: &mut Option<CozyLlamaClient>| -> Result<(
+        ExtractedHiddenStates,
+        Option<ExtractedHiddenStates>,
+    )> {
+        let pos = prepare_moss_image_conditioning_with_client(
+            &compiled_prompt,
             expected_dim,
             llm_cfg,
-            llm_cache,
-            extras.negative_hidden_states_path.as_deref(),
-        )?)
-    } else {
-        None
+            client,
+            extras.hidden_states_path.as_deref(),
+        )?;
+        let neg = if use_cfg {
+            Some(prepare_moss_image_conditioning_with_client(
+                &params.negative_prompt,
+                expected_dim,
+                llm_cfg,
+                client,
+                extras.negative_hidden_states_path.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        Ok((pos, neg))
+    };
+    let (pos_hs, neg_hs) = match llm_cache {
+        Some(cache) => cache.with_checked_out(encode_pair)?,
+        None => {
+            let mut local_client = None;
+            encode_pair(&mut local_client)?
+        }
     };
 
     let task = if extras.upscale {

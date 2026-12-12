@@ -1287,7 +1287,17 @@ jobs:
               strassen_rms_rope
             )
             if [ "$sm" != "103" ]; then
-              required_syms+=(cozy_int8_mma_sync_gemm strassen_w4a8_gemm strassen_conv8)
+              required_syms+=(
+                cozy_int8_mma_sync_gemm
+                strassen_w4a8_gemm
+                strassen_conv8
+                strassen_attn_sol_workspace_bytes
+                strassen_attn_sol_bf16
+                strassen_attn_int8_dense_bf16
+              )
+            fi
+            if [ "$sm" -ge 89 ]; then
+              required_syms+=(strassen_attn_fp8_hadamard_quant_bf16)
             fi
             case "$sm" in
               90|100) required_syms+=(strassen_int8_tma_gemm) ;;

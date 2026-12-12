@@ -454,6 +454,13 @@ impl StepGraph {
             .map(|e| e.geometry_hash)
     }
 
+    /// Active engine `graph_scratch_generation` recorded for `(block_id, phase_id)`, if any.
+    pub fn scratch_gen_of(&self, block_id: usize, phase_id: u16) -> Option<u64> {
+        self.entries
+            .get(&(block_id, phase_id))
+            .map(|e| e.scratch_gen)
+    }
+
     /// Number of captured replay segments (`Graph` + `Eager`) recorded for `(block_id, phase_id)`.
     pub fn segment_count(&self, block_id: usize, phase_id: u16) -> Option<usize> {
         self.entries

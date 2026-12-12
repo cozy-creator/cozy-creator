@@ -661,6 +661,67 @@ type ConvOhwiCache = HashMap<(u64, usize, usize, usize, usize), Arc<DeviceBuf>>;
 #[cfg(feature = "cuda")]
 type BicubicWeightCache = HashMap<(usize, usize, bool), Arc<DeviceBuf>>;
 
+/// Process-local registry of `varena::plan::Plan` instances owned by [`crate::v1::weights::StreamedBlocks`]
+/// attached to one CUDA [`Engine`].
+///
+/// Tracks `Weak<varena::plan::Plan>` alongside the block stream's `Weak<AtomicBool>` activation
+/// flag so engine-level deactivation (`release_ephemeral_buffers`, `reclaim_own_vmm_weights`,
+/// `DenoisePlanGuard::drop`, or switching between sibling `StreamedBlocks` on the same engine)
+/// cleanly clears `device.plan`, prunes dropped plans, and resets `plan_activated` so subsequent
+/// warm invokes re-activate transparently.
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+pub(crate) struct VmmPlanRegistry {
+    entries: Mutex<Vec<(Weak<varena::plan::Plan>, Weak<AtomicBool>)>>,
+}
+
+#[cfg(feature = "cuda")]
+impl VmmPlanRegistry {
+    pub(crate) fn register(&self, plan: &Arc<varena::plan::Plan>, activated: &Arc<AtomicBool>) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(p, _)| p.strong_count() > 0);
+        if !entries
+            .iter()
+            .any(|(p, _)| p.upgrade().is_some_and(|existing| Arc::ptr_eq(&existing, plan)))
+        {
+            entries.push((Arc::downgrade(plan), Arc::downgrade(activated)));
+        }
+    }
+
+    /// Deactivate every live registered plan (except `keep`, if provided), clear each plan's
+    /// `plan_activated` flag, and prune dead `Weak` references.
+    ///
+    /// Releases `self.entries` before invoking `varena::plan::Plan::deactivate` so this mutex
+    /// never nests inside `varena`'s device plan lock.
+    pub(crate) fn deactivate_all_except(&self, keep: Option<&Arc<varena::plan::Plan>>) -> usize {
+        let to_deactivate: Vec<(Arc<varena::plan::Plan>, Option<Arc<AtomicBool>>)> = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::new();
+            entries.retain(|(weak_plan, weak_flag)| {
+                let Some(plan) = weak_plan.upgrade() else {
+                    return false;
+                };
+                if keep.is_none_or(|k| !Arc::ptr_eq(&plan, k)) {
+                    live.push((plan, weak_flag.upgrade()));
+                }
+                true
+            });
+            live
+        };
+        let mut deactivated = 0usize;
+        for (plan, flag) in to_deactivate {
+            if plan.is_active() {
+                let _ = plan.deactivate();
+                deactivated += 1;
+            }
+            if let Some(flag) = flag {
+                flag.store(false, Ordering::Release);
+            }
+        }
+        deactivated
+    }
+}
+
 /// Live CUDA backend owned by [`Engine`] under `--features cuda`.
 ///
 /// Field declaration order enforces exact safe Rust teardown order:
@@ -684,6 +745,7 @@ pub(crate) struct CudaEngineInner {
     cublas_workspace: DeviceBuf,
     scratch_slabs: Mutex<HashMap<u64, CudaScratchSlab>>,
     weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
+    vmm_plans: VmmPlanRegistry,
     graph_slots: Mutex<GraphSlotTable>,
     max_graph_slots: usize,
     cublas: CublasLt,
@@ -703,12 +765,14 @@ pub(crate) struct CudaEngineInner {
 #[cfg(feature = "cuda")]
 impl Drop for CudaEngineInner {
     fn drop(&mut self) {
+        self.vmm_plans.deactivate_all_except(None);
         // Destroy all captured `CUgraphExec` handles BEFORE `ops` / `conv_vae_ops` / `cublas`
         // unload their dynamically loaded fatbins!
         if let Ok(mut rt) = self.runtime.lock() {
             rt.destroy_block_graphs();
         }
         if let Some(ref upload) = self.varena_upload {
+            upload.set_ahead_enabled(false);
             let _ = upload.sync_copy_stream();
         }
     }
@@ -807,6 +871,20 @@ pub(crate) enum EngineBackend {
     Cuda(Box<CudaEngineInner>),
     #[cfg(feature = "metal")]
     Metal(Box<MetalEngineInner>),
+}
+
+/// RAII guard returned by [`Engine::denoise_plan_guard`] that deactivates all active
+/// `varena::plan::Plan`s registered on that [`Engine`] on drop (covering normal completion,
+/// early cancellation, and error returns).
+#[derive(Debug)]
+pub struct DenoisePlanGuard {
+    engine: Arc<Engine>,
+}
+
+impl Drop for DenoisePlanGuard {
+    fn drop(&mut self) {
+        self.engine.deactivate_vmm_plans();
+    }
 }
 
 /// Unified safe execution engine wrapping either a live CUDA runtime (`--features cuda`) or a
@@ -1035,6 +1113,7 @@ impl Engine {
                 cublas_workspace,
                 scratch_slabs: Mutex::new(HashMap::new()),
                 weight_regions: Mutex::new(HashMap::new()),
+                vmm_plans: VmmPlanRegistry::default(),
                 graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
                 max_graph_slots: config.max_graph_slots,
                 cublas,
@@ -1149,6 +1228,42 @@ impl Engine {
         #[cfg(not(feature = "cuda"))]
         {
             false
+        }
+    }
+
+    /// Returns `true` when this engine's loaded CUDA sidecar exports Category B Sol block-sparse
+    /// attention (`strassen_attn_sol_workspace_bytes` + `strassen_attn_sol_bf16`).
+    #[inline]
+    pub fn has_sol_attn(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            matches!(&self.backend, EngineBackend::Cuda(c) if c.ops.has_sol_attn())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    /// Deactivate all active `varena::plan::Plan`s registered by [`crate::v1::weights::StreamedBlocks`]
+    /// on this engine and drain background lookahead prefetching without dropping host-RAM weights
+    /// or VA reservations.
+    ///
+    /// Safe no-op on CPU / Metal.
+    pub fn deactivate_vmm_plans(&self) {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let _ctx = cuda.driver.push_context(cuda.context).ok();
+            cuda.deactivate_vmm_plans();
+        }
+    }
+
+    /// Return an RAII guard that calls [`Self::deactivate_vmm_plans`] on drop (covering normal
+    /// denoise completion, early cancellation, and error paths) so a denoise `varena::plan::Plan`
+    /// never leaks into VAE decode or across warm invokes / model switches.
+    pub fn denoise_plan_guard(self: &Arc<Self>) -> DenoisePlanGuard {
+        DenoisePlanGuard {
+            engine: Arc::clone(self),
         }
     }
 
@@ -1353,6 +1468,7 @@ impl Engine {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
             let _ctx = c.driver.push_context(c.context).ok();
+            c.deactivate_vmm_plans();
             let _ = c.sync_compute_stream();
             let _ = c.driver.synchronize_stream(c.copy_stream);
             let _ = c.driver.device_graph_mem_trim(c.device);
@@ -1377,6 +1493,7 @@ impl Engine {
                 return 0;
             }
             let _ctx = cuda.driver.push_context(cuda.context).ok();
+            cuda.deactivate_vmm_plans();
             let _ = cuda.sync_compute_stream();
             let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
             if let Some(ref upload) = cuda.varena_upload {
@@ -1601,6 +1718,7 @@ impl Engine {
                 // unmapping VMM chunks, or dropping raw `DeviceBuf` / `lora_cache` entries —
                 // callers (e.g. RPC/demote threads) may have no active CUDA context bound.
                 let _ctx = cuda.driver.push_context(cuda.context).ok();
+                cuda.deactivate_vmm_plans();
                 let _ = cuda.sync_compute_stream();
                 let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
                 if let Some(ref upload) = cuda.varena_upload {
@@ -2778,6 +2896,38 @@ impl CudaEngineInner {
     #[inline]
     pub(crate) fn varena_upload(&self) -> Option<Arc<VarenaUploadContext>> {
         self.varena_upload.clone()
+    }
+
+    /// Register a `StreamedBlocks` `varena::plan::Plan` and its `plan_activated` flag so
+    /// engine-level cleanup (`release_ephemeral_buffers`, `reclaim_own_vmm_weights`,
+    /// `DenoisePlanGuard`) deactivates it cleanly.
+    pub(crate) fn register_vmm_plan(
+        &self,
+        plan: &Arc<varena::plan::Plan>,
+        activated: &Arc<AtomicBool>,
+    ) {
+        self.vmm_plans.register(plan, activated);
+    }
+
+    /// Deactivate all active `varena::plan::Plan`s registered on this engine and stop background
+    /// lookahead prefetching.
+    pub(crate) fn deactivate_vmm_plans(&self) {
+        self.vmm_plans.deactivate_all_except(None);
+        if let Some(ref upload) = self.varena_upload {
+            upload.set_ahead_enabled(false);
+            let _ = upload.sync_copy_stream();
+        }
+    }
+
+    /// Deactivate any OTHER active `varena::plan::Plan`s registered on this same engine before
+    /// activating `keep` (prevents multi-`StreamedBlocks` models like Fibo-2 / Flux-3-Klein from
+    /// colliding on `device.plan`).
+    pub(crate) fn deactivate_other_vmm_plans(&self, keep: &Arc<varena::plan::Plan>) {
+        if self.vmm_plans.deactivate_all_except(Some(keep)) > 0
+            && let Some(ref upload) = self.varena_upload
+        {
+            let _ = upload.sync_copy_stream();
+        }
     }
 
     #[inline]
@@ -4435,6 +4585,58 @@ mod tests {
         assert_eq!(st.live_handles, 0);
         assert_eq!(st.live_mapped_ranges, 0);
         assert_eq!(st.live_physical_bytes, 0);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn vmm_plan_registry_deactivates_and_allows_plan_switch_and_reactivation() {
+        let ordinal = 8;
+        let reg_a = VmmPlanRegistry::default();
+        let reg_b = VmmPlanRegistry::default();
+
+        let plan_a = varena::plan::Plan::new(ordinal, vec![("denoise".to_owned(), Vec::new())]).unwrap();
+        let flag_a = Arc::new(AtomicBool::new(false));
+        reg_a.register(&plan_a, &flag_a);
+
+        let plan_b = varena::plan::Plan::new(ordinal, vec![("denoise".to_owned(), Vec::new())]).unwrap();
+        let flag_b = Arc::new(AtomicBool::new(false));
+        reg_b.register(&plan_b, &flag_b);
+
+        // Model A activates its denoise plan.
+        plan_a.activate("denoise").unwrap();
+        flag_a.store(true, Ordering::Release);
+        assert!(plan_a.is_active());
+        assert!(plan_b.activate("denoise").is_err());
+
+        // Engine A demotes (`release_ephemeral_buffers` / `reclaim_own_vmm_weights` / guard drop).
+        assert_eq!(reg_a.deactivate_all_except(None), 1);
+        assert!(!plan_a.is_active());
+        assert!(!flag_a.load(Ordering::Acquire));
+
+        // Model B activates on the exact same GPU without error.
+        plan_b.activate("denoise").unwrap();
+        flag_b.store(true, Ordering::Release);
+        assert!(plan_b.is_active());
+
+        // Engine B finishes denoise / demotes; Model A cleanly re-activates on its next warm invoke.
+        assert_eq!(reg_b.deactivate_all_except(None), 1);
+        assert!(!plan_b.is_active());
+        assert!(!flag_b.load(Ordering::Acquire));
+        plan_a.activate("denoise").unwrap();
+        flag_a.store(true, Ordering::Release);
+        assert!(plan_a.is_active());
+
+        // Dead weak references are pruned cleanly after dropping a temporary plan.
+        {
+            let ephemeral =
+                varena::plan::Plan::new(ordinal, vec![("denoise".to_owned(), Vec::new())]).unwrap();
+            let ephemeral_flag = Arc::new(AtomicBool::new(false));
+            reg_a.register(&ephemeral, &ephemeral_flag);
+            assert_eq!(reg_a.entries.lock().unwrap().len(), 2);
+        }
+        assert_eq!(reg_a.deactivate_all_except(None), 1);
+        assert_eq!(reg_a.entries.lock().unwrap().len(), 1);
+        assert!(!plan_a.is_active());
     }
 
     #[cfg(feature = "metal")]

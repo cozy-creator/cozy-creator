@@ -2378,6 +2378,7 @@ impl MinimaxH3ImagePipeline {
         // stream BEFORE `step_graph` and persistent buffers drop even on early `?` error returns.
         let mut step_graph = StepGraph::new(self.graphs_enabled && ctx.engine().is_cuda());
         let mut compute_sync_guard = ComputeSyncGuard::new(Arc::clone(ctx.engine()));
+        let _plan_guard = ctx.engine().denoise_plan_guard();
         let arena_id = ctx.scratch().arena_id() as usize;
 
         let mut step_ms = Vec::with_capacity(H3_IMAGE_STEPS);

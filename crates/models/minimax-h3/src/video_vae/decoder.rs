@@ -974,6 +974,7 @@ impl H3ViTDecoder {
             self.has_int8_block_weights(),
         );
         let prev_quant_policy = ctx.replace_quant_policy(block_quant_policy);
+        let _plan_guard = ctx.engine().denoise_plan_guard();
         let blocks_res = self.blocks.for_each(ctx, None, |c, layer_idx, block| {
             let mut start = 0usize;
             while start < tiles {
@@ -990,6 +991,7 @@ impl H3ViTDecoder {
             }
             Ok(())
         });
+        drop(_plan_guard);
         ctx.replace_quant_policy(prev_quant_policy);
         blocks_res?;
 

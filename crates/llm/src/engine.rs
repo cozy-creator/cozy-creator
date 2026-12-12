@@ -266,6 +266,22 @@ pub fn next_fallback_n_gpu_layers(attempted: i32, n_layers: usize) -> Option<i32
 /// Maximum number of GPU-layer step-down attempts shared by checkpoint and cached-GGUF loaders.
 pub const MAX_GPU_LOAD_ATTEMPTS: usize = 5;
 
+/// Query initial available GPU VRAM (bytes) before planning `n_gpu_layers`:
+///
+/// Reclaims idle, unpinned `varena` pages on `main_gpu` first, then returns live
+/// `free.min(cap)` instead of raw GPU capacity `cap` so `cozy-llama` never oversubscribes
+/// physical VRAM when another model (e.g. a resident DiT) already occupies part of the GPU.
+pub fn initial_available_vram_bytes(
+    allocator: Option<&crate::allocator::AllocatorBridge>,
+    main_gpu: i32,
+) -> Option<u64> {
+    let alloc = allocator?;
+    let _ = alloc.reclaim_idle(main_gpu);
+    alloc
+        .device_vram_room(main_gpu)
+        .map(|(free, cap)| free.min(cap))
+}
+
 /// Shared VRAM-aware `n_gpu_layers` budget and OOM step-down schedule used identically by
 /// `LlamaEngine::load_from_checkpoint_with_cache` and `LlamaEngine::load_from_gguf_file_with_plan`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3085,10 +3101,8 @@ pub mod live {
         ) -> Result<Self, EngineError> {
             init_backend();
 
-            let initial_avail_vram = allocator
-                .as_ref()
-                .and_then(|a| a.device_vram_room(config.main_gpu))
-                .map(|(_, cap)| cap);
+            let initial_avail_vram =
+                super::initial_available_vram_bytes(allocator.as_deref(), config.main_gpu);
             let budget = GpuLayerBudget::from_plan(plan, config, initial_avail_vram);
 
             if config.n_gpu_layers < 0 && budget.planned_ngl >= 0 {
@@ -3254,10 +3268,8 @@ pub mod live {
                 EngineError::ModelLoad(format!("GGUF path contains NUL: {path_str}"))
             })?;
 
-            let initial_avail_vram = allocator
-                .as_ref()
-                .and_then(|a| a.device_vram_room(config.main_gpu))
-                .map(|(_, cap)| cap);
+            let initial_avail_vram =
+                super::initial_available_vram_bytes(allocator.as_deref(), config.main_gpu);
             let budget = GpuLayerBudget::from_plan(plan, config, initial_avail_vram);
 
             if config.n_gpu_layers < 0 && budget.planned_ngl >= 0 {
@@ -6300,5 +6312,84 @@ mod tests {
             }
         }
         assert!(saw_zero, "retry schedule must reach CPU fallback (0) before exhausting attempts");
+    }
+
+    #[test]
+    fn initial_available_vram_uses_live_free_not_capacity_when_sibling_occupies_gpu() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::allocator::{AllocError, AllocatorBridge, DeviceBackend};
+
+        struct MockRoomBackend {
+            free_bytes: AtomicU64,
+            idle_reclaimable_bytes: AtomicU64,
+            cap_bytes: u64,
+            reclaim_calls: AtomicU64,
+        }
+
+        impl DeviceBackend for MockRoomBackend {
+            fn alloc_raw(&self, _device: i32, _size: usize) -> Result<(usize, u64), AllocError> {
+                Ok((0x1000, 1))
+            }
+            fn free_raw(&self, _device: i32, _addr: usize, _token: u64, _size: usize) {}
+            fn reclaim_idle(&self, _device: i32) -> u64 {
+                self.reclaim_calls.fetch_add(1, Ordering::AcqRel);
+                let reclaimed = self.idle_reclaimable_bytes.swap(0, Ordering::AcqRel);
+                self.free_bytes.fetch_add(reclaimed, Ordering::AcqRel);
+                reclaimed
+            }
+            fn device_vram_room(&self, _device: i32) -> Option<(u64, u64)> {
+                Some((self.free_bytes.load(Ordering::Acquire), self.cap_bytes))
+            }
+        }
+
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+
+        // 24 GiB GPU with 15 GiB occupied by a sibling DiT (8 GiB free + 1 GiB idle reclaimable
+        // = 9 GiB live free after reclaim_idle, vs 24 GiB total capacity).
+        let backend = Arc::new(MockRoomBackend {
+            free_bytes: AtomicU64::new(8 * gib),
+            idle_reclaimable_bytes: AtomicU64::new(gib),
+            cap_bytes: 24 * gib,
+            reclaim_calls: AtomicU64::new(0),
+        });
+        let bridge = AllocatorBridge::new(Arc::clone(&backend) as Arc<dyn DeviceBackend>, None);
+
+        let avail = initial_available_vram_bytes(Some(&bridge), 0);
+        assert_eq!(
+            backend.reclaim_calls.load(Ordering::Acquire),
+            1,
+            "initial_available_vram_bytes must reclaim idle pages before querying room"
+        );
+        assert_eq!(
+            avail,
+            Some(9 * gib),
+            "must report live free.min(cap) (9 GiB), NOT raw GPU capacity (24 GiB)"
+        );
+
+        // ~9.5 GiB Qwen3.5-9B TE (32 layers x 280 MiB + 768 MiB non-layer weights):
+        // fits comfortably on an empty 24 GiB GPU (`planned_ngl = -1`), but MUST step down to
+        // partial offload when only 9 GiB is free alongside a resident DiT!
+        let plan_9b = synthetic_layer_plan("qwen35", 32, 280 * mib, 768 * mib, 8, 128);
+        let cfg = EngineConfig {
+            n_gpu_layers: -1,
+            n_ctx: 4096,
+            ..Default::default()
+        };
+
+        let budget_tight = GpuLayerBudget::from_plan(&plan_9b, &cfg, avail);
+        assert!(
+            budget_tight.planned_ngl > 0 && budget_tight.planned_ngl < 32,
+            "9.5 GiB TE with 9 GiB live free must budget partial GPU offload, got {}",
+            budget_tight.planned_ngl
+        );
+
+        let budget_empty = GpuLayerBudget::from_plan(&plan_9b, &cfg, Some(22 * gib));
+        assert_eq!(
+            budget_empty.planned_ngl, -1,
+            "9.5 GiB TE on empty 24 GiB GPU must still keep full GPU offload (-1)"
+        );
     }
 }

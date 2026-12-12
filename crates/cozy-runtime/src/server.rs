@@ -385,17 +385,87 @@ impl LoadedConstruction {
         }
     }
 
-    /// Estimated deduplicated GPU weight footprint (bytes) of this construction across its bound
-    /// checkpoints (excluding out-of-process `text_encoder` slots).
+    /// Returns `true` when `slot_name` is declared with `"weights": true` in this construction's
+    /// `package_interface` (`entrypoints[*].models[*]`).
     #[cfg_attr(
-        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+        allow(dead_code)
+    )]
+    fn is_weights_only_slot(&self, slot_name: &str) -> bool {
+        let Some(iface) = self.package_interface.as_ref() else {
+            return false;
+        };
+        let Some(entrypoints) = iface.get("entrypoints").and_then(Value::as_array) else {
+            return false;
+        };
+        let is_qualified = slot_name.contains('.');
+        let target_leaf = slot_leaf_name(slot_name);
+        if is_qualified {
+            return entrypoints.iter().any(|ep| {
+                ep.get("models")
+                    .and_then(Value::as_array)
+                    .is_some_and(|models| {
+                        models.iter().any(|m| {
+                            m.get("weights").and_then(Value::as_bool) == Some(true)
+                                && m.get("path").and_then(Value::as_str) == Some(slot_name)
+                        })
+                    })
+            });
+        }
+        let mut saw_weights = false;
+        let mut saw_non_weights = false;
+        for ep in entrypoints {
+            let Some(models) = ep.get("models").and_then(Value::as_array) else {
+                continue;
+            };
+            for m in models {
+                if m.get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| slot_leaf_name(path) == target_leaf)
+                {
+                    if m.get("weights").and_then(Value::as_bool) == Some(true) {
+                        saw_weights = true;
+                    } else {
+                        saw_non_weights = true;
+                    }
+                }
+            }
+        }
+        saw_weights && !saw_non_weights
+    }
+
+    /// Whether a bound slot represents an out-of-process text encoder or an inactive optional
+    /// companion (`weights: true`, LoRA, ControlNet, upsampler, expander, etc.) that must NOT be
+    /// summed into the construction's base resident GPU weight footprint.
+    #[cfg_attr(
+        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+        allow(dead_code)
+    )]
+    fn is_excluded_from_base_gpu_weight_bytes(&self, slot_name: &str) -> bool {
+        let leaf = slot_leaf_name(slot_name)
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_");
+        matches!(
+            leaf.as_str(),
+            "text_encoder" | "text_encoder_2" | "llm" | "clip" | "lora" | "turbo_lora"
+        ) || leaf.ends_with("_lora")
+            || is_optional_companion_slot(slot_name)
+            || self.is_weights_only_slot(slot_name)
+    }
+
+    /// Estimated deduplicated GPU weight footprint (bytes) of this construction across its base
+    /// resident GPU checkpoints (excluding out-of-process `text_encoder` slots and inactive
+    /// optional LoRA / ControlNet / `weights: true` companion slots).
+    #[cfg_attr(
+        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
         allow(dead_code)
     )]
     fn estimated_gpu_weight_bytes(&self) -> u64 {
         let mut seen = BTreeSet::new();
         let mut total = 0u64;
         for (slot_name, slot) in &self.slots {
-            if slot_leaf_name(slot_name) == "text_encoder" {
+            if self.is_excluded_from_base_gpu_weight_bytes(slot_name) {
                 continue;
             }
             if seen.insert(slot.checkpoint.id().sha256.as_str()) {
@@ -409,16 +479,22 @@ impl LoadedConstruction {
         {
             total = plan.weights.total_stored_bytes;
         }
+        if total == 0 {
+            for obj in self.primary_checkpoint.header().objects() {
+                total = total.saturating_add(obj.length);
+            }
+        }
         total
     }
 
     /// Actual verified peak VRAM demand for this construction: starts from `verified_peak_vram()`
     /// (computed deterministically by `verify_schedule` for this GPU's budget, already covering
-    /// streaming vs full-resident DiT blocks + activations) plus any separate companion GPU
-    /// checkpoints (e.g. VAE / connectors), falling back to deduplicated GPU weight bytes for
-    /// non-DiT models.
+    /// streaming vs full-resident DiT blocks + activations) plus any separate base companion GPU
+    /// checkpoints (e.g. VAE / connectors), excluding out-of-process text encoders and inactive
+    /// optional LoRA / ControlNet / `weights: true` slots, and falling back to deduplicated GPU
+    /// weight bytes for non-DiT models.
     #[cfg_attr(
-        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
         allow(dead_code)
     )]
     fn effective_verified_peak_vram(&self) -> u64 {
@@ -431,7 +507,7 @@ impl LoadedConstruction {
         seen.insert(primary_sha);
         let mut companion_bytes = 0u64;
         for (slot_name, slot) in &self.slots {
-            if slot_leaf_name(slot_name) == "text_encoder" {
+            if self.is_excluded_from_base_gpu_weight_bytes(slot_name) {
                 continue;
             }
             if seen.insert(slot.checkpoint.id().sha256.as_str()) {
@@ -4902,12 +4978,18 @@ impl ExecutorSession {
     /// 4. Typed `InsufficientVram` reporting + sticky-sibling hard-eviction fallback when live
     ///    VRAM remains below headroom.
     ///
-    /// Returns the computed `initial_required_headroom` so `on_invoke` can arm continuous post-TE
-    /// headroom reclamation on [`SharedLlmClientCache`].
+    /// Returns `(full_required_headroom, effective_total_vram, incoming_engines)` so `on_invoke`
+    /// can arm continuous post-TE headroom reclamation on [`SharedLlmClientCache`] without
+    /// discounting for pre-TE residency (since TE allocation can evict `varena` pages during
+    /// prompt encoding).
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    fn relieve_vram_pressure_for_invoke(&mut self, incoming_name: &str, devs: &[i32]) -> u64 {
+    fn relieve_vram_pressure_for_invoke(
+        &mut self,
+        incoming_name: &str,
+        devs: &[i32],
+    ) -> (u64, u64, Vec<Arc<strassen::engine::Engine>>) {
         let Some(&dev) = devs.first() else {
-            return 0;
+            return (0, 0, Vec::new());
         };
         // Keep one primary-context runtime handle open for the duration of this check so every
         // re-check calls synchronous `cuMemGetInfo_v2` directly (reflecting freed pages immediately).
@@ -4926,7 +5008,7 @@ impl ExecutorSession {
             Some((free, total))
         };
         let Some((live_free, raw_total_vram)) = query_mem() else {
-            return 0;
+            return (0, 0, Vec::new());
         };
         let total_vram = effective_gpu_capacity_bytes(
             raw_total_vram,
@@ -4935,13 +5017,17 @@ impl ExecutorSession {
         );
         self.sync_vram_authority_for_devices(devs, total_vram);
         let Some(incoming) = self.constructions.get(incoming_name) else {
-            return 0;
+            return (0, total_vram, Vec::new());
         };
         let incoming_family = incoming.family();
         let verified_peak = incoming.effective_verified_peak_vram();
         let weight_bytes = incoming.estimated_gpu_weight_bytes();
         let incoming_already_on_gpu =
             incoming.warm_runner.residency() == Some(WarmResidency::Gpu);
+        let incoming_engines = incoming
+            .warm_runner
+            .with_runner(WarmRunner::engines)
+            .unwrap_or_default();
         let initial_required_headroom = required_vram_headroom_bytes(
             verified_peak,
             weight_bytes,
@@ -4951,7 +5037,15 @@ impl ExecutorSession {
         let full_required_headroom =
             required_vram_headroom_bytes(verified_peak, weight_bytes, false, total_vram);
         if live_free >= initial_required_headroom {
-            return initial_required_headroom;
+            return (
+                effective_post_te_headroom_bytes(
+                    initial_required_headroom,
+                    full_required_headroom,
+                    false,
+                ),
+                total_vram,
+                incoming_engines,
+            );
         }
 
         let protected = BTreeSet::from([incoming_name.to_owned()]);
@@ -5219,6 +5313,11 @@ impl ExecutorSession {
             full_required_headroom,
             invalidated_incoming,
         );
+        let refreshed_engines = self
+            .constructions
+            .get(incoming_name)
+            .and_then(|c| c.warm_runner.with_runner(WarmRunner::engines))
+            .unwrap_or(incoming_engines);
         if applied > 0 {
             tracing::info!(
                 construction = %incoming_name,
@@ -5230,7 +5329,7 @@ impl ExecutorSession {
                 "completed pre-invoke VRAM pressure relief"
             );
         }
-        final_required
+        (final_required, total_vram, refreshed_engines)
     }
 
     fn on_release(&mut self, constructions: &[String]) {
@@ -5542,17 +5641,20 @@ impl ExecutorSession {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         impl Drop for PostTeHeadroomGuard {
             fn drop(&mut self) {
-                self.0.set_required_post_te_headroom_bytes(0);
+                self.0.clear_post_te_headroom_context();
             }
         }
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let (_post_te_headroom_guard, _active_model_leases) =
             if !self.config.cpu_smoke_mode && !self.devices.trim().is_empty() {
                 let devs = parse_all_cuda_devices(&self.devices);
-                let required_headroom =
+                let (required_headroom, effective_total_vram, incoming_engines) =
                     self.relieve_vram_pressure_for_invoke(&invoke.construction, &devs);
-                self.llm_client_cache
-                    .set_required_post_te_headroom_bytes(required_headroom);
+                self.llm_client_cache.set_post_te_headroom_context(
+                    required_headroom,
+                    effective_total_vram,
+                    incoming_engines,
+                );
                 let leases: Vec<_> = devs
                     .iter()
                     .map(|&d| {
@@ -7199,7 +7301,7 @@ const VRAM_SAFETY_HEADROOM_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
     allow(dead_code)
 )]
-const MIN_DRIVER_OVERHEAD_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MIN_DRIVER_OVERHEAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[cfg_attr(
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
@@ -7271,8 +7373,13 @@ fn effective_gpu_capacity_bytes(
     }
 }
 
-/// Compute the post-text-encode free-VRAM headroom armed on `SharedLlmClientCache`: upgrades to
-/// `full_required` whenever pre-invoke pressure relief invalidated `incoming`'s warm VRAM pages.
+/// Compute the post-text-encode VRAM headroom armed on `SharedLlmClientCache`:
+/// ALWAYS arms the full un-discounted `full_required` headroom (never the pre-TE
+/// `incoming_already_on_gpu`-discounted value), because `cozy-llama` TE allocation can evict
+/// `varena` weight pages during prompt encoding; `LlmClientCheckout::drop` then checks both
+/// `full_required + te_vram > total_vram - MIN_DRIVER_OVERHEAD_BYTES` and
+/// `live_free + incoming_live_vmm_bytes < full_required` so compact DiT + 4B TE still stay
+/// co-resident while 24 GB MOSS-Image + 9B TE cleanly reclaims `cozy-llama`.
 #[cfg_attr(
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
     allow(dead_code)
@@ -7280,13 +7387,9 @@ fn effective_gpu_capacity_bytes(
 fn effective_post_te_headroom_bytes(
     initial_required: u64,
     full_required: u64,
-    invalidated_incoming: bool,
+    _invalidated_incoming: bool,
 ) -> u64 {
-    if invalidated_incoming {
-        full_required
-    } else {
-        initial_required
-    }
+    full_required.max(initial_required)
 }
 
 /// Resolve the exact physical GPU ordinal(s) owning a construction's warm runner:
@@ -16537,10 +16640,13 @@ mod tests {
     fn phase2_review_regressions_capacity_alignment_post_te_upgrade_and_multi_gpu_attribution() {
         let gib = 1024u64 * 1024 * 1024;
 
-        // Finding #5: invalidated_incoming upgrades returned post-TE headroom to full_required.
+        // Post-TE headroom ALWAYS arms the full un-discounted `full_required` (even when
+        // `invalidated_incoming == false`) because TE allocation can evict `varena` pages during
+        // prompt encoding; `should_reclaim_te_after_encode` handles live `incoming_live_vmm_bytes`
+        // + capacity coexistence checks.
         assert_eq!(
             effective_post_te_headroom_bytes(6 * gib, 30 * gib, false),
-            6 * gib
+            30 * gib
         );
         assert_eq!(
             effective_post_te_headroom_bytes(6 * gib, 30 * gib, true),
@@ -17294,6 +17400,178 @@ mod tests {
         assert!(
             !non_store_root.path().join("format").exists(),
             "non-store store_root must never be mutated by Store::open"
+        );
+    }
+
+    #[test]
+    fn estimated_gpu_weight_bytes_excludes_optional_companions_and_weights_only_slots() {
+        use tensorfs::format::{ClassRef, Component, Config, Header, Metadata, ObjectRef};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let make_sized_ck = |tag_byte: u8, obj_len: u64| -> Arc<Checkpoint> {
+            let obj = ObjectRef {
+                sha256: format!("{:02x}", tag_byte).repeat(32),
+                length: obj_len,
+            };
+            let comp = Component {
+                name: "model".into(),
+                class: ClassRef::new("", "", ""),
+                config: Config::default(),
+                tensors: Vec::new(),
+                assets: BTreeMap::new(),
+                ..Default::default()
+            };
+            let hdr = Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+            let rf = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&rf.sha256).unwrap())
+        };
+
+        let gib = 1024u64 * 1024 * 1024;
+        let base_dit = make_sized_ck(0x01, 19 * gib);
+        let vae_ck = make_sized_ck(0x02, 300 * 1024 * 1024);
+        let te_ck = make_sized_ck(0x03, 9 * gib);
+        let edit_lora = make_sized_ck(0x04, 2 * gib);
+        let pose_ck = make_sized_ck(0x05, 2 * gib);
+        let depth_ck = make_sized_ck(0x06, 2 * gib);
+        let canny_ck = make_sized_ck(0x07, 2 * gib);
+        let lineart_ck = make_sized_ck(0x08, 2 * gib);
+        let sketch_ck = make_sized_ck(0x09, 2 * gib);
+        let custom_weights_slot = make_sized_ck(0x0a, 4 * gib);
+
+        let pkg_iface = serde_json::json!({
+            "entrypoints": [{
+                "name": "generate",
+                "models": [
+                    { "path": "generate.models.model" },
+                    { "path": "generate.models.vae" },
+                    { "path": "generate.models.text_encoder" },
+                    { "path": "generate.models.edit_lora", "weights": true },
+                    { "path": "generate.models.custom_adapter", "weights": true }
+                ]
+            }]
+        });
+
+        let mut slots = BTreeMap::new();
+        for (name, ck) in [
+            ("generate.models.model", Arc::clone(&base_dit)),
+            ("generate.models.vae", Arc::clone(&vae_ck)),
+            ("generate.models.text_encoder", te_ck),
+            ("generate.models.edit_lora", edit_lora),
+            ("generate.models.pose", pose_ck),
+            ("generate.models.depth", depth_ck),
+            ("generate.models.canny", canny_ck),
+            ("generate.models.lineart", lineart_ck),
+            ("generate.models.sketch", sketch_ck),
+            ("generate.models.custom_adapter", custom_weights_slot),
+        ] {
+            slots.insert(
+                name.to_owned(),
+                LoadedSlot {
+                    slot_name: name.to_owned(),
+                    checkpoint: ck,
+                    store_path: None,
+                },
+            );
+        }
+
+        let flux2_rf = store.put_bytes(&build_synthetic_flux2_header_cbor()).unwrap();
+        let flux2_ck = store.checkpoint_by_digest(&flux2_rf.sha256).unwrap();
+        let model = resolve_model(flux2_ck.header()).unwrap();
+
+        let loaded = LoadedConstruction {
+            application: "moss_image:app".into(),
+            package_interface: Some(pkg_iface),
+            model,
+            dit_plan: None,
+            primary_checkpoint: base_dit,
+            vae_checkpoint: Some(vae_ck),
+            vae_explicit: true,
+            audio_vae_checkpoint: None,
+            pdd8_checkpoint: None,
+            regenerate_lora_checkpoint: None,
+            connectors_checkpoint: None,
+            text_connector_checkpoint: None,
+            flash_vsr_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            vocoder_checkpoint: None,
+            text_encoder_binding: None,
+            text_encoder_weights_fingerprint: None,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            expander_binding: None,
+            tokenizer: None,
+            tokenizer_2: None,
+            slots,
+            store_root: None,
+            warm_level: None,
+            warm_runner: ConstructionWarmCache::new(),
+        };
+
+        let expected = 19 * gib + 300 * 1024 * 1024;
+        assert_eq!(
+            loaded.estimated_gpu_weight_bytes(),
+            expected,
+            "estimated_gpu_weight_bytes must count base model + vae and exclude text_encoder, optional companions, and weights:true slots"
+        );
+        assert_eq!(
+            loaded.effective_verified_peak_vram(),
+            expected,
+            "effective_verified_peak_vram must likewise exclude inactive optional companion slots"
+        );
+
+        // Regression test: `minimax-h3-image`-style package interface declaring `prepare.models.vae`
+        // with `weights: true` MUST NOT falsely exclude required `generate.models.vae`!
+        let mut h3_img_loaded = loaded;
+        h3_img_loaded.slots.remove("generate.models.custom_adapter");
+        let prepare_vae_ck = make_sized_ck(0x0b, 3 * gib);
+        h3_img_loaded.slots.insert(
+            "prepare.models.vae".to_owned(),
+            LoadedSlot {
+                slot_name: "prepare.models.vae".to_owned(),
+                checkpoint: prepare_vae_ck,
+                store_path: None,
+            },
+        );
+        h3_img_loaded.package_interface = Some(serde_json::json!({
+            "entrypoints": [
+                {
+                    "name": "generate",
+                    "models": [
+                        { "path": "generate.models.model" },
+                        { "path": "generate.models.vae" },
+                        { "path": "generate.models.text_encoder" }
+                    ]
+                },
+                {
+                    "name": "prepare",
+                    "models": [
+                        { "path": "prepare.models.source", "weights": true },
+                        { "path": "prepare.models.vae", "weights": true }
+                    ]
+                }
+            ]
+        }));
+        assert!(
+            !h3_img_loaded.is_weights_only_slot("generate.models.vae"),
+            "qualified `generate.models.vae` must NOT match `prepare.models.vae` weights:true"
+        );
+        assert!(
+            h3_img_loaded.is_weights_only_slot("prepare.models.vae"),
+            "qualified `prepare.models.vae` must match its own weights:true declaration"
+        );
+        assert!(
+            !h3_img_loaded.is_weights_only_slot("vae"),
+            "bare leaf `vae` must NOT be excluded when a non-weights `generate.models.vae` exists"
+        );
+        assert!(
+            h3_img_loaded.is_weights_only_slot("source"),
+            "bare leaf `source` with only weights:true declarations must be excluded"
+        );
+        assert_eq!(
+            h3_img_loaded.estimated_gpu_weight_bytes(),
+            expected,
+            "generate.models.vae must still be counted in estimated_gpu_weight_bytes alongside prepare.models.vae"
         );
     }
 }
