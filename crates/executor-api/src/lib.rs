@@ -81,7 +81,9 @@ pub fn write_frame<W: std::io::Write, T: Serialize + ?Sized>(
     writer.flush()
 }
 
-/// Writes raw frame `bytes` with a 4-byte big-endian length prefix to `writer`.
+/// Writes raw frame `bytes` with a 4-byte big-endian length prefix to `writer` in a single
+/// `write_all` call so synchronized shared writers (`Mutex<W>`) never interleave a length prefix
+/// and frame body across threads.
 pub fn write_frame_bytes<W: std::io::Write>(mut writer: W, bytes: &[u8]) -> std::io::Result<()> {
     if bytes.is_empty() || bytes.len() > MAX_FRAME {
         return Err(std::io::Error::new(
@@ -89,8 +91,10 @@ pub fn write_frame_bytes<W: std::io::Write>(mut writer: W, bytes: &[u8]) -> std:
             format!("a {} B frame is outside 1..={MAX_FRAME} B", bytes.len()),
         ));
     }
-    writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    writer.write_all(bytes)
+    let mut framed = Vec::with_capacity(4 + bytes.len());
+    framed.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    framed.extend_from_slice(bytes);
+    writer.write_all(&framed)
 }
 
 // --------------------------------------------------------------------------- commands
@@ -989,13 +993,19 @@ pub struct ModelPrefetch {
     pub payload: String,
 }
 
-/// A checkpoint the call's own function reads now (an on-demand model it builds) and the components it reads (all,
-/// when none): what isn't here comes first, with the machine's whole downloader (cl-966).
+/// A checkpoint the call's own function reads now (an on-demand model it builds, or a
+/// read-through fetch-on-miss from TensorFS) and the components it reads (all when both
+/// `components` and `object` are empty; only `object` when `components` is empty and `object`
+/// names a specific digest): what isn't here comes first, with the machine's whole downloader (cl-966).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelNeed {
     pub manifest: String,
     #[serde(default)]
     pub components: Vec<String>,
+    /// Optional explicit object sha256 digest fallback when the missed object is not owned by a
+    /// named component (or to ensure the missed object is always included alongside `components`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub object: String,
 }
 
 /// One product to show now: the result file field it belongs to, its spool file or `parts`, its kind.
@@ -1443,6 +1453,42 @@ mod tests {
         // Empty cancel prewarm decodes cleanly.
         let cancel = Command::decode(br#"{"cmd":"prewarm"}"#).expect("decode cancel");
         assert!(matches!(cancel, Command::Prewarm(p) if p.construction.is_empty()));
+    }
+
+    #[test]
+    fn model_need_decodes_with_and_without_explicit_object() {
+        let legacy = serde_json::json!({
+            "event": "request",
+            "seq": 7,
+            "kind": "model_need",
+            "manifest": "sha256:abcd",
+            "components": ["transformer_ref"],
+        });
+        assert_eq!(
+            Request::decode(legacy).unwrap(),
+            Request::ModelNeed(ModelNeed {
+                manifest: "sha256:abcd".into(),
+                components: vec!["transformer_ref".into()],
+                object: String::new(),
+            })
+        );
+
+        let with_obj = serde_json::json!({
+            "event": "request",
+            "seq": 8,
+            "kind": "model_need",
+            "manifest": "abcd",
+            "components": [],
+            "object": "deadbeef",
+        });
+        assert_eq!(
+            Request::decode(with_obj).unwrap(),
+            Request::ModelNeed(ModelNeed {
+                manifest: "abcd".into(),
+                components: vec![],
+                object: "deadbeef".into(),
+            })
+        );
     }
 }
 

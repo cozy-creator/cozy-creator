@@ -2373,11 +2373,19 @@ impl Runs {
         Ok(())
     }
 
-    /// Run `id`'s function reads checkpoint `manifest`'s `components` (all, when none) now: what of them isn't here comes at
-    /// once, before every other download (`priority::EMERGENCY`, cl-966), and this returns once it has landed, so its executor
-    /// reads it from disk. Nothing to fetch when it's all here or never came from a Hub. Answers it open, for its call to hold
-    /// until its executor has it (tfs-302).
-    pub(crate) fn need(&self, id: &str, manifest: &str, components: &[String]) -> Result<tensorfs::store::Checkpoint, Refused> {
+    /// Run `id`'s function reads checkpoint `manifest`'s `components` (or explicit `object`
+    /// fallback when `components` is empty; all components when both are empty) now: what of them
+    /// isn't here comes at once, before every other download (`priority::EMERGENCY`, cl-966), and
+    /// this returns once it has landed, so its executor reads it from disk. Nothing to fetch when
+    /// it's all here or never came from a Hub. Answers it open, for its call to hold until its
+    /// executor has it (tfs-302).
+    pub(crate) fn need(
+        &self,
+        id: &str,
+        manifest: &str,
+        components: &[String],
+        object: &str,
+    ) -> Result<tensorfs::store::Checkpoint, Refused> {
         // Its rule said this request doesn't read it (cl-1103), so nothing of it came ahead: that rule's miss.
         let missed = self.contexts.lock().unwrap().get(id).and_then(|context| {
             context.unneeded.iter().find(|(held, read, _)| held == manifest && read.as_slice() == components).map(|(_, _, parameter)| parameter.clone())
@@ -2388,11 +2396,19 @@ impl Runs {
         let store = self.publisher.store();
         let checkpoint = crate::storage::checkpoint(store, manifest)?;
         crate::ahead::brought(store, &[(manifest.to_owned(), vec![])], false);
-        let absent: Vec<ObjectRef> = crate::storage::chunks(&checkpoint, components).into_iter().filter(|object| !store.holds(object)).collect();
+        let absent: Vec<ObjectRef> = need_wanted_objects(&checkpoint, components, object)
+            .into_iter()
+            .filter(|object| !store.holds(object))
+            .collect();
         let Some(hub) = self.hub(id).filter(|_| !absent.is_empty()) else { return Ok(checkpoint) };
         let machine = self.publisher.machine();
         let Some(remote) = crate::access::remote(machine, &hub, checkpoint.id())? else { return Ok(checkpoint) };
-        let model = crate::access::hub_pull(store, checkpoint.id())?.map_or_else(|| manifest.to_string(), |pulled| pulled.model);
+        let base_model = crate::access::hub_pull(store, checkpoint.id())?.map_or_else(|| manifest.to_string(), |pulled| pulled.model);
+        let model = if components.is_empty() {
+            base_model
+        } else {
+            format!("{base_model} ({})", components.join(", "))
+        };
         let (engine, bytes, began) = (&self.service.engine, absent.iter().map(|object| object.length).sum::<u64>(), std::time::Instant::now());
         crate::private_io::info(engine, id, format_args!("emergency: {model} is read now, before every other download: {bytes} bytes"));
         // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
@@ -2430,7 +2446,14 @@ impl Runs {
             landing.store(false, std::sync::atomic::Ordering::Release);
             fetched
         });
-        fetched.map_err(|refusal| refused("model_fetch_failed", format!("{model}: {refusal}")))?;
+        fetched.map_err(|refusal| {
+            let code = match refusal.code {
+                tensorfs::err::Code::CAPACITY_EXHAUSTED => "machine_disk_full",
+                tensorfs::err::Code::CREDENTIAL_REQUIRED => "hub_credential_refused",
+                _ => "model_fetch_failed",
+            };
+            refused(code, format!("{model}: {refusal}"))
+        })?;
         let seconds = began.elapsed().as_secs_f64();
         crate::private_io::info(engine, id, format_args!("emergency: {model} is here: {bytes} bytes in {seconds:.1} s"));
         Ok(checkpoint)
@@ -2528,5 +2551,118 @@ impl Runs {
     /// A run ended: its children prepare no more, and its access is forgotten.
     pub(crate) fn end(&self, id: &str) {
         self.contexts.lock().unwrap().remove(id);
+    }
+}
+
+/// Resolve the exact set of objects to fetch for a `Request::ModelNeed(manifest, components, object)`:
+/// - If `components` is empty and `object` names a specific digest, fetch ONLY that object (lookup
+///   in `checkpoint.header().objects()`) so an unowned object miss never pulls unrelated trunks.
+/// - If `components` is non-empty, fetch the entire requested component(s) (+ companion weightless
+///   tokenizer/processor assets via `storage::chunks`), plus `object` if explicitly given and not
+///   already included.
+/// - If both `components` and `object` are empty, fetch every object of `checkpoint` (legacy full
+///   checkpoint need).
+fn need_wanted_objects(
+    checkpoint: &tensorfs::store::Checkpoint,
+    components: &[String],
+    object: &str,
+) -> Vec<ObjectRef> {
+    let want_sha = object.trim().strip_prefix("sha256:").unwrap_or(object.trim());
+    if components.is_empty() && !want_sha.is_empty() {
+        return checkpoint
+            .header()
+            .objects()
+            .find(|o| o.sha256 == want_sha)
+            .cloned()
+            .into_iter()
+            .collect();
+    }
+    let mut wanted = crate::storage::chunks(checkpoint, components);
+    if !want_sha.is_empty() && !wanted.iter().any(|o| o.sha256 == want_sha) {
+        if let Some(found) = checkpoint.header().objects().find(|o| o.sha256 == want_sha) {
+            wanted.push(found.clone());
+        }
+    }
+    wanted
+}
+
+#[cfg(test)]
+mod model_need_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
+
+    #[test]
+    fn need_wanted_objects_handles_component_object_fallback_and_full_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+
+        let fl2va = ObjectRef::of(&[1u8; 64]);
+        let ref2va = ObjectRef::of(&[2u8; 64]);
+        let unowned = ObjectRef::of(&[3u8; 64]);
+        let tok = ObjectRef::of(b"{\"vocab\":{}}");
+        let mut tok_assets = BTreeMap::new();
+        tok_assets.insert("tokenizer.json".into(), tok.clone());
+
+        let header = Header::new(
+            vec![fl2va.clone(), ref2va.clone(), unowned.clone()],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("diffusers", "0", "Transformer"),
+                    config: Config::new(),
+                    tensors: vec![Tensor {
+                        key: "a".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![64],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 64 }),
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "transformer_ref".into(),
+                    class: ClassRef::new("diffusers", "0", "TransformerRef"),
+                    config: Config::new(),
+                    tensors: vec![Tensor {
+                        key: "b".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![64],
+                        body: Body::Data(Location { chunk: 1, offset: 0, length: 64 }),
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "tokenizer".into(),
+                    class: ClassRef::new("transformers", "5", "Tokenizer"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: tok_assets,
+                    config_file: None,
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&header_ref).unwrap();
+
+        // 1. Component-scoped need pulls `transformer_ref` + companion `tokenizer`, NOT `transformer`.
+        let comp_objs = need_wanted_objects(&ck, &["transformer_ref".into()], &ref2va.sha256);
+        assert!(comp_objs.contains(&ref2va));
+        assert!(comp_objs.contains(&tok));
+        assert!(!comp_objs.contains(&fl2va));
+
+        // 2. Explicit object fallback when `components` is empty pulls ONLY that object.
+        let obj_only = need_wanted_objects(&ck, &[], &unowned.sha256);
+        assert_eq!(obj_only, vec![unowned.clone()]);
+
+        // 3. Empty `components` + empty `object` pulls every component's objects (legacy full need).
+        let all_objs = need_wanted_objects(&ck, &[], "");
+        assert!(all_objs.contains(&fl2va));
+        assert!(all_objs.contains(&ref2va));
+        assert!(all_objs.contains(&tok));
     }
 }
