@@ -77,8 +77,9 @@ pub(crate) fn credential_name(name: &str) -> bool {
     .any(|word| upper.contains(word))
 }
 
-/// Default executor `PATH`: preserves Apple Silicon Homebrew (`/opt/homebrew/bin`) on macOS so
-/// Homebrew-installed tools (e.g. `ffmpeg`) work out of the box without altering Linux behavior.
+/// Default executor `PATH` on Unix: preserves Apple Silicon Homebrew (`/opt/homebrew/bin`) on
+/// macOS so Homebrew-installed tools (e.g. `ffmpeg`) work out of the box without altering Linux
+/// behavior.
 pub(crate) fn default_executor_path() -> &'static str {
     if cfg!(target_os = "macos") {
         "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -87,16 +88,86 @@ pub(crate) fn default_executor_path() -> &'static str {
     }
 }
 
+/// Windows keeps `CUDA_PATH` and `CUDA_PATH_V*` from the host so executors can locate installed
+/// CUDA Toolkit DLLs (`%CUDA_PATH%\bin`, `%CUDA_PATH%\bin\x64`), while still stripping all other
+/// `CUDA_*` variables (such as `CUDA_VISIBLE_DEVICES` and `CUDA_CACHE_*`).
+fn is_windows_preserved_cuda_var(upper_name: &str) -> bool {
+    upper_name == "CUDA_PATH" || upper_name.starts_with("CUDA_PATH_V")
+}
+
+fn is_erased_name(name: &str, is_windows: bool) -> bool {
+    if credential_name(name) {
+        return true;
+    }
+    if is_windows {
+        let upper = name.to_ascii_uppercase();
+        if is_windows_preserved_cuda_var(&upper) {
+            return false;
+        }
+        ERASED_PREFIXES.iter().any(|p| upper.starts_with(p))
+    } else {
+        ERASED_PREFIXES.iter().any(|p| name.starts_with(p))
+    }
+}
+
+fn insert_env(
+    map: &mut BTreeMap<String, String>,
+    key: String,
+    value: String,
+    case_insensitive: bool,
+) {
+    if case_insensitive {
+        // Windows environment keys are case-insensitive (`Path` vs `PATH`). Drop any existing
+        // spelling before inserting so later precedence layers win cleanly without duplicate keys.
+        if let Some(existing) = map
+            .keys()
+            .find(|existing| existing.eq_ignore_ascii_case(&key))
+            .cloned()
+        {
+            map.remove(&existing);
+        }
+    }
+    map.insert(key, value);
+}
+
+/// Default `GpuConfig.environment` entries for executors.
+///
+/// On Unix, pins `PATH` via [`default_executor_path`] (preserving `/opt/homebrew/bin` on macOS).
+/// On Windows, leaves `PATH` unset here so [`Seal::environment`] preserves the host Windows `PATH`
+/// (required for system and CUDA DLL resolution) without creating duplicate `Path`/`PATH` keys.
+pub(crate) fn default_executor_environment(home: &Path) -> BTreeMap<String, String> {
+    default_executor_environment_for_os(home, cfg!(windows))
+}
+
+pub(crate) fn default_executor_environment_for_os(
+    home: &Path,
+    is_windows: bool,
+) -> BTreeMap<String, String> {
+    let home = home.to_string_lossy().into_owned();
+    let mut env = BTreeMap::from([
+        ("LANG".into(), "C.UTF-8".into()),
+        ("HOME".into(), home.clone()),
+        ("COZY_HOME".into(), home),
+    ]);
+    if !is_windows {
+        env.insert("PATH".into(), default_executor_path().into());
+    }
+    env
+}
 /// The process environment every machine-launched package process starts from: the
 /// machine's own environment without credentials or names the seal owns.
-pub(crate) fn inherited() -> BTreeMap<String, String> {
-    api::config::environment()
+pub(crate) fn inherited_from(
+    source: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> BTreeMap<String, String> {
+    let mut environment = BTreeMap::new();
+    for (name, value) in source
         .iter()
-        .filter(|(name, _)| {
-            !credential_name(name) && !ERASED_PREFIXES.iter().any(|p| name.starts_with(p))
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+        .filter(|(name, _)| !is_erased_name(name, is_windows))
+    {
+        insert_env(&mut environment, name.clone(), value.clone(), is_windows);
+    }
+    environment
 }
 
 /// What the machine imposes on an executor before CUDA can initialize (Runtime
@@ -280,14 +351,25 @@ impl Seal {
 
     /// Inherited, then explicitly configured locations, then the seal, which always wins.
     pub(crate) fn environment(&self, configured: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-        let mut environment = inherited();
-        environment.extend(
-            configured
-                .iter()
-                .filter(|(name, _)| !credential_name(name))
-                .map(|(name, value)| (name.clone(), value.clone())),
-        );
-        environment.extend(self.imposed());
+        self.environment_from(api::config::environment(), configured, cfg!(windows))
+    }
+
+    pub(crate) fn environment_from(
+        &self,
+        host_env: &BTreeMap<String, String>,
+        configured: &BTreeMap<String, String>,
+        is_windows: bool,
+    ) -> BTreeMap<String, String> {
+        let mut environment = inherited_from(host_env, is_windows);
+        for (name, value) in configured
+            .iter()
+            .filter(|(name, _)| !credential_name(name))
+        {
+            insert_env(&mut environment, name.clone(), value.clone(), is_windows);
+        }
+        for (name, value) in self.imposed() {
+            insert_env(&mut environment, name, value, is_windows);
+        }
         environment
     }
 
@@ -356,5 +438,167 @@ mod tests {
         } else {
             assert_eq!(path, "/usr/local/bin:/usr/bin:/bin");
         }
+    }
+
+    fn test_seal(root: &Path) -> Seal {
+        Seal {
+            devices: "0".into(),
+            tensorfs_home: None,
+            group: false,
+            home: root.join("home"),
+            jit: root.join("jit"),
+            kernels: root.join("kernels"),
+            kernel_hold: None,
+            generation: "gen0".into(),
+        }
+    }
+
+    fn windows_host_env() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "Path".into(),
+                r"C:\Windows\System32;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64"
+                    .into(),
+            ),
+            ("SystemRoot".into(), r"C:\Windows".into()),
+            ("WINDIR".into(), r"C:\Windows".into()),
+            ("ComSpec".into(), r"C:\Windows\System32\cmd.exe".into()),
+            ("TEMP".into(), r"C:\Users\dev\AppData\Local\Temp".into()),
+            ("TMP".into(), r"C:\Users\dev\AppData\Local\Temp".into()),
+            (
+                "CUDA_PATH".into(),
+                r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0".into(),
+            ),
+            (
+                "CUDA_PATH_V13_0".into(),
+                r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0".into(),
+            ),
+            ("CUDA_VISIBLE_DEVICES".into(), "3,2,1".into()),
+            ("cuda_cache_disable".into(), "1".into()),
+            ("CUDA_CACHE_PATH".into(), r"C:\stale\cuda-cache".into()),
+            ("CUDA_PATH_TOKEN".into(), "leaked-secret".into()),
+            ("HF_TOKEN".into(), "hf_secret".into()),
+            ("TMPDIR".into(), r"C:\stale\tmpdir".into()),
+            ("cozy_home".into(), r"C:\stale\cozy".into()),
+        ])
+    }
+
+    #[test]
+    fn windows_env_preserves_cuda_path_system_vars_and_host_path_without_duplicates() {
+        let root = Path::new("/tmp/seal-win-test");
+        let seal = test_seal(root);
+        let host = windows_host_env();
+        let configured = default_executor_environment_for_os(&root.join("exec-home"), true);
+
+        assert!(
+            !configured.keys().any(|k| k.eq_ignore_ascii_case("PATH")),
+            "Windows default executor environment must not inject a Unix PATH"
+        );
+
+        let env = seal.environment_from(&host, &configured, true);
+
+        let path_entries: Vec<(&String, &String)> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .collect();
+        assert_eq!(
+            path_entries.len(),
+            1,
+            "expected exactly one PATH key on Windows, got {path_entries:?}"
+        );
+        assert_eq!(path_entries[0].1, host.get("Path").unwrap());
+        assert_ne!(path_entries[0].1, "/usr/local/bin:/usr/bin:/bin");
+
+        assert_eq!(env.get("SystemRoot").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(env.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(
+            env.get("ComSpec").map(String::as_str),
+            Some(r"C:\Windows\System32\cmd.exe")
+        );
+        assert_eq!(
+            env.get("TEMP").map(String::as_str),
+            Some(r"C:\Users\dev\AppData\Local\Temp")
+        );
+        assert_eq!(
+            env.get("TMP").map(String::as_str),
+            Some(r"C:\Users\dev\AppData\Local\Temp")
+        );
+        assert_eq!(
+            env.get("CUDA_PATH").map(String::as_str),
+            Some(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0")
+        );
+        assert_eq!(
+            env.get("CUDA_PATH_V13_0").map(String::as_str),
+            Some(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0")
+        );
+
+        // Device-isolation, cache, and credential variables must still be stripped/re-imposed.
+        assert_eq!(env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+        assert!(!env.keys().any(|k| k.eq_ignore_ascii_case("CUDA_CACHE_DISABLE")));
+        assert_eq!(
+            env.get("CUDA_CACHE_PATH").map(String::as_str),
+            Some(root.join("jit").join("cuda").to_string_lossy().as_ref())
+        );
+        assert!(!env.contains_key("CUDA_PATH_TOKEN"));
+        assert!(!env.contains_key("HF_TOKEN"));
+
+        // Case-insensitive deduplication when seal imposes COZY_HOME over host `cozy_home`.
+        let cozy_home_keys: Vec<&String> = env
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("COZY_HOME"))
+            .collect();
+        assert_eq!(cozy_home_keys, vec!["COZY_HOME"]);
+    }
+
+    #[test]
+    fn windows_env_deduplicates_configured_path_over_host_path() {
+        let root = Path::new("/tmp/seal-win-dedup");
+        let seal = test_seal(root);
+        let host = windows_host_env();
+        let mut configured = default_executor_environment_for_os(&root.join("exec-home"), true);
+        configured.insert("PATH".into(), r"C:\Custom\Bin;C:\Windows\System32".into());
+
+        let env = seal.environment_from(&host, &configured, true);
+        let path_entries: Vec<(&String, &String)> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .collect();
+        assert_eq!(
+            path_entries,
+            vec![(
+                &"PATH".to_string(),
+                &r"C:\Custom\Bin;C:\Windows\System32".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn linux_env_sanitization_stays_unchanged() {
+        let root = Path::new("/tmp/seal-linux-test");
+        let seal = test_seal(root);
+        let host = BTreeMap::from([
+            ("PATH".into(), "/custom/host/bin:/usr/bin".into()),
+            ("CUDA_PATH".into(), "/usr/local/cuda".into()),
+            ("CUDA_PATH_V13_0".into(), "/usr/local/cuda-13.0".into()),
+            ("CUDA_VISIBLE_DEVICES".into(), "1,2".into()),
+            ("HF_TOKEN".into(), "hf_secret".into()),
+            ("KEEP_ME".into(), "ok".into()),
+        ]);
+        let configured = default_executor_environment_for_os(&root.join("exec-home"), false);
+        assert_eq!(
+            configured.get("PATH").map(String::as_str),
+            Some("/usr/local/bin:/usr/bin:/bin")
+        );
+
+        let env = seal.environment_from(&host, &configured, false);
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some(default_executor_path())
+        );
+        assert!(!env.contains_key("CUDA_PATH"));
+        assert!(!env.contains_key("CUDA_PATH_V13_0"));
+        assert_eq!(env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+        assert!(!env.contains_key("HF_TOKEN"));
+        assert_eq!(env.get("KEEP_ME").map(String::as_str), Some("ok"));
     }
 }

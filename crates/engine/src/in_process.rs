@@ -413,12 +413,7 @@ impl InProcessHost {
                     "authorized_device_limit_bytes": null,
                     "gpu_memory_limit": gpu_memory_limit,
                     "display_pace": display_pace,
-                    "environment": {
-                        "PATH": crate::launch_identity::default_executor_path(),
-                        "LANG": "C.UTF-8",
-                        "HOME": exec_home,
-                        "COZY_HOME": exec_home
-                    },
+                    "environment": crate::launch_identity::default_executor_environment(&exec_home),
                     "host": {"mode": mode.name()},
                     "gpu_samples": gpu_samples,
                     "dev": dev,

@@ -8078,6 +8078,45 @@ fn validate_spool_dir(spool: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Atomically replace `dest` with sibling temp file `tmp_path` on Unix; on Windows, retry
+/// transient sharing/AV holds via `platform::durable::rename_over` and remove a pre-existing
+/// non-symlink destination if overwrite is refused.
+fn replace_spool_file(tmp_path: &Path, dest: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, dest)
+    }
+    #[cfg(windows)]
+    {
+        match platform::durable::rename_over(tmp_path, dest) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                match fs::symlink_metadata(dest) {
+                    Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to write through symlinked spool file {:?}", dest),
+                    )),
+                    Ok(_) => {
+                        match fs::remove_file(dest) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(_) => return Err(err),
+                        }
+                        platform::durable::rename_over(tmp_path, dest)
+                    }
+                    Err(_) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
 /// Refuse to overwrite a pre-existing symlink inside the spool directory and write atomically
 /// via an exclusively-created (`create_new` + `O_NOFOLLOW`) sibling temp file + `fs::rename`.
 fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -8138,7 +8177,7 @@ fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
                     return Err(err);
                 }
                 drop(file);
-                if let Err(err) = fs::rename(&tmp_path, path) {
+                if let Err(err) = replace_spool_file(&tmp_path, path) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(err);
                 }

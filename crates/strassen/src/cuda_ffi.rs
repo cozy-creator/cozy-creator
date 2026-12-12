@@ -2681,22 +2681,60 @@ unsafe impl Send for CublasLt {}
 // across streams while `plan_cache` is internally synchronized by `Mutex`.
 unsafe impl Sync for CublasLt {}
 
+/// Load an NVIDIA runtime dynamic library (`cuBLASLt`, `cuDNN`) from `path`.
+///
+/// On Windows, when `path` is absolute (e.g., `<exe_dir>/../lib/cozy/strassen/cublasLt64_13.dll`
+/// or `%CUDA_PATH%\bin\x64\cublasLt64_13.dll`), loads with `LOAD_WITH_ALTERED_SEARCH_PATH` so
+/// sibling runtime DLLs in the same directory are resolved first. For bare/relative filenames,
+/// falls back to standard `Library::new` (`LOAD_WITH_ALTERED_SEARCH_PATH` is undefined behavior
+/// on relative paths per MSDN).
+fn open_dynamic_library(path: &std::path::Path) -> std::result::Result<Library, libloading::Error> {
+    #[cfg(target_os = "windows")]
+    {
+        if path.is_absolute() {
+            // SAFETY: Standard OS dynamic library load of an NVIDIA CUDA/cuDNN DLL from an
+            // explicit absolute path using `LOAD_WITH_ALTERED_SEARCH_PATH` so sibling DLLs resolve
+            // from the library's own directory.
+            unsafe {
+                libloading::os::windows::Library::load_with_flags(
+                    path,
+                    libloading::os::windows::LOAD_WITH_ALTERED_SEARCH_PATH,
+                )
+                .map(Library::from)
+            }
+        } else {
+            // SAFETY: Standard OS dynamic library load of an NVIDIA CUDA/cuDNN DLL by bare name.
+            unsafe { Library::new(path) }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // SAFETY: Standard OS dynamic library load of an NVIDIA CUDA/cuDNN shared library.
+        unsafe { Library::new(path) }
+    }
+}
+
 impl CublasLt {
     /// Load `cuBLASLt` dynamically (`cublasLt64_13.dll`/`cublasLt64_12.dll` on Windows;
     /// `libcublasLt.so.13`/`libcublasLt.so.12`/`libcublasLt.so` on Linux) and eagerly initialize
     /// its handle.
     pub fn load() -> Result<Self> {
-        let candidates = crate::kernels::cublaslt_library_candidates();
+        #[cfg(target_os = "windows")]
+        let candidates = crate::kernels::windows_cublaslt_library_candidates();
+        #[cfg(not(target_os = "windows"))]
+        let candidates: Vec<std::path::PathBuf> = crate::kernels::cublaslt_library_candidates()
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
         let mut errors = Vec::new();
         let mut loaded = None;
-        for &name in candidates {
-            // SAFETY: Standard OS dynamic library load of NVIDIA cuBLASLt.
-            match unsafe { Library::new(name) } {
+        for candidate in &candidates {
+            match open_dynamic_library(candidate) {
                 Ok(lib) => {
                     loaded = Some(lib);
                     break;
                 }
-                Err(e) => errors.push(format!("{name}: {e}")),
+                Err(e) => errors.push(format!("{}: {e}", candidate.display())),
             }
         }
         let lib = loaded.ok_or_else(|| {
@@ -11473,9 +11511,8 @@ impl CudnnGqaApi {
         None
     }
 
-    fn try_open(libs: &mut Vec<Library>, name: &str) {
-        // SAFETY: Standard OS dynamic library loading for NVIDIA cuDNN 9 runtime libraries.
-        if let Ok(lib) = unsafe { Library::new(name) } {
+    fn try_open(libs: &mut Vec<Library>, path: impl AsRef<std::path::Path>) {
+        if let Ok(lib) = open_dynamic_library(path.as_ref()) {
             libs.push(lib);
         }
     }
@@ -11485,9 +11522,14 @@ impl CudnnGqaApi {
 
         #[cfg(target_os = "windows")]
         {
-            Self::try_open(&mut libs, "cudnn64_9.dll");
-            Self::try_open(&mut libs, "cudnn_graph64_9.dll");
-            Self::try_open(&mut libs, "cudnn_ops64_9.dll");
+            for group in crate::kernels::windows_cudnn_gqa_candidate_groups() {
+                for candidate in &group {
+                    Self::try_open(&mut libs, candidate);
+                }
+                if !libs.is_empty() {
+                    break;
+                }
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {

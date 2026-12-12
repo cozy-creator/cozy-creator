@@ -832,7 +832,7 @@ impl DirectChunkPlan {
             return Ok(());
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let max_workers = if total_read_bytes >= PARALLEL_READ_MIN_BYTES {
             std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
@@ -841,7 +841,7 @@ impl DirectChunkPlan {
             1
         };
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if max_workers > 1 {
             let slice_bytes = (total_read_bytes / max_workers)
                 .clamp(PARALLEL_MIN_SLICE_BYTES, PARALLEL_MAX_SLICE_BYTES);
@@ -1022,12 +1022,48 @@ fn read_exact_at_file_ref(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> 
     file.read_exact_at(buf, offset)
 }
 
-#[cfg(unix)]
+#[cfg(any(windows, test))]
+fn read_exact_at_loop(
+    mut offset: u64,
+    mut buf: &mut [u8],
+    mut read_at: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match read_at(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset = offset.checked_add(n as u64).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "file read offset overflow",
+                    )
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_exact_at_file_ref(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    read_exact_at_loop(offset, buf, |chunk, off| file.seek_read(chunk, off))
+}
+
+#[cfg(any(unix, windows))]
 fn read_exact_at_file(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
     read_exact_at_file_ref(file, offset, buf)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn read_exact_at_file(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
@@ -4701,5 +4737,37 @@ mod tests {
             fb_a, fb_b,
             "fallback host pool keys must be scoped by checkpoint.id().sha256"
         );
+    }
+
+    #[test]
+    fn windows_seek_read_exact_loop_handles_short_reads_interrupts_and_eof() {
+        let backing: Vec<u8> = (0u8..32).collect();
+        let mut out = [0u8; 10];
+        let mut calls = 0usize;
+        read_exact_at_loop(5, &mut out, |chunk, off| {
+            calls += 1;
+            if calls == 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "retry",
+                ));
+            }
+            let start = off as usize;
+            let take = chunk.len().min(3).min(backing.len().saturating_sub(start));
+            chunk[..take].copy_from_slice(&backing[start..start + take]);
+            Ok(take)
+        })
+        .expect("short-read + Interrupted sequence must complete");
+        assert_eq!(&out, &backing[5..15]);
+
+        let mut short_out = [0u8; 10];
+        let err = read_exact_at_loop(28, &mut short_out, |chunk, off| {
+            let start = off as usize;
+            let take = chunk.len().min(backing.len().saturating_sub(start));
+            chunk[..take].copy_from_slice(&backing[start..start + take]);
+            Ok(take)
+        })
+        .expect_err("truncated read must return UnexpectedEof");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }
