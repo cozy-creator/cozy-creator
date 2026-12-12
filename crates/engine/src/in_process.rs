@@ -414,7 +414,7 @@ impl InProcessHost {
                     "gpu_memory_limit": gpu_memory_limit,
                     "display_pace": display_pace,
                     "environment": {
-                        "PATH": "/usr/local/bin:/usr/bin:/bin",
+                        "PATH": crate::launch_identity::default_executor_path(),
                         "LANG": "C.UTF-8",
                         "HOME": exec_home,
                         "COZY_HOME": exec_home

@@ -348,7 +348,7 @@ pub fn parse_sha256sums(sums: &str, asset: &str) -> Option<String> {
 pub enum StrassenFileKind {
     /// Native executor binary (`cozy-runtime[.exe]`, `cozy-llama[.exe]`, `cozy-llm[.exe]`).
     Executable,
-    /// Native shared library (`libvarena.so`/`varena.dll`, or verified release `libllama*`/`libmtmd*`/`libggml*`).
+    /// Native shared library (`libvarena.so`/`libvarena.dylib`/`varena.dll`, or verified release `libllama*`/`libmtmd*`/`libggml*`).
     Library,
 }
 
@@ -394,7 +394,7 @@ pub fn classify_strassen_file(name: &str, allow_llama_libs: bool) -> Result<Stra
         "cozy-runtime" | "cozy-runtime.exe" | "cozy-llama" | "cozy-llama.exe" | "cozy-llm" | "cozy-llm.exe" => {
             Ok(StrassenFileKind::Executable)
         }
-        "libvarena.so" | "varena.dll" => Ok(StrassenFileKind::Library),
+        "libvarena.so" | "libvarena.dylib" | "varena.dll" => Ok(StrassenFileKind::Library),
         _ if allow_llama_libs && is_llama_shared_lib(name) => Ok(StrassenFileKind::Library),
         _ => Err(refused(
             "strassen_file_refused",
@@ -412,9 +412,11 @@ fn is_llama_shared_lib(name: &str) -> bool {
             || name
                 .split_once(".so.")
                 .is_some_and(|(_, ver)| !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')));
+    let macos_dylib = (name.starts_with("libllama") || name.starts_with("libmtmd") || name.starts_with("libggml"))
+        && name.ends_with(".dylib");
     let win_dll = (name.starts_with("llama") || name.starts_with("mtmd") || name.starts_with("ggml"))
         && name.ends_with(".dll");
-    unix_so || win_dll
+    unix_so || macos_dylib || win_dll
 }
 
 /// One validated entry extracted from a Strassen runtime archive.
@@ -801,7 +803,7 @@ pub fn pack_strassen_dir(dir: &Path, out_path: &Path) -> io::Result<Vec<String>>
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "{} contains no allowed Strassen runtime binaries (cozy-runtime, cozy-llama, cozy-llm, libvarena.so)",
+                "{} contains no allowed Strassen runtime binaries (cozy-runtime, cozy-llama, cozy-llm, libvarena.so, libvarena.dylib)",
                 dir.display()
             ),
         ));
@@ -901,6 +903,7 @@ mod tests {
         assert_eq!(classify_strassen_file("cozy-llama", false).unwrap(), StrassenFileKind::Executable);
         assert_eq!(classify_strassen_file("cozy-llm", false).unwrap(), StrassenFileKind::Executable);
         assert_eq!(classify_strassen_file("libvarena.so", false).unwrap(), StrassenFileKind::Library);
+        assert_eq!(classify_strassen_file("libvarena.dylib", false).unwrap(), StrassenFileKind::Library);
         assert_eq!(classify_strassen_file("varena.dll", false).unwrap(), StrassenFileKind::Library);
 
         // Llama libs allowed only for verified releases.
@@ -909,17 +912,162 @@ mod tests {
         assert_eq!(classify_strassen_file("libmtmd.so", true).unwrap(), StrassenFileKind::Library);
         assert_eq!(classify_strassen_file("libggml-cuda.so.0", true).unwrap(), StrassenFileKind::Library);
 
+        // macOS .dylib llama/mtmd/ggml libs allowed only for verified releases.
+        for dylib in [
+            "libllama.dylib",
+            "libllama.0.dylib",
+            "libllama.0.0.12466.dylib",
+            "libmtmd.dylib",
+            "libmtmd.0.dylib",
+            "libggml.dylib",
+            "libggml-base.dylib",
+            "libggml-cpu.dylib",
+            "libggml-metal.dylib",
+            "libggml-metal.0.dylib",
+            "libggml-blas.dylib",
+        ] {
+            let err = classify_strassen_file(dylib, false).unwrap_err();
+            assert_eq!(err.code, "strassen_file_refused", "expected refusal for {dylib} when allow_llama_libs=false");
+            assert_eq!(
+                classify_strassen_file(dylib, true).unwrap(),
+                StrassenFileKind::Library,
+                "expected {dylib} to be allowed for verified releases"
+            );
+        }
+
+        // Arbitrary .dylib names are always refused even when allow_llama_libs=true.
+        for arbitrary in [
+            "libevil.dylib",
+            "libSystem.B.dylib",
+            "libpython3.12.dylib",
+            "varena.dylib",
+            "llama.dylib",
+            "ggml-metal.dylib",
+            "libllama.dylib.bak",
+            "libllama bad.dylib",
+        ] {
+            let err = classify_strassen_file(arbitrary, true).unwrap_err();
+            assert_eq!(err.code, "strassen_file_refused", "expected refusal for arbitrary {arbitrary}");
+        }
+
         // Per-SM CUDA sidecars and path traversal are explicitly refused with strassen_sidecar_protected.
         for bad in [
             "libstrassen_kernels_sm89.so",
             "libstrassen_kernels_sm120.so",
+            "libstrassen_kernels_sm89.dylib",
             "strassen_kernels_sm86.dll",
             "../cozy-runtime",
+            "../libvarena.dylib",
+            "../libllama.dylib",
+            "sub/libggml-metal.dylib",
+            "/usr/local/lib/libllama.dylib",
             "/usr/local/bin/cozy-runtime",
         ] {
             let err = classify_strassen_file(bad, true).unwrap_err();
             assert_eq!(err.code, "strassen_sidecar_protected", "expected protected refusal for {bad}");
         }
+    }
+
+    #[test]
+    fn extract_strassen_archive_accepts_macos_dylib_bundle_and_rejects_bad_dylibs() {
+        let dir = TempDir::new("macos-dylib");
+
+        // Verified macOS Metal release bundle with versioned .dylib symlinks succeeds.
+        let macos_tar = dir.path().join("strassen-runtime-aarch64-apple-darwin.tar.gz");
+        {
+            let f = fs::File::create(&macos_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            for (name, bytes) in [
+                ("cozy-runtime", &b"rt"[..]),
+                ("cozy-llama", &b"ll"[..]),
+                ("libvarena.dylib", &b"va"[..]),
+                ("libllama.0.dylib", &b"l0"[..]),
+                ("libmtmd.0.dylib", &b"m0"[..]),
+                ("libggml-metal.0.dylib", &b"gm"[..]),
+                ("libggml-blas.0.dylib", &b"gb"[..]),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(bytes.len() as u64);
+                h.set_mode(0o755);
+                tar.append_data(&mut h, name, bytes).unwrap();
+            }
+            for (link, target) in [
+                ("cozy-llm", "cozy-llama"),
+                ("libllama.dylib", "libllama.0.dylib"),
+                ("libmtmd.dylib", "libmtmd.0.dylib"),
+                ("libggml-metal.dylib", "libggml-metal.0.dylib"),
+                ("libggml-blas.dylib", "libggml-blas.0.dylib"),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Symlink);
+                h.set_size(0);
+                h.set_mode(0o755);
+                tar.append_link(&mut h, link, target).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let out_ok = dir.path().join("out-ok");
+        let entries = extract_strassen_archive(&macos_tar, &out_ok, true).unwrap();
+        assert_eq!(entries.len(), 12);
+        assert!(out_ok.join("libvarena.dylib").is_file());
+        assert!(out_ok.join("libllama.0.dylib").is_file());
+        assert!(out_ok.join("libggml-metal.0.dylib").is_file());
+        assert!(
+            fs::symlink_metadata(out_ok.join("libllama.dylib"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Unverified dev bundle with llama dylibs is refused.
+        assert_eq!(
+            extract_strassen_archive(&macos_tar, &dir.path().join("out-dev"), false)
+                .unwrap_err()
+                .code,
+            "strassen_file_refused"
+        );
+
+        // Bundle containing an arbitrary .dylib is refused even for verified releases.
+        let bad_dylib_tar = dir.path().join("bad-dylib.tar.gz");
+        {
+            let f = fs::File::create(&bad_dylib_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(4);
+            h.set_mode(0o755);
+            tar.append_data(&mut h, "libevil.dylib", &b"evil"[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            extract_strassen_archive(&bad_dylib_tar, &dir.path().join("out-evil"), true)
+                .unwrap_err()
+                .code,
+            "strassen_file_refused"
+        );
+
+        // Bundle with path traversal on a valid dylib name is refused with strassen_sidecar_protected.
+        let traversal_tar = dir.path().join("traversal-dylib.tar.gz");
+        {
+            let f = fs::File::create(&traversal_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(4);
+            h.set_mode(0o755);
+            tar.append_data(&mut h, "a/b/libllama.dylib", &b"evil"[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            extract_strassen_archive(&traversal_tar, &dir.path().join("out-trav"), true)
+                .unwrap_err()
+                .code,
+            "strassen_sidecar_protected"
+        );
     }
 
     #[test]
