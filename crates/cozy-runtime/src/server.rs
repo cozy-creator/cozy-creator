@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -59,9 +59,9 @@ use crate::kandinsky_6_app::{
 };
 use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use crate::llm_client::CozyLlamaClient;
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::llm_client::{
     CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES, CONSUMER_GPU_VRAM_CEILING_BYTES,
     SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, shared_daemon_socket_path, soft_unload_verified_freed,
@@ -495,10 +495,10 @@ pub(crate) fn resolve_vram_policy(
 }
 
 /// Conservative fallback VRAM estimate when NVML is unavailable in a nested PID namespace.
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 const FALLBACK_LLM_SIDECAR_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 fn make_llm_vram_donor(cache: &SharedLlmClientCache, device: i32) -> Arc<LlmSidecarVramDonor> {
     Arc::new(LlmSidecarVramDonor {
         device,
@@ -509,18 +509,18 @@ fn make_llm_vram_donor(cache: &SharedLlmClientCache, device: i32) -> Arc<LlmSide
     })
 }
 
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 struct LlmSidecarVramDonor {
-    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))), allow(dead_code))]
     device: i32,
-    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))), allow(dead_code))]
     slot: Arc<Mutex<Option<CozyLlamaClient>>>,
     in_flight: Arc<AtomicU32>,
     child_pid: Arc<AtomicU32>,
     shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
 }
 
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 impl LlmSidecarVramDonor {
     fn holdings_with_probe(&self, probe: impl Fn(u32) -> Option<u64>) -> (u64, u64) {
         let active_pid = self.child_pid.load(Ordering::Acquire);
@@ -541,16 +541,20 @@ impl LlmSidecarVramDonor {
         let held = match probe(pid) {
             Some(bytes) => bytes,
             None if detached_shared => {
-                // Check if the detached shared daemon socket is gone (exited on idle timeout).
-                let exists = self
-                    .shared_daemon
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .is_some_and(|(ep, _)| ep.exists());
-                if !exists {
-                    *self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    return (0, 0);
+                // On Unix, check if the detached shared daemon socket is gone (exited on idle
+                // timeout). On Windows, Named Pipes have no filesystem entry at `ep`.
+                #[cfg(unix)]
+                {
+                    let exists = self
+                        .shared_daemon
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|(ep, _)| ep.exists());
+                    if !exists {
+                        *self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        return (0, 0);
+                    }
                 }
                 FALLBACK_LLM_SIDECAR_VRAM_BYTES
             }
@@ -565,7 +569,7 @@ impl LlmSidecarVramDonor {
     }
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 impl varena::ExternalVramDonor for LlmSidecarVramDonor {
     fn holdings(&self) -> (u64, u64) {
         self.holdings_with_probe(|pid| varena::nvml_process_used_bytes(self.device, pid))
@@ -606,6 +610,7 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                     ..LlmClientConfig::from_env()
                 };
                 let ep = shared_daemon_socket_path(&probe_cfg);
+                #[cfg(unix)]
                 if !ep.exists() {
                     return 0;
                 }
@@ -812,14 +817,14 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
 }
 
 /// RAII wrapper signaling `varena::request_boundary(device, begin/end)` around a GPU `Invoke`.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 struct VarenaInvokeBoundaryGuard {
     device: i32,
     work: String,
     completed: bool,
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 impl VarenaInvokeBoundaryGuard {
     fn begin(device: i32, work: String) -> Self {
         varena::request_boundary(device, true, Some(&work), false);
@@ -831,7 +836,7 @@ impl VarenaInvokeBoundaryGuard {
     }
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 impl Drop for VarenaInvokeBoundaryGuard {
     fn drop(&mut self) {
         varena::request_boundary(self.device, false, Some(&self.work), self.completed);
@@ -1544,7 +1549,7 @@ pub struct ExecutorSession {
     llm_client_cache: SharedLlmClientCache,
     #[cfg(feature = "cuda")]
     shared_flux2_vae: SharedFlux2VaeCache,
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     external_vram_donor: Option<(i32, varena::ExternalVramDonorGuard)>,
     answer_rx: Option<mpsc::Receiver<Answer>>,
     next_request_seq: u64,
@@ -1555,7 +1560,7 @@ impl Drop for ExecutorSession {
         // Unregister the cooperative donor first, then drop the cached `cozy-llama` sidecar
         // client so its IPC stream closes cleanly (EOF) and `ManagedLlamaProcess::drop`
         // terminates/reaps the child and frees its VRAM before session teardown finishes.
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
             self.external_vram_donor = None;
         }
@@ -1623,7 +1628,7 @@ impl ExecutorSession {
             llm_client_cache,
             #[cfg(feature = "cuda")]
             shared_flux2_vae: SharedFlux2VaeCache::new(),
-            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             external_vram_donor: None,
             answer_rx: None,
             next_request_seq: 0,
@@ -1631,7 +1636,7 @@ impl ExecutorSession {
     }
 
     fn ensure_external_vram_donor_registered(&mut self) {
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
             if self.config.cpu_smoke_mode || self.devices.trim().is_empty() {
                 return;
@@ -4748,7 +4753,7 @@ impl ExecutorSession {
         // hosts have tighter GPU VRAM and 30–32 GiB host-RAM budgets, so active `varena::Plan`
         // phase plans and host-RAM slabs must be released cleanly before the incoming model loads),
         // and reclaim oversized/unused `cozy-llama` VRAM.
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         if !self.config.cpu_smoke_mode && !self.devices.trim().is_empty() {
             let devs = parse_all_cuda_devices(&self.devices);
             let dev = devs[0];
@@ -4818,7 +4823,7 @@ impl ExecutorSession {
         let target_arch = self.config.target_arch;
         let target_arch_explicit = self.config.target_arch_explicit;
         let llm_client_cfg = self.config.llm_client.clone();
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let _varena_req_guard = (!cpu_smoke_mode && !devices.trim().is_empty()).then(|| {
             let dev = parse_first_cuda_device(&devices);
             let work = format!("{}:{}", construction_application, invoke.entrypoint);
@@ -7892,7 +7897,7 @@ fn parse_first_cuda_device(devices: &str) -> i32 {
     resolve_cuda_device_ordinal(devices, cvd.as_deref())
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 fn parse_all_cuda_devices(devices: &str) -> Vec<i32> {
     let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     let mut ordinals = Vec::new();

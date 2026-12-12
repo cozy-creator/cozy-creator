@@ -1754,12 +1754,12 @@ impl CozyLlamaClient<LocalStream> {
 /// reconnect on demand to unload LLM weights when a peer needs VRAM.
 /// Maximum acceptable NVML VRAM left in a shared `cozy-llama` process after `Map(Level::Ram)`
 /// soft unload before falling back to process termination to release `ggml-cuda`/`varena` pools.
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) const SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES: u64 = 1536 * 1024 * 1024;
 
 /// Consumer-GPU VRAM ceiling (`<= 40 GiB`, covering RTX 4090 24 GiB and RTX 5090 32 GiB) below
 /// which large text encoders (`> 7.5 GiB`) and sibling warm runners must yield VRAM before DiT.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 pub(crate) const CONSUMER_GPU_VRAM_CEILING_BYTES: u64 = 40 * 1024 * 1024 * 1024;
 
 /// Text-encoder VRAM threshold above which a consumer GPU (`<= 40 GiB`) proactively reclaims
@@ -1767,18 +1767,18 @@ pub(crate) const CONSUMER_GPU_VRAM_CEILING_BYTES: u64 = 40 * 1024 * 1024 * 1024;
 /// compact <=8B text encoders (`~4.4–10 GiB`, including `qwen-image-2.1` 8B) resident across
 /// warm repeats on 32 GiB consumer GPUs, while 12B–32B TEs and FP16/BF16 VLMs (`Qwen2.5-VL-7B`,
 /// `Mistral-24B`) still auto-reclaim.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 pub(crate) const CONSUMER_GPU_TE_AUTO_RECLAIM_BYTES: u64 = 12288 * 1024 * 1024;
 
 /// Minimum GPU-wide free-VRAM increase required to trust `unload_to_ram()` inside containers where
 /// NVML per-PID queries return `None` (nested Docker PID namespaces on RunPod/Vast).
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) const DOCKER_SOFT_UNLOAD_MIN_FREED_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Returns `true` when `unload_to_ram()` is verified to have returned VRAM to CUDA (either per-PID
 /// NVML confirms residual `<= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES`, or — inside container PID
 /// namespaces where per-PID NVML returns `None` — GPU-wide free memory jumped by at least 512 MiB).
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) fn soft_unload_verified_freed(
     after_nvml: Option<u64>,
     free_before: Option<u64>,
@@ -1817,10 +1817,11 @@ fn proc_pid_exited_or_zombie(proc_dir: &Path) -> bool {
 /// Safely terminate a detached shared `cozy-llama` process by PID (verifying `/proc/{pid}/comm`
 /// and `/proc/{pid}/cmdline` on Linux so a recycled PID or sibling GPU daemon can never be killed)
 /// and unlink its stale IPC socket only under `SharedDaemonSpawnLock` after confirming no live
-/// daemon is listening.
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+/// daemon is listening. On Windows, verifies the target image name via `tasklist` before
+/// terminating the process tree via `taskkill /PID <pid> /F /T`.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) fn terminate_shared_daemon_pid(pid: u32, endpoint: Option<&Path>) -> bool {
-    if pid == 0 {
+    if pid == 0 || pid == std::process::id() {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -1879,7 +1880,35 @@ pub(crate) fn terminate_shared_daemon_pid(pid: u32, endpoint: Option<&Path>) -> 
         }
         exited
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let _ = endpoint;
+        // Safe Win32 termination (zero unsafe): verify via `tasklist` that `pid` is actually a
+        // `cozy-llama`/`cozy-llm` process (matching Linux `/proc/{pid}/comm`) so a recycled PID
+        // can never be killed. Fail closed on any spawn error, non-zero exit, or non-matching row.
+        let Ok(out) = ProcessCommand::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !parse_windows_tasklist_pid_matches_cozy_llama(&stdout, pid) {
+            return false;
+        }
+        ProcessCommand::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F", "/T"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (pid, endpoint);
         false
@@ -1926,7 +1955,7 @@ impl SharedLlmClientCache {
 
     /// Unload (and if `ggml-cuda`/`varena` still holds `> 1.5 GiB`, terminate) any idle
     /// `cozy-llama` daemon on `device` if `force` is true or its NVML VRAM exceeds `threshold_bytes`.
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     pub fn reclaim_idle_if_above(&self, device: i32, threshold_bytes: u64, force: bool) -> u64 {
         if device < 0 || self.in_flight.load(Ordering::Acquire) > 0 {
             return 0;
@@ -2129,7 +2158,7 @@ impl SharedLlmClientCache {
 
     /// Reconnect to the remembered detached shared daemon (if any) and synchronously unload its
     /// resident weights via `Map(Level::Ram)`. Returns `true` if unload succeeded.
-    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+    #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
     pub(crate) fn unload_detached_shared_daemon(
         shared_daemon: &Mutex<Option<(PathBuf, u32)>>,
         device_spec: &str,
@@ -2267,7 +2296,7 @@ impl Drop for LlmClientCheckout {
         drop(guard);
         drop(displaced);
 
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         if prev_in_flight == 1 {
             let dev = self.cache.reclaim_device.load(Ordering::Acquire);
             let total_vram = self.cache.vram_budget_bytes.load(Ordering::Acquire);
@@ -2287,7 +2316,7 @@ impl Drop for LlmClientCheckout {
                 }
             }
         }
-        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
         let _ = prev_in_flight;
     }
 }
@@ -4973,6 +5002,129 @@ fn ensure_private_socket_dir(parent: &Path) -> Result<()> {
     })
 }
 
+#[cfg(any(test, windows))]
+fn parse_csv_quoted_field(input: &str) -> Option<(&str, &str)> {
+    let rest = input.strip_prefix('"')?;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            return Some((&rest[..i], &rest[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(any(test, windows))]
+fn parse_csv_first_two_fields(line: &str) -> Option<(&str, &str)> {
+    let (field1, after1) = parse_csv_quoted_field(line)?;
+    let after_comma = after1.strip_prefix(',')?;
+    let (field2, after2) = parse_csv_quoted_field(after_comma)?;
+    if after2.is_empty() || after2.starts_with(',') {
+        Some((field1, field2))
+    } else {
+        None
+    }
+}
+
+/// Parse stdout from `tasklist /FI "PID eq <pid>" /FO CSV /NH` to determine whether `pid` is
+/// alive.
+///
+/// Fail-closed: returns `true` (assume alive) on empty, error, or unrecognized output so a
+/// stale-lock probe never steals an active lock if `tasklist` behaves unexpectedly. Returns
+/// `false` only when `pid == 0`, `tasklist` explicitly reports no matching tasks, or valid CSV
+/// process rows were emitted and none matched `pid` exactly.
+#[cfg(any(test, windows))]
+fn parse_windows_tasklist_pid_alive(stdout: &str, pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let mut saw_csv_row = false;
+    let mut saw_no_tasks = false;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((_, pid_field)) = parse_csv_first_two_fields(line)
+            && let Ok(row_pid) = pid_field.trim().parse::<u32>()
+        {
+            if row_pid == pid {
+                return true;
+            }
+            saw_csv_row = true;
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("info:") && lower.contains("no tasks") {
+            saw_no_tasks = true;
+            continue;
+        }
+        // Unrecognized or error output: fail closed (assume alive).
+        return true;
+    }
+    if saw_csv_row || saw_no_tasks {
+        false
+    } else {
+        // Empty output: fail closed (assume alive).
+        true
+    }
+}
+
+/// Parse stdout from `tasklist /FI "PID eq <pid>" /FO CSV /NH` to verify that `pid` belongs to
+/// a `cozy-llama` / `cozy-llm` process before terminating it (matching Linux `/proc/{pid}/comm`
+/// verification so a recycled PID can never be killed).
+///
+/// Fail-closed: returns `false` on `pid == 0`, empty/error/unrecognized output, non-matching PIDs,
+/// or any image name not starting with `"cozy-llama"` or `"cozy-llm"` (ASCII case-insensitive).
+#[cfg(any(test, all(feature = "cuda", windows)))]
+fn parse_windows_tasklist_pid_matches_cozy_llama(stdout: &str, pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((image_name, pid_field)) = parse_csv_first_two_fields(line)
+            && let Ok(row_pid) = pid_field.trim().parse::<u32>()
+            && row_pid == pid
+        {
+            let lower = image_name.trim().to_ascii_lowercase();
+            return lower.starts_with("cozy-llama") || lower.starts_with("cozy-llm");
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn windows_pid_is_dead(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // Safe Win32 liveness probe (zero unsafe): `tasklist /FI "PID eq <pid>" /FO CSV /NH` exits 0
+    // and prints either a CSV row for the process or "INFO: No tasks are running...". Fail closed
+    // (`false`, assume alive) on any spawn error, non-zero exit, or unexpected output.
+    let Ok(out) = ProcessCommand::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    !parse_windows_tasklist_pid_alive(&stdout, pid)
+}
+
 /// Pure-Rust lockfile guard (`O_CREAT | O_EXCL` via `create_new(true)`, zero `unsafe`) serializing
 /// shared per-GPU `cozy-llama` daemon startup across sibling `cozy-runtime` processes.
 #[derive(Debug)]
@@ -5011,7 +5163,16 @@ impl SharedDaemonSpawnLock {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if let Ok(text) = fs::read_to_string(lock_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+                && pid > 0
+            {
+                return windows_pid_is_dead(pid);
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = lock_path;
         }
@@ -5117,7 +5278,7 @@ fn connect_or_spawn_shared_llama(
         let _ = fs::remove_file(&socket_path);
     }
 
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     {
         if let Some(dev) = parse_cuda_ordinal_for_llama(&config.devices) {
             const COMPANION_LLAMA_HEADROOM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
@@ -5248,7 +5409,7 @@ fn connect_or_spawn_shared_llama(
 }
 
 fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, ManagedLlamaProcess)> {
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     {
         if let Some(dev) = parse_cuda_ordinal_for_llama(&config.devices) {
             // Ensure this process holds a varena ledger row and ask idle peer executors (including
@@ -7210,6 +7371,126 @@ pub(crate) mod tests {
             ));
             assert!(parse_proc_stat_is_exited_or_zombie(""));
         }
+    }
+
+    #[test]
+    fn parse_windows_tasklist_pid_alive_handles_alive_dead_fail_closed_and_substrings() {
+        // Exact alive CSV row (CRLF and UTF-8 BOM).
+        assert!(parse_windows_tasklist_pid_alive(
+            "\"cozy-llama.exe\",\"1234\",\"Console\",\"1\",\"12,345 K\"\r\n",
+            1234
+        ));
+        assert!(parse_windows_tasklist_pid_alive(
+            "\u{feff}\"cozy \"\"quoted\"\" llama.exe\",\"42\",\"Console\",\"1\",\"1,024 K\"\r\n",
+            42
+        ));
+
+        // Explicit no-tasks output confirms the PID is dead.
+        assert!(!parse_windows_tasklist_pid_alive(
+            "INFO: No tasks are running which match the specified criteria.\r\n",
+            1234
+        ));
+
+        // Substring PID non-match: 123 must NOT match 1234 (even when image/memory columns contain 123).
+        assert!(!parse_windows_tasklist_pid_alive(
+            "\"cozy-llama.exe\",\"1234\",\"Console\",\"1\",\"12,345 K\"\r\n",
+            123
+        ));
+        assert!(!parse_windows_tasklist_pid_alive(
+            "\"cozy-llama-123.exe\",\"12345\",\"Console\",\"1\",\"123 K\"\r\n",
+            123
+        ));
+
+        // Fail-closed (return true / assume alive) on empty, error, header-only, or garbage output.
+        assert!(parse_windows_tasklist_pid_alive("", 1234));
+        assert!(parse_windows_tasklist_pid_alive("   \r\n\t\n", 1234));
+        assert!(parse_windows_tasklist_pid_alive(
+            "ERROR: Access is denied.\r\n",
+            1234
+        ));
+        assert!(parse_windows_tasklist_pid_alive(
+            "unexpected garbage output",
+            1234
+        ));
+        assert!(parse_windows_tasklist_pid_alive(
+            "\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\"\r\n",
+            1234
+        ));
+        // Localized non-English "no tasks" output fails closed (assume alive) rather than risking
+        // stealing an active lock on an unrecognized string.
+        assert!(parse_windows_tasklist_pid_alive(
+            "INFORMATION: Es sind keine Aufgaben mit den angegebenen Kriterien vorhanden.\r\n",
+            1234
+        ));
+
+        // PID 0 is never a valid user lock holder.
+        assert!(!parse_windows_tasklist_pid_alive("", 0));
+    }
+
+    #[test]
+    fn parse_windows_tasklist_pid_matches_cozy_llama_verifies_image_name_and_fails_closed() {
+        // Matching cozy-llama / cozy-llm image names (case-insensitive, CRLF & UTF-8 BOM).
+        assert!(parse_windows_tasklist_pid_matches_cozy_llama(
+            "\"cozy-llama.exe\",\"1234\",\"Console\",\"1\",\"12,345 K\"\r\n",
+            1234
+        ));
+        assert!(parse_windows_tasklist_pid_matches_cozy_llama(
+            "\"COZY-LLAMA.EXE\",\"1234\",\"Console\",\"1\",\"12,345 K\"\r\n",
+            1234
+        ));
+        assert!(parse_windows_tasklist_pid_matches_cozy_llama(
+            "\u{feff}\"cozy-llm.exe\",\"42\",\"Console\",\"1\",\"4,096 K\"\r\n",
+            42
+        ));
+
+        // Unrelated processes on a recycled PID must NEVER match.
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama(
+            "\"explorer.exe\",\"1234\",\"Console\",\"1\",\"45,000 K\"\r\n",
+            1234
+        ));
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama(
+            "\"chrome.exe\",\"1234\",\"Console\",\"1\",\"90,000 K\"\r\n",
+            1234
+        ));
+
+        // Substring PID non-match: 123 must NOT match 1234 or 12345.
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama(
+            "\"cozy-llama.exe\",\"1234\",\"Console\",\"1\",\"12,345 K\"\r\n",
+            123
+        ));
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama(
+            "\"cozy-llama.exe\",\"12345\",\"Console\",\"1\",\"123 K\"\r\n",
+            123
+        ));
+
+        // PID 0 never matches, even if present in output.
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama(
+            "\"cozy-llama.exe\",\"0\",\"Console\",\"1\",\"12,345 K\"\r\n",
+            0
+        ));
+
+        // Empty, no-tasks, error, header-only, and garbage outputs all fail closed (false).
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama("", 1234));
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama(
+            "   \r\n\t\n",
+            1234
+        ));
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama(
+            "INFO: No tasks are running which match the specified criteria.\r\n",
+            1234
+        ));
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama(
+            "ERROR: Access is denied.\r\n",
+            1234
+        ));
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama(
+            "unexpected garbage output",
+            1234
+        ));
+        assert!(!parse_windows_tasklist_pid_matches_cozy_llama(
+            "\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\"\r\n",
+            1234
+        ));
     }
 
     #[test]

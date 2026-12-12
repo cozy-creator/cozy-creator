@@ -1,30 +1,44 @@
 //! This process's part in sharing a GPU: a row in its ledger, one donor thread, and the sample of
 //! foreign pressure. All of it is advisory: a table that cannot open or a peer that dies costs
 //! donations, never an allocation.
-use crate::{Device, Error, Result, cache_owner, cuda, working};
+use crate::cuda;
+#[cfg(target_os = "linux")]
+use crate::{Device, Error, Result, cache_owner, working};
+#[cfg(target_os = "linux")]
+use crate::ledger::{Donor, Look, Recovery, Row, Table};
 use nvml_wrapper::{Nvml, enums::device::UsedGpuMemory};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
-use crate::ledger::{Donor, Look, Recovery, Row, Table};
 
 /// How long an ask waits on peers that have stopped answering.
+#[cfg(target_os = "linux")]
 const PEER_WAIT: Duration = Duration::from_secs(2);
 /// How long a donor waits on its own cache owners, which may need a GIL someone holds.
+#[cfg(target_os = "linux")]
 const OWNER_WAIT: Duration = Duration::from_secs(1);
 /// A foreign process crossing this is a program starting: all idle memory goes back to it.
+#[cfg(target_os = "linux")]
 const NEW_PROCESS: u64 = 256 << 20;
 /// Linux UAPI nsfs.h: only in the initial PID namespace are NVML's pids ours.
+#[cfg(target_os = "linux")]
 const PID_NS_INIT_INO: u64 = 0xefff_fffc;
 
+#[cfg(target_os = "linux")]
 struct Service {
     table: Table,
     row: Row,
 }
 
+#[cfg(target_os = "linux")]
 static SERVICES: Mutex<BTreeMap<i32, Arc<Service>>> = Mutex::new(BTreeMap::new());
+#[cfg(target_os = "linux")]
 static JOINING: Mutex<()> = Mutex::new(());
 static NEXT_EXTERNAL_DONOR_ID: AtomicU64 = AtomicU64::new(1);
 static EXTERNAL_DONORS: Mutex<BTreeMap<i32, Vec<(u64, Arc<dyn ExternalVramDonor>)>>> =
@@ -61,6 +75,7 @@ impl Drop for ExternalVramDonorGuard {
             }
         }
         drop(map);
+        #[cfg(target_os = "linux")]
         if let Some(service) = service(self.device) {
             service.table.poke(service.row);
         }
@@ -78,6 +93,7 @@ pub(crate) fn register_external_vram_donor(
         .entry(device)
         .or_default()
         .push((id, donor));
+    #[cfg(target_os = "linux")]
     if let Some(service) = service(device) {
         service.table.poke(service.row);
     }
@@ -93,6 +109,7 @@ fn external_donors(device: i32) -> Vec<Arc<dyn ExternalVramDonor>> {
         .unwrap_or_default()
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn external_holdings(device: i32) -> (u64, u64) {
     let mut held = 0u64;
     let mut idle = 0u64;
@@ -143,8 +160,10 @@ pub(crate) fn nvml_process_used_bytes(device: i32, pid: u32) -> Option<u64> {
 }
 
 /// A claimed row until its donor stops serving it. Dropped, the row goes, so no peer waits on it.
+#[cfg(target_os = "linux")]
 struct Serving(i32, Arc<Service>);
 
+#[cfg(target_os = "linux")]
 impl Drop for Serving {
     fn drop(&mut self) {
         SERVICES.lock().unwrap_or_else(|error| error.into_inner()).remove(&self.0);
@@ -152,6 +171,7 @@ impl Drop for Serving {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn service(device: i32) -> Option<Arc<Service>> {
     SERVICES.lock().unwrap_or_else(|error| error.into_inner()).get(&device).cloned()
 }
@@ -159,6 +179,7 @@ fn service(device: i32) -> Option<Arc<Service>> {
 /// Take this process's row on `device`, open its context and start its donor. Idempotent: the
 /// first caller's `shared` holds. Dedicated (`shared` false) only means not yielding to foreign
 /// programs: every participant donates to every other in both modes.
+#[cfg(target_os = "linux")]
 pub(crate) fn join(device: i32, shared: bool) -> Result<()> {
     let _joining = JOINING.lock().unwrap_or_else(|error| error.into_inner());
     if working::cooperation_bound(device)? {
@@ -213,6 +234,7 @@ pub(crate) fn join(device: i32, shared: bool) -> Result<()> {
 }
 
 /// The allocating thread, after local reclaim failed and with no lock held.
+#[cfg(target_os = "linux")]
 pub(crate) fn recover(device: i32, bytes: usize, deadline: Instant) -> Recovery {
     match service(device) {
         Some(service) => service.table.recover(service.row, bytes as u64, deadline),
@@ -221,21 +243,25 @@ pub(crate) fn recover(device: i32, bytes: usize, deadline: Instant) -> Recovery 
 }
 
 /// Whether this process is in a request on `device`; None with no ledger row to say.
+#[cfg(target_os = "linux")]
 pub(crate) fn in_request(device: i32) -> Option<bool> {
     service(device).map(|service| service.table.running(service.row))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn peers_idle(device: i32) -> bool {
     service(device).is_some_and(|service| service.table.peers_idle(service.row))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn ask_idle_peers(device: i32, bytes: usize) -> bool {
     service(device).is_some_and(|service| service.table.ask_idle_peers(service.row, bytes as u64, Instant::now() + PEER_WAIT))
 }
 
 /// Ensure at least `needed_bytes` of VRAM are free on `device` by asking idle peers (including
-/// peers holding external `cozy-llama` sidecars) to release idle holdings before an external
-/// non-`varena` allocation (such as spawning a `cozy-llama` child process) begins.
+/// peers holding external `cozy-llama` sidecars on Linux, or local external donors on Windows)
+/// to release idle holdings before an external non-`varena` allocation (such as spawning a
+/// `cozy-llama` child process) begins.
 pub(crate) fn ensure_free_from_idle_peers(device: i32, needed_bytes: u64) -> bool {
     let mut reclaimed_any = false;
     for _ in 0..8 {
@@ -245,8 +271,12 @@ pub(crate) fn ensure_free_from_idle_peers(device: i32, needed_bytes: u64) -> boo
         if (free as u64) >= needed_bytes {
             break;
         }
-        let short = (needed_bytes - free as u64) as usize;
-        if !ask_idle_peers(device, short) {
+        let short = needed_bytes - free as u64;
+        #[cfg(target_os = "linux")]
+        let gave = ask_idle_peers(device, short as usize);
+        #[cfg(not(target_os = "linux"))]
+        let gave = reclaim_external(device, short) > 0;
+        if !gave {
             break;
         }
         reclaimed_any = true;
@@ -259,6 +289,7 @@ pub(crate) fn ensure_free_from_idle_peers(device: i32, needed_bytes: u64) -> boo
 /// `completed`. A beginning one makes the
 /// driver's room now, from what is idle and finished: a library's first use (a cuFFT plan, a cuDNN
 /// engine's code) may come before the request maps anything (var-040).
+#[cfg(target_os = "linux")]
 pub(crate) fn request_boundary(device: i32, begin: bool, work: Option<&str>, completed: bool) {
     if let Some(service) = service(device) {
         if begin { service.table.request_begin(service.row) } else { service.table.request_end(service.row) }
@@ -272,6 +303,7 @@ pub(crate) fn request_boundary(device: i32, begin: bool, work: Option<&str>, com
 }
 
 /// What a process on each GPU is expected to hold outside its books, as read when it came up.
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct Expected {
     uuid: [u8; 16],
@@ -285,8 +317,10 @@ struct Expected {
     ran: BTreeSet<u64>,
 }
 
+#[cfg(target_os = "linux")]
 static EXPECTED: Mutex<BTreeMap<i32, Expected>> = Mutex::new(BTreeMap::new());
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 enum Boundary {
     None,
@@ -295,6 +329,7 @@ enum Boundary {
 }
 
 /// This process is up on `device`, as `expected` read it the first time.
+#[cfg(target_os = "linux")]
 fn came_up(device: i32, uuid: [u8; 16], context: usize) {
     EXPECTED.lock().unwrap_or_else(|error| error.into_inner()).entry(device)
         .or_insert(Expected { uuid, context, set: None, running: Vec::new(), ran: BTreeSet::new() });
@@ -304,6 +339,7 @@ fn came_up(device: i32, uuid: [u8; 16], context: usize) {
 /// A plan running model set `set` became active on `device`: its learned figure now applies.
 /// When a running request's learned first-run growth exceeds `context` (its begin ran before
 /// `set` was known), make that room now (`free_for_driver`).
+#[cfg(target_os = "linux")]
 pub(crate) fn plan_seen(device: i32, set: u64) {
     let (running, context) = {
         let mut table = EXPECTED.lock().unwrap_or_else(|error| error.into_inner());
@@ -320,11 +356,13 @@ pub(crate) fn plan_seen(device: i32, set: u64) {
 }
 
 /// FNV-1a, as a plan's model set is.
+#[cfg(target_os = "linux")]
 fn fnv(bytes: impl IntoIterator<Item = u8>) -> u64 {
     bytes.into_iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// One code path of one model set: what its first run grew is learned under it.
+#[cfg(target_os = "linux")]
 fn first_key(set: u64, work: u64) -> u64 {
     fnv(set.to_le_bytes().into_iter().chain(work.to_le_bytes()))
 }
@@ -346,6 +384,7 @@ fn first_key(set: u64, work: u64) -> u64 {
 /// it was its path's first here, joins what that path learned. A failed one teaches no growth:
 /// one that ended early would teach too little. Read as the process comes up, as a plan becomes active
 /// and at each request's boundaries.
+#[cfg(target_os = "linux")]
 fn expect(device: i32, boundary: Boundary) -> (usize, usize) {
     let Ok(gpu) = crate::gpu(device) else { return (0, 0) };
     // Where NVML can't name this process (a container's nested PID namespace), what it holds outside its
@@ -440,7 +479,14 @@ pub(crate) fn others_came(device: i32) -> usize {
         *floor = (*floor).min(others);
         return others.saturating_sub(*floor) as usize;
     }
-    service(device).map_or(0, |service| service.table.held_elsewhere_bytes(service.row) as usize)
+    #[cfg(target_os = "linux")]
+    {
+        service(device).map_or(0, |service| service.table.held_elsewhere_bytes(service.row) as usize)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
 }
 
 /// What the driver keeps of this card: NVML counts it and CUDA's total leaves it out (378 MiB of a
@@ -455,6 +501,7 @@ pub(crate) fn driver_reservation(device: i32, cuda_total: usize) -> usize {
     measured.unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
 struct Native {
     device: i32,
     shared: bool,
@@ -470,6 +517,7 @@ struct Native {
     previous: Option<BTreeMap<u32, u64>>,
 }
 
+#[cfg(target_os = "linux")]
 impl Native {
     fn new(device: i32, shared: bool, uuid: [u8; 16]) -> Result<Self> {
         let host_pids = shared && std::fs::metadata("/proc/self/ns/pid").is_ok_and(|ns| ns.ino() == PID_NS_INIT_INO);
@@ -526,6 +574,7 @@ impl Native {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Donor for Native {
     fn holdings(&mut self) -> (u64, u64) {
         let (ext_held, ext_idle) = external_holdings(self.device);
@@ -601,6 +650,7 @@ impl Donor for Native {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn escalated_shortfall(reserve: u64, free: u64, total: u64, short: u32) -> u64 {
     let base = reserve.saturating_mul(2).saturating_sub(free);
     let scaled = if short >= 64 || base > (u64::MAX >> short) {
@@ -615,6 +665,7 @@ fn escalated_shortfall(reserve: u64, free: u64, total: u64, short: u32) -> u64 {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn escalated_shortfall_saturates_without_overflow_for_small_vram() {
         let total = 512u64 << 20; // < 1 GiB

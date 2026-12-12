@@ -39,10 +39,10 @@ struct Access {
 // CUDAAPI is __stdcall on Windows and the C ABI elsewhere.
 type Init = unsafe extern "system" fn(c_uint) -> Status;
 type DeviceGet = unsafe extern "system" fn(*mut c_int, c_int) -> Status;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[repr(C)]
 struct Uuid { bytes: [u8; 16] }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 type DeviceUuid = unsafe extern "system" fn(*mut Uuid, c_int) -> Status;
 type Retain = unsafe extern "system" fn(*mut Context, c_int) -> Status;
 type ReleaseCtx = unsafe extern "system" fn(c_int) -> Status;
@@ -142,21 +142,25 @@ pub(crate) struct Driver {
     pub(crate) granularity: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 struct UuidApi {
     get_device: DeviceGet,
     device_uuid: DeviceUuid,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 static UUID_API: std::sync::OnceLock<Result<UuidApi>> = std::sync::OnceLock::new();
 
 /// A device's UUID before any context exists: a context can itself be refused for memory.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn device_uuid(ordinal: i32) -> Result<[u8; 16]> {
     let api = UUID_API.get_or_init(|| {
+        #[cfg(windows)]
+        let name = "nvcuda.dll";
+        #[cfg(not(windows))]
+        let name = "libcuda.so.1";
         // SAFETY: load the vendor CUDA driver, never application-provided plugin code.
-        let library = unsafe { Library::new("libcuda.so.1") }
+        let library = unsafe { Library::new(name) }
             .map_err(|error| Error::Unsupported(error.to_string()))?;
         // SAFETY: each symbol uses the documented CUDA Driver API signature.
         let (init, get_device, device_uuid) = unsafe {
