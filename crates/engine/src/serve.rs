@@ -294,7 +294,7 @@ fn run_machine(
             "authorized_device_limit_bytes": null,
             "gpu_memory_limit": gpu_memory_limit,
             "display_pace": display_pace,
-            "environment": {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": home, "COZY_HOME": home},
+            "environment": {"PATH": crate::launch_identity::default_executor_path(), "LANG": "C.UTF-8", "HOME": home, "COZY_HOME": home},
             // `machine.mode`, else a rented pod is the machine's alone and anywhere else it is a guest.
             "host": {"mode": mode.name()},
             "gpu_samples": gpu_samples,

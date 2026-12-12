@@ -143,7 +143,7 @@ struct Cli {
     #[arg(long, default_value_t = 512)]
     n_ubatch: u32,
 
-    /// GPU layers to offload (`-1` = all layers when built with `--features cuda`, `0` = CPU).
+    /// GPU layers to offload (`-1` = all layers when built with `--features cuda` or `--features metal`, `0` = CPU).
     #[arg(long)]
     n_gpu_layers: Option<i32>,
 
@@ -255,7 +255,7 @@ pub fn run() -> ExitCode {
 }
 
 fn engine_config_from_cli(cli: &Cli) -> EngineConfig {
-    let default_gpu_layers = if cfg!(feature = "cuda") { -1 } else { 0 };
+    let default_gpu_layers = EngineConfig::default().n_gpu_layers;
     EngineConfig {
         n_ctx: cli.n_ctx,
         n_batch: cli.n_batch,

@@ -44,6 +44,16 @@ fn main() {
         if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
             println!("cargo:rustc-link-lib=dylib=ggml-cuda");
         }
+        if std::env::var_os("CARGO_FEATURE_METAL").is_some()
+            && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        {
+            println!("cargo:rustc-link-lib=dylib=ggml-metal");
+            println!("cargo:rustc-link-lib=dylib=ggml-blas");
+            println!("cargo:rustc-link-lib=framework=Metal");
+            println!("cargo:rustc-link-lib=framework=Foundation");
+            println!("cargo:rustc-link-lib=framework=Accelerate");
+            println!("cargo:rustc-link-lib=framework=MetalKit");
+        }
     }
 }
 

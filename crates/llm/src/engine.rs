@@ -56,7 +56,7 @@ impl Default for EngineConfig {
             n_ctx: 4096,
             n_batch: 512,
             n_ubatch: 512,
-            n_gpu_layers: if cfg!(feature = "cuda") { -1 } else { 0 },
+            n_gpu_layers: if cfg!(any(feature = "cuda", feature = "metal")) { -1 } else { 0 },
             main_gpu: 0,
             n_threads: 0,
             flash_attn: LlamaFlashAttnType::Auto,
@@ -5265,5 +5265,15 @@ mod tests {
             out.token_tags,
             vec![TOKEN_TAG_TEXT, TOKEN_TAG_VISION, TOKEN_TAG_TEXT]
         );
+    }
+
+    #[test]
+    fn engine_config_default_gpu_offload_matches_gpu_features() {
+        let cfg = EngineConfig::default();
+        if cfg!(any(feature = "cuda", feature = "metal")) {
+            assert_eq!(cfg.n_gpu_layers, -1);
+        } else {
+            assert_eq!(cfg.n_gpu_layers, 0);
+        }
     }
 }

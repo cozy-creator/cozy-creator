@@ -32,7 +32,7 @@ on:
         default: ''
         type: string
       build_llama:
-        description: "Linux x86_64 only: build patched llama.cpp (libllama/libmtmd/libggml-cuda) and link cozy-llama with --features cuda,llama"
+        description: "Linux x86_64 and macOS aarch64: build patched llama.cpp (libllama/libmtmd/libggml) and link cozy-llama with --features cuda,llama or metal,llama"
         required: false
         default: true
         type: boolean
@@ -759,26 +759,154 @@ jobs:
           [System.IO.File]::WriteAllText("$ZipPath.sha256", "$Hash  $ZipName`n", [System.Text.UTF8Encoding]::new($false))
           Remove-Item -Recurse -Force $StageDir
 
-      - name: Build and verify cozy-runtime (macOS aarch64 CPU/client)
+      - name: Restore/save prebuilt patched llama.cpp Metal libraries (macOS)
+        id: llama-macos-cache
+        if: ${{ runner.os == 'macOS' && (github.event_name == 'push' || inputs.build_llama) }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            build-llama-metal/lib
+            build-llama-metal/llama.cpp/include
+            build-llama-metal/llama.cpp/src
+            build-llama-metal/llama.cpp/ggml/include
+            build-llama-metal/llama.cpp/tools/mtmd
+          key: llama-b12466-macos-arm64-${{ hashFiles('crates/llm/patches/0002-llama-user-loader-optional-tensors.patch', 'crates/llm/scripts/build_llama_metal.sh') }}
+
+      - name: Build and verify cozy-runtime + cozy-llama (macOS aarch64 Metal)
         if: runner.os == 'macOS'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          BUILD_LLAMA: ${{ github.event_name == 'push' || inputs.build_llama }}
+          LLAMA_PREBUILT_HIT: ${{ steps.llama-macos-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          # macOS MPS is deferred; verify CPU/client IPC & executor protocol and ship cozy-runtime.
+          # 1. Verify CPU/client IPC & executor protocol and build cozy-runtime.
           cargo test --locked -p cozy-runtime --lib
+          cargo test --locked -p cozy-llm --lib --features metal
           cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime
 
           stage="dist/strassen-runtime-$TARGET"
+          rm -rf "$stage"
           mkdir -p "$stage"
           cp "target/$TARGET/release/cozy-runtime" "$stage/cozy-runtime"
           chmod 0755 "$stage/cozy-runtime"
 
           echo "=== otool -L cozy-runtime ==="
-          otool -L "$stage/cozy-runtime"
+          rt_otool="$(otool -L "$stage/cozy-runtime")"
+          printf '%s\n' "$rt_otool"
+          if printf '%s\n' "$rt_otool" | grep -iE 'libpython|libtorch'; then
+            echo "::error::cozy-runtime unexpectedly links Python or PyTorch"
+            exit 1
+          fi
+          DYLD_LIBRARY_PATH="" "$stage/cozy-runtime" --version
 
-          tar -C dist -czf "dist/strassen-runtime-$TARGET.tar.gz" "strassen-runtime-$TARGET"
+          if [ "$BUILD_LLAMA" = "true" ]; then
+            # 2. Build patched llama.cpp (b12466) with Metal + Accelerate/BLAS + libmtmd.
+            #    Set SOURCE_DATE_EPOCH=0 so llama.cpp defaults GGML_NATIVE=OFF (portable Apple Silicon).
+            skip_if_built="0"
+            if [ "${LLAMA_PREBUILT_HIT:-}" = "true" ]; then
+              skip_if_built="1"
+            fi
+            SOURCE_DATE_EPOCH=0 \
+            BUILD_TOOLS=0 \
+            SKIP_IF_BUILT="$skip_if_built" \
+            LLAMA_BUILD_ROOT="$PWD/build-llama-metal" \
+            JOBS=4 \
+            bash ./crates/llm/scripts/build_llama_metal.sh
+
+            # 3. Build cozy-llama against patched llama.cpp Metal dylibs with relocatable rpaths.
+            LLAMA_SRC_DIR="$PWD/build-llama-metal/llama.cpp" \
+            LLAMA_LIB_DIR="$PWD/build-llama-metal/lib" \
+            cargo rustc --release --locked --target "$TARGET" \
+              -p cozy-llm --bin cozy-llama --features metal,llama -- \
+              -C 'link-arg=-Wl,-rpath,@executable_path' \
+              -C 'link-arg=-Wl,-rpath,@executable_path/../lib' \
+              -C 'link-arg=-Wl,-rpath,@executable_path/../lib/cozy/strassen'
+
+            cp "target/$TARGET/release/cozy-llama" "$stage/cozy-llama"
+            chmod 0755 "$stage/cozy-llama"
+            ln -s cozy-llama "$stage/cozy-llm"
+
+            shopt -s nullglob
+            for lib in "$PWD/build-llama-metal/lib"/libllama*.dylib "$PWD/build-llama-metal/lib"/libmtmd*.dylib "$PWD/build-llama-metal/lib"/libggml*.dylib; do
+              cp -P "$lib" "$stage/"
+              base="$(basename "$lib")"
+              if [ ! -L "$stage/$base" ]; then
+                chmod 0755 "$stage/$base"
+              fi
+            done
+
+            # 4. Verify Mach-O linkage, @rpath resolution, and zero Python/PyTorch/build-path leaks.
+            echo "=== otool -L cozy-llama ==="
+            llama_otool="$(otool -L "$stage/cozy-llama")"
+            printf '%s\n' "$llama_otool"
+
+            required_libs=(libllama libggml libggml-metal libggml-blas Metal.framework Accelerate.framework)
+            mtmd_shared=("$stage"/libmtmd*.dylib)
+            if [ "${#mtmd_shared[@]}" -gt 0 ]; then
+              required_libs+=(libmtmd)
+            fi
+            for req in "${required_libs[@]}"; do
+              if ! printf '%s\n' "$llama_otool" | grep -F "$req" >/dev/null; then
+                echo "::error::cozy-llama is missing expected dynamic dependency '$req'"
+                exit 1
+              fi
+            done
+
+            for bin in "$stage/cozy-llama" "$stage"/libllama*.dylib "$stage"/libmtmd*.dylib "$stage"/libggml*.dylib; do
+              [ -L "$bin" ] && continue
+              bin_otool="$(otool -L "$bin")"
+              if printf '%s\n' "$bin_otool" | grep -iE 'libpython|libtorch'; then
+                echo "::error::$bin unexpectedly links Python or PyTorch"
+                exit 1
+              fi
+              if printf '%s\n' "$bin_otool" | grep -F "$PWD/build-llama-metal"; then
+                echo "::error::$bin leaked ephemeral build path in LC_LOAD_DYLIB"
+                exit 1
+              fi
+              if otool -l "$bin" | grep -A2 'cmd LC_RPATH' | grep -F "$PWD/build-llama-metal"; then
+                echo "::error::$bin leaked ephemeral build path in LC_RPATH"
+                exit 1
+              fi
+              while IFS= read -r dep; do
+                [ -z "$dep" ] && continue
+                case "$dep" in
+                  @rpath/*)
+                    dep_base="${dep#@rpath/}"
+                    if [ ! -e "$stage/$dep_base" ]; then
+                      echo "::error::$bin requires bundled library '$dep' missing from $stage"
+                      exit 1
+                    fi
+                    ;;
+                esac
+              done < <(printf '%s\n' "$bin_otool" | tail -n +2 | awk '{print $1}')
+            done
+
+            # Verify live dyld resolution across flat, bin/+lib/, and bin/+lib/cozy/strassen/
+            # layouts with empty DYLD_LIBRARY_PATH.
+            DYLD_LIBRARY_PATH="" "$stage/cozy-llama" --version
+
+            flat_lib_dir="$(mktemp -d)"
+            mkdir -p "$flat_lib_dir/bin" "$flat_lib_dir/lib"
+            cp "$stage/cozy-llama" "$flat_lib_dir/bin/cozy-llama"
+            cp -P "$stage"/lib*.dylib "$flat_lib_dir/lib/"
+            DYLD_LIBRARY_PATH="" "$flat_lib_dir/bin/cozy-llama" --version
+            rm -rf "$flat_lib_dir"
+
+            split_dir="$(mktemp -d)"
+            mkdir -p "$split_dir/bin" "$split_dir/lib/cozy/strassen"
+            cp "$stage/cozy-llama" "$split_dir/bin/cozy-llama"
+            cp -P "$stage"/lib*.dylib "$split_dir/lib/cozy/strassen/"
+            DYLD_LIBRARY_PATH="" "$split_dir/bin/cozy-llama" --version
+            rm -rf "$split_dir"
+          fi
+
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C dist -czf "dist/strassen-runtime-$TARGET.tar.gz" "strassen-runtime-$TARGET"
+          if tar -tzf "dist/strassen-runtime-$TARGET.tar.gz" | grep -E '(^|/)\._'; then
+            echo "::error::macOS tarball contains AppleDouble (._*) metadata entries"
+            exit 1
+          fi
           (cd dist && shasum -a 256 "strassen-runtime-$TARGET.tar.gz" > "strassen-runtime-$TARGET.tar.gz.sha256")
           rm -rf "$stage"
 

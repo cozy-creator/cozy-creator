@@ -77,6 +77,16 @@ pub(crate) fn credential_name(name: &str) -> bool {
     .any(|word| upper.contains(word))
 }
 
+/// Default executor `PATH`: preserves Apple Silicon Homebrew (`/opt/homebrew/bin`) on macOS so
+/// Homebrew-installed tools (e.g. `ffmpeg`) work out of the box without altering Linux behavior.
+pub(crate) fn default_executor_path() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    } else {
+        "/usr/local/bin:/usr/bin:/bin"
+    }
+}
+
 /// The process environment every machine-launched package process starts from: the
 /// machine's own environment without credentials or names the seal owns.
 pub(crate) fn inherited() -> BTreeMap<String, String> {
@@ -332,4 +342,19 @@ fn boundary_directory(path: &Path) -> io::Result<()> {
         ));
     }
     Ok(platform::durable::set_mode(path, 0o711)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_executor_path_includes_homebrew_only_on_macos() {
+        let path = default_executor_path();
+        if cfg!(target_os = "macos") {
+            assert_eq!(path, "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+        } else {
+            assert_eq!(path, "/usr/local/bin:/usr/bin:/bin");
+        }
+    }
 }

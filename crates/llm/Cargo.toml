@@ -23,7 +23,9 @@ path = "src/bin/cozy_llm.rs"
 default = []
 # Link libvarena via varena-client for live CUDA device allocations under varena's unified budget.
 cuda = ["dep:varena-client", "dep:libloading"]
-# Link patched libllama / libggml / libggml-base (and libggml-cuda when `cuda` is also enabled).
+# Link Metal + Accelerate/BLAS ggml backends and Apple frameworks on macOS alongside `llama`.
+metal = []
+# Link patched libllama / libggml / libggml-base (and libggml-cuda / libggml-metal when enabled).
 llama = []
 
 [dependencies]

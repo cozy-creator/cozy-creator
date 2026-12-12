@@ -319,10 +319,16 @@ impl Paths {
         {
             let split = bin_dir.join("../lib/cozy/strassen");
             let flat = bin_dir.join("../lib");
-            if split.is_dir() && (split.join("libvarena.so").is_file() || !flat.join("libvarena.so").is_file()) {
+            let has_strassen_lib = |dir: &Path| {
+                dir.join("libvarena.so").is_file()
+                    || dir.join("libvarena.dylib").is_file()
+                    || dir.join("libllama.so").is_file()
+                    || dir.join("libllama.dylib").is_file()
+            };
+            if split.is_dir() && (has_strassen_lib(&split) || !has_strassen_lib(&flat)) {
                 return Some(fs::canonicalize(&split).unwrap_or(split));
             }
-            if flat.join("libvarena.so").is_file() || (!split.is_dir() && flat.is_dir()) {
+            if has_strassen_lib(&flat) || (!split.is_dir() && flat.is_dir()) {
                 return Some(fs::canonicalize(&flat).unwrap_or(flat));
             }
         }
@@ -1974,10 +1980,80 @@ mod tests {
         assert_eq!(code, 409);
 
         assert!(refuse_legacy_python_stage(BINARY).is_ok());
-        for allowed in ["cozy-runtime", "cozy-llama", "cozy-llm", "libvarena.so", "strassen-bundle.tar.gz"] {
+        for allowed in [
+            "cozy-runtime",
+            "cozy-llama",
+            "cozy-llm",
+            "libvarena.so",
+            "libvarena.dylib",
+            "strassen-bundle.tar.gz",
+        ] {
             assert!(
                 refuse_legacy_python_stage(allowed).is_ok(),
                 "expected {allowed} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn strassen_dylib_staging_lib_dir_and_target_validation() {
+        assert!(is_strassen_stage_file("libvarena.dylib"));
+        for rejected in [
+            "libevil.dylib",
+            "libllama.dylib",
+            "libggml-metal.dylib",
+            "../libvarena.dylib",
+            "libstrassen_kernels_sm89.dylib",
+        ] {
+            assert!(
+                !is_strassen_stage_file(rejected),
+                "expected {rejected} to be rejected from single-file staging"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let split_dir = dir.path().join("lib/cozy/strassen");
+        let flat_dir = dir.path().join("lib");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&split_dir).unwrap();
+
+        // When flat `../lib` holds `libvarena.dylib` and split does not, `strassen_lib_dir` selects flat.
+        fs::write(flat_dir.join("libvarena.dylib"), b"dylib").unwrap();
+        let mut paths = Paths::new(&dir.path().join("engine"), dir.path());
+        paths.strassen_bin = Some(bin_dir.clone());
+        #[cfg(unix)]
+        assert_eq!(
+            paths.strassen_lib_dir().unwrap(),
+            fs::canonicalize(&flat_dir).unwrap()
+        );
+
+        // Once split holds `libllama.dylib`, `strassen_lib_dir` prefers split.
+        fs::write(split_dir.join("libllama.dylib"), b"llama-dylib").unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            paths.strassen_lib_dir().unwrap(),
+            fs::canonicalize(&split_dir).unwrap()
+        );
+
+        // `strassen_target` routes valid macOS dylibs to the library dir and refuses traversal/sidecars.
+        for lib in [
+            "libvarena.dylib",
+            "libllama.dylib",
+            "libmtmd.dylib",
+            "libggml-metal.dylib",
+        ] {
+            let target = paths
+                .strassen_target(lib, platform::release::StrassenFileKind::Library)
+                .unwrap();
+            assert_eq!(target.file_name().and_then(|n| n.to_str()), Some(lib));
+        }
+        for bad in ["../libllama.dylib", "sub/libggml.dylib", "libstrassen_kernels_sm89.dylib"] {
+            assert!(
+                paths
+                    .strassen_target(bad, platform::release::StrassenFileKind::Library)
+                    .is_err(),
+                "expected strassen_target to refuse {bad}"
             );
         }
     }
