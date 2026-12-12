@@ -10,9 +10,11 @@ import {
   close,
   details,
   dismiss,
+  expanded,
   hasMore,
   held,
   markAllViewed,
+  markViewed,
   type Note,
   notes,
   openHistory,
@@ -20,6 +22,7 @@ import {
   openNote,
   past,
   removePast,
+  runAction,
   unread,
   unviewed,
 } from "./notes"
@@ -60,6 +63,17 @@ function Line({
 }) {
   const words = useRef<HTMLSpanElement>(null)
   const [cut, setCut] = useState(false)
+  const [showDetails, setShowDetails] = useState(false)
+  const [acted, setActed] = useState(false)
+  const hasTechnical = live && Boolean(note.technical)
+  useEffect(() => {
+    if (!hasTechnical) return
+    if (showDetails) expanded.add(note.id)
+    else expanded.delete(note.id)
+    return () => {
+      expanded.delete(note.id)
+    }
+  }, [hasTechnical, showDetails, note.id])
   useLayoutEffect(() => {
     const line = words.current
     if (!line) return
@@ -68,8 +82,95 @@ function Line({
     const sized = new ResizeObserver(measure)
     sized.observe(line)
     return () => sized.disconnect()
-  }, [note.message])
+  }, [note.message, showDetails])
+  const toggleDetails = () => {
+    setShowDetails((was) => {
+      const next = !was
+      if (next) markViewed(note.id)
+      return next
+    })
+  }
   const opens = !live || cut || hasMore(note)
+
+  if (hasTechnical && note.technical) {
+    return (
+      <div
+        className={showDetails ? "note note-has-details note-expanded" : "note note-has-details"}
+        data-note={note.id}
+        data-opens=""
+        data-expanded={showDetails ? "" : undefined}
+        onPointerEnter={() => held.add(note.id)}
+        onPointerLeave={() => held.delete(note.id)}
+      >
+        <div
+          className="note-row"
+          onClick={(event) => {
+            if (event.target instanceof Element && event.target.closest("button")) return
+            const selected = window.getSelection()
+            if (selected && !selected.isCollapsed && event.currentTarget.contains(selected.anchorNode)) return
+            toggleDetails()
+          }}
+        >
+          {note.picture && <NotePicture picture={note.picture} />}
+          <span ref={words} className="line">
+            {note.message}
+          </span>
+          <button
+            type="button"
+            className="tb note-details-btn"
+            aria-expanded={showDetails}
+            aria-controls={`note-details-${note.id}`}
+            onClick={(event) => {
+              event.stopPropagation()
+              toggleDetails()
+            }}
+          >
+            Details
+          </button>
+          {note.action && (
+            <button
+              type="button"
+              className="tb note-act"
+              disabled={acted}
+              onClick={() => {
+                setActed(true)
+                runAction(note)
+              }}
+            >
+              {note.action.label}
+            </button>
+          )}
+          <button type="button" className="iconb" aria-label="Dismiss" title="Dismiss" onClick={() => dismiss(note.id, { viewed: true })}>
+            <Icon name="close" />
+          </button>
+        </div>
+        <AnimatePresence initial={false}>
+          {showDetails && (
+            <motion.div
+              id={`note-details-${note.id}`}
+              className="note-details"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={ITEM_TRANSITION}
+              style={{ overflow: "hidden" }}
+              onClick={(event) => event.stopPropagation()}
+            >
+              <div className="note-details-inner">
+                {note.remedy && <p className="note-details-remedy">{note.remedy}</p>}
+                <div className="note-details-head">
+                  <span className="note-details-label">Technical details</span>
+                  <CopyError text={note.copy ?? note.technical} title="Copy technical details" />
+                </div>
+                <pre className="note-details-pre">{note.technical}</pre>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    )
+  }
+
   return (
     <div
       className="note"
@@ -108,9 +209,10 @@ function Line({
         <button
           type="button"
           className="tb note-act"
+          disabled={acted}
           onClick={() => {
-            dismiss(note.id, { viewed: true })
-            note.action?.run()
+            setActed(true)
+            runAction(note)
           }}
         >
           {note.action.label}
@@ -141,6 +243,8 @@ function Line({
 /** A note in full: its whole message, remedy and picture, and an error's details and whole text to copy. While it's open no note goes. */
 function Opened({ note, live, back }: { note: Note; live: boolean; back: () => void }) {
   const shell = useRef<HTMLDivElement>(null)
+  const [showTechnical, setShowTechnical] = useState(false)
+  const [acted, setActed] = useState(false)
   useLayoutEffect(() => shell.current?.focus({ preventScroll: true }), [])
   const more = details(note)
   return (
@@ -165,16 +269,30 @@ function Opened({ note, live, back }: { note: Note; live: boolean; back: () => v
         </div>
       )}
       {note.remedy && <p className="note-open-remedy">{note.remedy}</p>}
-      {more && <pre className="note-open-details">{more}</pre>}
+      {note.technical ? (
+        <div className="note-open-tech">
+          <button
+            type="button"
+            className="tb note-details-btn"
+            aria-expanded={showTechnical}
+            onClick={() => setShowTechnical((was) => !was)}
+          >
+            Details
+          </button>
+          {showTechnical && <pre className="note-open-details">{note.technical}</pre>}
+        </div>
+      ) : (
+        more && <pre className="note-open-details">{more}</pre>
+      )}
       {live && note.action && (
         <div className="note-open-acts">
           <button
             type="button"
             className="tb"
+            disabled={acted}
             onClick={() => {
-              close()
-              dismiss(note.id, { viewed: true })
-              note.action?.run()
+              setActed(true)
+              runAction(note, { closeOpened: true })
             }}
           >
             {note.action.label}

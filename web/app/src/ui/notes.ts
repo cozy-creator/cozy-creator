@@ -1,12 +1,13 @@
-import { ApiError } from "../api/client"
 import { signal } from "./signal"
-import { bodyText, errorText } from "./CopyError"
+import { formatErrorNotice } from "./errorCopy"
 
 /** A line the page says: a file it couldn't take, a move that didn't land. What it offers is a button, never a command to run. */
 export interface Note {
   id: number
   message: string
   remedy?: string
+  /** Raw technical diagnostic text hidden behind a collapsible "Details" toggle on translated/technical errors. */
+  technical?: string
   /** What it offers, for as long as it's up. */
   action?: { label: string; run: () => void }
   /** An error's whole text, to copy and paste: every error the page says has it. */
@@ -17,6 +18,10 @@ export interface Note {
 
 /** Notes the pointer is on. While it's on any, none goes: one gone from under it moves the rest, and the one reached for stays put. */
 export const held = new Set<number>()
+/** Live toasts whose inline Details section is expanded: held open until collapsed or dismissed. */
+export const expanded = new Set<number>()
+/** Note IDs whose action button has already been triggered: prevents duplicate execution during exit transitions. */
+const acted = new Set<number>()
 
 export const notes = signal<Note[]>([])
 /** Every note this page has said, newest last (Paul, 11-16: "go back and read ones you missed"). Kept for the page's life, nowhere else. */
@@ -50,19 +55,29 @@ function clearTimer(id: number) {
 
 export const isUnviewed = (id: number) => unviewed.get().has(id)
 
-export function say(message: string, error?: unknown, offer?: { action?: NonNullable<Note["action"]>; picture?: Note["picture"] }): number {
-  const body = error instanceof ApiError ? error.body : undefined
-  const reason = error instanceof Error ? error.message : undefined
-  const text = reason && reason !== message ? `${message}: ${reason}` : message
+export interface SayOffer {
+  action?: NonNullable<Note["action"]>
+  picture?: Note["picture"]
+  remedy?: string
+  technical?: string
+  copy?: string
+}
+
+export function say(message: string, error?: unknown, offer?: SayOffer): number {
+  const formatted = error !== undefined && offer?.technical === undefined ? formatErrorNotice(message, error) : undefined
+  const text = formatted ? formatted.headline : message
+  const technical = offer?.technical ?? formatted?.technical
+  const remedy = offer?.remedy ?? formatted?.remedy
+  const copy = offer?.copy ?? formatted?.copy ?? technical
   const id = ++last
-  const copy = error === undefined ? undefined : body ? bodyText({ ...body, message: text }) : errorText({ message: text })
-  const note = { id, message: text, remedy: body?.remedy ?? undefined, action: offer?.action, copy, picture: offer?.picture }
+  const note: Note = { id, message: text, remedy, technical, action: offer?.action, copy, picture: offer?.picture }
   const live = notes.get()
   const overflow = live.length - 7
   if (overflow > 0) {
     for (const evicted of live.slice(0, overflow)) {
       clearTimer(evicted.id)
       held.delete(evicted.id)
+      expanded.delete(evicted.id)
     }
   }
   notes.set([...live.slice(-7), note])
@@ -75,12 +90,12 @@ export function say(message: string, error?: unknown, offer?: { action?: NonNull
   }
   nextUnviewed.add(id)
   setUnviewed(nextUnviewed)
-  expire(id, offer?.action ? OFFERED_MS : SAID_MS)
+  expire(id, offer?.action || technical ? OFFERED_MS : SAID_MS)
   return id
 }
 
-/** Its time runs out after `ms`, unless the notes are held then: the pointer or the keys on one, its text selected, or a note or the history
- *  open over them. Then it waits until they're let go. Auto-expiring hides the live toast without marking the notification viewed. */
+/** Its time runs out after `ms`, unless the notes are held then: the pointer or the keys on one, its text selected, its Details expanded,
+ *  or a note or the history open over them. Then it waits until they're let go. Auto-expiring hides the live toast without marking the notification viewed. */
 function expire(id: number, ms: number) {
   clearTimer(id)
   const timer = setTimeout(() => {
@@ -89,7 +104,7 @@ function expire(id: number, ms: number) {
     const selected = typeof window !== "undefined" ? window.getSelection?.() : null
     const inIt = Boolean(selected && !selected.isCollapsed && selected.anchorNode?.parentElement?.closest(`[data-note="${id}"]`))
     const keys = Boolean(typeof document !== "undefined" && document.activeElement?.closest?.(".note-stack"))
-    if (opened.get() || notes.get().some((note) => held.has(note.id)) || inIt || keys) expire(id, 1_000)
+    if (opened.get() || notes.get().some((note) => held.has(note.id) || expanded.has(note.id)) || inIt || keys) expire(id, 1_000)
     else dismiss(id)
   }, ms)
   timers.set(id, timer)
@@ -108,16 +123,33 @@ export function markAllViewed() {
   setUnviewed(new Set())
 }
 
-export function dismiss(id: number, options?: { viewed?: boolean }) {
+export function dismiss(id: number, options?: { viewed?: boolean }): boolean {
   clearTimer(id)
   held.delete(id)
-  notes.set(notes.get().filter((note) => note.id !== id))
+  expanded.delete(id)
+  const current = notes.get()
+  const next = current.filter((note) => note.id !== id)
+  const existed = next.length !== current.length
+  if (existed) notes.set(next)
   if (options?.viewed) markViewed(id)
+  return existed
+}
+
+/** Triggers a live toast's action at most once, guarding against rapid double-clicks during the exit animation. */
+export function runAction(note: Note, options?: { closeOpened?: boolean }): boolean {
+  if (!note.action || acted.has(note.id)) return false
+  if (!dismiss(note.id, { viewed: true })) return false
+  acted.add(note.id)
+  if (options?.closeOpened) close()
+  note.action.run()
+  return true
 }
 
 export function removePast(id: number) {
   clearTimer(id)
   held.delete(id)
+  expanded.delete(id)
+  acted.delete(id)
   notes.set(notes.get().filter((note) => note.id !== id))
   past.set(past.get().filter((note) => note.id !== id))
   markViewed(id)
@@ -128,6 +160,8 @@ export function removePast(id: number) {
 export function clearHistory() {
   for (const id of [...timers.keys()]) clearTimer(id)
   held.clear()
+  expanded.clear()
+  acted.clear()
   notes.set([])
   past.set([])
   markAllViewed()
@@ -135,16 +169,17 @@ export function clearHistory() {
   if (open && "note" in open) close()
 }
 
-/** What its one line leaves out, beyond words cut short: the error's text past its message and remedy (its code, run, what it said in full). */
+/** What its one line leaves out, beyond words cut short: technical diagnostics when separated, else the error's text past its message and remedy. */
 export const details = (note: Note) =>
-  note.copy
+  note.technical ??
+  (note.copy
     ?.split("\n")
     .filter((line) => line !== note.message && line !== note.remedy)
-    .join("\n") ?? ""
+    .join("\n") ?? "")
 
-/** A note opens in full when its line can't show all of it: copyable error text, a remedy, an error's details or a picture (or its words
+/** A note opens in full when its line can't show all of it: copyable error text, a remedy, technical details or a picture (or its words
  *  cut short, which the line measures). */
-export const hasMore = (note: Note) => Boolean(note.copy || note.remedy || note.picture || details(note))
+export const hasMore = (note: Note) => Boolean(note.copy || note.remedy || note.technical || note.picture || details(note))
 
 export function openNote(id: number, back: boolean) {
   held.clear()
