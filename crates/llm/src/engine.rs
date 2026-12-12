@@ -67,6 +67,224 @@ impl Default for EngineConfig {
     }
 }
 
+/// Default compute scratch + cuBLAS + CUDA graph reserve subtracted from available GPU VRAM
+/// when budgeting transformer layer offload (`1.5 GiB`).
+pub const DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES: u64 = 1536 * 1024 * 1024;
+
+/// Upper bound on automatic on-demand `n_ctx` growth when a request's prompt + `max_tokens`
+/// exceeds the default `4096` context window (e.g. `MiniMax-H3-Image-PE` 2+ reference-image
+/// expansion: ~1,000 system tokens + 2× 1 MP images + up to 4,096 generated tokens).
+pub const AUTO_MAX_N_CTX: u32 = 16384;
+
+/// Maximum explicit per-request `n_ctx` allowed via IPC payload.
+pub const MAX_EXPLICIT_N_CTX: u32 = 32768;
+
+/// Estimate F16 KV-cache VRAM bytes for `plan` at context length `n_ctx`.
+pub fn estimate_kv_cache_bytes(plan: &crate::loader::GgufMetadataPlan, n_ctx: u32) -> u64 {
+    let ctx = u64::from(n_ctx.max(512));
+    let fallback = (ctx.div_ceil(4096)).saturating_mul(512 * 1024 * 1024);
+    let Some(arch) = plan.architecture() else {
+        return fallback;
+    };
+    let kv_u64 = |suffix: &str| -> Option<u64> {
+        let key = format!("{arch}.{suffix}");
+        plan.kv.iter().find(|(k, _)| k == &key).and_then(|(_, v)| match v {
+            crate::loader::GgufValue::Uint8(n) => Some(u64::from(*n)),
+            crate::loader::GgufValue::Uint16(n) => Some(u64::from(*n)),
+            crate::loader::GgufValue::Uint32(n) => Some(u64::from(*n)),
+            crate::loader::GgufValue::Uint64(n) => Some(*n),
+            crate::loader::GgufValue::Int32(n) if *n > 0 => Some(*n as u64),
+            crate::loader::GgufValue::Int64(n) if *n > 0 => Some(*n as u64),
+            _ => None,
+        })
+    };
+    let n_layers = plan.block_count().unwrap_or(0) as u64;
+    if n_layers == 0 {
+        return fallback;
+    }
+    let head_count = kv_u64("attention.head_count");
+    let embd = kv_u64("embedding_length");
+    let default_head_dim = match (embd, head_count) {
+        (Some(e), Some(h)) if h > 0 => Some(e / h),
+        _ => None,
+    };
+    let k_dim = kv_u64("attention.key_length").or(default_head_dim);
+    let v_dim = kv_u64("attention.value_length").or(k_dim);
+    let (Some(k_dim), Some(v_dim)) = (k_dim, v_dim) else {
+        return fallback;
+    };
+
+    let kv_heads_key = format!("{arch}.attention.head_count_kv");
+    let total_kv_heads_across_layers: Option<u64> = plan
+        .kv
+        .iter()
+        .find(|(k, _)| k == &kv_heads_key)
+        .and_then(|(_, v)| match v {
+            crate::loader::GgufValue::Uint8(n) => Some(u64::from(*n).saturating_mul(n_layers)),
+            crate::loader::GgufValue::Uint16(n) => Some(u64::from(*n).saturating_mul(n_layers)),
+            crate::loader::GgufValue::Uint32(n) => Some(u64::from(*n).saturating_mul(n_layers)),
+            crate::loader::GgufValue::Uint64(n) => Some(n.saturating_mul(n_layers)),
+            crate::loader::GgufValue::Int32(n) if *n > 0 => Some((*n as u64).saturating_mul(n_layers)),
+            crate::loader::GgufValue::Int64(n) if *n > 0 => Some((*n as u64).saturating_mul(n_layers)),
+            crate::loader::GgufValue::Array { values, .. } => {
+                let mut sum = 0u64;
+                for item in values.iter().take(n_layers as usize) {
+                    let h = match item {
+                        crate::loader::GgufValue::Uint8(n) => u64::from(*n),
+                        crate::loader::GgufValue::Uint16(n) => u64::from(*n),
+                        crate::loader::GgufValue::Uint32(n) => u64::from(*n),
+                        crate::loader::GgufValue::Uint64(n) => *n,
+                        crate::loader::GgufValue::Int32(n) if *n > 0 => *n as u64,
+                        crate::loader::GgufValue::Int64(n) if *n > 0 => *n as u64,
+                        _ => 0,
+                    };
+                    sum = sum.saturating_add(h);
+                }
+                (sum > 0).then_some(sum)
+            }
+            _ => None,
+        })
+        .or_else(|| head_count.map(|h| h.saturating_mul(n_layers)));
+
+    let Some(total_kv_heads) = total_kv_heads_across_layers else {
+        return fallback;
+    };
+    // F16 K + V cache = 2 bytes per element.
+    let raw = total_kv_heads
+        .saturating_mul(k_dim.saturating_add(v_dim))
+        .saturating_mul(ctx)
+        .saturating_mul(2);
+    // Add 128 MiB minimum floor for recurrent/state/attention metadata buffers.
+    raw.max(128 * 1024 * 1024)
+}
+
+/// Estimate VRAM footprint reserved for an optional `libmtmd` vision projector (`mmproj` GGUF).
+pub fn estimate_mmproj_vram_bytes(mmproj_path: Option<&Path>) -> u64 {
+    let Some(path) = mmproj_path else {
+        return 0;
+    };
+    let file_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if file_bytes == 0 {
+        return 0;
+    }
+    // 1.25× weights + 128 MiB for ViT activation scratch.
+    file_bytes
+        .saturating_add(file_bytes / 4)
+        .saturating_add(128 * 1024 * 1024)
+}
+
+/// Compute the VRAM-aware `n_gpu_layers` setting for loading `plan` under `config`.
+///
+/// - Explicit non-negative `config.n_gpu_layers` is always honored verbatim.
+/// - When `config.n_gpu_layers < 0` (auto-offload) and the full model + KV cache + compute
+///   scratch + optional `mmproj` fit inside `available_vram_bytes`, returns `-1` (all layers on
+///   GPU, zero performance regression on 32 GB / 80 GB GPUs or compact models on 24 GB GPUs).
+/// - When the full model exceeds `available_vram_bytes` (e.g. 27 GB `qwen3-vl-32b` on a 24 GB
+///   RTX 4090), computes the maximum number of transformer layers whose weights + per-layer KV
+///   cache fit safely on GPU while overflowing the remaining layers to CPU.
+pub fn plan_n_gpu_layers(
+    plan: &crate::loader::GgufMetadataPlan,
+    config: &EngineConfig,
+    available_vram_bytes: Option<u64>,
+    mmproj_vram_bytes: u64,
+) -> i32 {
+    if config.n_gpu_layers >= 0 {
+        return config.n_gpu_layers;
+    }
+    let Some(avail) = available_vram_bytes else {
+        return -1;
+    };
+
+    let total_weight_bytes = plan.total_weight_bytes();
+    let kv_bytes = estimate_kv_cache_bytes(plan, config.n_ctx);
+    let fixed_reserve = DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES.saturating_add(mmproj_vram_bytes);
+    if total_weight_bytes
+        .saturating_add(kv_bytes)
+        .saturating_add(fixed_reserve)
+        <= avail
+    {
+        return -1;
+    }
+
+    let max_idx_plus_one = plan
+        .tensors
+        .iter()
+        .filter_map(|t| crate::loader::parse_gguf_block_index(&t.llama_name))
+        .max()
+        .map(|m| m.saturating_add(1))
+        .unwrap_or(0);
+    let n_layers = plan.block_count().unwrap_or(0).max(max_idx_plus_one);
+    if n_layers == 0 {
+        return 0;
+    }
+
+    let mut per_layer_bytes = vec![0u64; n_layers];
+    for t in &plan.tensors {
+        if let Some(idx) = crate::loader::parse_gguf_block_index(&t.llama_name)
+            && idx < n_layers
+        {
+            per_layer_bytes[idx] = per_layer_bytes[idx].saturating_add(t.nbytes);
+        }
+    }
+
+    let kv_per_layer = kv_bytes / (n_layers as u64).max(1);
+    let budget_for_layers = avail.saturating_sub(fixed_reserve);
+    // `llama.cpp` offloads trailing layers `[n_layers - n_gpu_layers .. n_layers)` first.
+    let mut used = 0u64;
+    let mut fit_layers = 0usize;
+    for &layer_bytes in per_layer_bytes.iter().rev() {
+        let layer_cost = layer_bytes.saturating_add(kv_per_layer);
+        if used.saturating_add(layer_cost) > budget_for_layers {
+            break;
+        }
+        used = used.saturating_add(layer_cost);
+        fit_layers += 1;
+    }
+    i32::try_from(fit_layers).unwrap_or(i32::MAX)
+}
+
+/// Next conservative `n_gpu_layers` retry step when `llama_model_init_from_user` or
+/// `llama_init_from_model` fails to allocate on a tight GPU.
+pub fn next_fallback_n_gpu_layers(attempted: i32, n_layers: usize) -> Option<i32> {
+    if attempted == 0 {
+        return None;
+    }
+    if attempted < 0 {
+        if n_layers >= 4 {
+            return Some((n_layers.saturating_mul(3) / 4) as i32);
+        }
+        return Some(0);
+    }
+    if attempted > 4 {
+        Some(attempted / 2)
+    } else {
+        Some(0)
+    }
+}
+
+/// Compute a grown `n_ctx` when a request's required token count (`prompt + max_tokens`, or
+/// explicit `n_ctx`) exceeds `current_n_ctx`, rounded to a clean 2048-token bucket and clamped
+/// to `min(model_train_n_ctx, hard_cap)`.
+///
+/// Returns `None` when `current_n_ctx` already satisfies `needed_tokens` or is already at cap.
+pub fn compute_grown_n_ctx(
+    current_n_ctx: u32,
+    needed_tokens: usize,
+    model_train_n_ctx: Option<u32>,
+    hard_cap: u32,
+) -> Option<u32> {
+    let cap = model_train_n_ctx
+        .filter(|&n| n > 0)
+        .map_or(hard_cap, |t| t.min(hard_cap))
+        .max(current_n_ctx);
+    if needed_tokens <= current_n_ctx as usize || current_n_ctx >= cap {
+        return None;
+    }
+    let desired = u32::try_from(needed_tokens).unwrap_or(cap).min(cap);
+    let bucket = desired.next_multiple_of(2048).min(cap);
+    (bucket > current_n_ctx).then_some(bucket)
+}
+
 /// Errors returned by the `libllama` inference engine.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -1129,6 +1347,11 @@ pub struct HiddenStateSpec {
     /// Packing / normalization mode for multi-layer outputs (defaults to `Default`).
     #[serde(default)]
     pub packing: HiddenStatePacking,
+    /// Optional per-request minimum context window length (`n_ctx`). When unset, `cozy-llama`
+    /// keeps its default `4096` context and auto-grows on demand up to `AUTO_MAX_N_CTX` if a
+    /// long prompt exceeds the active context window.
+    #[serde(default)]
+    pub n_ctx: Option<u32>,
 }
 
 impl Default for HiddenStateSpec {
@@ -1147,6 +1370,7 @@ impl Default for HiddenStateSpec {
             drop_idx: 0,
             return_image_pad_mask: false,
             packing: HiddenStatePacking::Default,
+            n_ctx: None,
         }
     }
 }
@@ -2445,11 +2669,12 @@ pub mod live {
     use tensorfs::store::Checkpoint;
 
     use super::{
-        build_sampler_plan, check_final_norm_ith_fallback, plan_text_hidden_state_batch,
-        resolve_effective_drop_idx, validate_ggml_2d_tensor_layout, EngineConfig, EngineError,
-        GenerationOutput, GenerationStats, HiddenStateCaptureState, HiddenStateOutput,
-        HiddenStateSpec, HiddenStateStats, HiddenStateTarget, LoadTimings, SamplerStep,
-        StopStreamBuffer, TextHiddenStateBatchPlan,
+        build_sampler_plan, check_final_norm_ith_fallback, compute_grown_n_ctx,
+        estimate_mmproj_vram_bytes, next_fallback_n_gpu_layers, plan_n_gpu_layers,
+        plan_text_hidden_state_batch, resolve_effective_drop_idx, validate_ggml_2d_tensor_layout,
+        EngineConfig, EngineError, GenerationOutput, GenerationStats, HiddenStateCaptureState,
+        HiddenStateOutput, HiddenStateSpec, HiddenStateStats, HiddenStateTarget, LoadTimings,
+        SamplerStep, StopStreamBuffer, TextHiddenStateBatchPlan, AUTO_MAX_N_CTX, MAX_EXPLICIT_N_CTX,
     };
     use crate::allocator::AllocatorBridge;
     use crate::ffi;
@@ -2703,6 +2928,7 @@ pub mod live {
         capture_slot: Option<Arc<CaptureSlot>>,
         n_ctx: u32,
         n_batch: u32,
+        n_ubatch: u32,
         n_embd: usize,
         n_layer: usize,
         filled_bytes: u64,
@@ -2711,6 +2937,7 @@ pub mod live {
         device: i32,
         n_threads: i32,
         use_gpu: bool,
+        offload_kqv: bool,
         flash_attn: ffi::LlamaFlashAttnType,
         load_timings: LoadTimings,
         // Keep the bridge alive at least as long as `ctx` and `model` so `ggml-cuda` free
@@ -2745,6 +2972,11 @@ pub mod live {
     impl LlamaEngine {
         /// Load a model directly from a TensorFS `cozytensors` checkpoint in memory (zero `.gguf`
         /// files written to disk) via `llama_model_init_from_user`.
+        ///
+        /// Automatically budgets `n_gpu_layers` against available GPU VRAM when
+        /// `config.n_gpu_layers < 0` (keeping `-1` / full offload whenever weights + KV + scratch
+        /// fit, and overflowing excess transformer layers to CPU when loading e.g. a 27 GB model
+        /// on a 24 GB GPU), retrying with progressively fewer GPU layers if allocation still fails.
         pub fn load_from_checkpoint(
             checkpoint: &Checkpoint,
             plan: &GgufMetadataPlan,
@@ -2753,59 +2985,171 @@ pub mod live {
         ) -> Result<Self, EngineError> {
             init_backend();
 
-            let t_model = Instant::now();
-            let gguf = loader::live::build_gguf_context(plan)?;
-            let mut fill_ctx = loader::live::FillContext::new(checkpoint, plan);
-            let mparams = build_model_params(config);
+            let mmproj_vram_bytes = estimate_mmproj_vram_bytes(config.mmproj_path.as_deref());
+            let initial_avail_vram = allocator
+                .as_ref()
+                .and_then(|a| a.device_vram_room(config.main_gpu))
+                .map(|(_, cap)| cap);
+            let planned_ngl =
+                plan_n_gpu_layers(plan, config, initial_avail_vram, mmproj_vram_bytes);
 
-            // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`, `fill_tensor_data` is an
-            // unwind-safe C-ABI callback, and `fill_ctx` outlives `llama_model_init_from_user`.
-            let model = unsafe {
-                ffi::llama_model_init_from_user(
-                    gguf.gguf,
-                    Some(loader::live::fill_tensor_data),
-                    (&mut fill_ctx as *mut loader::live::FillContext<'_>).cast::<c_void>(),
-                    mparams,
-                )
-            };
+            let max_idx_plus_one = plan
+                .tensors
+                .iter()
+                .filter_map(|t| crate::loader::parse_gguf_block_index(&t.llama_name))
+                .max()
+                .map(|m| m.saturating_add(1))
+                .unwrap_or(0);
+            let n_layers = plan.block_count().unwrap_or(0).max(max_idx_plus_one);
 
-            // Release temporary GGUF/ggml descriptor metadata immediately after model load.
-            drop(gguf);
-            let model_load_ms = t_model.elapsed().as_secs_f64() * 1000.0;
+            if config.n_gpu_layers < 0 && planned_ngl >= 0 {
+                tracing::info!(
+                    device = config.main_gpu,
+                    total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
+                    avail_vram_mib = initial_avail_vram.unwrap_or(0) / (1024 * 1024),
+                    mmproj_mib = mmproj_vram_bytes / (1024 * 1024),
+                    n_layers,
+                    planned_n_gpu_layers = planned_ngl,
+                    "budgeted partial GPU layer offload for model exceeding GPU VRAM"
+                );
+            }
 
-            if let Some(fill_err) = fill_ctx.error() {
-                if !model.is_null() {
-                    // SAFETY: Free partially initialized model before surfacing tensor fill error.
-                    unsafe {
-                        ffi::llama_model_free(model);
+            const MAX_LOAD_ATTEMPTS: usize = 5;
+            let allow_retry = config.n_gpu_layers < 0;
+            let mut attempt_ngl = planned_ngl;
+            let mut last_err: Option<EngineError> = None;
+
+            let resolve_retry_ngl = |attempt: usize, attempted_ngl: i32| -> Option<i32> {
+                if attempt + 1 >= MAX_LOAD_ATTEMPTS {
+                    return None;
+                }
+                let mut next_ngl = next_fallback_n_gpu_layers(attempted_ngl, n_layers)?;
+                if let Some((free_vram, _)) = allocator
+                    .as_ref()
+                    .and_then(|a| a.device_vram_room(config.main_gpu))
+                {
+                    let free_fit =
+                        plan_n_gpu_layers(plan, config, Some(free_vram), mmproj_vram_bytes);
+                    if free_fit >= 0 && free_fit < next_ngl {
+                        next_ngl = free_fit;
                     }
                 }
-                return Err(EngineError::ModelLoad(format!(
-                    "tensor fill failed: {fill_err}"
-                )));
-            }
-            if model.is_null() {
-                return Err(EngineError::ModelLoad(
-                    "llama_model_init_from_user returned null".into(),
-                ));
+                // Guarantee the final retry always gets a clean CPU fallback (`0`) even on deep
+                // 64+ layer models.
+                if attempt + 2 == MAX_LOAD_ATTEMPTS && next_ngl > 0 {
+                    next_ngl = 0;
+                }
+                Some(next_ngl)
+            };
+
+            for attempt in 0..MAX_LOAD_ATTEMPTS {
+                let mut attempt_cfg = config.clone();
+                attempt_cfg.n_gpu_layers = attempt_ngl;
+
+                let t_model = Instant::now();
+                let gguf = loader::live::build_gguf_context(plan)?;
+                let mut fill_ctx = loader::live::FillContext::new(checkpoint, plan);
+                let mparams = build_model_params(&attempt_cfg);
+
+                // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`, `fill_tensor_data` is an
+                // unwind-safe C-ABI callback, and `fill_ctx` outlives `llama_model_init_from_user`.
+                let model = unsafe {
+                    ffi::llama_model_init_from_user(
+                        gguf.gguf,
+                        Some(loader::live::fill_tensor_data),
+                        (&mut fill_ctx as *mut loader::live::FillContext<'_>).cast::<c_void>(),
+                        mparams,
+                    )
+                };
+
+                // Release temporary GGUF/ggml descriptor metadata immediately after model load.
+                drop(gguf);
+                let model_load_ms = t_model.elapsed().as_secs_f64() * 1000.0;
+
+                if let Some(fill_err) = fill_ctx.error() {
+                    if !model.is_null() {
+                        // SAFETY: Free partially initialized model before surfacing tensor fill error.
+                        unsafe {
+                            ffi::llama_model_free(model);
+                        }
+                    }
+                    return Err(EngineError::ModelLoad(format!(
+                        "tensor fill failed: {fill_err}"
+                    )));
+                }
+
+                if model.is_null() {
+                    let err = EngineError::ModelLoad(
+                        "llama_model_init_from_user returned null".into(),
+                    );
+                    if !allow_retry {
+                        return Err(err);
+                    }
+                    if let Some(ref alloc) = allocator {
+                        let _ = alloc.reclaim_idle(config.main_gpu);
+                    }
+                    let Some(next_ngl) = resolve_retry_ngl(attempt, attempt_ngl) else {
+                        return Err(err);
+                    };
+                    tracing::warn!(
+                        attempt,
+                        attempted_n_gpu_layers = attempt_ngl,
+                        retry_n_gpu_layers = next_ngl,
+                        total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
+                        "llama_model_init_from_user returned null; retrying with lower n_gpu_layers"
+                    );
+                    attempt_ngl = next_ngl;
+                    last_err = Some(err);
+                    continue;
+                }
+
+                let filled_bytes = fill_ctx.filled_bytes();
+                let load_gbps = if model_load_ms > 0.0 {
+                    (filled_bytes as f64) / (model_load_ms / 1000.0) / 1e9
+                } else {
+                    0.0
+                };
+                let timings = LoadTimings {
+                    metadata_plan_ms: 0.0,
+                    disk_to_host_ms: Some(fill_ctx.disk_to_host_ms()),
+                    host_to_device_ms: Some(fill_ctx.host_to_device_ms()),
+                    model_load_ms,
+                    context_init_ms: 0.0,
+                    weight_bytes_loaded: filled_bytes,
+                    load_gbps,
+                };
+                match Self::finish_init(
+                    model,
+                    filled_bytes,
+                    timings,
+                    &attempt_cfg,
+                    allocator.clone(),
+                ) {
+                    Ok(engine) => return Ok(engine),
+                    Err(err @ EngineError::ContextInit(_)) if allow_retry => {
+                        if let Some(ref alloc) = allocator {
+                            let _ = alloc.reclaim_idle(config.main_gpu);
+                        }
+                        let Some(next_ngl) = resolve_retry_ngl(attempt, attempt_ngl) else {
+                            return Err(err);
+                        };
+                        tracing::warn!(
+                            attempt,
+                            attempted_n_gpu_layers = attempt_ngl,
+                            retry_n_gpu_layers = next_ngl,
+                            error = %err,
+                            "llama_init_from_model failed on tight GPU; retrying with lower n_gpu_layers"
+                        );
+                        attempt_ngl = next_ngl;
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
 
-            let filled_bytes = fill_ctx.filled_bytes();
-            let load_gbps = if model_load_ms > 0.0 {
-                (filled_bytes as f64) / (model_load_ms / 1000.0) / 1e9
-            } else {
-                0.0
-            };
-            let timings = LoadTimings {
-                metadata_plan_ms: 0.0,
-                disk_to_host_ms: Some(fill_ctx.disk_to_host_ms()),
-                host_to_device_ms: Some(fill_ctx.host_to_device_ms()),
-                model_load_ms,
-                context_init_ms: 0.0,
-                weight_bytes_loaded: filled_bytes,
-                load_gbps,
-            };
-            Self::finish_init(model, filled_bytes, timings, config, allocator)
+            Err(last_err.unwrap_or_else(|| {
+                EngineError::ModelLoad("llama_model_init_from_user returned null".into())
+            }))
         }
 
         /// Load a model from a raw `.gguf` file on disk via `llama_model_load_from_file`
@@ -2883,7 +3227,17 @@ pub mod live {
             // SAFETY: `model` is valid, `cparams` came from `llama_context_default_params()`, and
             // `capture_slot` (`Arc`) keeps its allocation address valid across moves of `Self`
             // until after `llama_free(ctx)` in `Drop`.
-            let ctx = unsafe { ffi::llama_init_from_model(model, cparams) };
+            let mut ctx = unsafe { ffi::llama_init_from_model(model, cparams) };
+            if ctx.is_null() && cparams.offload_kqv {
+                tracing::warn!(
+                    n_ctx = cparams.n_ctx,
+                    n_gpu_layers = config.n_gpu_layers,
+                    "llama_init_from_model failed with offload_kqv=true; retrying with KV cache on host RAM"
+                );
+                cparams.offload_kqv = false;
+                // SAFETY: Same invariants as above with `offload_kqv = false`.
+                ctx = unsafe { ffi::llama_init_from_model(model, cparams) };
+            }
             load_timings.context_init_ms = t_ctx.elapsed().as_secs_f64() * 1000.0;
             if ctx.is_null() {
                 // SAFETY: Free `model` before returning context initialization error.
@@ -2897,6 +3251,7 @@ pub mod live {
             let n_ctx = unsafe { ffi::llama_n_ctx(ctx) };
             // SAFETY: `ctx` is non-null and valid.
             let n_batch = unsafe { ffi::llama_n_batch(ctx) };
+            let n_ubatch = config.n_ubatch.min(n_batch.max(1)).max(1);
             // SAFETY: `model` is non-null and valid.
             let n_embd = unsafe { ffi::llama_model_n_embd(model) }.max(0) as usize;
             // SAFETY: `model` is non-null and valid.
@@ -2914,6 +3269,7 @@ pub mod live {
                 capture_slot: Some(capture_slot),
                 n_ctx,
                 n_batch,
+                n_ubatch,
                 n_embd,
                 n_layer,
                 filled_bytes,
@@ -2922,6 +3278,7 @@ pub mod live {
                 device: config.main_gpu,
                 n_threads: config.n_threads,
                 use_gpu: config.n_gpu_layers != 0,
+                offload_kqv: cparams.offload_kqv,
                 flash_attn: config.flash_attn,
                 load_timings,
                 _allocator: allocator,
@@ -2932,6 +3289,167 @@ pub mod live {
             }
 
             Ok(engine)
+        }
+
+        /// Ensure the active `llama_context` has at least enough capacity for `needed_tokens`
+        /// (or an explicit per-request `explicit_n_ctx`), recreating ONLY the `llama_context`
+        /// on the resident `llama_model` (zero weight reload!) when growth is required.
+        ///
+        /// Keeps the default `4096` context untouched for ordinary runs so KV cache VRAM never
+        /// bloats on 24 GB GPUs. If GPU KV allocation fails during growth, falls back cleanly to
+        /// host-RAM KV cache (`offload_kqv = false`) before preserving the previous context.
+        fn ensure_n_ctx(
+            &mut self,
+            needed_tokens: usize,
+            explicit_n_ctx: Option<u32>,
+        ) -> Result<(), EngineError> {
+            let desired = needed_tokens.max(explicit_n_ctx.unwrap_or(0) as usize);
+            // SAFETY: `self.model` is valid for the lifetime of `self`.
+            let train_raw = unsafe { ffi::llama_model_n_ctx_train(self.model) };
+            let train_n_ctx = (train_raw > 0).then_some(train_raw as u32);
+            let hard_cap = AUTO_MAX_N_CTX.max(
+                explicit_n_ctx
+                    .unwrap_or(0)
+                    .min(MAX_EXPLICIT_N_CTX),
+            );
+            if self.ctx.is_null() {
+                let cap = train_n_ctx
+                    .filter(|&n| n > 0)
+                    .map_or(hard_cap, |t| t.min(hard_cap))
+                    .max(2048);
+                let target_n_ctx = u32::try_from(desired.max(1))
+                    .unwrap_or(cap)
+                    .min(cap)
+                    .next_multiple_of(2048)
+                    .min(cap)
+                    .max(1);
+                self.resize_context(target_n_ctx)?;
+                if self.ctx.is_null() {
+                    return Err(EngineError::ContextInit(format!(
+                        "llama_context remained null after recreating n_ctx={target_n_ctx}"
+                    )));
+                }
+                return Ok(());
+            }
+            let Some(target_n_ctx) =
+                compute_grown_n_ctx(self.n_ctx, desired, train_n_ctx, hard_cap)
+            else {
+                return Ok(());
+            };
+            self.resize_context(target_n_ctx)?;
+            if self.ctx.is_null() {
+                return Err(EngineError::ContextInit(format!(
+                    "llama_context is null after resizing to n_ctx={target_n_ctx}"
+                )));
+            }
+            Ok(())
+        }
+
+        fn resize_context(&mut self, new_n_ctx: u32) -> Result<(), EngineError> {
+            let old_n_ctx = if self.ctx.is_null() { 0 } else { self.n_ctx };
+            let old_offload_kqv = self.offload_kqv;
+            let capture_ptr = self
+                .capture_slot
+                .as_ref()
+                .map(|slot| Arc::as_ptr(slot) as *mut c_void)
+                .unwrap_or(std::ptr::null_mut());
+
+            // Free old context BEFORE allocating the grown context so old KV cache VRAM is
+            // returned first (preventing a 2× KV allocation spike on tight 24 GB GPUs).
+            // Clear `self.n_ctx = 0` immediately so struct metadata never advertises a live
+            // context while `self.ctx` is null.
+            if !self.ctx.is_null() {
+                // SAFETY: `self.ctx` is valid and exclusively borrowed via `&mut self`.
+                unsafe {
+                    ffi::llama_free(self.ctx);
+                }
+                self.ctx = std::ptr::null_mut();
+            }
+            self.n_ctx = 0;
+            if let Some(ref alloc) = self._allocator {
+                let _ = alloc.reclaim_idle(self.device);
+            }
+
+            let make_cparams = |n_ctx: u32, offload_kqv: bool| {
+                // SAFETY: Always initialize from `llama_context_default_params()`.
+                let mut params = unsafe { ffi::llama_context_default_params() };
+                params.n_ctx = n_ctx;
+                params.n_batch = self.n_batch.max(1);
+                params.n_ubatch = self.n_ubatch.min(params.n_batch).max(1);
+                params.n_seq_max = 1;
+                params.flash_attn_type = self.flash_attn.to_raw();
+                params.offload_kqv = offload_kqv;
+                params.no_perf = true;
+                if self.n_threads > 0 {
+                    params.n_threads = self.n_threads;
+                    params.n_threads_batch = self.n_threads;
+                }
+                if !capture_ptr.is_null() {
+                    params.cb_eval = Some(hidden_state_eval_callback);
+                    params.cb_eval_user_data = capture_ptr;
+                }
+                params
+            };
+
+            let mut tried_offload = self.offload_kqv;
+            let mut cparams = make_cparams(new_n_ctx, tried_offload);
+            // SAFETY: `self.model` is valid and `capture_slot` outlives `self.ctx`.
+            let mut ctx = unsafe { ffi::llama_init_from_model(self.model, cparams) };
+            if ctx.is_null() && tried_offload {
+                tracing::warn!(
+                    old_n_ctx,
+                    new_n_ctx,
+                    "llama_init_from_model failed when growing n_ctx on GPU; retrying with KV cache on host RAM"
+                );
+                tried_offload = false;
+                cparams = make_cparams(new_n_ctx, false);
+                // SAFETY: Same invariants as above with `offload_kqv = false`.
+                ctx = unsafe { ffi::llama_init_from_model(self.model, cparams) };
+            }
+
+            if !ctx.is_null() {
+                self.ctx = ctx;
+                // SAFETY: `ctx` is non-null and valid.
+                self.n_ctx = unsafe { ffi::llama_n_ctx(ctx) };
+                self.offload_kqv = tried_offload;
+                tracing::info!(
+                    old_n_ctx,
+                    new_n_ctx = self.n_ctx,
+                    offload_kqv = self.offload_kqv,
+                    "expanded llama context window on demand without reloading weights"
+                );
+                return Ok(());
+            }
+
+            // Restore the previous context when one existed so `self.ctx` is never left null.
+            if old_n_ctx > 0 {
+                let restore_gpu = make_cparams(old_n_ctx, old_offload_kqv);
+                // SAFETY: `self.model` is valid and `capture_slot` outlives `self.ctx`.
+                let mut restored = unsafe { ffi::llama_init_from_model(self.model, restore_gpu) };
+                let mut restored_offload = old_offload_kqv;
+                if restored.is_null() && old_offload_kqv {
+                    restored_offload = false;
+                    let restore_cpu = make_cparams(old_n_ctx, false);
+                    // SAFETY: Same invariants as above with `offload_kqv = false`.
+                    restored = unsafe { ffi::llama_init_from_model(self.model, restore_cpu) };
+                }
+                if !restored.is_null() {
+                    self.ctx = restored;
+                    // SAFETY: `restored` is non-null and valid.
+                    self.n_ctx = unsafe { ffi::llama_n_ctx(restored) };
+                    self.offload_kqv = restored_offload;
+                    tracing::warn!(
+                        old_n_ctx,
+                        requested_n_ctx = new_n_ctx,
+                        "failed to expand llama n_ctx; restored previous context window"
+                    );
+                    return Ok(());
+                }
+            }
+            self.n_ctx = 0;
+            Err(EngineError::ContextInit(format!(
+                "llama_init_from_model returned null when resizing n_ctx from {old_n_ctx} to {new_n_ctx}"
+            )))
         }
 
         /// Load (or reload) a trusted `libmtmd` vision projector (`mmproj` GGUF) bound to this model.
@@ -2947,7 +3465,7 @@ pub mod live {
                 return Ok(());
             }
             // SAFETY: `self.model` is valid and `self.mtmd` is always dropped before `self.model`.
-            let owned = unsafe {
+            let owned = match unsafe {
                 ffi::mtmd_bridge::OwnedMtmdContext::init_from_file(
                     &canonical,
                     self.model,
@@ -2956,14 +3474,35 @@ pub mod live {
                     self.flash_attn,
                     Some(DEFAULT_MEDIA_MARKER),
                 )
-            }
-            .map_err(|msg| {
-                if ffi::mtmd_bridge::is_linked() {
-                    EngineError::Vision(crate::vision::VisionError::Mtmd(msg))
-                } else {
-                    EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(msg))
+            } {
+                Ok(ctx) => ctx,
+                Err(gpu_err) if self.use_gpu && ffi::mtmd_bridge::is_linked() => {
+                    tracing::warn!(
+                        path = %canonical.display(),
+                        error = %gpu_err,
+                        "mmproj GPU initialization failed on tight VRAM; retrying vision projector on CPU"
+                    );
+                    // SAFETY: `self.model` is valid and `self.mtmd` is always dropped before `self.model`.
+                    unsafe {
+                        ffi::mtmd_bridge::OwnedMtmdContext::init_from_file(
+                            &canonical,
+                            self.model,
+                            false,
+                            self.n_threads,
+                            self.flash_attn,
+                            Some(DEFAULT_MEDIA_MARKER),
+                        )
+                    }
+                    .map_err(|msg| EngineError::Vision(crate::vision::VisionError::Mtmd(msg)))?
                 }
-            })?;
+                Err(msg) => {
+                    return Err(if ffi::mtmd_bridge::is_linked() {
+                        EngineError::Vision(crate::vision::VisionError::Mtmd(msg))
+                    } else {
+                        EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(msg))
+                    });
+                }
+            };
             // Swap only after the new projector initializes cleanly.
             self.mtmd = Some(MtmdVisionContext::from_owned(owned));
             self.loaded_mmproj_path = Some(canonical);
@@ -3016,6 +3555,9 @@ pub mod live {
 
         /// Query `cozy_llama_get_memory_breakdown` (when `csrc/llama_shim.cpp` was linked).
         pub fn memory_breakdown(&self) -> Option<ffi::MemoryBreakdown> {
+            if self.ctx.is_null() {
+                return None;
+            }
             #[cfg(cozy_llama_shim)]
             {
                 // SAFETY: Query entry count with null output buffer.
@@ -3171,16 +3713,10 @@ pub mod live {
         {
             let t_start = Instant::now();
 
-            // Clear KV / recurrent state from any previous request on this context.
-            // SAFETY: `self.ctx` is valid and exclusively borrowed via `&mut self`.
-            unsafe {
-                let mem = ffi::llama_get_memory(self.ctx);
-                if !mem.is_null() {
-                    ffi::llama_memory_clear(mem, true);
-                }
-            }
-
             // Optional multimodal prefill (`libmtmd`) when images/video frames are supplied.
+            // Tokenize first so we know exact prompt length + `max_tokens` and can auto-grow
+            // `n_ctx` on demand (e.g. `MiniMax-H3-Image-PE` 2+ reference-image expansion) before
+            // clearing KV memory and running prefill.
             let n_prompt = if let Some(mm) = req.multimodal.as_ref().filter(|m| m.has_media_or_mode()) {
                 let default_marker = self
                     .mtmd
@@ -3193,20 +3729,38 @@ pub mod live {
                 if !bitmaps.is_empty() {
                     let add_special = plan.as_ref().is_none_or(|p| p.add_special_tokens);
                     let parse_special = plan.as_ref().is_none_or(|p| p.parse_special);
-                    let mtmd = self.mtmd.as_mut().ok_or_else(|| {
-                        EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(
-                            "multimodal request contains visual inputs but no `mmproj` projector is loaded"
-                                .into(),
-                        ))
-                    })?;
-                    let chunks = mtmd.tokenize(&mm_prompt, add_special, parse_special, &bitmaps)?;
+                    let chunks = {
+                        let mtmd = self.mtmd.as_mut().ok_or_else(|| {
+                            EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(
+                                "multimodal request contains visual inputs but no `mmproj` projector is loaded"
+                                    .into(),
+                            ))
+                        })?;
+                        mtmd.tokenize(&mm_prompt, add_special, parse_special, &bitmaps)?
+                    };
                     let n_tokens = chunks.total_tokens();
+                    self.ensure_n_ctx(
+                        n_tokens.saturating_add(req.max_tokens.max(1) as usize),
+                        req.n_ctx,
+                    )?;
+                    // Clear KV / recurrent state from any previous request on this context.
+                    // SAFETY: `self.ctx` is valid and exclusively borrowed via `&mut self`.
+                    unsafe {
+                        let mem = ffi::llama_get_memory(self.ctx);
+                        if !mem.is_null() {
+                            ffi::llama_memory_clear(mem, true);
+                        }
+                    }
                     if n_tokens >= self.n_ctx as usize {
                         return Err(EngineError::ContextExceeded {
                             prompt_tokens: n_tokens,
                             n_ctx: self.n_ctx,
                         });
                     }
+                    let mtmd = self
+                        .mtmd
+                        .as_mut()
+                        .expect("mtmd presence verified immediately above");
                     // SAFETY: `self.ctx` belongs to the same `self.model` that owns `mtmd`.
                     unsafe {
                         mtmd.inner_mut().eval_chunks(
@@ -3236,6 +3790,18 @@ pub mod live {
                         }
                     }
                     let n_prompt = prompt_tokens.len();
+                    self.ensure_n_ctx(
+                        n_prompt.saturating_add(req.max_tokens.max(1) as usize),
+                        req.n_ctx,
+                    )?;
+                    // Clear KV / recurrent state from any previous request on this context.
+                    // SAFETY: `self.ctx` is valid and exclusively borrowed via `&mut self`.
+                    unsafe {
+                        let mem = ffi::llama_get_memory(self.ctx);
+                        if !mem.is_null() {
+                            ffi::llama_memory_clear(mem, true);
+                        }
+                    }
                     if n_prompt >= self.n_ctx as usize {
                         return Err(EngineError::ContextExceeded {
                             prompt_tokens: n_prompt,
@@ -3272,6 +3838,18 @@ pub mod live {
                 }
 
                 let n_prompt = prompt_tokens.len();
+                self.ensure_n_ctx(
+                    n_prompt.saturating_add(req.max_tokens.max(1) as usize),
+                    req.n_ctx,
+                )?;
+                // Clear KV / recurrent state from any previous request on this context.
+                // SAFETY: `self.ctx` is valid and exclusively borrowed via `&mut self`.
+                unsafe {
+                    let mem = ffi::llama_get_memory(self.ctx);
+                    if !mem.is_null() {
+                        ffi::llama_memory_clear(mem, true);
+                    }
+                }
                 if n_prompt >= self.n_ctx as usize {
                     return Err(EngineError::ContextExceeded {
                         prompt_tokens: n_prompt,
@@ -3568,29 +4146,22 @@ pub mod live {
                 }
             }
 
-            // Clear KV / recurrent state before encoding.
-            // SAFETY: `self.ctx` is valid and exclusively borrowed via `&mut self`.
-            unsafe {
-                let mem = ffi::llama_get_memory(self.ctx);
-                if !mem.is_null() {
-                    ffi::llama_memory_clear(mem, true);
-                }
-                ffi::llama_set_embeddings(self.ctx, true);
+            // Prepare/tokenize inputs BEFORE arming `EmbeddingsModeGuard { ctx: self.ctx }` so
+            // `ensure_n_ctx` can safely expand `self.ctx` on demand when a long multimodal or
+            // text prompt exceeds the default 4096 context window.
+            enum PreparedHsInput {
+                Multimodal {
+                    chunks: crate::ffi::mtmd_bridge::OwnedMtmdChunks,
+                    total_tokens: usize,
+                    token_tags: Vec<u8>,
+                    imask: Option<Vec<bool>>,
+                },
+                Text {
+                    raw_tokens: Vec<ffi::LlamaToken>,
+                },
             }
-            let _embd_guard = EmbeddingsModeGuard { ctx: self.ctx };
 
-            let capture_state = HiddenStateCaptureState::new(&spec.targets)?;
-            let capture_slot = self.capture_slot.as_ref().cloned().ok_or_else(|| {
-                EngineError::HiddenState("capture slot unavailable on LlamaEngine".into())
-            })?;
-            // RAII guard ensures `capture_slot` is disarmed even if eval returns early or panics.
-            let capture_guard = CaptureSlotGuard::arm(Arc::clone(&capture_slot), capture_state)?;
-
-            let can_early_exit = spec.max_layer.is_some()
-                && spec.required_layer_count().is_some()
-                && (self.n_layer == 0 || spec.max_layer.is_some_and(|cap| cap < self.n_layer));
-
-            let (n_tokens, padded_len, token_tags, attention_mask, image_pad_mask, used_multimodal) =
+            let prepared_input =
                 if let Some(mm) = multimodal.filter(|m| m.has_media_or_mode()) {
                     let default_marker = self
                         .mtmd
@@ -3619,25 +4190,20 @@ pub mod live {
                             .return_image_pad_mask
                             .then(|| self.single_special_token(IMAGE_PAD_TOKEN))
                             .flatten();
-                        let mtmd = self.mtmd.as_mut().ok_or_else(|| {
-                            EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(
-                                "multimodal hidden-state extraction requires a loaded `mmproj` projector"
-                                    .into(),
-                            ))
-                        })?;
-                        let chunks =
-                            mtmd.tokenize(&mm_prompt, add_special, parse_special, &bitmaps)?;
+                        let chunks = {
+                            let mtmd = self.mtmd.as_mut().ok_or_else(|| {
+                                EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(
+                                    "multimodal hidden-state extraction requires a loaded `mmproj` projector"
+                                        .into(),
+                                ))
+                            })?;
+                            mtmd.tokenize(&mm_prompt, add_special, parse_special, &bitmaps)?
+                        };
                         let total_tokens = chunks.total_tokens();
                         if total_tokens == 0 {
                             return Err(EngineError::HiddenState(
                                 "multimodal prompt tokenized to 0 tokens".into(),
                             ));
-                        }
-                        if total_tokens > self.n_ctx as usize {
-                            return Err(EngineError::ContextExceeded {
-                                prompt_tokens: total_tokens,
-                                n_ctx: self.n_ctx,
-                            });
                         }
                         let token_tags = build_token_tags_from_mtmd_chunks(
                             chunks.spans(),
@@ -3647,6 +4213,81 @@ pub mod live {
                         let imask = spec.return_image_pad_mask.then(|| {
                             build_image_pad_mask_from_mtmd_chunks(chunks.spans(), image_pad_id)
                         });
+                        self.ensure_n_ctx(total_tokens, spec.n_ctx)?;
+                        PreparedHsInput::Multimodal {
+                            chunks,
+                            total_tokens,
+                            token_tags,
+                            imask,
+                        }
+                    } else {
+                        let mut raw_tokens =
+                            self.tokenize(&mm_prompt, add_special, parse_special)?;
+                        if raw_tokens.is_empty() {
+                            self.fallback_empty_hidden_state_tokens(&mut raw_tokens);
+                        }
+                        let required = spec
+                            .right_pad
+                            .as_ref()
+                            .map_or(raw_tokens.len(), |rp| raw_tokens.len().min(rp.max_length));
+                        self.ensure_n_ctx(required, spec.n_ctx)?;
+                        PreparedHsInput::Text { raw_tokens }
+                    }
+                } else {
+                    let mut raw_tokens =
+                        self.tokenize(prompt, spec.add_special_tokens, spec.parse_special)?;
+                    if raw_tokens.is_empty() {
+                        self.fallback_empty_hidden_state_tokens(&mut raw_tokens);
+                    }
+                    let required = spec
+                        .right_pad
+                        .as_ref()
+                        .map_or(raw_tokens.len(), |rp| raw_tokens.len().min(rp.max_length));
+                    self.ensure_n_ctx(required, spec.n_ctx)?;
+                    PreparedHsInput::Text { raw_tokens }
+                };
+
+            // Clear KV / recurrent state before encoding.
+            // SAFETY: `self.ctx` is valid (post any `ensure_n_ctx` resize) and exclusively
+            // borrowed via `&mut self`.
+            unsafe {
+                let mem = ffi::llama_get_memory(self.ctx);
+                if !mem.is_null() {
+                    ffi::llama_memory_clear(mem, true);
+                }
+                ffi::llama_set_embeddings(self.ctx, true);
+            }
+            let _embd_guard = EmbeddingsModeGuard { ctx: self.ctx };
+
+            let capture_state = HiddenStateCaptureState::new(&spec.targets)?;
+            let capture_slot = self.capture_slot.as_ref().cloned().ok_or_else(|| {
+                EngineError::HiddenState("capture slot unavailable on LlamaEngine".into())
+            })?;
+            // RAII guard ensures `capture_slot` is disarmed even if eval returns early or panics.
+            let capture_guard = CaptureSlotGuard::arm(Arc::clone(&capture_slot), capture_state)?;
+
+            let can_early_exit = spec.max_layer.is_some()
+                && spec.required_layer_count().is_some()
+                && (self.n_layer == 0 || spec.max_layer.is_some_and(|cap| cap < self.n_layer));
+
+            let (n_tokens, padded_len, token_tags, attention_mask, image_pad_mask, used_multimodal) =
+                match prepared_input {
+                    PreparedHsInput::Multimodal {
+                        chunks,
+                        total_tokens,
+                        token_tags,
+                        imask,
+                    } => {
+                        if total_tokens > self.n_ctx as usize {
+                            return Err(EngineError::ContextExceeded {
+                                prompt_tokens: total_tokens,
+                                n_ctx: self.n_ctx,
+                            });
+                        }
+                        let mtmd = self
+                            .mtmd
+                            .as_mut()
+                            .expect("mtmd presence verified during tokenization");
                         // SAFETY: `self.ctx` belongs to the same `self.model` that owns `mtmd`.
                         unsafe {
                             mtmd.inner_mut().eval_chunks(
@@ -3660,12 +4301,8 @@ pub mod live {
                         }
                         .map_err(|e| EngineError::Vision(crate::vision::VisionError::Mtmd(e)))?;
                         (total_tokens, total_tokens, token_tags, None, imask, true)
-                    } else {
-                        let mut raw_tokens =
-                            self.tokenize(&mm_prompt, add_special, parse_special)?;
-                        if raw_tokens.is_empty() {
-                            self.fallback_empty_hidden_state_tokens(&mut raw_tokens);
-                        }
+                    }
+                    PreparedHsInput::Text { raw_tokens } => {
                         let plan = self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
                         let mut tokens = plan.decode_tokens;
                         let n_tokens = plan.real_len;
@@ -3703,47 +4340,6 @@ pub mod live {
                             false,
                         )
                     }
-                } else {
-                    let mut raw_tokens =
-                        self.tokenize(prompt, spec.add_special_tokens, spec.parse_special)?;
-                    if raw_tokens.is_empty() {
-                        self.fallback_empty_hidden_state_tokens(&mut raw_tokens);
-                    }
-                    let plan = self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
-                    let mut tokens = plan.decode_tokens;
-                    let n_tokens = plan.real_len;
-                    let padded_len = plan.padded_len;
-                    if can_early_exit && n_tokens <= self.n_batch as usize {
-                        if let Ok(mut guard) = capture_slot.lock()
-                            && let Some(st) = guard.as_mut()
-                        {
-                            st.arm_early_exit(n_tokens);
-                        }
-                    }
-                    let mut imask = self.compute_text_image_pad_mask(&tokens, spec);
-                    if let Some(ref mut mask) = imask {
-                        mask.resize(padded_len, false);
-                    }
-                    let need_all_logits = spec.targets.contains(&HiddenStateTarget::FinalNorm);
-                    if self.prefill_text_tokens_with_positions(
-                        &mut tokens,
-                        plan.position_ids.as_deref(),
-                        need_all_logits,
-                        cancel,
-                        &t_start,
-                    )? {
-                        return Err(EngineError::HiddenState(
-                            "hidden-state extraction cancelled".into(),
-                        ));
-                    }
-                    (
-                        n_tokens,
-                        padded_len,
-                        vec![TOKEN_TAG_TEXT; padded_len],
-                        plan.attention_mask,
-                        imask,
-                        false,
-                    )
                 };
 
             let mut captured = capture_guard.disarm_and_take()?;
@@ -5275,5 +5871,139 @@ mod tests {
         } else {
             assert_eq!(cfg.n_gpu_layers, 0);
         }
+    }
+
+    fn synthetic_layer_plan(
+        arch: &str,
+        n_layers: usize,
+        bytes_per_layer: u64,
+        non_layer_bytes: u64,
+        head_count_kv: u32,
+        head_dim: u32,
+    ) -> crate::loader::GgufMetadataPlan {
+        use crate::loader::{F32ElementTransform, GgufValue, MappedTensor, TensorReadMode};
+
+        let mut tensors = Vec::with_capacity(n_layers + 1);
+        let mut tensor_index = BTreeMap::new();
+        tensor_index.insert("token_embd.weight".to_owned(), 0);
+        tensors.push(MappedTensor {
+            llama_name: "token_embd.weight".to_owned(),
+            ggml_type_id: GGML_TYPE_BF16,
+            ggml_type_name: "bf16".to_owned(),
+            ne: vec![1024, 1024],
+            nbytes: non_layer_bytes,
+            sources: Vec::new(),
+            permute_heads: None,
+            read_mode: TensorReadMode::Direct,
+            f32_transform: F32ElementTransform::None,
+            qwen35_v_reorder: None,
+        });
+        for i in 0..n_layers {
+            let name = format!("blk.{i}.ffn_up.weight");
+            tensor_index.insert(name.clone(), tensors.len());
+            tensors.push(MappedTensor {
+                llama_name: name,
+                ggml_type_id: GGML_TYPE_BF16,
+                ggml_type_name: "bf16".to_owned(),
+                ne: vec![1024, 1024],
+                nbytes: bytes_per_layer,
+                sources: Vec::new(),
+                permute_heads: None,
+                read_mode: TensorReadMode::Direct,
+                f32_transform: F32ElementTransform::None,
+                qwen35_v_reorder: None,
+            });
+        }
+        crate::loader::GgufMetadataPlan {
+            version: 3,
+            kv: vec![
+                ("general.architecture".into(), GgufValue::String(arch.into())),
+                (format!("{arch}.block_count"), GgufValue::Uint32(n_layers as u32)),
+                (
+                    format!("{arch}.attention.head_count_kv"),
+                    GgufValue::Uint32(head_count_kv),
+                ),
+                (format!("{arch}.attention.key_length"), GgufValue::Uint32(head_dim)),
+                (
+                    format!("{arch}.attention.value_length"),
+                    GgufValue::Uint32(head_dim),
+                ),
+            ],
+            tensors,
+            tensor_index,
+        }
+    }
+
+    #[test]
+    fn plan_n_gpu_layers_keeps_full_offload_when_model_fits_and_offloads_partial_on_24gb() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let mut cfg = EngineConfig::default();
+        cfg.n_gpu_layers = -1;
+        cfg.n_ctx = 4096;
+
+        // 27 GiB Qwen3-VL-32B (64 layers * 400 MiB + 1.5 GiB embed/output) + ~1 GiB mmproj.
+        let plan_32b = synthetic_layer_plan("qwen3vl", 64, 400 * mib, 1536 * mib, 8, 128);
+        let mmproj_32b = 1024 * mib;
+
+        // 1. Explicit non-negative caller pin is always honored verbatim.
+        let mut pinned = cfg.clone();
+        pinned.n_gpu_layers = 12;
+        assert_eq!(plan_n_gpu_layers(&plan_32b, &pinned, Some(23 * gib), mmproj_32b), 12);
+        pinned.n_gpu_layers = 0;
+        assert_eq!(plan_n_gpu_layers(&plan_32b, &pinned, Some(80 * gib), mmproj_32b), 0);
+
+        // 2. Unknown VRAM (`None`) preserves `-1` full offload.
+        assert_eq!(plan_n_gpu_layers(&plan_32b, &cfg, None, mmproj_32b), -1);
+
+        // 3. 80 GB H100 (`76 GiB` capacity): full 27 GB model fits -> `-1` (zero perf regression).
+        assert_eq!(plan_n_gpu_layers(&plan_32b, &cfg, Some(76 * gib), mmproj_32b), -1);
+
+        // 4. 24 GB RTX 4090 (`23 GiB` capacity): 27 GB model overflows -> partial GPU layer budget!
+        let fit_24gb = plan_n_gpu_layers(&plan_32b, &cfg, Some(23 * gib), mmproj_32b);
+        assert!(
+            fit_24gb > 30 && fit_24gb < 64,
+            "27 GB 64-layer model on 23 GiB GPU must partially offload ~40-52 layers, got {fit_24gb}"
+        );
+
+        // 5. Compact 9.9 GB Qwen3.5-9B (`moss-image`) fits cleanly on 24 GB -> `-1` (all GPU!).
+        let plan_9b = synthetic_layer_plan("qwen35", 32, 280 * mib, 900 * mib, 4, 256);
+        assert_eq!(plan_n_gpu_layers(&plan_9b, &cfg, Some(23 * gib), 512 * mib), -1);
+
+        // 6. Retry step-down schedule reaches CPU fallback cleanly without looping.
+        assert_eq!(next_fallback_n_gpu_layers(-1, 64), Some(48));
+        assert_eq!(next_fallback_n_gpu_layers(48, 64), Some(24));
+        assert_eq!(next_fallback_n_gpu_layers(24, 64), Some(12));
+        assert_eq!(next_fallback_n_gpu_layers(6, 64), Some(3));
+        assert_eq!(next_fallback_n_gpu_layers(3, 64), Some(0));
+        assert_eq!(next_fallback_n_gpu_layers(0, 64), None);
+    }
+
+    #[test]
+    fn compute_grown_n_ctx_grows_on_demand_without_bloating_small_runs() {
+        // Small run (<= 4096 tokens): stays at 4096 (zero KV cache bloat on 24 GB!).
+        assert_eq!(compute_grown_n_ctx(4096, 1024, Some(262144), AUTO_MAX_N_CTX), None);
+        assert_eq!(compute_grown_n_ctx(4096, 4096, Some(262144), AUTO_MAX_N_CTX), None);
+
+        // MiniMax-H3-Image-PE 2-ref expansion: ~1000 edit_task + ~2000 2x1MP + 4096 output = 7096.
+        assert_eq!(
+            compute_grown_n_ctx(4096, 7096, Some(262144), AUTO_MAX_N_CTX),
+            Some(8192)
+        );
+        // 4-ref expansion: ~1000 + ~4000 + 4096 = 9096 -> 10240.
+        assert_eq!(
+            compute_grown_n_ctx(4096, 9096, Some(262144), AUTO_MAX_N_CTX),
+            Some(10240)
+        );
+        // Clamped to hard cap (16384) when needed > cap, or model train_n_ctx when smaller.
+        assert_eq!(
+            compute_grown_n_ctx(4096, 20000, Some(262144), AUTO_MAX_N_CTX),
+            Some(16384)
+        );
+        assert_eq!(
+            compute_grown_n_ctx(4096, 20000, Some(8192), AUTO_MAX_N_CTX),
+            Some(8192)
+        );
+        assert_eq!(compute_grown_n_ctx(16384, 20000, Some(262144), AUTO_MAX_N_CTX), None);
     }
 }

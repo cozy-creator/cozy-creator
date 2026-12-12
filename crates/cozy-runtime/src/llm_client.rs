@@ -1162,9 +1162,19 @@ pub struct LlmGenerateQuery {
     pub seed: u32,
     pub stop: Vec<String>,
     pub images: Vec<LlmRgbImage>,
+    /// Optional explicit minimum context length (`n_ctx`) forwarded to `cozy-llama`.
+    /// When `None`, `cozy-llama` keeps its default `4096` context and auto-grows on demand
+    /// when `prompt_tokens + max_tokens` exceeds the active window.
+    pub n_ctx: Option<u32>,
 }
 
 impl LlmGenerateQuery {
+    /// Override the minimum context length (`n_ctx`) requested from `cozy-llama`.
+    pub fn with_n_ctx(mut self, n_ctx: u32) -> Self {
+        self.n_ctx = Some(n_ctx);
+        self
+    }
+
     /// Build a `fibo-vlm` / `fibo-edit-vlm` prompt-to-JSON generation query.
     pub fn fibo2_upsampler(
         prompt: &str,
@@ -1189,6 +1199,7 @@ impl LlmGenerateQuery {
                 .map(|s| (*s).to_owned())
                 .collect(),
             images: edit_image.into_iter().collect(),
+            n_ctx: None,
         }
     }
 
@@ -1212,6 +1223,7 @@ impl LlmGenerateQuery {
                 .map(|s| (*s).to_owned())
                 .collect(),
             images,
+            n_ctx: None,
         }
     }
 
@@ -1235,6 +1247,9 @@ impl LlmGenerateQuery {
         if !self.images.is_empty() {
             let imgs: Vec<Value> = self.images.iter().map(LlmRgbImage::to_wire_json).collect();
             obj.insert("images".into(), Value::Array(imgs));
+        }
+        if let Some(n_ctx) = self.n_ctx {
+            obj.insert("n_ctx".into(), json!(n_ctx));
         }
         Value::Object(obj)
     }
@@ -1409,6 +1424,10 @@ pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
     loaded_store: Option<PathBuf>,
     loaded_component: Option<String>,
     loaded_weights_fingerprint: Option<String>,
+    /// VRAM bytes reported by `cozy-llama`'s `Load.facts` (`max(allocator_bytes, filled_bytes)`),
+    /// reset to `0` on `unload_to_ram()`. Used to evaluate consumer-GPU auto-reclaim accurately
+    /// inside Docker containers where per-PID NVML returns `None`.
+    loaded_vram_bytes: u64,
 }
 
 impl<S: Read + Write> CozyLlamaClient<S> {
@@ -1438,6 +1457,16 @@ impl<S: Read + Write> CozyLlamaClient<S> {
     /// `cozy-llama` daemon.
     pub fn is_loaded(&self) -> bool {
         self.loaded
+    }
+
+    /// Reported resident VRAM bytes of the currently loaded model in `cozy-llama` (`0` when
+    /// unloaded or unknown).
+    pub fn loaded_vram_bytes(&self) -> u64 {
+        if self.loaded {
+            self.loaded_vram_bytes
+        } else {
+            0
+        }
     }
 
     /// Returns `true` when this client is already loaded with the exact `(devices, construction,
@@ -1492,6 +1521,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         self.loaded_store = None;
         self.loaded_component = None;
         self.loaded_weights_fingerprint = None;
+        self.loaded_vram_bytes = 0;
         Ok(())
     }
 }
@@ -1714,6 +1744,7 @@ impl CozyLlamaClient<LocalStream> {
                         client.loaded_store = None;
                         client.loaded_component = None;
                         client.loaded_weights_fingerprint = None;
+                        client.loaded_vram_bytes = 0;
                         return Err(other);
                     }
                 }
@@ -1824,6 +1855,21 @@ pub(crate) fn soft_unload_verified_freed(
             _ => false,
         },
     }
+}
+
+/// Resolve `cozy-llama`'s own VRAM footprint for consumer-GPU auto-reclaim.
+///
+/// Prefers per-PID NVML bytes when available; inside nested Docker PID namespaces (Vast/RunPod)
+/// where `nvml_process_used_bytes` returns `None`, uses the TE's own `loaded_vram_bytes` reported
+/// by `cozy-llama`'s `Load.facts` instead of GPU-wide `total_vram - free_before` (which wrongly
+/// counted `cozy-runtime`'s resident DiT + VAE weights as TE VRAM and caused warm TE eviction +
+/// shared-daemon SIGKILL thrashing on 24 GB GPUs).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn effective_llm_reclaim_bytes(
+    nvml_pid_bytes: Option<u64>,
+    tracked_te_bytes: u64,
+) -> u64 {
+    nvml_pid_bytes.unwrap_or(tracked_te_bytes)
 }
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
@@ -1957,6 +2003,8 @@ pub struct SharedLlmClientCache {
     pub(crate) shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
     pub(crate) reclaim_device: Arc<AtomicI32>,
     pub(crate) vram_budget_bytes: Arc<AtomicU64>,
+    /// Last reported VRAM bytes of the TE resident inside `cozy-llama` (`0` when unloaded).
+    pub(crate) loaded_vram_bytes: Arc<AtomicU64>,
 }
 
 impl Default for SharedLlmClientCache {
@@ -1974,6 +2022,7 @@ impl SharedLlmClientCache {
             shared_daemon: Arc::new(Mutex::new(None)),
             reclaim_device: Arc::new(AtomicI32::new(-1)),
             vram_budget_bytes: Arc::new(AtomicU64::new(0)),
+            loaded_vram_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -2009,14 +2058,8 @@ impl SharedLlmClientCache {
         }
         let before_nvml = varena::nvml_process_used_bytes(device, pid);
         let free_before = varena::device_free_bytes(device);
-        let total_vram = self.vram_budget_bytes.load(Ordering::Acquire);
-        let before_bytes = match before_nvml {
-            Some(bytes) => bytes,
-            None => match free_before {
-                Some(free) if total_vram > 0 => total_vram.saturating_sub(free),
-                _ => 0,
-            },
-        };
+        let tracked_te_bytes = self.loaded_vram_bytes.load(Ordering::Acquire);
+        let before_bytes = effective_llm_reclaim_bytes(before_nvml, tracked_te_bytes);
         if !force && before_bytes <= threshold_bytes {
             return 0;
         }
@@ -2041,16 +2084,27 @@ impl SharedLlmClientCache {
         if let Some(mut client) = taken {
             let pid = client.daemon_pid().unwrap_or(pid);
             let is_shared = client.is_shared_daemon();
+            let was_loaded = client.is_loaded();
             let soft_ok = client.unload_to_ram().is_ok();
+            if soft_ok {
+                self.loaded_vram_bytes.store(0, Ordering::Release);
+            }
             let after_nvml = varena::nvml_process_used_bytes(device, pid);
             let free_after = varena::device_free_bytes(device);
+            // If `cozy-llama` had no resident weights before `unload_to_ram()` and per-PID NVML
+            // is unavailable (Docker PID namespace), 0 bytes freed is expected — do NOT SIGKILL
+            // the warm shared daemon.
+            let already_empty_in_container = !was_loaded && after_nvml.is_none();
             if soft_ok
                 && is_shared
-                && soft_unload_verified_freed(after_nvml, free_before, free_after)
+                && (already_empty_in_container
+                    || soft_unload_verified_freed(after_nvml, free_before, free_after))
             {
                 let mut restore = self.slot.lock().unwrap_or_else(|e| e.into_inner());
                 if self.in_flight.load(Ordering::Acquire) == 0 && restore.is_none() {
                     self.child_pid.store(pid, Ordering::Release);
+                    self.loaded_vram_bytes
+                        .store(client.loaded_vram_bytes(), Ordering::Release);
                     *restore = Some(client);
                 } else {
                     drop(restore);
@@ -2067,6 +2121,7 @@ impl SharedLlmClientCache {
             drop(client);
             if is_shared && self.in_flight.load(Ordering::Acquire) == 0 {
                 terminate_shared_daemon_pid(pid, endpoint_opt.as_deref());
+                self.loaded_vram_bytes.store(0, Ordering::Release);
                 let mut sg = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
                 if sg.as_ref().is_some_and(|(_, p)| *p == pid) {
                     *sg = None;
@@ -2095,21 +2150,25 @@ impl SharedLlmClientCache {
         } else {
             varena::nvml_process_used_bytes(device, shared_pid)
         };
-        let before_shared_bytes = match before_shared_nvml {
-            Some(bytes) => bytes,
-            None => before_bytes,
-        };
+        let before_shared_bytes = effective_llm_reclaim_bytes(before_shared_nvml, tracked_te_bytes);
         if !force && before_shared_bytes <= threshold_bytes {
             return 0;
         }
         let dev_spec = format!("cuda:{device}");
         let soft_ok = Self::unload_detached_shared_daemon(&self.shared_daemon, &dev_spec);
+        if soft_ok {
+            self.loaded_vram_bytes.store(0, Ordering::Release);
+        }
         let after_nvml = varena::nvml_process_used_bytes(device, shared_pid);
         let free_after = varena::device_free_bytes(device);
-        if (!soft_ok || !soft_unload_verified_freed(after_nvml, free_before, free_after))
+        let already_empty_in_container = tracked_te_bytes == 0 && after_nvml.is_none();
+        if (!soft_ok
+            || (!already_empty_in_container
+                && !soft_unload_verified_freed(after_nvml, free_before, free_after)))
             && self.in_flight.load(Ordering::Acquire) == 0
         {
             terminate_shared_daemon_pid(shared_pid, Some(ep.as_path()));
+            self.loaded_vram_bytes.store(0, Ordering::Release);
             let mut sg = self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner());
             if sg.as_ref().is_some_and(|(_, p)| *p == shared_pid) {
                 *sg = None;
@@ -2171,9 +2230,13 @@ impl SharedLlmClientCache {
             .as_ref()
             .and_then(CozyLlamaClient::daemon_pid)
             .unwrap_or(0);
+        let vram = client
+            .as_ref()
+            .map_or(0, CozyLlamaClient::loaded_vram_bytes);
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::mem::replace(&mut *guard, client);
         self.child_pid.store(pid, Ordering::Release);
+        self.loaded_vram_bytes.store(vram, Ordering::Release);
         drop(guard);
         drop(old);
     }
@@ -2286,10 +2349,12 @@ impl SharedLlmClientCache {
         };
         Self::record_shared_daemon(&self.shared_daemon, Some(&client));
         let pid = client.daemon_pid().unwrap_or(0);
+        let vram = client.loaded_vram_bytes();
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_none_or(|c| !c.is_loaded()) {
             let old = std::mem::replace(&mut *guard, Some(client));
             self.child_pid.store(pid, Ordering::Release);
+            self.loaded_vram_bytes.store(vram, Ordering::Release);
             drop(guard);
             drop(old);
             true
@@ -2322,9 +2387,13 @@ impl Drop for LlmClientCheckout {
             .as_ref()
             .and_then(CozyLlamaClient::daemon_pid)
             .unwrap_or(0);
+        let vram = client
+            .as_ref()
+            .map_or(0, CozyLlamaClient::loaded_vram_bytes);
         let mut guard = self.cache.slot.lock().unwrap_or_else(|e| e.into_inner());
         let displaced = std::mem::replace(&mut *guard, client);
         self.cache.child_pid.store(pid, Ordering::Release);
+        self.cache.loaded_vram_bytes.store(vram, Ordering::Release);
         let prev_in_flight = self.cache.in_flight.fetch_sub(1, Ordering::AcqRel);
         drop(guard);
         drop(displaced);
@@ -2394,6 +2463,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             loaded_store: None,
             loaded_component: None,
             loaded_weights_fingerprint: None,
+            loaded_vram_bytes: 0,
         }
     }
 
@@ -2515,6 +2585,15 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 .filter(|c| !c.is_empty())
                 .map(str::to_owned);
             self.loaded_weights_fingerprint = weights_fingerprint.map(str::to_owned);
+            self.loaded_vram_bytes = load
+                .facts
+                .as_ref()
+                .map(|f| {
+                    let alloc = f.allocator_bytes.unwrap_or(0).max(0) as u64;
+                    let filled = f.filled_bytes.unwrap_or(0);
+                    alloc.max(filled)
+                })
+                .unwrap_or(0);
         }
         Ok(())
     }
@@ -7348,6 +7427,32 @@ pub(crate) mod tests {
         ));
         // Missing telemetry on both channels: fails safe (false -> escalate to terminate).
         assert!(!soft_unload_verified_freed(None, None, None));
+    }
+
+    #[test]
+    fn effective_llm_reclaim_bytes_does_not_misattribute_dit_vram_in_docker() {
+        let gib = 1024u64 * 1024 * 1024;
+        // Native NVML per-PID match: always uses exact process VRAM.
+        assert_eq!(effective_llm_reclaim_bytes(Some(5 * gib), 9 * gib), 5 * gib);
+        // Docker PID namespace (`nvml_pid_bytes == None`): uses the TE's own tracked VRAM
+        // (NOT GPU-wide `total - free`), so 5.3–11 GiB TEs stay below the 12 GiB auto-reclaim
+        // threshold even when a 10–14 GiB DiT is co-resident in `cozy-runtime`, while a 20 GiB
+        // TE still triggers proactive reclaim and an unloaded daemon reports 0 B.
+        assert_eq!(effective_llm_reclaim_bytes(None, 5 * gib), 5 * gib);
+        assert_eq!(effective_llm_reclaim_bytes(None, 10 * gib), 10 * gib);
+        assert_eq!(effective_llm_reclaim_bytes(None, 20 * gib), 20 * gib);
+        assert_eq!(effective_llm_reclaim_bytes(None, 0), 0);
+    }
+
+    #[test]
+    fn generate_query_serializes_optional_n_ctx() {
+        let default_q = LlmGenerateQuery::fibo2_upsampler("red barn", None, 42);
+        let default_payload = default_q.to_prepare_payload();
+        assert!(default_payload.get("n_ctx").is_none());
+
+        let wide_q = default_q.with_n_ctx(12288);
+        let wide_payload = wide_q.to_prepare_payload();
+        assert_eq!(wide_payload["n_ctx"], json!(12288));
     }
 
     #[cfg(unix)]

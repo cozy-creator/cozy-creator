@@ -39,7 +39,7 @@ use crate::engine::{
     gemma4_all_layer_targets, parse_first_device, peak_host_rss_bytes, resolve_safe_spool_path,
     write_file_no_symlink, EngineConfig, HiddenStateDtype, HiddenStatePacking, HiddenStateSpec,
     HiddenStateSpoolFormat, HiddenStateTarget, RightPadConfig, LTX2_DEFAULT_NORM_EPS,
-    LTX2_DEFAULT_NORM_SCALE_FACTOR,
+    LTX2_DEFAULT_NORM_SCALE_FACTOR, MAX_EXPLICIT_N_CTX,
 };
 #[cfg(feature = "llama")]
 use crate::engine::live::LlamaEngine;
@@ -69,6 +69,11 @@ pub struct GenerationRequest {
     /// Optional `libmtmd` multimodal image/video conditioning payload (`ask`/`write`/`caption`).
     #[serde(default)]
     pub multimodal: Option<MultimodalPayload>,
+    /// Optional per-request minimum context window length (`n_ctx`). When unset, `cozy-llama`
+    /// keeps its default `4096` context and auto-grows on demand up to `AUTO_MAX_N_CTX` when
+    /// `prompt_tokens + max_tokens` exceeds the active window.
+    #[serde(default)]
+    pub n_ctx: Option<u32>,
 }
 
 /// Normalized intermediate hidden-state extraction request (`mode: "encode_hidden_states"`).
@@ -336,6 +341,18 @@ impl HiddenStateRequest {
                 .map_err(|e| format!("invalid `packing` specification: {e}"))?,
         };
 
+        let n_ctx = match obj.get("n_ctx") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0 && n <= MAX_EXPLICIT_N_CTX)
+                    .ok_or_else(|| {
+                        format!("n_ctx must be an integer in 1..={MAX_EXPLICIT_N_CTX}")
+                    })?,
+            ),
+        };
+
         let spec = HiddenStateSpec {
             targets,
             dtype,
@@ -350,6 +367,7 @@ impl HiddenStateRequest {
             drop_idx,
             return_image_pad_mask,
             packing,
+            n_ctx,
         };
         // Validate filename, target uniqueness, max_layer, right_pad, and packing eagerly.
         spec.validate().map_err(|e| e.to_string())?;
@@ -455,6 +473,18 @@ impl GenerationRequest {
             Some(_) => return Err("stop must be a string or list of strings".into()),
         };
 
+        let n_ctx = match obj.get("n_ctx") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0 && n <= MAX_EXPLICIT_N_CTX)
+                    .ok_or_else(|| {
+                        format!("n_ctx must be an integer in 1..={MAX_EXPLICIT_N_CTX}")
+                    })?,
+            ),
+        };
+
         let multimodal = MultimodalPayload::from_json_object(obj)?;
 
         Ok(Self {
@@ -467,6 +497,7 @@ impl GenerationRequest {
             seed,
             stop,
             multimodal,
+            n_ctx,
         })
     }
 }
@@ -1366,14 +1397,22 @@ impl ExecutorServer {
             && (incoming_snapshot.is_empty() || existing.snapshot == incoming_snapshot)
         {
             let fp = existing.weights_fingerprint.clone();
+            let weight_bytes = existing.weight_bytes;
             self.touch_lru(&load.construction);
+            let snap = self.allocator.snapshot();
+            let facts = LoadFacts {
+                filled_bytes: Some(weight_bytes),
+                allocator_bytes: Some(snap.live_bytes as i64),
+                reserved_bytes: snap.budget_bytes.map(|b| b as i64),
+                ..LoadFacts::default()
+            };
             return json!({
                 "reply": "load",
                 "ok": true,
                 "reused": true,
                 "weights_reused": true,
                 "weights_fingerprint": fp,
-                "facts": LoadFacts::default(),
+                "facts": facts,
             });
         }
 
@@ -1493,9 +1532,13 @@ impl ExecutorServer {
                 reuse_ms,
                 "reused resident GPU LLM weights via component_weights_fingerprint (0s weight reload)"
             );
+            let snap = self.allocator.snapshot();
             let facts = LoadFacts {
                 prepare_ms: Some(reuse_ms),
                 stages: vec![("weight_hash_reuse_ms".to_owned(), reuse_ms)],
+                filled_bytes: Some(weight_bytes),
+                allocator_bytes: Some(snap.live_bytes as i64),
+                reserved_bytes: snap.budget_bytes.map(|b| b as i64),
                 ..LoadFacts::default()
             };
             return json!({
@@ -4493,7 +4536,8 @@ mod tests {
         assert!(server.constructions["llm-vision"].mmproj_path.is_some());
         assert_eq!(server.resident_weight_count(), 1);
 
-        // 3. Subsequent text-only load with the same weights CAN reuse the vision-capable slot!
+        // 3. Subsequent text-only load with the same weights CAN reuse the vision-capable slot
+        //    and MUST still report `facts.filled_bytes` + `facts.allocator_bytes`!
         let rep3 = server
             .handle(make_load("llm-text-2", &snap_text_only), &mut sink)
             .unwrap()
@@ -4501,6 +4545,47 @@ mod tests {
         assert_eq!(rep3["ok"], true);
         assert_eq!(rep3["reused"], true);
         assert_eq!(rep3["weights_reused"], true);
+        assert!(
+            rep3["facts"]["filled_bytes"].as_u64().unwrap_or(0) > 0,
+            "reused load must report filled_bytes in facts"
+        );
+        assert!(rep3["facts"]["allocator_bytes"].as_i64().is_some());
         assert_eq!(server.resident_weight_count(), 1);
+    }
+
+    #[test]
+    fn prepare_request_parses_and_validates_optional_n_ctx() {
+        let gen_ok = GenerationRequest::from_payload(&json!({
+            "prompt": "expand prompt",
+            "max_tokens": 4096,
+            "n_ctx": 12288
+        }))
+        .expect("valid n_ctx on generate");
+        assert_eq!(gen_ok.n_ctx, Some(12288));
+
+        let gen_default = GenerationRequest::from_payload(&json!({
+            "prompt": "short prompt",
+            "max_tokens": 64
+        }))
+        .expect("omitted n_ctx defaults to None");
+        assert_eq!(gen_default.n_ctx, None);
+
+        assert!(GenerationRequest::from_payload(&json!({
+            "prompt": "bad",
+            "n_ctx": 0
+        }))
+        .is_err());
+        assert!(GenerationRequest::from_payload(&json!({
+            "prompt": "bad",
+            "n_ctx": 999_999
+        }))
+        .is_err());
+
+        let hs_ok = HiddenStateRequest::from_payload(&json!({
+            "prompt": "multimodal",
+            "n_ctx": 8192
+        }))
+        .expect("valid n_ctx on encode_hidden_states");
+        assert_eq!(hs_ok.spec.n_ctx, Some(8192));
     }
 }
