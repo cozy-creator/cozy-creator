@@ -303,7 +303,7 @@ impl<V> SharedComponentCache<V> {
 /// `fibo-2`, and `flux-3-klein` when their `"vae"` weight-tensor fingerprints match).
 ///
 /// Field declaration order is safety-critical: `vae` drops BEFORE `engine`.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 #[derive(Clone)]
 pub(crate) struct SharedFlux2VaeEntry {
     pub(crate) vae: std::sync::Arc<flux_2::Flux2Vae>,
@@ -311,7 +311,7 @@ pub(crate) struct SharedFlux2VaeEntry {
 }
 
 /// Process-wide shared `Flux2Vae` cache keyed by `(device, vae_weights_fingerprint)`.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub(crate) type SharedFlux2VaeCache = SharedComponentCache<SharedFlux2VaeEntry>;
 
 /// Canonical fingerprint of one active adapter / LoRA entry (used to track hot-swapped runtime
@@ -570,32 +570,51 @@ impl<T> Drop for WarmRunnerCache<T> {
     }
 }
 
-/// Unified resident GPU runner enum cached on `LoadedConstruction` under `--features cuda`.
-#[cfg(feature = "cuda")]
+/// Unified resident GPU runner enum cached on `LoadedConstruction` under `--features cuda`
+/// or `--features metal`.
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub(crate) enum WarmRunner {
     Flux2(Box<crate::flux2_app::WarmFlux2Runner>),
     Sdxl(Box<crate::sdxl_app::WarmSdxlRunner>),
+    #[cfg(feature = "cuda")]
     PH3Image(Box<crate::p_h3_image_app::WarmPH3ImageRunner>),
+    #[cfg(feature = "cuda")]
     QwenImage2(Box<crate::qwen_image_2_app::WarmQwenImage2Runner>),
+    #[cfg(feature = "cuda")]
     Flux3Klein(Box<crate::flux3_klein_app::WarmFlux3KleinRunner>),
+    #[cfg(feature = "cuda")]
     Krea2(Box<crate::krea2_app::WarmKrea2Runner>),
+    #[cfg(feature = "cuda")]
     MossImage(Box<crate::moss_image_app::WarmMossImageRunner>),
+    #[cfg(feature = "cuda")]
     Fibo2(Box<crate::fibo2_app::WarmFibo2Runner>),
+    #[cfg(feature = "cuda")]
     Ideogram46(Box<crate::ideogram_4_6_app::WarmIdeogram46Runner>),
+    #[cfg(feature = "cuda")]
     HyNomas(Box<crate::hy_nomas_app::WarmHyNomasRunner>),
+    #[cfg(feature = "cuda")]
     MinimaxH3Image(Box<crate::minimax_h3_image_app::WarmMinimaxH3ImageRunner>),
+    #[cfg(feature = "cuda")]
     MinimaxH3(Box<crate::minimax_h3_app::WarmMinimaxH3Runner>),
+    #[cfg(feature = "cuda")]
     Ltx25(Box<crate::ltx25_app::WarmLtx25Runner>),
+    #[cfg(feature = "cuda")]
     Kandinsky6(Box<crate::kandinsky_6_app::WarmKandinsky6Runner>),
+    #[cfg(feature = "cuda")]
     RelayVsr(Box<crate::relayvsr_app::WarmRelayVsrRunner>),
+    #[cfg(feature = "cuda")]
     BiRefNet(Box<crate::birefnet_app::WarmBiRefNetRunner>),
+    #[cfg(feature = "cuda")]
     UpscaleDat2(Box<crate::upscale_dat2_app::WarmUpscaleDat2Runner>),
+    #[cfg(feature = "cuda")]
     Anima(Box<crate::anima_app::WarmAnimaRunner>),
+    #[cfg(feature = "cuda")]
     HiDreamO1(Box<crate::hidream_o1_app::WarmHiDreamO1Runner>),
+    #[cfg(feature = "cuda")]
     HunyuanImage3(Box<crate::hunyuan_image_3_app::WarmHunyuanImage3Runner>),
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmRunner {
     /// Release non-`varena` GPU ephemeral activation caches, scratch slabs (`cuMemAlloc`),
     /// conv/LoRA scratch buffers, and captured `CUgraphExec`s across EVERY warm runner variant
@@ -605,35 +624,53 @@ impl WarmRunner {
         match self {
             Self::Flux2(r) => r.release_gpu_ephemera(),
             Self::Sdxl(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::PH3Image(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::QwenImage2(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::Flux3Klein(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::Krea2(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::MossImage(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::Fibo2(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::Ideogram46(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::HyNomas(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::MinimaxH3Image(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::MinimaxH3(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::Ltx25(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::Kandinsky6(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::RelayVsr(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::BiRefNet(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::UpscaleDat2(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::Anima(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::HiDreamO1(r) => r.release_gpu_ephemera(),
+            #[cfg(feature = "cuda")]
             Self::HunyuanImage3(r) => r.release_gpu_ephemera(),
         }
     }
 }
 
 /// Type alias for the warm runner cache slot carried on `LoadedConstruction`.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub(crate) type ConstructionWarmCache = WarmRunnerCache<WarmRunner>;
 
-/// Type alias for the warm runner cache slot when built without `--features cuda`
+/// Type alias for the warm runner cache slot when built without `--features cuda` or `--features metal`
 /// (preserves identical unload / `Map(Level::Ram)` / key-invalidation lifecycle on CPU builds).
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
 pub(crate) type ConstructionWarmCache = WarmRunnerCache<()>;
 
 #[cfg(test)]

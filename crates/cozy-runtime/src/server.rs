@@ -44,10 +44,10 @@ use crate::hy_nomas_app::{
 };
 #[cfg(feature = "cuda")]
 use crate::ideogram_4_6_app::extract_ideogram46_lora_slots;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::flux2_app;
 use crate::flux2_app::{Flux2RequestExtras, default_flux2_guidance};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::flux2_app::extract_flux2_lora_slots;
 use crate::flux3_klein_app::Flux3KleinRequestExtras;
 use crate::hidream_o1_app::HiDreamO1RequestExtras;
@@ -92,7 +92,7 @@ use crate::upscale_dat2_app::{
     UpscaleDat2Request, run_upscale_dat2_synthetic_pipeline, write_upscale_dat2_spool_outputs,
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmResidency, component_weights_fingerprint};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{SharedFlux2VaeCache, WarmRunner};
 use crate::wasm_host::{
     BuiltinCaller, CompiledWasmPlugin, EventSink, WIT_CONTRACT_VERSION, WasmError, WasmHostEvent,
@@ -273,11 +273,11 @@ struct LoadedConstruction {
     package_interface: Option<Value>,
     model: ResolvedModel,
     dit_plan: Option<DitLoadedPlan>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     primary_checkpoint: Arc<Checkpoint>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     vae_checkpoint: Option<Arc<Checkpoint>>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     vae_explicit: bool,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     audio_vae_checkpoint: Option<Arc<Checkpoint>>,
@@ -302,7 +302,7 @@ struct LoadedConstruction {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     edit_upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)>,
     tokenizer: Option<Arc<Tokenizer>>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     tokenizer_2: Option<Arc<Tokenizer>>,
     #[allow(dead_code)]
     slots: BTreeMap<String, LoadedSlot>,
@@ -312,13 +312,13 @@ struct LoadedConstruction {
 
 impl LoadedConstruction {
     fn clear_warm_runner(&self, reclaim_device_idle: bool) {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         if let Some(device) = self.warm_runner.clear() {
             if reclaim_device_idle {
-                let _ = strassen::alloc::reclaim_idle(device, true);
+                reclaim_gpu_idle(device);
             }
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
         {
             let _ = (self.warm_runner.clear(), reclaim_device_idle);
         }
@@ -330,20 +330,20 @@ impl LoadedConstruction {
     /// one construction inside a unified multi-model process never wipes sibling `Level::Gpu`
     /// constructions' resident weights).
     fn demote_warm_runner_to_ram(&self, reclaim_device_idle: bool) -> bool {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         {
             if let Some(device) = self
                 .warm_runner
                 .demote_to_ram_with(WarmRunner::release_gpu_ephemera)
             {
                 if reclaim_device_idle {
-                    let _ = strassen::alloc::reclaim_idle(device, true);
+                    reclaim_gpu_idle(device);
                 }
                 return true;
             }
             false
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
         {
             let _ = reclaim_device_idle;
             self.warm_runner.demote_to_ram().is_some()
@@ -1547,7 +1547,7 @@ pub struct ExecutorSession {
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     prewarm: Arc<BackgroundPrewarmCoordinator>,
     llm_client_cache: SharedLlmClientCache,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     external_vram_donor: Option<(i32, varena::ExternalVramDonorGuard)>,
@@ -1567,10 +1567,10 @@ impl Drop for ExecutorSession {
         self.prewarm.shutdown();
         drop(self.llm_client_cache.take());
         self.constructions.clear();
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         {
             for dev in self.shared_flux2_vae.clear() {
-                let _ = strassen::alloc::reclaim_idle(dev, true);
+                reclaim_gpu_idle(dev);
             }
         }
     }
@@ -1626,7 +1626,7 @@ impl ExecutorSession {
                 llm_client_cache.clone(),
             )),
             llm_client_cache,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae: SharedFlux2VaeCache::new(),
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             external_vram_donor: None,
@@ -1880,12 +1880,13 @@ impl ExecutorSession {
         self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
         self.sync_prewarm_context();
-        let kernels_absent = if cfg!(feature = "cuda") || self.wasm_plugin.is_some() {
-            String::new()
-        } else {
-            "cozy-runtime built without `--features cuda`; offline planning and IPC contract active"
-                .to_owned()
-        };
+        let kernels_absent =
+            if cfg!(any(feature = "cuda", feature = "metal")) || self.wasm_plugin.is_some() {
+                String::new()
+            } else {
+                "cozy-runtime built without `--features cuda` or `--features metal`; offline planning and IPC contract active"
+                    .to_owned()
+            };
         let reg = KernelRegistry::native_inventory();
         let stages = serde_json::to_value([("init_registry", 0.1_f64)]).unwrap_or(Value::Null);
         let fields = serde_json::to_value(StartFields {
@@ -4506,10 +4507,10 @@ impl ExecutorSession {
             self.prepared_quantize.retain(|_, p| p.construction != *name);
             self.wasm_prepared.retain(|_, p| p.construction != *name);
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         if self.constructions.is_empty() {
             for dev in self.shared_flux2_vae.clear() {
-                let _ = strassen::alloc::reclaim_idle(dev, true);
+                reclaim_gpu_idle(dev);
             }
         }
         self.evict_idle_llm_client_if_quiescent();
@@ -4561,13 +4562,13 @@ impl ExecutorSession {
         }
         loaded.warm_level = Some(map.level);
         if map.level == Level::Ram {
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "metal"))]
             if !self.has_active_gpu_construction() {
                 for dev in self
                     .shared_flux2_vae
                     .visit_all(|entry| entry.engine.release_ephemeral_buffers())
                 {
-                    let _ = strassen::alloc::reclaim_idle(dev, true);
+                    reclaim_gpu_idle(dev);
                 }
             }
             self.enforce_host_ram_budget();
@@ -5854,7 +5855,7 @@ impl ExecutorSession {
         } else {
             run_gpu_pipeline(
                 loaded,
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "metal"))]
                 &self.shared_flux2_vae,
                 &invoke,
                 &devices,
@@ -6044,6 +6045,15 @@ impl ExecutorSession {
                 return Some(total);
             }
         }
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        if !self.config.cpu_smoke_mode
+            && let Ok(pool) = varena::metal::MetalBufferPool::system_default(None)
+        {
+            let total = pool.recommended_max_working_set_bytes() as u64;
+            if total > 0 {
+                return Some(total);
+            }
+        }
         None
     }
 }
@@ -6141,6 +6151,7 @@ fn unwrap_optional_schema(schema: &Value) -> &Value {
 
 enum InvokeError {
     Io(io::Error),
+    #[cfg_attr(all(feature = "metal", not(feature = "cuda")), allow(dead_code))]
     CudaUnavailable(String),
     Categorized {
         code: &'static str,
@@ -6342,6 +6353,61 @@ fn resolve_live_sm_arch(
     })
 }
 
+/// Construct a live GPU [`strassen::engine::Engine`] for the compiled backend (`cuda` or `metal`).
+#[cfg(any(feature = "cuda", feature = "metal"))]
+pub(crate) fn build_gpu_engine(
+    device: i32,
+    sidecar_path: &Path,
+    vram_cap_bytes: Option<u64>,
+    vmm_streaming: bool,
+) -> Result<Arc<strassen::engine::Engine>> {
+    let mut cfg = strassen::engine::EngineConfig::new()
+        .with_device(device)
+        .with_vmm_streaming(vmm_streaming)
+        .with_optional_vram_budget_bytes(vram_cap_bytes);
+    if !sidecar_path.as_os_str().is_empty() {
+        cfg = cfg.with_sidecar_path(sidecar_path);
+    }
+    #[cfg(feature = "cuda")]
+    {
+        strassen::engine::Engine::cuda(cfg)
+    }
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    {
+        strassen::engine::Engine::metal(cfg)
+    }
+}
+
+/// Reclaim idle GPU VMM pages on CUDA (no-op on Apple Silicon Metal unified memory).
+#[cfg(any(feature = "cuda", feature = "metal"))]
+pub(crate) fn reclaim_gpu_idle(device: i32) {
+    #[cfg(feature = "cuda")]
+    {
+        let _ = strassen::alloc::reclaim_idle(device, true);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = device;
+    }
+}
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+fn unsupported_on_metal_err(family: ModelFamily) -> InvokeError {
+    InvokeError::ExecutionFailed(format!(
+        "model family {family:?} is not yet enabled on the Metal backend (supported: sdxl, flux-2)"
+    ))
+}
+
+/// Prepare Metal execution parameters without requiring NVIDIA `CUDA_VISIBLE_DEVICES` or per-SM
+/// CUDA sidecars: resolves `strassen_kernels_apple.metallib` if present (leaving an empty path so
+/// `Engine::metal` can fall back cleanly to dev `.metal` source or report its standard diagnostic).
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+fn probe_metal_runtime_ready(sidecar_override: Option<&Path>) -> (i32, PathBuf) {
+    let metallib_path =
+        strassen::metal_ffi::discover_metallib_path(sidecar_override).unwrap_or_default();
+    (0, metallib_path)
+}
+
 #[cfg(feature = "cuda")]
 fn probe_cuda_runtime_ready(
     loaded: &LoadedConstruction,
@@ -6403,6 +6469,11 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
 ) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
+    #[cfg(feature = "metal")]
+    {
+        Err(unsupported_on_metal_err(loaded.family()))
+    }
+    #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
         loaded.variant_name(),
@@ -6481,6 +6552,11 @@ fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
 ) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
+    #[cfg(feature = "metal")]
+    {
+        Err(unsupported_on_metal_err(loaded.family()))
+    }
+    #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} upscale ({} blocks verified)",
         loaded.variant_name(),
@@ -6557,6 +6633,11 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
 ) -> std::result::Result<crate::orbit_app::OrbitOutput, InvokeError> {
+    #[cfg(feature = "metal")]
+    {
+        Err(unsupported_on_metal_err(loaded.family()))
+    }
+    #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute orbit over {}",
         loaded.variant_name(),
@@ -6633,6 +6714,11 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
 ) -> std::result::Result<crate::ltx25_app::Ltx25Output, InvokeError> {
+    #[cfg(feature = "metal")]
+    {
+        Err(unsupported_on_metal_err(loaded.family()))
+    }
+    #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
         loaded.variant_name(),
@@ -6709,6 +6795,11 @@ fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
 ) -> std::result::Result<crate::kandinsky_6_app::Kandinsky6Output, InvokeError> {
+    #[cfg(feature = "metal")]
+    {
+        Err(unsupported_on_metal_err(loaded.family()))
+    }
+    #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
         loaded.variant_name(),
@@ -6798,6 +6889,11 @@ fn run_hy_nomas_gpu_dispatch<W: Write + Send>(
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
 ) -> std::result::Result<crate::hy_nomas_app::HyNomasOutput, InvokeError> {
+    #[cfg(feature = "metal")]
+    {
+        Err(unsupported_on_metal_err(loaded.family()))
+    }
+    #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
         loaded.variant_name(),
@@ -6890,6 +6986,11 @@ fn run_upscale_dat2_gpu_dispatch<W: Write>(
     _cancel_flag: &AtomicBool,
     _writer: &mut W,
 ) -> std::result::Result<crate::upscale_dat2_app::UpscaleDat2Output, InvokeError> {
+    #[cfg(feature = "metal")]
+    {
+        Err(unsupported_on_metal_err(loaded.family()))
+    }
+    #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
         loaded.variant_name(),
@@ -6963,6 +7064,11 @@ fn run_relayvsr_gpu_dispatch<W: Write>(
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
 ) -> std::result::Result<crate::relayvsr_app::RelayVsrOutput, InvokeError> {
+    #[cfg(feature = "metal")]
+    {
+        Err(unsupported_on_metal_err(loaded.family()))
+    }
+    #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
         loaded.variant_name(),
@@ -7024,6 +7130,11 @@ fn run_birefnet_gpu_dispatch<W: Write>(
     _cancel_flag: &AtomicBool,
     _writer: &mut W,
 ) -> std::result::Result<crate::birefnet_app::BiRefNetOutput, InvokeError> {
+    #[cfg(feature = "metal")]
+    {
+        Err(unsupported_on_metal_err(loaded.family()))
+    }
+    #[cfg(not(feature = "metal"))]
     Err(InvokeError::CudaUnavailable(format!(
         "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
         loaded.variant_name(),
@@ -7235,7 +7346,7 @@ fn run_cpu_smoke_pipeline<W: Write>(
     })
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
 #[allow(clippy::too_many_arguments)]
 fn run_gpu_pipeline<W: Write + Send>(
     loaded: &mut LoadedConstruction,
@@ -7267,10 +7378,124 @@ fn run_gpu_pipeline<W: Write + Send>(
     _writer: &mut W,
 ) -> std::result::Result<ExecutionOutcome, InvokeError> {
     Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
+        "cozy-runtime was compiled without `--features cuda` or `--features metal`; rebuild with `--features cuda` (or `--features metal` on Apple Silicon) to execute {} ({} blocks verified)",
         loaded.variant_name(),
         loaded.block_count(),
     )))
+}
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_pipeline<W: Write + Send>(
+    loaded: &mut LoadedConstruction,
+    shared_flux2_vae: &SharedFlux2VaeCache,
+    invoke: &executor_api::Invoke,
+    _devices: &str,
+    vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    _target_arch: SmArch,
+    _target_arch_explicit: bool,
+    sidecar_override: Option<&Path>,
+    params: &GenerationParams,
+    flux2_extras: &Flux2RequestExtras,
+    sdxl_extras: &SdxlRequestExtras,
+    _qwen2_extras: &QwenImage2RequestExtras,
+    _flux3_klein_extras: &Flux3KleinRequestExtras,
+    _krea2_extras: &Krea2RequestExtras,
+    _moss_image_extras: &MossImageRequestExtras,
+    _fibo2_extras: &Fibo2RequestExtras,
+    _ideogram46_extras: &Ideogram46RequestExtras,
+    _anima_extras: &AnimaRequestExtras,
+    _hidream_o1_extras: &HiDreamO1RequestExtras,
+    _hunyuan_image_3_extras: &HunyuanImage3RequestExtras,
+    _h3_image_req: Option<&MinimaxH3ImageRequest>,
+    _ph3_image_req: Option<&PH3ImageRequest>,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> std::result::Result<ExecutionOutcome, InvokeError> {
+    let variant_name = loaded.variant_name();
+    match loaded.family() {
+        ModelFamily::Flux2 => {
+            let (device_ordinal, metallib_path) = probe_metal_runtime_ready(sidecar_override);
+            let (active_dit, active_vae) =
+                select_active_dit_and_vae(loaded, invoke, params.turbo);
+            let lora_slots = extract_flux2_lora_slots(
+                &variant_name,
+                params.turbo,
+                &active_dit,
+                loaded
+                    .slots
+                    .iter()
+                    .filter(|(k, _)| !is_slot_unbound(invoke, k))
+                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+            );
+            let (images, cancelled, peak_vram_bytes) = flux2_app::run_flux2_real_gpu_pipeline(
+                &invoke.request_id,
+                &variant_name,
+                active_dit,
+                active_vae,
+                &lora_slots,
+                &loaded.warm_runner,
+                shared_flux2_vae,
+                device_ordinal,
+                vram_budget_bytes,
+                vram_cap_bytes,
+                &metallib_path,
+                params,
+                flux2_extras,
+                llm_cfg,
+                llm_cache,
+                precomputed_override,
+                &cancel_flag,
+                writer,
+            )
+            .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                rewritten_prompt: None,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
+        ModelFamily::Sdxl => {
+            let (device_ordinal, metallib_path) = probe_metal_runtime_ready(sidecar_override);
+            let mut all_checkpoints = vec![Arc::clone(&loaded.primary_checkpoint)];
+            for (slot_name, slot) in &loaded.slots {
+                if !is_slot_unbound(invoke, slot_name) {
+                    all_checkpoints.push(Arc::clone(&slot.checkpoint));
+                }
+            }
+            let (images, cancelled, peak_vram_bytes) = crate::sdxl_app::run_sdxl_real_gpu_pipeline(
+                &invoke.request_id,
+                Arc::clone(&loaded.primary_checkpoint),
+                loaded.vae_checkpoint.clone(),
+                &all_checkpoints,
+                loaded.tokenizer.clone(),
+                loaded.tokenizer_2.clone(),
+                &loaded.warm_runner,
+                device_ordinal,
+                vram_budget_bytes,
+                vram_cap_bytes,
+                &metallib_path,
+                params,
+                sdxl_extras,
+                false,
+                &cancel_flag,
+                writer,
+            )
+            .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                rewritten_prompt: None,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
+        other => Err(unsupported_on_metal_err(other)),
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -9001,13 +9226,13 @@ fn slot_leaf_name(slot: &str) -> &str {
     slot.rsplit('.').next().unwrap_or(slot)
 }
 
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 fn is_slot_unbound(invoke: &executor_api::Invoke, slot_name: &str) -> bool {
     invoke.unbound.contains_key(slot_name)
         || invoke.unbound.contains_key(slot_leaf_name(slot_name))
 }
 
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 fn select_active_dit_and_vae(
     loaded: &LoadedConstruction,
     invoke: &executor_api::Invoke,
@@ -9587,9 +9812,23 @@ mod tests {
         assert!(invoke.ok);
         assert_eq!(invoke.request_id, "req-ipc-1");
         let outcome = invoke.outcome.expect("invoke must return typed Outcome");
-        assert_eq!(outcome.terminal, "refused");
-        assert_eq!(outcome.origin, "runtime");
-        assert_eq!(outcome.code, "cuda_kernels_unavailable");
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        {
+            assert_eq!(outcome.terminal, "failed");
+            assert_eq!(outcome.origin, "runtime");
+            assert_eq!(outcome.code, "execution_failed");
+            assert!(
+                outcome.message.contains("vae"),
+                "expected missing-vae diagnostic on Metal synthetic FLUX.2 fixture, got: {}",
+                outcome.message
+            );
+        }
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+        {
+            assert_eq!(outcome.terminal, "refused");
+            assert_eq!(outcome.origin, "runtime");
+            assert_eq!(outcome.code, "cuda_kernels_unavailable");
+        }
         assert!(invoke.metrics.is_some());
 
         // 5. Release (OOB) + clean EOF shutdown
@@ -12190,7 +12429,7 @@ mod tests {
         assert_eq!((p_max.width, p_max.height), (8192, 1024));
     }
 
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn warm_runner_cache_clears_on_map_to_ram_and_release_unload() {
         use crate::warm_cache::WarmRunnerKey;
@@ -12375,7 +12614,7 @@ mod tests {
         srv2.join().unwrap();
     }
 
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn map_ram_enforces_host_ram_budget_with_lru_eviction() {
         use crate::warm_cache::WarmRunnerKey;
@@ -14467,5 +14706,34 @@ mod tests {
         let mut p4 = json!({});
         ExecutorSession::apply_attention_kernel_pin(&mut p4, "transformer=int8");
         assert_eq!(p4["attention_backend"], "int8");
+    }
+
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    #[test]
+    fn metal_dispatch_discovers_metallib_and_reports_unsupported_families_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let metallib = dir
+            .path()
+            .join(strassen::metal_ffi::DEFAULT_METALLIB_FILENAME);
+        fs::write(&metallib, b"MTLBtest").unwrap();
+
+        let (dev_file, path_file) = probe_metal_runtime_ready(Some(&metallib));
+        assert_eq!(dev_file, 0);
+        assert_eq!(path_file, metallib);
+
+        let (dev_dir, path_dir) = probe_metal_runtime_ready(Some(dir.path()));
+        assert_eq!(dev_dir, 0);
+        assert_eq!(path_dir, metallib);
+
+        match unsupported_on_metal_err(ModelFamily::QwenImage2) {
+            InvokeError::ExecutionFailed(msg) => {
+                assert!(msg.contains("QwenImage2"), "got: {msg}");
+                assert!(
+                    msg.contains("is not yet enabled on the Metal backend (supported: sdxl, flux-2)"),
+                    "got: {msg}"
+                );
+            }
+            _ => panic!("expected ExecutionFailed"),
+        }
     }
 }

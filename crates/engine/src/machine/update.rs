@@ -324,6 +324,7 @@ impl Paths {
                     || dir.join("libvarena.dylib").is_file()
                     || dir.join("libllama.so").is_file()
                     || dir.join("libllama.dylib").is_file()
+                    || dir.join(platform::release::STRASSEN_APPLE_METALLIB).is_file()
             };
             if split.is_dir() && (has_strassen_lib(&split) || !has_strassen_lib(&flat)) {
                 return Some(fs::canonicalize(&split).unwrap_or(split));
@@ -1567,7 +1568,12 @@ impl Updates {
                         })?;
                     }
                     StrassenFileKind::Library => {
-                        super::binary::check_native_header(&item.staged).map_err(|why| {
+                        let check = if item.name == platform::release::STRASSEN_APPLE_METALLIB {
+                            super::binary::check_metallib_header(&item.staged)
+                        } else {
+                            super::binary::check_native_header(&item.staged)
+                        };
+                        check.map_err(|why| {
                             io::Error::other(Coded {
                                 code: "binary_incompatible",
                                 message: format!("{}: {why}", item.name),
@@ -1986,6 +1992,7 @@ mod tests {
             "cozy-llm",
             "libvarena.so",
             "libvarena.dylib",
+            "strassen_kernels_apple.metallib",
             "strassen-bundle.tar.gz",
         ] {
             assert!(
@@ -1998,11 +2005,15 @@ mod tests {
     #[test]
     fn strassen_dylib_staging_lib_dir_and_target_validation() {
         assert!(is_strassen_stage_file("libvarena.dylib"));
+        assert!(is_strassen_stage_file("strassen_kernels_apple.metallib"));
         for rejected in [
             "libevil.dylib",
             "libllama.dylib",
             "libggml-metal.dylib",
+            "evil.metallib",
+            "strassen_kernels_other.metallib",
             "../libvarena.dylib",
+            "../strassen_kernels_apple.metallib",
             "libstrassen_kernels_sm89.dylib",
         ] {
             assert!(
@@ -2028,6 +2039,16 @@ mod tests {
             fs::canonicalize(&flat_dir).unwrap()
         );
 
+        // Removing `libvarena.dylib` and placing `strassen_kernels_apple.metallib` in flat `../lib`
+        // also selects flat `../lib`.
+        fs::remove_file(flat_dir.join("libvarena.dylib")).unwrap();
+        fs::write(flat_dir.join("strassen_kernels_apple.metallib"), b"MTLBtest").unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            paths.strassen_lib_dir().unwrap(),
+            fs::canonicalize(&flat_dir).unwrap()
+        );
+
         // Once split holds `libllama.dylib`, `strassen_lib_dir` prefers split.
         fs::write(split_dir.join("libllama.dylib"), b"llama-dylib").unwrap();
         #[cfg(unix)]
@@ -2036,9 +2057,11 @@ mod tests {
             fs::canonicalize(&split_dir).unwrap()
         );
 
-        // `strassen_target` routes valid macOS dylibs to the library dir and refuses traversal/sidecars.
+        // `strassen_target` routes valid macOS dylibs and `strassen_kernels_apple.metallib`
+        // to the library dir and refuses traversal/sidecars.
         for lib in [
             "libvarena.dylib",
+            "strassen_kernels_apple.metallib",
             "libllama.dylib",
             "libmtmd.dylib",
             "libggml-metal.dylib",
@@ -2047,8 +2070,16 @@ mod tests {
                 .strassen_target(lib, platform::release::StrassenFileKind::Library)
                 .unwrap();
             assert_eq!(target.file_name().and_then(|n| n.to_str()), Some(lib));
+            #[cfg(unix)]
+            assert_eq!(target.parent().unwrap(), fs::canonicalize(&split_dir).unwrap());
         }
-        for bad in ["../libllama.dylib", "sub/libggml.dylib", "libstrassen_kernels_sm89.dylib"] {
+        for bad in [
+            "../libllama.dylib",
+            "../strassen_kernels_apple.metallib",
+            "sub/libggml.dylib",
+            "libstrassen_kernels_sm89.dylib",
+            "strassen_kernels_other.metallib",
+        ] {
             assert!(
                 paths
                     .strassen_target(bad, platform::release::StrassenFileKind::Library)
@@ -2056,6 +2087,20 @@ mod tests {
                 "expected strassen_target to refuse {bad}"
             );
         }
+
+        // `check_metallib_header` accepts valid MTLB magic and rejects corrupt or truncated payloads.
+        let valid_metallib = dir.path().join("valid.metallib");
+        let invalid_metallib = dir.path().join("invalid.metallib");
+        let truncated_metallib = dir.path().join("truncated.metallib");
+        let empty_metallib = dir.path().join("empty.metallib");
+        fs::write(&valid_metallib, b"MTLB\x00\x00\x01\x00").unwrap();
+        fs::write(&invalid_metallib, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        fs::write(&truncated_metallib, b"MTL").unwrap();
+        fs::write(&empty_metallib, b"").unwrap();
+        assert!(super::super::binary::check_metallib_header(&valid_metallib).is_ok());
+        assert!(super::super::binary::check_metallib_header(&invalid_metallib).is_err());
+        assert!(super::super::binary::check_metallib_header(&truncated_metallib).is_err());
+        assert!(super::super::binary::check_metallib_header(&empty_metallib).is_err());
     }
 
     fn host_version_binary() -> Option<PathBuf> {

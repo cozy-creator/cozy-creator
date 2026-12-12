@@ -19,6 +19,8 @@ path = "src/bin/bench_sdxl.rs"
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar / varena VMM execution for UNet & Conv2d VAE.
 cuda = ["strassen/cuda", "strassen-components/cuda"]
+# Real Apple Silicon Metal / MPS execution for SDXL UNet & Conv2d VAE.
+metal = ["strassen/metal", "strassen-components/metal"]
 
 [dependencies]
 clap.workspace = true

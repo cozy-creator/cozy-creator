@@ -399,10 +399,10 @@ pub fn timestep_sinusoidal_bf16(value: f32, dim: usize) -> Vec<u8> {
         .expect("flux-2 timestep_sinusoidal_bf16 requires finite timestep and positive even dim")
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub mod gpu {
-    //! Live CUDA FLUX.2 execution runner powered 100% by `strassen::v1` (`Engine`, `WeightLoader`,
-    //! `StreamedBlocks`, `StepCtx`, `StepGraph`).
+    //! Live GPU (CUDA or Apple Silicon Metal) FLUX.2 execution runner powered 100% by `strassen::v1`
+    //! (`Engine`, `WeightLoader`, `StreamedBlocks`, `StepCtx`, `StepGraph`).
 
     use std::fs::File;
     use std::io::Write;
@@ -496,12 +496,23 @@ pub mod gpu {
             let total_t0 = Instant::now();
             let mut ecfg = EngineConfig::new()
                 .with_device(config.device)
-                .with_sidecar_path(&config.sidecar_path)
                 .with_vmm_streaming(config.use_vmm);
+            if !config.sidecar_path.as_os_str().is_empty() {
+                ecfg = ecfg.with_sidecar_path(&config.sidecar_path);
+            }
             if let Some(lim) = config.vram_limit_bytes {
                 ecfg = ecfg.with_vram_budget_bytes(lim);
             }
-            let engine = Engine::cuda(ecfg)?;
+            let engine = {
+                #[cfg(feature = "cuda")]
+                {
+                    Engine::cuda(ecfg)?
+                }
+                #[cfg(all(feature = "metal", not(feature = "cuda")))]
+                {
+                    Engine::metal(ecfg)?
+                }
+            };
             let process_init_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
 
             let quant_policy = match config.weight_lane {
@@ -603,19 +614,20 @@ pub mod gpu {
             ctx.upload_bf16_into(&mut state.latent_x, &lat_bytes)?;
             ctx.upload_bf16_into(&mut state.text_embeds, &txt_bytes)?;
 
+            let use_graphs = config.use_graphs && engine.is_cuda();
             Ok(Self {
                 engine,
                 ctx,
                 transformer,
                 state,
-                graph: StepGraph::new(config.use_graphs),
+                graph: StepGraph::new(use_graphs),
                 width,
                 height,
                 ref_grids: Vec::new(),
                 attn_backend: config.attn_backend,
                 weight_lane,
                 synthetic,
-                use_graphs: config.use_graphs,
+                use_graphs,
                 process_init_ms,
                 weight_setup_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
                 loaded_sigmas: loaded_inputs.as_ref().and_then(|li| li.sigmas.clone()),

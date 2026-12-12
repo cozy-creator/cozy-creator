@@ -19,6 +19,8 @@ path = "src/bin/bench_flux2.rs"
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + VMM GPU execution.
 cuda = ["strassen/cuda", "strassen-components/cuda"]
+# Real Apple Silicon Metal / MPS GPU execution for FLUX.2 (`flux-2-klein-4b`, etc.).
+metal = ["strassen/metal", "strassen-components/metal"]
 
 [dependencies]
 clap.workspace = true

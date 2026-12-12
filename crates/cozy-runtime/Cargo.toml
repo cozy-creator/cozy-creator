@@ -49,6 +49,15 @@ cuda = [
     "steppe-h3-video/cuda",
     "upscale-dat2/cuda",
 ]
+# Real Apple Silicon Metal / MPS GPU execution for SDXL and FLUX.2 (`flux-2-klein-4b`, etc.).
+metal = [
+    "dep:varena",
+    "varena/metal",
+    "strassen/metal",
+    "strassen-components/metal",
+    "sdxl/metal",
+    "flux-2/metal",
+]
 
 [dependencies]
 api = { workspace = true, default-features = false }

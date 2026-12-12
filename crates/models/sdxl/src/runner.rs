@@ -105,9 +105,9 @@ pub struct SdxlBenchReport {
     pub pixel_stats: Option<PixelIntegrityStats>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub mod gpu {
-    //! Live CUDA SDXL UNet + Conv2d VAE runner powered 100% by `strassen::v1`.
+    //! Live GPU (CUDA or Apple Silicon Metal) SDXL UNet + Conv2d VAE runner powered 100% by `strassen::v1`.
 
     use std::fs::File;
     use std::io::Write;
@@ -193,12 +193,14 @@ pub mod gpu {
             let t0 = Instant::now();
             let mut ecfg = EngineConfig::new()
                 .with_device(config.device)
-                .with_sidecar_path(&config.sidecar_path)
                 .with_vmm_streaming(config.use_vmm);
+            if !config.sidecar_path.as_os_str().is_empty() {
+                ecfg = ecfg.with_sidecar_path(&config.sidecar_path);
+            }
             if let Some(lim) = config.vram_limit_bytes {
                 ecfg = ecfg.with_vram_budget_bytes(lim);
             }
-            let engine = Engine::cuda(ecfg).map_err(|e| SdxlError::Cuda(e.to_string()))?;
+            let engine = build_gpu_engine(ecfg)?;
 
             let (checkpoint, model_cfg, loader) = if let Some(ck) = preopened_checkpoint {
                 let mc = SdxlConfig::from_component(ck.component("unet")?)?;
@@ -268,20 +270,21 @@ pub mod gpu {
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
 
             let is_synthetic = checkpoint.is_none();
+            let use_graphs = config.use_graphs && engine.is_cuda();
             Ok(Self {
                 engine,
                 loaded: Some(LoadedUnet {
                     ctx,
                     unet,
                     state,
-                    graph: StepGraph::new(config.use_graphs),
+                    graph: StepGraph::new(use_graphs),
                 }),
                 checkpoint,
                 width: config.width,
                 height: config.height,
                 initial_upload_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 synthetic: is_synthetic,
-                use_graphs: config.use_graphs,
+                use_graphs,
             })
         }
 
@@ -479,13 +482,26 @@ pub mod gpu {
         }
     }
 
+    fn build_gpu_engine(ecfg: EngineConfig) -> Result<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            Engine::cuda(ecfg).map_err(|e| SdxlError::Cuda(e.to_string()))
+        }
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        {
+            Engine::metal(ecfg).map_err(|e| SdxlError::Cuda(e.to_string()))
+        }
+    }
+
     /// Run standalone `--decode-only` GPU Conv2d VAE decode (SDXL `z=4` & FLUX.2 `z=32`).
     pub fn run_decode_only(config: &SdxlBenchConfig) -> Result<SdxlBenchReport> {
-        let ecfg = EngineConfig::new()
+        let mut ecfg = EngineConfig::new()
             .with_device(config.device)
-            .with_sidecar_path(&config.sidecar_path)
             .with_vmm_streaming(false);
-        let engine = Engine::cuda(ecfg).map_err(|e| SdxlError::Cuda(e.to_string()))?;
+        if !config.sidecar_path.as_os_str().is_empty() {
+            ecfg = ecfg.with_sidecar_path(&config.sidecar_path);
+        }
+        let engine = build_gpu_engine(ecfg)?;
         let store = config.vae_store_path.as_ref().or(config.store_path.as_ref());
         let decoder = if let Some(path) = store {
             let ck = Arc::new(Checkpoint::folder(path, None)?);

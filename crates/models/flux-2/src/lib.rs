@@ -32,7 +32,7 @@ use strassen_media::image::encode_png_rgb;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::adapter::AttentionBackend;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -1992,7 +1992,7 @@ mod noise_unit_tests {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub(crate) fn attn_backend_to_v1(b: runner::AttnBackend) -> AttentionBackend {
     match b {
         runner::AttnBackend::Auto => AttentionBackend::Auto,

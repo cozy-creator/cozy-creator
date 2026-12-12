@@ -501,7 +501,7 @@ impl StepGraph {
     ) -> Result<GraphRunOutcome> {
         ctx.check_cancelled()?;
         ctx.ensure_scratch_slab_materialized()?;
-        if !self.enabled {
+        if !self.enabled || ctx.engine().is_metal() {
             record(ctx)?;
             self.stats.eager_runs += 1;
             return Ok(GraphRunOutcome::Eager);

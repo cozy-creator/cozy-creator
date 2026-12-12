@@ -366,20 +366,47 @@ pub(crate) struct Im2ColParams {
 }
 
 /// Ordered search paths for the precompiled `strassen_kernels_apple.metallib`.
+///
+/// Checks, in priority order:
+/// 1. Explicit override path (file or directory containing `strassen_kernels_apple.metallib`)
+/// 2. `STRASSEN_METALLIB_PATH` environment variable (file or directory)
+/// 3. `<exe_dir>/strassen_kernels_apple.metallib`
+/// 4. `<exe_dir>/../lib/cozy/strassen/strassen_kernels_apple.metallib`
+/// 5. `<exe_dir>/../lib/strassen_kernels_apple.metallib`
+/// 6. `<exe_dir>/lib/strassen_kernels_apple.metallib`
+/// 7. `<CARGO_MANIFEST_DIR>/csrc/metal/strassen_kernels_apple.metallib` (dev build fallback)
 pub fn metallib_search_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let push_path_or_dir = |out: &mut Vec<PathBuf>, p: &Path| {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        if p.is_dir() {
+            out.push(p.join(DEFAULT_METALLIB_FILENAME));
+        } else {
+            out.push(p.to_path_buf());
+        }
+    };
     if let Some(p) = explicit {
-        out.push(p.to_path_buf());
+        push_path_or_dir(&mut out, p);
     }
     if let Ok(env_path) = std::env::var("STRASSEN_METALLIB_PATH")
         && !env_path.is_empty()
     {
-        out.push(PathBuf::from(env_path));
+        push_path_or_dir(&mut out, Path::new(&env_path));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         out.push(dir.join(DEFAULT_METALLIB_FILENAME));
+        out.push(
+            dir.join("..")
+                .join("lib")
+                .join("cozy")
+                .join("strassen")
+                .join(DEFAULT_METALLIB_FILENAME),
+        );
+        out.push(dir.join("..").join("lib").join(DEFAULT_METALLIB_FILENAME));
         out.push(dir.join("lib").join(DEFAULT_METALLIB_FILENAME));
     }
     out.push(
@@ -389,6 +416,13 @@ pub fn metallib_search_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
             .join(DEFAULT_METALLIB_FILENAME),
     );
     out
+}
+
+/// Locate the first existing `strassen_kernels_apple.metallib` across [`metallib_search_candidates`].
+pub fn discover_metallib_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    metallib_search_candidates(explicit)
+        .into_iter()
+        .find(|cand| cand.is_file())
 }
 
 /// Ordered search paths for the MSL source fallback (`strassen_kernels.metal`) in dev builds.
@@ -2149,5 +2183,57 @@ mod tests {
         );
         let lib_candidates = metallib_search_candidates(Some(Path::new("/tmp/custom.metallib")));
         assert_eq!(lib_candidates[0], PathBuf::from("/tmp/custom.metallib"));
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            assert!(lib_candidates.contains(&dir.join(DEFAULT_METALLIB_FILENAME)));
+            assert!(
+                lib_candidates.contains(
+                    &dir.join("..")
+                        .join("lib")
+                        .join("cozy")
+                        .join("strassen")
+                        .join(DEFAULT_METALLIB_FILENAME)
+                )
+            );
+            assert!(
+                lib_candidates
+                    .contains(&dir.join("..").join("lib").join(DEFAULT_METALLIB_FILENAME))
+            );
+        }
+        // Empty explicit path must not inject a bogus empty candidate.
+        let empty_explicit = metallib_search_candidates(Some(Path::new("")));
+        assert!(empty_explicit.iter().all(|p| !p.as_os_str().is_empty()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_live_device_smoke_if_available() {
+        use crate::v1::ctx::StepCtx;
+        use crate::v1::engine::{Engine, EngineConfig};
+        use crate::v1::nn;
+
+        let engine = match Engine::metal(EngineConfig::new()) {
+            Ok(e) => e,
+            Err(Error::Unsupported(reason)) => {
+                // Virtualized macOS CI VMs may not expose an Apple Silicon Metal GPU; skip cleanly.
+                eprintln!("[strassen-metal] skipping live GPU smoke test: {reason}");
+                return;
+            }
+            Err(err) => panic!("unexpected Engine::metal initialization error: {err}"),
+        };
+        assert!(engine.is_metal());
+        let ctx = StepCtx::with_engine(engine, 1024 * 1024).expect("metal StepCtx");
+        let input = [0.0f32, 1.0, -1.0, 2.0];
+        let x = ctx.from_host_f32(&input, [1, 4]).expect("upload f32");
+        let y = nn::silu(&ctx, &x).expect("metal silu");
+        let out = ctx.to_host_f32(&y).expect("readback f32");
+        for (&xi, &yi) in input.iter().zip(out.iter()) {
+            let expected = xi / (1.0 + (-xi).exp());
+            assert!(
+                (yi - expected).abs() < 1e-4,
+                "metal silu mismatch for {xi}: got {yi}, expected {expected}"
+            );
+        }
     }
 }

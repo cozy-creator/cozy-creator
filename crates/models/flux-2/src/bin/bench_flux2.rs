@@ -133,7 +133,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
     run_bench_flux2(cfg, cli.json)
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn run_bench_flux2(cfg: Flux2BenchConfig, json: bool) -> strassen::Result<()> {
     let mut runner = flux_2::runner::gpu::Flux2GpuRunner::build(&cfg)?;
     let mut report = runner.run_benchmark(&cfg)?;
@@ -195,10 +195,10 @@ fn run_bench_flux2(cfg: Flux2BenchConfig, json: bool) -> strassen::Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
 fn run_bench_flux2(_cfg: Flux2BenchConfig, _json: bool) -> strassen::Result<()> {
     Err(strassen::Error::CudaUnavailable(
-        "bench_flux2 was built without `--features cuda`; rebuild with `cargo build --release -p flux-2 --features cuda`"
+        "bench_flux2 was built without `--features cuda` or `--features metal`; rebuild with `cargo build --release -p flux-2 --features cuda` (or `--features metal` on Apple Silicon)"
             .into(),
     ))
 }

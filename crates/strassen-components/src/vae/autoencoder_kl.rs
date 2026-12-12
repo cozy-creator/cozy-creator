@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -1948,8 +1948,8 @@ impl Flux2Vae {
         let has_encoder = load_encoder && comp.tensors.iter().any(|t| t.key.starts_with("encoder."));
         let has_decoder = load_decoder && comp.tensors.iter().any(|t| t.key.starts_with("decoder."));
 
-        #[cfg(feature = "cuda")]
-        if engine.is_cuda() {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        if engine.is_cuda() || engine.is_metal() {
             let encoder = if has_encoder {
                 let l = WeightLoader::from_checkpoint_live(
                     Arc::clone(&engine),
@@ -2194,7 +2194,7 @@ impl Flux2Vae {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub mod gpu {
     //! Live GPU `AutoencoderKL` / `AutoencoderKLFlux2` Conv2d VAE encoder & decoder on
     //! `strassen::v1`.
