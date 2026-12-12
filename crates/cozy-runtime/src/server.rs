@@ -10856,6 +10856,7 @@ mod tests {
 
         let mut session = ExecutorSession::new(ServerConfig {
             default_vram_bytes: 24 * 1024 * 1024 * 1024,
+            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(session.handle_command(Command::Hello).unwrap().ok);
@@ -11208,6 +11209,7 @@ mod tests {
         let mut session = ExecutorSession::new(ServerConfig {
             default_vram_bytes: 24 * 1024 * 1024 * 1024,
             root: Some(store_root.clone()),
+            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(session.handle_command(Command::Hello).unwrap().ok);
