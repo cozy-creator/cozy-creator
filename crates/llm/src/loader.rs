@@ -1717,9 +1717,23 @@ impl GgufMetadataPlan {
         self.tensors.iter().map(|t| t.nbytes).sum()
     }
 
-    /// Effective GGUF alignment (`general.alignment` KV entry if present, else 32).
+    /// Returns `true` when at least one tensor in this plan requires CPU decoding/transcoding
+    /// from a non-`ggml.*` TensorFS encoding (`fp8.*`, `int8.*`, `int8.convrot`, etc.) and
+    /// therefore benefits from the `<root>/gguf-cache/` disk cache on warm reloads.
+    pub fn has_transcoded_tensors(&self) -> bool {
+        self.tensors.iter().any(|t| {
+            matches!(
+                t.read_mode,
+                TensorReadMode::TranscodeEncodedToQ8_0 { .. }
+                    | TensorReadMode::DecodeEncodedLogical { .. }
+                    | TensorReadMode::PromoteEncodedToF32 { .. }
+            )
+        })
+    }
+
+    /// Effective GGUF alignment (last `general.alignment` KV entry if present, else 32).
     pub fn alignment(&self) -> Result<u64> {
-        for (k, v) in &self.kv {
+        for (k, v) in self.kv.iter().rev() {
             if k == "general.alignment" {
                 let a = match v {
                     GgufValue::Uint32(n) => u64::from(*n),
@@ -2040,24 +2054,43 @@ impl GgufMetadataPlan {
         Ok(())
     }
 
-    /// Serialize the in-memory GGUF v3 header (magic, version, KV table, tensor info table,
-    /// alignment padding) for verification or tooling — never written to disk by `cozy-llm`.
-    pub fn encode_gguf_header(&self) -> Result<Vec<u8>> {
+    /// Serialize the complete GGUF v3 header plus exact aligned tensor layout metadata
+    /// (deduplicating KV keys using last-write-wins semantics matching `gguf_set_val_*` so
+    /// `gguf_init_from_file` accepts the resulting `.gguf` file cleanly).
+    pub fn encode_gguf_header_and_layout(&self) -> Result<GgufFileLayout> {
         let align = self.alignment()?;
+
+        // Deduplicate KV entries keeping the last value per key at the key's first-seen slot,
+        // matching `gguf_set_val_*` overwrite semantics in `build_gguf_context`.
+        let mut key_slot: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut dedup_kv: Vec<(&str, &GgufValue)> = Vec::with_capacity(self.kv.len());
+        for (key, val) in &self.kv {
+            if let Some(&slot) = key_slot.get(key.as_str()) {
+                dedup_kv[slot].1 = val;
+            } else {
+                let slot = dedup_kv.len();
+                key_slot.insert(key.as_str(), slot);
+                dedup_kv.push((key.as_str(), val));
+            }
+        }
+
+        let kv_count = dedup_kv.len() as u64;
         let mut out = Vec::with_capacity(4096);
         out.extend_from_slice(b"GGUF");
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
-        out.extend_from_slice(&(self.kv.len() as u64).to_le_bytes());
+        out.extend_from_slice(&kv_count.to_le_bytes());
 
-        for (key, val) in &self.kv {
+        for (key, val) in dedup_kv {
             write_gguf_string(key, &mut out);
             out.extend_from_slice(&val.wire_tag().to_le_bytes());
             val.write_gguf_payload(&mut out);
         }
 
         let mut data_offset = 0u64;
+        let mut tensor_offsets = Vec::with_capacity(self.tensors.len());
         for t in &self.tensors {
+            tensor_offsets.push(data_offset);
             write_gguf_string(&t.llama_name, &mut out);
             out.extend_from_slice(&(t.ne.len() as u32).to_le_bytes());
             for &d in &t.ne {
@@ -2068,13 +2101,47 @@ impl GgufMetadataPlan {
             let end = data_offset
                 .checked_add(t.nbytes)
                 .ok_or_else(|| LoadError::Metadata("tensor offset overflow".into()))?;
-            data_offset = end.next_multiple_of(align);
+            data_offset = end
+                .checked_next_multiple_of(align)
+                .ok_or_else(|| LoadError::Metadata("tensor offset alignment overflow".into()))?;
         }
 
-        let padded = (out.len() as u64).next_multiple_of(align) as usize;
+        let padded = (out.len() as u64)
+            .checked_next_multiple_of(align)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| LoadError::Metadata("GGUF header alignment overflow".into()))?;
         out.resize(padded, 0);
-        Ok(out)
+        let expected_total_len = (out.len() as u64)
+            .checked_add(data_offset)
+            .ok_or_else(|| LoadError::Metadata("GGUF total file length overflow".into()))?;
+
+        Ok(GgufFileLayout {
+            header_bytes: out,
+            alignment: align,
+            kv_count,
+            tensor_offsets,
+            total_data_bytes: data_offset,
+            expected_total_len,
+        })
     }
+
+    /// Serialize the in-memory GGUF v3 header (magic, version, KV table, tensor info table,
+    /// alignment padding).
+    pub fn encode_gguf_header(&self) -> Result<Vec<u8>> {
+        self.encode_gguf_header_and_layout().map(|l| l.header_bytes)
+    }
+}
+
+/// Complete GGUF v3 binary header and aligned data-section layout derived from a
+/// [`GgufMetadataPlan`].
+#[derive(Clone, Debug)]
+pub struct GgufFileLayout {
+    pub header_bytes: Vec<u8>,
+    pub alignment: u64,
+    pub kv_count: u64,
+    pub tensor_offsets: Vec<u64>,
+    pub total_data_bytes: u64,
+    pub expected_total_len: u64,
 }
 
 /// Promote contiguous `BF16` or `F16` bytes into `F32` little-endian bytes (`dst.len() == src.len() * 2`).
@@ -3633,12 +3700,13 @@ pub mod live {
     }
 
     #[derive(Default)]
-    struct FillState {
+    struct FillState<'a> {
         staging: Vec<u8>,
         filled_bytes: u64,
         disk_to_host_ns: u64,
         host_to_device_ns: u64,
         error: Option<String>,
+        cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
     }
 
     /// Context passed as `set_tensor_data_ud` to `llama_model_init_from_user`.
@@ -3649,15 +3717,26 @@ pub mod live {
     pub struct FillContext<'a> {
         pub checkpoint: &'a Checkpoint,
         pub plan: &'a GgufMetadataPlan,
-        state: Mutex<FillState>,
+        state: Mutex<FillState<'a>>,
     }
 
     impl<'a> FillContext<'a> {
         pub fn new(checkpoint: &'a Checkpoint, plan: &'a GgufMetadataPlan) -> Self {
+            Self::new_with_cache(checkpoint, plan, None)
+        }
+
+        pub fn new_with_cache(
+            checkpoint: &'a Checkpoint,
+            plan: &'a GgufMetadataPlan,
+            cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
+        ) -> Self {
             Self {
                 checkpoint,
                 plan,
-                state: Mutex::new(FillState::default()),
+                state: Mutex::new(FillState {
+                    cache_writer,
+                    ..FillState::default()
+                }),
             }
         }
 
@@ -3733,6 +3812,16 @@ pub mod live {
             // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
             let nbytes = unsafe { ffi::ggml_nbytes(tensor) };
             if st.staging.len() < nbytes {
+                if st.staging.capacity() < nbytes {
+                    // Drop the previous staging buffer before allocating a larger one so
+                    // growth never holds both allocations simultaneously or copies stale bytes.
+                    st.staging = Vec::new();
+                    if nbytes >= 16 * 1024 * 1024 {
+                        st.staging.reserve_exact(nbytes);
+                    } else {
+                        st.staging.reserve(nbytes);
+                    }
+                }
                 st.staging.resize(nbytes, 0);
             }
             let t_read = std::time::Instant::now();
@@ -3745,6 +3834,13 @@ pub mod live {
             }
             let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
             st.disk_to_host_ns = st.disk_to_host_ns.saturating_add(read_ns);
+
+            // Tee the transcoded bytes to the optional disk-cache write-through session while
+            // they are already hot in `st.staging` (zero extra RAM, zero duplicate transcoding).
+            let st_ref = &mut *st;
+            if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                writer.write_tensor(&name, &st_ref.staging[..nbytes]);
+            }
 
             let t_h2d = std::time::Instant::now();
             // SAFETY: `st.staging[..nbytes]` holds the exact tensor bytes for `tensor`.

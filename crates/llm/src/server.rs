@@ -44,7 +44,12 @@ use crate::engine::{
 };
 #[cfg(feature = "llama")]
 use crate::engine::live::LlamaEngine;
+#[cfg(any(feature = "llama", test))]
+use crate::engine::EngineError;
 use crate::ffi::MemoryBreakdown;
+use crate::gguf_cache::{
+    gguf_cache_key, lookup_cached_gguf, GgufCacheConfig, GgufWriteThroughSession,
+};
 use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions};
 use crate::mmproj::{checkpoint_has_vision_encoder, ensure_cached_mmproj};
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
@@ -601,6 +606,47 @@ impl TokenizerAssets {
     }
 }
 
+#[cfg(any(feature = "llama", test))]
+/// Classify an error from `LlamaEngine::load_from_gguf_file_with_plan`:
+/// - `EngineError::ModelLoad(_)` may reflect a corrupt or unreadable cached `.gguf`, so we
+///   delete `cached_path` and return `None` to fall back seamlessly to TensorFS checkpoint loading.
+/// - Post-load failures such as `EngineError::ContextInit(_)` (e.g. KV cache / context OOM) or
+///   `EngineError::Vision(_)` (`mmproj` attachment) mean the 25–30 GB cached `.gguf` on disk is
+///   healthy and MUST NOT be deleted; return `Some(refusal)` directly.
+fn handle_cached_gguf_load_error(
+    cached_path: &Path,
+    model_label: &str,
+    comp_label: &str,
+    err: EngineError,
+) -> Option<Value> {
+    match err {
+        EngineError::ModelLoad(detail) => {
+            tracing::warn!(
+                path = %cached_path.display(),
+                model = %model_label,
+                error = %detail,
+                "cached GGUF failed to load; deleting corrupt entry and falling back to TensorFS checkpoint load"
+            );
+            let _ = fs::remove_file(cached_path);
+            None
+        }
+        EngineError::Vision(vis_err) => Some(refusal(
+            "load",
+            "model_load_failed",
+            format!(
+                "failed to attach vision projector (mmproj) for model {model_label} (component {comp_label:?}): {vis_err}"
+            ),
+        )),
+        other => Some(refusal(
+            "load",
+            "model_load_failed",
+            format!(
+                "failed to initialize LLM context from cached GGUF for model {model_label} (component {comp_label:?}): {other}"
+            ),
+        )),
+    }
+}
+
 fn compute_llm_weights_fingerprint(checkpoint: &Checkpoint, component: Option<&str>) -> String {
     let target = component
         .map(str::trim)
@@ -669,6 +715,7 @@ pub struct ExecutorServer {
     root: PathBuf,
     allocator: Arc<AllocatorBridge>,
     engine_config: EngineConfig,
+    gguf_cache_config: GgufCacheConfig,
     #[cfg(all(feature = "cuda", feature = "llama"))]
     use_live_varena: bool,
     #[cfg(feature = "cuda")]
@@ -712,6 +759,7 @@ impl ExecutorServer {
             root,
             allocator,
             engine_config,
+            gguf_cache_config: GgufCacheConfig::from_env(),
             #[cfg(all(feature = "cuda", feature = "llama"))]
             use_live_varena: false,
             #[cfg(feature = "cuda")]
@@ -733,6 +781,12 @@ impl ExecutorServer {
             #[cfg(test)]
             test_hidden_state_hook: None,
         }
+    }
+
+    /// Override the on-disk transcoded `.gguf` cache policy (defaults to [`GgufCacheConfig::from_env`]).
+    pub fn with_gguf_cache_config(mut self, config: GgufCacheConfig) -> Self {
+        self.gguf_cache_config = config;
+        self
     }
 
     pub fn with_default_allocator(root: PathBuf) -> Self {
@@ -1777,42 +1831,146 @@ impl ExecutorServer {
             None
         };
 
-        #[cfg(feature = "llama")]
-        let engine = {
-            let mut load_config = self.engine_config.clone();
-            if load_config.mmproj_path.is_none()
-                && let Some(auto_mmproj) = &resolved_mmproj
-            {
-                if crate::vision::MtmdVisionContext::is_available() {
-                    load_config.mmproj_path = Some(auto_mmproj.clone());
-                } else {
-                    tracing::warn!(
-                        path = %auto_mmproj.display(),
-                        "auto-synthesized mmproj skipped because cozy-llama was compiled without libmtmd"
-                    );
-                }
+        let mut load_config = self.engine_config.clone();
+        if load_config.mmproj_path.is_none()
+            && let Some(auto_mmproj) = &resolved_mmproj
+        {
+            if crate::vision::MtmdVisionContext::is_available() {
+                load_config.mmproj_path = Some(auto_mmproj.clone());
+            } else {
+                tracing::warn!(
+                    path = %auto_mmproj.display(),
+                    "auto-synthesized mmproj skipped because cozy-llama was compiled without libmtmd"
+                );
             }
-            match LlamaEngine::load_from_checkpoint(
-                &checkpoint,
-                &plan,
-                &load_config,
-                Some(self.allocator.clone()),
-            ) {
-                Ok(mut eng) => {
-                    eng.set_metadata_plan_ms(metadata_plan_ms);
-                    eng
+        }
+
+        // Content-addressed disk cache (`<root>/gguf-cache/<cache_key>_v1.gguf`) for transcoded
+        // TensorFS checkpoints (`fp8.*`, `int8.*`, `int8.convrot`, etc.) so warm reloads after
+        // VRAM eviction bypass repeated CPU decode + Hadamard + Q8_0 transcoding.
+        let mut gguf_cache_hit = false;
+        let mut gguf_cache_write_ms: Option<f64> = None;
+        let cache_ctx = if self.gguf_cache_config.enabled
+            && plan.has_transcoded_tensors()
+            && !self.root.as_os_str().is_empty()
+        {
+            match plan.encode_gguf_header_and_layout() {
+                Ok(layout) => {
+                    let key = gguf_cache_key(&weights_fingerprint, &plan, &layout);
+                    Some((key, layout))
                 }
                 Err(err) => {
-                    return refusal(
-                        "load",
-                        "model_load_failed",
-                        format!(
-                            "failed to load LLM weights for model {model_label} (component {comp_label:?}): {err}"
-                        ),
+                    tracing::warn!(
+                        model = %model_label,
+                        error = %err,
+                        "skipping GGUF disk cache: failed to compute GGUF layout"
                     );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let cached_gguf_path = cache_ctx
+            .as_ref()
+            .and_then(|(key, layout)| lookup_cached_gguf(&self.root, key, &plan, layout));
+
+        #[cfg(feature = "llama")]
+        let engine = {
+            let mut loaded_engine: Option<LlamaEngine> = None;
+
+            if let Some(cached_path) = cached_gguf_path {
+                match LlamaEngine::load_from_gguf_file_with_plan(
+                    &cached_path,
+                    &plan,
+                    &load_config,
+                    Some(self.allocator.clone()),
+                ) {
+                    Ok(mut eng) => {
+                        eng.set_metadata_plan_ms(metadata_plan_ms);
+                        gguf_cache_hit = true;
+                        tracing::info!(
+                            path = %cached_path.display(),
+                            model = %model_label,
+                            model_load_ms = eng.load_timings().model_load_ms,
+                            mmproj = ?load_config.mmproj_path,
+                            "loaded LLM weights from disk-cached GGUF (mmap)"
+                        );
+                        loaded_engine = Some(eng);
+                    }
+                    Err(err) => {
+                        if let Some(reply) = handle_cached_gguf_load_error(
+                            &cached_path,
+                            &model_label,
+                            comp_label,
+                            err,
+                        ) {
+                            return reply;
+                        }
+                    }
+                }
+            }
+
+            if let Some(eng) = loaded_engine {
+                eng
+            } else {
+                let mut cache_session = cache_ctx.as_ref().and_then(|(key, layout)| {
+                    GgufWriteThroughSession::begin(
+                        &self.root,
+                        key,
+                        &plan,
+                        layout,
+                        &self.gguf_cache_config,
+                    )
+                });
+                match LlamaEngine::load_from_checkpoint_with_cache(
+                    &checkpoint,
+                    &plan,
+                    &load_config,
+                    Some(self.allocator.clone()),
+                    cache_session.as_mut(),
+                ) {
+                    Ok(mut eng) => {
+                        if let Some(session) = cache_session
+                            && let Some(res) = session.finish(&checkpoint, &plan)
+                        {
+                            gguf_cache_write_ms = Some(res.cache_write_ms as f64);
+                        }
+                        eng.set_metadata_plan_ms(metadata_plan_ms);
+                        eng
+                    }
+                    Err(err) => {
+                        return refusal(
+                            "load",
+                            "model_load_failed",
+                            format!(
+                                "failed to load LLM weights for model {model_label} (component {comp_label:?}): {err}"
+                            ),
+                        );
+                    }
                 }
             }
         };
+
+        #[cfg(not(feature = "llama"))]
+        {
+            let _ = &load_config;
+            if cached_gguf_path.is_some() {
+                gguf_cache_hit = true;
+            } else if let Some((key, layout)) = cache_ctx.as_ref()
+                && let Some(session) = GgufWriteThroughSession::begin(
+                    &self.root,
+                    key,
+                    &plan,
+                    layout,
+                    &self.gguf_cache_config,
+                )
+                && let Some(res) = session.finish(&checkpoint, &plan)
+            {
+                gguf_cache_write_ms = Some(res.cache_write_ms as f64);
+            }
+        }
 
         let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let snap = self.allocator.snapshot();
@@ -1829,6 +1987,9 @@ impl ExecutorServer {
             if let Some(h2d) = lt.host_to_device_ms {
                 st.push(("host_to_device_ms".to_owned(), h2d));
             }
+            if let Some(cw_ms) = gguf_cache_write_ms {
+                st.push(("gguf_cache_write_ms".to_owned(), cw_ms));
+            }
             st.push(("model_load_ms".to_owned(), lt.model_load_ms));
             st.push(("context_init_ms".to_owned(), lt.context_init_ms));
             (Some(engine.filled_bytes()), st)
@@ -1838,6 +1999,9 @@ impl ExecutorServer {
             let mut st = vec![("metadata_plan_ms".to_owned(), metadata_plan_ms)];
             if let Some(mm_ms) = mmproj_synth_ms {
                 st.push(("mmproj_synth_ms".to_owned(), mm_ms));
+            }
+            if let Some(cw_ms) = gguf_cache_write_ms {
+                st.push(("gguf_cache_write_ms".to_owned(), cw_ms));
             }
             (None, st)
         };
@@ -1898,6 +2062,7 @@ impl ExecutorServer {
             "ok": true,
             "reused": false,
             "weights_reused": false,
+            "gguf_cache_hit": gguf_cache_hit,
             "weights_fingerprint": weights_fingerprint,
             "facts": facts,
         })
@@ -4878,6 +5043,285 @@ mod tests {
         assert_eq!(
             loaded_chat_tpl.lock().unwrap().as_deref(),
             Some("{% for m in messages %}{{ m.content }}{% endfor %}")
+        );
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn transcoded_qwen3vl_disk_cache_hits_after_map_ram_eviction_and_preserves_mmproj() {
+        use executor_api::Binding;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Encoding, Header, Location, Part, Tensor,
+        };
+
+        let store_dir = tempfile::tempdir().expect("store dir");
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let store = Store::open(store_dir.path()).expect("open store");
+
+        let mut buf = Vec::<u8>::new();
+        let mut tensors = Vec::new();
+
+        // Transcoded `int8.rowwise` language-model weight (triggers `<root>/gguf-cache/`).
+        let w_off = buf.len() as u64;
+        for i in 0..(2 * 32) {
+            buf.push(((i as i8).wrapping_mul(3)) as u8);
+        }
+        buf.resize(buf.len().next_multiple_of(4096), 0);
+        let s_off = buf.len() as u64;
+        buf.extend_from_slice(&0.02f32.to_le_bytes());
+        buf.extend_from_slice(&0.03f32.to_le_bytes());
+        buf.resize(buf.len().next_multiple_of(4096), 0);
+        tensors.push(Tensor {
+            key: "blk.0.attn_q.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![2, 32],
+            body: Body::Encoded {
+                encoding: Encoding {
+                    scheme: "int8.rowwise".into(),
+                    params: BTreeMap::new(),
+                },
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: Dtype::I8,
+                        shape: vec![2, 32],
+                        chunk: 0,
+                        offset: w_off,
+                        length: 64,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![2],
+                        chunk: 0,
+                        offset: s_off,
+                        length: 8,
+                    },
+                ],
+            },
+        });
+
+        let mut push_f32 = |key: &str, shape: Vec<u64>, vals: &[f32]| {
+            let aligned = buf.len().next_multiple_of(4096);
+            buf.resize(aligned, 0);
+            let offset = buf.len() as u64;
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::F32,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length: (vals.len() * 4) as u64,
+                }),
+            });
+        };
+
+        // Vision encoder tensors for Qwen3-VL `mmproj-cache` synthesis alongside text LLM cache.
+        push_f32("model.visual.patch_embed.proj.weight", vec![4, 3, 2, 2, 2], &[0.5; 96]);
+        push_f32("model.visual.patch_embed.proj.bias", vec![4], &[0.0; 4]);
+        push_f32("model.visual.pos_embed.weight", vec![16, 4], &[0.25; 64]);
+        push_f32("model.visual.merger.norm.weight", vec![4], &[1.0; 4]);
+        push_f32("model.visual.merger.norm.bias", vec![4], &[0.0; 4]);
+        push_f32("model.visual.merger.linear_fc1.weight", vec![16, 16], &[0.25; 256]);
+        push_f32("model.visual.merger.linear_fc1.bias", vec![16], &[0.0; 16]);
+        push_f32("model.visual.merger.linear_fc2.weight", vec![6, 16], &[0.25; 96]);
+        push_f32("model.visual.merger.linear_fc2.bias", vec![6], &[0.0; 6]);
+
+        let chunk_ref = store.put_bytes(&buf).expect("put chunk");
+
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen3vl"}),
+        );
+        gguf_kv.insert(
+            "qwen3vl.block_count".into(),
+            json!({"type": "UINT32", "value": 1}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Value::Object(gguf_kv));
+        config.insert(
+            "architectures".into(),
+            json!(["Qwen3VLForConditionalGeneration"]),
+        );
+        config.insert(
+            "vision_config".into(),
+            json!({
+                "depth": 1,
+                "hidden_size": 4,
+                "intermediate_size": 8,
+                "num_heads": 2,
+                "out_hidden_size": 6,
+                "patch_size": 2,
+                "spatial_merge_size": 2,
+                "num_position_embeddings": 16,
+            }),
+        );
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let snap = store.put_bytes(&header.to_cbor().unwrap()).unwrap().id();
+
+        let mut server = ExecutorServer::with_default_allocator(root_dir.path().to_path_buf())
+            .with_gguf_cache_config(GgufCacheConfig {
+                enabled: true,
+                max_cache_bytes: 64 * 1024 * 1024,
+                min_free_headroom_bytes: 0,
+            });
+        let mut sink = Vec::new();
+
+        let make_load = || {
+            Command::Load(Box::new(Load {
+                construction: "qwen3vl".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    store: store_dir.path().to_string_lossy().into_owned(),
+                    snapshot: snap.clone(),
+                    components: vec!["text_encoder".into()],
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            }))
+        };
+        let make_evict = |req_id: &str| {
+            Command::Map(Map {
+                request_id: req_id.into(),
+                construction: "qwen3vl".into(),
+                level: Level::Ram,
+                ..Map::default()
+            })
+        };
+
+        // 1. Cold load -> cache miss, commits `<root>/gguf-cache/*.gguf` AND attaches `mmproj`.
+        let rep1 = server.handle(make_load(), &mut sink).unwrap().unwrap();
+        assert_eq!(rep1["ok"], true);
+        assert_eq!(rep1["gguf_cache_hit"], false);
+        let mmproj1 = server.constructions["qwen3vl"]
+            .mmproj_path
+            .clone()
+            .expect("mmproj must be synthesized and attached on cold load");
+
+        let cache_dir = root_dir.path().join(crate::gguf_cache::GGUF_CACHE_DIR);
+        let cached_files: Vec<PathBuf> = fs::read_dir(&cache_dir)
+            .expect("gguf-cache dir created")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+            .collect();
+        assert_eq!(cached_files.len(), 1, "exactly one cached GGUF file must exist");
+
+        // 2. Evict to RAM (simulating consumer GPU `LlmClientCheckout::drop`), then reload ->
+        //    MUST hit disk cache (`gguf_cache_hit: true`) AND preserve identical `mmproj_path`!
+        let evict1 = server.handle(make_evict("ev1"), &mut sink).unwrap().unwrap();
+        assert_eq!(evict1["ok"], true);
+        assert_eq!(server.resident_weight_count(), 0);
+
+        let rep2 = server.handle(make_load(), &mut sink).unwrap().unwrap();
+        assert_eq!(rep2["ok"], true);
+        assert_eq!(rep2["reused"], false);
+        assert_eq!(
+            rep2["gguf_cache_hit"], true,
+            "warm reload after Map(Level::Ram) must hit disk GGUF cache"
+        );
+        assert_eq!(
+            server.constructions["qwen3vl"].mmproj_path.as_ref(),
+            Some(&mmproj1),
+            "mmproj attachment must be identical on GGUF cache hit"
+        );
+
+        // 3. Corrupt cached `.gguf` + evict + reload -> MUST detect corruption, delete bad file,
+        //    fall back (`gguf_cache_hit: false`), rebuild a valid cache entry, and preserve `mmproj`!
+        fs::write(&cached_files[0], b"CORRUPT").unwrap();
+        let evict2 = server.handle(make_evict("ev2"), &mut sink).unwrap().unwrap();
+        assert_eq!(evict2["ok"], true);
+
+        let rep3 = server.handle(make_load(), &mut sink).unwrap().unwrap();
+        assert_eq!(rep3["ok"], true);
+        assert_eq!(
+            rep3["gguf_cache_hit"], false,
+            "corrupt cached GGUF must miss and fall back to checkpoint load"
+        );
+        assert_eq!(
+            server.constructions["qwen3vl"].mmproj_path.as_ref(),
+            Some(&mmproj1)
+        );
+        assert!(
+            fs::metadata(&cached_files[0]).unwrap().len() > 24,
+            "fallback load must rebuild a valid cached GGUF entry"
+        );
+    }
+
+    #[test]
+    fn cached_gguf_load_error_preserves_cache_on_context_init_and_vision_but_evicts_on_model_load()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cached = dir.path().join("healthy_v1.gguf");
+        fs::write(&cached, b"GGUF-healthy-payload").expect("write cached gguf");
+
+        // 1. `ContextInit` (e.g. KV cache OOM) MUST preserve the healthy cached `.gguf` on disk
+        //    and surface a refusal directly instead of deleting 25-30 GB of healthy cache!
+        let ctx_refusal = handle_cached_gguf_load_error(
+            &cached,
+            "qwen3vl-32b",
+            "text_encoder",
+            EngineError::ContextInit("llama_init_from_model returned null".into()),
+        )
+        .expect("ContextInit must return refusal directly");
+        assert_eq!(ctx_refusal["ok"], false);
+        assert_eq!(ctx_refusal["code"], "model_load_failed");
+        assert!(
+            cached.exists(),
+            "ContextInit failure must NOT delete healthy cached GGUF"
+        );
+
+        // 2. `Vision` (mmproj failure) MUST also preserve the healthy cached `.gguf`.
+        let vis_refusal = handle_cached_gguf_load_error(
+            &cached,
+            "qwen3vl-32b",
+            "text_encoder",
+            EngineError::Vision(crate::vision::VisionError::Mtmd("mmproj failed".into())),
+        )
+        .expect("Vision error must return refusal directly");
+        assert_eq!(vis_refusal["ok"], false);
+        assert!(
+            cached.exists(),
+            "Vision failure must NOT delete healthy cached GGUF"
+        );
+
+        // 3. `ModelLoad` (unreadable / corrupt GGUF) MUST delete the bad file and return `None`
+        //    so `on_load` falls back seamlessly to TensorFS checkpoint loading.
+        let fallback = handle_cached_gguf_load_error(
+            &cached,
+            "qwen3vl-32b",
+            "text_encoder",
+            EngineError::ModelLoad("llama_model_load_from_file returned null".into()),
+        );
+        assert!(
+            fallback.is_none(),
+            "ModelLoad failure must trigger checkpoint fallback"
+        );
+        assert!(
+            !cached.exists(),
+            "ModelLoad failure must delete corrupt cached GGUF"
         );
     }
 }

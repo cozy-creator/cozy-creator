@@ -11,8 +11,10 @@
 //!   unified GPU memory budget alongside diffusion pipelines.
 //! - [`hf_gguf`]: Zero-Python HuggingFace TensorFS `config` + tokenizer asset → GGUF KV
 //!   synthesizer (`Qwen3VL`, `Qwen3`, `Qwen3.5`, `Mistral3`, `Gemma4`).
-//! - [`loader`]: TensorFS `cozytensors` → in-memory GGUF metadata & tensor-fill bridge (never
-//!   writes a GGUF file to disk for the text LLM).
+//! - [`loader`]: TensorFS `cozytensors` → in-memory GGUF metadata & tensor-fill bridge.
+//! - [`gguf_cache`]: Content-addressed disk cache (`<root>/gguf-cache/`) for transcoded
+//!   TensorFS → GGUF v3 checkpoints (eliminating repeated CPU transcode/Hadamard walls on
+//!   warm reloads).
 //! - [`mmproj`]: Automatic zero-Python TensorFS → cached `mmproj` GGUF v3 synthesizer for
 //!   `libmtmd` vision encoders (`Qwen3VL` / `Qwen3.5` `qwen3vl_merger` and `Pixtral`).
 //! - [`vision`]: 100% safe `libmtmd` multimodal vision/video wrapper and exact Qwen3-VL /
@@ -31,6 +33,7 @@ pub mod cli;
 pub mod engine;
 pub mod ffi;
 mod ffi_gen;
+pub mod gguf_cache;
 pub mod hf_gguf;
 pub mod loader;
 pub mod mmproj;
