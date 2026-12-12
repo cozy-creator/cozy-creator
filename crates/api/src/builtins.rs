@@ -511,6 +511,54 @@ mod tests {
     }
 
     #[test]
+    fn ideogram_4_6_builtin_exposes_magic_prompt_toggle_and_on_demand_lora_slot() {
+        let builtin = find("ideogram-4-6").expect("ideogram-4-6 builtin");
+        let parsed: serde_json::Value =
+            serde_json::from_str(builtin.interface_json).expect("valid ideogram-4-6.json");
+        let entrypoints = parsed["entrypoints"]
+            .as_array()
+            .expect("entrypoints array");
+        for ep_name in ["generate", "image"] {
+            let ep = entrypoints
+                .iter()
+                .find(|e| e["name"] == ep_name)
+                .unwrap_or_else(|| panic!("missing entrypoint {ep_name}"));
+            assert_eq!(ep["invocable"]["defaults"]["request/magic_prompt"], true);
+            assert!(
+                ep["invocable"]["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p == "magic_prompt"),
+                "{ep_name} missing magic_prompt parameter"
+            );
+            let field = ep["request"]["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["name"] == "magic_prompt")
+                .unwrap_or_else(|| panic!("{ep_name} missing magic_prompt field"));
+            assert_eq!(field["default"], true);
+            assert_eq!(field["type"], "bool");
+
+            let expected_path = format!("{ep_name}.models.magic_prompt_lora");
+            let slot = ep["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["path"] == expected_path)
+                .unwrap_or_else(|| panic!("{ep_name} missing magic_prompt_lora slot"));
+            assert_eq!(
+                slot["default"],
+                "ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"
+            );
+            assert_eq!(slot["on_demand"], true);
+            assert_eq!(slot["needs"], "request.magic_prompt != false");
+            assert_eq!(slot["components"], serde_json::json!(["model"]));
+        }
+    }
+
+    #[test]
     fn legacy_python_packages_are_not_builtins() {
         for legacy in [
             // Both `hidream-o1` (#4320) and `hunyuan-image-3` (#4323) are now built-in Strassen packages.

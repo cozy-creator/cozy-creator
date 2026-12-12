@@ -52,7 +52,8 @@ use crate::gguf_cache::{
     gguf_cache_key, lookup_cached_gguf, GgufCacheConfig, GgufWriteThroughSession,
 };
 use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions};
-use crate::mmproj::{checkpoint_has_vision_encoder, ensure_cached_mmproj};
+use crate::lora::LoraOverlay;
+use crate::mmproj::{checkpoint_has_vision_encoder, ensure_cached_mmproj_with_lora};
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
 use crate::vision::MultimodalPayload;
 
@@ -683,6 +684,7 @@ struct ResidentWeightSlot {
 /// Loaded construction held in memory across requests until `Release` or process exit.
 pub struct LoadedConstruction {
     pub snapshot: String,
+    pub lora_snapshots: Vec<String>,
     pub weights_fingerprint: String,
     pub checkpoint: Checkpoint,
     pub plan: GgufMetadataPlan,
@@ -1584,8 +1586,15 @@ impl ExecutorServer {
             .first()
             .map(|b| b.snapshot.as_str())
             .unwrap_or("");
+        let incoming_lora_snapshots: Vec<String> = load
+            .models
+            .iter()
+            .skip(1)
+            .map(|b| b.snapshot.clone())
+            .collect();
         if let Some(existing) = self.constructions.get(&load.construction)
             && (incoming_snapshot.is_empty() || existing.snapshot == incoming_snapshot)
+            && existing.lora_snapshots == incoming_lora_snapshots
         {
             let fp = existing.weights_fingerprint.clone();
             let weight_bytes = existing.weight_bytes;
@@ -1654,12 +1663,86 @@ impl ExecutorServer {
             }
         };
 
+        // Optional trailing bindings (`load.models[1..]`) carry PEFT LoRA adapter checkpoints
+        // baked onto the base LLM + vision projector in FP32.
+        let lora_overlay: Option<LoraOverlay> = if load.models.len() > 1 {
+            let mut lora_sources: Vec<(Checkpoint, Option<String>)> =
+                Vec::with_capacity(load.models.len() - 1);
+            for lora_binding in &load.models[1..] {
+                if lora_binding.snapshot.is_empty() && lora_binding.view.is_none() {
+                    return refusal(
+                        "load",
+                        "invalid_load",
+                        "LoRA binding has neither snapshot digest nor inline view",
+                    );
+                }
+                let lora_label = describe_binding_label(lora_binding);
+                let lora_store_path = if lora_binding.store.is_empty() {
+                    store_path.clone()
+                } else {
+                    PathBuf::from(&lora_binding.store)
+                };
+                let lora_store = match Store::open(&lora_store_path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return refusal(
+                            "load",
+                            "store_open_failed",
+                            format!(
+                                "failed to open TensorFS store {:?} for LoRA {lora_label}: {err}",
+                                lora_store_path.display()
+                            ),
+                        );
+                    }
+                };
+                let lora_ck = match open_binding_checkpoint(&lora_store, lora_binding) {
+                    Ok(ck) => ck
+                        .with_fetcher(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
+                    Err(err) => {
+                        return refusal(
+                            "load",
+                            "checkpoint_open_failed",
+                            format!("failed to open LoRA checkpoint {lora_label}: {err}"),
+                        );
+                    }
+                };
+                let lora_comp = lora_binding.components.first().cloned();
+                lora_sources.push((lora_ck, lora_comp));
+            }
+            match LoraOverlay::from_checkpoints(lora_sources) {
+                Ok(overlay) => {
+                    tracing::info!(
+                        model = %model_label,
+                        lora_modules = overlay.total_modules(),
+                        lora_fp = %overlay.weights_fingerprint(),
+                        "prepared PEFT LoRA overlay for LLM + vision projector baking"
+                    );
+                    Some(overlay)
+                }
+                Err(err) => {
+                    return refusal(
+                        "load",
+                        "lora_load_failed",
+                        format!("failed to initialize PEFT LoRA overlay for {model_label}: {err}"),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
         // Owner decision (2026-12-10, #4297): key resident GPU LLM weights strictly by
         // `component_weights_fingerprint` so checkpoints sharing identical weights with different
         // tokenizer/chat-template/processor metadata reuse the resident GPU engine with 0s reload!
+        // When a PEFT LoRA overlay is attached, mix its fingerprint into `weights_fingerprint` so
+        // base and LoRA-baked weights NEVER alias in VRAM, GGUF disk cache, or mmproj cache.
         // Vision-encoder compatibility guard: a non-vision resident slot (`mmproj_path == None`)
         // MUST NOT be reused when the incoming checkpoint or engine config requires `mmproj`.
-        let weights_fingerprint = compute_llm_weights_fingerprint(&checkpoint, component);
+        let base_weights_fingerprint = compute_llm_weights_fingerprint(&checkpoint, component);
+        let weights_fingerprint = match lora_overlay.as_ref() {
+            Some(overlay) => overlay.combine_weights_fingerprint(&base_weights_fingerprint),
+            None => base_weights_fingerprint,
+        };
         let needs_mmproj = self.engine_config.mmproj_path.is_some()
             || checkpoint_has_vision_encoder(&checkpoint, component);
         let plan_opts = LoadPlanOptions {
@@ -1699,6 +1782,7 @@ impl ExecutorServer {
                 construction_name.clone(),
                 LoadedConstruction {
                     snapshot: binding.snapshot.clone(),
+                    lora_snapshots: incoming_lora_snapshots.clone(),
                     weights_fingerprint: weights_fingerprint.clone(),
                     checkpoint,
                     plan,
@@ -1826,7 +1910,12 @@ impl ExecutorServer {
             Some(explicit.clone())
         } else if checkpoint_has_vision_encoder(&checkpoint, component) {
             let t_mmproj = Instant::now();
-            match ensure_cached_mmproj(&checkpoint, component, &self.root) {
+            match ensure_cached_mmproj_with_lora(
+                &checkpoint,
+                component,
+                lora_overlay.as_ref(),
+                &self.root,
+            ) {
                 Ok(res) => {
                     mmproj_synth_ms = Some(t_mmproj.elapsed().as_secs_f64() * 1000.0);
                     tracing::info!(
@@ -1872,7 +1961,7 @@ impl ExecutorServer {
         let mut gguf_cache_hit = false;
         let mut gguf_cache_write_ms: Option<f64> = None;
         let cache_ctx = if self.gguf_cache_config.enabled
-            && plan.has_transcoded_tensors()
+            && (plan.has_transcoded_tensors() || lora_overlay.is_some())
             && !self.root.as_os_str().is_empty()
         {
             match plan.encode_gguf_header_and_layout() {
@@ -1945,16 +2034,21 @@ impl ExecutorServer {
                         &self.gguf_cache_config,
                     )
                 });
-                match LlamaEngine::load_from_checkpoint_with_cache(
+                match LlamaEngine::load_from_checkpoint_with_cache_and_lora(
                     &checkpoint,
                     &plan,
                     &load_config,
                     Some(self.allocator.clone()),
                     cache_session.as_mut(),
+                    lora_overlay.as_ref(),
                 ) {
                     Ok(mut eng) => {
                         if let Some(session) = cache_session
-                            && let Some(res) = session.finish(&checkpoint, &plan)
+                            && let Some(res) = session.finish_with_lora(
+                                &checkpoint,
+                                &plan,
+                                lora_overlay.as_ref(),
+                            )
                         {
                             gguf_cache_write_ms = Some(res.cache_write_ms as f64);
                         }
@@ -1987,7 +2081,8 @@ impl ExecutorServer {
                     layout,
                     &self.gguf_cache_config,
                 )
-                && let Some(res) = session.finish(&checkpoint, &plan)
+                && let Some(res) =
+                    session.finish_with_lora(&checkpoint, &plan, lora_overlay.as_ref())
             {
                 gguf_cache_write_ms = Some(res.cache_write_ms as f64);
             }
@@ -2066,6 +2161,7 @@ impl ExecutorServer {
             construction_name.clone(),
             LoadedConstruction {
                 snapshot: binding.snapshot.clone(),
+                lora_snapshots: incoming_lora_snapshots,
                 weights_fingerprint: weights_fingerprint.clone(),
                 checkpoint,
                 plan,

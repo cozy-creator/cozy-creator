@@ -36,6 +36,7 @@ mod ffi_gen;
 pub mod gguf_cache;
 pub mod hf_gguf;
 pub mod loader;
+pub mod lora;
 pub mod mmproj;
 mod model_need;
 pub mod server;

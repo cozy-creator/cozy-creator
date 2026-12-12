@@ -11,6 +11,7 @@ use strassen_components::vae::autoencoder_kl::flux2_unpatchify_bn_f32;
 use strassen_media::image::RgbImage;
 use tensorfs::format::{Body, ClassRef, Component, Dtype, Location, Tensor as TfsTensor};
 
+use crate::magic_prompt::*;
 use crate::{
     IDEOGRAM46_DEFAULT_ALPHA, IDEOGRAM46_DEFAULT_MU, IDEOGRAM46_DEFAULT_STD,
     IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_EXPECTED_TRANSFORMER_FUSED_TENSORS,
@@ -751,4 +752,109 @@ fn snap_reference_size_and_architecture_smoke() {
     let spec = model.block_graph_spec(0, &geom, QuantLane::Int8ConvRot);
     assert_eq!(spec.name, "layers.0");
     assert!(!spec.ops.is_empty());
+}
+
+#[test]
+fn magic_prompt_aspect_ratio_and_reference_shrink_match_upstream() {
+    assert_eq!(lowest_terms_aspect_ratio(1024, 1024).unwrap(), "1:1");
+    assert_eq!(lowest_terms_aspect_ratio(1920, 1080).unwrap(), "16:9");
+    assert_eq!(lowest_terms_aspect_ratio(1080, 1920).unwrap(), "9:16");
+    // Clamped to 6:1 and 1:6 inclusive.
+    assert_eq!(lowest_terms_aspect_ratio(7000, 1000).unwrap(), "6:1");
+    assert_eq!(lowest_terms_aspect_ratio(1000, 7000).unwrap(), "1:6");
+    assert_eq!(lowest_terms_aspect_ratio(6000, 1000).unwrap(), "6:1");
+    assert!(lowest_terms_aspect_ratio(0, 1024).is_err());
+
+    // References <= 1024 pass through unchanged; larger references shrink longest side to 1024.
+    assert_eq!(shrink_reference_dimensions(800, 600), (800, 600));
+    assert_eq!(shrink_reference_dimensions(1024, 1024), (1024, 1024));
+    assert_eq!(shrink_reference_dimensions(2048, 1024), (1024, 512));
+    assert_eq!(shrink_reference_dimensions(1024, 2048), (512, 1024));
+}
+
+#[test]
+fn magic_prompt_chat_formatting_t2i_and_i2i_match_upstream() {
+    let systems = Ideogram46MagicPromptSystems::default();
+    let t2i = format_magic_prompt_t2i_chat(&systems.t2i_brief, "16:9", "a red bicycle");
+    assert!(t2i.starts_with("<|im_start|>system\nYou receive short prompts"));
+    assert!(t2i.contains("<|im_end|>\n<|im_start|>user\nAspect ratio: 16:9\nPrompt: a red bicycle<|im_end|>\n<|im_start|>assistant\n"));
+
+    let i2i = format_magic_prompt_i2i_chat(
+        &systems.image_to_image,
+        "change the suit to navy wool",
+        &[(2048, 1536), (1024, 1024)],
+    )
+    .unwrap();
+    assert!(i2i.starts_with("<|im_start|>system\nYou are an image editing instruction assistant."));
+    assert!(i2i.contains(
+        "<|im_start|>user\n<__media__><__media__>REFERENCE IMAGE ASPECT RATIOS:\n  image 1: 4:3\n  image 2: 1:1\n\nUSER PROMPT:\nchange the suit to navy wool<|im_end|>\n<|im_start|>assistant\n"
+    ));
+    assert!(format_magic_prompt_i2i_chat(&systems.image_to_image, "edit", &[]).is_err());
+}
+
+#[test]
+fn magic_prompt_brief_and_caption_parsers_strip_fences_think_and_preserve_schema_order() {
+    let raw_brief = "<think>planning</think>\n```json\n{\"aspect_ratio\":\"16:9\",\"prompt\":\"medium: photograph\\nscene: A red bicycle.\"}\n```";
+    let brief = parse_magic_prompt_brief(raw_brief).unwrap();
+    assert_eq!(brief, "medium: photograph\nscene: A red bicycle.");
+    assert!(parse_magic_prompt_brief("{\"aspect_ratio\":\"1:1\",\"prompt\":\"   \"}").is_err());
+    assert!(parse_magic_prompt_brief("not json").is_err());
+
+    // T2I caption: drop aspect_ratio, drop bbox, preserve exact schema key order!
+    let raw_caption = r##"```json
+    {
+      "compositional_deconstruction": {
+        "elements": [
+          {"desc": "A vintage red bicycle", "bbox": [10, 20, 90, 80], "type": "obj", "color_palette": ["#CC0000"]},
+          {"desc": "Painted sign", "text": "CAFE", "type": "text"}
+        ],
+        "background": "Sunlit yellow plaster wall"
+      },
+      "aspect_ratio": "16:9",
+      "high_level_description": "A red bicycle leaning against a yellow wall."
+    }
+    ```"##;
+    let parsed_t2i = parse_magic_prompt_t2i_caption(raw_caption).unwrap();
+    assert_eq!(
+        parsed_t2i,
+        r##"{"high_level_description":"A red bicycle leaning against a yellow wall.","compositional_deconstruction":{"background":"Sunlit yellow plaster wall","elements":[{"type":"obj","desc":"A vintage red bicycle","color_palette":["#CC0000"]},{"type":"text","text":"CAFE","desc":"Painted sign"}]}}"##
+    );
+    assert!(!parsed_t2i.contains("aspect_ratio"));
+    assert!(!parsed_t2i.contains("bbox"));
+
+    // I2I edit instruction caption: drop target_canvas, drop extra keys, preserve exact schema key order!
+    let raw_edit = r#"<think>checking refs</think>
+    {
+      "target_canvas": "4:3",
+      "instruction_caption": {
+        "style_that_stay_the_same": [{"desc": "Natural daylight", "type": "lighting", "extra": "drop"}],
+        "high_level_instruction": "Recolor the suit to navy wool.",
+        "content_change_instructions": [{"desc": "Change suit to navy wool", "type": "obj", "bbox": [0, 0, 1, 1]}],
+        "content_that_stay_the_same": [{"desc": "Keep the tiled room", "type": "background"}],
+        "style_change_instructions": [],
+        "unknown_field": "dropped"
+      }
+    }"#;
+    let parsed_i2i = parse_magic_prompt_instruction_caption(raw_edit).unwrap();
+    assert_eq!(
+        parsed_i2i,
+        r#"{"instruction_caption":{"high_level_instruction":"Recolor the suit to navy wool.","content_change_instructions":[{"type":"obj","desc":"Change suit to navy wool"}],"content_that_stay_the_same":[{"type":"background","desc":"Keep the tiled room"}],"style_change_instructions":[],"style_that_stay_the_same":[{"type":"lighting","desc":"Natural daylight"}]}}"#
+    );
+    assert!(!parsed_i2i.contains("target_canvas"));
+    assert!(!parsed_i2i.contains("unknown_field"));
+    assert!(!parsed_i2i.contains("bbox"));
+}
+
+#[test]
+fn magic_prompt_systems_loads_from_system_prompts_json() {
+    let json = r#"{
+        "text_to_image_brief": {"description": "d1", "text": "SYS_BRIEF"},
+        "text_to_image_caption": {"description": "d2", "text": "SYS_CAPTION"},
+        "image_to_image": {"description": "d3", "text": "SYS_I2I"}
+    }"#;
+    let loaded = Ideogram46MagicPromptSystems::from_system_prompts_json(json).unwrap();
+    assert_eq!(loaded.t2i_brief, "SYS_BRIEF");
+    assert_eq!(loaded.t2i_caption, "SYS_CAPTION");
+    assert_eq!(loaded.image_to_image, "SYS_I2I");
+    assert!(Ideogram46MagicPromptSystems::from_system_prompts_json("{}").is_err());
 }

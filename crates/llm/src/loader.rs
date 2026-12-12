@@ -715,6 +715,9 @@ pub enum Qwen35VReorder {
 pub struct MappedTensor {
     /// Target llama.cpp tensor name (e.g. `blk.0.attn_q.weight`).
     pub llama_name: String,
+    /// Original TensorFS / HuggingFace tensor key (e.g. `model.language_model.layers.0.self_attn.q_proj.weight`)
+    /// when mapped from a TensorFS component, used to match PEFT LoRA overlays.
+    pub source_key: Option<String>,
     /// `ggml` type ID (`enum ggml_type`).
     pub ggml_type_id: u32,
     /// Canonical lowercase `ggml` type name (e.g. `q8_0`, `q4_k`, `f16`).
@@ -1190,6 +1193,7 @@ impl GgufMetadataPlan {
             tensor_index.insert(row.name.clone(), idx);
             tensors.push(MappedTensor {
                 llama_name: row.name,
+                source_key: None,
                 ggml_type_id: ty.id,
                 ggml_type_name: ty.name.to_owned(),
                 ne: row.ne,
@@ -1262,6 +1266,7 @@ impl GgufMetadataPlan {
             tensor_index.insert("output_norm.weight".to_owned(), idx);
             tensors.push(MappedTensor {
                 llama_name: "output_norm.weight".to_owned(),
+                source_key: None,
                 ggml_type_id: f32_ty.id,
                 ggml_type_name: f32_ty.name.to_owned(),
                 ne: vec![synth.embedding_length],
@@ -1289,6 +1294,7 @@ impl GgufMetadataPlan {
             tensor_index.insert("rope_freqs.weight".to_owned(), idx);
             tensors.push(MappedTensor {
                 llama_name: "rope_freqs.weight".to_owned(),
+                source_key: None,
                 ggml_type_id: f32_ty.id,
                 ggml_type_name: f32_ty.name.to_owned(),
                 ne: vec![count],
@@ -1488,6 +1494,7 @@ impl GgufMetadataPlan {
             tensor_index.insert(llama_name.clone(), idx);
             tensors.push(MappedTensor {
                 llama_name: llama_name.clone(),
+                source_key: Some(tensor.key.clone()),
                 ggml_type_id: ty.id,
                 ggml_type_name: ty.name.to_owned(),
                 ne,
@@ -1546,6 +1553,7 @@ impl GgufMetadataPlan {
                 tensor_index.insert(extra_name.clone(), extra_idx);
                 tensors.push(MappedTensor {
                     llama_name: extra_name,
+                    source_key: None,
                     ggml_type_id: extra_ty.id,
                     ggml_type_name: extra_ty.name.to_owned(),
                     ne: extra_ne,
@@ -1764,6 +1772,18 @@ impl GgufMetadataPlan {
         llama_name: &str,
         dst: &mut [u8],
     ) -> Result<()> {
+        self.read_tensor_bytes_with_lora(ck, None, llama_name, dst)
+    }
+
+    /// Read a tensor's raw ggml bytes from `ck` into `dst`, baking any matching PEFT LoRA
+    /// adapter delta from `lora` in FP32 before applying head permutations / target packing.
+    pub fn read_tensor_bytes_with_lora(
+        &self,
+        ck: &Checkpoint,
+        lora: Option<&crate::lora::LoraOverlay>,
+        llama_name: &str,
+        dst: &mut [u8],
+    ) -> Result<()> {
         let info = self
             .tensor(llama_name)
             .ok_or_else(|| LoadError::MissingTensor(llama_name.to_owned()))?;
@@ -1773,6 +1793,12 @@ impl GgufMetadataPlan {
                 expected: info.nbytes,
                 found: dst.len() as u64,
             });
+        }
+        if let Some(overlay) = lora
+            && let Some(source_key) = info.source_key.as_deref()
+            && overlay.matches_key(source_key)
+        {
+            return self.read_tensor_bytes_baked_lora(ck, overlay, info, source_key, dst);
         }
         match &info.read_mode {
             TensorReadMode::Direct => {
@@ -2054,6 +2080,104 @@ impl GgufMetadataPlan {
         Ok(())
     }
 
+    /// Decode a 2D weight tensor into FP32, bake matching PEFT LoRA delta(s) in HF row order,
+    /// apply any llama.cpp head permutations / Qwen3.5 V-head reorders, and pack into `dst`.
+    fn read_tensor_bytes_baked_lora(
+        &self,
+        ck: &Checkpoint,
+        lora: &crate::lora::LoraOverlay,
+        info: &MappedTensor,
+        source_key: &str,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        let llama_name = info.llama_name.as_str();
+        if info.ne.len() != 2 {
+            return Err(LoadError::Metadata(format!(
+                "LoRA baking requires a 2D weight tensor for `{llama_name}` (`{source_key}`), got ne={:?}",
+                info.ne
+            )));
+        }
+        let cols = info.ne[0];
+        let rows = info.ne[1];
+        let numel = usize::try_from(rows.checked_mul(cols).ok_or_else(|| {
+            LoadError::Metadata(format!("LoRA tensor element overflow for `{llama_name}`"))
+        })?)
+        .map_err(|_| LoadError::Metadata(format!("LoRA tensor usize overflow for `{llama_name}`")))?;
+
+        let mut f32_vals: Vec<f32> = match &info.read_mode {
+            TensorReadMode::Direct => {
+                let mut raw = vec![0u8; dst.len()];
+                read_locations_into(ck, &info.sources, &mut raw, llama_name)?;
+                decode_ggml_bytes_to_f32(&info.ggml_type_name, &raw, numel, llama_name)?
+            }
+            TensorReadMode::DecodeEncodedLogical {
+                component,
+                cozy_key,
+                logical_dtype,
+            }
+            | TensorReadMode::TranscodeEncodedToQ8_0 {
+                component,
+                cozy_key,
+                logical_dtype,
+            }
+            | TensorReadMode::PromoteEncodedToF32 {
+                component,
+                cozy_key,
+                logical_dtype,
+            } => {
+                let decoded = ck
+                    .read(component, cozy_key)
+                    .map_err(|e| wrap_checkpoint_tensor_err(ck, Some(component), cozy_key, e))?;
+                decode_logical_dtype_to_f32(logical_dtype, &decoded, numel, llama_name)?
+            }
+            TensorReadMode::PromoteDirectToF32 { source_dtype } => {
+                let mut src_total = 0usize;
+                for loc in &info.sources {
+                    src_total = src_total
+                        .checked_add(usize::try_from(loc.length).map_err(|_| {
+                            LoadError::Metadata(format!(
+                                "source chunk length overflow for `{llama_name}`"
+                            ))
+                        })?)
+                        .ok_or_else(|| {
+                            LoadError::Metadata(format!(
+                                "source byte length overflow for `{llama_name}`"
+                            ))
+                        })?;
+                }
+                let mut raw = vec![0u8; src_total];
+                read_locations_into(ck, &info.sources, &mut raw, llama_name)?;
+                decode_logical_dtype_to_f32(source_dtype, &raw, numel, llama_name)?
+            }
+            TensorReadMode::SyntheticOnesF32 | TensorReadMode::SyntheticF32Bits(_) => {
+                return Err(LoadError::Metadata(format!(
+                    "cannot bake LoRA into synthetic tensor `{llama_name}`"
+                )));
+            }
+        };
+
+        lora.apply_delta_f32(source_key, &[rows, cols], &mut f32_vals)
+            .map_err(|e| LoadError::Metadata(format!("bake LoRA `{source_key}` -> `{llama_name}`: {e}")))?;
+
+        if info.permute_heads.is_some() || info.qwen35_v_reorder.is_some() {
+            let mut f32_bytes = Vec::with_capacity(f32_vals.len() * 4);
+            for &v in &f32_vals {
+                f32_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            if let Some(heads) = info.permute_heads {
+                f32_bytes = permute_qk_rows(&f32_bytes, rows, heads)?;
+            }
+            if let Some(reorder) = info.qwen35_v_reorder {
+                f32_bytes = reorder_qwen35_v_heads(&f32_bytes, &info.ne, 4, reorder, llama_name)?;
+            }
+            for (dst_f, chunk) in f32_vals.iter_mut().zip(f32_bytes.as_chunks::<4>().0) {
+                *dst_f = f32::from_le_bytes(*chunk);
+            }
+        }
+
+        encode_f32_to_ggml_bytes(&info.ggml_type_name, &f32_vals, dst, llama_name)
+    }
+
     /// Serialize the complete GGUF v3 header plus exact aligned tensor layout metadata
     /// (deduplicating KV keys using last-write-wins semantics matching `gguf_set_val_*` so
     /// `gguf_init_from_file` accepts the resulting `.gguf` file cleanly).
@@ -2202,6 +2326,177 @@ fn pack_q8_0_block_f32(vals: &[f32; 32], dst_block: &mut [u8; 34]) {
     dst_block[0..2].copy_from_slice(&crate::mmproj::f32_to_f16(d).to_le_bytes());
     for (q, &v) in dst_block[2..34].iter_mut().zip(vals) {
         *q = (v * id).round().clamp(-127.0, 127.0) as i8 as u8;
+    }
+}
+
+/// Decode plain logical TensorFS tensor bytes (`F32`, `BF16`, `F16`) into `Vec<f32>`.
+fn decode_logical_dtype_to_f32(
+    dtype: &Dtype,
+    raw: &[u8],
+    numel: usize,
+    llama_name: &str,
+) -> Result<Vec<f32>> {
+    match dtype {
+        Dtype::F32 => {
+            if raw.len() != numel.saturating_mul(4) {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: llama_name.to_owned(),
+                    expected: (numel as u64).saturating_mul(4),
+                    found: raw.len() as u64,
+                });
+            }
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect())
+        }
+        Dtype::BF16 => {
+            if raw.len() != numel.saturating_mul(2) {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: llama_name.to_owned(),
+                    expected: (numel as u64).saturating_mul(2),
+                    found: raw.len() as u64,
+                });
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| decode::elem::bf16(u16::from_le_bytes(b)))
+                .collect())
+        }
+        Dtype::F16 => {
+            if raw.len() != numel.saturating_mul(2) {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: llama_name.to_owned(),
+                    expected: (numel as u64).saturating_mul(2),
+                    found: raw.len() as u64,
+                });
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| decode::elem::f16(u16::from_le_bytes(b)))
+                .collect())
+        }
+        other => Err(LoadError::UnsupportedEncoding {
+            tensor: llama_name.to_owned(),
+            detail: format!("LoRA baking does not support logical base dtype {other}"),
+        }),
+    }
+}
+
+/// Decode direct ggml tensor bytes (`f32`, `bf16`, `f16`, `q8_0`) into `Vec<f32>`.
+fn decode_ggml_bytes_to_f32(
+    ggml_type_name: &str,
+    raw: &[u8],
+    numel: usize,
+    llama_name: &str,
+) -> Result<Vec<f32>> {
+    match ggml_type_name {
+        "f32" => decode_logical_dtype_to_f32(&Dtype::F32, raw, numel, llama_name),
+        "bf16" => decode_logical_dtype_to_f32(&Dtype::BF16, raw, numel, llama_name),
+        "f16" => decode_logical_dtype_to_f32(&Dtype::F16, raw, numel, llama_name),
+        "q8_0" => {
+            if !numel.is_multiple_of(32) || raw.len() != (numel / 32) * 34 {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: llama_name.to_owned(),
+                    expected: ((numel / 32) * 34) as u64,
+                    found: raw.len() as u64,
+                });
+            }
+            let mut out = Vec::with_capacity(numel);
+            for blk in raw.as_chunks::<34>().0 {
+                let d = decode::elem::f16(u16::from_le_bytes([blk[0], blk[1]]));
+                for &q in &blk[2..34] {
+                    out.push(f32::from(q as i8) * d);
+                }
+            }
+            Ok(out)
+        }
+        other => Err(LoadError::UnsupportedEncoding {
+            tensor: llama_name.to_owned(),
+            detail: format!("LoRA baking does not support direct ggml type `{other}`"),
+        }),
+    }
+}
+
+/// Encode an FP32 weight buffer into `dst` in target ggml format (`f32`, `bf16`, `f16`, `q8_0`).
+fn encode_f32_to_ggml_bytes(
+    ggml_type_name: &str,
+    vals: &[f32],
+    dst: &mut [u8],
+    llama_name: &str,
+) -> Result<()> {
+    match ggml_type_name {
+        "f32" => {
+            if dst.len() != vals.len().saturating_mul(4) {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: llama_name.to_owned(),
+                    expected: (vals.len() as u64).saturating_mul(4),
+                    found: dst.len() as u64,
+                });
+            }
+            for (slot, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(vals.iter()) {
+                *slot = v.to_le_bytes();
+            }
+            Ok(())
+        }
+        "bf16" => {
+            if dst.len() != vals.len().saturating_mul(2) {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: llama_name.to_owned(),
+                    expected: (vals.len() as u64).saturating_mul(2),
+                    found: dst.len() as u64,
+                });
+            }
+            for (slot, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(vals.iter()) {
+                *slot = decode::bf16(v).to_le_bytes();
+            }
+            Ok(())
+        }
+        "f16" => {
+            if dst.len() != vals.len().saturating_mul(2) {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: llama_name.to_owned(),
+                    expected: (vals.len() as u64).saturating_mul(2),
+                    found: dst.len() as u64,
+                });
+            }
+            for (slot, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(vals.iter()) {
+                *slot = crate::mmproj::f32_to_f16(v).to_le_bytes();
+            }
+            Ok(())
+        }
+        "q8_0" => {
+            if !vals.len().is_multiple_of(32) || dst.len() != (vals.len() / 32) * 34 {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: llama_name.to_owned(),
+                    expected: ((vals.len() / 32) * 34) as u64,
+                    found: dst.len() as u64,
+                });
+            }
+            for (src_blk, dst_blk) in vals
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<34>().0.iter_mut())
+            {
+                let mut clean = [0.0f32; 32];
+                for (c, &v) in clean.iter_mut().zip(src_blk.iter()) {
+                    *c = if v.is_finite() { v } else { 0.0 };
+                }
+                pack_q8_0_block_f32(&clean, dst_blk);
+            }
+            Ok(())
+        }
+        other => Err(LoadError::UnsupportedEncoding {
+            tensor: llama_name.to_owned(),
+            detail: format!("LoRA baking cannot re-encode to ggml type `{other}`"),
+        }),
     }
 }
 
@@ -3717,12 +4012,13 @@ pub mod live {
     pub struct FillContext<'a> {
         pub checkpoint: &'a Checkpoint,
         pub plan: &'a GgufMetadataPlan,
+        pub lora: Option<&'a crate::lora::LoraOverlay>,
         state: Mutex<FillState<'a>>,
     }
 
     impl<'a> FillContext<'a> {
         pub fn new(checkpoint: &'a Checkpoint, plan: &'a GgufMetadataPlan) -> Self {
-            Self::new_with_cache(checkpoint, plan, None)
+            Self::new_with_cache_and_lora(checkpoint, plan, None, None)
         }
 
         pub fn new_with_cache(
@@ -3730,9 +4026,19 @@ pub mod live {
             plan: &'a GgufMetadataPlan,
             cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
         ) -> Self {
+            Self::new_with_cache_and_lora(checkpoint, plan, cache_writer, None)
+        }
+
+        pub fn new_with_cache_and_lora(
+            checkpoint: &'a Checkpoint,
+            plan: &'a GgufMetadataPlan,
+            cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
+            lora: Option<&'a crate::lora::LoraOverlay>,
+        ) -> Self {
             Self {
                 checkpoint,
                 plan,
+                lora,
                 state: Mutex::new(FillState {
                     cache_writer,
                     ..FillState::default()
@@ -3825,10 +4131,12 @@ pub mod live {
                 st.staging.resize(nbytes, 0);
             }
             let t_read = std::time::Instant::now();
-            if let Err(err) = ctx
-                .plan
-                .read_tensor_bytes(ctx.checkpoint, &name, &mut st.staging[..nbytes])
-            {
+            if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
+                ctx.checkpoint,
+                ctx.lora,
+                &name,
+                &mut st.staging[..nbytes],
+            ) {
                 st.error = Some(format!("{name}: {err}"));
                 return;
             }
@@ -6154,5 +6462,147 @@ mod tests {
         assert!(err.contains(missing_sha), "{err}");
         assert!(err.contains("not downloaded locally"), "{err}");
         assert!(err.contains(&header_ref.sha256[..12]), "{err}");
+    }
+
+    #[test]
+    fn read_tensor_bytes_with_lora_bakes_bf16_delta_and_leaves_unmatched_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let mut base_chunk = Vec::new();
+        let push_bf16 = |buf: &mut Vec<u8>, vals: &[f32]| -> Location {
+            let pad = (4096 - (buf.len() % 4096)) % 4096;
+            buf.resize(buf.len() + pad, 0);
+            let offset = buf.len() as u64;
+            for &v in vals {
+                buf.extend_from_slice(&decode::bf16(v).to_le_bytes());
+            }
+            Location {
+                chunk: 0,
+                offset,
+                length: (vals.len() * 2) as u64,
+            }
+        };
+        let q_loc = push_bf16(&mut base_chunk, &[2.0; 16]);
+        let k_loc = push_bf16(&mut base_chunk, &[3.0; 16]);
+        let base_chunk_ref = store.put_bytes(&base_chunk).unwrap();
+
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            serde_json::json!({"type": "STRING", "value": "qwen3vl"}),
+        );
+        let mut base_cfg = Config::new();
+        base_cfg.insert("gguf".into(), Json::Object(gguf_kv));
+
+        let base_header = Header::new(
+            vec![base_chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config: base_cfg,
+                tensors: vec![
+                    Tensor {
+                        key: "model.language_model.layers.0.self_attn.q_proj.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(q_loc),
+                    },
+                    Tensor {
+                        key: "model.language_model.layers.0.self_attn.k_proj.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(k_loc),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let base_ref = store.put_bytes(&base_header.to_cbor().unwrap()).unwrap();
+        let base_ck = store.checkpoint(&base_ref).unwrap();
+
+        // Build LoRA targeting q_proj only: r=2, alpha=0.5 -> scale=0.25, A=1, B=2 => delta=+1.0.
+        let mut lora_chunk = Vec::new();
+        let push_f32 = |buf: &mut Vec<u8>, vals: &[f32]| -> Location {
+            let pad = (4096 - (buf.len() % 4096)) % 4096;
+            buf.resize(buf.len() + pad, 0);
+            let offset = buf.len() as u64;
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            Location {
+                chunk: 0,
+                offset,
+                length: (vals.len() * 4) as u64,
+            }
+        };
+        let a_loc = push_f32(&mut lora_chunk, &[1.0; 8]);
+        let b_loc = push_f32(&mut lora_chunk, &[2.0; 8]);
+        let lora_chunk_ref = store.put_bytes(&lora_chunk).unwrap();
+        let mut lora_cfg = Config::new();
+        lora_cfg.insert("peft_type".into(), serde_json::json!("LORA"));
+        lora_cfg.insert("r".into(), serde_json::json!(2));
+        lora_cfg.insert("lora_alpha".into(), serde_json::json!(0.5));
+        let lora_header = Header::new(
+            vec![lora_chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::default(),
+                config: lora_cfg,
+                tensors: vec![
+                    Tensor {
+                        key: "model.language_model.layers.0.self_attn.q_proj.lora_A.weight".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![2, 4],
+                        body: Body::Data(a_loc),
+                    },
+                    Tensor {
+                        key: "model.language_model.layers.0.self_attn.q_proj.lora_B.weight".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![4, 2],
+                        body: Body::Data(b_loc),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: Some("adapter_config.json".into()),
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let lora_ref = store.put_bytes(&lora_header.to_cbor().unwrap()).unwrap();
+        let lora_ck = store.checkpoint(&lora_ref).unwrap();
+        let overlay = crate::lora::LoraOverlay::from_checkpoints(vec![(lora_ck, None)]).unwrap();
+
+        let plan = GgufMetadataPlan::from_checkpoint(&base_ck, Some("model")).unwrap();
+        let mut q_baked = vec![0u8; 32];
+        plan.read_tensor_bytes_with_lora(
+            &base_ck,
+            Some(&overlay),
+            "blk.0.attn_q.weight",
+            &mut q_baked,
+        )
+        .unwrap();
+        for pair in q_baked.as_chunks::<2>().0 {
+            let v = decode::elem::bf16(u16::from_le_bytes(*pair));
+            assert!((v - 3.0).abs() < 1e-3, "expected 2.0 + 1.0 = 3.0, got {v}");
+        }
+
+        let mut k_baked = vec![0u8; 32];
+        let mut k_base = vec![0u8; 32];
+        plan.read_tensor_bytes(&base_ck, "blk.0.attn_k.weight", &mut k_base)
+            .unwrap();
+        plan.read_tensor_bytes_with_lora(
+            &base_ck,
+            Some(&overlay),
+            "blk.0.attn_k.weight",
+            &mut k_baked,
+        )
+        .unwrap();
+        assert_eq!(k_baked, k_base, "unmatched k_proj must remain bit-identical");
     }
 }
