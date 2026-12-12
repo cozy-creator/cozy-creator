@@ -466,13 +466,13 @@ mod objc_metal {
     pub(crate) type Id = *mut c_void;
     pub(crate) type Sel = *const c_void;
 
-    pub(crate) struct AutoreleasePool {
-        rt: &'static MetalObjc,
+    pub(crate) struct AutoreleasePool<'a> {
+        rt: &'a MetalObjc,
         token: *mut c_void,
     }
 
-    impl AutoreleasePool {
-        pub(crate) fn new(rt: &'static MetalObjc) -> Self {
+    impl<'a> AutoreleasePool<'a> {
+        pub(crate) fn new(rt: &'a MetalObjc) -> Self {
             // SAFETY: `objc_autoreleasePoolPush` creates a thread-local autorelease scope paired
             // strictly with `objc_autoreleasePoolPop` in `Drop`.
             let token = unsafe { (rt.pool_push)() };
@@ -480,7 +480,7 @@ mod objc_metal {
         }
     }
 
-    impl Drop for AutoreleasePool {
+    impl Drop for AutoreleasePool<'_> {
         fn drop(&mut self) {
             // SAFETY: `self.token` was returned by `objc_autoreleasePoolPush` on the current thread.
             unsafe { (self.rt.pool_pop)(self.token) };
