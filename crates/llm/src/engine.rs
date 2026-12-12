@@ -72,9 +72,10 @@ impl Default for EngineConfig {
 pub const DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES: u64 = 1536 * 1024 * 1024;
 
 /// Upper bound on automatic on-demand `n_ctx` growth when a request's prompt + `max_tokens`
-/// exceeds the default `4096` context window (e.g. `MiniMax-H3-Image-PE` 2+ reference-image
-/// expansion: ~1,000 system tokens + 2× 1 MP images + up to 4,096 generated tokens).
-pub const AUTO_MAX_N_CTX: u32 = 16384;
+/// exceeds the default `4096` context window (e.g. `MiniMax-H3-Image-PE` T2I's 15.8 KiB
+/// `task_prompt.txt` ~3,800 tokens + 4,096 decode -> 8,192, and Edit's 38.4 KiB
+/// `edit/task_prompt.txt` ~9,500 tokens + multi-reference 1 MP images + 4,096 decode -> 18k-32k).
+pub const AUTO_MAX_N_CTX: u32 = 32768;
 
 /// Maximum explicit per-request `n_ctx` allowed via IPC payload.
 pub const MAX_EXPLICIT_N_CTX: u32 = 32768;
@@ -5985,7 +5986,7 @@ mod tests {
         assert_eq!(compute_grown_n_ctx(4096, 1024, Some(262144), AUTO_MAX_N_CTX), None);
         assert_eq!(compute_grown_n_ctx(4096, 4096, Some(262144), AUTO_MAX_N_CTX), None);
 
-        // MiniMax-H3-Image-PE 2-ref expansion: ~1000 edit_task + ~2000 2x1MP + 4096 output = 7096.
+        // MiniMax-H3-Image-PE T2I (15.8 KiB task prompt ~3800 + 4096 output = 7896 -> 8192).
         assert_eq!(
             compute_grown_n_ctx(4096, 7096, Some(262144), AUTO_MAX_N_CTX),
             Some(8192)
@@ -5995,15 +5996,23 @@ mod tests {
             compute_grown_n_ctx(4096, 9096, Some(262144), AUTO_MAX_N_CTX),
             Some(10240)
         );
-        // Clamped to hard cap (16384) when needed > cap, or model train_n_ctx when smaller.
+        // MiniMax-H3-Image-PE Edit (38.4 KiB edit task prompt ~9500 + 4x1MP ~5200 + 4096 = 18796 -> 20480).
         assert_eq!(
-            compute_grown_n_ctx(4096, 20000, Some(262144), AUTO_MAX_N_CTX),
-            Some(16384)
+            compute_grown_n_ctx(4096, 18796, Some(262144), AUTO_MAX_N_CTX),
+            Some(20480)
+        );
+        // Clamped to hard cap (`AUTO_MAX_N_CTX` = 32768) when needed > cap, or model train_n_ctx when smaller.
+        assert_eq!(
+            compute_grown_n_ctx(4096, 40000, Some(262144), AUTO_MAX_N_CTX),
+            Some(AUTO_MAX_N_CTX)
         );
         assert_eq!(
-            compute_grown_n_ctx(4096, 20000, Some(8192), AUTO_MAX_N_CTX),
+            compute_grown_n_ctx(4096, 40000, Some(8192), AUTO_MAX_N_CTX),
             Some(8192)
         );
-        assert_eq!(compute_grown_n_ctx(16384, 20000, Some(262144), AUTO_MAX_N_CTX), None);
+        assert_eq!(
+            compute_grown_n_ctx(AUTO_MAX_N_CTX, 40000, Some(262144), AUTO_MAX_N_CTX),
+            None
+        );
     }
 }

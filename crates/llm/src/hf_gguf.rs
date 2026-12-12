@@ -1153,11 +1153,17 @@ fn synthesize_tokenizer_kvs(
         "<tool_response|>",
         "<|\"|>",
     ];
+    // Reasoning delimiters (`<think>` / `</think>`) must always be rendered by
+    // `llama_token_to_piece(..., special = false)` so downstream thought-stripping parsers
+    // (`split_thinking`, `parse_h3_image_pe_answer`) always observe `</think>`, even if a
+    // checkpoint's tokenizer metadata flags them as `special: true`.
+    const VISIBLE_REASONING_TOKENS: &[&str] = &["<think>", "</think>"];
 
     for i in 0..vocab_size {
         if let Some(raw_tok) = parsed.id_to_token.get(&i) {
-            let tok_type = if arch == HfArch::Gemma4
-                && GEMMA4_VISIBLE_TOKENS.contains(&raw_tok.as_str())
+            let tok_type = if (arch == HfArch::Gemma4
+                && GEMMA4_VISIBLE_TOKENS.contains(&raw_tok.as_str()))
+                || VISIBLE_REASONING_TOKENS.contains(&raw_tok.as_str())
             {
                 LLAMA_TOKEN_TYPE_USER_DEFINED
             } else if let Some(&is_special) = parsed.added_tokens.get(&i) {
@@ -3685,6 +3691,107 @@ mod tests {
         )
         .expect("map model.language_model.embed_tokens.weight for qwen2");
         assert_eq!(lm_emb.gguf_name, "token_embd.weight");
+    }
+
+    #[test]
+    fn think_and_close_think_stay_user_defined_even_when_marked_special() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+        push_plain_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.embed_tokens.weight",
+            vec![8, 32],
+            0.5,
+        );
+        push_plain_f32(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.0.linear_attn.A_log",
+            vec![4],
+            1.0,
+        );
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+
+        // Mark `<think>` and `</think>` with `"special": true` alongside `<|im_end|>`:
+        // `<think>` and `</think>` must still be classified `LLAMA_TOKEN_TYPE_USER_DEFINED` so
+        // `llama_token_to_piece(..., special = false)` never drops them, while `<|im_end|>`
+        // remains `LLAMA_TOKEN_TYPE_CONTROL`.
+        let tok_json = serde_json::to_vec(&json!({
+            "model": { "vocab": {"a": 0, "b": 1}, "merges": ["a b"] },
+            "added_tokens": [
+                { "id": 2, "content": "<|im_end|>", "special": true },
+                { "id": 3, "content": "<think>", "special": true },
+                { "id": 4, "content": "</think>", "special": true }
+            ]
+        }))
+        .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "processor/tokenizer.json".into(),
+            store.put_bytes(&tok_json).unwrap(),
+        );
+
+        let mut config = Config::new();
+        config.insert(
+            "architectures".into(),
+            json!(["Qwen3_5ForConditionalGeneration"]),
+        );
+        config.insert("model_type".into(), json!("qwen3_5"));
+        config.insert(
+            "text_config".into(),
+            json!({
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "max_position_embeddings": 65536,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "num_hidden_layers": 2,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 8,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 16,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "linear_value_head_dim": 16,
+                "full_attention_interval": 2,
+                "layer_types": ["linear_attention", "full_attention"]
+            }),
+        );
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "4", "Qwen3_5ForConditionalGeneration"),
+                config,
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("qwen35 plan");
+        match kv_get(&plan, "tokenizer.ggml.token_type") {
+            GgufValue::Array {
+                elem_type: GgufScalarType::Int32,
+                values,
+            } => {
+                assert_eq!(values[0], GgufValue::Int32(LLAMA_TOKEN_TYPE_NORMAL));
+                assert_eq!(values[2], GgufValue::Int32(LLAMA_TOKEN_TYPE_CONTROL));
+                assert_eq!(values[3], GgufValue::Int32(LLAMA_TOKEN_TYPE_USER_DEFINED));
+                assert_eq!(values[4], GgufValue::Int32(LLAMA_TOKEN_TYPE_USER_DEFINED));
+            }
+            other => panic!("unexpected token_type KV: {other:?}"),
+        }
     }
 }
 

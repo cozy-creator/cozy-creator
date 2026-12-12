@@ -308,6 +308,11 @@ struct LoadedConstruction {
     tokenizer_2: Option<Arc<Tokenizer>>,
     #[allow(dead_code)]
     slots: BTreeMap<String, LoadedSlot>,
+    /// Fallback TensorFS store root (`ServerConfig.root`) used when opening per-invoke
+    /// `weights: true` checkpoints delivered in `Invoke.sources` (such as `moss-image`'s
+    /// `edit_lora` slot).
+    #[allow(dead_code)]
+    store_root: Option<PathBuf>,
     warm_level: Option<Level>,
     warm_runner: ConstructionWarmCache,
 }
@@ -2592,6 +2597,7 @@ impl ExecutorSession {
                 tokenizer,
                 tokenizer_2,
                 slots,
+                store_root: self.config.root.clone(),
                 warm_level: None,
                 warm_runner: ConstructionWarmCache::new(),
             },
@@ -8506,6 +8512,17 @@ fn run_gpu_pipeline<W: Write + Send>(
             })
         }
         ModelFamily::MossImage => {
+            // `moss-image/generate` & `moss-image/image` declare `edit_lora` (and control LoRAs)
+            // as `weights: true` (`Weights`) slots, so Engine delivers them per-invoke in
+            // `Invoke.sources` rather than `Load.models`. Open any bound `invoke.sources`
+            // checkpoints and chain them alongside `loaded.slots` so `chinoll/moss-image-edit`
+            // is actually applied in edit mode.
+            let source_slots = open_invoke_source_checkpoints(
+                invoke,
+                &loaded.slots,
+                loaded.store_root.as_deref(),
+            )
+            .map_err(map_strassen_invoke_err)?;
             let lora_slots = crate::moss_image_app::extract_moss_image_lora_slots(
                 &loaded.primary_checkpoint,
                 moss_image_extras.is_edit(),
@@ -8513,7 +8530,8 @@ fn run_gpu_pipeline<W: Write + Send>(
                     .slots
                     .iter()
                     .filter(|(k, _)| !is_slot_unbound(invoke, k))
-                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+                    .map(|(k, s)| (k.as_str(), &s.checkpoint))
+                    .chain(source_slots.iter().map(|(k, ck)| (k.as_str(), ck))),
             );
             let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::moss_image_app::run_moss_image_real_gpu_pipeline(
@@ -10103,6 +10121,101 @@ fn binding_slot_name(binding: &executor_api::Binding, idx: usize) -> String {
     } else {
         format!("slot-{idx}")
     }
+}
+
+/// Open any bound per-invoke `weights: true` (`Weights[M]`) checkpoints delivered in
+/// `Invoke.sources` (such as `moss-image`'s `edit_lora = chinoll/moss-image-edit@0.1.0`),
+/// skipping slots already present in `loaded_slots` or marked unbound in `invoke.unbound`.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+fn open_invoke_source_checkpoints(
+    invoke: &executor_api::Invoke,
+    loaded_slots: &BTreeMap<String, LoadedSlot>,
+    store_root: Option<&Path>,
+) -> Result<Vec<(String, Arc<Checkpoint>)>> {
+    if invoke.sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut candidate_stores: Vec<PathBuf> = Vec::new();
+    let mut push_store = |p: &Path| {
+        if !p.as_os_str().is_empty()
+            && p.is_dir()
+            && p.join("format").is_file()
+            && !candidate_stores.iter().any(|existing| existing == p)
+        {
+            candidate_stores.push(p.to_path_buf());
+        }
+    };
+    for slot in loaded_slots.values() {
+        if let Some(ref store) = slot.store_path {
+            push_store(store);
+        }
+    }
+    if let Some(ref inv_store) = invoke.store {
+        push_store(inv_store);
+    }
+    if let Some(root) = store_root {
+        push_store(root);
+    }
+
+    let mut opened = Vec::new();
+    for (param, manifest) in &invoke.sources {
+        let trimmed = manifest.trim();
+        if trimmed.is_empty()
+            || is_slot_unbound(invoke, param)
+            || loaded_slots.contains_key(param)
+            || loaded_slots
+                .keys()
+                .any(|k| slot_leaf_name(k) == slot_leaf_name(param) && !is_slot_unbound(invoke, k))
+        {
+            continue;
+        }
+        // Direct local folder/file checkpoint path (used in tests and offline runs).
+        if Path::new(trimmed).exists() {
+            let ck = Checkpoint::folder(Path::new(trimmed), None).map_err(|e| {
+                Error::Weights(format!(
+                    "invoke source slot {param:?}: failed to open local checkpoint {trimmed:?}: {e}"
+                ))
+            })?;
+            opened.push((param.clone(), Arc::new(ck)));
+            continue;
+        }
+        if candidate_stores.is_empty() {
+            return Err(Error::Weights(format!(
+                "invoke source slot {param:?} ({trimmed:?}): no TensorFS store path available to open checkpoint"
+            )));
+        }
+        let mut last_err: Option<Error> = None;
+        let mut found: Option<Checkpoint> = None;
+        for store_path in &candidate_stores {
+            let binding = executor_api::Binding {
+                store: store_path.to_string_lossy().into_owned(),
+                snapshot: trimmed.to_owned(),
+                model: param.clone(),
+                model_parameter_name: param.clone(),
+                ..executor_api::Binding::default()
+            };
+            match open_binding_checkpoint(&binding, param, store_root) {
+                Ok(ck) => {
+                    found = Some(ck);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        match found {
+            Some(ck) => opened.push((param.clone(), Arc::new(ck))),
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    Error::Weights(format!(
+                        "invoke source slot {param:?} ({trimmed:?}): failed to open checkpoint"
+                    ))
+                }));
+            }
+        }
+    }
+    Ok(opened)
 }
 
 fn load_tokenizer_from_checkpoint(
@@ -14557,6 +14670,7 @@ mod tests {
             tokenizer: None,
             tokenizer_2: None,
             slots,
+            store_root: None,
             warm_level: None,
             warm_runner: ConstructionWarmCache::new(),
         };
@@ -16210,6 +16324,7 @@ mod tests {
             tokenizer: None,
             tokenizer_2: None,
             slots,
+            store_root: None,
             warm_level: None,
             warm_runner: ConstructionWarmCache::new(),
         };
@@ -16452,5 +16567,216 @@ mod tests {
             "Tokenizer must be loaded transparently after ModelNeed read-through fetch"
         );
         assert!(loaded_chunk_ok.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn open_invoke_source_checkpoints_loads_moss_edit_lora_from_tensorfs_store() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let mut chunk = Vec::new();
+        let mut push_f32 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            for &v in vals {
+                chunk.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, (vals.len() * 4) as u64)
+        };
+        let (base_off, base_len) = push_f32(&[0.0f32; 16]);
+        let (a_off, a_len) = push_f32(&[1.0f32, 0.5, 0.25, -0.5, 0.0, 1.0, -0.25, 0.75]);
+        let (b_off, b_len) = push_f32(&[0.5f32, -0.25, 1.0, 0.25, -0.5, 0.5, 0.25, 1.0]);
+        let obj = store.put_bytes(&chunk).unwrap();
+
+        let make_ck = |comp: Component| -> Arc<Checkpoint> {
+            let hdr = Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let rf = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&rf.sha256).unwrap())
+        };
+
+        // Build a synthetic primary MOSS-Image checkpoint in `Load.models` (no `edit_lora` slot).
+        let primary_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("moss.dit", "1", "MOSSImageTransformer"),
+            config: Config::default(),
+            tensors: vec![Tensor {
+                key: "layers.0.proj.q.weight".into(),
+                dtype: Dtype::F32,
+                shape: vec![4, 4],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: base_off,
+                    length: base_len,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        // Build a `chinoll/moss-image-edit@0.1.0`-shaped standalone LoRA checkpoint stored ONLY
+        // in TensorFS and delivered via `Invoke.sources["edit_lora"] = "sha256:<hex>"`.
+        let mut lora_cfg = Config::new();
+        lora_cfg.insert("format".into(), serde_json::json!("moss-edit-lora"));
+        lora_cfg.insert(
+            "modules".into(),
+            serde_json::json!({
+                "layers.0.proj.q": {"rank": 2, "alpha": 2.0}
+            }),
+        );
+        let edit_ck = make_ck(Component {
+            name: "model".into(),
+            class: ClassRef::new("", "", ""),
+            config: lora_cfg,
+            tensors: vec![
+                Tensor {
+                    key: "layers.0.proj.q.lora_A.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: a_off,
+                        length: a_len,
+                    }),
+                },
+                Tensor {
+                    key: "layers.0.proj.q.lora_B.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![4, 2],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: b_off,
+                        length: b_len,
+                    }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+        let edit_manifest = format!("sha256:{}", edit_ck.id().sha256);
+
+        let mut loaded_slots = BTreeMap::new();
+        loaded_slots.insert(
+            "generate.models.model".into(),
+            LoadedSlot {
+                slot_name: "generate.models.model".into(),
+                checkpoint: Arc::clone(&primary_ck),
+                store_path: Some(dir.path().to_path_buf()),
+            },
+        );
+
+        // 1. Live `moss-image/generate` edit call delivers `edit_lora` exclusively in `Invoke.sources`.
+        let invoke = executor_api::Invoke {
+            tensorfs: None,
+            max_output_bytes: 0,
+            request_id: "req-13".into(),
+            construction: "moss-c1".into(),
+            entrypoint: "generate".into(),
+            spool: dir.path().to_path_buf(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 0,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::from([("edit_lora".into(), edit_manifest.clone())]),
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: vec![],
+            scratch: None,
+            store: None,
+        };
+
+        let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)
+            .expect("open edit_lora from Invoke.sources");
+        assert_eq!(source_slots.len(), 1);
+        assert_eq!(source_slots[0].0, "edit_lora");
+        assert_eq!(source_slots[0].1.id().sha256, edit_ck.id().sha256);
+
+        // Feed into `extract_moss_image_lora_slots` + `load_moss_image_lora_set`:
+        // edit mode MUST select `edit_lora` and load its LoRA layer delta; T2I MUST exclude it.
+        let edit_loras = crate::moss_image_app::extract_moss_image_lora_slots(
+            &primary_ck,
+            true,
+            loaded_slots
+                .iter()
+                .filter(|(k, _)| !is_slot_unbound(&invoke, k))
+                .map(|(k, s)| (k.as_str(), &s.checkpoint))
+                .chain(source_slots.iter().map(|(k, ck)| (k.as_str(), ck))),
+        );
+        assert_eq!(edit_loras.len(), 1);
+        assert_eq!(edit_loras[0].0, "edit_lora");
+        let lora_set = crate::moss_image_app::load_moss_image_lora_set(&edit_loras)
+            .expect("load chinoll-style model-component edit_lora");
+        assert_eq!(lora_set.len(), 1);
+        assert_eq!(lora_set.deltas_for("layers.0.proj.q").len(), 1);
+
+        let t2i_loras = crate::moss_image_app::extract_moss_image_lora_slots(
+            &primary_ck,
+            false,
+            loaded_slots
+                .iter()
+                .filter(|(k, _)| !is_slot_unbound(&invoke, k))
+                .map(|(k, s)| (k.as_str(), &s.checkpoint))
+                .chain(source_slots.iter().map(|(k, ck)| (k.as_str(), ck))),
+        );
+        assert!(t2i_loras.is_empty(), "T2I must exclude edit_lora");
+
+        // 2. Unbound `edit_lora` must be skipped cleanly without opening.
+        let mut unbound_invoke = invoke.clone();
+        unbound_invoke
+            .unbound
+            .insert("edit_lora".into(), ("unbound".into(), "not needed for t2i".into()));
+        let skipped = open_invoke_source_checkpoints(&unbound_invoke, &loaded_slots, None)
+            .expect("unbound source skipped");
+        assert!(skipped.is_empty());
+
+        // 3. Fallback to `store_root` works when `loaded_slots` has no `store_path`.
+        loaded_slots.get_mut("generate.models.model").unwrap().store_path = None;
+        let via_root =
+            open_invoke_source_checkpoints(&invoke, &loaded_slots, Some(dir.path()))
+                .expect("fallback to store_root");
+        assert_eq!(via_root.len(), 1);
+        assert_eq!(via_root[0].1.id().sha256, edit_ck.id().sha256);
+
+        // 4. A file-backed `loaded_slot.store_path` MUST be skipped (never triggering
+        //    `open_binding_checkpoint`'s `store_path.is_file()` shortcut) and fall through
+        //    to `invoke.store`.
+        let file_dir = tempfile::tempdir().unwrap();
+        let single_file_path = file_dir.path().join("model.cozytensors");
+        std::fs::write(&single_file_path, b"not-a-tensorfs-store").unwrap();
+        loaded_slots.get_mut("generate.models.model").unwrap().store_path = Some(single_file_path);
+        let mut invoke_with_store = invoke.clone();
+        invoke_with_store.store = Some(dir.path().to_path_buf());
+        let via_invoke_store =
+            open_invoke_source_checkpoints(&invoke_with_store, &loaded_slots, None)
+                .expect("file-backed slot store_path skipped in favor of invoke.store");
+        assert_eq!(via_invoke_store.len(), 1);
+        assert_eq!(via_invoke_store[0].1.id().sha256, edit_ck.id().sha256);
+
+        // 5. A non-store `store_root` directory (lacking a `format` file) MUST be skipped without
+        //    mutating it (no `format` file created inside) and fall through to `invoke.store`.
+        loaded_slots.get_mut("generate.models.model").unwrap().store_path = None;
+        let non_store_root = tempfile::tempdir().unwrap();
+        let via_invoke_over_root = open_invoke_source_checkpoints(
+            &invoke_with_store,
+            &loaded_slots,
+            Some(non_store_root.path()),
+        )
+        .expect("non-store store_root skipped in favor of invoke.store");
+        assert_eq!(via_invoke_over_root.len(), 1);
+        assert_eq!(via_invoke_over_root[0].1.id().sha256, edit_ck.id().sha256);
+        assert!(
+            !non_store_root.path().join("format").exists(),
+            "non-store store_root must never be mutated by Store::open"
+        );
     }
 }
