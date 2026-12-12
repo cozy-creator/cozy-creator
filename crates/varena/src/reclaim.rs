@@ -387,19 +387,21 @@ impl<'a> Sequence<'a> {
 }
 
 /// Of `came` bytes outside this process since its quietest sample, what other programs took
-/// (`cooperative::others_came`), never this process's own; where no ledger or NVML can say (not
-/// Linux), all of it, as before.
+/// (`cooperative::others_came`), never this process's own; where no ledger or NVML can say, all of
+/// it, as before.
 fn theirs(device: i32, came: usize) -> usize {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     return came.min(crate::cooperative::others_came(device));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     { let _ = device; came }
 }
 
 fn idle_peers_gave(device: i32, bytes: usize) -> bool {
     #[cfg(target_os = "linux")]
     return crate::cooperative::peers_idle(device) && crate::cooperative::ask_idle_peers(device, bytes);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    return crate::cooperative::reclaim_external(device, bytes as u64) > 0;
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     { let _ = (device, bytes); false }
 }
 
@@ -635,6 +637,7 @@ fn keep(device: i32, protect: Protect<'_>, ask: bool, want: usize) -> Result<boo
 }
 
 /// A peer's ask, once this process's owner caches have answered: completed high regions may go.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn release_high(device: i32, want: usize) -> Result<()> {
     let mut sequence = Sequence::new(device, usize::MAX, Wait::No, Protect::default(), ReclaimReason::Allocator)?;
     if sequence.gpu.any_high.load(Ordering::Acquire) {
@@ -866,7 +869,12 @@ impl Recovery {
             }
             Ok(true)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            self.peers_done = true;
+            Ok(crate::cooperative::reclaim_external(device, bytes as u64) > 0)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = (device, bytes);
             Ok(false)

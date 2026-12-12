@@ -68,7 +68,7 @@ pub use cache_owner::CacheOwner;
 #[cfg(feature = "cuda")]
 pub use working::{Cache, CacheStats};
 #[cfg(feature = "cuda")]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cooperative;
 #[cfg(feature = "cuda")]
 #[cfg(all(target_os = "linux", feature = "kernel-fork-guard", not(feature = "strict-pid-guard")))]
@@ -736,11 +736,11 @@ impl State {
 }
 
 #[cfg(feature = "cuda")]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use cooperative::{ExternalVramDonor, ExternalVramDonorGuard};
 
 #[cfg(feature = "cuda")]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 /// Register an external GPU memory donor (e.g. a child `cozy-llama` sidecar) on `device` so
 /// `varena`'s cooperative ledger accounts for its VRAM and reclaims it when peer processes need
 /// GPU memory.
@@ -752,14 +752,14 @@ pub fn register_external_vram_donor(
 }
 
 #[cfg(feature = "cuda")]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 /// Query GPU memory currently used by OS process `pid` on `device` via NVML.
 pub fn nvml_process_used_bytes(device: i32, pid: u32) -> Option<u64> {
     cooperative::nvml_process_used_bytes(device, pid)
 }
 
 #[cfg(feature = "cuda")]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 /// Query total free GPU VRAM on `device` via NVML (GPU-wide, safe across Docker PID namespaces
 /// where `nvml_process_used_bytes` returns `None`).
 pub fn device_free_bytes(device: i32) -> Option<u64> {
@@ -767,10 +767,10 @@ pub fn device_free_bytes(device: i32) -> Option<u64> {
 }
 
 #[cfg(feature = "cuda")]
-#[cfg(target_os = "linux")]
-/// Ask idle peer processes on `device` to release VRAM until at least `needed_bytes` are free
-/// (or no idle peers have reclaimable memory left). Used before spawning external CUDA children
-/// such as `cozy-llama` that allocate outside `varena`.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+/// Ask idle peer processes on `device` (or local external VRAM donors on Windows) to release VRAM
+/// until at least `needed_bytes` are free (or no idle donors have reclaimable memory left). Used
+/// before spawning external CUDA children such as `cozy-llama` that allocate outside `varena`.
 pub fn ensure_free_from_idle_peers(device: i32, needed_bytes: u64) -> bool {
     cooperative::ensure_free_from_idle_peers(device, needed_bytes)
 }
@@ -785,7 +785,15 @@ pub fn activate(device: i32, shared: bool) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     cooperative::join(device, shared)?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = shared;
+        working::initialize(device)?;
+        // Snapshot what other GPU programs hold as this process begins so `others_came` tracks
+        // only foreign VRAM growth since startup.
+        let _ = cooperative::others_came(device);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     { let _ = shared; working::initialize(device)?; }
     working::mark_cooperation_bound(device)
 }
@@ -1151,7 +1159,7 @@ impl Device {
         let (free, total) = self.driver().memory_info()?;
         self.total.store(total, Ordering::Release);
         if self.ceiling.load(Ordering::Acquire) != usize::MAX {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             self.reservation.get_or_init(|| cooperative::driver_reservation(self.ordinal, total));
         }
         let outside = total.saturating_sub(free).saturating_sub(self.owned());
