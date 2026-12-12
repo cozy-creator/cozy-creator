@@ -54,16 +54,107 @@
   cursor: text;
 }
 /* ⌃ and × as icons big enough to hit, what it offers in words. */
-.note > .iconb {
+.note > .iconb,
+.note-row > .iconb {
   width: 28px;
   height: 28px;
 }
-.note > .iconb .icon {
+.note > .iconb .icon,
+.note-row > .iconb .icon {
   width: 16px;
   height: 16px;
 }
-.note-act {
+.note-act,
+.note-details-btn {
   flex: none;
+}
+.note-has-details {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+}
+.note-has-details:hover {
+  background: var(--float);
+}
+.note-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 4px 4px 10px;
+}
+.note-has-details .note-row:hover {
+  background: var(--card2);
+  border-radius: var(--round2);
+}
+.note-expanded .note-row {
+  align-items: flex-start;
+  border-bottom: 1px solid var(--line);
+}
+.note-expanded .note-row .line {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.note-details-btn[aria-expanded="true"] {
+  background: var(--tint2);
+  color: var(--ink);
+}
+.note-details-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 10px;
+}
+.note-details-remedy {
+  margin: 0;
+  color: var(--mute);
+  overflow-wrap: anywhere;
+}
+.note-details-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.note-details-head > .iconb {
+  width: 26px;
+  height: 26px;
+}
+.note-details-head > .iconb .icon {
+  width: 14px;
+  height: 14px;
+}
+.note-details-label {
+  font-size: var(--small);
+  font-weight: 600;
+  color: var(--mute);
+}
+.note-details-pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 240px;
+  overflow: auto;
+  border-radius: var(--round);
+  background: var(--well);
+  color: var(--ink);
+  font: var(--small) / 1.45 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.note-open-tech {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.note-open-tech .note-open-details {
+  width: 100%;
+  box-sizing: border-box;
 }
 /* What a finished render made (cl-937): its take, as tall as the line, before its words. */
 .note-picture {

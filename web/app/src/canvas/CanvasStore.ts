@@ -31,6 +31,7 @@ import type {
   VersionPrefix,
 } from "../api/calcifer"
 import type { Entity, Project } from "../types"
+import { formatRenderFailure } from "../ui/errorCopy"
 import { dismiss, say } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
@@ -234,8 +235,6 @@ const NOT_YET = Number.POSITIVE_INFINITY
 /** What goes with one render: a pickup, its take's id, made at the click (cl-945), and a new rental it goes to (`new[:sku]`) at the price
  *  agreed (cl-1066). */
 export type Also = { pickup?: Pickup; take?: string; on?: string; agreed?: Agreed }
-/** A box's failure when its machine shut down under its run (Calcifer's `MACHINE_LOST`, cl-1085): its note offers Retry. */
-const MACHINE_LOST = "machine_lost"
 const TYPING_PAUSE_MS = 300
 /** Whether a write can go on past the page (`keepalive`): a browser keeps at most 64 KiB of them on their way. */
 const lasts = (body: AssetPatch) => JSON.stringify(body).length < 48_000
@@ -1684,11 +1683,15 @@ export class CanvasStore {
     return this.client.renderQuote(this.projectId, [this.served.get(id ?? "") ?? key], on)
   }
 
-  /** `name`'s render failed, said. One its machine's shutdown stopped offers Retry (Paul, 11-16, cl-1085): "you push the retry button and
-   *  we'll try to place that run on a different machine". */
+  /** `name`'s render failed, said as a concise human-readable headline with collapsible technical details and Retry when retryable. */
   private failed(name: string, failure: ErrorBody) {
-    if (failure.code !== MACHINE_LOST) return void say(`${name} didn't render`, new ApiError(0, { ...failure, message: failure.message.replace(`${name}: `, "") }))
-    say(failure.message, new ApiError(0, failure), { action: { label: "Retry", run: () => this.retry(name) } })
+    const formatted = formatRenderFailure(name, failure)
+    say(formatted.headline, undefined, {
+      action: formatted.retryable ? { label: "Retry", run: () => this.retry(name) } : undefined,
+      remedy: formatted.remedy,
+      technical: formatted.technical,
+      copy: formatted.copy,
+    })
   }
 
   /** Its render again, as Render asks one: placed where it finishes soonest on the machines up now, which the one that shut down isn't.

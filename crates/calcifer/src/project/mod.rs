@@ -4416,7 +4416,7 @@ impl Walk {
         let on = missed.on.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
         let on = if on.is_empty() { String::new() } else { format!(" --on {on}") };
         let first = first.into_inner();
-        let mut error = Error::new(first.kind, "render_incomplete", said).cause(first.code);
+        let mut error = Error::new(first.kind, "render_incomplete", said).cause(first.cause.unwrap_or(first.code));
         if !what.is_empty() {
             error = error.next(format!("cozy render {what}{on}"));
         }
@@ -6698,20 +6698,7 @@ impl Walk {
             if let (Some(machine), Some(reason), RunStatus::Failed, false) = (&run.machine, &run.reason, run.status, lost) {
                 self.fault(machine, &reason.code, &reason.message)?;
             }
-            let said = match (&run.reason, run.status) {
-                (Some(reason), RunStatus::Canceled) => format!("{name}: the run was canceled. {}", reason.message),
-                (Some(reason), _) => format!("{name}: {}", reason.message),
-                (None, RunStatus::Canceled) => format!("{name}: the run was canceled."),
-                (None, _) => format!("{name}: the run failed."),
-            };
-            let code = match run.status {
-                RunStatus::Canceled => CANCELED,
-                _ if lost => api::calcifer::MACHINE_LOST,
-                _ => "version_failed",
-            };
-            let retry = lost.then(|| format!("cozy run retry {}", run.name));
-            let next = retry.into_iter().chain(run.reason.iter().flat_map(|reason| reason.next.iter().cloned())).chain([format!("cozy run watch {}", run.number)]);
-            return Err(next.fold(Error::new(Kind::Unavailable, code, said), Error::next));
+            return Err(failed_run_error(&name, run, lost));
         }
         let mut version = pending.version.clone();
         version.run = Some(run.number);
@@ -7476,9 +7463,159 @@ fn media_type(path: &FsPath) -> &'static str {
     }
 }
 
+/// Builds the project-level `Error` for a failed or canceled run while keeping the stable
+/// top-level `code` (`version_failed`, `machine_lost`, or `version_canceled`), preserving the
+/// run's typed failure code in `cause`, and attaching structured run/machine diagnostics in
+/// `metadata` for UI and CLI reporting.
+fn failed_run_error(name: &str, run: &Run, lost: bool) -> Error {
+    let said = match (&run.reason, run.status) {
+        (Some(reason), RunStatus::Canceled) => format!("{name}: the run was canceled. {}", reason.message),
+        (Some(reason), _) => format!("{name}: {}", reason.message),
+        (None, RunStatus::Canceled) => format!("{name}: the run was canceled."),
+        (None, _) => format!("{name}: the run failed."),
+    };
+    let code = match run.status {
+        RunStatus::Canceled => CANCELED,
+        _ if lost => api::calcifer::MACHINE_LOST,
+        _ => "version_failed",
+    };
+    let retry = lost.then(|| format!("cozy run retry {}", run.name));
+    let next = retry
+        .into_iter()
+        .chain(run.reason.iter().flat_map(|reason| reason.next.iter().cloned()))
+        .chain([format!("cozy run watch {}", run.number)]);
+    let mut error = next.fold(Error::new(Kind::Unavailable, code, said), Error::next);
+    if let Some(reason) = &run.reason {
+        if !reason.code.is_empty() && reason.code != code {
+            error = error.cause(reason.code.clone());
+        }
+    }
+    let mut meta = Map::new();
+    if !run.name.is_empty() {
+        meta.insert("run".into(), json!(run.name));
+    } else if run.number > 0 {
+        meta.insert("run".into(), json!(run.number));
+    }
+    if let Some(machine) = &run.machine {
+        if !machine.is_empty() {
+            meta.insert("machine".into(), json!(machine));
+        }
+    }
+    if let Some(reason) = &run.reason {
+        if !reason.origin.is_empty() {
+            meta.insert("origin".into(), json!(reason.origin));
+        }
+        if !reason.detail.is_empty() {
+            meta.insert("detail".into(), json!(reason.detail));
+        }
+    }
+    if !meta.is_empty() {
+        error = error.with_metadata(Some(Value::Object(meta)));
+    }
+    error
+}
+
 #[cfg(test)]
 mod audit_tests {
     use super::*;
+
+    fn sample_run(status: RunStatus, reason: Option<v1::Reason>) -> Run {
+        let mut run: Run = serde_json::from_value(json!({
+            "id": "run_00000000000000000000000001",
+            "number": 42,
+            "name": "calm-river",
+            "hub": "https://tensorhub.test",
+            "on": "pluto",
+            "kind": "call",
+            "target": "org/pkg/fn",
+            "status": "failed",
+            "created_at_ms": 0
+        }))
+        .unwrap();
+        run.status = status;
+        run.machine = Some("pluto".into());
+        run.reason = reason;
+        run
+    }
+
+    #[test]
+    fn failed_run_error_preserves_typed_cause_and_diagnostics() {
+        let run = sample_run(
+            RunStatus::Failed,
+            Some(v1::Reason {
+                code: "missing_weights".into(),
+                message: "minimax-h3-fl2va execution failed: TensorFS object 0d9637ef is absent".into(),
+                origin: "runtime".into(),
+                detail: "traceback line 1".into(),
+                next: vec![],
+            }),
+        );
+        let err = failed_run_error("shot_1", &run, false);
+        assert_eq!(err.code, "version_failed");
+        assert_eq!(err.cause.as_deref(), Some("missing_weights"));
+        assert!(!err.transient());
+        assert_eq!(err.message, "shot_1: minimax-h3-fl2va execution failed: TensorFS object 0d9637ef is absent");
+        let meta = err.metadata.as_ref().and_then(Value::as_object).expect("diagnostic metadata");
+        assert_eq!(meta.get("run").and_then(Value::as_str), Some("calm-river"));
+        assert_eq!(meta.get("machine").and_then(Value::as_str), Some("pluto"));
+        assert_eq!(meta.get("origin").and_then(Value::as_str), Some("runtime"));
+        assert_eq!(meta.get("detail").and_then(Value::as_str), Some("traceback line 1"));
+    }
+
+    #[test]
+    fn failed_run_error_preserves_oom_cause_and_machine_lost_contract() {
+        let oom_run = sample_run(
+            RunStatus::Failed,
+            Some(v1::Reason {
+                code: "device_out_of_memory".into(),
+                message: "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY".into(),
+                origin: "runtime".into(),
+                detail: String::new(),
+                next: vec![],
+            }),
+        );
+        let oom_err = failed_run_error("shot_2", &oom_run, false);
+        assert_eq!(oom_err.code, "version_failed");
+        assert_eq!(oom_err.cause.as_deref(), Some("device_out_of_memory"));
+
+        let lost_run = sample_run(
+            RunStatus::Failed,
+            Some(v1::Reason {
+                code: api::calcifer::MACHINE_LOST.into(),
+                message: "pluto shut down under the run".into(),
+                origin: "machine".into(),
+                detail: String::new(),
+                next: vec![],
+            }),
+        );
+        let lost_err = failed_run_error("shot_3", &lost_run, true);
+        assert_eq!(lost_err.code, api::calcifer::MACHINE_LOST);
+        assert_eq!(lost_err.cause, None);
+        assert!(lost_err.next.iter().any(|cmd| cmd == "cozy run retry calm-river"));
+
+        let canceled_run = sample_run(
+            RunStatus::Canceled,
+            Some(v1::Reason {
+                code: "preparation_canceled".into(),
+                message: "Stopped by user.".into(),
+                origin: "request".into(),
+                detail: String::new(),
+                next: vec![],
+            }),
+        );
+        let canceled_err = failed_run_error("shot_4", &canceled_run, false);
+        assert_eq!(canceled_err.code, CANCELED);
+        assert_eq!(canceled_err.cause.as_deref(), Some("preparation_canceled"));
+    }
+
+    #[test]
+    fn failed_run_error_without_reason_omits_cause() {
+        let run = sample_run(RunStatus::Failed, None);
+        let err = failed_run_error("shot_5", &run, false);
+        assert_eq!(err.code, "version_failed");
+        assert_eq!(err.cause, None);
+        assert_eq!(err.message, "shot_5: the run failed.");
+    }
 
     #[test]
     fn declared_ignores_null_metadata_without_warning() {
