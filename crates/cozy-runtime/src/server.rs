@@ -7832,7 +7832,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     .filter(|(k, _)| !is_slot_unbound(invoke, k))
                     .map(|(k, s)| (k.as_str(), &s.checkpoint)),
             );
-            let (images, cancelled, peak_vram_bytes) =
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::moss_image_app::run_moss_image_real_gpu_pipeline(
                     &invoke.request_id,
                     Arc::clone(&loaded.primary_checkpoint),
@@ -7853,7 +7853,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
-                rewritten_prompt: None,
+                rewritten_prompt,
                 cancelled,
                 peak_vram_bytes,
             })

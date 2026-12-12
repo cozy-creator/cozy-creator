@@ -2067,3 +2067,240 @@ fn load_moss_lora_from_checkpoint_honors_tensor_alpha_config_alpha_and_composed_
         1
     );
 }
+
+#[test]
+fn chinoll_moss_image_edit_model_component_loads_matches_all_dit_projections_and_changes_output() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use strassen::v1::adapter::LoraSet;
+    use strassen::v1::weights::WeightLoader;
+    use strassen_components::fixture::f32_to_bf16_bytes;
+    use tensorfs::format::{
+        Body, ClassRef, Component, Config, Dtype as TfsDtype, Header, Location, Metadata,
+        Tensor as TfsTensor,
+    };
+    use tensorfs::store::Store;
+
+    let mut cfg = tiny_config(vec![1]);
+    cfg.num_layers = 2;
+    let d = cfg.dim;
+    let ff = cfg.ffn_dim;
+    let r = 4usize;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "moss_image_edit_model_comp_test_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(tmp_dir.clone());
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let store = Store::open(&tmp_dir).unwrap();
+
+    let mut chunk = Vec::new();
+    let mut push_bf16 = |vals: &[f32]| -> (u64, u64) {
+        let rem = chunk.len() % 4096;
+        if rem != 0 {
+            chunk.resize(chunk.len() + (4096 - rem), 0);
+        }
+        let off = chunk.len() as u64;
+        let raw = f32_to_bf16_bytes(vals);
+        chunk.extend_from_slice(&raw);
+        (off, raw.len() as u64)
+    };
+
+    // Build all 6 projections across all 2 layers in component `"model"` (exact `chinoll/moss-image-edit@0.1.0` layout:
+    // NO `"transformer"` component!). Mix TensorFS `.lora_A.weight`/`.lora_B.weight` (layer 0) and raw
+    // `adapter_model.safetensors` `.lora_A`/`.lora_B` (layer 1) to verify both spellings!
+    let mut tensors = Vec::new();
+    let mut modules_meta = serde_json::Map::new();
+    let projs: [(&str, usize, usize); 6] = [
+        ("q", d, d),
+        ("k", d, d),
+        ("v", d, d),
+        ("o", d, d),
+        ("ffn_up_gate", d, 2 * ff),
+        ("ffn_down", ff, d),
+    ];
+    for layer_idx in 0..cfg.num_layers {
+        for &(proj, in_f, out_f) in &projs {
+            let target = format!("layers.{layer_idx}.proj.{proj}");
+            let a_vals: Vec<f32> = (0..(r * in_f))
+                .map(|i| (((i * 17 + layer_idx * 7) % 19) as f32 - 9.0) * 0.05)
+                .collect();
+            let b_vals: Vec<f32> = (0..(out_f * r))
+                .map(|i| (((i * 13 + layer_idx * 5) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let (a_off, a_len) = push_bf16(&a_vals);
+            let (b_off, b_len) = push_bf16(&b_vals);
+            let (a_key, b_key) = if layer_idx == 0 {
+                (format!("{target}.lora_A.weight"), format!("{target}.lora_B.weight"))
+            } else {
+                (format!("{target}.lora_A"), format!("{target}.lora_B"))
+            };
+            tensors.push(TfsTensor {
+                key: a_key,
+                dtype: TfsDtype::BF16,
+                shape: vec![r as u64, in_f as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: a_off,
+                    length: a_len,
+                }),
+            });
+            tensors.push(TfsTensor {
+                key: b_key,
+                dtype: TfsDtype::BF16,
+                shape: vec![out_f as u64, r as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: b_off,
+                    length: b_len,
+                }),
+            });
+            let alpha = if layer_idx == 0 && proj == "q" { 8.0 } else { 4.0 };
+            modules_meta.insert(
+                target,
+                serde_json::json!({
+                    "alpha": alpha,
+                    "in_features": in_f,
+                    "out_features": out_f,
+                    "rank": r,
+                }),
+            );
+        }
+    }
+
+    let chunk_obj = store.put_bytes(&chunk).unwrap();
+    let mut model_cfg = Config::new();
+    model_cfg.insert("format".into(), serde_json::json!("moss-edit-lora"));
+    model_cfg.insert("format_version".into(), serde_json::json!(1));
+    model_cfg.insert("lora_alpha".into(), serde_json::json!(4.0));
+    model_cfg.insert("r".into(), serde_json::json!(r));
+    model_cfg.insert("modules".into(), serde_json::Value::Object(modules_meta));
+
+    let edit_comp = Component {
+        name: "model".into(),
+        class: ClassRef::new("", "", ""),
+        config: model_cfg,
+        tensors,
+        assets: BTreeMap::new(),
+        ..Default::default()
+    };
+    let hdr = Header::new(vec![chunk_obj.clone()], None, vec![edit_comp], Metadata::new()).unwrap();
+    let ck_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+    let edit_ck = store.checkpoint_by_digest(&ck_ref.sha256).unwrap();
+
+    // 1. Must resolve `"model"` component and load all 12 (2 layers * 6 projections) deltas.
+    let resolved = crate::resolve_moss_lora_component(&edit_ck)
+        .expect("chinoll/moss-image-edit 'model' component must resolve");
+    assert_eq!(resolved.name, "model");
+
+    let adapter = load_moss_lora_from_checkpoint(&edit_ck, "image.models.edit_lora", 1.0)
+        .expect("must load moss-edit-lora from 'model' component");
+    assert_eq!(adapter.len(), cfg.num_layers * 6);
+    // Per-module `modules.<target>.alpha` overrides top-level `lora_alpha`.
+    assert!((adapter.get("layers.0.proj.q").unwrap().alpha - 8.0).abs() < 1e-6);
+    assert!((adapter.get("layers.1.proj.ffn_down").unwrap().alpha - 4.0).abs() < 1e-6);
+
+    // 2. Every loaded delta must match 1:1 with `MOSSImageTransformer`'s `MossDiTBlock` `Linear::name()`.
+    let engine = Engine::cpu(SmArch::Sm120);
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 99);
+    let dit = MOSSImageTransformer::load(cfg.clone(), &loader).unwrap();
+    let mut matched = 0usize;
+    for block_idx in 0..dit.blocks.len() {
+        let block = dit.blocks.get(block_idx).unwrap();
+        for lin in [
+            &block.proj_q,
+            &block.proj_k,
+            &block.proj_v,
+            &block.proj_o,
+            &block.ffn_up_gate,
+            &block.ffn_down,
+        ] {
+            let delta = adapter.get(lin.name()).unwrap_or_else(|| {
+                panic!("missing LoRA delta for MossDiTBlock linear {:?}", lin.name())
+            });
+            assert_eq!(delta.in_features, lin.in_features);
+            assert_eq!(delta.out_features, lin.out_features);
+            matched += 1;
+        }
+    }
+    assert_eq!(matched, cfg.num_layers * 6);
+
+    // 3. Running `MossImagePipeline::generate` with a Subject reference + CFG must produce
+    //    distinct latents when the `"model"`-component `edit_lora` is attached vs unattached.
+    let ref_lat = deterministic_bf16_vec(701, 4 * cfg.latent_channels, 0.25);
+    let pos_emb = Tensor::from_host_bf16(
+        &deterministic_bf16_vec(702, 5 * cfg.text_dim, 0.1),
+        [5, cfg.text_dim],
+    )
+    .unwrap();
+    let neg_emb = Tensor::from_host_bf16(
+        &deterministic_bf16_vec(703, 3 * cfg.text_dim, 0.1),
+        [3, cfg.text_dim],
+    )
+    .unwrap();
+
+    let mut req = GenerateRequest::text_to_image(32, 32, 2);
+    req.task = TaskKind::ImageEdit;
+    req.guidance = 4.0;
+    req.seed = 42;
+    req.prompt_embeds = Some(pos_emb);
+    req.neg_prompt_embeds = Some(neg_emb);
+    req.references = vec![ReferenceMedia::image(ReferenceRole::Subject, ref_lat, 32, 32)];
+
+    let mut pipe_base = MossImagePipeline::new(Arc::clone(&engine), dit, false);
+    let mut cb = NoopCallbacks::new();
+    let out_base = pipe_base.generate(&req, &mut cb).unwrap();
+    let lat_base = out_base.latents.unwrap().host_bytes().unwrap().to_vec();
+
+    let mut lora_set = LoraSet::empty();
+    lora_set.push(adapter);
+    pipe_base.set_loras(Arc::new(lora_set));
+    let out_edit = pipe_base.generate(&req, &mut cb).unwrap();
+    let lat_edit = out_edit.latents.unwrap().host_bytes().unwrap().to_vec();
+
+    assert_ne!(
+        lat_base, lat_edit,
+        "attaching chinoll/moss-image-edit 'model'-component LoRA must visibly alter edit-mode latents"
+    );
+
+    // 4. Control LoRA layout (`thedeoxen/moss-image-*-controlnet`: `"transformer"` with tensors
+    //    AND `"model"` with 0 tensors) still prefers `"transformer"` over empty `"model"`.
+    let tf_only = Component {
+        name: "transformer".into(),
+        class: ClassRef::new("", "", ""),
+        config: Config::default(),
+        tensors: vec![edit_ck.header().component("model").unwrap().tensors[0].clone()],
+        assets: BTreeMap::new(),
+        ..Default::default()
+    };
+    let empty_model = Component {
+        name: "model".into(),
+        class: ClassRef::new("", "", ""),
+        config: Config::default(),
+        tensors: vec![],
+        assets: BTreeMap::new(),
+        ..Default::default()
+    };
+    let ctrl_hdr = Header::new(
+        vec![chunk_obj],
+        None,
+        vec![empty_model, tf_only],
+        Metadata::new(),
+    )
+    .unwrap();
+    let ctrl_ref = store.put_bytes(&ctrl_hdr.to_cbor().unwrap()).unwrap();
+    let ctrl_ck = store.checkpoint_by_digest(&ctrl_ref.sha256).unwrap();
+    assert_eq!(
+        crate::resolve_moss_lora_component(&ctrl_ck).unwrap().name,
+        "transformer"
+    );
+}

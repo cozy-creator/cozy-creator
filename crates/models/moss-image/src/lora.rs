@@ -19,8 +19,38 @@ use strassen::v1::adapter::{
 };
 use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen_components::fixture::convert_bytes_to_f32;
-use tensorfs::format::config_json;
+use tensorfs::format::{Component, config_json};
 use tensorfs::store::Checkpoint;
+
+fn component_has_moss_lora_payload(comp: &Component) -> bool {
+    comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
+        || comp.tensors.iter().any(|t| parse_lora_key(&t.key).is_some())
+}
+
+/// Resolve the TensorFS component carrying MOSS-Image LoRA factors or a composed adapter view
+/// (`model_adapters.json`).
+///
+/// Preference order:
+/// 1. `"transformer"` when present and carrying LoRA tensors / `model_adapters.json` (handles
+///    composed views and control LoRAs such as `thedeoxen/moss-image-*-controlnet@0.1.0`, whose
+///    empty `"model"` component holds only workflow JSON).
+/// 2. `"model"` when present and carrying LoRA tensors / `model_adapters.json` (handles
+///    standalone LoRA checkpoints such as `chinoll/moss-image-edit@0.1.0`, which store all 504
+///    `moss-edit-lora` factors under `"model"`).
+/// 3. First remaining component containing LoRA tensors / `model_adapters.json`.
+pub fn resolve_moss_lora_component(checkpoint: &Checkpoint) -> Option<&Component> {
+    let hdr = checkpoint.header();
+    for preferred in ["transformer", "model"] {
+        if let Some(comp) = hdr.component(preferred)
+            && component_has_moss_lora_payload(comp)
+        {
+            return Some(comp);
+        }
+    }
+    hdr.components()
+        .iter()
+        .find(|comp| component_has_moss_lora_payload(comp))
+}
 
 #[derive(Debug, Deserialize)]
 struct ComposedAdapterGraph {
@@ -116,16 +146,21 @@ pub fn load_moss_composed_view_loras(
             "MOSS-Image composed LoRA view: non-finite strength scale {strength_scale}"
         )));
     }
-    let comp = checkpoint.component("transformer").map_err(|e| {
-        strassen::Error::Weights(format!(
-            "MOSS-Image composed adapter view missing 'transformer' component: {e}"
-        ))
-    })?;
+    let comp = resolve_moss_lora_component(checkpoint)
+        .filter(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+        .or_else(|| checkpoint.header().component("transformer"))
+        .ok_or_else(|| {
+            strassen::Error::Weights(
+                "MOSS-Image composed adapter view missing 'transformer'/'model' LoRA component"
+                    .to_owned(),
+            )
+        })?;
+    let comp_name = comp.name.as_str();
     let graph_bytes = checkpoint
-        .asset("transformer", COMPOSED_ADAPTER_GRAPH_ASSET)
+        .asset(comp_name, COMPOSED_ADAPTER_GRAPH_ASSET)
         .map_err(|e| {
             strassen::Error::Weights(format!(
-                "MOSS-Image composed adapter view missing 'transformer/{COMPOSED_ADAPTER_GRAPH_ASSET}': {e}"
+                "MOSS-Image composed adapter view missing '{comp_name}/{COMPOSED_ADAPTER_GRAPH_ASSET}': {e}"
             ))
         })?;
     let graph: ComposedAdapterGraph = serde_json::from_slice(&graph_bytes).map_err(|e| {
@@ -136,7 +171,7 @@ pub fn load_moss_composed_view_loras(
 
     let mut layers_by_alias: BTreeMap<String, Vec<&ComposedAdapterLayer>> = BTreeMap::new();
     for layer in &graph.layers {
-        if layer.component != "transformer" {
+        if layer.component != comp_name && layer.component != "transformer" {
             continue;
         }
         if layer.kron.is_some() {
@@ -161,7 +196,7 @@ pub fn load_moss_composed_view_loras(
 
     let mut ordered_aliases: Vec<(String, String, f32)> = Vec::new();
     for (idx, ad) in graph.adapters.iter().enumerate() {
-        if !ad.component.is_empty() && ad.component != "transformer" {
+        if !ad.component.is_empty() && ad.component != comp_name && ad.component != "transformer" {
             continue;
         }
         let alias = format!("adapter_{idx}");
@@ -208,10 +243,10 @@ pub fn load_moss_composed_view_loras(
                     "MOSS-Image composed view missing grafted tensor {b_key:?}"
                 ))
             })?;
-            let a_raw = checkpoint.read("transformer", &a_key).map_err(|e| {
+            let a_raw = checkpoint.read(comp_name, &a_key).map_err(|e| {
                 strassen::Error::Weights(format!("read composed tensor {a_key:?}: {e}"))
             })?;
-            let b_raw = checkpoint.read("transformer", &b_key).map_err(|e| {
+            let b_raw = checkpoint.read(comp_name, &b_key).map_err(|e| {
                 strassen::Error::Weights(format!("read composed tensor {b_key:?}: {e}"))
             })?;
             let a_vals = decode_lora_tensor_f32(a_t.dtype.name(), &a_raw)?;
@@ -239,7 +274,7 @@ pub fn load_moss_composed_view_loras(
                         "MOSS-Image composed DoRA view missing magnitude tensor {m_key:?}"
                     ))
                 })?;
-                let m_raw = checkpoint.read("transformer", &m_key).map_err(|e| {
+                let m_raw = checkpoint.read(comp_name, &m_key).map_err(|e| {
                     strassen::Error::Weights(format!("read composed DoRA tensor {m_key:?}: {e}"))
                 })?;
                 let m_vals = decode_lora_tensor_f32(m_t.dtype.name(), &m_raw)?;
@@ -283,12 +318,14 @@ pub fn load_moss_composed_view_loras(
 }
 
 /// Load a standalone MOSS-Image PEFT / Diffusers / Kohya LoRA from a TensorFS [`Checkpoint`]'s
-/// `"transformer"` component (e.g. `chinoll/moss-image-edit` or a caller LoRA).
+/// LoRA component (`"transformer"` or `"model"`, e.g. `chinoll/moss-image-edit@0.1.0` which stores
+/// its 504 `moss-edit-lora` factors under `"model"`, or caller / control LoRAs).
 ///
-/// Honors per-tensor `.alpha` / `.lora_alpha` first, then component config `lora_alpha` (or
-/// `adapter_config.json` asset `lora_alpha`), falling back to `rank` when omitted. If the
-/// checkpoint is a single-adapter Cozy composed view (`model_adapters.json`), loads that adapter
-/// transparently; for multi-adapter composed views use [`load_moss_loras_from_checkpoint`].
+/// Honors per-tensor `.alpha` / `.lora_alpha` first, then `moss-edit-lora` per-module
+/// `modules.<target>.alpha`, then component config `lora_alpha` (or `adapter_config.json` asset
+/// `lora_alpha`), falling back to `rank` when omitted. If the checkpoint is a single-adapter Cozy
+/// composed view (`model_adapters.json`), loads that adapter transparently; for multi-adapter
+/// composed views use [`load_moss_loras_from_checkpoint`].
 pub fn load_moss_lora_from_checkpoint(
     checkpoint: &Checkpoint,
     name: impl Into<String>,
@@ -300,11 +337,18 @@ pub fn load_moss_lora_from_checkpoint(
             "MOSS-Image LoRA {adapter_name:?}: non-finite strength {strength}"
         )));
     }
-    let comp = checkpoint.component("transformer").map_err(|e| {
+    let comp = resolve_moss_lora_component(checkpoint).ok_or_else(|| {
+        let names: Vec<&str> = checkpoint
+            .header()
+            .components()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
         strassen::Error::Weights(format!(
-            "MOSS-Image LoRA {adapter_name:?} missing 'transformer' component: {e}"
+            "MOSS-Image LoRA {adapter_name:?} has no component with LoRA factors or composed adapter graph (components={names:?})"
         ))
     })?;
+    let comp_name = comp.name.as_str();
 
     if comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET) {
         let mut adapters = load_moss_composed_view_loras(checkpoint, strength)?;
@@ -319,13 +363,14 @@ pub fn load_moss_lora_from_checkpoint(
 
     let cfg_json: Value = serde_json::from_slice(&config_json(&comp.config))
         .unwrap_or_else(|_| Value::Object(Default::default()));
+    let qualified_adapter_cfg = format!("{comp_name}/adapter_config.json");
     let config_alpha = cfg_json
         .get("lora_alpha")
         .and_then(Value::as_f64)
         .map(|v| v as f32)
         .or_else(|| {
-            for asset_name in ["adapter_config.json", "transformer/adapter_config.json"] {
-                if let Ok(bytes) = checkpoint.asset("transformer", asset_name)
+            for asset_name in ["adapter_config.json", qualified_adapter_cfg.as_str()] {
+                if let Ok(bytes) = checkpoint.asset(comp_name, asset_name)
                     && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
                     && let Some(a) = val.get("lora_alpha").and_then(Value::as_f64)
                 {
@@ -334,6 +379,7 @@ pub fn load_moss_lora_from_checkpoint(
             }
             None
         });
+    let module_alphas = cfg_json.get("modules").and_then(Value::as_object);
 
     struct Partial {
         down: Option<(Vec<usize>, Vec<f32>)>,
@@ -349,8 +395,8 @@ pub fn load_moss_lora_from_checkpoint(
             continue;
         };
         let raw = checkpoint
-            .read("transformer", &t.key)
-            .map_err(|e| strassen::Error::Weights(format!("read {}: {e}", t.key)))?;
+            .read(comp_name, &t.key)
+            .map_err(|e| strassen::Error::Weights(format!("read {comp_name}/{}: {e}", t.key)))?;
         let vals = decode_lora_tensor_f32(t.dtype.name(), &raw)
             .map_err(|e| strassen::Error::Weights(format!("decode {}: {e}", t.key)))?;
         let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
@@ -399,7 +445,16 @@ pub fn load_moss_lora_from_checkpoint(
         }
         let (rank, in_features) = (down_shape[0], down_shape[1]);
         let out_features = up_shape[0];
-        let alpha = p.alpha.or(config_alpha).unwrap_or(rank as f32);
+        let per_module_alpha = module_alphas
+            .and_then(|mods| mods.get(&target))
+            .and_then(|m| m.get("alpha"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        let alpha = p
+            .alpha
+            .or(per_module_alpha)
+            .or(config_alpha)
+            .unwrap_or(rank as f32);
         let layer_fmt = if p.dora_mag.is_some() {
             adapter_format = LoraFormat::Dora;
             LoraFormat::Dora
@@ -427,17 +482,15 @@ pub fn load_moss_lora_from_checkpoint(
     ))
 }
 
-/// Load one or more MOSS-Image LoRA adapters from a TensorFS [`Checkpoint`]'s `"transformer"`
-/// component, transparently handling both Cozy composed views (`model_adapters.json`) and
-/// standalone PEFT / Diffusers / Kohya LoRA checkpoints.
+/// Load one or more MOSS-Image LoRA adapters from a TensorFS [`Checkpoint`]'s resolved LoRA
+/// component (`"transformer"` or `"model"`), transparently handling both Cozy composed views
+/// (`model_adapters.json`) and standalone PEFT / Diffusers / Kohya / `moss-edit-lora` checkpoints.
 pub fn load_moss_loras_from_checkpoint(
     checkpoint: &Checkpoint,
     name: impl Into<String>,
     strength: f32,
 ) -> strassen::Result<Vec<LoraAdapter>> {
-    let is_composed = checkpoint
-        .header()
-        .component("transformer")
+    let is_composed = resolve_moss_lora_component(checkpoint)
         .is_some_and(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET));
     if is_composed {
         load_moss_composed_view_loras(checkpoint, strength)

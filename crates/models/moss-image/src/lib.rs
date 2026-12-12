@@ -31,6 +31,7 @@ pub use config::{
 };
 pub use lora::{
     load_moss_composed_view_loras, load_moss_lora_from_checkpoint, load_moss_loras_from_checkpoint,
+    resolve_moss_lora_component,
 };
 pub use model::{
     MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossImagePipeline,
