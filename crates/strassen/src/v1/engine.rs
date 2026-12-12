@@ -14,9 +14,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-#[cfg(feature = "cuda")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -473,6 +471,22 @@ pub struct VmmTelemetry {
     pub h2d_bytes_moved: u64,
 }
 
+/// Process-wide default for `varena::activate(device, shared)` populated from `Start.shared`
+/// so shared desktop GPUs properly yield idle VRAM to foreign programs (display/games/browsers)
+/// across all model engines initialized in this process.
+static DEFAULT_SHARED_GPU: AtomicBool = AtomicBool::new(false);
+
+/// Configure the process-wide default `shared` flag passed to `varena::activate(device, shared)`.
+pub fn set_default_shared_gpu(shared: bool) {
+    DEFAULT_SHARED_GPU.store(shared, Ordering::Release);
+}
+
+/// Query the process-wide default `shared` flag for `varena::activate(device, shared)`.
+#[inline]
+pub fn default_shared_gpu() -> bool {
+    DEFAULT_SHARED_GPU.load(Ordering::Acquire)
+}
+
 /// Configuration for initializing a live CUDA [`Engine`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -482,6 +496,7 @@ pub struct EngineConfig {
     pub sidecar_path: Option<PathBuf>,
     pub vram_budget_bytes: Option<u64>,
     pub use_vmm_streaming: bool,
+    pub shared_gpu: bool,
     pub cublas_workspace_bytes: usize,
     pub max_graph_slots: usize,
 }
@@ -494,6 +509,7 @@ impl Default for EngineConfig {
             sidecar_path: None,
             vram_budget_bytes: None,
             use_vmm_streaming: true,
+            shared_gpu: false,
             cublas_workspace_bytes: DEFAULT_CUBLAS_WORKSPACE_BYTES,
             max_graph_slots: DEFAULT_MAX_GRAPH_SLOTS,
         }
@@ -535,6 +551,13 @@ impl EngineConfig {
     /// Enable or disable demand-paged CUDA VMM weight streaming (enabled by default).
     pub fn with_vmm_streaming(mut self, enabled: bool) -> Self {
         self.use_vmm_streaming = enabled;
+        self
+    }
+
+    /// Mark the target GPU as shared with foreign programs (`varena::activate(device, true)`),
+    /// yielding idle VRAM on shared desktop GPUs.
+    pub fn with_shared_gpu(mut self, shared: bool) -> Self {
+        self.shared_gpu = shared;
         self
     }
 
@@ -930,7 +953,8 @@ impl Engine {
         };
 
         let varena_device = if config.use_vmm_streaming {
-            varena::activate(config.device, false).map_err(map_varena_err)?;
+            let shared = config.shared_gpu || default_shared_gpu();
+            varena::activate(config.device, shared).map_err(map_varena_err)?;
             let limit = match config.vram_budget_bytes {
                 Some(limit) => Some(usize::try_from(limit).map_err(|_| {
                     Error::Config(format!("vram_budget_bytes {limit} exceeds usize"))
@@ -1322,15 +1346,71 @@ impl Engine {
     }
 
     /// Reclaim all idle, unpinned VMM pages on GPU (e.g. between UNet denoising and VAE decoding on
-    /// constrained 6 GiB GPUs), draining any pending retired fences first. No-op on CPU or when VMM
-    /// streaming is disabled.
+    /// constrained 6 GiB GPUs), draining any pending retired fences first. Also trims the CUDA
+    /// Graph memory pool and releases persistent cuDNN scratch when supported. No-op on CPU or
+    /// when VMM streaming is disabled.
     pub fn reclaim_driver_room(&self) {
         #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(c) = &self.backend
-            && c.varena_device.is_some()
-        {
-            let _ = varena::reclaim_idle(c.device, true);
+        if let EngineBackend::Cuda(c) = &self.backend {
+            let _ctx = c.driver.push_context(c.context).ok();
+            let _ = c.sync_compute_stream();
+            let _ = c.driver.synchronize_stream(c.copy_stream);
+            let _ = c.driver.device_graph_mem_trim(c.device);
+            let _ = c.ops.cudnn_release_scratch(c.device);
+            if c.varena_device.is_some() {
+                let _ = varena::reclaim_idle(c.device, true);
+            }
         }
+    }
+
+    /// Targeted per-engine VMM weight reclaim: unmaps and releases ONLY the idle, unpinned
+    /// `varena::Region` physical VRAM pages owned by this `Engine`'s `weight_regions` while
+    /// leaving every sibling model's resident VMM pages untouched.
+    ///
+    /// Virtual address reservations and pre-packed host-RAM weight backing remain intact so
+    /// re-promoting this model reloads over PCIe into identical VAs with zero graph recapture.
+    /// Returns exact physical bytes released (`0` on CPU / Metal or when VMM streaming is off).
+    pub fn reclaim_own_vmm_weights(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            if cuda.varena_device.is_none() {
+                return 0;
+            }
+            let _ctx = cuda.driver.push_context(cuda.context).ok();
+            let _ = cuda.sync_compute_stream();
+            let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+            if let Some(ref upload) = cuda.varena_upload {
+                let _ = upload.sync_copy_stream();
+            }
+            let region_ids: Vec<u64> = {
+                let map = cuda
+                    .weight_regions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.values()
+                    .filter_map(|bound| bound.varena_region().map(|r| r.id()))
+                    .collect()
+            };
+            if region_ids.is_empty() {
+                return 0;
+            }
+            return varena::reclaim_regions(cuda.device, &region_ids, true).unwrap_or(0);
+        }
+        0
+    }
+
+    /// Release persistent cuDNN workspace and NHWC scratch buffers on this engine's device
+    /// (freeing VRAM under pressure and bumping `graph_scratch_generation` so captured graphs
+    /// recapture cleanly). Safe no-op on CPU/Metal or older sidecars.
+    pub fn release_cudnn_scratch(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let _ctx = cuda.driver.push_context(cuda.context).ok();
+            let _ = cuda.sync_compute_stream();
+            let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+            return cuda.ops.cudnn_release_scratch(cuda.device);
+        }
+        false
     }
 
     /// Release ephemeral GPU scratch physical backing (`scratch_slabs`, `conv_im2col_buf`,
@@ -1515,6 +1595,9 @@ impl Engine {
                         .clear();
                     cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                 }
+                // Trim unused physical VRAM trapped in the driver's per-device CUDA Graph mempool
+                // (safe no-op on live instantiated `CUgraphExec`s and older drivers).
+                let _ = cuda.driver.device_graph_mem_trim(cuda.device);
             }
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {
@@ -1599,6 +1682,8 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
+                let _ = cuda.driver.device_graph_mem_trim(cuda.device);
+                let _ = cuda.ops.cudnn_release_scratch(cuda.device);
             }
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {
@@ -3982,10 +4067,20 @@ mod tests {
         assert_eq!(single_vec[0].nccl_version(), None);
         assert!(single_vec[0].revoke_on_cancel(Duration::from_millis(10)).is_ok());
 
-        // EngineConfig::with_vmm_streaming
-        let cfg = EngineConfig::new().with_vmm_streaming(false);
+        // EngineConfig::with_vmm_streaming & with_shared_gpu + process-wide default_shared_gpu
+        let cfg = EngineConfig::new()
+            .with_vmm_streaming(false)
+            .with_shared_gpu(true);
         assert!(!cfg.use_vmm_streaming);
+        assert!(cfg.shared_gpu);
         assert!(!engine.use_vmm_streaming());
+        assert_eq!(engine.reclaim_own_vmm_weights(), 0);
+        assert!(!engine.release_cudnn_scratch());
+        assert!(!default_shared_gpu());
+        set_default_shared_gpu(true);
+        assert!(default_shared_gpu());
+        set_default_shared_gpu(false);
+        assert!(!default_shared_gpu());
 
         // DType::I64 encode/decode roundtrip
         let enc = encode_f32_to_bytes(&[42.0, -7.0], DType::I64).unwrap();

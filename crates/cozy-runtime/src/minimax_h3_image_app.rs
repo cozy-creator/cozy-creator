@@ -984,6 +984,7 @@ pub(crate) struct WarmMinimaxH3ImageRunner {
 impl WarmMinimaxH3ImageRunner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
         self.pipeline.engine().release_ephemeral_buffers();
+        self.pipeline.engine().reclaim_own_vmm_weights();
     }
 }
 

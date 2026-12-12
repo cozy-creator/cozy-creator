@@ -296,6 +296,7 @@ pub(crate) struct WarmBiRefNetRunner {
 impl WarmBiRefNetRunner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
         self._engine.release_ephemeral_buffers();
+        self._engine.reclaim_own_vmm_weights();
     }
 }
 

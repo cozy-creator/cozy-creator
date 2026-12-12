@@ -1084,6 +1084,7 @@ impl WarmSdxlRunner {
         self.step_cache = None;
         self.vae_ctx = None;
         self.engine.release_ephemeral_buffers();
+        self.engine.reclaim_own_vmm_weights();
     }
 }
 

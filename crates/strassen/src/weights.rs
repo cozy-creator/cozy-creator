@@ -6,7 +6,7 @@
 //! into 256-byte-aligned `varena` `Region` layouts for zero-copy streaming into stable VAs.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,165 @@ pub use crate::kernels::QuantLane;
 /// Alignment of tensor parts inside a packed `varena` `Region` (matches
 /// `varena_client::Gpu::region_parts` and CUDA TMA/vectorized load alignment).
 pub const VARENA_PART_ALIGN: u64 = 256;
+
+/// Upper ceiling for the process-wide default pinned host-RAM budget (`min(20% host RAM, 16 GiB)`).
+pub const MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES: usize = 16 * 1024 * 1024 * 1024;
+
+/// Conservative fallback cap when total host RAM cannot be queried from the OS.
+const FALLBACK_DEFAULT_PINNED_HOST_BUDGET_BYTES: usize = 12 * 1024 * 1024 * 1024;
+
+/// Environment variable overriding the process-wide pinned host-RAM cap in MiB (e.g. `4096` or `0`).
+pub const PINNED_HOST_BUDGET_ENV: &str = "COZY_PINNED_HOST_BUDGET_MIB";
+
+/// Process-wide atomic cap on page-locked (`cuMemHostAlloc`) host memory held by packed weight
+/// regions across ALL `WeightLoader`s and background prewarm tasks inside one `cozy-runtime`.
+///
+/// Prevents cycling across 8–10 cached models over multi-day operation from pinning 100+ GiB of
+/// non-swappable kernel RAM; once the cap is reached, callers gracefully fall back to pageable
+/// `Vec<u8>` / shared host bytes, and dropping any [`PinnedHostBuf`] atomically credits its exact
+/// byte count back via [`PinnedHostReservation`].
+#[derive(Debug)]
+pub struct GlobalPinnedHostBudget {
+    limit_bytes: usize,
+    used_bytes: AtomicUsize,
+}
+
+/// RAII reservation against a [`GlobalPinnedHostBudget`]. Dropping this guard atomically credits
+/// `bytes` back to the owning budget.
+#[derive(Debug)]
+pub struct PinnedHostReservation {
+    budget: Arc<GlobalPinnedHostBudget>,
+    bytes: usize,
+}
+
+impl PinnedHostReservation {
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for PinnedHostReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget
+                .used_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+impl GlobalPinnedHostBudget {
+    /// Construct a budget with an explicit byte ceiling (useful for tests and scoped pools).
+    pub fn with_limit(limit_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit_bytes,
+            used_bytes: AtomicUsize::new(0),
+        })
+    }
+
+    #[inline]
+    pub fn limit_bytes(&self) -> usize {
+        self.limit_bytes
+    }
+
+    #[inline]
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn remaining_bytes(&self) -> usize {
+        self.limit_bytes.saturating_sub(self.used_bytes())
+    }
+
+    /// Atomically reserve `bytes` from this budget if `used + bytes <= limit`.
+    ///
+    /// Returns `Some(PinnedHostReservation)` on success (which credits `bytes` back on `Drop`),
+    /// or `None` without modifying `used_bytes` when the cap would be exceeded.
+    pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<PinnedHostReservation> {
+        if bytes == 0 {
+            return Some(PinnedHostReservation {
+                budget: Arc::clone(self),
+                bytes: 0,
+            });
+        }
+        let updated = self
+            .used_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                let next = current.checked_add(bytes)?;
+                (next <= self.limit_bytes).then_some(next)
+            });
+        updated.ok().map(|_| PinnedHostReservation {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+}
+
+/// Parse `MemTotal:` in KiB from `/proc/meminfo`-formatted text and return total host RAM in bytes.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+fn detect_host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_proc_meminfo_total_bytes(&raw)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Compute the process-wide pinned host-RAM cap:
+/// 1. If `env_override_mib` (`COZY_PINNED_HOST_BUDGET_MIB`) parses as a non-negative integer MiB,
+///    use `mib * 1 MiB` (including `0` to disable pinned weight caching).
+/// 2. Otherwise, if `host_ram_bytes` is known, use `min(20% of host RAM, 16 GiB)`.
+/// 3. Otherwise, fall back conservatively to `12 GiB`.
+pub fn compute_default_pinned_host_budget_bytes(
+    host_ram_bytes: Option<u64>,
+    env_override_mib: Option<&str>,
+) -> usize {
+    if let Some(raw) = env_override_mib
+        && let Ok(mib) = raw.trim().parse::<u64>()
+    {
+        let bytes = mib.saturating_mul(1024 * 1024);
+        return usize::try_from(bytes).unwrap_or(usize::MAX);
+    }
+    match host_ram_bytes {
+        Some(total) => {
+            let twenty_pct = total / 5;
+            let capped = twenty_pct.min(MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES as u64);
+            usize::try_from(capped).unwrap_or(MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES)
+        }
+        None => FALLBACK_DEFAULT_PINNED_HOST_BUDGET_BYTES,
+    }
+}
+
+static GLOBAL_PINNED_HOST_BUDGET: OnceLock<Arc<GlobalPinnedHostBudget>> = OnceLock::new();
+
+/// Process-wide singleton pinned host-RAM budget shared across every `WeightLoader` and
+/// background prewarm task.
+pub fn global_pinned_host_budget() -> &'static Arc<GlobalPinnedHostBudget> {
+    GLOBAL_PINNED_HOST_BUDGET.get_or_init(|| {
+        let env_val = std::env::var(PINNED_HOST_BUDGET_ENV).ok();
+        let limit = compute_default_pinned_host_budget_bytes(
+            detect_host_ram_bytes(),
+            env_val.as_deref(),
+        );
+        GlobalPinnedHostBudget::with_limit(limit)
+    })
+}
 
 /// Detect the quantization lane from a `tensorfs::format::Tensor`.
 pub fn quant_lane_from_tensor(tensor: &Tensor) -> Result<QuantLane> {
@@ -1385,9 +1544,11 @@ pub mod varena_bind {
     use crate::scheduler::f32_to_bf16_bits;
     use crate::{Error, Result};
 
-    /// Maximum cumulative host page-locked (pinned) memory reserved for packed checkpoint blocks
-    /// (12 GiB fits full Klein-4B/9B in pinned RAM while protecting 32B/64 GiB hosts from mlock exhaustion).
-    pub const DEFAULT_PINNED_HOST_BUDGET_BYTES: usize = 12 * 1024 * 1024 * 1024;
+    /// Default process-wide upper ceiling for pinned host-RAM weight caches (`16 GiB`).
+    /// Actual runtime limit is governed by [`super::global_pinned_host_budget`]:
+    /// `min(20% of host RAM, 16 GiB)`, overridable via `COZY_PINNED_HOST_BUDGET_MIB`.
+    pub const DEFAULT_PINNED_HOST_BUDGET_BYTES: usize =
+        super::MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES;
 
     /// Underlying GPU storage backing one packed weight region (pinned shared or one DiT block).
     pub enum RegionBacking {
@@ -1454,7 +1615,6 @@ pub mod varena_bind {
         cancel: &AtomicBool,
     ) -> Result<PreuploadedGpuWeights> {
         let upload = Arc::new(VarenaUploadContext::from_runtime_low_priority(runtime)?);
-        let mut pinned_budget = DEFAULT_PINNED_HOST_BUDGET_BYTES / 2;
         let mut regions = Vec::with_capacity(1 + resolved.blocks.len());
         let mut uploaded_regions = 0usize;
         let mut deduplicated_regions = 0usize;
@@ -1477,7 +1637,6 @@ pub mod varena_bind {
                 &resolved.component,
                 layout.clone(),
                 set_name,
-                &mut pinned_budget,
             )?;
             let Some(region) = bound.varena_region() else {
                 continue;
@@ -1577,7 +1736,6 @@ pub mod varena_bind {
             component: &str,
             layout: BlockRegionLayout,
             set_name: &str,
-            pinned_budget_remaining: &mut usize,
         ) -> Result<(Self, u64)> {
             let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
                 build_tensor_maps(&layout);
@@ -1594,8 +1752,8 @@ pub mod varena_bind {
             // Fast path: when this region requires zero structural transform (no dequant, dtype
             // cast, or conv transpose), stream directly from TensorFS's on-disk chunk files via
             // `VarenaUploadContext`'s bounded pinned staging buffer — avoiding a duplicate
-            // full-model host-RAM copy and preserving `pinned_budget_remaining`, while still
-            // passing `content_sha` to `varena` for cross-model physical VRAM slab deduplication!
+            // full-model host-RAM copy and preserving the process-wide pinned host budget, while
+            // still passing `content_sha` to `varena` for cross-model physical VRAM slab dedup!
             let (host_backing, disk_bytes_read) =
                 if let Some(plan) =
                     DirectChunkPlan::try_from_layout(checkpoint.header(), &layout, alloc_len)?
@@ -1620,7 +1778,7 @@ pub mod varena_bind {
                         &layout,
                         alloc_len,
                         content_sha,
-                        pinned_budget_remaining,
+                        true,
                     )?;
                     (RegionHostBacking::Packed(host_region), bytes_read)
                 };
@@ -1705,7 +1863,6 @@ pub mod varena_bind {
             })?;
             let alloc_len = aligned_len.max(256);
             let content_sha = compute_region_content_sha256(checkpoint, component, &layout, alloc_len);
-            let mut zero_budget = 0usize;
             let (host_region, disk_bytes_read) = pack_checkpoint_region_host(
                 runtime,
                 checkpoint,
@@ -1713,7 +1870,7 @@ pub mod varena_bind {
                 &layout,
                 alloc_len,
                 content_sha,
-                &mut zero_budget,
+                false,
             )?;
             let buf = runtime.alloc_buf(alloc_len)?;
             let host_slice: &[u8] = host_region.as_slice();
@@ -1791,7 +1948,6 @@ pub mod varena_bind {
             host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
             fallback_seed: Option<u64>,
             set_name: &str,
-            pinned_budget_remaining: &mut usize,
         ) -> Result<Self> {
             let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
                 build_tensor_maps(&layout);
@@ -1808,7 +1964,7 @@ pub mod varena_bind {
                 alloc_len,
                 host_tensors,
                 fallback_seed,
-                pinned_budget_remaining,
+                true,
             )?;
             let source = Arc::new(CheckpointRegionSource {
                 upload,
@@ -1845,14 +2001,13 @@ pub mod varena_bind {
                 ))
             })?;
             let alloc_len = aligned_len.max(256);
-            let mut zero_budget = 0usize;
             let host_region = pack_host_map_region_host(
                 runtime,
                 &layout,
                 alloc_len,
                 host_tensors,
                 fallback_seed,
-                &mut zero_budget,
+                false,
             )?;
             let buf = runtime.alloc_buf(alloc_len)?;
             let host_slice: &[u8] = host_region.as_slice();
@@ -2015,19 +2170,19 @@ pub mod varena_bind {
         layout: &BlockRegionLayout,
         alloc_len: usize,
         content_sha: Option<ChunkSha256>,
-        pinned_budget_remaining: &mut usize,
+        allow_pinned: bool,
     ) -> Result<(DedupHostRegion, u64)> {
         if let Some(sha) = content_sha {
             let mut disk_bytes_read = 0u64;
             let acq = global_cuda_host_chunk_pool().get_or_try_insert(sha, alloc_len, || {
                 // Fast path: if background CPU pre-pack already materialized these exact bytes
                 // in the CPU host pool, reuse them directly (0 disk read!) — copying into pinned
-                // RAM only when pinned budget allows for maximum PCIe DMA bandwidth.
+                // RAM only when the process-wide pinned host budget allows for maximum PCIe DMA.
                 if let Some(prepacked) = global_host_bytes_pool().get(&sha, alloc_len) {
-                    if *pinned_budget_remaining >= alloc_len
-                        && let Ok(mut pinned) = runtime.alloc_pinned_host_zeroed(alloc_len)
+                    if allow_pinned
+                        && let Ok(Some(mut pinned)) =
+                            runtime.try_alloc_pinned_host_zeroed_budgeted(alloc_len)
                     {
-                        *pinned_budget_remaining -= alloc_len;
                         pinned.as_mut_slice().copy_from_slice(prepacked.data());
                         return Ok::<PackedHostRegion, Error>(PackedHostRegion::Pinned(Arc::new(
                             pinned,
@@ -2041,7 +2196,7 @@ pub mod varena_bind {
                     component,
                     layout,
                     alloc_len,
-                    pinned_budget_remaining,
+                    allow_pinned,
                 )?;
                 disk_bytes_read = read_bytes;
                 Ok(packed)
@@ -2055,7 +2210,7 @@ pub mod varena_bind {
             component,
             layout,
             alloc_len,
-            pinned_budget_remaining,
+            allow_pinned,
         )?;
         Ok((DedupHostRegion::Owned(packed), disk_bytes_read))
     }
@@ -2066,16 +2221,13 @@ pub mod varena_bind {
         component: &str,
         layout: &BlockRegionLayout,
         alloc_len: usize,
-        pinned_budget_remaining: &mut usize,
+        allow_pinned: bool,
     ) -> Result<(PackedHostRegion, u64)> {
-        let mut pinned_opt = if *pinned_budget_remaining >= alloc_len {
-            match runtime.alloc_pinned_host_zeroed(alloc_len) {
-                Ok(buf) => {
-                    *pinned_budget_remaining -= alloc_len;
-                    Some(buf)
-                }
-                Err(_) => None,
-            }
+        let mut pinned_opt = if allow_pinned {
+            runtime
+                .try_alloc_pinned_host_zeroed_budgeted(alloc_len)
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -2108,16 +2260,13 @@ pub mod varena_bind {
         alloc_len: usize,
         host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
         fallback_seed: Option<u64>,
-        pinned_budget_remaining: &mut usize,
+        allow_pinned: bool,
     ) -> Result<PackedHostRegion> {
-        let mut pinned_opt = if *pinned_budget_remaining >= alloc_len {
-            match runtime.alloc_pinned_host_zeroed(alloc_len) {
-                Ok(buf) => {
-                    *pinned_budget_remaining -= alloc_len;
-                    Some(buf)
-                }
-                Err(_) => None,
-            }
+        let mut pinned_opt = if allow_pinned {
+            runtime
+                .try_alloc_pinned_host_zeroed_budgeted(alloc_len)
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -4769,5 +4918,131 @@ mod tests {
         })
         .expect_err("truncated read must return UnexpectedEof");
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn default_pinned_host_budget_respects_20pct_cap_16gib_ceiling_and_env_override() {
+        let gib = 1024u64 * 1024 * 1024;
+        // 32 GiB host -> 20% = 6.4 GiB (< 16 GiB cap)
+        assert_eq!(
+            compute_default_pinned_host_budget_bytes(Some(32 * gib), None),
+            ((32 * gib) / 5) as usize
+        );
+        // 64 GiB host -> 20% = 12.8 GiB (< 16 GiB cap)
+        assert_eq!(
+            compute_default_pinned_host_budget_bytes(Some(64 * gib), None),
+            ((64 * gib) / 5) as usize
+        );
+        // 128 GiB host -> 20% = 25.6 GiB -> clamped to 16 GiB ceiling
+        assert_eq!(
+            compute_default_pinned_host_budget_bytes(Some(128 * gib), None),
+            MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES
+        );
+        // Explicit `COZY_PINNED_HOST_BUDGET_MIB` override (including 0 to disable pinned caching)
+        assert_eq!(
+            compute_default_pinned_host_budget_bytes(Some(128 * gib), Some("2048")),
+            2048 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_default_pinned_host_budget_bytes(Some(128 * gib), Some("0")),
+            0
+        );
+        // Unparseable env string falls back to 20%/16GiB formula
+        assert_eq!(
+            compute_default_pinned_host_budget_bytes(Some(32 * gib), Some("not-a-number")),
+            ((32 * gib) / 5) as usize
+        );
+        // Linux `/proc/meminfo` parser sanity
+        let sample = "MemTotal:       65536000 kB\nMemFree:        123456 kB\n";
+        assert_eq!(
+            parse_proc_meminfo_total_bytes(sample),
+            Some(65_536_000u64 * 1024)
+        );
+    }
+
+    #[test]
+    fn global_pinned_host_budget_enforces_across_loaders_and_credits_back_on_drop() {
+        let mib = 1024usize * 1024;
+        let budget = GlobalPinnedHostBudget::with_limit(10 * mib);
+
+        // Simulate 3 independent WeightLoaders sharing one process-wide pinned host budget.
+        let loader_a_1 = budget
+            .try_reserve(4 * mib)
+            .expect("loader A block 1 fits (4/10 MiB)");
+        let loader_b_1 = budget
+            .try_reserve(4 * mib)
+            .expect("loader B block 1 fits (8/10 MiB)");
+        assert_eq!(budget.used_bytes(), 8 * mib);
+        assert_eq!(budget.remaining_bytes(), 2 * mib);
+
+        // Loader C requesting 3 MiB MUST fall back (`None`) instead of overshooting 10 MiB!
+        assert!(
+            budget.try_reserve(3 * mib).is_none(),
+            "cross-loader pinned reservation must refuse overshoot"
+        );
+        assert_eq!(budget.used_bytes(), 8 * mib);
+
+        // Loader C requesting 2 MiB fits right up to the exact cap.
+        let loader_c_1 = budget
+            .try_reserve(2 * mib)
+            .expect("loader C exact-cap block fits (10/10 MiB)");
+        assert_eq!(budget.used_bytes(), 10 * mib);
+        assert_eq!(budget.remaining_bytes(), 0);
+        assert!(budget.try_reserve(1).is_none());
+
+        // Zero-byte reservations always succeed without altering used_bytes.
+        let zero = budget.try_reserve(0).expect("zero reservation succeeds");
+        assert_eq!(zero.bytes(), 0);
+        drop(zero);
+        assert_eq!(budget.used_bytes(), 10 * mib);
+
+        // Dropping loader A's reservation credits back exact 4 MiB immediately.
+        drop(loader_a_1);
+        assert_eq!(budget.used_bytes(), 6 * mib);
+        assert_eq!(budget.remaining_bytes(), 4 * mib);
+
+        // Loader C's 3 MiB request now succeeds cleanly!
+        let loader_c_2 = budget
+            .try_reserve(3 * mib)
+            .expect("after drop credit-back, 3 MiB fits (9/10 MiB)");
+        assert_eq!(budget.used_bytes(), 9 * mib);
+
+        // Dropping all remaining reservations returns used_bytes to exactly 0.
+        drop(loader_b_1);
+        drop(loader_c_1);
+        drop(loader_c_2);
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.remaining_bytes(), 10 * mib);
+    }
+
+    #[test]
+    fn global_pinned_host_budget_concurrent_threads_never_exceed_limit() {
+        let cap = 16usize * 1024;
+        let budget = GlobalPinnedHostBudget::with_limit(cap);
+        let peak_seen = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&budget);
+            let peak = Arc::clone(&peak_seen);
+            handles.push(std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for _ in 0..64 {
+                    if let Some(res) = b.try_reserve(1024) {
+                        let used = b.used_bytes();
+                        assert!(used <= cap, "concurrent reservation exceeded cap: {used} > {cap}");
+                        peak.fetch_max(used, Ordering::Relaxed);
+                        held.push(res);
+                    } else if let Some(oldest) = held.pop() {
+                        drop(oldest);
+                    }
+                }
+                drop(held);
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        assert_eq!(budget.used_bytes(), 0, "all reservations must credit back to 0");
+        assert!(peak_seen.load(Ordering::Relaxed) <= cap);
     }
 }

@@ -5358,7 +5358,7 @@ fn connect_or_spawn_shared_llama(
     {
         if let Some(dev) = parse_cuda_ordinal_for_llama(&config.devices) {
             const COMPANION_LLAMA_HEADROOM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
-            let _ = varena::activate(dev, false);
+            let _ = varena::activate(dev, strassen::engine::default_shared_gpu());
             let _ = varena::ensure_free_from_idle_peers(dev, COMPANION_LLAMA_HEADROOM_BYTES);
         }
     }
@@ -5492,7 +5492,7 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
             // their cached `cozy-llama` sidecars) to release VRAM before `llama.cpp` allocates
             // outside `varena` via `cudaMalloc`.
             const COMPANION_LLAMA_HEADROOM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
-            let _ = varena::activate(dev, false);
+            let _ = varena::activate(dev, strassen::engine::default_shared_gpu());
             let _ = varena::ensure_free_from_idle_peers(dev, COMPANION_LLAMA_HEADROOM_BYTES);
         }
     }

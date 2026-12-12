@@ -248,6 +248,7 @@ type FnCuMemCreate = unsafe extern "system" fn(
     u64,
 ) -> CuResult;
 type FnCuCtxGetDevice = unsafe extern "system" fn(*mut CuDevice) -> CuResult;
+type FnCuDeviceGraphMemTrim = unsafe extern "system" fn(CuDevice) -> CuResult;
 type FnCuMemMap = unsafe extern "system" fn(
     CuDevicePtr,
     usize,
@@ -320,6 +321,7 @@ pub struct CudaDriver {
     cu_graph_launch: FnCuGraphLaunch,
     cu_graph_exec_destroy: FnCuGraphExecDestroy,
     cu_graph_destroy: FnCuGraphDestroy,
+    cu_device_graph_mem_trim: Option<FnCuDeviceGraphMemTrim>,
     vmm: Option<CudaVmmFns>,
 }
 
@@ -472,6 +474,10 @@ impl CudaDriver {
             cu_graph_launch: sym!(b"cuGraphLaunch\0", FnCuGraphLaunch),
             cu_graph_exec_destroy: sym!(b"cuGraphExecDestroy\0", FnCuGraphExecDestroy),
             cu_graph_destroy: sym!(b"cuGraphDestroy\0", FnCuGraphDestroy),
+            cu_device_graph_mem_trim: opt_sym!(
+                b"cuDeviceGraphMemTrim\0",
+                FnCuDeviceGraphMemTrim
+            ),
             vmm,
             _lib: lib,
         };
@@ -617,7 +623,23 @@ impl CudaDriver {
         }
     }
 
-    fn reclaim_for_cuda_oom(device: CuDevice, needed_bytes: usize, blocking: bool) {
+    /// Trim the per-device CUDA Graph memory pool (`cuDeviceGraphMemTrim`, CUDA 11.4+),
+    /// returning unused physical VRAM trapped by destroyed `CUgraphExec` instances back to
+    /// the driver. Safe no-op on older drivers that do not export `cuDeviceGraphMemTrim`.
+    pub fn device_graph_mem_trim(&self, device: CuDevice) -> Result<()> {
+        let Some(f) = self.cu_device_graph_mem_trim else {
+            return Ok(());
+        };
+        // SAFETY: `device` is a valid CUDA device ordinal and `cuDeviceGraphMemTrim` is
+        // synchronous and thread-safe once `cuInit` has succeeded.
+        check_cu("cuDeviceGraphMemTrim", unsafe { f(device) })
+    }
+
+    fn reclaim_for_cuda_oom(&self, device: CuDevice, needed_bytes: usize, blocking: bool) {
+        let _ = self.device_graph_mem_trim(device);
+        if blocking {
+            release_loaded_cudnn_scratch(device);
+        }
         let _ = varena::reclaim_idle(device, blocking);
         let _ = varena::make_driver_room(device);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -639,11 +661,11 @@ impl CudaDriver {
         let mut code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
         if code == 2 {
             let dev = self.current_device().unwrap_or(0);
-            Self::reclaim_for_cuda_oom(dev, bytes, false);
+            self.reclaim_for_cuda_oom(dev, bytes, false);
             // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
             code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
             if code == 2 {
-                Self::reclaim_for_cuda_oom(dev, bytes.saturating_add(1024 * 1024 * 1024), true);
+                self.reclaim_for_cuda_oom(dev, bytes.saturating_add(1024 * 1024 * 1024), true);
                 // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
                 code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
             }
@@ -1267,11 +1289,11 @@ impl CudaDriver {
         // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
         let mut code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
         if code == 2 {
-            Self::reclaim_for_cuda_oom(device, size, false);
+            self.reclaim_for_cuda_oom(device, size, false);
             // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
             code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
             if code == 2 {
-                Self::reclaim_for_cuda_oom(device, size.saturating_add(1024 * 1024 * 1024), true);
+                self.reclaim_for_cuda_oom(device, size.saturating_add(1024 * 1024 * 1024), true);
                 // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
                 code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
             }
@@ -1774,6 +1796,7 @@ pub struct PinnedHostBuf {
     driver: Arc<CudaDriver>,
     ptr: *mut u8,
     bytes: usize,
+    budget_reservation: Option<crate::weights::PinnedHostReservation>,
 }
 
 // SAFETY: Page-locked host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` is safely accessible
@@ -1783,9 +1806,11 @@ unsafe impl Send for PinnedHostBuf {}
 unsafe impl Sync for PinnedHostBuf {}
 
 impl PinnedHostBuf {
-    /// Allocate `bytes` of portable page-locked host memory, zero-initializing the raw buffer
-    /// before exposing any Rust slice so uninitialized memory is never read as `&[u8]`/`&mut [u8]`.
-    pub fn alloc(driver: Arc<CudaDriver>, bytes: usize) -> Result<Self> {
+    fn alloc_inner(
+        driver: Arc<CudaDriver>,
+        bytes: usize,
+        budget_reservation: Option<crate::weights::PinnedHostReservation>,
+    ) -> Result<Self> {
         let raw = driver.mem_host_alloc(bytes, CU_MEMHOSTALLOC_PORTABLE)?;
         let ptr = raw.cast::<u8>();
         if bytes > 0 {
@@ -1795,12 +1820,40 @@ impl PinnedHostBuf {
                 std::ptr::write_bytes(ptr, 0, bytes);
             }
         }
-        Ok(Self { driver, ptr, bytes })
+        Ok(Self {
+            driver,
+            ptr,
+            bytes,
+            budget_reservation,
+        })
+    }
+
+    /// Allocate `bytes` of portable page-locked host memory, zero-initializing the raw buffer
+    /// before exposing any Rust slice so uninitialized memory is never read as `&[u8]`/`&mut [u8]`.
+    pub fn alloc(driver: Arc<CudaDriver>, bytes: usize) -> Result<Self> {
+        Self::alloc_inner(driver, bytes, None)
     }
 
     /// Allocate `bytes` of portable page-locked host memory and zero-initialize it.
     pub fn alloc_zeroed(driver: Arc<CudaDriver>, bytes: usize) -> Result<Self> {
         Self::alloc(driver, bytes)
+    }
+
+    /// Atomically reserve `bytes` from `budget` and allocate page-locked host memory.
+    ///
+    /// Returns `Ok(None)` without calling `cuMemHostAlloc` when `budget` is exhausted so callers
+    /// can fall back cleanly to pageable host RAM; on driver allocation error, the reservation is
+    /// credited back immediately. On `Drop`, `cuMemFreeHost` frees the buffer and credits exact
+    /// `bytes` back to `budget`.
+    pub fn try_alloc_zeroed_budgeted(
+        driver: Arc<CudaDriver>,
+        bytes: usize,
+        budget: &Arc<crate::weights::GlobalPinnedHostBudget>,
+    ) -> Result<Option<Self>> {
+        let Some(reservation) = budget.try_reserve(bytes) else {
+            return Ok(None);
+        };
+        Self::alloc_inner(driver, bytes, Some(reservation)).map(Some)
     }
 
     #[inline]
@@ -1846,6 +1899,9 @@ impl Drop for PinnedHostBuf {
             let _ = unsafe { self.driver.mem_free_host(self.ptr.cast()) };
             self.ptr = std::ptr::null_mut();
         }
+        // Release the budget reservation strictly AFTER `cuMemFreeHost` so kernel pinned RAM
+        // is already returned before another loader can claim the credited bytes.
+        self.budget_reservation = None;
     }
 }
 
@@ -2104,6 +2160,28 @@ impl CudaBlockGraphRuntime {
     /// Allocate a zeroed RAII page-locked host buffer bound to this runtime's CUDA driver.
     pub fn alloc_pinned_host_zeroed(&self, bytes: usize) -> Result<PinnedHostBuf> {
         PinnedHostBuf::alloc_zeroed(Arc::clone(&self.driver), bytes)
+    }
+
+    /// Allocate a zeroed RAII page-locked host buffer bounded by the process-wide
+    /// [`crate::weights::global_pinned_host_budget`], returning `Ok(None)` when capped.
+    pub fn try_alloc_pinned_host_zeroed_budgeted(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<PinnedHostBuf>> {
+        self.try_alloc_pinned_host_zeroed_with_budget(
+            bytes,
+            crate::weights::global_pinned_host_budget(),
+        )
+    }
+
+    /// Allocate a zeroed RAII page-locked host buffer bounded by `budget`, returning `Ok(None)`
+    /// when `budget` cannot accommodate `bytes`.
+    pub fn try_alloc_pinned_host_zeroed_with_budget(
+        &self,
+        bytes: usize,
+        budget: &Arc<crate::weights::GlobalPinnedHostBudget>,
+    ) -> Result<Option<PinnedHostBuf>> {
+        PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&self.driver), bytes, budget)
     }
 
     /// Create a timing-enabled CUDA event bound to this runtime's driver.
@@ -2419,13 +2497,18 @@ impl CudaBlockGraphRuntime {
             // SAFETY: `self.copy_stream` is a live stream owned by `self`.
             let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
         }
+        let mut destroyed_any = false;
         for slot in &mut self.block_graphs {
             if let Some(exec) = slot.take()
                 && !exec.is_null()
             {
                 // SAFETY: Streams are quiescent and `exec` is owned exclusively by `self`.
                 let _ = unsafe { self.driver.graph_exec_destroy(exec) };
+                destroyed_any = true;
             }
+        }
+        if destroyed_any {
+            let _ = self.driver.device_graph_mem_trim(self.device);
         }
     }
 
@@ -2454,13 +2537,18 @@ impl Drop for CudaBlockGraphRuntime {
             // SAFETY: `self.copy_stream` is a live stream owned by `self`.
             let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
         }
+        let mut destroyed_any = false;
         for slot in &mut self.block_graphs {
             if let Some(exec) = slot.take()
                 && !exec.is_null()
             {
                 // SAFETY: Streams are quiescent and `exec` is owned exclusively by `self`.
                 let _ = unsafe { self.driver.graph_exec_destroy(exec) };
+                destroyed_any = true;
             }
+        }
+        if destroyed_any {
+            let _ = self.driver.device_graph_mem_trim(self.device);
         }
         for event in self.compute_done_events.drain(..) {
             if !event.is_null() {
@@ -4212,27 +4300,72 @@ impl Drop for CublasLt {
 // Safe wrapper around precompiled `libstrassen_kernels_sm{arch}.so` elementwise ops
 // ============================================================================
 
+static LOADED_CUDNN_SIDECARS: std::sync::Mutex<
+    Vec<std::sync::Weak<KernelSidecarBundle>>,
+> = std::sync::Mutex::new(Vec::new());
+
+fn register_loaded_cudnn_sidecar(sidecar: &Arc<KernelSidecarBundle>) {
+    if !sidecar.has_cudnn_release_scratch() {
+        return;
+    }
+    let mut list = LOADED_CUDNN_SIDECARS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    list.retain(|w| w.strong_count() > 0);
+    if !list.iter().any(|w| w.ptr_eq(&Arc::downgrade(sidecar))) {
+        list.push(Arc::downgrade(sidecar));
+    }
+}
+
+/// Release persistent cuDNN workspace and NHWC scratch across any live loaded sidecars for
+/// `device` (safe no-op if no loaded sidecar exports `strassen_cudnn_release_scratch`).
+pub fn release_loaded_cudnn_scratch(device: i32) {
+    let live: Vec<Arc<KernelSidecarBundle>> = {
+        let mut list = LOADED_CUDNN_SIDECARS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut upgraded = Vec::new();
+        list.retain(|w| match w.upgrade() {
+            Some(arc) => {
+                upgraded.push(arc);
+                true
+            }
+            None => false,
+        });
+        upgraded
+    };
+    for sidecar in live {
+        if let Some(f) = sidecar.cudnn().and_then(|c| c.release_scratch) {
+            // SAFETY: `sidecar` holds the `Library` alive for the full duration of this call,
+            // and `strassen_cudnn_release_scratch` synchronizes and frees under its own mutex.
+            let _ = unsafe { f(device) };
+        }
+    }
+}
+
 /// Safe Rust handle around a loaded `libstrassen_kernels_sm{arch}.so` sidecar for BF16 & INT8 DiT ops.
 ///
-/// Owns [`KernelSidecarBundle`] directly and borrows resolved function tables through `&self`
-/// so no function pointer can ever outlive the loaded `Library`.
+/// Owns [`KernelSidecarBundle`] directly via `Arc` and borrows resolved function tables through
+/// `&self` so no function pointer can ever outlive the loaded `Library`.
 pub struct StrassenKernelOps {
-    sidecar: KernelSidecarBundle,
+    sidecar: Arc<KernelSidecarBundle>,
 }
 
 impl StrassenKernelOps {
     /// Load `strassen_kernels_sm{arch}.{dll,so}` and verify all required `strassen_*_bf16` entrypoints exist.
     pub fn load(path: &Path) -> Result<Self> {
-        let sidecar = KernelSidecarBundle::load(path)?;
+        let sidecar = Arc::new(KernelSidecarBundle::load(path)?);
         let _ = sidecar.require_elementwise()?;
+        register_loaded_cudnn_sidecar(&sidecar);
         Ok(Self { sidecar })
     }
 
     /// Auto-discover and load the OS-appropriate sidecar for `arch` (`STRASSEN_SIDECAR_PATH`,
     /// exe directory, `~/.cozy/runtime/strassen/`, `crates/strassen/kernels/`).
     pub fn discover_and_load(arch: crate::kernels::SmArch) -> Result<Self> {
-        let sidecar = KernelSidecarBundle::discover_and_load(arch)?;
+        let sidecar = Arc::new(KernelSidecarBundle::discover_and_load(arch)?);
         let _ = sidecar.require_elementwise()?;
+        register_loaded_cudnn_sidecar(&sidecar);
         Ok(Self { sidecar })
     }
 
@@ -4343,6 +4476,24 @@ impl StrassenKernelOps {
         let f = self.sidecar.cudnn().and_then(|c| c.scratch_generation)?;
         // SAFETY: Pure thread-safe C getter locking cuDNN global state for `device`.
         Some(unsafe { f(device) })
+    }
+
+    /// Whether the loaded sidecar exports `strassen_cudnn_release_scratch`.
+    #[inline]
+    pub fn has_cudnn_release_scratch(&self) -> bool {
+        self.sidecar.has_cudnn_release_scratch()
+    }
+
+    /// Release persistent cuDNN workspace and NHWC scratch buffers on `device` (freeing VRAM
+    /// under pressure and bumping `scratch_generation`), returning `true` when invoked on a
+    /// sidecar that exports `strassen_cudnn_release_scratch`.
+    pub fn cudnn_release_scratch(&self, device: i32) -> bool {
+        let Some(f) = self.sidecar.cudnn().and_then(|c| c.release_scratch) else {
+            return false;
+        };
+        // SAFETY: `self.sidecar` keeps the loaded sidecar `Library` alive; `f` synchronizes
+        // and frees device scratch buffers under its internal mutex without holding it across sync.
+        unsafe { f(device) == 0 }
     }
 
     /// Whether runtime-loaded cuDNN 9 Flash SDPA is available on the current CUDA device.

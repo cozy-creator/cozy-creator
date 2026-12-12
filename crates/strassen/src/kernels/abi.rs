@@ -747,6 +747,10 @@ pub type FnStrassenCudnnAvailable = unsafe extern "C" fn() -> c_int;
 /// Monotonic cuDNN workspace / NHWC scratch reallocation generation counter for `device`.
 pub type FnStrassenCudnnScratchGeneration = unsafe extern "C" fn(device: c_int) -> u64;
 
+/// Release persistent cuDNN workspace and NHWC scratch allocations on `device` (freeing VRAM
+/// under pressure and incrementing `scratch_generation` so captured graphs recapture cleanly).
+pub type FnStrassenCudnnReleaseScratch = unsafe extern "C" fn(device: c_int) -> CuResult;
+
 /// Pre-build and cache a cuDNN 9 Composite SDPA execution plan outside CUDA Graph capture.
 pub type FnStrassenCudnnSdpaPrepare = unsafe extern "C" fn(
     batch: c_int,
@@ -2121,6 +2125,7 @@ pub(crate) struct StrassenCudnnBundle {
     pub(crate) sdpa_causal_prepare: Option<FnStrassenCudnnSdpaPrepare>,
     pub(crate) sdpa_causal_bf16: Option<FnStrassenFlashSdpaBf16>,
     pub(crate) scratch_generation: Option<FnStrassenCudnnScratchGeneration>,
+    pub(crate) release_scratch: Option<FnStrassenCudnnReleaseScratch>,
     pub(crate) conv2d_available: Option<FnStrassenCudnnAvailable>,
     pub(crate) conv2d_prepare: Option<FnStrassenCudnnConv2dPrepare>,
     pub(crate) conv2d_bf16: Option<FnStrassenCudnnConv2dBf16>,
@@ -2153,6 +2158,10 @@ impl StrassenCudnnBundle {
                     .map(|s| *s),
                 scratch_generation: lib
                     .get::<FnStrassenCudnnScratchGeneration>(b"strassen_cudnn_scratch_generation\0")
+                    .ok()
+                    .map(|s| *s),
+                release_scratch: lib
+                    .get::<FnStrassenCudnnReleaseScratch>(b"strassen_cudnn_release_scratch\0")
                     .ok()
                     .map(|s| *s),
                 conv2d_available: lib
@@ -2820,6 +2829,14 @@ impl KernelSidecarBundle {
             .is_some_and(|c| c.scratch_generation.is_some())
     }
 
+    /// Whether the loaded sidecar exports `strassen_cudnn_release_scratch`.
+    #[inline]
+    pub fn has_cudnn_release_scratch(&self) -> bool {
+        self.cudnn
+            .as_ref()
+            .is_some_and(|c| c.release_scratch.is_some())
+    }
+
     /// Whether the loaded sidecar exports cuDNN 9 causal SDPA (`strassen_cudnn_sdpa_causal_bf16`).
     #[inline]
     pub fn has_cudnn_sdpa_causal(&self) -> bool {
@@ -3039,6 +3056,10 @@ mod tests {
             size_of::<FnStrassenCudnnScratchGeneration>(),
             size_of::<usize>()
         );
+        assert_eq!(
+            size_of::<FnStrassenCudnnReleaseScratch>(),
+            size_of::<usize>()
+        );
         assert_eq!(size_of::<FnStrassenW4A8Gemm>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenNvfp4Gemm>(), size_of::<usize>());
         // Category B Sol / INT8 / FP8-Hadamard / Attn4 / Sage3 attention entrypoints
@@ -3125,6 +3146,7 @@ mod tests {
         let cudnn_src = include_str!("../../csrc/strassen_cudnn.cu");
         for sym in [
             "uint64_t strassen_cudnn_scratch_generation(",
+            "int strassen_cudnn_release_scratch(",
             "int strassen_cudnn_sdpa_causal_prepare(",
             "int strassen_cudnn_sdpa_causal_bf16(",
             "int strassen_cudnn_conv2d_available(",

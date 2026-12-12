@@ -37,9 +37,7 @@ use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::map_metal_err;
 #[cfg(feature = "cuda")]
-use crate::weights::varena_bind::{
-    ActiveRegionPin, BoundBlockRegion, DEFAULT_PINNED_HOST_BUDGET_BYTES,
-};
+use crate::weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
 #[cfg(feature = "cuda")]
 use crate::weights::{BlockRegionLayout, BoundPart, BoundTensor};
 
@@ -684,8 +682,6 @@ struct ActiveGroup {
 struct LoaderState {
     mode: LoaderMode,
     engine: Option<Arc<Engine>>,
-    #[cfg(feature = "cuda")]
-    pinned_host_budget_remaining: usize,
     target_arch: SmArch,
     vram_budget_bytes: u64,
     activation_budget_bytes: u64,
@@ -1028,8 +1024,6 @@ impl WeightLoader {
             state: Arc::new(Mutex::new(LoaderState {
                 mode,
                 engine,
-                #[cfg(feature = "cuda")]
-                pinned_host_budget_remaining: DEFAULT_PINNED_HOST_BUDGET_BYTES,
                 target_arch: SmArch::Sm89,
                 vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
                 activation_budget_bytes: 512 * 1024 * 1024,
@@ -2137,9 +2131,9 @@ impl WeightLoader {
         is_pinned: bool,
     ) -> Result<Arc<BoundBlockRegion>> {
         let cuda = engine.cuda_inner()?;
-        let (mode_snapshot, mut pinned_budget) = {
+        let mode_snapshot = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.mode.clone(), st.pinned_host_budget_remaining)
+            st.mode.clone()
         };
         let layout = build_cuda_region_layout(manifest, entries, &mode_snapshot)?;
 
@@ -2161,7 +2155,6 @@ impl WeightLoader {
                             &spec.component,
                             layout,
                             set_name,
-                            &mut pinned_budget,
                         )?;
                         reg
                     }
@@ -2174,7 +2167,6 @@ impl WeightLoader {
                             tensors,
                             *seed,
                             set_name,
-                            &mut pinned_budget,
                         )?
                     }
                     LoaderMode::Synthetic { seed, .. } => BoundBlockRegion::from_synthetic_varena(
@@ -2218,10 +2210,6 @@ impl WeightLoader {
             }
         };
 
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pinned_host_budget_remaining = pinned_budget;
-        }
         if is_pinned {
             let _ = region.set_high(true);
             let _warm = region.acquire_pin(cuda.copy_stream())?;

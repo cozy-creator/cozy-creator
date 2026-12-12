@@ -326,10 +326,10 @@ impl LoadedConstruction {
     }
 
     /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): releases this construction's
-    /// ephemeral GPU buffers immediately, and reclaims device-wide idle GPU pages via
-    /// `varena::reclaim_idle(device, true)` only when `reclaim_device_idle` is `true` (so demoting
-    /// one construction inside a unified multi-model process never wipes sibling `Level::Gpu`
-    /// constructions' resident weights).
+    /// ephemeral GPU buffers AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`)
+    /// immediately without touching sibling `Level::Gpu` models' resident VRAM pages. When
+    /// `reclaim_device_idle` is `true` (no sibling remains at `Level::Gpu`), also runs device-wide
+    /// `varena::reclaim_idle(device, true)` to sweep any remaining idle working slabs / pools.
     fn demote_warm_runner_to_ram(&self, reclaim_device_idle: bool) -> bool {
         #[cfg(any(feature = "cuda", feature = "metal"))]
         {
@@ -875,30 +875,47 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
     }
 }
 
-/// RAII wrapper signaling `varena::request_boundary(device, begin/end)` around a GPU `Invoke`.
+/// RAII wrapper signaling `varena::request_boundary(device, begin/end)` across EVERY GPU device
+/// participating in an `Invoke` (single-GPU and multi-GPU Ulysses rank 0..N-1).
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 struct VarenaInvokeBoundaryGuard {
-    device: i32,
+    devices: Vec<i32>,
     work: String,
     completed: bool,
 }
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 impl VarenaInvokeBoundaryGuard {
-    fn begin(device: i32, work: String) -> Self {
-        varena::request_boundary(device, true, Some(&work), false);
+    fn begin(devices: Vec<i32>, work: String) -> Self {
+        let mut deduped = Vec::with_capacity(devices.len());
+        for dev in devices {
+            if !deduped.contains(&dev) {
+                deduped.push(dev);
+            }
+        }
+        for &dev in &deduped {
+            varena::request_boundary(dev, true, Some(&work), false);
+        }
         Self {
-            device,
+            devices: deduped,
             work,
             completed: false,
         }
+    }
+
+    /// Mark this GPU invoke as successfully completed so `varena::cooperative::expect` records
+    /// steady-state memory growth instead of staying stuck in cold-start reservation mode.
+    fn mark_completed(&mut self) {
+        self.completed = true;
     }
 }
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 impl Drop for VarenaInvokeBoundaryGuard {
     fn drop(&mut self) {
-        varena::request_boundary(self.device, false, Some(&self.work), self.completed);
+        for &dev in self.devices.iter().rev() {
+            varena::request_boundary(dev, false, Some(&self.work), self.completed);
+        }
     }
 }
 
@@ -1601,6 +1618,7 @@ pub struct ExecutorSession {
     vram_cap_bytes: Option<u64>,
     start_gpu_memory_limit: Option<u64>,
     start_display_limit: Vec<u64>,
+    shared_gpu: bool,
     constructions: BTreeMap<String, LoadedConstruction>,
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
     prepared: BTreeMap<String, PreparedCall>,
@@ -1617,19 +1635,19 @@ pub struct ExecutorSession {
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    external_vram_donor: Option<(i32, varena::ExternalVramDonorGuard)>,
+    external_vram_donors: BTreeMap<i32, varena::ExternalVramDonorGuard>,
     answer_rx: Option<mpsc::Receiver<Answer>>,
     next_request_seq: u64,
 }
 
 impl Drop for ExecutorSession {
     fn drop(&mut self) {
-        // Unregister the cooperative donor first, then drop the cached `cozy-llama` sidecar
+        // Unregister the cooperative donors first, then drop the cached `cozy-llama` sidecar
         // client so its IPC stream closes cleanly (EOF) and `ManagedLlamaProcess::drop`
         // terminates/reaps the child and frees its VRAM before session teardown finishes.
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
-            self.external_vram_donor = None;
+            self.external_vram_donors.clear();
         }
         self.prewarm.shutdown();
         drop(self.llm_client_cache.take());
@@ -1677,6 +1695,7 @@ impl ExecutorSession {
             vram_cap_bytes,
             start_gpu_memory_limit: None,
             start_display_limit: Vec::new(),
+            shared_gpu: false,
             constructions: BTreeMap::new(),
             weightless_constructions: BTreeMap::new(),
             prepared: BTreeMap::new(),
@@ -1696,7 +1715,7 @@ impl ExecutorSession {
             #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae: SharedFlux2VaeCache::new(),
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-            external_vram_donor: None,
+            external_vram_donors: BTreeMap::new(),
             answer_rx: None,
             next_request_seq: 0,
         }
@@ -1708,24 +1727,28 @@ impl ExecutorSession {
             if self.config.cpu_smoke_mode || self.devices.trim().is_empty() {
                 return;
             }
-            let device = parse_first_cuda_device(&self.devices);
-            let total_vram = if self.vram_budget_bytes > 0 {
-                self.vram_budget_bytes
-            } else {
-                strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device)
-                    .unwrap_or(0)
-            };
-            self.llm_client_cache.set_gpu_vram_context(device, total_vram);
-            if self
-                .external_vram_donor
-                .as_ref()
-                .is_some_and(|(registered_dev, _)| *registered_dev == device)
-            {
+            let devs = parse_all_cuda_devices(&self.devices);
+            if devs.is_empty() {
                 return;
             }
-            let donor = make_llm_vram_donor(&self.llm_client_cache, device);
-            let guard = varena::register_external_vram_donor(device, donor);
-            self.external_vram_donor = Some((device, guard));
+            let primary = devs[0];
+            let primary_total_vram = if self.vram_budget_bytes > 0 {
+                self.vram_budget_bytes
+            } else {
+                strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(primary)
+                    .unwrap_or(0)
+            };
+            self.llm_client_cache
+                .set_gpu_vram_context(primary, primary_total_vram);
+            self.external_vram_donors.retain(|dev, _| devs.contains(dev));
+            for device in devs {
+                if self.external_vram_donors.contains_key(&device) {
+                    continue;
+                }
+                let donor = make_llm_vram_donor(&self.llm_client_cache, device);
+                let guard = varena::register_external_vram_donor(device, donor);
+                self.external_vram_donors.insert(device, guard);
+            }
         }
     }
 
@@ -1965,6 +1988,10 @@ impl ExecutorSession {
         }
         self.start_gpu_memory_limit = start.gpu_memory_limit.filter(|&n| n > 0);
         self.start_display_limit = start.display_limit;
+        self.shared_gpu = start.shared;
+        if !self.config.cpu_smoke_mode {
+            strassen::engine::set_default_shared_gpu(self.shared_gpu);
+        }
         self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
         self.sync_prewarm_context();
@@ -4721,19 +4748,22 @@ impl ExecutorSession {
                         if demoted {
                             demoted_any = true;
                         }
+                        // Targeted `Engine::reclaim_own_vmm_weights()` inside
+                        // `demote_warm_runner_to_ram` already unmaps `other`'s VMM weight pages
+                        // without disturbing `incoming`'s warm VRAM pages; also release any
+                        // persistent cuDNN workspace / NHWC scratch under pressure.
                         for &d in devs {
-                            let _ = strassen::alloc::reclaim_idle(d, true);
+                            strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
                         }
-                        invalidated_incoming = true;
                         tracing::info!(
                             evicted_sibling = %name,
                             incoming = %incoming_name,
                             device = dev,
                             free_after_mib = query_free().unwrap_or(0) >> 20,
-                            required_mib = full_required_headroom >> 20,
-                            "VRAM pressure: demoted idle LRU sibling GPU -> HostRam"
+                            required_mib = initial_required_headroom >> 20,
+                            "VRAM pressure: demoted idle LRU sibling GPU -> HostRam (targeted VMM reclaim)"
                         );
-                        true
+                        false
                     } else {
                         false
                     }
@@ -4876,11 +4906,12 @@ impl ExecutorSession {
             .expect("construction presence checked above");
         match map.level {
             Level::Ram => {
-                // Owner decision (2026-12-10): demote GPU pages while keeping pre-packed host-RAM
-                // weight regions and stable-VA `StepGraph`s alive within the safe host-RAM budget
-                // so swapping back reloads over PCIe (~0.5–1.5 s) instead of re-reading/decoding
-                // from disk (~5–15 s). Only invoke device-wide `reclaim_idle` when no sibling
-                // construction remains at `Level::Gpu` inside this unified process.
+                // Owner decision (2026-12-10 & 2026-12-12): demote this construction's GPU scratch
+                // AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) immediately
+                // while keeping pre-packed host-RAM weight regions and stable-VA `StepGraph`s alive
+                // within the safe host-RAM budget — leaving sibling `Level::Gpu` constructions'
+                // resident VRAM pages untouched. Run device-wide `reclaim_idle` only when no
+                // sibling construction remains at `Level::Gpu` inside this unified process.
                 loaded.demote_warm_runner_to_ram(!any_other_gpu);
             }
             Level::Gpu => {
@@ -5120,11 +5151,12 @@ impl ExecutorSession {
         let target_arch_explicit = self.config.target_arch_explicit;
         let llm_client_cfg = self.config.llm_client.clone();
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        let _varena_req_guard = (!cpu_smoke_mode && !devices.trim().is_empty()).then(|| {
-            let dev = parse_first_cuda_device(&devices);
+        let mut varena_req_guard = (!cpu_smoke_mode && !devices.trim().is_empty()).then(|| {
+            let devs = parse_all_cuda_devices(&devices);
             let work = format!("{}:{}", construction_application, invoke.entrypoint);
-            VarenaInvokeBoundaryGuard::begin(dev, work)
+            VarenaInvokeBoundaryGuard::begin(devs, work)
         });
+        let result: io::Result<Frame> = (|| {
         // Never check out `llm_client_cache` across the whole `on_invoke`: non-LLM models
         // (`Sdxl`, `BiRefNet`, `RelayVsr`, `UpscaleDat2`) never touch it, and LLM-backed families
         // scope `with_checked_out` strictly around each text-encoding RPC so `LlmSidecarVramDonor`
@@ -6243,6 +6275,20 @@ impl ExecutorSession {
             !cpu_smoke_mode && !devices.is_empty(),
             t0,
         ))
+        })();
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        if let Some(ref mut guard) = varena_req_guard
+            && result.as_ref().is_ok_and(|frame| {
+                frame.ok
+                    && frame
+                        .outcome
+                        .as_ref()
+                        .is_some_and(|o| o.terminal == "succeeded" || o.terminal == "completed")
+            })
+        {
+            guard.mark_completed();
+        }
+        result
     }
 
     #[cfg(test)]
@@ -6659,6 +6705,7 @@ pub(crate) fn build_gpu_engine(
     let mut cfg = strassen::engine::EngineConfig::new()
         .with_device(device)
         .with_vmm_streaming(vmm_streaming)
+        .with_shared_gpu(strassen::engine::default_shared_gpu())
         .with_optional_vram_budget_bytes(vram_cap_bytes);
     if !sidecar_path.as_os_str().is_empty() {
         cfg = cfg.with_sidecar_path(sidecar_path);
@@ -6678,6 +6725,7 @@ pub(crate) fn build_gpu_engine(
 pub(crate) fn reclaim_gpu_idle(device: i32) {
     #[cfg(feature = "cuda")]
     {
+        strassen::cuda_ffi::release_loaded_cudnn_scratch(device);
         let _ = strassen::alloc::reclaim_idle(device, true);
     }
     #[cfg(not(feature = "cuda"))]
@@ -15771,5 +15819,65 @@ mod tests {
                 .retained
                 .contains_key("incoming")
         );
+    }
+
+    #[test]
+    fn start_shared_plumbs_into_session_shared_gpu() {
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        assert!(!session.shared_gpu);
+
+        let shared_reply = session.on_start(executor_api::Start {
+            devices: "cuda:0,cuda:1".into(),
+            application: "flux_2:app".into(),
+            package_interface: PathBuf::new(),
+            sequence_parallel_degree: 1,
+            import_only: false,
+            call_interfaces: vec![],
+            constructions: vec![],
+            memo: None,
+            gpu_memory_limit: None,
+            shared: true,
+            display_limit: Vec::new(),
+            display_pace: None,
+            dev: false,
+            wasm_module: None,
+            wasm_sha256: None,
+        });
+        assert!(shared_reply.ok);
+        assert!(session.shared_gpu);
+
+        let exclusive_reply = session.on_start(executor_api::Start {
+            devices: "cuda:0".into(),
+            application: "flux_2:app".into(),
+            package_interface: PathBuf::new(),
+            sequence_parallel_degree: 1,
+            import_only: false,
+            call_interfaces: vec![],
+            constructions: vec![],
+            memo: None,
+            gpu_memory_limit: None,
+            shared: false,
+            display_limit: Vec::new(),
+            display_pace: None,
+            dev: false,
+            wasm_module: None,
+            wasm_sha256: None,
+        });
+        assert!(exclusive_reply.ok);
+        assert!(!session.shared_gpu);
+    }
+
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn varena_invoke_boundary_guard_dedups_multi_gpu_devices_and_marks_completed() {
+        let mut guard = VarenaInvokeBoundaryGuard::begin(vec![0, 1, 0, 2, 1], "flux2:generate".into());
+        assert_eq!(guard.devices, vec![0, 1, 2]);
+        assert!(!guard.completed);
+        guard.mark_completed();
+        assert!(guard.completed);
+        drop(guard);
     }
 }

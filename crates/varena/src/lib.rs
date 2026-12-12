@@ -864,6 +864,18 @@ pub fn reclaim_idle(device: i32, wait_retired: bool) -> Result<usize> {
 }
 
 #[cfg(feature = "cuda")]
+/// Reclaim ONLY the idle, unpinned VMM physical pages belonging to `region_ids` on `device`
+/// (including both normal-priority and `high`-priority regions owned by the demoted model),
+/// returning physical bytes released while leaving all sibling models' resident VMM pages
+/// completely mapped and untouched.
+///
+/// Virtual address reservations (`cuMemAddressReserve`) and host-RAM `Source`s remain intact so
+/// re-promoting the model reloads into the exact same VAs over PCIe with zero graph recapture.
+pub fn reclaim_regions(device: i32, region_ids: &[u64], wait_retired: bool) -> Result<usize> {
+    reclaim::reclaim_regions(device, region_ids, wait_retired)
+}
+
+#[cfg(feature = "cuda")]
 /// The active plan phase. One that ran through last time with no region coming back is a single
 /// pass: its used weights are wanted again only in a later phase, a loop's in its next step.
 pub(crate) struct PlanPhase {
@@ -1479,6 +1491,38 @@ impl Device {
         }
     }
 
+    /// Evict every idle, completed region in `targets` using `evict_fn`, leaving all non-target
+    /// regions completely untouched. Returns `(released_bytes, pending_ids, has_unjoined)`.
+    pub(crate) fn reclaim_target_regions_with<F>(
+        &self,
+        state: &mut State,
+        targets: &std::collections::BTreeSet<u64>,
+        mut evict_fn: F,
+    ) -> Result<(usize, Vec<u64>, bool)>
+    where
+        F: FnMut(&Self, &mut State, u64, &mut usize) -> Result<()>,
+    {
+        let mut released = 0usize;
+        let mut pending = Vec::new();
+        let mut unjoined = false;
+        for &id in targets {
+            let Some(entry) = state.entries.get(&id) else {
+                continue;
+            };
+            if !entry.idle() {
+                continue;
+            }
+            match self.completion(state, id) {
+                Completion::Done => {
+                    evict_fn(self, state, id, &mut released)?;
+                }
+                Completion::Pending => pending.push(id),
+                Completion::Unjoined => unjoined = true,
+            }
+        }
+        Ok((released, pending, unjoined))
+    }
+
     /// Unmap one completed, unpinned region, and release its pages, or move them to `into` when
     /// that is an absent region of its size. `completed` records the physical effect before any
     /// later fallible address retirement.
@@ -1947,6 +1991,13 @@ impl Region {
             .uses
             .state()
             == Contents::Ready)
+    }
+
+    /// Evict this region's physical VRAM pages if it is currently idle and unpinned, preserving
+    /// its stable virtual address reservation and host-RAM `Source` while leaving all other
+    /// regions on the device untouched. Returns physical bytes released.
+    pub fn evict_idle(&self, wait_retired: bool) -> Result<usize> {
+        reclaim::reclaim_regions(self.gpu.ordinal, &[self.id], wait_retired)
     }
 
     /// Release this region's pages now if nothing needs them: no pin, no contents, and every
@@ -3202,5 +3253,80 @@ mod tests {
         assert_eq!(reclaim_idle(0, true).unwrap(), 0);
         assert_eq!(reclaim_idle(0, false).unwrap(), 0);
         assert!(matches!(reclaim_idle(99, true), Err(Error::Invalid(_))));
+        assert_eq!(reclaim_regions(0, &[1, 2], true).unwrap(), 0);
+        assert_eq!(reclaim_regions(0, &[], true).unwrap(), 0);
+        assert!(matches!(reclaim_regions(99, &[1], true), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn targeted_reclaim_regions_evicts_model_a_without_touching_model_b() {
+        let dev = test_device(24 * GIB, None, 0, 0, 0);
+        let mut state = State::default();
+
+        let make_entry = |ptr: u64, bytes: usize, handle: u64, high: bool, pins: usize| -> Entry {
+            let uses = Arc::new(Uses::new());
+            uses.set(Contents::Ready);
+            uses.pins.store(pins, Ordering::Release);
+            Entry {
+                ptr,
+                bytes,
+                handle: Some(handle),
+                content_sha: None,
+                shared_slab: None,
+                packed: None,
+                uses,
+                region: Weak::new(),
+                next: None,
+                period: 0,
+                prefetched: false,
+                last_use: 1,
+                filled: 1,
+                high,
+                retained: false,
+            }
+        };
+
+        // Model A: 1 normal block (16 MiB), 1 high-priority pinned-set block (8 MiB),
+        // and 1 actively pinned block (4 MiB, pins = 1) that must NOT be evicted.
+        state.entries.insert(101, make_entry(0x1000_0000, 16 * MIB, 1001, false, 0));
+        state.entries.insert(102, make_entry(0x1100_0000, 8 * MIB, 1002, true, 0));
+        state.entries.insert(103, make_entry(0x1200_0000, 4 * MIB, 1003, false, 1));
+
+        // Model B (sibling staying resident on GPU): 1 normal block (32 MiB) + 1 high block (12 MiB).
+        state.entries.insert(201, make_entry(0x2000_0000, 32 * MIB, 2001, false, 0));
+        state.entries.insert(202, make_entry(0x2200_0000, 12 * MIB, 2002, true, 0));
+
+        let model_a_targets = std::collections::BTreeSet::from([101, 102, 103, 999]);
+        let mut evicted_ids = Vec::new();
+        let (freed, pending, unjoined) = dev
+            .reclaim_target_regions_with(&mut state, &model_a_targets, |_dev, state, id, count| {
+                let entry = state.entries.get_mut(&id).expect("target entry");
+                let bytes = entry.bytes;
+                entry.handle = None;
+                entry.uses.invalidate();
+                *count += bytes;
+                evicted_ids.push(id);
+                Ok(())
+            })
+            .expect("targeted reclaim succeeds");
+
+        assert!(!unjoined);
+        assert!(pending.is_empty());
+        assert_eq!(evicted_ids, vec![101, 102]);
+        assert_eq!(freed, 24 * MIB, "Model A normal + high idle regions freed");
+
+        // Model A idle regions are now unmapped & Cold, while its pinned region stays Ready.
+        assert!(state.entries[&101].handle.is_none());
+        assert!(state.entries[&101].uses.state() == Contents::Cold);
+        assert!(state.entries[&102].handle.is_none());
+        assert!(state.entries[&102].uses.state() == Contents::Cold);
+        assert_eq!(state.entries[&103].handle, Some(1003));
+        assert!(state.entries[&103].uses.state() == Contents::Ready);
+
+        // Model B's regions remain 100% mapped, Ready, and untouched!
+        assert_eq!(state.entries[&201].handle, Some(2001));
+        assert!(state.entries[&201].uses.state() == Contents::Ready);
+        assert_eq!(state.entries[&202].handle, Some(2002));
+        assert!(state.entries[&202].uses.state() == Contents::Ready);
     }
 }

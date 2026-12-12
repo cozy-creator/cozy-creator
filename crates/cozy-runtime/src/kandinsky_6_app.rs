@@ -667,6 +667,7 @@ pub(crate) struct WarmKandinsky6Runner {
 impl WarmKandinsky6Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
         self.engine.release_ephemeral_buffers();
+        self.engine.reclaim_own_vmm_weights();
     }
 }
 
