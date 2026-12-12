@@ -1,0 +1,266 @@
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import { createRequire } from "node:module"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+const testsDir = path.dirname(fileURLToPath(import.meta.url))
+const appDir = path.dirname(testsDir)
+const require = createRequire(path.join(appDir, "package.json"))
+const ts = require("typescript")
+
+if (typeof globalThis.addEventListener !== "function") globalThis.addEventListener = () => {}
+if (typeof globalThis.removeEventListener !== "function") globalThis.removeEventListener = () => {}
+if (typeof globalThis.window === "undefined") globalThis.window = globalThis
+if (typeof globalThis.document === "undefined") globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
+if (typeof globalThis.location === "undefined") globalThis.location = { origin: "http://127.0.0.1:8080", reload() {} }
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-prompt-templates-"))
+test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+
+const compiled = new Map()
+function compileTs(filename) {
+  if (compiled.has(filename)) return compiled.get(filename)
+  if (!filename.startsWith(path.join(appDir, "src") + path.sep)) return filename
+  const rel = path.relative(path.join(appDir, "src"), filename)
+  const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
+  compiled.set(filename, target)
+  const source = fs.readFileSync(filename, "utf8")
+  let { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  })
+  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
+    if (specifier.endsWith(".css")) return whole
+    let resolved
+    if (specifier.startsWith(".")) {
+      const base = path.resolve(path.dirname(filename), specifier)
+      if (base.endsWith(".json") && fs.existsSync(base)) {
+        const jsonTarget = path.join(tmpDir, path.relative(path.join(appDir, "src"), base) + ".mjs")
+        fs.mkdirSync(path.dirname(jsonTarget), { recursive: true })
+        fs.writeFileSync(jsonTarget, `export default ${fs.readFileSync(base, "utf8")};\n`)
+        return `from ${quote}${pathToFileURL(jsonTarget).href}${quote}`
+      }
+      const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
+      if (!found) return whole
+      resolved = compileTs(found)
+    } else {
+      resolved = require.resolve(specifier)
+      if (resolved.endsWith(".cjs") && fs.existsSync(resolved.slice(0, -4) + ".js")) resolved = resolved.slice(0, -4) + ".js"
+    }
+    return `from ${quote}${pathToFileURL(resolved).href}${quote}`
+  })
+  outputText = outputText.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  fs.writeFileSync(target, outputText)
+  return target
+}
+
+const loadTs = (rel) => import(pathToFileURL(compileTs(path.join(appDir, "src", rel))).href)
+
+const { canonicalToolId, promptPlaceholder, starterPromptFields } = await loadTs("canvas/promptTemplates.ts")
+const { goingOn } = await loadTs("canvas/toolchange.ts")
+const { Placer } = await loadTs("canvas/place.ts")
+
+const h3ShotTool = {
+  id: "minimax-h3/generate",
+  package: "_/minimax-h3",
+  package_title: "MiniMax H3",
+  function: "generate",
+  release: "0.16.0",
+  name: "shot",
+  label: "Shot",
+  makes: "video",
+  fields: [
+    { field: "summary", type: "prompt", label: "Summary" },
+    {
+      field: "beats",
+      type: "group",
+      list: true,
+      min_items: 1,
+      label: "Beats",
+      members: [
+        { field: "duration", type: "number", label: "Duration", default: 15, total: true, unit: "s" },
+        { field: "description", type: "prompt", label: "Description" },
+      ],
+    },
+    { field: "soundscape", type: "prompt", label: "Soundscape", placeholder: "N/A" },
+    { field: "music", type: "prompt", label: "Music", placeholder: "N/A" },
+  ],
+}
+
+const h3EditTool = {
+  id: "minimax-h3/edit",
+  package: "_/minimax-h3",
+  package_title: "MiniMax H3",
+  function: "edit",
+  release: "0.16.0",
+  name: "edit",
+  label: "MiniMax H3 Edit",
+  makes: "video",
+  fields: [
+    { field: "plate", type: "slot", accept: "video", required: true, label: "Plate" },
+    { field: "summary", type: "prompt", label: "Summary" },
+    {
+      field: "beats",
+      type: "group",
+      list: true,
+      min_items: 1,
+      label: "Beats",
+      members: [
+        { field: "duration", type: "number", label: "Duration", default: 15, total: true, unit: "s" },
+        { field: "description", type: "prompt", label: "Description" },
+      ],
+    },
+  ],
+}
+
+const imagePromptTool = (id, label = "Image") => ({
+  id,
+  package: `_/${id.split("/")[0]}`,
+  package_title: label,
+  function: id.split("/")[1],
+  release: "0.1.0",
+  name: "image",
+  label,
+  makes: "image",
+  fields: [{ field: "instructions", type: "prompt", label: "Instructions" }],
+})
+
+const hyNomasTool = {
+  id: "hy-nomas/generate",
+  package: "_/hy-nomas",
+  package_title: "Hy-Nomas",
+  function: "generate",
+  release: "0.1.0",
+  name: "video",
+  label: "Hy-Nomas",
+  makes: "video",
+  fields: [{ field: "prompt", type: "words", label: "Prompt" }],
+}
+
+test("canonicalToolId normalizes root namespace and release suffixes", () => {
+  assert.equal(canonicalToolId("_/minimax-h3/generate@0.16.0"), "minimax-h3/generate")
+  assert.equal(canonicalToolId("Fibo-2/Image@0.2.0"), "fibo-2/image")
+  assert.equal(canonicalToolId(null), "")
+})
+
+test("starterPromptFields populates verified starter templates for structured-template models only", () => {
+  // MiniMax H3 Shot
+  const shot = starterPromptFields(h3ShotTool)
+  assert.equal(typeof shot.summary, "string")
+  assert.ok(shot.summary.length > 10)
+  assert.ok(Array.isArray(shot.beats) && shot.beats.length === 1)
+  assert.equal(shot.beats[0].duration, 15, "preserves schema beat duration default")
+  assert.ok(shot.beats[0].description.startsWith("[Shot 1] "))
+  assert.ok(shot.beats[0].description.includes("At 00:05.000,"))
+  assert.ok(shot.beats[0].description.includes("<d><English>"))
+  assert.equal(shot.soundscape, undefined, "does not override silent N/A default")
+  assert.equal(shot.music, undefined, "does not override silent N/A default")
+
+  // MiniMax H3 Edit
+  const edit = starterPromptFields(h3EditTool)
+  assert.equal(typeof edit.summary, "string")
+  assert.equal(edit.beats[0].duration, 15)
+  assert.ok(edit.beats[0].description.startsWith("[Shot 1] "))
+
+  // Fibo 2.0 (valid structured JSON using canonical Bria keys)
+  for (const id of ["fibo-2/image", "_/fibo-2/image@0.1.0"]) {
+    const fibo = starterPromptFields(imagePromptTool(id, "Fibo 2.0"))
+    const fiboParsed = JSON.parse(fibo.instructions)
+    assert.equal(typeof fiboParsed.short_description, "string")
+    assert.equal(typeof fiboParsed.lighting?.conditions, "string")
+    assert.equal(typeof fiboParsed.style_medium, "string")
+  }
+
+  // Hy-Nomas (valid structured JSON matching HyNomasPromptSpec)
+  const hy = starterPromptFields(hyNomasTool)
+  const hyParsed = JSON.parse(hy.prompt)
+  assert.equal(typeof hyParsed.Style, "string")
+  assert.equal(typeof hyParsed.perspective_view, "string")
+  assert.equal(typeof hyParsed.visual_description_long, "string")
+
+  // Plain natural-language models (including minimax-h3-image and p-h3-image) stay completely blank
+  for (const plainId of [
+    "minimax-h3-image/generate",
+    "_/minimax-h3-image/generate@0.1.0",
+    "p-h3-image/generate",
+    "sdxl/image",
+    "flux-2/image",
+    "flux.3-klein/image",
+    "qwen-image-2/image",
+    "moss-image/image",
+    "ltx-2.5/generate",
+    "kandinsky-6/generate",
+    "minimax-h3/upscale",
+    "minimax-h3/retake",
+  ]) {
+    assert.deepEqual(starterPromptFields(imagePromptTool(plainId)), {}, `${plainId} must stay blank`)
+  }
+})
+
+test("promptPlaceholder returns multi-line template hints and preserves schema placeholders", () => {
+  assert.ok(promptPlaceholder("minimax-h3/generate", "summary")?.includes("Overall scene"))
+  assert.ok(promptPlaceholder("minimax-h3/generate", "beats.0.description")?.includes("[Shot 1]"))
+  assert.ok(promptPlaceholder("minimax-h3/generate", "beats.3.description")?.includes("<d><English>"))
+  assert.equal(promptPlaceholder("minimax-h3/generate", "soundscape", "N/A"), "N/A")
+  const h3ImgHint = promptPlaceholder("minimax-h3-image/generate", "instructions")
+  assert.ok(h3ImgHint?.includes("<name>") && h3ImgHint?.includes("<Subject 1>"))
+  assert.equal(h3ImgHint?.includes("subject_definitions:"), false, "minimax-h3-image must not suggest H3 video headers")
+  assert.equal(promptPlaceholder("p-h3-image/generate", "instructions", null), undefined)
+  assert.ok(promptPlaceholder("fibo-2/image", "instructions")?.includes('"short_description"'))
+  assert.ok(promptPlaceholder("hy-nomas/generate", "prompt")?.includes('"visual_description_long"'))
+  assert.equal(promptPlaceholder("sdxl/image", "instructions", null), undefined)
+  assert.equal(promptPlaceholder("ltx-2.5/retake", "prompt", "What happens instead, and what is heard"), "What happens instead, and what is heard")
+})
+
+test("Placer.addTool pre-fills new blank template boxes without clobbering caller fields, and goingOn never overwrites existing prompts", () => {
+  const placed = []
+  const fakeStore = {
+    place(wanted, view) {
+      placed.push({ wanted, view })
+      return wanted
+    },
+  }
+  const placer = new Placer(fakeStore, {}, { create: async () => ({ id: "p", code: "" }), adopt() {} })
+
+  // 1. Brand-new blank Fibo 2.0 box gets JSON starter template.
+  placer.addTool(imagePromptTool("fibo-2/image", "Fibo 2.0"), { x: 200, y: 200 })
+  assert.ok(placed[0].view.asset.fields.instructions.includes('"short_description"'))
+
+  // 2. Explicit caller-provided instructions override starter template.
+  placer.addTool(imagePromptTool("fibo-2/image", "Fibo 2.0"), { x: 200, y: 200 }, { instructions: "custom prompt" })
+  assert.equal(placed[1].view.asset.fields.instructions, "custom prompt")
+
+  // 3. Brand-new blank MiniMax-H3-Image, P-H3-Image, and SDXL boxes stay blank (no pre-filled instructions).
+  placer.addTool(imagePromptTool("minimax-h3-image/generate", "MiniMax-H3-Image"), { x: 200, y: 200 })
+  assert.equal(placed[2].view.asset.fields.instructions, undefined)
+
+  placer.addTool(imagePromptTool("p-h3-image/generate", "P-H3-Image"), { x: 200, y: 200 })
+  assert.equal(placed[3].view.asset.fields.instructions, undefined)
+
+  placer.addTool(imagePromptTool("sdxl/image", "SDXL"), { x: 200, y: 200 })
+  assert.equal(placed[4].view.asset.fields.instructions, undefined)
+
+  // 4. Attaching Fibo 2.0 onto an existing picture box (`goingOn`) injects `<self.1>`, NOT the T2I JSON starter.
+  const existingPhoto = {
+    name: "photo",
+    standing: "current",
+    kind: "image",
+    noun: "version",
+    versions: 1,
+    version: 1,
+    sha256: "abcdef0123456789",
+    path: "files/abcdef.png",
+    field: "image",
+    status: "version 1",
+    fields: { node_kind: "image" },
+  }
+  const step = goingOn(existingPhoto, existingPhoto.fields, undefined, imagePromptTool("fibo-2/image", "Fibo 2.0"), 1)
+  assert.equal(step.row.fields.instructions, "<self.1>")
+})
