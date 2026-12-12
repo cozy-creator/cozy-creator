@@ -25,7 +25,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::engine::Engine;
 use strassen::graph::BlockGraphSpec;
 use strassen::kernels::QuantLane;
@@ -1774,6 +1774,7 @@ impl Drop for ComputeSyncGuard {
 pub struct MinimaxH3ImagePipeline {
     engine: Arc<Engine>,
     weights: MinimaxH3ImageWeights,
+    loras: Arc<LoraSet>,
     scratch_bytes: usize,
     graphs_enabled: bool,
     last_step_high_waters: Vec<usize>,
@@ -1785,11 +1786,23 @@ impl MinimaxH3ImagePipeline {
         Self {
             engine,
             weights,
+            loras: LoraSet::empty_arc(),
             scratch_bytes: 64 * 1024 * 1024,
             graphs_enabled: true,
             last_step_high_waters: Vec::new(),
             last_graph_stats: GraphStats::default(),
         }
+    }
+
+    /// Attach a runtime [`LoraSet`] applied during denoising.
+    pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
+        self.loras = loras;
+        self
+    }
+
+    /// Hot-swap the active runtime [`LoraSet`] in-place without reloading base DiT weights.
+    pub fn set_loras(&mut self, loras: Arc<LoraSet>) {
+        self.loras = loras;
     }
 
     pub fn synthetic(
@@ -1888,6 +1901,7 @@ impl MinimaxH3ImagePipeline {
         let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?
             .with_quant_policy(quant_policy)
             .with_attn_policy(attn_policy)
+            .with_loras(Arc::clone(&self.loras))
             .with_cancel(cb.cancel_token());
 
         // 1. Precompute exact FP64 rotary cos/sin tables over `[text | ref | target]` as persistent
@@ -3158,5 +3172,115 @@ mod tests {
             assert_eq!(stats.replays, 2, "{modulation:?}: expected 2 replays");
             assert_eq!(stats.invalidations, 0, "{modulation:?}: expected 0 invalidations");
         }
+    }
+
+    #[test]
+    fn minimax_h3_image_pipeline_set_loras_perturbs_and_restores_output() {
+        use strassen::model::NoopCallbacks;
+        use strassen::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+
+        let mut cfg = MinimaxH3ImageConfig::canonical();
+        cfg.dit.modulation = MinimaxH3Modulation::Full;
+        cfg.dit.hidden_size = 32;
+        cfg.dit.num_attention_heads = 2;
+        cfg.dit.attention_head_dim = 16;
+        cfg.dit.ffn_dim = 64;
+        cfg.dit.num_layers = 2;
+        cfg.dit.num_refiner_layers = 1;
+        cfg.dit.in_channels = 24;
+        cfg.dit.audio_in_channels = 0;
+        cfg.dit.text_dim = 32;
+        cfg.dit.rope_freq_dim = 2;
+        cfg.dit.time_embed_hidden_dim = 32;
+        cfg.dit.time_embed_dim = 32;
+        cfg.adaln_table_layout = None;
+
+        let engine = Engine::cpu(strassen::kernels::SmArch::Sm90);
+        let mut pipe =
+            MinimaxH3ImagePipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 42)
+                .unwrap()
+                .with_scratch_bytes(4 * 1024 * 1024);
+
+        let packed = build_h3_image_packed_layout(&[1, 1], &[], 2, 2).unwrap();
+        let text_bf16 = vec![0x3c00u16.to_le_bytes(); 2 * (cfg.dit.text_dim as usize)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<u8>>();
+        let target_rows =
+            vec![0.25f32; packed.output_indices.len() * (cfg.dit.video_patch_dim() as usize)];
+        let mut cb = NoopCallbacks::new();
+
+        let (base_out, _) = pipe
+            .denoise_6step(
+                &packed,
+                &text_bf16,
+                &[],
+                &target_rows,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .unwrap();
+
+        let hidden = cfg.dit.hidden_size as usize;
+        let inner = (cfg.dit.num_attention_heads * cfg.dit.attention_head_dim) as usize;
+        let rank = 2usize;
+        let delta = LoraLayerDelta::new(
+            "transformer_blocks.0.attn.to_q",
+            hidden,
+            inner,
+            rank,
+            4.0,
+            vec![0.5f32; rank * hidden],
+            vec![0.5f32; inner * rank],
+            None,
+            LoraFormat::DiffusersLora,
+        )
+        .unwrap();
+        let mut lora_set = LoraSet::empty();
+        lora_set.push(LoraAdapter::from_layers(
+            "reference_fidelity_test",
+            LoraFormat::DiffusersLora,
+            1.0,
+            vec![delta],
+        ));
+        pipe.set_loras(Arc::new(lora_set));
+
+        let (lora_out, _) = pipe
+            .denoise_6step(
+                &packed,
+                &text_bf16,
+                &[],
+                &target_rows,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .unwrap();
+        assert!(lora_out.iter().all(|v| v.is_finite()));
+        let max_diff = base_out
+            .iter()
+            .zip(&lora_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-4,
+            "attaching LoRA on transformer_blocks.0.attn.to_q must change denoised output (max_diff={max_diff})"
+        );
+
+        // Hot-swapping back to empty LoraSet restores exact baseline output without reloading weights.
+        pipe.set_loras(LoraSet::empty_arc());
+        let (restored_out, _) = pipe
+            .denoise_6step(
+                &packed,
+                &text_bf16,
+                &[],
+                &target_rows,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .unwrap();
+        assert_eq!(base_out, restored_out);
     }
 }

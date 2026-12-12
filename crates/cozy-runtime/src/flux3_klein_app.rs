@@ -40,7 +40,8 @@ use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{
-    ConstructionWarmCache, SharedFlux2VaeCache, SharedFlux2VaeEntry, SharedVaeKey, WarmRunner,
+    ConstructionWarmCache, SharedFlux2VaeCache, SharedFlux2VaeEntry, SharedVaeKey, WarmAdapterKey,
+    WarmRunner,
 };
 
 #[cfg(feature = "cuda")]
@@ -445,10 +446,14 @@ pub(crate) fn build_flux3_klein_warm_key(
 }
 
 /// Resident GPU runner for `ModelFamily::Flux3Klein` cached across warm invokes.
+///
+/// Field declaration order is safety-critical: `pipeline` (which owns `cached_ctx`) drops BEFORE
+/// `engine`.
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmFlux3KleinRunner {
-    engine: Arc<Engine>,
     pipeline: Flux3KleinPipeline,
+    active_adapters: Vec<WarmAdapterKey>,
+    engine: Arc<Engine>,
 }
 
 #[cfg(feature = "cuda")]
@@ -466,6 +471,7 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
     request_id: &str,
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
     warm_cache: &ConstructionWarmCache,
     shared_flux2_vae: &SharedFlux2VaeCache,
     device: i32,
@@ -495,6 +501,7 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
         })?;
 
     let quant_policy = QuantPolicy::auto();
+    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
     let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(device, &vae_source);
     let vae_warm_tag = vae_key.warm_key_tag();
     let warm_key = build_flux3_klein_warm_key(
@@ -510,7 +517,21 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
         let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
-        Some(WarmRunner::Flux3Klein(runner)) => *runner,
+        Some(WarmRunner::Flux3Klein(mut runner)) => {
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set =
+                    crate::lora_slots::load_transformer_lora_set("FLUX.3 Klein", lora_slots)?;
+                runner.pipeline.set_loras(lora_set);
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "FLUX.3 Klein hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+            *runner
+        }
         _ => {
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -533,6 +554,8 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = Flux3Transformer2DModel::load(dit_cfg, &dit_loader)?;
+            let lora_set =
+                crate::lora_slots::load_transformer_lora_set("FLUX.3 Klein", lora_slots)?;
 
             let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
                 vae_key.clone(),
@@ -562,8 +585,13 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
             // Leave `start_denoise_override` unset so each request's `StartFrame` `ReferenceMedia.weight`
             // supplies its exact `extras.denoise` without leaking across cached invocations.
             let pipeline = Flux3KleinPipeline::new(Arc::clone(&engine), transformer, true)
-                .with_shared_vae(shared_vae.vae, shared_vae.engine);
-            WarmFlux3KleinRunner { engine, pipeline }
+                .with_shared_vae(shared_vae.vae, shared_vae.engine)
+                .with_loras(lora_set);
+            WarmFlux3KleinRunner {
+                pipeline,
+                active_adapters: requested_adapters,
+                engine,
+            }
         }
     };
 

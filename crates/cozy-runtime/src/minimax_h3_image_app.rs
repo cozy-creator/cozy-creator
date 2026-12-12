@@ -42,7 +42,7 @@ use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use minimax_h3::image_h3::MinimaxH3ImageWeights;
@@ -647,6 +647,7 @@ pub(crate) fn build_minimax_h3_image_warm_key(
 pub(crate) struct WarmMinimaxH3ImageRunner {
     pipeline: MinimaxH3ImagePipeline,
     vae_bridge: H3ImageVaeBridge,
+    active_adapters: Vec<WarmAdapterKey>,
 }
 
 #[cfg(feature = "cuda")]
@@ -664,6 +665,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     req: &MinimaxH3ImageRequest,
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
     warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
@@ -681,6 +683,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     } = resolve_h3_image_vae_components(&primary_checkpoint, vae_checkpoint.as_ref())?;
 
     let quant_policy = QuantPolicy::auto();
+    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
     let warm_key = build_minimax_h3_image_warm_key(
         device,
         vram_budget_bytes,
@@ -697,7 +700,23 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
         let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
-        Some(WarmRunner::MinimaxH3Image(runner)) => *runner,
+        Some(WarmRunner::MinimaxH3Image(mut runner)) => {
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set = crate::lora_slots::load_transformer_lora_set(
+                    "minimax-h3-image",
+                    lora_slots,
+                )?;
+                runner.pipeline.set_loras(lora_set);
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "minimax-h3-image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+            *runner
+        }
         _ => {
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -720,7 +739,10 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let weights = MinimaxH3ImageWeights::load(&cfg, &dit_loader)?;
-            let pipeline = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights);
+            let lora_set =
+                crate::lora_slots::load_transformer_lora_set("minimax-h3-image", lora_slots)?;
+            let pipeline =
+                MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights).with_loras(lora_set);
 
             let dec_comp = dec_ck
                 .component(&dec_comp_name)
@@ -744,6 +766,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
             WarmMinimaxH3ImageRunner {
                 pipeline,
                 vae_bridge,
+                active_adapters: requested_adapters,
             }
         }
     };
