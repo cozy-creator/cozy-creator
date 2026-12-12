@@ -298,6 +298,10 @@ impl WarmBiRefNetRunner {
         self._engine.release_ephemeral_buffers();
         self._engine.reclaim_own_vmm_weights();
     }
+
+    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
+        vec![Arc::clone(&self._engine)]
+    }
 }
 
 /// Live CUDA GPU execution for `ModelFamily::BiRefNet` with unified [`ConstructionWarmCache`].

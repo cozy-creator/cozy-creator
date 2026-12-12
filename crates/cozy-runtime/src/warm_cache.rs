@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
@@ -200,7 +200,15 @@ impl SharedVaeKey {
 /// hold the cache lock, and [`Self::clear`] drops cached entries outside the lock before
 /// returning distinct GPU device ordinals for `varena::reclaim_idle`.
 pub struct SharedComponentCache<V> {
-    inner: Mutex<HashMap<SharedVaeKey, V>>,
+    inner: Arc<Mutex<HashMap<SharedVaeKey, V>>>,
+}
+
+impl<V> Clone for SharedComponentCache<V> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl<V> Default for SharedComponentCache<V> {
@@ -212,7 +220,7 @@ impl<V> Default for SharedComponentCache<V> {
 impl<V> SharedComponentCache<V> {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -279,6 +287,56 @@ impl<V> SharedComponentCache<V> {
             }
         }
         devices
+    }
+
+    /// Count cached entries resident on a specific GPU device ordinal.
+    pub fn count_on_device(&self, device: i32) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|k| k.device == device)
+            .count()
+    }
+
+    /// Run `f` on every cached entry belonging strictly to `device` (leaving other GPUs untouched).
+    pub fn visit_device(&self, device: i32, mut f: impl FnMut(&V)) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0usize;
+        for (k, v) in guard.iter() {
+            if k.device == device {
+                f(v);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Pop and return ONLY cached entries belonging to `device` under the mutex lock, releasing
+    /// the lock before the caller runs any GPU/CUDA sync, `varena` reclaim, or drop work.
+    pub fn take_device(&self, device: i32) -> Vec<V> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<SharedVaeKey> = guard
+            .keys()
+            .filter(|k| k.device == device)
+            .cloned()
+            .collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(v) = guard.remove(&k) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// Evict and drop ONLY cached entries belonging to `device` outside the mutex lock, leaving
+    /// entries on all other physical GPUs untouched. Returns the number of entries evicted.
+    pub fn clear_device(&self, device: i32) -> usize {
+        let evicted = self.take_device(device);
+        let count = evicted.len();
+        drop(evicted);
+        count
     }
 
     /// Evict and drop all cached entries outside the mutex lock, returning distinct GPU device
@@ -478,6 +536,12 @@ impl<T> WarmRunnerCache<T> {
             .map(|entry| entry.last_used_seq)
     }
 
+    /// Inspect the cached runner under the slot lock without removing it.
+    pub fn with_runner<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|entry| f(&entry.value))
+    }
+
     /// Demote the cached runner from GPU residency to host-RAM residency (`WarmResidency::HostRam`)
     /// WITHOUT dropping the underlying runner (preserving pre-packed `CheckpointRegionSource` host
     /// buffers and stable-VA `StepGraph`s). Returns the runner's GPU device ordinal so the caller
@@ -660,6 +724,56 @@ impl WarmRunner {
             Self::HiDreamO1(r) => r.release_gpu_ephemera(),
             #[cfg(feature = "cuda")]
             Self::HunyuanImage3(r) => r.release_gpu_ephemera(),
+        }
+    }
+
+    /// Return all `strassen::engine::Engine` instances owned by this warm runner so
+    /// `GpuMemoryAuthority` can register their `VmmScratchPool`s and read live `varena` weight
+    /// residency bytes.
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn engines(&self) -> Vec<Arc<strassen::engine::Engine>> {
+        match self {
+            Self::Flux2(r) => r.engines(),
+            Self::Sdxl(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::PH3Image(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::QwenImage2(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::Flux3Klein(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::Krea2(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::MossImage(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::Fibo2(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::Ideogram46(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::HyNomas(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::MinimaxH3Image(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::MinimaxH3(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::Ltx25(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::Kandinsky6(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::RelayVsr(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::BiRefNet(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::UpscaleDat2(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::Anima(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::HiDreamO1(r) => r.engines(),
+            #[cfg(feature = "cuda")]
+            Self::HunyuanImage3(r) => r.engines(),
         }
     }
 }
@@ -1498,5 +1612,47 @@ mod tests {
         assert!(devs.contains(&0) && devs.contains(&1));
         assert!(cache.is_empty());
         assert_eq!(drops.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn shared_component_cache_clear_device_isolates_multi_gpu_entries() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let cache: SharedComponentCache<Arc<DropTracker>> = SharedComponentCache::new();
+        let k0 = SharedVaeKey::new(0, "w0", "c0");
+        let k1 = SharedVaeKey::new(1, "w1", "c1");
+        let _ = cache
+            .get_or_try_insert_with(k0.clone(), || -> Result<_, ()> {
+                Ok(Arc::new(DropTracker {
+                    id: 0,
+                    drops: Arc::clone(&drops),
+                }))
+            })
+            .unwrap();
+        let _ = cache
+            .get_or_try_insert_with(k1.clone(), || -> Result<_, ()> {
+                Ok(Arc::new(DropTracker {
+                    id: 1,
+                    drops: Arc::clone(&drops),
+                }))
+            })
+            .unwrap();
+        assert_eq!(cache.count_on_device(0), 1);
+        assert_eq!(cache.count_on_device(1), 1);
+
+        // Clearing GPU 0 must drop ONLY GPU 0's entry and leave GPU 1 untouched!
+        assert_eq!(cache.clear_device(0), 1);
+        assert_eq!(cache.count_on_device(0), 0);
+        assert_eq!(cache.count_on_device(1), 1);
+        assert!(cache.contains(&k1));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // `take_device(1)` pops GPU 1 entries and RELEASES the cache mutex before caller drops them:
+        // verify a re-entrant `cache.len()` inside a drop hook cannot deadlock!
+        let taken = cache.take_device(1);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "not dropped yet while caller holds taken Vec");
+        drop(taken);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 }

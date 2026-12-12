@@ -1637,6 +1637,15 @@ impl CudaScratchSlab {
         }
     }
 
+    /// Physical VRAM bytes currently mapped/allocated for this scratch slab.
+    #[inline]
+    pub fn mapped_bytes(&self) -> usize {
+        match self {
+            Self::Vmm(v) => v.mapped_bytes(),
+            Self::Raw(b) => b.bytes(),
+        }
+    }
+
     #[inline]
     pub fn is_vmm(&self) -> bool {
         matches!(self, Self::Vmm(_))

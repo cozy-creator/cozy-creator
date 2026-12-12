@@ -37,7 +37,8 @@ use crate::engine::{
     HiddenStateOutput,
 };
 use crate::engine::{
-    gemma4_all_layer_targets, parse_first_device, peak_host_rss_bytes, resolve_safe_spool_path,
+    current_host_rss_bytes, gemma4_all_layer_targets, parse_first_device, peak_host_rss_bytes,
+    resolve_safe_spool_path,
     write_file_no_symlink, EngineConfig, HiddenStateDtype, HiddenStatePacking, HiddenStateSpec,
     HiddenStateSpoolFormat, HiddenStateTarget, RightPadConfig, LTX2_DEFAULT_NORM_EPS,
     LTX2_DEFAULT_NORM_SCALE_FACTOR, MAX_EXPLICIT_N_CTX,
@@ -1459,11 +1460,28 @@ impl ExecutorServer {
 
     fn memory_snapshot(&self, breakdown: Option<&MemoryBreakdown>) -> Value {
         let snap = self.allocator.snapshot();
+        let resident_weight_bytes: u64 = self
+            .resident_weights
+            .values()
+            .map(|slot| slot.weight_bytes)
+            .fold(0u64, u64::saturating_add);
         let mut memory = serde_json::Map::new();
         memory.insert(
             "allocator".into(),
             serde_json::to_value(&snap).unwrap_or(Value::Null),
         );
+        // Authoritative 1:1 residency fields consumed by `cozy-runtime::GpuMemoryAuthority`
+        // (100% accurate inside Docker PID namespaces, WSL2, Windows, macOS Metal, and Linux).
+        memory.insert("vram_live_bytes".into(), json!(snap.live_bytes));
+        memory.insert("resident_weight_bytes".into(), json!(resident_weight_bytes));
+        memory.insert(
+            "loaded_constructions".into(),
+            json!(self.constructions.len() as u64),
+        );
+        memory.insert("device".into(), json!(self.engine_config.main_gpu));
+        if let Some(rss) = current_host_rss_bytes() {
+            memory.insert("host_rss_bytes".into(), json!(rss));
+        }
         if let Some(rss) = peak_host_rss_bytes() {
             memory.insert("peak_host_rss_bytes".into(), json!(rss));
         }
@@ -1556,6 +1574,7 @@ impl ExecutorServer {
             "reply": "start",
             "ok": true,
             "stages": [["cozy_llama_init", elapsed_ms]],
+            "memory": self.memory_snapshot(None),
         })
     }
 
@@ -1585,6 +1604,7 @@ impl ExecutorServer {
                 "weights_reused": true,
                 "weights_fingerprint": fp,
                 "facts": facts,
+                "memory": self.memory_snapshot(None),
             });
         }
 
@@ -1720,6 +1740,7 @@ impl ExecutorServer {
                 "weights_reused": true,
                 "weights_fingerprint": weights_fingerprint,
                 "facts": facts,
+                "memory": self.memory_snapshot(None),
             });
         }
 
@@ -2065,6 +2086,7 @@ impl ExecutorServer {
             "gguf_cache_hit": gguf_cache_hit,
             "weights_fingerprint": weights_fingerprint,
             "facts": facts,
+            "memory": self.memory_snapshot(None),
         })
     }
 
@@ -2160,6 +2182,7 @@ impl ExecutorServer {
                 "request_id": map.request_id,
                 "prepared": false,
                 "unloaded": unloaded,
+                "memory": self.memory_snapshot(None),
             });
         }
         if !self.constructions.contains_key(&map.construction) {
@@ -2179,6 +2202,7 @@ impl ExecutorServer {
             "ok": true,
             "request_id": map.request_id,
             "prepared": false,
+            "memory": self.memory_snapshot(None),
         })
     }
 
@@ -5323,5 +5347,63 @@ mod tests {
             !cached.exists(),
             "ModelLoad failure must delete corrupt cached GGUF"
         );
+    }
+
+    #[test]
+    fn rpc_memory_snapshot_piggybacked_on_hello_start_and_map_ram() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bridge = AllocatorBridge::new(Arc::new(AccountingBackend::new()), Some(16 << 20));
+        let ptr = bridge.alloc(0, 4 << 20).expect("alloc 4 MiB");
+
+        let (mut client, server_stream) = platform::ipc::pair().expect("ipc pair");
+        let root = dir.path().to_path_buf();
+        let bridge_for_server = Arc::clone(&bridge);
+        let srv = std::thread::spawn(move || {
+            let mut server = ExecutorServer::new(root, bridge_for_server);
+            server.serve_ipc(server_stream).expect("serve_ipc");
+        });
+
+        let read_reply = |stream: &mut platform::ipc::LocalStream| -> Value {
+            let raw = read_frame(stream).expect("read_frame").expect("non-eof");
+            serde_json::from_slice(&raw).expect("valid json")
+        };
+
+        // 1. Hello reports authoritative live_bytes = 4 MiB.
+        write_frame(&mut client, &json!({"cmd": "hello"})).unwrap();
+        let hello = read_reply(&mut client);
+        assert_eq!(hello["ok"], true);
+        assert_eq!(hello["memory"]["vram_live_bytes"], 4 << 20);
+        assert_eq!(hello["memory"]["allocator"]["live_bytes"], 4 << 20);
+        assert_eq!(hello["memory"]["allocator"]["active_allocations"], 1);
+        assert_eq!(hello["memory"]["loaded_constructions"], 0);
+        #[cfg(target_os = "linux")]
+        assert!(
+            hello["memory"]["host_rss_bytes"]
+                .as_u64()
+                .is_some_and(|b| b > 0)
+        );
+
+        // 2. Start piggybacks memory snapshot cleanly.
+        write_frame(&mut client, &json!({"cmd": "start", "devices": "cuda:0"})).unwrap();
+        let start = read_reply(&mut client);
+        assert_eq!(start["ok"], true);
+        assert_eq!(start["memory"]["vram_live_bytes"], 4 << 20);
+        assert_eq!(start["memory"]["device"], 0);
+
+        // 3. Free the allocation and send Map(Level::Ram) -> piggybacks 0 live_bytes directly!
+        assert!(bridge.free(0, ptr, 4 << 20));
+        write_frame(
+            &mut client,
+            &json!({"cmd": "map", "construction": "*", "level": "ram"}),
+        )
+        .unwrap();
+        let map_reply = read_reply(&mut client);
+        assert_eq!(map_reply["ok"], true);
+        assert_eq!(map_reply["memory"]["vram_live_bytes"], 0);
+        assert_eq!(map_reply["memory"]["allocator"]["live_bytes"], 0);
+        assert_eq!(map_reply["memory"]["allocator"]["active_allocations"], 0);
+
+        drop(client);
+        srv.join().unwrap();
     }
 }

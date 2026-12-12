@@ -478,10 +478,32 @@ pub fn peak_host_rss_bytes() -> Option<u64> {
     }
 }
 
+/// Read current host resident set size (`VmRSS`) in bytes from `/proc/self/status` on Linux.
+pub fn current_host_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        parse_proc_status_field_bytes(&status, "VmRSS:")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Parse `VmHWM:` from Linux `/proc/self/status` contents into bytes.
 pub fn parse_proc_status_vm_hwm_bytes(status: &str) -> Option<u64> {
+    parse_proc_status_field_bytes(status, "VmHWM:")
+}
+
+/// Parse `VmRSS:` from Linux `/proc/self/status` contents into bytes.
+pub fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<u64> {
+    parse_proc_status_field_bytes(status, "VmRSS:")
+}
+
+fn parse_proc_status_field_bytes(status: &str, prefix: &str) -> Option<u64> {
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
+        if let Some(rest) = line.strip_prefix(prefix) {
             let mut parts = rest.split_whitespace();
             let val: u64 = parts.next()?.parse().ok()?;
             let unit = parts.next().unwrap_or("kB");

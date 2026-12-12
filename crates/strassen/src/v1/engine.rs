@@ -1413,6 +1413,142 @@ impl Engine {
         false
     }
 
+    /// Trim unused physical VRAM trapped in the CUDA driver's per-device Graph mempool
+    /// (`cuDeviceGraphMemTrim`). Safe no-op on CPU/Metal or older CUDA drivers.
+    pub fn trim_device_graph_mempool(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let _ctx = cuda.driver.push_context(cuda.context).ok();
+            return cuda.driver.device_graph_mem_trim(cuda.device).is_ok();
+        }
+        false
+    }
+
+    /// Exact live ephemeral GPU bytes currently mapped/allocated on this engine across
+    /// `scratch_slabs` (`VmmScratchSlab` + fallback slabs), `conv_im2col_buf`, `conv_out_buf`,
+    /// `lora_cache`, `conv_ohwi_cache`, and `bicubic_weights_cache`.
+    pub fn ephemeral_vram_bytes(&self) -> u64 {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                #[allow(unused_mut)]
+                let mut total = cpu
+                    .scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .map(|v| v.len() as u64)
+                    .fold(0u64, u64::saturating_add);
+                #[cfg(test)]
+                if let Some(ref vmm_test) = cpu.vmm_test {
+                    total = total.saturating_add(
+                        vmm_test
+                            .slabs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .values()
+                            .map(|s| s.mapped_bytes() as u64)
+                            .fold(0u64, u64::saturating_add),
+                    );
+                }
+                total
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let mut total = 0u64;
+                total = total.saturating_add(
+                    cuda.scratch_slabs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .map(|s| s.mapped_bytes() as u64)
+                        .fold(0u64, u64::saturating_add),
+                );
+                if let Some(ref s) = *cuda
+                    .conv_im2col_buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                {
+                    total = total.saturating_add(s.mapped_bytes() as u64);
+                }
+                if let Some(ref s) = *cuda.conv_out_buf.lock().unwrap_or_else(|e| e.into_inner()) {
+                    total = total.saturating_add(s.mapped_bytes() as u64);
+                }
+                total = total.saturating_add(
+                    cuda.lora_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .map(|(a, b)| (a.bytes() as u64).saturating_add(b.bytes() as u64))
+                        .fold(0u64, u64::saturating_add),
+                );
+                total = total.saturating_add(
+                    cuda.conv_ohwi_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .map(|b| b.bytes() as u64)
+                        .fold(0u64, u64::saturating_add),
+                );
+                total = total.saturating_add(
+                    cuda.bicubic_weights_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .map(|b| b.bytes() as u64)
+                        .fold(0u64, u64::saturating_add),
+                );
+                total
+            }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                let slabs: u64 = metal
+                    .scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .map(|b| b.len() as u64)
+                    .fold(0u64, u64::saturating_add);
+                slabs
+            }
+        }
+    }
+
+    /// Exact live GPU weight bytes currently resident in VRAM for this engine's registered
+    /// `weight_regions` (counting `varena::Region`s currently `is_resident() == Ok(true)` plus
+    /// standalone `DeviceBuf`-backed regions).
+    pub fn vmm_weight_vram_bytes(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let map = cuda
+                .weight_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return map
+                .values()
+                .map(|bound| match bound.varena_region() {
+                    Some(region) => {
+                        if region.is_resident().unwrap_or(false) {
+                            region.allocated_bytes() as u64
+                        } else {
+                            0
+                        }
+                    }
+                    None => bound.layout.aligned_bytes,
+                })
+                .fold(0u64, u64::saturating_add);
+        }
+        0
+    }
+
+    /// Release ephemeral GPU scratch buffers via [`Self::release_ephemeral_buffers`] and return
+    /// the exact ephemeral bytes freed.
+    pub fn release_ephemeral_buffers_reporting(&self) -> u64 {
+        let before = self.ephemeral_vram_bytes();
+        self.release_ephemeral_buffers();
+        let after = self.ephemeral_vram_bytes();
+        before.saturating_sub(after)
+    }
+
     /// Release ephemeral GPU scratch physical backing (`scratch_slabs`, `conv_im2col_buf`,
     /// `conv_out_buf`, `lora_cache`) while keeping `weight_regions` (and their pre-packed
     /// `CheckpointRegionSource` host-RAM buffers) intact for fast PCIe reload on `Map(Level::Gpu)`.
