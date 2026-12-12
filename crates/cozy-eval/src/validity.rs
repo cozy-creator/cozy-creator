@@ -1,0 +1,1231 @@
+//! Protocol stamping, lane validity enforcement, population statistics, null controls,
+//! hard failure flags, baseline-vs-candidate regression diffing, and multi-checkpoint
+//! fine-tuning/training trajectory analysis.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::manifest::{ChangeKind, EvalLane, EvalTrack};
+use crate::metrics::face_id::{FaceIdScore, FaceIdStatus};
+use crate::metrics::similarity::PairwiseDiversityReport;
+use crate::metrics::ssim::{CopyPasteReport, ImageSignalStats};
+use crate::metrics::vlm_judge::VieScore;
+use crate::{EvalError, Result};
+
+/// Schema version for evaluation reports and protocols.
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+
+/// Immutable protocol stamp attached to every evaluation report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalProtocol {
+    #[serde(default = "default_report_schema")]
+    pub schema_version: u32,
+    pub suite_name: String,
+    pub eval_lane: EvalLane,
+    #[serde(default)]
+    pub changes: Vec<ChangeKind>,
+    pub git_sha: String,
+    pub runtime_version: String,
+    pub machine: String,
+    pub gpu_model: String,
+    pub execution_lane: String,
+    pub seed: u64,
+    pub timestamp_utc: String,
+    pub same_pod: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vlm_judge: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub face_id_backend: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metric_impls: BTreeMap<String, String>,
+}
+
+fn default_report_schema() -> u32 {
+    REPORT_SCHEMA_VERSION
+}
+
+impl EvalProtocol {
+    /// Construct a new protocol stamp with current UTC timestamp and crate version.
+    pub fn new(
+        suite_name: impl Into<String>,
+        eval_lane: EvalLane,
+        changes: Vec<ChangeKind>,
+        seed: u64,
+    ) -> Self {
+        Self {
+            schema_version: REPORT_SCHEMA_VERSION,
+            suite_name: suite_name.into(),
+            eval_lane,
+            changes,
+            git_sha: "unknown".to_owned(),
+            runtime_version: env!("CARGO_PKG_VERSION").to_owned(),
+            machine: "local".to_owned(),
+            gpu_model: "unknown".to_owned(),
+            execution_lane: "default".to_owned(),
+            seed,
+            timestamp_utc: Timestamp::now().to_string(),
+            same_pod: true,
+            vlm_judge: "disabled".to_owned(),
+            face_id_backend: "disabled".to_owned(),
+            metric_impls: BTreeMap::new(),
+        }
+    }
+
+    /// Compute a deterministic RFC 8785 canonical JSON SHA-256 digest (`sha256:<hex>`).
+    pub fn canonical_digest(&self) -> Result<String> {
+        let canonical = serde_json_canonicalizer::to_vec(self)?;
+        Ok(format!("sha256:{}", hex::encode(Sha256::digest(&canonical))))
+    }
+}
+
+/// Enforce the core trajectory-validity invariant: `EvalLane::PairedParity` is ONLY valid when
+/// every declared [`ChangeKind`] is post-latent (`ChangeKind::PostLatent`).
+///
+/// Trying to run pixel-wise parity on weight/activation quantization, attention swaps, LoRAs,
+/// fine-tunes, or new weights returns [`EvalError::LaneViolation`].
+pub fn validate_lane_for_changes(lane: EvalLane, changes: &[ChangeKind]) -> Result<()> {
+    if lane == EvalLane::PairedParity {
+        let perturbing: Vec<ChangeKind> = changes
+            .iter()
+            .copied()
+            .filter(|c| c.is_trajectory_perturbing())
+            .collect();
+        if !perturbing.is_empty() {
+            return Err(EvalError::LaneViolation {
+                lane,
+                metric: "paired_parity".to_owned(),
+                reason: format!(
+                    "trajectory-perturbing change(s) {perturbing:?} produce a different take of \
+                     the prompt; use `quality-benchmark` or `training-trajectory` instead"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Hard failure flags raised per evaluated item or model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureFlag {
+    /// Output collapsed to copying the input reference image instead of following the prompt.
+    VerbatimCopy,
+    /// Human portrait prompt produced an image with no detectable face.
+    MissingFace,
+    /// Detected face cosine similarity fell below the configured minimum threshold.
+    LowIdentity,
+    /// VIEScore Semantic Consistency (`SC`) fell below the configured floor.
+    LowAdherence,
+    /// Model failed to render, timed out, or produced no valid output image.
+    RenderError,
+    /// Output is blank/constant/near-zero contrast (NO SIGNAL).
+    DegenerateOutput,
+    /// Population outputs collapsed into near-identical structure/color across prompts.
+    ModeCollapse,
+}
+
+/// Complete per-item evaluation record combining run status, signal stats, copy-paste, FaceID,
+/// semantic similarity, VIEScore, and hard failure flags.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemEvalScore {
+    pub model: String,
+    pub track: EvalTrack,
+    pub item_id: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub is_human: bool,
+    #[serde(default)]
+    pub expect_scene_change: bool,
+    /// `"ok"`, `"missing"`, `"failed"`, `"timeout"`, etc.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<ImageSignalStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_paste: Option<CopyPasteReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_id: Option<FaceIdScore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlm: Option<VieScore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_sim: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_text_sim: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_metrics: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_flags: Vec<FailureFlag>,
+}
+
+impl ItemEvalScore {
+    /// Populate deterministic hard failure flags from the item's measured signals and thresholds.
+    pub fn compute_failure_flags(&mut self, thresholds: &GateThresholds) {
+        let mut flags = BTreeSet::new();
+        if self.status != "ok" {
+            flags.insert(FailureFlag::RenderError);
+        }
+        if self.signal.as_ref().is_some_and(|s| s.is_degenerate) {
+            flags.insert(FailureFlag::DegenerateOutput);
+        }
+        let cp_pixel = self
+            .copy_paste
+            .as_ref()
+            .is_some_and(|c| c.verbatim_copy_suspected);
+        let cp_vlm = self.vlm.as_ref().is_some_and(|v| v.copy_paste_detected);
+        if cp_pixel || cp_vlm {
+            flags.insert(FailureFlag::VerbatimCopy);
+        }
+        if self.is_human
+            && let Some(ref fid) = self.face_id
+        {
+            if fid.status == FaceIdStatus::MissingFaceInOutput {
+                flags.insert(FailureFlag::MissingFace);
+            }
+            if let Some(sim) = fid.similarity
+                && sim < thresholds.min_face_id
+            {
+                flags.insert(FailureFlag::LowIdentity);
+            }
+        }
+        if let Some(ref vlm) = self.vlm
+            && vlm.sc < thresholds.min_vlm_sc
+        {
+            flags.insert(FailureFlag::LowAdherence);
+        }
+        self.failure_flags = flags.into_iter().collect();
+    }
+
+    /// Returns `true` if the item rendered successfully and carries zero hard failure flags.
+    pub fn passed(&self) -> bool {
+        self.status == "ok" && self.failure_flags.is_empty()
+    }
+}
+
+/// Population distribution summary statistics (mean, median, p10, p90, min, max).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricStats {
+    pub count: usize,
+    pub mean: f64,
+    pub median: f64,
+    pub p10: f64,
+    pub p90: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl MetricStats {
+    /// Compute robust summary statistics over finite values; returns `None` if empty.
+    pub fn from_values(values: &[f64]) -> Option<Self> {
+        let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+        if sorted.is_empty() {
+            return None;
+        }
+        sorted.sort_by(f64::total_cmp);
+        let count = sorted.len();
+        let mean = sorted.iter().sum::<f64>() / (count as f64);
+        let median = percentile_sorted(&sorted, 0.50);
+        let p10 = percentile_sorted(&sorted, 0.10);
+        let p90 = percentile_sorted(&sorted, 0.90);
+        let min = sorted[0];
+        let max = sorted[count - 1];
+        Some(Self {
+            count,
+            mean: round4(mean),
+            median: round4(median),
+            p10: round4(p10),
+            p90: round4(p90),
+            min: round4(min),
+            max: round4(max),
+        })
+    }
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    debug_assert!(!sorted.is_empty());
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - (lo as f64);
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Aggregated statistics for one `(model, track)` slice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackAggregate {
+    pub track: EvalTrack,
+    pub total: usize,
+    pub ok: usize,
+    pub passed: usize,
+    pub pass_rate: f64,
+    pub vlm_sc: Option<MetricStats>,
+    pub vlm_pq: Option<MetricStats>,
+    pub vlm_overall: Option<MetricStats>,
+    pub face_id: Option<MetricStats>,
+    pub subject_sim: Option<MetricStats>,
+    pub image_text_sim: Option<MetricStats>,
+    pub ssim_luma: Option<MetricStats>,
+    pub psnr_db: Option<MetricStats>,
+    pub elapsed_s: Option<MetricStats>,
+    pub flag_counts: BTreeMap<FailureFlag, usize>,
+}
+
+/// Aggregated statistics across all tracks for one model or checkpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelAggregate {
+    pub model: String,
+    pub total: usize,
+    pub ok: usize,
+    pub passed: usize,
+    pub pass_rate: f64,
+    pub vlm_sc: Option<MetricStats>,
+    pub vlm_pq: Option<MetricStats>,
+    pub vlm_overall: Option<MetricStats>,
+    pub face_id: Option<MetricStats>,
+    pub subject_sim: Option<MetricStats>,
+    pub image_text_sim: Option<MetricStats>,
+    pub elapsed_s: Option<MetricStats>,
+    pub diversity: Option<PairwiseDiversityReport>,
+    pub flag_counts: BTreeMap<FailureFlag, usize>,
+    pub tracks: BTreeMap<EvalTrack, TrackAggregate>,
+}
+
+/// Aggregate per-item evaluation rows into per-model and per-track statistics.
+pub fn aggregate_report(
+    items: &[ItemEvalScore],
+    models: &[String],
+    diversity_by_model: &BTreeMap<String, PairwiseDiversityReport>,
+) -> BTreeMap<String, ModelAggregate> {
+    let mut out = BTreeMap::new();
+    for model in models {
+        let m_items: Vec<&ItemEvalScore> = items.iter().filter(|r| &r.model == model).collect();
+        let mut tracks_present = BTreeSet::new();
+        for it in &m_items {
+            tracks_present.insert(it.track);
+        }
+        let mut tracks = BTreeMap::new();
+        for track in tracks_present {
+            let t_items: Vec<&ItemEvalScore> =
+                m_items.iter().copied().filter(|r| r.track == track).collect();
+            tracks.insert(track, aggregate_slice(track, &t_items));
+        }
+
+        let total = m_items.len();
+        let ok_items: Vec<&ItemEvalScore> = m_items
+            .iter()
+            .copied()
+            .filter(|r| r.status == "ok")
+            .collect();
+        let passed = m_items.iter().filter(|r| r.passed()).count();
+        let mut flag_counts = count_flags(&m_items);
+        let diversity = diversity_by_model.get(model).cloned();
+        if diversity
+            .as_ref()
+            .is_some_and(|d| d.mode_collapse_suspected)
+        {
+            *flag_counts.entry(FailureFlag::ModeCollapse).or_insert(0) += 1;
+        }
+
+        out.insert(
+            model.clone(),
+            ModelAggregate {
+                model: model.clone(),
+                total,
+                ok: ok_items.len(),
+                passed,
+                pass_rate: if total > 0 {
+                    round4((passed as f64) / (total as f64))
+                } else {
+                    0.0
+                },
+                vlm_sc: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.vlm.as_ref().map(|v| v.sc))
+                        .collect::<Vec<_>>(),
+                ),
+                vlm_pq: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.vlm.as_ref().map(|v| v.pq))
+                        .collect::<Vec<_>>(),
+                ),
+                vlm_overall: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.vlm.as_ref().map(|v| v.overall))
+                        .collect::<Vec<_>>(),
+                ),
+                face_id: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.face_id.as_ref().and_then(|f| f.similarity))
+                        .collect::<Vec<_>>(),
+                ),
+                subject_sim: MetricStats::from_values(
+                    &ok_items.iter().filter_map(|r| r.subject_sim).collect::<Vec<_>>(),
+                ),
+                image_text_sim: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.image_text_sim)
+                        .collect::<Vec<_>>(),
+                ),
+                elapsed_s: MetricStats::from_values(
+                    &ok_items.iter().filter_map(|r| r.elapsed_s).collect::<Vec<_>>(),
+                ),
+                diversity,
+                flag_counts,
+                tracks,
+            },
+        );
+    }
+    out
+}
+
+fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate {
+    let total = slice.len();
+    let ok_items: Vec<&ItemEvalScore> = slice.iter().copied().filter(|r| r.status == "ok").collect();
+    let passed = slice.iter().filter(|r| r.passed()).count();
+    TrackAggregate {
+        track,
+        total,
+        ok: ok_items.len(),
+        passed,
+        pass_rate: if total > 0 {
+            round4((passed as f64) / (total as f64))
+        } else {
+            0.0
+        },
+        vlm_sc: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.vlm.as_ref().map(|v| v.sc))
+                .collect::<Vec<_>>(),
+        ),
+        vlm_pq: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.vlm.as_ref().map(|v| v.pq))
+                .collect::<Vec<_>>(),
+        ),
+        vlm_overall: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.vlm.as_ref().map(|v| v.overall))
+                .collect::<Vec<_>>(),
+        ),
+        face_id: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.face_id.as_ref().and_then(|f| f.similarity))
+                .collect::<Vec<_>>(),
+        ),
+        subject_sim: MetricStats::from_values(
+            &ok_items.iter().filter_map(|r| r.subject_sim).collect::<Vec<_>>(),
+        ),
+        image_text_sim: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.image_text_sim)
+                .collect::<Vec<_>>(),
+        ),
+        ssim_luma: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.copy_paste.as_ref().map(|c| c.ssim_luma))
+                .collect::<Vec<_>>(),
+        ),
+        psnr_db: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.copy_paste.as_ref().map(|c| c.psnr_db))
+                .collect::<Vec<_>>(),
+        ),
+        elapsed_s: MetricStats::from_values(
+            &ok_items.iter().filter_map(|r| r.elapsed_s).collect::<Vec<_>>(),
+        ),
+        flag_counts: count_flags(slice),
+    }
+}
+
+fn count_flags(items: &[&ItemEvalScore]) -> BTreeMap<FailureFlag, usize> {
+    let mut counts = BTreeMap::new();
+    for item in items {
+        for &flag in &item.failure_flags {
+            *counts.entry(flag).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// Null Controls & Quality Gate Verdicts
+// ---------------------------------------------------------------------------
+
+/// Four-state release/CI gate verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Verdict {
+    /// Every required check passed with valid protocol and transferable budgets.
+    Pass,
+    /// At least one hard check or regression threshold failed.
+    Fail,
+    /// Cannot declare PASS due to missing evidence, cross-pod mismatch, or disregarded null-control
+    /// budgets.
+    Indeterminate,
+    /// Output arm emitted blank/constant/no-signal frames; do not rank against healthy arms.
+    Degenerate,
+}
+
+/// Configurable thresholds governing per-item failure flags and release gates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateThresholds {
+    /// Minimum per-item VIEScore Semantic Consistency (`SC`) before raising `LowAdherence`.
+    pub min_vlm_sc: f64,
+    /// Minimum mean VIEScore overall `O` required to pass a quality gate.
+    pub min_mean_vlm_overall: f64,
+    /// Minimum per-item FaceID cosine similarity on human portraits before raising `LowIdentity`.
+    pub min_face_id: f64,
+    /// Maximum tolerated fraction of verbatim-copy flags across paired items.
+    pub max_verbatim_copy_rate: f64,
+    /// Minimum required overall pass rate across evaluated items.
+    pub min_pass_rate: f64,
+    /// Minimum mean PSNR (dB) required on `EvalLane::PairedParity`.
+    pub min_paired_psnr_db: f64,
+    /// Minimum paired prompts required before a population verdict can rise above `Indeterminate`.
+    pub min_population_items: usize,
+}
+
+impl Default for GateThresholds {
+    fn default() -> Self {
+        Self {
+            min_vlm_sc: 4.0,
+            min_mean_vlm_overall: 6.0,
+            min_face_id: 0.35,
+            max_verbatim_copy_rate: 0.0,
+            min_pass_rate: 0.85,
+            min_paired_psnr_db: 36.0,
+            min_population_items: 1,
+        }
+    }
+}
+
+/// Measured zero-change (`ChangeKind::SeedOnly`) null control proving which thresholds transfer to
+/// a model family before using them to gate candidates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NullControlReport {
+    pub protocol_digest: String,
+    pub sample_count: usize,
+    pub vlm_overall_delta_max: Option<f64>,
+    pub face_id_delta_max: Option<f64>,
+    pub disregarded_checks: Vec<String>,
+}
+
+/// Compute a [`NullControlReport`] from two same-weight, different-seed runs.
+///
+/// Refuses unless the control protocol explicitly declares ONLY [`ChangeKind::SeedOnly`].
+pub fn measure_null_control(
+    arm_a: &[ItemEvalScore],
+    arm_b: &[ItemEvalScore],
+    protocol: &EvalProtocol,
+    max_vlm_noise_budget: f64,
+    max_face_noise_budget: f64,
+) -> Result<NullControlReport> {
+    if protocol.changes != [ChangeKind::SeedOnly] {
+        return Err(EvalError::Config(format!(
+            "null control protocol must declare exactly [ChangeKind::SeedOnly], got {:?}",
+            protocol.changes
+        )));
+    }
+    let map_b: BTreeMap<(&str, &str), &ItemEvalScore> = arm_b
+        .iter()
+        .map(|r| ((r.model.as_str(), r.item_id.as_str()), r))
+        .collect();
+
+    let mut vlm_deltas = Vec::new();
+    let mut face_deltas = Vec::new();
+    let mut matched = 0usize;
+
+    for a in arm_a {
+        if let Some(b) = map_b.get(&(a.model.as_str(), a.item_id.as_str())) {
+            matched += 1;
+            if let (Some(va), Some(vb)) = (&a.vlm, &b.vlm) {
+                vlm_deltas.push((va.overall - vb.overall).abs());
+            }
+            if let (Some(fa), Some(fb)) = (
+                a.face_id.as_ref().and_then(|f| f.similarity),
+                b.face_id.as_ref().and_then(|f| f.similarity),
+            ) {
+                face_deltas.push((fa - fb).abs());
+            }
+        }
+    }
+
+    let vlm_max = vlm_deltas
+        .into_iter()
+        .max_by(f64::total_cmp)
+        .map(round4);
+    let face_max = face_deltas
+        .into_iter()
+        .max_by(f64::total_cmp)
+        .map(round4);
+
+    let mut disregarded_checks = Vec::new();
+    if vlm_max.is_some_and(|d| d > max_vlm_noise_budget) {
+        disregarded_checks.push("vlm_overall".to_owned());
+    }
+    if face_max.is_some_and(|d| d > max_face_noise_budget) {
+        disregarded_checks.push("face_id".to_owned());
+    }
+
+    Ok(NullControlReport {
+        protocol_digest: protocol.canonical_digest()?,
+        sample_count: matched,
+        vlm_overall_delta_max: vlm_max,
+        face_id_delta_max: face_max,
+        disregarded_checks,
+    })
+}
+
+/// Gate evaluation summary attached to a report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateVerdict {
+    pub verdict: Verdict,
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disregarded_checks: Vec<String>,
+}
+
+/// Evaluate an aggregated set of models against [`GateThresholds`] and optional [`NullControlReport`].
+pub fn evaluate_gate(
+    protocol: &EvalProtocol,
+    aggregates: &BTreeMap<String, ModelAggregate>,
+    thresholds: &GateThresholds,
+    null_control: Option<&NullControlReport>,
+) -> Result<GateVerdict> {
+    validate_lane_for_changes(protocol.eval_lane, &protocol.changes)?;
+
+    if aggregates.is_empty() {
+        return Ok(GateVerdict {
+            verdict: Verdict::Indeterminate,
+            reasons: vec!["no evaluated models in report".to_owned()],
+            disregarded_checks: Vec::new(),
+        });
+    }
+
+    let disregarded: BTreeSet<String> = null_control
+        .map(|nc| nc.disregarded_checks.iter().cloned().collect())
+        .unwrap_or_default();
+
+    let mut reasons = Vec::new();
+    let mut any_degenerate = false;
+    let mut any_fail = false;
+    let mut any_indeterminate = false;
+
+    if !protocol.same_pod && protocol.eval_lane == EvalLane::PairedParity {
+        any_indeterminate = true;
+        reasons.push("cross-pod paired parity comparison cannot pass".to_owned());
+    }
+
+    for (model, agg) in aggregates {
+        if agg.total < thresholds.min_population_items {
+            any_indeterminate = true;
+            reasons.push(format!(
+                "{model}: evaluated {} items < required min_population_items {}",
+                agg.total, thresholds.min_population_items
+            ));
+        }
+
+        let degen_count = agg
+            .flag_counts
+            .get(&FailureFlag::DegenerateOutput)
+            .copied()
+            .unwrap_or(0);
+        if degen_count > 0 && degen_count == agg.ok && agg.ok > 0 {
+            any_degenerate = true;
+            reasons.push(format!(
+                "{model}: all {degen_count} rendered outputs are degenerate (blank/constant)"
+            ));
+            continue;
+        }
+
+        let cp_count = agg
+            .flag_counts
+            .get(&FailureFlag::VerbatimCopy)
+            .copied()
+            .unwrap_or(0);
+        let cp_rate = if agg.ok > 0 {
+            (cp_count as f64) / (agg.ok as f64)
+        } else {
+            0.0
+        };
+        if cp_rate > thresholds.max_verbatim_copy_rate {
+            any_fail = true;
+            reasons.push(format!(
+                "{model}: verbatim-copy rate {cp_rate:.3} ({cp_count}/{}) > max {:.3}",
+                agg.ok, thresholds.max_verbatim_copy_rate
+            ));
+        }
+
+        if agg.pass_rate < thresholds.min_pass_rate {
+            any_fail = true;
+            reasons.push(format!(
+                "{model}: pass rate {:.3} < min {:.3}",
+                agg.pass_rate, thresholds.min_pass_rate
+            ));
+        }
+
+        if !disregarded.contains("vlm_overall")
+            && let Some(ref vlm_o) = agg.vlm_overall
+            && vlm_o.mean < thresholds.min_mean_vlm_overall
+        {
+            any_fail = true;
+            reasons.push(format!(
+                "{model}: mean VIEScore O {:.2} < min {:.2}",
+                vlm_o.mean, thresholds.min_mean_vlm_overall
+            ));
+        }
+
+        if !disregarded.contains("face_id")
+            && let Some(ref fid) = agg.face_id
+            && fid.mean < thresholds.min_face_id
+        {
+            any_fail = true;
+            reasons.push(format!(
+                "{model}: mean FaceID {:.3} < min {:.3}",
+                fid.mean, thresholds.min_face_id
+            ));
+        }
+
+        if protocol.eval_lane == EvalLane::PairedParity {
+            for t in agg.tracks.values() {
+                if let Some(ref psnr) = t.psnr_db
+                    && psnr.mean < thresholds.min_paired_psnr_db
+                {
+                    any_fail = true;
+                    reasons.push(format!(
+                        "{model}/{}: paired PSNR {:.2} dB < min {:.2} dB",
+                        t.track, psnr.mean, thresholds.min_paired_psnr_db
+                    ));
+                }
+            }
+        }
+    }
+
+    if !disregarded.is_empty() {
+        any_indeterminate = true;
+        reasons.push(format!(
+            "null control disregarded check(s) {:?}; verdict capped at INDETERMINATE",
+            disregarded
+        ));
+    }
+
+    let verdict = if any_degenerate {
+        Verdict::Degenerate
+    } else if any_fail {
+        Verdict::Fail
+    } else if any_indeterminate {
+        Verdict::Indeterminate
+    } else {
+        Verdict::Pass
+    };
+
+    Ok(GateVerdict {
+        verdict,
+        reasons,
+        disregarded_checks: disregarded.into_iter().collect(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Baseline vs. Candidate Regression Diffing (`compare_reports`)
+// ---------------------------------------------------------------------------
+
+/// Tolerance configuration for [`compare_reports`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComparisonConfig {
+    /// Maximum allowed drop in mean VIEScore `O` before flagging regression (default `0.5`).
+    pub max_vlm_overall_drop: f64,
+    /// Maximum allowed drop in mean VIEScore `SC` before flagging regression (default `0.6`).
+    pub max_vlm_sc_drop: f64,
+    /// Maximum allowed drop in mean FaceID similarity before flagging regression (default `0.05`).
+    pub max_face_id_drop: f64,
+    /// Maximum allowed drop in overall pass rate before flagging regression (default `0.05`).
+    pub max_pass_rate_drop: f64,
+    /// Require identical `suite_name` and `eval_lane` between baseline and candidate.
+    pub strict_protocol_match: bool,
+}
+
+impl Default for ComparisonConfig {
+    fn default() -> Self {
+        Self {
+            max_vlm_overall_drop: 0.5,
+            max_vlm_sc_drop: 0.6,
+            max_face_id_drop: 0.05,
+            max_pass_rate_drop: 0.05,
+            strict_protocol_match: true,
+        }
+    }
+}
+
+/// Scalar delta between candidate and baseline for one metric.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricDelta {
+    pub baseline: f64,
+    pub candidate: f64,
+    pub delta: f64,
+}
+
+impl MetricDelta {
+    fn new(baseline: f64, candidate: f64) -> Self {
+        Self {
+            baseline: round4(baseline),
+            candidate: round4(candidate),
+            delta: round4(candidate - baseline),
+        }
+    }
+}
+
+/// Per-model comparison row in [`ComparisonReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelComparison {
+    pub model: String,
+    pub pass_rate: MetricDelta,
+    pub vlm_overall: Option<MetricDelta>,
+    pub vlm_sc: Option<MetricDelta>,
+    pub vlm_pq: Option<MetricDelta>,
+    pub face_id: Option<MetricDelta>,
+    pub baseline_copy_paste: usize,
+    pub candidate_copy_paste: usize,
+    pub regressions: Vec<String>,
+    pub improvements: Vec<String>,
+}
+
+/// Regression diff report produced by [`compare_reports`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComparisonReport {
+    pub baseline_suite: String,
+    pub candidate_suite: String,
+    pub baseline_git_sha: String,
+    pub candidate_git_sha: String,
+    pub verdict: Verdict,
+    pub models: Vec<ModelComparison>,
+    pub regressions: Vec<String>,
+    pub improvements: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Compare a baseline and candidate [`crate::report::EvalReport`] for regressions and improvements.
+pub fn compare_reports(
+    baseline: &crate::report::EvalReport,
+    candidate: &crate::report::EvalReport,
+    cfg: &ComparisonConfig,
+) -> Result<ComparisonReport> {
+    let mut warnings = Vec::new();
+    if baseline.protocol.suite_name != candidate.protocol.suite_name {
+        if cfg.strict_protocol_match {
+            return Err(EvalError::ProtocolMismatch {
+                field: "suite_name".to_owned(),
+                baseline: baseline.protocol.suite_name.clone(),
+                candidate: candidate.protocol.suite_name.clone(),
+            });
+        }
+        warnings.push(format!(
+            "suite_name mismatch: baseline={} vs candidate={}",
+            baseline.protocol.suite_name, candidate.protocol.suite_name
+        ));
+    }
+    if baseline.protocol.eval_lane != candidate.protocol.eval_lane {
+        if cfg.strict_protocol_match {
+            return Err(EvalError::ProtocolMismatch {
+                field: "eval_lane".to_owned(),
+                baseline: baseline.protocol.eval_lane.to_string(),
+                candidate: candidate.protocol.eval_lane.to_string(),
+            });
+        }
+        warnings.push(format!(
+            "eval_lane mismatch: baseline={} vs candidate={}",
+            baseline.protocol.eval_lane, candidate.protocol.eval_lane
+        ));
+    }
+    if baseline.protocol.gpu_model != candidate.protocol.gpu_model {
+        warnings.push(format!(
+            "different GPU models: baseline={} vs candidate={}",
+            baseline.protocol.gpu_model, candidate.protocol.gpu_model
+        ));
+    }
+
+    let common_models: Vec<String> = baseline
+        .aggregates
+        .keys()
+        .filter(|m| candidate.aggregates.contains_key(*m))
+        .cloned()
+        .collect();
+
+    if common_models.is_empty() {
+        return Ok(ComparisonReport {
+            baseline_suite: baseline.protocol.suite_name.clone(),
+            candidate_suite: candidate.protocol.suite_name.clone(),
+            baseline_git_sha: baseline.protocol.git_sha.clone(),
+            candidate_git_sha: candidate.protocol.git_sha.clone(),
+            verdict: Verdict::Indeterminate,
+            models: Vec::new(),
+            regressions: Vec::new(),
+            improvements: Vec::new(),
+            warnings: vec!["no overlapping models between baseline and candidate".to_owned()],
+        });
+    }
+
+    let mut model_rows = Vec::new();
+    let mut all_regressions = Vec::new();
+    let mut all_improvements = Vec::new();
+
+    for model in common_models {
+        let base = &baseline.aggregates[&model];
+        let cand = &candidate.aggregates[&model];
+
+        let pass_rate = MetricDelta::new(base.pass_rate, cand.pass_rate);
+        let vlm_overall = match (&base.vlm_overall, &cand.vlm_overall) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let vlm_sc = match (&base.vlm_sc, &cand.vlm_sc) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let vlm_pq = match (&base.vlm_pq, &cand.vlm_pq) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let face_id = match (&base.face_id, &cand.face_id) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+
+        let base_cp = base
+            .flag_counts
+            .get(&FailureFlag::VerbatimCopy)
+            .copied()
+            .unwrap_or(0);
+        let cand_cp = cand
+            .flag_counts
+            .get(&FailureFlag::VerbatimCopy)
+            .copied()
+            .unwrap_or(0);
+
+        let mut regressions = Vec::new();
+        let mut improvements = Vec::new();
+
+        if cand_cp > base_cp {
+            regressions.push(format!(
+                "{model}: verbatim-copy flags increased ({base_cp} -> {cand_cp})"
+            ));
+        } else if cand_cp < base_cp {
+            improvements.push(format!(
+                "{model}: verbatim-copy flags reduced ({base_cp} -> {cand_cp})"
+            ));
+        }
+
+        if pass_rate.delta < -cfg.max_pass_rate_drop {
+            regressions.push(format!(
+                "{model}: pass rate dropped {:.3} -> {:.3} ({:+.3})",
+                pass_rate.baseline, pass_rate.candidate, pass_rate.delta
+            ));
+        } else if pass_rate.delta > cfg.max_pass_rate_drop {
+            improvements.push(format!(
+                "{model}: pass rate improved {:.3} -> {:.3} ({:+.3})",
+                pass_rate.baseline, pass_rate.candidate, pass_rate.delta
+            ));
+        }
+
+        if let Some(ref d) = vlm_overall {
+            if d.delta < -cfg.max_vlm_overall_drop {
+                regressions.push(format!(
+                    "{model}: VIEScore O dropped {:.2} -> {:.2} ({:+.2})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            } else if d.delta > cfg.max_vlm_overall_drop {
+                improvements.push(format!(
+                    "{model}: VIEScore O improved {:.2} -> {:.2} ({:+.2})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            }
+        }
+
+        if let Some(ref d) = vlm_sc
+            && d.delta < -cfg.max_vlm_sc_drop
+        {
+            regressions.push(format!(
+                "{model}: VIEScore SC dropped {:.2} -> {:.2} ({:+.2})",
+                d.baseline, d.candidate, d.delta
+            ));
+        }
+
+        if let Some(ref d) = face_id {
+            if d.delta < -cfg.max_face_id_drop {
+                regressions.push(format!(
+                    "{model}: FaceID dropped {:.3} -> {:.3} ({:+.3})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            } else if d.delta > cfg.max_face_id_drop {
+                improvements.push(format!(
+                    "{model}: FaceID improved {:.3} -> {:.3} ({:+.3})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            }
+        }
+
+        all_regressions.extend(regressions.iter().cloned());
+        all_improvements.extend(improvements.iter().cloned());
+
+        model_rows.push(ModelComparison {
+            model,
+            pass_rate,
+            vlm_overall,
+            vlm_sc,
+            vlm_pq,
+            face_id,
+            baseline_copy_paste: base_cp,
+            candidate_copy_paste: cand_cp,
+            regressions,
+            improvements,
+        });
+    }
+
+    let verdict = if !all_regressions.is_empty() {
+        Verdict::Fail
+    } else if !warnings.is_empty() {
+        Verdict::Indeterminate
+    } else {
+        Verdict::Pass
+    };
+
+    Ok(ComparisonReport {
+        baseline_suite: baseline.protocol.suite_name.clone(),
+        candidate_suite: candidate.protocol.suite_name.clone(),
+        baseline_git_sha: baseline.protocol.git_sha.clone(),
+        candidate_git_sha: candidate.protocol.git_sha.clone(),
+        verdict,
+        models: model_rows,
+        regressions: all_regressions,
+        improvements: all_improvements,
+        warnings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Training & Fine-Tuning Trajectory Analysis (`EvalSeries`)
+// ---------------------------------------------------------------------------
+
+/// One checkpoint observation along a fine-tuning, LoRA, or from-scratch training run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointPoint {
+    /// Human-readable checkpoint label (e.g. `"base"`, `"step_500"`, `"step_1000"`).
+    pub label: String,
+    /// Monotonic training step (`0` for base checkpoint).
+    pub step: u64,
+    /// Mean identity / subject preservation score (`face_id` or `subject_sim`) in `[0, 1]`.
+    pub identity_score: Option<f64>,
+    /// Mean prompt adherence (`VIEScore SC`, 0–10).
+    pub adherence_sc: Option<f64>,
+    /// Mean perceptual quality (`VIEScore PQ`, 0–10).
+    pub quality_pq: Option<f64>,
+    /// Mean composite `VIEScore O` (0–10).
+    pub overall_o: Option<f64>,
+    /// Population pairwise diversity score in `[0, 1]` (higher = less mode collapse).
+    pub diversity_score: Option<f64>,
+    /// Number of verbatim-copy collapse flags at this checkpoint.
+    pub copy_paste_flags: usize,
+    /// Overall pass rate in `[0, 1]`.
+    pub pass_rate: f64,
+}
+
+impl CheckpointPoint {
+    /// Extract a [`CheckpointPoint`] from one [`ModelAggregate`].
+    pub fn from_aggregate(label: impl Into<String>, step: u64, agg: &ModelAggregate) -> Self {
+        let identity_score = agg
+            .face_id
+            .as_ref()
+            .or(agg.subject_sim.as_ref())
+            .map(|s| s.mean);
+        Self {
+            label: label.into(),
+            step,
+            identity_score,
+            adherence_sc: agg.vlm_sc.as_ref().map(|s| s.mean),
+            quality_pq: agg.vlm_pq.as_ref().map(|s| s.mean),
+            overall_o: agg.vlm_overall.as_ref().map(|s| s.mean),
+            diversity_score: agg.diversity.as_ref().map(|d| d.diversity_score),
+            copy_paste_flags: agg
+                .flag_counts
+                .get(&FailureFlag::VerbatimCopy)
+                .copied()
+                .unwrap_or(0),
+            pass_rate: agg.pass_rate,
+        }
+    }
+}
+
+/// Ordered series of checkpoints across a fine-tuning or training sweep.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalSeries {
+    pub series_name: String,
+    pub checkpoints: Vec<CheckpointPoint>,
+}
+
+/// Diagnostic warning emitted when a fine-tuning/training checkpoint exhibits overfitting or
+/// mode collapse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrajectoryAlert {
+    pub checkpoint: String,
+    pub step: u64,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Structured multi-checkpoint Pareto & overfitting analysis produced by [`analyze_trajectory`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrajectoryReport {
+    pub series_name: String,
+    pub checkpoints: Vec<CheckpointPoint>,
+    /// Labels of checkpoints on the Pareto frontier over `(identity_score, adherence_sc, quality_pq)`.
+    pub pareto_frontier: Vec<String>,
+    /// Recommended best checkpoint (highest composite `overall_o` or balanced score on the Pareto
+    /// frontier without copy-paste/collapse alerts).
+    pub recommended_checkpoint: Option<String>,
+    /// Overfitting, adherence-drop, diversity-collapse, or verbatim-copy alerts.
+    pub alerts: Vec<TrajectoryAlert>,
+}
+
+/// Analyze a fine-tuning / LoRA / training checkpoint series to find Pareto-optimal checkpoints
+/// and detect overfitting or mode collapse.
+pub fn analyze_trajectory(series: &EvalSeries) -> TrajectoryReport {
+    let mut checkpoints = series.checkpoints.clone();
+    checkpoints.sort_by_key(|c| c.step);
+
+    // 1. Pareto frontier over (identity, adherence_sc, quality_pq)
+    let mut pareto_frontier = Vec::new();
+    for (i, a) in checkpoints.iter().enumerate() {
+        let dominated = checkpoints.iter().enumerate().any(|(j, b)| {
+            if i == j {
+                return false;
+            }
+            let a_id = a.identity_score.unwrap_or(0.0);
+            let b_id = b.identity_score.unwrap_or(0.0);
+            let a_sc = a.adherence_sc.unwrap_or(0.0);
+            let b_sc = b.adherence_sc.unwrap_or(0.0);
+            let a_pq = a.quality_pq.unwrap_or(0.0);
+            let b_pq = b.quality_pq.unwrap_or(0.0);
+
+            let ge_all = b_id >= a_id && b_sc >= a_sc && b_pq >= a_pq;
+            let gt_any = b_id > a_id || b_sc > a_sc || b_pq > a_pq;
+            ge_all && gt_any
+        });
+        if !dominated {
+            pareto_frontier.push(a.label.clone());
+        }
+    }
+
+    // 2. Overfitting & mode-collapse alerts relative to step-0 / baseline checkpoint
+    let mut alerts = Vec::new();
+    if let Some(base) = checkpoints.first() {
+        for ckpt in checkpoints.iter().skip(1) {
+            // Overfitting signature: identity rises noticeably while prompt adherence (SC) drops sharply
+            if let (Some(b_id), Some(c_id), Some(b_sc), Some(c_sc)) = (
+                base.identity_score,
+                ckpt.identity_score,
+                base.adherence_sc,
+                ckpt.adherence_sc,
+            ) && (c_id - b_id) >= 0.05
+                && (b_sc - c_sc) >= 1.0
+            {
+                alerts.push(TrajectoryAlert {
+                    checkpoint: ckpt.label.clone(),
+                    step: ckpt.step,
+                    kind: "overfitting_adherence_drop".to_owned(),
+                    detail: format!(
+                        "identity rose {b_id:.3}->{c_id:.3} while prompt adherence SC dropped {b_sc:.2}->{c_sc:.2}"
+                    ),
+                });
+            }
+
+            // Mode-collapse signature: diversity drops > 35% vs baseline or below 0.12
+            if let Some(c_div) = ckpt.diversity_score {
+                let rel_drop = base
+                    .diversity_score
+                    .filter(|&b| b > 0.05)
+                    .is_some_and(|b| c_div < b * 0.65);
+                if c_div < 0.12 || rel_drop {
+                    alerts.push(TrajectoryAlert {
+                        checkpoint: ckpt.label.clone(),
+                        step: ckpt.step,
+                        kind: "mode_collapse_diversity".to_owned(),
+                        detail: format!(
+                            "diversity_score={c_div:.3} (baseline={:?})",
+                            base.diversity_score
+                        ),
+                    });
+                }
+            }
+
+            if ckpt.copy_paste_flags > base.copy_paste_flags {
+                alerts.push(TrajectoryAlert {
+                    checkpoint: ckpt.label.clone(),
+                    step: ckpt.step,
+                    kind: "verbatim_copy_regression".to_owned(),
+                    detail: format!(
+                        "copy-paste flags increased {} -> {}",
+                        base.copy_paste_flags, ckpt.copy_paste_flags
+                    ),
+                });
+            }
+        }
+    }
+
+    // 3. Pick recommended checkpoint from Pareto frontier preferring zero alerts & highest composite score
+    let alert_labels: BTreeSet<&str> = alerts.iter().map(|a| a.checkpoint.as_str()).collect();
+    let frontier_set: BTreeSet<&str> = pareto_frontier.iter().map(String::as_str).collect();
+
+    let recommended_checkpoint = checkpoints
+        .iter()
+        .filter(|c| frontier_set.contains(c.label.as_str()))
+        .max_by(|a, b| {
+            let a_clean = !alert_labels.contains(a.label.as_str()) && a.copy_paste_flags == 0;
+            let b_clean = !alert_labels.contains(b.label.as_str()) && b.copy_paste_flags == 0;
+            a_clean
+                .cmp(&b_clean)
+                .then_with(|| checkpoint_composite(a).total_cmp(&checkpoint_composite(b)))
+        })
+        .map(|c| c.label.clone());
+
+    TrajectoryReport {
+        series_name: series.series_name.clone(),
+        checkpoints,
+        pareto_frontier,
+        recommended_checkpoint,
+        alerts,
+    }
+}
+
+fn checkpoint_composite(c: &CheckpointPoint) -> f64 {
+    let o = c.overall_o.unwrap_or(0.0);
+    let id = c.identity_score.unwrap_or(0.0) * 10.0;
+    let div = c.diversity_score.unwrap_or(0.5) * 2.0;
+    o + 0.35 * id + 0.15 * div + c.pass_rate
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}

@@ -1,0 +1,43 @@
+[package]
+name = "cozy-eval"
+description = "Native zero-Python Rust model quality evaluation harness, metric suite, contact-sheet generator, and regression/trajectory gate for Cozy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "cozy_eval"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cozy-eval"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["strassen/cuda", "face-detailer/cuda", "face-swap/cuda"]
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+executor-api.workspace = true
+face-detailer = { path = "../models/face-detailer" }
+face-swap = { path = "../models/face-swap" }
+hex.workspace = true
+jiff.workspace = true
+platform = { workspace = true, features = ["seams-core"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_json_canonicalizer.workspace = true
+sha2.workspace = true
+strassen = { path = "../strassen" }
+strassen-media.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

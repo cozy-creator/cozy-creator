@@ -1,0 +1,419 @@
+//! Structured JSON report persistence and clean Markdown Quality Scorecard, regression diff,
+//! and multi-checkpoint trajectory renderers.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::manifest::EvalTrack;
+use crate::validity::{
+    ComparisonReport, EvalProtocol, FailureFlag, GateVerdict, ItemEvalScore, MetricStats,
+    ModelAggregate, TrajectoryReport,
+};
+use crate::Result;
+
+/// Canonical evaluation report written to `scores.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalReport {
+    pub protocol: EvalProtocol,
+    pub protocol_digest: String,
+    pub models: Vec<String>,
+    pub tracks: Vec<EvalTrack>,
+    pub aggregates: BTreeMap<String, ModelAggregate>,
+    pub gate: GateVerdict,
+    pub items: Vec<ItemEvalScore>,
+}
+
+impl EvalReport {
+    /// Assemble an [`EvalReport`] and compute its deterministic [`EvalProtocol::canonical_digest`].
+    pub fn build(
+        protocol: EvalProtocol,
+        models: Vec<String>,
+        tracks: Vec<EvalTrack>,
+        aggregates: BTreeMap<String, ModelAggregate>,
+        gate: GateVerdict,
+        items: Vec<ItemEvalScore>,
+    ) -> Result<Self> {
+        let protocol_digest = protocol.canonical_digest()?;
+        Ok(Self {
+            protocol,
+            protocol_digest,
+            models,
+            tracks,
+            aggregates,
+            gate,
+            items,
+        })
+    }
+}
+
+/// Save an [`EvalReport`] as formatted JSON.
+pub fn save_json_report(report: &EvalReport, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(report)? + "\n";
+    fs::write(path, body)?;
+    Ok(())
+}
+
+/// Load an [`EvalReport`] from a JSON file.
+pub fn load_json_report(path: &Path) -> Result<EvalReport> {
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn fmt_opt(v: Option<f64>, digits: usize) -> String {
+    match v {
+        Some(x) => format!("{x:.digits$}"),
+        None => "—".to_owned(),
+    }
+}
+
+fn fmt_stat(s: &Option<MetricStats>, digits: usize) -> String {
+    fmt_opt(s.as_ref().map(|x| x.mean), digits)
+}
+
+/// Render a complete Markdown Quality Scorecard for an [`EvalReport`].
+pub fn render_markdown_scorecard(report: &EvalReport) -> String {
+    let mut models_sorted: Vec<&String> = report.aggregates.keys().collect();
+    models_sorted.sort_by(|a, b| {
+        let sa = &report.aggregates[*a];
+        let sb = &report.aggregates[*b];
+        let oa = sa.vlm_overall.as_ref().map_or(-1.0, |m| m.mean);
+        let ob = sb.vlm_overall.as_ref().map_or(-1.0, |m| m.mean);
+        let cpa = sa
+            .flag_counts
+            .get(&FailureFlag::VerbatimCopy)
+            .copied()
+            .unwrap_or(0);
+        let cpb = sb
+            .flag_counts
+            .get(&FailureFlag::VerbatimCopy)
+            .copied()
+            .unwrap_or(0);
+        ob.total_cmp(&oa)
+            .then_with(|| cpa.cmp(&cpb))
+            .then_with(|| sb.pass_rate.total_cmp(&sa.pass_rate))
+    });
+
+    let p = &report.protocol;
+    let mut lines = vec![
+        "# Cozy Model Quality Evaluation Scorecard".to_owned(),
+        String::new(),
+        format!("- **Verdict:** `{:?}`", report.gate.verdict),
+        format!(
+            "- **Suite:** `{}` | **Lane:** `{}` | **Seed:** `{}`",
+            p.suite_name, p.eval_lane, p.seed
+        ),
+        format!(
+            "- **Git SHA:** `{}` | **Runtime:** `{}` | **Machine:** `{}` (`{}`)",
+            p.git_sha, p.runtime_version, p.machine, p.gpu_model
+        ),
+        format!(
+            "- **VLM Judge:** `{}` | **FaceID:** `{}` | **Protocol Digest:** `{}`",
+            p.vlm_judge, p.face_id_backend, report.protocol_digest
+        ),
+        format!("- **Timestamp (UTC):** `{}`", p.timestamp_utc),
+        String::new(),
+    ];
+
+    if !report.gate.reasons.is_empty() {
+        lines.push("## Gate Notes".to_owned());
+        lines.push(String::new());
+        for reason in &report.gate.reasons {
+            lines.push(format!("- {reason}"));
+        }
+        lines.push(String::new());
+    }
+
+    lines.push("## Overall Leaderboard".to_owned());
+    lines.push(String::new());
+    lines.push("| Model | Pass | VIEScore O | T2I O | Ref O | Edit O | FaceID | Subject Sim | Diversity | Copy-Paste Flags | Avg Time (s) |".to_owned());
+    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+
+    for m in &models_sorted {
+        let s = &report.aggregates[*m];
+        let cp = s
+            .flag_counts
+            .get(&FailureFlag::VerbatimCopy)
+            .copied()
+            .unwrap_or(0);
+        let cp_str = if cp > 0 {
+            format!("**{cp}**")
+        } else {
+            "0".to_owned()
+        };
+        let t2i_o = s
+            .tracks
+            .get(&EvalTrack::TextToImage)
+            .and_then(|t| t.vlm_overall.as_ref().map(|x| x.mean));
+        let ref_o = s
+            .tracks
+            .get(&EvalTrack::ReferenceIdentity)
+            .and_then(|t| t.vlm_overall.as_ref().map(|x| x.mean));
+        let edit_o = s
+            .tracks
+            .get(&EvalTrack::ImageEdit)
+            .and_then(|t| t.vlm_overall.as_ref().map(|x| x.mean));
+        let div = s.diversity.as_ref().map(|d| d.diversity_score);
+
+        lines.push(format!(
+            "| `{m}` | {}/{} ({:.0}%) | **{}** | {} | {} | {} | {} | {} | {} | {} | {} |",
+            s.passed,
+            s.total,
+            s.pass_rate * 100.0,
+            fmt_stat(&s.vlm_overall, 2),
+            fmt_opt(t2i_o, 2),
+            fmt_opt(ref_o, 2),
+            fmt_opt(edit_o, 2),
+            fmt_stat(&s.face_id, 3),
+            fmt_stat(&s.subject_sim, 3),
+            fmt_opt(div, 3),
+            cp_str,
+            fmt_stat(&s.elapsed_s, 1),
+        ));
+    }
+
+    for &track in &report.tracks {
+        lines.push(String::new());
+        lines.push(format!("## {}", track.display_title()));
+        lines.push(String::new());
+        if track == EvalTrack::TextToImage {
+            lines.push("| Model | Pass | SC (mean/p10) | PQ (mean/p10) | O | Text Sim | Avg Time (s) |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|".to_owned());
+            for m in &models_sorted {
+                if let Some(t) = report.aggregates[*m].tracks.get(&track) {
+                    let sc = t
+                        .vlm_sc
+                        .as_ref()
+                        .map_or("—".to_owned(), |x| format!("{:.2} / {:.2}", x.mean, x.p10));
+                    let pq = t
+                        .vlm_pq
+                        .as_ref()
+                        .map_or("—".to_owned(), |x| format!("{:.2} / {:.2}", x.mean, x.p10));
+                    lines.push(format!(
+                        "| `{m}` | {}/{} | {sc} | {pq} | **{}** | {} | {} |",
+                        t.passed,
+                        t.total,
+                        fmt_stat(&t.vlm_overall, 2),
+                        fmt_stat(&t.image_text_sim, 3),
+                        fmt_stat(&t.elapsed_s, 1),
+                    ));
+                }
+            }
+        } else {
+            lines.push("| Model | Pass | SC | PQ | O | FaceID | Subject Sim | Mean SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            for m in &models_sorted {
+                if let Some(t) = report.aggregates[*m].tracks.get(&track) {
+                    let cp = t
+                        .flag_counts
+                        .get(&FailureFlag::VerbatimCopy)
+                        .copied()
+                        .unwrap_or(0);
+                    let cp_str = if cp > 0 {
+                        format!("**{cp}**")
+                    } else {
+                        "0".to_owned()
+                    };
+                    lines.push(format!(
+                        "| `{m}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} |",
+                        t.passed,
+                        t.total,
+                        fmt_stat(&t.vlm_sc, 2),
+                        fmt_stat(&t.vlm_pq, 2),
+                        fmt_stat(&t.vlm_overall, 2),
+                        fmt_stat(&t.face_id, 3),
+                        fmt_stat(&t.subject_sim, 3),
+                        fmt_stat(&t.ssim_luma, 3),
+                        fmt_stat(&t.psnr_db, 2),
+                        cp_str,
+                    ));
+                }
+            }
+        }
+    }
+
+    let cp_rows: Vec<&ItemEvalScore> = report
+        .items
+        .iter()
+        .filter(|r| r.failure_flags.contains(&FailureFlag::VerbatimCopy))
+        .collect();
+    lines.push(String::new());
+    lines.push("## Verbatim-Copy / Ignored-Edit Warnings".to_owned());
+    lines.push(String::new());
+    if cp_rows.is_empty() {
+        lines.push("None detected.".to_owned());
+    } else {
+        lines.push("| Model | Track | Item | SSIM | L1 | Edge Diff | Reason |".to_owned());
+        lines.push("|---|---|---|---:|---:|---:|---|".to_owned());
+        for r in cp_rows {
+            let ssim = r.copy_paste.as_ref().map(|c| c.ssim_luma);
+            let l1 = r.copy_paste.as_ref().map(|c| c.norm_l1);
+            let edge = r.copy_paste.as_ref().map(|c| c.edge_diff);
+            let reason = r
+                .copy_paste
+                .as_ref()
+                .and_then(|c| c.reason.as_deref())
+                .unwrap_or("vlm_copy_paste_detected");
+            lines.push(format!(
+                "| `{}` | `{}` | `{}` | {} | {} | {} | {} |",
+                r.model,
+                r.track,
+                r.item_id,
+                fmt_opt(ssim, 3),
+                fmt_opt(l1, 3),
+                fmt_opt(edge, 3),
+                reason,
+            ));
+        }
+    }
+
+    let fail_rows: Vec<&ItemEvalScore> = report
+        .items
+        .iter()
+        .filter(|r| r.status != "ok")
+        .collect();
+    if !fail_rows.is_empty() {
+        lines.push(String::new());
+        lines.push("## Missing / Failed Generations".to_owned());
+        lines.push(String::new());
+        for r in fail_rows.iter().take(40) {
+            lines.push(format!(
+                "- `{}` / `{}` / `{}`: `{}`",
+                r.model, r.track, r.item_id, r.status
+            ));
+        }
+        if fail_rows.len() > 40 {
+            lines.push(format!("- ... (+{} more)", fail_rows.len() - 40));
+        }
+    }
+
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// Render a baseline-vs-candidate regression diff as Markdown.
+pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
+    let mut lines = vec![
+        "# Cozy Evaluation Regression Comparison".to_owned(),
+        String::new(),
+        format!("- **Verdict:** `{:?}`", cmp.verdict),
+        format!(
+            "- **Baseline:** `{}` (`{}`) -> **Candidate:** `{}` (`{}`)",
+            cmp.baseline_suite, cmp.baseline_git_sha, cmp.candidate_suite, cmp.candidate_git_sha
+        ),
+        String::new(),
+        "| Model | Pass Rate Δ | VIEScore O Δ | SC Δ | PQ Δ | FaceID Δ | Copy-Paste (Base -> Cand) |".to_owned(),
+        "|---|---:|---:|---:|---:|---:|---:|".to_owned(),
+    ];
+
+    for m in &cmp.models {
+        let fmt_d = |d: &Option<crate::validity::MetricDelta>, digits: usize| {
+            d.as_ref().map_or("—".to_owned(), |x| {
+                format!(
+                    "{:.digits$} -> {:.digits$} ({:+.digits$})",
+                    x.baseline, x.candidate, x.delta
+                )
+            })
+        };
+        lines.push(format!(
+            "| `{}` | {:.2} -> {:.2} ({:+.2}) | {} | {} | {} | {} | {} -> {} |",
+            m.model,
+            m.pass_rate.baseline,
+            m.pass_rate.candidate,
+            m.pass_rate.delta,
+            fmt_d(&m.vlm_overall, 2),
+            fmt_d(&m.vlm_sc, 2),
+            fmt_d(&m.vlm_pq, 2),
+            fmt_d(&m.face_id, 3),
+            m.baseline_copy_paste,
+            m.candidate_copy_paste,
+        ));
+    }
+
+    if !cmp.regressions.is_empty() {
+        lines.push(String::new());
+        lines.push("## Regressions".to_owned());
+        lines.push(String::new());
+        for r in &cmp.regressions {
+            lines.push(format!("- {r}"));
+        }
+    }
+    if !cmp.improvements.is_empty() {
+        lines.push(String::new());
+        lines.push("## Improvements".to_owned());
+        lines.push(String::new());
+        for i in &cmp.improvements {
+            lines.push(format!("- {i}"));
+        }
+    }
+    if !cmp.warnings.is_empty() {
+        lines.push(String::new());
+        lines.push("## Protocol Warnings".to_owned());
+        lines.push(String::new());
+        for w in &cmp.warnings {
+            lines.push(format!("- {w}"));
+        }
+    }
+
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// Render a multi-checkpoint fine-tuning / training trajectory analysis as Markdown.
+pub fn render_trajectory_markdown(traj: &TrajectoryReport) -> String {
+    let mut lines = vec![
+        format!("# Cozy Training Trajectory Report — `{}`", traj.series_name),
+        String::new(),
+        format!(
+            "- **Recommended Checkpoint:** `{}`",
+            traj.recommended_checkpoint
+                .as_deref()
+                .unwrap_or("none")
+        ),
+        format!("- **Pareto Frontier:** `{}`", traj.pareto_frontier.join(", ")),
+        String::new(),
+        "| Step | Checkpoint | Pareto | Identity | SC | PQ | O | Diversity | Copy-Paste | Pass Rate |".to_owned(),
+        "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|".to_owned(),
+    ];
+
+    for c in &traj.checkpoints {
+        let on_pareto = if traj.pareto_frontier.contains(&c.label) {
+            "YES"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "| {} | `{}` | {} | {} | {} | {} | {} | {} | {} | {:.1}% |",
+            c.step,
+            c.label,
+            on_pareto,
+            fmt_opt(c.identity_score, 3),
+            fmt_opt(c.adherence_sc, 2),
+            fmt_opt(c.quality_pq, 2),
+            fmt_opt(c.overall_o, 2),
+            fmt_opt(c.diversity_score, 3),
+            c.copy_paste_flags,
+            c.pass_rate * 100.0,
+        ));
+    }
+
+    if !traj.alerts.is_empty() {
+        lines.push(String::new());
+        lines.push("## Overfitting & Mode-Collapse Alerts".to_owned());
+        lines.push(String::new());
+        for a in &traj.alerts {
+            lines.push(format!(
+                "- step `{}` (`{}`): **{}** — {}",
+                a.step, a.checkpoint, a.kind, a.detail
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.join("\n")
+}

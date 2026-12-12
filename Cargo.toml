@@ -8,6 +8,7 @@ members = [
     "crates/calcifer",
     "crates/cli",
     "crates/cozy",
+    "crates/cozy-eval",
     "crates/cozy-runtime",
     "crates/engine",
     "crates/executor-api",
