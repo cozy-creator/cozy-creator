@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use executor_api::{
-    Command, Invoke, Level, Load, LoadFacts, Map, PrepareRequest, Release, Start, RESULT_DOCUMENT,
+    Answer, Command, Invoke, Level, Load, LoadFacts, Map, PrepareRequest, Release, Start,
+    RESULT_DOCUMENT,
 };
 #[cfg(any(feature = "llama", test))]
 use executor_api::{Metrics, Output};
@@ -25,7 +26,7 @@ use platform::process::{Birth, Exact};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tensorfs::sha256::hex_digest;
-use tensorfs::store::{component_weights_fingerprint, Checkpoint, Store};
+use tensorfs::store::{component_weights_fingerprint, Checkpoint, ObjectFetcher, Store};
 
 use crate::allocator::{AccountingBackend, AllocError, AllocatorBridge};
 #[cfg(feature = "cuda")]
@@ -46,6 +47,7 @@ use crate::engine::live::LlamaEngine;
 use crate::ffi::MemoryBreakdown;
 use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions};
 use crate::mmproj::{checkpoint_has_vision_encoder, ensure_cached_mmproj};
+use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
 use crate::vision::MultimodalPayload;
 
 pub use executor_api::{MAX_FRAME, SEALED_ENV_NAMES, read_frame, write_frame};
@@ -658,6 +660,7 @@ pub struct ExecutorServer {
     max_loaded_constructions: Option<usize>,
     prepared: HashMap<String, (String, PreparedRequest)>,
     canceled: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active_fetcher: Arc<SwappableObjectFetcher>,
     #[cfg(test)]
     test_invoke_hook: Option<TestInvokeHook>,
     #[cfg(test)]
@@ -693,6 +696,7 @@ impl ExecutorServer {
             max_loaded_constructions: None,
             prepared: HashMap::new(),
             canceled: Arc::new(Mutex::new(HashMap::new())),
+            active_fetcher: Arc::new(SwappableObjectFetcher::new()),
             #[cfg(test)]
             test_invoke_hook: None,
             #[cfg(test)]
@@ -1007,14 +1011,128 @@ impl ExecutorServer {
         result
     }
 
+    /// Serve commands using an owned writer and dedicated reader thread so both out-of-band
+    /// `Command::Cancel` frames and full-duplex `Request::ModelNeed` / `Answer` read-through
+    /// fetches operate lock-free and deadlock-free.
+    pub fn serve_split_owned<R: Read + Send + 'static, W: Write + Send + 'static>(
+        &mut self,
+        mut reader: R,
+        writer: W,
+    ) -> io::Result<()> {
+        enum ReaderMsg {
+            Command(Command),
+            InvalidCommand(String),
+            Eof,
+            IoError(io::Error),
+        }
+
+        let mut shared_writer = SharedWriter::new(writer);
+        let demux = Arc::new(AnswerDemux::new());
+        let ipc_fetcher: Arc<dyn ObjectFetcher> =
+            Arc::new(IpcObjectFetcher::new(shared_writer.frame_sink(), Arc::clone(&demux)));
+        let _fetcher_guard = self.active_fetcher.scoped(ipc_fetcher);
+
+        let (tx, rx) = mpsc::channel::<ReaderMsg>();
+        let cancel_reg = self.cancel_registry();
+        let reader_demux = Arc::clone(&demux);
+        let reader_handle = std::thread::Builder::new()
+            .name("cozy-llama-ipc-reader".into())
+            .spawn(move || {
+                loop {
+                    match read_frame(&mut reader) {
+                        Ok(None) => {
+                            reader_demux.close();
+                            let _ = tx.send(ReaderMsg::Eof);
+                            break;
+                        }
+                        Ok(Some(raw)) => {
+                            if let Ok(val) = serde_json::from_slice::<Value>(&raw)
+                                && val.get("event").and_then(Value::as_str) == Some("answer")
+                                && let Ok(answer) = serde_json::from_value::<Answer>(val)
+                            {
+                                reader_demux.deliver(answer);
+                                continue;
+                            }
+                            match Command::decode(&raw) {
+                                Ok(Command::Cancel(cancel)) => {
+                                    mark_cancelled(&cancel_reg, &cancel.request_id);
+                                    if tx.send(ReaderMsg::Command(Command::Cancel(cancel))).is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(cmd) => {
+                                    if tx.send(ReaderMsg::Command(cmd)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    if tx.send(ReaderMsg::InvalidCommand(err)).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            reader_demux.close();
+                            let _ = tx.send(ReaderMsg::IoError(err));
+                            break;
+                        }
+                    }
+                }
+                reader_demux.close();
+            })?;
+
+        let mut result = Ok(());
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ReaderMsg::Command(cmd) => match self.handle(cmd, &mut shared_writer) {
+                    Ok(Some(reply)) => {
+                        if let Err(err) = write_frame(&mut shared_writer, &reply) {
+                            result = Err(err);
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        result = Err(err);
+                        break;
+                    }
+                },
+                ReaderMsg::InvalidCommand(err) => {
+                    if let Err(io_err) =
+                        write_frame(&mut shared_writer, &invalid_command_reply(err))
+                    {
+                        result = Err(io_err);
+                        break;
+                    }
+                }
+                ReaderMsg::Eof => break,
+                ReaderMsg::IoError(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
+        }
+        demux.close();
+        drop(rx);
+        if result.is_ok() {
+            let _ = reader_handle.join();
+        }
+        result
+    }
+
     /// Serve commands over a connected cross-platform `platform::ipc::LocalStream` (Unix domain
     /// socket on Linux/macOS, overlapped Windows Named Pipe on Windows) with concurrent `Cancel`
-    /// reading.
-    pub fn serve_ipc(&mut self, mut stream: LocalStream) -> io::Result<()> {
+    /// reading and read-through `Request::ModelNeed` support.
+    pub fn serve_ipc(&mut self, stream: LocalStream) -> io::Result<()> {
         let reader = stream.try_clone()?;
-        let res = self.serve_split(reader, &mut stream);
-        if res.is_err() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+        let shutdown_handle = stream.try_clone().ok();
+        let res = self.serve_split_owned(reader, stream);
+        if res.is_err()
+            && let Some(handle) = shutdown_handle
+        {
+            let _ = handle.shutdown(std::net::Shutdown::Both);
         }
         res
     }
@@ -1413,7 +1531,7 @@ impl ExecutorServer {
         };
 
         let checkpoint = match open_binding_checkpoint(&store, binding) {
-            Ok(ck) => ck,
+            Ok(ck) => ck.with_fetcher(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
             Err(err) => {
                 return refusal(
                     "load",
@@ -2284,10 +2402,11 @@ impl Drop for ExecutorServer {
 }
 
 /// Serve one client connection against a shared `Arc<Mutex<ExecutorServer>>` with a dedicated
-/// reader thread so `Command::Cancel` interrupts an active `Invoke` lock-free.
+/// reader thread so `Command::Cancel` interrupts an active `Invoke` lock-free and
+/// `Request::ModelNeed` routes through the active client connection.
 fn serve_shared_client_ipc(
     server: Arc<Mutex<ExecutorServer>>,
-    mut stream: LocalStream,
+    stream: LocalStream,
 ) -> io::Result<()> {
     enum ReaderMsg {
         Command(Command),
@@ -2297,42 +2416,65 @@ fn serve_shared_client_ipc(
     }
 
     let mut reader = stream.try_clone()?;
+    let shutdown_handle = stream.try_clone().ok();
+    let mut shared_writer = SharedWriter::new(stream);
+    let demux = Arc::new(AnswerDemux::new());
+    let ipc_fetcher: Arc<dyn ObjectFetcher> = Arc::new(IpcObjectFetcher::new(
+        shared_writer.frame_sink(),
+        Arc::clone(&demux),
+    ));
+
     let cancel_reg = server
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .cancel_registry();
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
+    let reader_demux = Arc::clone(&demux);
     let reader_handle = std::thread::Builder::new()
         .name("cozy-llama-shared-reader".into())
-        .spawn(move || loop {
-            match read_frame(&mut reader) {
-                Ok(None) => {
-                    let _ = tx.send(ReaderMsg::Eof);
-                    break;
-                }
-                Ok(Some(raw)) => match Command::decode(&raw) {
-                    Ok(Command::Cancel(cancel)) => {
-                        mark_cancelled(&cancel_reg, &cancel.request_id);
-                        if tx.send(ReaderMsg::Command(Command::Cancel(cancel))).is_err() {
-                            break;
-                        }
+        .spawn(move || {
+            loop {
+                match read_frame(&mut reader) {
+                    Ok(None) => {
+                        reader_demux.close();
+                        let _ = tx.send(ReaderMsg::Eof);
+                        break;
                     }
-                    Ok(cmd) => {
-                        if tx.send(ReaderMsg::Command(cmd)).is_err() {
-                            break;
+                    Ok(Some(raw)) => {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&raw)
+                            && val.get("event").and_then(Value::as_str) == Some("answer")
+                            && let Ok(answer) = serde_json::from_value::<Answer>(val)
+                        {
+                            reader_demux.deliver(answer);
+                            continue;
+                        }
+                        match Command::decode(&raw) {
+                            Ok(Command::Cancel(cancel)) => {
+                                mark_cancelled(&cancel_reg, &cancel.request_id);
+                                if tx.send(ReaderMsg::Command(Command::Cancel(cancel))).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(cmd) => {
+                                if tx.send(ReaderMsg::Command(cmd)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                if tx.send(ReaderMsg::InvalidCommand(err)).is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     Err(err) => {
-                        if tx.send(ReaderMsg::InvalidCommand(err)).is_err() {
-                            break;
-                        }
+                        reader_demux.close();
+                        let _ = tx.send(ReaderMsg::IoError(err));
+                        break;
                     }
-                },
-                Err(err) => {
-                    let _ = tx.send(ReaderMsg::IoError(err));
-                    break;
                 }
             }
+            reader_demux.close();
         })?;
 
     let mut result = Ok(());
@@ -2341,11 +2483,12 @@ fn serve_shared_client_ipc(
             ReaderMsg::Command(cmd) => {
                 let reply_res = {
                     let mut guard = server.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.handle(cmd, &mut stream)
+                    let _fetcher_guard = guard.active_fetcher.scoped(Arc::clone(&ipc_fetcher));
+                    guard.handle(cmd, &mut shared_writer)
                 };
                 match reply_res {
                     Ok(Some(reply)) => {
-                        if let Err(err) = write_frame(&mut stream, &reply) {
+                        if let Err(err) = write_frame(&mut shared_writer, &reply) {
                             result = Err(err);
                             break;
                         }
@@ -2358,7 +2501,7 @@ fn serve_shared_client_ipc(
                 }
             }
             ReaderMsg::InvalidCommand(err) => {
-                if let Err(io_err) = write_frame(&mut stream, &invalid_command_reply(err)) {
+                if let Err(io_err) = write_frame(&mut shared_writer, &invalid_command_reply(err)) {
                     result = Err(io_err);
                     break;
                 }
@@ -2370,9 +2513,12 @@ fn serve_shared_client_ipc(
             }
         }
     }
+    demux.close();
     drop(rx);
     if result.is_err() {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        if let Some(handle) = shutdown_handle {
+            let _ = handle.shutdown(std::net::Shutdown::Both);
+        }
     } else {
         let _ = reader_handle.join();
     }
@@ -4502,5 +4648,151 @@ mod tests {
         assert_eq!(rep3["reused"], true);
         assert_eq!(rep3["weights_reused"], true);
         assert_eq!(server.resident_weight_count(), 1);
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn serve_ipc_load_heals_absent_tokenizer_asset_via_model_need() {
+        use std::sync::atomic::AtomicUsize;
+        use executor_api::Request;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, ObjectRef, Tensor,
+        };
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let root_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(store_dir.path()).unwrap();
+
+        // Weight chunk is resident, but `tokenizer/chat_template.jinja` and
+        // `tokenizer/tokenizer_config.json` are NOT downloaded yet on disk!
+        let f32_blob = vec![0u8; 4096];
+        let chunk_ref = store.put_bytes(&f32_blob).unwrap();
+        let chat_tpl_bytes = b"{% for m in messages %}{{ m.content }}{% endfor %}".to_vec();
+        let tok_cfg_bytes = b"{\"bos_token\":\"<bos>\",\"eos_token\":\"<eos>\"}".to_vec();
+        let chat_tpl_ref = ObjectRef::of(&chat_tpl_bytes);
+        let tok_cfg_ref = ObjectRef::of(&tok_cfg_bytes);
+
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen3"}),
+        );
+        let mut cfg = Config::new();
+        cfg.insert("gguf".into(), Value::Object(gguf_kv));
+
+        let mut tok_assets = BTreeMap::new();
+        tok_assets.insert("chat_template.jinja".into(), chat_tpl_ref.clone());
+        tok_assets.insert("tokenizer_config.json".into(), tok_cfg_ref.clone());
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3Model"),
+                    config: cfg,
+                    tensors: vec![Tensor {
+                        key: "token_embd.weight".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![8, 6],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: 48 * 4,
+                        }),
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "tokenizer".into(),
+                    class: ClassRef::new("transformers", "5", "Tokenizer"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: tok_assets,
+                    config_file: None,
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+
+        let (mut client, server_stream) = platform::ipc::pair().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let loaded_chat_tpl = Arc::new(Mutex::new(None::<String>));
+        let loaded_chat_tpl_srv = Arc::clone(&loaded_chat_tpl);
+
+        let srv_handle = std::thread::spawn(move || {
+            let mut server = ExecutorServer::with_default_allocator(root);
+            server.serve_ipc(server_stream).expect("serve_ipc");
+            *loaded_chat_tpl_srv.lock().unwrap() = server
+                .constructions
+                .get("c-readthrough")
+                .and_then(|c| c.tokenizer_assets.chat_template.clone());
+            server.shutdown().expect("shutdown");
+        });
+
+        write_frame(&mut client, &json!({"cmd": "hello"})).unwrap();
+        let _ = read_frame(&mut client).unwrap().unwrap();
+        write_frame(
+            &mut client,
+            &json!({"cmd": "start", "devices": "", "application": "llm"}),
+        )
+        .unwrap();
+        let _ = read_frame(&mut client).unwrap().unwrap();
+
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "load",
+                "construction": "c-readthrough",
+                "devices": "",
+                "models": [{
+                    "store": store_dir.path().to_string_lossy(),
+                    "snapshot": header_ref.id(),
+                    "components": ["text_encoder"],
+                }],
+            }),
+        )
+        .unwrap();
+
+        // Mock Engine responder: intercept `Request::ModelNeed` during `Load`, write the missing
+        // `tokenizer` assets into `store`, send `Answer::ok(seq)`, then receive `Load` reply!
+        let model_need_count = AtomicUsize::new(0);
+        let load_reply = loop {
+            let raw = read_frame(&mut client).unwrap().unwrap();
+            let val: Value = serde_json::from_slice(&raw).unwrap();
+            if val.get("event").and_then(Value::as_str) == Some("request") {
+                let seq = val["seq"].as_u64().unwrap();
+                let Request::ModelNeed(need) = Request::decode(val).unwrap() else {
+                    panic!("expected Request::ModelNeed");
+                };
+                assert_eq!(need.manifest, header_ref.sha256);
+                assert_eq!(need.components, vec!["tokenizer".to_owned()]);
+                model_need_count.fetch_add(1, Ordering::SeqCst);
+                store.put_bytes(&chat_tpl_bytes).unwrap();
+                store.put_bytes(&tok_cfg_bytes).unwrap();
+                write_frame(&mut client, &Answer::ok(seq)).unwrap();
+                continue;
+            }
+            break val;
+        };
+
+        assert_eq!(load_reply["reply"], "load");
+        assert_eq!(load_reply["ok"], true);
+        assert_eq!(
+            model_need_count.load(Ordering::SeqCst),
+            1,
+            "missing tokenizer component must be fetched in exactly 1 component-batched ModelNeed"
+        );
+
+        drop(client);
+        srv_handle.join().unwrap();
+        assert_eq!(
+            loaded_chat_tpl.lock().unwrap().as_deref(),
+            Some("{% for m in messages %}{{ m.content }}{% endfor %}")
+        );
     }
 }

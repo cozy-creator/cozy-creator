@@ -3,6 +3,7 @@
 //! bytes come through the reference decode.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,49 @@ use crate::sha256::{hex as sha256_hex, Sha256};
 
 type ChunkIndex = Arc<BTreeMap<String, (u64, usize)>>;
 
+/// Fetches missing components or objects for a [`Checkpoint`] on demand when a local store read
+/// encounters [`Error::Absent`] (`ResidencyPolicy::ReadThrough`).
+pub trait ObjectFetcher: Send + Sync {
+    /// Ensure the requested component (or explicit object fallback) of `checkpoint_id`
+    /// is downloaded locally into the store (single-flight, GC-pinned, progress-reported).
+    fn ensure_component(
+        &self,
+        checkpoint_id: &str,
+        component: Option<&str>,
+        object: &str,
+    ) -> Result<()>;
+}
+
+/// Controls how [`Checkpoint`] reacts when a local object read encounters [`Error::Absent`].
+#[derive(Clone, Default)]
+pub enum ResidencyPolicy {
+    /// Never trigger remote fetches; return [`Error::Absent`] immediately (default for tests
+    /// and air-gapped callers).
+    #[default]
+    StrictOffline,
+    /// Transparently fetch the owning component (or explicit object fallback) via the supplied
+    /// [`ObjectFetcher`] and retry opening the object once.
+    ReadThrough(Arc<dyn ObjectFetcher>),
+}
+
+impl fmt::Debug for ResidencyPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StrictOffline => f.write_str("ResidencyPolicy::StrictOffline"),
+            Self::ReadThrough(_) => f.write_str("ResidencyPolicy::ReadThrough(..)"),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FetcherSlot(Arc<dyn ObjectFetcher>);
+
+impl fmt::Debug for FetcherSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ObjectFetcher(..)")
+    }
+}
+
 /// One cozytensors: its parsed header, and where its chunks and assets are read. Opening one
 /// reads the header and nothing more; a chunk is found when it is read, so some may be absent
 /// (a pull of some components, a thin folder). While open, it holds what it reads from a store.
@@ -33,6 +77,7 @@ pub struct Checkpoint {
     chunk_index: Arc<OnceLock<ChunkIndex>>,
     #[cfg_attr(not(feature = "net"), allow(dead_code))]
     header_file: Option<PathBuf>,
+    fetcher: Option<FetcherSlot>,
     _hold: Option<Arc<Hold>>,
 }
 
@@ -155,8 +200,67 @@ impl Checkpoint {
             header: Arc::new(header),
             chunk_index: Arc::default(),
             header_file,
+            fetcher: None,
             _hold: hold,
         })
+    }
+
+    /// Attach an [`ObjectFetcher`] (`ResidencyPolicy::ReadThrough`), enabling transparent
+    /// component-batched fetch-on-miss whenever a local read encounters [`Error::Absent`].
+    pub fn with_fetcher(mut self, fetcher: Arc<dyn ObjectFetcher>) -> Self {
+        self.fetcher = Some(FetcherSlot(fetcher));
+        self
+    }
+
+    /// Configure the [`ResidencyPolicy`] for this open checkpoint handle.
+    pub fn with_residency_policy(mut self, policy: ResidencyPolicy) -> Self {
+        self.fetcher = match policy {
+            ResidencyPolicy::StrictOffline => None,
+            ResidencyPolicy::ReadThrough(fetcher) => Some(FetcherSlot(fetcher)),
+        };
+        self
+    }
+
+    /// The current [`ResidencyPolicy`] for this open checkpoint handle.
+    pub fn residency_policy(&self) -> ResidencyPolicy {
+        match &self.fetcher {
+            Some(slot) => ResidencyPolicy::ReadThrough(Arc::clone(&slot.0)),
+            None => ResidencyPolicy::StrictOffline,
+        }
+    }
+
+    /// Ensure every chunk and asset belonging to `component` is present locally.
+    ///
+    /// Returns `Ok(())` immediately if every object is already held locally. Otherwise, if a
+    /// [`ResidencyPolicy::ReadThrough`] fetcher is attached, issues a single component-scoped
+    /// fetch and verifies every object of `component` is now held locally (strictly 1 fetch +
+    /// 1 check, never looping). In [`ResidencyPolicy::StrictOffline`] mode, returns
+    /// [`Error::Absent`] for the first missing object.
+    pub fn ensure_component(&self, component: &str) -> Result<()> {
+        let comp = self.component(component)?;
+        let required = wanted(&self.header, Some(std::slice::from_ref(&comp.name)))?;
+        let mut first_absent: Option<&ObjectRef> = None;
+        for object in &required {
+            if !self.holds(object)? {
+                first_absent = Some(object);
+                break;
+            }
+        }
+        let Some(missing) = first_absent else {
+            return Ok(());
+        };
+        let Some(fetcher) = &self.fetcher else {
+            return Err(Error::Absent(missing.sha256.clone()));
+        };
+        fetcher
+            .0
+            .ensure_component(&self.id.sha256, Some(&comp.name), &missing.sha256)?;
+        for object in &required {
+            if !self.holds(object)? {
+                return Err(Error::Absent(object.sha256.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// The header and every object it cites.
@@ -241,12 +345,27 @@ impl Checkpoint {
     }
 
     /// Export only a component's config and support files to `dir`, each replaced atomically.
-    /// Missing assets refuse before any directory is created; this never downloads weights.
+    /// Missing assets refuse before any directory is created; in [`ResidencyPolicy::ReadThrough`]
+    /// mode, a single component-scoped fetch is attempted before refusing.
     /// The caller classifies `dir` for the cache.
     pub fn export_component_files(&self, name: &str, dir: &Path) -> Result<PathBuf> {
         let component = self.component(name)?;
+        let mut fetched = false;
         for object in component.assets.values() {
             if !self.holds(object)? {
+                if !fetched {
+                    if let Some(fetcher) = &self.fetcher {
+                        fetched = true;
+                        fetcher.0.ensure_component(
+                            &self.id.sha256,
+                            Some(&component.name),
+                            &object.sha256,
+                        )?;
+                        if self.holds(object)? {
+                            continue;
+                        }
+                    }
+                }
                 return Err(Error::Absent(object.sha256.clone()));
             }
         }
@@ -317,8 +436,12 @@ impl Checkpoint {
 
     /// Chunk `i`'s file (`i` indexes `Header::chunks`).
     pub fn chunk(&self, i: usize) -> Result<File> {
+        self.chunk_for_component(i, None)
+    }
+
+    fn chunk_for_component(&self, i: usize, component_hint: Option<&str>) -> Result<File> {
         match self.header.chunks.get(i) {
-            Some(chunk) => self.object(chunk),
+            Some(chunk) => self.object_with_component(chunk, component_hint),
             None => Err(format::Error::Invalid(format!("no chunk {i}")).into()),
         }
     }
@@ -343,13 +466,35 @@ impl Checkpoint {
         }
     }
 
-    /// Any object of its closure (a chunk, an asset), opened to read.
-    pub fn object(&self, object: &ObjectRef) -> Result<File> {
+    /// Identify which component in `self.header` owns `sha256` (checking companion assets first,
+    /// then tensor chunk spans) so a fetch-on-miss downloads the whole owning component in
+    /// parallel rather than serializing single-chunk fetches.
+    fn owning_component(&self, sha256: &str) -> Option<&str> {
+        for c in self.header.components() {
+            if c.assets.values().any(|a| a.sha256 == sha256) {
+                return Some(c.name.as_str());
+            }
+        }
+        if let Some(&(_, chunk_idx)) = self.chunk_index().get(sha256) {
+            for c in self.header.components() {
+                for t in &c.tensors {
+                    for (_, at) in t.locations() {
+                        if self.header.spans(&at).into_iter().any(|s| s.chunk == chunk_idx) {
+                            return Some(c.name.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn open_object_local(&self, object: &ObjectRef) -> Result<File> {
         match &self.objects {
             Objects::Store(store) => store.file(object),
             Objects::Borrowed { store, source } => {
                 if store.holds(object) { store.file(object) } else { source.file(object) }
-            },
+            }
             Objects::Memory { store, own } => match own.get(&object.sha256) {
                 Some(bytes) => frozen(store, bytes),
                 None => store.file(object),
@@ -362,6 +507,33 @@ impl Checkpoint {
                 },
             },
         }
+    }
+
+    fn object_with_component(
+        &self,
+        object: &ObjectRef,
+        component_hint: Option<&str>,
+    ) -> Result<File> {
+        match self.open_object_local(object) {
+            Ok(file) => Ok(file),
+            Err(Error::Absent(sha256)) => {
+                let Some(fetcher) = &self.fetcher else {
+                    return Err(Error::Absent(sha256));
+                };
+                let owning = component_hint.or_else(|| self.owning_component(&sha256));
+                fetcher
+                    .0
+                    .ensure_component(&self.id.sha256, owning, &sha256)?;
+                // Strictly 1 fetch + 1 retry: never loop if the object is still absent.
+                self.open_object_local(object)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Any object of its closure (a chunk, an asset), opened to read.
+    pub fn object(&self, object: &ObjectRef) -> Result<File> {
+        self.object_with_component(object, None)
     }
 
     /// True when `object` can be read here.
@@ -386,7 +558,8 @@ impl Checkpoint {
             }
         }
         let mut bytes = Vec::with_capacity(object.length as usize);
-        (self.object(object)?.read_to_end(&mut bytes)).map_err(fail("read", name))?;
+        (self.object_with_component(object, Some(component))?.read_to_end(&mut bytes))
+            .map_err(fail("read", name))?;
         Ok(bytes)
     }
 
@@ -413,6 +586,15 @@ impl Checkpoint {
         &self,
         targets: &mut [(&Location, &mut [u8])],
         opts: &ReadOpts,
+    ) -> Result<crate::io::ReadStats> {
+        self.read_targets_host_for_component(targets, opts, None)
+    }
+
+    fn read_targets_host_for_component(
+        &self,
+        targets: &mut [(&Location, &mut [u8])],
+        opts: &ReadOpts,
+        component_hint: Option<&str>,
     ) -> Result<crate::io::ReadStats> {
         if targets.is_empty() {
             return Ok(crate::io::ReadStats::default());
@@ -447,7 +629,7 @@ impl Checkpoint {
         let mut files = BTreeMap::new();
         for &(chunk, ..) in &spans {
             if let std::collections::btree_map::Entry::Vacant(e) = files.entry(chunk) {
-                e.insert(self.chunk(chunk)?);
+                e.insert(self.chunk_for_component(chunk, component_hint)?);
             }
         }
         let copies: Vec<Copy> = spans
@@ -495,7 +677,12 @@ impl Checkpoint {
         let tensor = self.tensor(component, key)?;
         let raw = |at: &Location| {
             let mut buf = vec![0; at.length as usize];
-            self.bytes_into(at, &mut buf).map(|()| buf)
+            self.read_targets_host_for_component(
+                &mut [(at, &mut buf)],
+                &ReadOpts::default(),
+                Some(component),
+            )
+            .map(|_| buf)
         };
         match &tensor.body {
             Body::Data(at) => raw(at),
@@ -1083,5 +1270,247 @@ mod tests {
             component_weights_fingerprint(&ck_b, "processor").is_err(),
             "empty-tensor component must be rejected to prevent hash collisions"
         );
+    }
+
+    #[test]
+    fn read_through_fetches_owning_component_for_chunks_and_assets_and_respects_strict_offline() {
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let fl2va_bytes: Vec<u8> = (0u32..4096).map(|i| ((i * 3 + 1) % 251) as u8).collect();
+        let ref2va_bytes: Vec<u8> = (0u32..4096).map(|i| ((i * 5 + 7) % 241) as u8).collect();
+        let tok_bytes = b"{\"version\":\"1.0\",\"model\":{\"vocab\":{\"hello\":1}}}".to_vec();
+
+        // Only `transformer` (chunk 0) is pre-populated locally; `transformer_ref` (chunk 1) and
+        // companion `tokenizer/tokenizer.json` are absent on disk.
+        let c_fl2va = store.put_bytes(&fl2va_bytes).unwrap();
+        let c_ref2va = ObjectRef::of(&ref2va_bytes);
+        let a_tok = ObjectRef::of(&tok_bytes);
+
+        let mut tok_assets = BTreeMap::new();
+        tok_assets.insert("tokenizer.json".into(), a_tok.clone());
+
+        let header = Header::new(
+            vec![c_fl2va.clone(), c_ref2va.clone()],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("diffusers", "0", "Transformer"),
+                    tensors: vec![Tensor {
+                        key: "block.0.weight".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![4096],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }),
+                    }],
+                    ..Default::default()
+                },
+                Component {
+                    name: "transformer_ref".into(),
+                    class: ClassRef::new("diffusers", "0", "TransformerRef"),
+                    tensors: vec![Tensor {
+                        key: "ref_block.0.weight".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![4096],
+                        body: Body::Data(Location { chunk: 1, offset: 0, length: 4096 }),
+                    }],
+                    ..Default::default()
+                },
+                Component {
+                    name: "tokenizer".into(),
+                    class: ClassRef::new("transformers", "5", "Tokenizer"),
+                    tensors: vec![],
+                    assets: tok_assets,
+                    ..Default::default()
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+
+        // 1. Default `StrictOffline` returns `Error::Absent` for missing chunk, asset, and ensure.
+        let offline = store.checkpoint(&header_ref).unwrap();
+        assert!(matches!(offline.residency_policy(), ResidencyPolicy::StrictOffline));
+        assert_eq!(offline.read("transformer", "block.0.weight").unwrap(), fl2va_bytes);
+        assert!(matches!(
+            offline.read("transformer_ref", "ref_block.0.weight"),
+            Err(Error::Absent(ref sha)) if sha == &c_ref2va.sha256
+        ));
+        assert!(matches!(
+            offline.asset("tokenizer", "tokenizer.json"),
+            Err(Error::Absent(ref sha)) if sha == &a_tok.sha256
+        ));
+        assert!(matches!(
+            offline.ensure_component("transformer_ref"),
+            Err(Error::Absent(ref sha)) if sha == &c_ref2va.sha256
+        ));
+        // Resident component `ensure_component` succeeds even in `StrictOffline`.
+        offline.ensure_component("transformer").unwrap();
+
+        // 2. `ReadThrough` intercepts `Error::Absent`, passes exact owning component, populates
+        //    the local store, and succeeds transparently on single retry.
+        struct RecordingFetcher {
+            store: Store,
+            ref2va_bytes: Vec<u8>,
+            tok_bytes: Vec<u8>,
+            calls: Mutex<Vec<(String, Option<String>, String)>>,
+        }
+        impl ObjectFetcher for RecordingFetcher {
+            fn ensure_component(
+                &self,
+                checkpoint_id: &str,
+                component: Option<&str>,
+                object: &str,
+            ) -> Result<()> {
+                self.calls.lock().unwrap().push((
+                    checkpoint_id.to_owned(),
+                    component.map(str::to_owned),
+                    object.to_owned(),
+                ));
+                match component {
+                    Some("transformer_ref") => {
+                        self.store.put_bytes(&self.ref2va_bytes)?;
+                    }
+                    Some("tokenizer") => {
+                        self.store.put_bytes(&self.tok_bytes)?;
+                    }
+                    other => panic!("unexpected owning component: {other:?}"),
+                }
+                Ok(())
+            }
+        }
+
+        let fetcher = Arc::new(RecordingFetcher {
+            store: store.clone(),
+            ref2va_bytes: ref2va_bytes.clone(),
+            tok_bytes: tok_bytes.clone(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let online = offline.with_fetcher(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>);
+        assert!(matches!(online.residency_policy(), ResidencyPolicy::ReadThrough(_)));
+
+        // Direct `object()` read WITHOUT explicit component hint must infer `"transformer_ref"`.
+        let mut raw_chunk = Vec::new();
+        online.object(&c_ref2va).unwrap().read_to_end(&mut raw_chunk).unwrap();
+        assert_eq!(raw_chunk, ref2va_bytes);
+        // Subsequent `read()` hits local disk with zero extra fetches.
+        assert_eq!(online.read("transformer_ref", "ref_block.0.weight").unwrap(), ref2va_bytes);
+
+        // `asset()` read on absent companion asset must pass `"tokenizer"` and succeed.
+        assert_eq!(online.asset("tokenizer", "tokenizer.json").unwrap(), tok_bytes);
+        // Resident `ensure_component` is a no-op with zero extra fetches.
+        online.ensure_component("transformer_ref").unwrap();
+        online.ensure_component("tokenizer").unwrap();
+
+        let calls = fetcher.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                (header_ref.sha256.clone(), Some("transformer_ref".into()), c_ref2va.sha256.clone()),
+                (header_ref.sha256.clone(), Some("tokenizer".into()), a_tok.sha256.clone()),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_through_propagates_fetch_error_and_never_loops_when_still_absent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let missing_bytes = vec![42u8; 4096];
+        let c_missing = ObjectRef::of(&missing_bytes);
+        let tok_bytes = b"{}".to_vec();
+        let a_tok = ObjectRef::of(&tok_bytes);
+        let mut tok_assets = BTreeMap::new();
+        tok_assets.insert("tokenizer.json".into(), a_tok.clone());
+
+        let header = Header::new(
+            vec![c_missing.clone()],
+            None,
+            vec![
+                Component {
+                    name: "transformer_ref".into(),
+                    class: ClassRef::new("diffusers", "0", "TransformerRef"),
+                    tensors: vec![Tensor {
+                        key: "w".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![4096],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }),
+                    }],
+                    ..Default::default()
+                },
+                Component {
+                    name: "tokenizer".into(),
+                    class: ClassRef::new("transformers", "5", "Tokenizer"),
+                    assets: tok_assets,
+                    ..Default::default()
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+
+        // 1. Failing fetcher propagates its exact error without retrying.
+        struct FailingFetcher(AtomicUsize);
+        impl ObjectFetcher for FailingFetcher {
+            fn ensure_component(
+                &self,
+                checkpoint_id: &str,
+                _component: Option<&str>,
+                _object: &str,
+            ) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(Error::Io {
+                    op: "fetch",
+                    path: PathBuf::from(checkpoint_id),
+                    source: io::Error::other("simulated network outage"),
+                })
+            }
+        }
+        let failing = Arc::new(FailingFetcher(AtomicUsize::new(0)));
+        let ck_fail = store
+            .checkpoint(&header_ref)
+            .unwrap()
+            .with_residency_policy(ResidencyPolicy::ReadThrough(Arc::clone(&failing) as Arc<dyn ObjectFetcher>));
+        let err = ck_fail.read("transformer_ref", "w").unwrap_err();
+        assert!(
+            err.to_string().contains("simulated network outage"),
+            "expected underlying fetch error, got: {err}"
+        );
+        assert_eq!(failing.0.load(Ordering::SeqCst), 1);
+
+        // 2. No-op fetcher that returns Ok(()) without writing bytes strictly retries ONCE and
+        //    returns Error::Absent without looping.
+        struct NoopFetcher(AtomicUsize);
+        impl ObjectFetcher for NoopFetcher {
+            fn ensure_component(&self, _: &str, _: Option<&str>, _: &str) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let noop = Arc::new(NoopFetcher(AtomicUsize::new(0)));
+        let ck_noop = store
+            .checkpoint(&header_ref)
+            .unwrap()
+            .with_fetcher(Arc::clone(&noop) as Arc<dyn ObjectFetcher>);
+        assert!(matches!(
+            ck_noop.read("transformer_ref", "w"),
+            Err(Error::Absent(ref sha)) if sha == &c_missing.sha256
+        ));
+        assert_eq!(noop.0.load(Ordering::SeqCst), 1);
+
+        // 3. `export_component_files` also strictly attempts 1 fetch and refuses before creating dir.
+        let export_dir = dir.path().join("exported-tok");
+        assert!(matches!(
+            ck_noop.export_component_files("tokenizer", &export_dir),
+            Err(Error::Absent(ref sha)) if sha == &a_tok.sha256
+        ));
+        assert_eq!(noop.0.load(Ordering::SeqCst), 2);
+        assert!(!export_dir.exists(), "export_component_files must not create dir on miss");
     }
 }

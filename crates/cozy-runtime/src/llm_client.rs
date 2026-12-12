@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use executor_api::{
-    Binding, Command, Frame, Invoke, Json, Level, Load, Map, PrepareRequest, RESULT_DOCUMENT,
-    Release, Start, read_frame, write_frame,
+    Answer, Binding, Command, Frame, Invoke, Json, Level, Load, Map, PrepareRequest, Request,
+    RESULT_DOCUMENT, Release, Start, read_frame, write_frame,
 };
 use platform::ipc::LocalStream;
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,29 @@ pub const DEFAULT_LLM_MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
 
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Optional parent-IPC `Request::ModelNeed` relay passed into [`LlmClientConfig`] so a
+/// companion `cozy-llama` process can transparently fetch missing TensorFS chunks/assets through
+/// `cozy-runtime` -> `engine` without holding Hub credentials.
+#[derive(Clone, Default)]
+pub struct ModelNeedRelay(pub Option<Arc<dyn tensorfs::store::ObjectFetcher>>);
+
+impl std::fmt::Debug for ModelNeedRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(_) => f.write_str("ModelNeedRelay(Some(..))"),
+            None => f.write_str("ModelNeedRelay(None)"),
+        }
+    }
+}
+
+impl PartialEq for ModelNeedRelay {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ModelNeedRelay {}
+
 /// Configuration for resolving `cozy-llama` text/multimodal hidden-state embeddings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmClientConfig {
@@ -131,6 +154,9 @@ pub struct LlmClientConfig {
     pub max_output_bytes: u64,
     /// Optional explicit directory under which temporary IPC spool subdirectories are created.
     pub spool_root: Option<PathBuf>,
+    /// Optional `Request::ModelNeed` relay forwarding `cozy-llama` fetch-on-miss requests up to
+    /// `engine` over `cozy-runtime`'s parent IPC channel.
+    pub model_need_relay: ModelNeedRelay,
 }
 
 impl Default for LlmClientConfig {
@@ -152,6 +178,7 @@ impl Default for LlmClientConfig {
             shared_daemon_dir: None,
             max_output_bytes: DEFAULT_LLM_MAX_OUTPUT_BYTES,
             spool_root: None,
+            model_need_relay: ModelNeedRelay::default(),
         }
     }
 }
@@ -221,6 +248,7 @@ impl LlmClientConfig {
             shared_daemon_dir: self.shared_daemon_dir.clone().or(env_cfg.shared_daemon_dir),
             max_output_bytes: self.max_output_bytes,
             spool_root: self.spool_root.clone(),
+            model_need_relay: self.model_need_relay.clone(),
         }
     }
 }
@@ -1409,6 +1437,7 @@ pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
     loaded_store: Option<PathBuf>,
     loaded_component: Option<String>,
     loaded_weights_fingerprint: Option<String>,
+    model_need_fetcher: Option<Arc<dyn tensorfs::store::ObjectFetcher>>,
 }
 
 impl<S: Read + Write> CozyLlamaClient<S> {
@@ -1535,6 +1564,7 @@ impl CozyLlamaClient<LocalStream> {
             );
             client.managed_child = managed_child;
             client.endpoint_path = endpoint_path;
+            client.model_need_fetcher = config.model_need_relay.0.clone();
             match client.handshake_inner(
                 config.model_snapshot.as_deref(),
                 config.model_store.as_deref(),
@@ -1578,6 +1608,7 @@ impl CozyLlamaClient<LocalStream> {
             config.spool_root.clone(),
         );
         client.endpoint_path = Some(endpoint);
+        client.model_need_fetcher = config.model_need_relay.0.clone();
         match client.handshake_inner(
             config.model_snapshot.as_deref(),
             config.model_store.as_deref(),
@@ -1639,6 +1670,7 @@ impl CozyLlamaClient<LocalStream> {
 
         let was_cached = cache.is_some();
         if let Some(client) = cache.as_mut() {
+            client.model_need_fetcher = config.model_need_relay.0.clone();
             let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
             let binding_changed = config.model_snapshot.is_some()
                 && (client.loaded_snapshot != config.model_snapshot
@@ -2394,7 +2426,26 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             loaded_store: None,
             loaded_component: None,
             loaded_weights_fingerprint: None,
+            model_need_fetcher: None,
         }
+    }
+
+    /// Attach an [`tensorfs::store::ObjectFetcher`] used to relay `Request::ModelNeed` frames
+    /// sent by `cozy-llama` during `Load` / `Invoke` up to `engine`.
+    pub fn with_model_need_fetcher(
+        mut self,
+        fetcher: Option<Arc<dyn tensorfs::store::ObjectFetcher>>,
+    ) -> Self {
+        self.model_need_fetcher = fetcher;
+        self
+    }
+
+    /// Update the `Request::ModelNeed` relay on an existing client.
+    pub fn set_model_need_fetcher(
+        &mut self,
+        fetcher: Option<Arc<dyn tensorfs::store::ObjectFetcher>>,
+    ) {
+        self.model_need_fetcher = fetcher;
     }
 
     fn enrich_io_error(&mut self, context: &str, err: Error) -> Error {
@@ -2998,13 +3049,50 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                     "cozy-llama IPC stream closed before reply frame",
                 )));
             };
-            let frame: Frame = serde_json::from_slice(&raw)
+            let val: Value = serde_json::from_slice(&raw)
+                .map_err(|e| Error::TextEncoder(format!("failed to decode cozy-llama Frame: {e}")))?;
+            if val.get("event").and_then(Value::as_str) == Some("request") {
+                let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                let answer = self.handle_llama_request(seq, val);
+                write_frame(&mut self.stream, &answer)?;
+                continue;
+            }
+            let frame: Frame = serde_json::from_value(val)
                 .map_err(|e| Error::TextEncoder(format!("failed to decode cozy-llama Frame: {e}")))?;
             // Skip any intermediate progress frames until the terminal reply frame arrives.
             if frame.event.is_some() && frame.reply.is_empty() {
                 continue;
             }
             return Ok(frame);
+        }
+    }
+
+    fn handle_llama_request(&self, seq: u64, val: Value) -> Answer {
+        let Ok(Request::ModelNeed(need)) = Request::decode(val) else {
+            return Answer::unavailable(seq);
+        };
+        let Some(fetcher) = &self.model_need_fetcher else {
+            return Answer::unavailable(seq);
+        };
+        let res = if need.components.is_empty() {
+            fetcher.ensure_component(&need.manifest, None, &need.object)
+        } else {
+            let mut out = Ok(());
+            for comp in &need.components {
+                if let Err(err) = fetcher.ensure_component(&need.manifest, Some(comp), &need.object) {
+                    out = Err(err);
+                    break;
+                }
+            }
+            out
+        };
+        match res {
+            Ok(()) => Answer::ok(seq),
+            Err(tensorfs::store::Error::Absent(_)) => Answer::unavailable(seq),
+            Err(tensorfs::store::Error::Full { .. } | tensorfs::store::Error::Short { .. }) => {
+                Answer::refused(seq, "machine_disk_full", "machine disk is full while fetching model")
+            }
+            Err(err) => Answer::refused(seq, "model_fetch_failed", err.to_string()),
         }
     }
 }
@@ -7833,6 +7921,116 @@ pub(crate) mod tests {
                 format!("release:{shared_construction}"),
                 format!("load:{other_construction}:sha256:cccc"),
             ]
+        );
+    }
+
+    #[test]
+    fn cozy_llama_client_relays_model_need_requests_during_load_without_deadlock() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RecordingRelay {
+            seen: Mutex<Vec<(String, Option<String>, String)>>,
+            calls: AtomicUsize,
+        }
+        impl tensorfs::store::ObjectFetcher for RecordingRelay {
+            fn ensure_component(
+                &self,
+                checkpoint_id: &str,
+                component: Option<&str>,
+                object: &str,
+            ) -> tensorfs::store::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.seen.lock().unwrap().push((
+                    checkpoint_id.to_owned(),
+                    component.map(str::to_owned),
+                    object.to_owned(),
+                ));
+                Ok(())
+            }
+        }
+
+        let relay = Arc::new(RecordingRelay {
+            seen: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        });
+
+        let (client_stream, mut server_stream) = platform::ipc::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            while let Some(raw) = read_frame(&mut server_stream).unwrap() {
+                match Command::decode(&raw).unwrap() {
+                    Command::Hello => {
+                        write_frame(
+                            &mut server_stream,
+                            &json!({ "reply": "hello", "ok": true, "pid": 42 }),
+                        )
+                        .unwrap();
+                    }
+                    Command::Start(_) => {
+                        write_frame(&mut server_stream, &json!({ "reply": "start", "ok": true }))
+                            .unwrap();
+                    }
+                    Command::Load(_) => {
+                        // Simulate `cozy-llama` hitting `Error::Absent` on `tokenizer/tokenizer.json`
+                        // during `Load` and sending `Request::ModelNeed` back to `CozyLlamaClient`!
+                        write_frame(
+                            &mut server_stream,
+                            &json!({
+                                "event": "request",
+                                "seq": 1,
+                                "kind": "model_need",
+                                "manifest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "components": ["tokenizer"],
+                                "object": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            }),
+                        )
+                        .unwrap();
+                        let ans_raw = read_frame(&mut server_stream).unwrap().unwrap();
+                        let ans: Answer = serde_json::from_slice(&ans_raw).unwrap();
+                        assert!(ans.ok, "expected Answer::ok from CozyLlamaClient relay");
+                        assert_eq!(ans.seq, 1);
+
+                        write_frame(
+                            &mut server_stream,
+                            &json!({ "reply": "load", "ok": true, "reused": false }),
+                        )
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut client = CozyLlamaClient::from_stream_with_devices(
+            client_stream,
+            "",
+            "c-relay",
+            DEFAULT_LLM_MAX_OUTPUT_BYTES,
+            None,
+        )
+        .with_model_need_fetcher(Some(
+            Arc::clone(&relay) as Arc<dyn tensorfs::store::ObjectFetcher>
+        ));
+        client
+            .handshake_inner(
+                Some(Path::new(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                )),
+                Some(Path::new("/tmp/store")),
+                Some("text_encoder"),
+                None,
+            )
+            .unwrap();
+        drop(client);
+        srv.join().unwrap();
+
+        assert_eq!(relay.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            relay.seen.lock().unwrap().as_slice(),
+            &[(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                Some("tokenizer".to_owned()),
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            )]
         );
     }
 }

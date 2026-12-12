@@ -5979,6 +5979,14 @@ impl Services for Callbacks<'_> {
             };
             return Ok((crate::products::checkpoint(self.engine, self.generation, self.id, frame.seq, item, &publish), None));
         }
+        if let Some(Request::ModelNeed(need)) = &frame.request {
+            drop(descriptor);
+            let answer = match self.calls {
+                Some(calls) => calls.model_need_for(self.id, frame.seq, need),
+                None => Answer::unavailable(frame.seq),
+            };
+            return Ok((answer, None));
+        }
         drop(descriptor);
         match self.caller {
             Some(caller) => caller.seam(frame),

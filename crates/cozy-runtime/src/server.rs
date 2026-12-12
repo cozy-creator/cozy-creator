@@ -28,7 +28,7 @@ use platform::process::{Birth, Exact};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tensorfs::sha256::hex_digest;
-use tensorfs::store::{Checkpoint, Store};
+use tensorfs::store::{Checkpoint, ObjectFetcher, Store};
 
 use crate::anima_app::AnimaRequestExtras;
 use crate::birefnet_app::{
@@ -58,7 +58,7 @@ use crate::kandinsky_6_app::{
     Kandinsky6Request, run_kandinsky6_synthetic_pipeline, write_kandinsky6_spool_outputs,
 };
 use crate::krea2_app::Krea2RequestExtras;
-use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
+use crate::llm_client::{LlmClientConfig, ModelNeedRelay, SharedLlmClientCache};
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use crate::llm_client::CozyLlamaClient;
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -76,6 +76,7 @@ use crate::minimax_h3_app::{
     write_minimax_h3_spool_outputs,
 };
 use crate::minimax_h3_image_app::MinimaxH3ImageRequest;
+use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
 use crate::moss_image_app::MossImageRequestExtras;
 use crate::orbit_app::{
     OrbitRequest, is_orbit_request, run_orbit_synthetic_pipeline, write_orbit_spool_outputs,
@@ -1608,7 +1609,7 @@ pub struct ExecutorSession {
     wasm_plugin: Option<Arc<CompiledWasmPlugin>>,
     wasm_constructions: BTreeSet<String>,
     wasm_prepared: BTreeMap<String, PreparedWasmCall>,
-    request_seq: AtomicU64,
+    request_seq: Arc<AtomicU64>,
     child_call_index: AtomicU64,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
@@ -1619,7 +1620,7 @@ pub struct ExecutorSession {
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     external_vram_donor: Option<(i32, varena::ExternalVramDonorGuard)>,
     answer_rx: Option<mpsc::Receiver<Answer>>,
-    next_request_seq: u64,
+    active_fetcher: Arc<SwappableObjectFetcher>,
 }
 
 impl Drop for ExecutorSession {
@@ -1659,12 +1660,19 @@ impl ExecutorSession {
             None,
             config.default_vram_bytes,
         );
+        let active_fetcher = Arc::new(SwappableObjectFetcher::new());
+        if config.llm_client.model_need_relay.0.is_none() {
+            config.llm_client.model_need_relay =
+                ModelNeedRelay(Some(Arc::clone(&active_fetcher) as Arc<dyn ObjectFetcher>));
+        }
+        let mut prewarm_llm_client = config.llm_client.clone();
+        prewarm_llm_client.model_need_relay = ModelNeedRelay(None);
         let prewarm_ctx = PrewarmRuntimeContext {
             devices: String::new(),
             vram_budget_bytes,
             cpu_smoke_mode: config.cpu_smoke_mode,
             root: config.root.clone(),
-            llm_client: config.llm_client.clone(),
+            llm_client: prewarm_llm_client,
         };
         let llm_client_cache = SharedLlmClientCache::new();
         Self {
@@ -1684,7 +1692,7 @@ impl ExecutorSession {
             wasm_plugin: None,
             wasm_constructions: BTreeSet::new(),
             wasm_prepared: BTreeMap::new(),
-            request_seq: AtomicU64::new(1),
+            request_seq: Arc::new(AtomicU64::new(1)),
             child_call_index: AtomicU64::new(0),
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1698,7 +1706,7 @@ impl ExecutorSession {
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             external_vram_donor: None,
             answer_rx: None,
-            next_request_seq: 0,
+            active_fetcher,
         }
     }
 
@@ -1740,12 +1748,16 @@ impl ExecutorSession {
     }
 
     fn sync_prewarm_context(&self) {
+        let mut prewarm_llm_client = self.config.llm_client.clone();
+        // Background prewarm runs outside `engine`'s `DeviceExecutor::exchange`, so it must stay
+        // strictly offline and never issue `Request::ModelNeed` frames while engine is idle.
+        prewarm_llm_client.model_need_relay = ModelNeedRelay(None);
         self.prewarm.update_context(PrewarmRuntimeContext {
             devices: self.devices.clone(),
             vram_budget_bytes: self.vram_budget_bytes,
             cpu_smoke_mode: self.config.cpu_smoke_mode,
             root: self.config.root.clone(),
-            llm_client: self.config.llm_client.clone(),
+            llm_client: prewarm_llm_client,
         });
     }
 
@@ -1763,8 +1775,7 @@ impl ExecutorSession {
         writer: &mut W,
         item: &CheckpointItem,
     ) -> std::result::Result<(), String> {
-        self.next_request_seq = self.next_request_seq.wrapping_add(1).max(1);
-        let seq = self.next_request_seq;
+        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
         let wire = json!({
             "event": "request",
             "seq": seq,
@@ -2110,7 +2121,9 @@ impl ExecutorSession {
             let slot_name = binding_slot_name(binding, idx);
             let ck = match open_binding_checkpoint(binding, &slot_name, self.config.root.as_deref())
             {
-                Ok(ck) => Arc::new(ck),
+                Ok(ck) => Arc::new(
+                    ck.with_fetcher(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
+                ),
                 Err(e) => return refusal("load", "checkpoint_open_failed", &e.to_string()),
             };
 
@@ -9656,15 +9669,144 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     result
 }
 
+/// Run the `executor-api` frame loop with an owned writer and dedicated IPC reader thread,
+/// enabling full-duplex `Request::ModelNeed` read-through fetch-on-miss on every loaded
+/// `Checkpoint` (and relayed from companion `cozy-llama`) while keeping `Command::Cancel` and
+/// `Command::Prewarm` responsive out-of-band.
+pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'static>(
+    mut reader: R,
+    writer: W,
+    session: &mut ExecutorSession,
+) -> Result<()> {
+    enum ReaderMsg {
+        Command(Command),
+        CancelCleanup(String),
+        DecodeError(String),
+        Eof,
+        IoError(io::Error),
+    }
+
+    let mut shared_writer = SharedWriter::new(writer);
+    let (tx, rx) = mpsc::channel::<ReaderMsg>();
+    let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
+    session.set_answer_receiver(answer_rx);
+    let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
+    let ipc_fetcher: Arc<dyn ObjectFetcher> = Arc::new(IpcObjectFetcher::new(
+        shared_writer.frame_sink(),
+        Arc::clone(&demux),
+        Arc::clone(&session.request_seq),
+    ));
+    let _fetcher_guard = session.active_fetcher.scoped(ipc_fetcher);
+
+    let cancel_reg = session.cancel_registry();
+    let prewarm_coord = session.prewarm_coordinator();
+    let reader_demux = Arc::clone(&demux);
+    let reader_handle = std::thread::Builder::new()
+        .name("cozy-runtime-ipc-reader".into())
+        .spawn(move || {
+            loop {
+                match read_frame(&mut reader) {
+                    Ok(None) => {
+                        reader_demux.close();
+                        let _ = tx.send(ReaderMsg::Eof);
+                        break;
+                    }
+                    Ok(Some(raw)) => {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&raw)
+                            && val.get("event").and_then(Value::as_str) == Some("answer")
+                            && let Ok(answer) = serde_json::from_value::<Answer>(val)
+                        {
+                            reader_demux.deliver(answer);
+                            continue;
+                        }
+                        match Command::decode(&raw) {
+                            Ok(Command::Cancel(cancel)) => {
+                                mark_cancelled(&cancel_reg, &cancel.request_id);
+                                if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Command::Prewarm(prewarm)) => {
+                                prewarm_coord.submit(*prewarm);
+                            }
+                            Ok(cmd) => {
+                                if tx.send(ReaderMsg::Command(cmd)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                if tx.send(ReaderMsg::DecodeError(err)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        reader_demux.close();
+                        let _ = tx.send(ReaderMsg::IoError(err));
+                        break;
+                    }
+                }
+            }
+            reader_demux.close();
+        })?;
+
+    let mut result = Ok(());
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            ReaderMsg::Command(cmd) => {
+                match session.handle_command_with_writer(cmd, &mut shared_writer) {
+                    Ok(Some(frame)) => {
+                        if let Err(err) = write_frame(&mut shared_writer, &frame) {
+                            result = Err(Error::Io(err));
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        result = Err(Error::Io(err));
+                        break;
+                    }
+                }
+            }
+            ReaderMsg::CancelCleanup(request_id) => {
+                session.on_cancel_cleanup(&request_id);
+            }
+            ReaderMsg::DecodeError(err) => {
+                if let Err(io_err) = write_frame(
+                    &mut shared_writer,
+                    &refusal("unknown", "decode_error", &err),
+                ) {
+                    result = Err(Error::Io(io_err));
+                    break;
+                }
+            }
+            ReaderMsg::Eof => break,
+            ReaderMsg::IoError(err) => {
+                result = Err(Error::Io(err));
+                break;
+            }
+        }
+    }
+    demux.close();
+    drop(rx);
+    if result.is_ok() {
+        let _ = reader_handle.join();
+    }
+    result
+}
+
 /// Serve `executor-api` commands over an already-connected cross-platform `platform::ipc::LocalStream`
 /// (Unix domain socket on Linux/macOS, overlapped Named Pipe on Windows).
 pub fn serve_ipc_stream(stream: LocalStream, config: ServerConfig) -> Result<()> {
     let reader = stream.try_clone()?;
-    let mut writer = stream;
+    let shutdown_handle = stream.try_clone().ok();
     let mut session = ExecutorSession::new(config);
-    let res = serve_stream_split(reader, &mut writer, &mut session);
-    if res.is_err() {
-        let _ = writer.shutdown(std::net::Shutdown::Both);
+    let res = serve_stream_split_owned(reader, stream, &mut session);
+    if res.is_err()
+        && let Some(handle) = shutdown_handle
+    {
+        let _ = handle.shutdown(std::net::Shutdown::Both);
     }
     res
 }
@@ -15771,5 +15913,192 @@ mod tests {
                 .retained
                 .contains_key("incoming")
         );
+    }
+
+    #[test]
+    fn e2e_serve_stream_split_owned_heals_absent_tokenizer_and_chunk_via_model_need() {
+        use std::sync::atomic::AtomicUsize;
+        use executor_api::Request;
+        use tensorfs::format::{Body, ClassRef, Component, Dtype, Header, Location, ObjectRef, Tensor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // Build a synthetic SDXL header whose `tokenizer/tokenizer.json` AND `unet` chunk are NOT
+        // downloaded locally yet when `Command::Load` arrives.
+        let base_hdr = Header::from_cbor(&build_synthetic_sdxl_header_cbor()).unwrap();
+        let unet_chunk_bytes = vec![0x5Au8; 4096];
+        let unet_chunk_ref = ObjectRef::of(&unet_chunk_bytes);
+        let tok_json_bytes = serde_json::to_vec(&json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": { "<unk>": 0, "hello": 1, "world": 2 },
+                "unk_token": "<unk>"
+            }
+        }))
+        .unwrap();
+        let tok_ref = ObjectRef::of(&tok_json_bytes);
+        let mut tok_assets = BTreeMap::new();
+        tok_assets.insert("tokenizer.json".into(), tok_ref.clone());
+
+        let mut chunks = base_hdr.chunks.clone();
+        let ref_chunk_idx = chunks.len() as u64;
+        chunks.push(unet_chunk_ref.clone());
+
+        let mut comps = base_hdr.components().to_vec();
+        comps.push(Component {
+            name: "transformer_ref".into(),
+            class: ClassRef::new("diffusers", "0", "TransformerRef"),
+            tensors: vec![Tensor {
+                key: "block.0.weight".into(),
+                dtype: Dtype::U8,
+                shape: vec![4096],
+                body: Body::Data(Location {
+                    chunk: ref_chunk_idx,
+                    offset: 0,
+                    length: 4096,
+                }),
+            }],
+            ..Default::default()
+        });
+        comps.push(Component {
+            name: "tokenizer".into(),
+            class: ClassRef::new("transformers", "5", "CLIPTokenizer"),
+            tensors: vec![],
+            assets: tok_assets,
+            ..Default::default()
+        });
+
+        let header = Header::new(
+            chunks,
+            base_hdr.pipeline().cloned(),
+            comps,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+
+        let (mut engine_stream, runtime_stream) = platform::ipc::pair().unwrap();
+        let runtime_reader = runtime_stream.try_clone().unwrap();
+        let loaded_tok_ok = Arc::new(AtomicBool::new(false));
+        let loaded_chunk_ok = Arc::new(AtomicBool::new(false));
+        let loaded_tok_ok_srv = Arc::clone(&loaded_tok_ok);
+        let loaded_chunk_ok_srv = Arc::clone(&loaded_chunk_ok);
+
+        let worker = std::thread::spawn(move || {
+            let mut session = ExecutorSession::new(ServerConfig {
+                cpu_smoke_mode: true,
+                ..ServerConfig::default()
+            });
+            // Verify `serve_stream_split_owned` wires `ReadThrough` onto loaded checkpoints
+            // during `Load` and keeps it active across the session.
+            serve_stream_split_owned(runtime_reader, runtime_stream, &mut session).unwrap();
+            let loaded = session
+                .constructions
+                .get("c-readthrough")
+                .expect("construction loaded");
+            loaded_tok_ok_srv.store(loaded.tokenizer.is_some(), Ordering::SeqCst);
+            // Also verify `StrictOffline` restored after `serve_stream_split_owned` exits!
+            assert!(
+                loaded
+                    .primary_checkpoint
+                    .read("transformer_ref", "block.0.weight")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("absent")
+            );
+            loaded_chunk_ok_srv.store(true, Ordering::SeqCst);
+        });
+
+        // 1. Hello + Start
+        write_frame(&mut engine_stream, &Command::Hello).unwrap();
+        let _ = read_frame(&mut engine_stream).unwrap().unwrap();
+        write_frame(
+            &mut engine_stream,
+            &Command::Start(Start {
+                devices: String::new(),
+                application: "sdxl".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: None,
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
+            }),
+        )
+        .unwrap();
+        let _ = read_frame(&mut engine_stream).unwrap().unwrap();
+
+        // 2. Load: `cozy-runtime::on_load` reads `tokenizer/tokenizer.json`, which is absent ->
+        //    emits `Request::ModelNeed { manifest, components: ["tokenizer"], object }`!
+        write_frame(
+            &mut engine_stream,
+            &Command::Load(Box::new(Load {
+                tensorfs: None,
+                actor: String::new(),
+                construction: "c-readthrough".into(),
+                devices: String::new(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    store: dir.path().to_string_lossy().into_owned(),
+                    snapshot: header_ref.id(),
+                    model: "sdxl".into(),
+                    ..Binding::default()
+                }],
+                attention_pin: String::new(),
+            })),
+        )
+        .unwrap();
+
+        let need_count = AtomicUsize::new(0);
+        let load_reply = loop {
+            let raw = read_frame(&mut engine_stream).unwrap().unwrap();
+            let val: Value = serde_json::from_slice(&raw).unwrap();
+            if val.get("event").and_then(Value::as_str) == Some("request") {
+                let seq = val["seq"].as_u64().unwrap();
+                let Request::ModelNeed(need) = Request::decode(val).unwrap() else {
+                    panic!("expected Request::ModelNeed during Load");
+                };
+                assert_eq!(need.manifest, header_ref.sha256);
+                assert_eq!(need.components, vec!["tokenizer".to_owned()]);
+                assert_eq!(need.object, tok_ref.sha256);
+                need_count.fetch_add(1, Ordering::SeqCst);
+                store.put_bytes(&tok_json_bytes).unwrap();
+                write_frame(&mut engine_stream, &Answer::ok(seq)).unwrap();
+                continue;
+            }
+            break val;
+        };
+
+        assert_eq!(load_reply["reply"], "load");
+        assert_eq!(load_reply["ok"], true);
+        assert_eq!(
+            need_count.load(Ordering::SeqCst),
+            1,
+            "Load must issue exactly 1 ModelNeed for missing tokenizer component"
+        );
+
+        drop(engine_stream);
+        worker.join().unwrap();
+        assert!(
+            loaded_tok_ok.load(Ordering::SeqCst),
+            "Tokenizer must be loaded transparently after ModelNeed read-through fetch"
+        );
+        assert!(loaded_chunk_ok.load(Ordering::SeqCst));
     }
 }
