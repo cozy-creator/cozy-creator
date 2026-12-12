@@ -415,6 +415,7 @@ impl WarmHyNomasRunner {
         }
         self.pipeline.release_gpu_ephemera();
         self.engine.release_ephemeral_buffers();
+        self.engine.reclaim_own_vmm_weights();
     }
 }
 

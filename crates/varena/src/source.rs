@@ -200,6 +200,29 @@ pub(crate) fn stop_and_wait(device: &Device) -> bool {
     true
 }
 
+/// Stop and wait on lookahead prefetch ONLY if its queued or running target belongs to `targets`,
+/// leaving unrelated sibling models' lookahead fills untouched.
+pub(crate) fn stop_and_wait_for_ids(device: &Device, targets: &std::collections::BTreeSet<u64>) -> bool {
+    let mut slot = device.ahead.slot();
+    let wanted = if slot.wanted.as_ref().is_some_and(|(r, _)| targets.contains(&r.id)) {
+        slot.wanted.take()
+    } else {
+        None
+    };
+    let on_worker = slot.worker == Some(std::thread::current().id());
+    let running = slot
+        .running
+        .as_ref()
+        .filter(|r| !on_worker && targets.contains(&r.id))
+        .cloned();
+    drop(slot);
+    drop(wanted);
+    let Some(running) = running else { return false };
+    running.source.stop();
+    wait_for(&running);
+    true
+}
+
 /// A capture is about to start: nothing may stay behind it.
 pub(crate) fn stop(device: i32) -> Result<()> {
     let mut slot = gpu(device)?.ahead.slot();

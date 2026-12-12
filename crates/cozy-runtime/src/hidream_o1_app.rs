@@ -565,6 +565,7 @@ pub(crate) struct WarmHiDreamO1Runner {
 impl WarmHiDreamO1Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
         self.engine.release_ephemeral_buffers();
+        self.engine.reclaim_own_vmm_weights();
     }
 }
 

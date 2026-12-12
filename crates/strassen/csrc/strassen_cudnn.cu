@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -560,10 +561,16 @@ struct SdpaPlanKeyHash {
     }
 };
 
+// Hard cap on cached cuDNN 9 execution plan descriptors per process to prevent unbounded
+// host/driver descriptor growth across multi-day multi-resolution / multi-aspect workloads.
+constexpr size_t kMaxCachedSdpaPlans = 512;
+constexpr size_t kMaxCachedConvPlans = 512;
+
 struct CachedSdpaPlan {
     cudnnBackendDescriptor_t plan = nullptr;
     int64_t workspace_bytes = 0;
     bool supported = false;
+    std::list<SdpaPlanKey>::iterator lru_it;
 };
 
 struct ConvPlanKey {
@@ -626,6 +633,7 @@ struct CachedConvPlan {
     cudnnBackendDescriptor_t plan = nullptr;
     int64_t workspace_bytes = 0;
     bool supported = false;
+    std::list<ConvPlanKey>::iterator lru_it;
 };
 
 struct DeviceCudnnState {
@@ -644,8 +652,89 @@ struct GlobalState {
     CudnnApi api;
     std::unordered_map<int, DeviceCudnnState> devices;
     std::unordered_map<SdpaPlanKey, CachedSdpaPlan, SdpaPlanKeyHash> sdpa_plans;
+    std::list<SdpaPlanKey> sdpa_lru;
     std::unordered_map<ConvPlanKey, CachedConvPlan, ConvPlanKeyHash> conv_plans;
+    std::list<ConvPlanKey> conv_lru;
 };
+
+using SdpaPlanMap = std::unordered_map<SdpaPlanKey, CachedSdpaPlan, SdpaPlanKeyHash>;
+using ConvPlanMap = std::unordered_map<ConvPlanKey, CachedConvPlan, ConvPlanKeyHash>;
+
+SdpaPlanMap::iterator find_sdpa_plan_locked(GlobalState& g, const SdpaPlanKey& key) {
+    auto it = g.sdpa_plans.find(key);
+    if (it != g.sdpa_plans.end()) {
+        g.sdpa_lru.splice(g.sdpa_lru.begin(), g.sdpa_lru, it->second.lru_it);
+    }
+    return it;
+}
+
+SdpaPlanMap::iterator insert_sdpa_plan_locked(
+    GlobalState& g,
+    const SdpaPlanKey& key,
+    CachedSdpaPlan built) {
+    auto existing = g.sdpa_plans.find(key);
+    if (existing != g.sdpa_plans.end()) {
+        if (existing->second.plan != nullptr && existing->second.plan != built.plan) {
+            g.api.backend_destroy_desc(existing->second.plan);
+        }
+        g.sdpa_lru.splice(g.sdpa_lru.begin(), g.sdpa_lru, existing->second.lru_it);
+        built.lru_it = existing->second.lru_it;
+        existing->second = built;
+        return existing;
+    }
+    while (g.sdpa_plans.size() >= kMaxCachedSdpaPlans && !g.sdpa_lru.empty()) {
+        const SdpaPlanKey evict_key = g.sdpa_lru.back();
+        g.sdpa_lru.pop_back();
+        auto evict_it = g.sdpa_plans.find(evict_key);
+        if (evict_it != g.sdpa_plans.end()) {
+            if (evict_it->second.plan != nullptr) {
+                g.api.backend_destroy_desc(evict_it->second.plan);
+            }
+            g.sdpa_plans.erase(evict_it);
+        }
+    }
+    g.sdpa_lru.push_front(key);
+    built.lru_it = g.sdpa_lru.begin();
+    return g.sdpa_plans.emplace(key, built).first;
+}
+
+ConvPlanMap::iterator find_conv_plan_locked(GlobalState& g, const ConvPlanKey& key) {
+    auto it = g.conv_plans.find(key);
+    if (it != g.conv_plans.end()) {
+        g.conv_lru.splice(g.conv_lru.begin(), g.conv_lru, it->second.lru_it);
+    }
+    return it;
+}
+
+ConvPlanMap::iterator insert_conv_plan_locked(
+    GlobalState& g,
+    const ConvPlanKey& key,
+    CachedConvPlan built) {
+    auto existing = g.conv_plans.find(key);
+    if (existing != g.conv_plans.end()) {
+        if (existing->second.plan != nullptr && existing->second.plan != built.plan) {
+            g.api.backend_destroy_desc(existing->second.plan);
+        }
+        g.conv_lru.splice(g.conv_lru.begin(), g.conv_lru, existing->second.lru_it);
+        built.lru_it = existing->second.lru_it;
+        existing->second = built;
+        return existing;
+    }
+    while (g.conv_plans.size() >= kMaxCachedConvPlans && !g.conv_lru.empty()) {
+        const ConvPlanKey evict_key = g.conv_lru.back();
+        g.conv_lru.pop_back();
+        auto evict_it = g.conv_plans.find(evict_key);
+        if (evict_it != g.conv_plans.end()) {
+            if (evict_it->second.plan != nullptr) {
+                g.api.backend_destroy_desc(evict_it->second.plan);
+            }
+            g.conv_plans.erase(evict_it);
+        }
+    }
+    g.conv_lru.push_front(key);
+    built.lru_it = g.conv_lru.begin();
+    return g.conv_plans.emplace(key, built).first;
+}
 
 GlobalState& state() {
     // Intentionally leaked process-global singleton so CUDA/cuDNN teardown order at process
@@ -1289,6 +1378,31 @@ CachedConvPlan build_conv2d_nhwc_plan_locked(
     return result;
 }
 
+bool ensure_workspace_locked(
+    int dev,
+    DeviceCudnnState& ds,
+    size_t needed_bytes,
+    bool allow_alloc,
+    DeferredDeviceFrees& deferred_frees) {
+    if (needed_bytes == 0 || (ds.workspace != nullptr && needed_bytes <= ds.workspace_cap)) {
+        return true;
+    }
+    if (!allow_alloc) {
+        return false;
+    }
+    void* new_ws = nullptr;
+    if (cudaMalloc(&new_ws, needed_bytes) != cudaSuccess) {
+        return false;
+    }
+    if (ds.workspace != nullptr) {
+        deferred_frees.push(dev, ds.workspace);
+        ds.scratch_generation += 1;
+    }
+    ds.workspace = new_ws;
+    ds.workspace_cap = needed_bytes;
+    return true;
+}
+
 bool ensure_conv_nhwc_scratch_locked(
     int dev,
     DeviceCudnnState& ds,
@@ -1329,13 +1443,13 @@ int execute_conv2d_nhwc_graph_locked(
     if (!g.api.graph_ready) {
         return static_cast<int>(cudaErrorNotSupported);
     }
-    auto it = g.conv_plans.find(key);
+    auto it = find_conv_plan_locked(g, key);
     if (it == g.conv_plans.end()) {
         if (capturing) {
             return static_cast<int>(cudaErrorNotSupported);
         }
         auto built = build_conv2d_nhwc_plan_locked(g, ds, key, deferred_frees);
-        it = g.conv_plans.emplace(key, built).first;
+        it = insert_conv_plan_locked(g, key, built);
     }
     if (!it->second.supported || it->second.plan == nullptr) {
         return static_cast<int>(cudaErrorNotSupported);
@@ -1347,7 +1461,8 @@ int execute_conv2d_nhwc_graph_locked(
     if (ws_needed > 0) {
         if (caller_ws != nullptr && caller_ws_bytes >= ws_needed) {
             ws_ptr = caller_ws;
-        } else if (ds.workspace != nullptr && ds.workspace_cap >= ws_needed) {
+        } else if (ensure_workspace_locked(
+                       key.device, ds, ws_needed, !capturing, deferred_frees)) {
             ws_ptr = ds.workspace;
         } else {
             return static_cast<int>(cudaErrorNotSupported);
@@ -1555,13 +1670,20 @@ int prepare_sdpa_impl(
         o_seq_stride > 0 ? o_seq_stride : default_stride,
         causal,
     };
-    auto it = g.sdpa_plans.find(key);
+    auto it = find_sdpa_plan_locked(g, key);
     if (it == g.sdpa_plans.end()) {
         auto built = build_sdpa_plan_locked(g, *ds, key, deferred_frees);
-        it = g.sdpa_plans.emplace(key, built).first;
+        it = insert_sdpa_plan_locked(g, key, built);
     }
-    return it->second.supported ? static_cast<int>(cudaSuccess)
-                                : static_cast<int>(cudaErrorNotSupported);
+    if (!it->second.supported || it->second.plan == nullptr) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    if (it->second.workspace_bytes > 0 &&
+        !ensure_workspace_locked(
+            dev, *ds, static_cast<size_t>(it->second.workspace_bytes), true, deferred_frees)) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    return static_cast<int>(cudaSuccess);
 }
 
 int execute_sdpa_bf16_impl(
@@ -1621,20 +1743,21 @@ int execute_sdpa_bf16_impl(
     const SdpaPlanKey key{
         dev, batch, heads, seq_q, seq_k, head_dim, eff_q, eff_k, eff_v, eff_o, causal,
     };
-    auto it = g.sdpa_plans.find(key);
+    auto it = find_sdpa_plan_locked(g, key);
     if (it == g.sdpa_plans.end()) {
         if (capturing) {
             // Never finalize new cuDNN plans or allocate workspace during CUDA Graph capture.
             return static_cast<int>(cudaErrorNotSupported);
         }
         auto built = build_sdpa_plan_locked(g, *ds, key, deferred_frees);
-        it = g.sdpa_plans.emplace(key, built).first;
+        it = insert_sdpa_plan_locked(g, key, built);
     }
     if (!it->second.supported || it->second.plan == nullptr) {
         return static_cast<int>(cudaErrorNotSupported);
     }
     if (it->second.workspace_bytes > 0 &&
-        static_cast<size_t>(it->second.workspace_bytes) > ds->workspace_cap) {
+        !ensure_workspace_locked(
+            dev, *ds, static_cast<size_t>(it->second.workspace_bytes), !capturing, deferred_frees)) {
         return static_cast<int>(cudaErrorNotSupported);
     }
 
@@ -1713,6 +1836,45 @@ STRASSEN_EXPORT uint64_t strassen_cudnn_scratch_generation(int device) {
         return 0;
     }
     return it->second.scratch_generation;
+}
+
+STRASSEN_EXPORT int strassen_cudnn_release_scratch(int device) {
+    auto& g = strassen_cudnn::state();
+    int target_dev = device;
+    {
+        // `deferred_frees` is declared BEFORE `lock` so `g.mu` is unlocked before
+        // `cudaDeviceSynchronize()` + `cudaFree()` run on scope exit.
+        strassen_cudnn::DeferredDeviceFrees deferred_frees;
+        std::lock_guard<std::mutex> lock(g.mu);
+        target_dev = device >= 0 ? device : strassen_cudnn::current_cuda_device();
+        auto it = g.devices.find(target_dev);
+        if (it != g.devices.end()) {
+            auto& ds = it->second;
+            bool released_any = false;
+            if (ds.workspace != nullptr) {
+                deferred_frees.push(target_dev, ds.workspace);
+                ds.workspace = nullptr;
+                ds.workspace_cap = 0;
+                released_any = true;
+            }
+            if (ds.conv_nhwc_scratch != nullptr) {
+                deferred_frees.push(target_dev, ds.conv_nhwc_scratch);
+                ds.conv_nhwc_scratch = nullptr;
+                ds.conv_nhwc_scratch_cap = 0;
+                released_any = true;
+            }
+            if (released_any) {
+                ds.scratch_generation += 1;
+            }
+        }
+    }
+    if (target_dev >= 0) {
+        cudaMemPool_t pool = nullptr;
+        if (cudaDeviceGetDefaultMemPool(&pool, target_dev) == cudaSuccess && pool != nullptr) {
+            (void)cudaMemPoolTrimTo(pool, 0);
+        }
+    }
+    return static_cast<int>(cudaSuccess);
 }
 
 STRASSEN_EXPORT int strassen_cudnn_sdpa_available() {
@@ -1854,13 +2016,20 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_prepare(
         stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
         x_align, x_align, y_align,
     };
-    auto it = g.conv_plans.find(key);
+    auto it = strassen_cudnn::find_conv_plan_locked(g, key);
     if (it == g.conv_plans.end()) {
         auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key, deferred_frees);
-        it = g.conv_plans.emplace(key, built).first;
+        it = strassen_cudnn::insert_conv_plan_locked(g, key, built);
     }
-    return it->second.supported ? static_cast<int>(cudaSuccess)
-                                : static_cast<int>(cudaErrorNotSupported);
+    if (!it->second.supported || it->second.plan == nullptr) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    if (it->second.workspace_bytes > 0 &&
+        !strassen_cudnn::ensure_workspace_locked(
+            dev, *ds, static_cast<size_t>(it->second.workspace_bytes), true, deferred_frees)) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    return static_cast<int>(cudaSuccess);
 }
 
 STRASSEN_EXPORT int strassen_cudnn_conv2d_prepare(
@@ -2044,10 +2213,10 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16(
 
         // Verify/build plan BEFORE allocating scratch or launching transposes so a declined shape
         // wastes zero VRAM or GPU work.
-        auto it = g.conv_plans.find(key);
+        auto it = strassen_cudnn::find_conv_plan_locked(g, key);
         if (it == g.conv_plans.end() && !capturing) {
             auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key, deferred_frees);
-            it = g.conv_plans.emplace(key, built).first;
+            it = strassen_cudnn::insert_conv_plan_locked(g, key, built);
         }
         if (it != g.conv_plans.end() && it->second.supported && it->second.plan != nullptr) {
             void* scratch_base = nullptr;

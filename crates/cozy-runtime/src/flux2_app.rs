@@ -386,8 +386,10 @@ pub(crate) struct WarmFlux2Runner {
 impl WarmFlux2Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
         self.runner.engine().release_ephemeral_buffers();
+        self.runner.engine().reclaim_own_vmm_weights();
         if let Some(vae_engine) = &self.vae_engine {
             vae_engine.release_ephemeral_buffers();
+            vae_engine.reclaim_own_vmm_weights();
         }
         if let Some(shared) = &self.shared_vae {
             shared.engine.release_ephemeral_buffers();

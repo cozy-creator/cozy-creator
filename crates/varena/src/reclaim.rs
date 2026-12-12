@@ -621,6 +621,64 @@ pub(crate) fn reclaim_idle(device: i32, wait_retired: bool) -> Result<usize> {
     Ok(completed)
 }
 
+/// Reclaim ONLY the specified idle, unpinned VMM `region_ids` on `device` (including both
+/// normal-priority and `high`-priority regions owned by the demoted model), returning exact
+/// physical bytes released while leaving every other model's resident VMM pages untouched.
+///
+/// When `wait_retired` is `true`, stops any in-flight lookahead prefetch targeting one of
+/// `region_ids` and waits (outside all locks) on pending GPU fences for those target regions
+/// before unmapping them.
+pub(crate) fn reclaim_regions(device: i32, region_ids: &[u64], wait_retired: bool) -> Result<usize> {
+    if working::existing(device)?.is_none() || region_ids.is_empty() {
+        return Ok(0);
+    }
+    let targets: BTreeSet<u64> = region_ids.iter().copied().collect();
+    let gpu = crate::gpu(device)?;
+    if wait_retired {
+        crate::source::stop_and_wait_for_ids(gpu, &targets);
+    }
+
+    let mut total_released = 0usize;
+    let evict_pass = |total_released: &mut usize| -> Result<Pass> {
+        let gate = crate::gate(device)?;
+        gate.not_capturing()?;
+        let mut state = gpu.lock()?;
+        gpu.poll_fences(&mut state)?;
+        let (released, pending_ids, has_unjoined) =
+            gpu.reclaim_target_regions_with(&mut state, &targets, |gpu, state, id, count| {
+                let _context = gpu.driver().enter()?;
+                gpu.evict(state, id, ReclaimReason::Room, count, None)
+            })?;
+        *total_released += released;
+        if state.packs.spare_len() > 0 {
+            let _context = gpu.driver().enter()?;
+            let freed = state
+                .packs
+                .release_spare_to(gpu, 0)
+                .map_err(|error| crate::poison(&mut state, error))?;
+            *total_released += freed;
+        }
+        let mut pass = Pass::new(gpu);
+        pass.unjoined = has_unjoined;
+        for id in pending_ids {
+            if let Some(entry) = state.entries.get(&id) {
+                gpu.fences().begin_wait(&entry.uses.waits(), &mut pass.events.events);
+            }
+        }
+        Ok(pass)
+    };
+
+    let first = evict_pass(&mut total_released)?;
+    if wait_retired && (!first.events.is_empty() || first.unjoined) {
+        let hold = crate::enter_producer(device)?;
+        wait_outside(gpu, first.events.as_slice(), first.unjoined)?;
+        drop(first);
+        drop(hold);
+        let _ = evict_pass(&mut total_released)?;
+    }
+    Ok(total_released)
+}
+
 fn keep(device: i32, protect: Protect<'_>, ask: bool, want: usize) -> Result<bool> {
     let mut sequence = Sequence::new(device, usize::MAX, Wait::No, protect, ReclaimReason::Allocator)?;
     while sequence.released < want && sequence.step < ORDER.len() {
