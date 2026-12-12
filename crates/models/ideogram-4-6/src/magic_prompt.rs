@@ -247,7 +247,10 @@ pub fn format_magic_prompt_i2i_chat(
 pub fn strip_think_and_code_fences(raw: &str) -> String {
     let mut s = raw.trim();
     if let Some(close_idx) = s.find("</think>") {
-        s = s[close_idx + "</think>".len()..].trim();
+        let first_brace = s.find('{');
+        if s.starts_with("<think>") || first_brace.is_none_or(|b| close_idx < b) {
+            s = s[close_idx + "</think>".len()..].trim();
+        }
     }
     if !s.starts_with("```") {
         return s.to_owned();
@@ -363,6 +366,14 @@ fn write_compact_default(val: &Value, out: &mut String) {
 ///   `color_palette`, followed by any remaining keys).
 pub fn parse_magic_prompt_t2i_caption(raw: &str) -> Result<String> {
     let obj = parse_json_object(raw, "caption")?;
+    if !obj.contains_key("high_level_description")
+        && !obj.contains_key("compositional_deconstruction")
+    {
+        let preview: String = raw.chars().take(300).collect();
+        return Err(Error::Config(format!(
+            "Ideogram 4.6 Magic Prompt caption missing both `high_level_description` and `compositional_deconstruction`: {preview}"
+        )));
+    }
     let mut out = String::with_capacity(raw.len());
     write_compact_ordered_object(
         &mut out,

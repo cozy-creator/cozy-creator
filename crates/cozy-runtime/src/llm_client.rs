@@ -1930,7 +1930,10 @@ impl CozyLlamaClient<LocalStream> {
                 let old_construction = client.construction.clone();
                 let same_weights = client.loaded
                     && client.loaded_weights_fingerprint.is_some()
-                    && client.loaded_weights_fingerprint == config.weights_fingerprint;
+                    && client.loaded_weights_fingerprint == config.weights_fingerprint
+                    && client.loaded_lora_snapshot == config.lora_snapshot
+                    && client.loaded_lora_store == config.lora_store
+                    && client.loaded_lora_component.as_deref() == norm_lora_comp;
                 // When switching to a genuinely different LLM model (different or unknown weight
                 // fingerprint), release the previous construction BEFORE loading the replacement
                 // so `cozy-llama` never holds two 8–24 GiB models co-resident in VRAM.

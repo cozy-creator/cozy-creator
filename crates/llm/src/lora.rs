@@ -167,23 +167,18 @@ fn resolve_component_lora_config(
     comp: &Component,
 ) -> (Option<f64>, bool) {
     let cfg_alpha = comp.config.get("lora_alpha").and_then(Value::as_f64);
-    let cfg_rslora = comp
-        .config
-        .get("use_rslora")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if cfg_alpha.is_some() {
-        return (cfg_alpha, cfg_rslora);
+    let cfg_rslora = comp.config.get("use_rslora").and_then(Value::as_bool);
+    if cfg_alpha.is_some() && cfg_rslora.is_some() {
+        return (cfg_alpha, cfg_rslora.unwrap_or(false));
     }
     if let Some(asset) = read_adapter_config_json(ck, comp) {
-        let asset_alpha = asset.get("lora_alpha").and_then(Value::as_f64);
-        let asset_rslora = asset
-            .get("use_rslora")
-            .and_then(Value::as_bool)
-            .unwrap_or(cfg_rslora);
+        let asset_alpha = cfg_alpha.or_else(|| asset.get("lora_alpha").and_then(Value::as_f64));
+        let asset_rslora = cfg_rslora
+            .or_else(|| asset.get("use_rslora").and_then(Value::as_bool))
+            .unwrap_or(false);
         return (asset_alpha, asset_rslora);
     }
-    (None, cfg_rslora)
+    (cfg_alpha, cfg_rslora.unwrap_or(false))
 }
 
 fn wrap_lora_store_err(
@@ -391,9 +386,9 @@ impl LoraOverlay {
                 let b_rank = usize::try_from(b_shape[1]).map_err(|_| {
                     LoraError::Metadata(format!("LoRA B rank overflow for `{norm_mod}`"))
                 })?;
-                if rank == 0 || rank != b_rank {
+                if rank == 0 || rank != b_rank || in_dim == 0 || out_dim == 0 {
                     return Err(LoraError::Metadata(format!(
-                        "LoRA rank mismatch for `{norm_mod}`: A={a_shape:?}, B={b_shape:?}"
+                        "invalid LoRA factor dimensions for `{norm_mod}`: A={a_shape:?}, B={b_shape:?}"
                     )));
                 }
 
@@ -550,6 +545,28 @@ impl LoraOverlay {
                 .map_err(|e| wrap_lora_store_err(ck, comp_name, &entry.b_key, e))?;
             let a_f32 = decode_f32_bytes(&a_tensor.dtype, &a_raw, &entry.a_key)?;
             let b_f32 = decode_f32_bytes(&b_tensor.dtype, &b_raw, &entry.b_key)?;
+            let expected_a = entry.rank.checked_mul(cols).ok_or_else(|| {
+                LoraError::Metadata(format!("LoRA A element count overflow for `{}`", entry.a_key))
+            })?;
+            let expected_b = rows.checked_mul(entry.rank).ok_or_else(|| {
+                LoraError::Metadata(format!("LoRA B element count overflow for `{}`", entry.b_key))
+            })?;
+            if a_f32.len() != expected_a {
+                return Err(LoraError::Metadata(format!(
+                    "LoRA A `{}` decoded {} elements, expected {expected_a} ([{}, {cols}])",
+                    entry.a_key,
+                    a_f32.len(),
+                    entry.rank
+                )));
+            }
+            if b_f32.len() != expected_b {
+                return Err(LoraError::Metadata(format!(
+                    "LoRA B `{}` decoded {} elements, expected {expected_b} ([{rows}, {}])",
+                    entry.b_key,
+                    b_f32.len(),
+                    entry.rank
+                )));
+            }
 
             add_scaled_low_rank_f32(
                 weights,
@@ -817,5 +834,23 @@ mod tests {
             .apply_delta_f32("model.visual.blocks.0.attn.qkv.weight", &[2, 2], &mut bad_w)
             .unwrap_err();
         assert!(matches!(err, LoraError::ShapeMismatch { .. }));
+
+        // Zero in_dim / out_dim must be rejected at load time.
+        let dir_zero = tempfile::tempdir().unwrap();
+        let ck_zero = make_lora_checkpoint(
+            dir_zero.path(),
+            8.0,
+            false,
+            "model.visual.blocks.0.attn.qkv.lora_A.weight",
+            "model.visual.blocks.0.attn.qkv.lora_B.weight",
+            &[],
+            vec![4, 0],
+            &[0.0; 12],
+            vec![3, 4],
+        );
+        assert!(matches!(
+            LoraOverlay::from_checkpoints(vec![(ck_zero, None)]),
+            Err(LoraError::Metadata(_))
+        ));
     }
 }

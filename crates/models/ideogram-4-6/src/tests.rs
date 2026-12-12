@@ -843,6 +843,17 @@ fn magic_prompt_brief_and_caption_parsers_strip_fences_think_and_preserve_schema
     assert!(!parsed_i2i.contains("target_canvas"));
     assert!(!parsed_i2i.contains("unknown_field"));
     assert!(!parsed_i2i.contains("bbox"));
+
+    // Literal `</think>` inside JSON string values must NOT truncate the JSON object.
+    let json_with_literal_tag =
+        r#"{"high_level_description":"A neon sign reading </think> in Tokyo."}"#;
+    let parsed_tag = parse_magic_prompt_t2i_caption(json_with_literal_tag).unwrap();
+    assert_eq!(parsed_tag, json_with_literal_tag);
+
+    // Caption missing both `high_level_description` and `compositional_deconstruction` must fail
+    // so callers fall back to the raw prompt instead of passing `{}`.
+    assert!(parse_magic_prompt_t2i_caption("{}").is_err());
+    assert!(parse_magic_prompt_t2i_caption(r#"{"aspect_ratio":"1:1"}"#).is_err());
 }
 
 #[test]

@@ -17593,6 +17593,7 @@ mod tests {
             upsampler_binding: None,
             edit_upsampler_binding: None,
             expander_binding: None,
+            magic_prompt_lora_binding: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,

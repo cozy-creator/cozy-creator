@@ -1595,6 +1595,7 @@ impl ExecutorServer {
         if let Some(existing) = self.constructions.get(&load.construction)
             && (incoming_snapshot.is_empty() || existing.snapshot == incoming_snapshot)
             && existing.lora_snapshots == incoming_lora_snapshots
+            && incoming_lora_snapshots.iter().all(|s| !s.is_empty())
         {
             let fp = existing.weights_fingerprint.clone();
             let weight_bytes = existing.weight_bytes;
