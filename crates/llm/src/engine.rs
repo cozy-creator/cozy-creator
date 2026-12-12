@@ -243,8 +243,8 @@ pub fn plan_n_gpu_layers(
     i32::try_from(fit_layers).unwrap_or(i32::MAX)
 }
 
-/// Next conservative `n_gpu_layers` retry step when `llama_model_init_from_user` or
-/// `llama_init_from_model` fails to allocate on a tight GPU.
+/// Next conservative `n_gpu_layers` retry step when `llama_model_init_from_user`,
+/// `llama_model_load_from_file`, or `llama_init_from_model` fails to allocate on a tight GPU.
 pub fn next_fallback_n_gpu_layers(attempted: i32, n_layers: usize) -> Option<i32> {
     if attempted == 0 {
         return None;
@@ -259,6 +259,71 @@ pub fn next_fallback_n_gpu_layers(attempted: i32, n_layers: usize) -> Option<i32
         Some(attempted / 2)
     } else {
         Some(0)
+    }
+}
+
+/// Maximum number of GPU-layer step-down attempts shared by checkpoint and cached-GGUF loaders.
+pub const MAX_GPU_LOAD_ATTEMPTS: usize = 5;
+
+/// Shared VRAM-aware `n_gpu_layers` budget and OOM step-down schedule used identically by
+/// `LlamaEngine::load_from_checkpoint_with_cache` and `LlamaEngine::load_from_gguf_file_with_plan`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuLayerBudget {
+    pub planned_ngl: i32,
+    pub n_layers: usize,
+    pub mmproj_vram_bytes: u64,
+    pub allow_retry: bool,
+}
+
+impl GpuLayerBudget {
+    pub fn from_plan(
+        plan: &crate::loader::GgufMetadataPlan,
+        config: &EngineConfig,
+        initial_avail_vram: Option<u64>,
+    ) -> Self {
+        let mmproj_vram_bytes = estimate_mmproj_vram_bytes(config.mmproj_path.as_deref());
+        let planned_ngl = plan_n_gpu_layers(plan, config, initial_avail_vram, mmproj_vram_bytes);
+        let max_idx_plus_one = plan
+            .tensors
+            .iter()
+            .filter_map(|t| crate::loader::parse_gguf_block_index(&t.llama_name))
+            .max()
+            .map(|m| m.saturating_add(1))
+            .unwrap_or(0);
+        let n_layers = plan.block_count().unwrap_or(0).max(max_idx_plus_one);
+        Self {
+            planned_ngl,
+            n_layers,
+            mmproj_vram_bytes,
+            allow_retry: config.n_gpu_layers < 0,
+        }
+    }
+
+    pub fn resolve_retry_ngl(
+        &self,
+        attempt: usize,
+        attempted_ngl: i32,
+        plan: &crate::loader::GgufMetadataPlan,
+        config: &EngineConfig,
+        current_free_vram: Option<u64>,
+    ) -> Option<i32> {
+        if attempt + 1 >= MAX_GPU_LOAD_ATTEMPTS {
+            return None;
+        }
+        let mut next_ngl = next_fallback_n_gpu_layers(attempted_ngl, self.n_layers)?;
+        if let Some(free_vram) = current_free_vram {
+            let free_fit =
+                plan_n_gpu_layers(plan, config, Some(free_vram), self.mmproj_vram_bytes);
+            if free_fit >= 0 && free_fit < next_ngl {
+                next_ngl = free_fit;
+            }
+        }
+        // Guarantee the final retry always gets a clean CPU fallback (`0`) even on deep
+        // 64+ layer models.
+        if attempt + 2 == MAX_GPU_LOAD_ATTEMPTS && next_ngl > 0 {
+            next_ngl = 0;
+        }
+        Some(next_ngl)
     }
 }
 
@@ -2670,11 +2735,11 @@ pub mod live {
 
     use super::{
         build_sampler_plan, check_final_norm_ith_fallback, compute_grown_n_ctx,
-        estimate_mmproj_vram_bytes, next_fallback_n_gpu_layers, plan_n_gpu_layers,
         plan_text_hidden_state_batch, resolve_effective_drop_idx, validate_ggml_2d_tensor_layout,
-        EngineConfig, EngineError, GenerationOutput, GenerationStats, HiddenStateCaptureState,
-        HiddenStateOutput, HiddenStateSpec, HiddenStateStats, HiddenStateTarget, LoadTimings,
-        SamplerStep, StopStreamBuffer, TextHiddenStateBatchPlan, AUTO_MAX_N_CTX, MAX_EXPLICIT_N_CTX,
+        EngineConfig, EngineError, GenerationOutput, GenerationStats, GpuLayerBudget,
+        HiddenStateCaptureState, HiddenStateOutput, HiddenStateSpec, HiddenStateStats,
+        HiddenStateTarget, LoadTimings, SamplerStep, StopStreamBuffer, TextHiddenStateBatchPlan,
+        AUTO_MAX_N_CTX, MAX_EXPLICIT_N_CTX, MAX_GPU_LOAD_ATTEMPTS,
     };
     use crate::allocator::AllocatorBridge;
     use crate::ffi;
@@ -2970,8 +3035,8 @@ pub mod live {
     }
 
     impl LlamaEngine {
-        /// Load a model directly from a TensorFS `cozytensors` checkpoint in memory (zero `.gguf`
-        /// files written to disk) via `llama_model_init_from_user`.
+        /// Load a model directly from a TensorFS `cozytensors` checkpoint in memory via
+        /// `llama_model_init_from_user`.
         ///
         /// Automatically budgets `n_gpu_layers` against available GPU VRAM when
         /// `config.n_gpu_layers < 0` (keeping `-1` / full offload whenever weights + KV + scratch
@@ -2983,72 +3048,52 @@ pub mod live {
             config: &EngineConfig,
             allocator: Option<Arc<AllocatorBridge>>,
         ) -> Result<Self, EngineError> {
+            Self::load_from_checkpoint_with_cache(checkpoint, plan, config, allocator, None)
+        }
+
+        /// Load a model directly from a TensorFS `cozytensors` checkpoint while optionally
+        /// teeing transcoded tensor bytes into an atomic [`crate::gguf_cache::GgufWriteThroughSession`].
+        pub fn load_from_checkpoint_with_cache(
+            checkpoint: &Checkpoint,
+            plan: &GgufMetadataPlan,
+            config: &EngineConfig,
+            allocator: Option<Arc<AllocatorBridge>>,
+            mut cache_writer: Option<&mut crate::gguf_cache::GgufWriteThroughSession>,
+        ) -> Result<Self, EngineError> {
             init_backend();
 
-            let mmproj_vram_bytes = estimate_mmproj_vram_bytes(config.mmproj_path.as_deref());
             let initial_avail_vram = allocator
                 .as_ref()
                 .and_then(|a| a.device_vram_room(config.main_gpu))
                 .map(|(_, cap)| cap);
-            let planned_ngl =
-                plan_n_gpu_layers(plan, config, initial_avail_vram, mmproj_vram_bytes);
+            let budget = GpuLayerBudget::from_plan(plan, config, initial_avail_vram);
 
-            let max_idx_plus_one = plan
-                .tensors
-                .iter()
-                .filter_map(|t| crate::loader::parse_gguf_block_index(&t.llama_name))
-                .max()
-                .map(|m| m.saturating_add(1))
-                .unwrap_or(0);
-            let n_layers = plan.block_count().unwrap_or(0).max(max_idx_plus_one);
-
-            if config.n_gpu_layers < 0 && planned_ngl >= 0 {
+            if config.n_gpu_layers < 0 && budget.planned_ngl >= 0 {
                 tracing::info!(
                     device = config.main_gpu,
                     total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
                     avail_vram_mib = initial_avail_vram.unwrap_or(0) / (1024 * 1024),
-                    mmproj_mib = mmproj_vram_bytes / (1024 * 1024),
-                    n_layers,
-                    planned_n_gpu_layers = planned_ngl,
+                    mmproj_mib = budget.mmproj_vram_bytes / (1024 * 1024),
+                    n_layers = budget.n_layers,
+                    planned_n_gpu_layers = budget.planned_ngl,
                     "budgeted partial GPU layer offload for model exceeding GPU VRAM"
                 );
             }
 
-            const MAX_LOAD_ATTEMPTS: usize = 5;
-            let allow_retry = config.n_gpu_layers < 0;
-            let mut attempt_ngl = planned_ngl;
+            let mut attempt_ngl = budget.planned_ngl;
             let mut last_err: Option<EngineError> = None;
 
-            let resolve_retry_ngl = |attempt: usize, attempted_ngl: i32| -> Option<i32> {
-                if attempt + 1 >= MAX_LOAD_ATTEMPTS {
-                    return None;
-                }
-                let mut next_ngl = next_fallback_n_gpu_layers(attempted_ngl, n_layers)?;
-                if let Some((free_vram, _)) = allocator
-                    .as_ref()
-                    .and_then(|a| a.device_vram_room(config.main_gpu))
-                {
-                    let free_fit =
-                        plan_n_gpu_layers(plan, config, Some(free_vram), mmproj_vram_bytes);
-                    if free_fit >= 0 && free_fit < next_ngl {
-                        next_ngl = free_fit;
-                    }
-                }
-                // Guarantee the final retry always gets a clean CPU fallback (`0`) even on deep
-                // 64+ layer models.
-                if attempt + 2 == MAX_LOAD_ATTEMPTS && next_ngl > 0 {
-                    next_ngl = 0;
-                }
-                Some(next_ngl)
-            };
-
-            for attempt in 0..MAX_LOAD_ATTEMPTS {
+            for attempt in 0..MAX_GPU_LOAD_ATTEMPTS {
                 let mut attempt_cfg = config.clone();
                 attempt_cfg.n_gpu_layers = attempt_ngl;
 
                 let t_model = Instant::now();
                 let gguf = loader::live::build_gguf_context(plan)?;
-                let mut fill_ctx = loader::live::FillContext::new(checkpoint, plan);
+                let mut fill_ctx = loader::live::FillContext::new_with_cache(
+                    checkpoint,
+                    plan,
+                    cache_writer.as_deref_mut(),
+                );
                 let mparams = build_model_params(&attempt_cfg);
 
                 // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`, `fill_tensor_data` is an
@@ -3082,13 +3127,19 @@ pub mod live {
                     let err = EngineError::ModelLoad(
                         "llama_model_init_from_user returned null".into(),
                     );
-                    if !allow_retry {
+                    if !budget.allow_retry {
                         return Err(err);
                     }
                     if let Some(ref alloc) = allocator {
                         let _ = alloc.reclaim_idle(config.main_gpu);
                     }
-                    let Some(next_ngl) = resolve_retry_ngl(attempt, attempt_ngl) else {
+                    let free_vram = allocator
+                        .as_ref()
+                        .and_then(|a| a.device_vram_room(config.main_gpu))
+                        .map(|(free, _)| free);
+                    let Some(next_ngl) =
+                        budget.resolve_retry_ngl(attempt, attempt_ngl, plan, config, free_vram)
+                    else {
                         return Err(err);
                     };
                     tracing::warn!(
@@ -3126,11 +3177,21 @@ pub mod live {
                     allocator.clone(),
                 ) {
                     Ok(engine) => return Ok(engine),
-                    Err(err @ EngineError::ContextInit(_)) if allow_retry => {
+                    Err(err @ EngineError::ContextInit(_)) if budget.allow_retry => {
                         if let Some(ref alloc) = allocator {
                             let _ = alloc.reclaim_idle(config.main_gpu);
                         }
-                        let Some(next_ngl) = resolve_retry_ngl(attempt, attempt_ngl) else {
+                        let free_vram = allocator
+                            .as_ref()
+                            .and_then(|a| a.device_vram_room(config.main_gpu))
+                            .map(|(free, _)| free);
+                        let Some(next_ngl) = budget.resolve_retry_ngl(
+                            attempt,
+                            attempt_ngl,
+                            plan,
+                            config,
+                            free_vram,
+                        ) else {
                             return Err(err);
                         };
                         tracing::warn!(
@@ -3152,6 +3213,156 @@ pub mod live {
             }))
         }
 
+        /// Load a cached `.gguf` file on disk via `llama_model_load_from_file` with
+        /// `LlamaLoadMode::Mmap` and the exact same VRAM-aware [`plan_n_gpu_layers`] + OOM
+        /// step-down retry loop and `mmproj` attachment as [`Self::load_from_checkpoint`].
+        pub fn load_from_gguf_file_with_plan(
+            path: &Path,
+            plan: &GgufMetadataPlan,
+            config: &EngineConfig,
+            allocator: Option<Arc<AllocatorBridge>>,
+        ) -> Result<Self, EngineError> {
+            init_backend();
+
+            let path_str = path.to_str().ok_or_else(|| {
+                EngineError::ModelLoad(format!("non-UTF-8 GGUF path: {}", path.display()))
+            })?;
+            let cpath = CString::new(path_str).map_err(|_| {
+                EngineError::ModelLoad(format!("GGUF path contains NUL: {path_str}"))
+            })?;
+
+            let initial_avail_vram = allocator
+                .as_ref()
+                .and_then(|a| a.device_vram_room(config.main_gpu))
+                .map(|(_, cap)| cap);
+            let budget = GpuLayerBudget::from_plan(plan, config, initial_avail_vram);
+
+            if config.n_gpu_layers < 0 && budget.planned_ngl >= 0 {
+                tracing::info!(
+                    device = config.main_gpu,
+                    path = %path.display(),
+                    total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
+                    avail_vram_mib = initial_avail_vram.unwrap_or(0) / (1024 * 1024),
+                    mmproj_mib = budget.mmproj_vram_bytes / (1024 * 1024),
+                    n_layers = budget.n_layers,
+                    planned_n_gpu_layers = budget.planned_ngl,
+                    "budgeted partial GPU layer offload for cached GGUF model exceeding GPU VRAM"
+                );
+            }
+
+            let mut attempt_ngl = budget.planned_ngl;
+            let mut last_err: Option<EngineError> = None;
+
+            for attempt in 0..MAX_GPU_LOAD_ATTEMPTS {
+                let mut attempt_cfg = config.clone();
+                attempt_cfg.n_gpu_layers = attempt_ngl;
+
+                let mut mparams = build_model_params(&attempt_cfg);
+                mparams.load_mode = ffi::LlamaLoadMode::Mmap.to_raw();
+                let t_model = Instant::now();
+
+                // SAFETY: `cpath` is a valid NUL-terminated string and `mparams` came from
+                // `llama_model_default_params()`.
+                let model = unsafe { ffi::llama_model_load_from_file(cpath.as_ptr(), mparams) };
+                let model_load_ms = t_model.elapsed().as_secs_f64() * 1000.0;
+
+                if model.is_null() {
+                    let err = EngineError::ModelLoad(format!(
+                        "llama_model_load_from_file returned null for {}",
+                        path.display()
+                    ));
+                    if !budget.allow_retry {
+                        return Err(err);
+                    }
+                    if let Some(ref alloc) = allocator {
+                        let _ = alloc.reclaim_idle(config.main_gpu);
+                    }
+                    let free_vram = allocator
+                        .as_ref()
+                        .and_then(|a| a.device_vram_room(config.main_gpu))
+                        .map(|(free, _)| free);
+                    let Some(next_ngl) =
+                        budget.resolve_retry_ngl(attempt, attempt_ngl, plan, config, free_vram)
+                    else {
+                        return Err(err);
+                    };
+                    tracing::warn!(
+                        attempt,
+                        path = %path.display(),
+                        attempted_n_gpu_layers = attempt_ngl,
+                        retry_n_gpu_layers = next_ngl,
+                        total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
+                        "llama_model_load_from_file returned null; retrying with lower n_gpu_layers"
+                    );
+                    attempt_ngl = next_ngl;
+                    last_err = Some(err);
+                    continue;
+                }
+
+                // SAFETY: `model` is non-null and valid.
+                let model_size = unsafe { ffi::llama_model_size(model) };
+                let load_gbps = if model_load_ms > 0.0 {
+                    (model_size as f64) / (model_load_ms / 1000.0) / 1e9
+                } else {
+                    0.0
+                };
+                let timings = LoadTimings {
+                    metadata_plan_ms: 0.0,
+                    disk_to_host_ms: None,
+                    host_to_device_ms: None,
+                    model_load_ms,
+                    context_init_ms: 0.0,
+                    weight_bytes_loaded: model_size,
+                    load_gbps,
+                };
+                match Self::finish_init(
+                    model,
+                    model_size,
+                    timings,
+                    &attempt_cfg,
+                    allocator.clone(),
+                ) {
+                    Ok(engine) => return Ok(engine),
+                    Err(err @ EngineError::ContextInit(_)) if budget.allow_retry => {
+                        if let Some(ref alloc) = allocator {
+                            let _ = alloc.reclaim_idle(config.main_gpu);
+                        }
+                        let free_vram = allocator
+                            .as_ref()
+                            .and_then(|a| a.device_vram_room(config.main_gpu))
+                            .map(|(free, _)| free);
+                        let Some(next_ngl) = budget.resolve_retry_ngl(
+                            attempt,
+                            attempt_ngl,
+                            plan,
+                            config,
+                            free_vram,
+                        ) else {
+                            return Err(err);
+                        };
+                        tracing::warn!(
+                            attempt,
+                            path = %path.display(),
+                            attempted_n_gpu_layers = attempt_ngl,
+                            retry_n_gpu_layers = next_ngl,
+                            error = %err,
+                            "llama_init_from_model failed on tight GPU for cached GGUF; retrying with lower n_gpu_layers"
+                        );
+                        attempt_ngl = next_ngl;
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            Err(last_err.unwrap_or_else(|| {
+                EngineError::ModelLoad(format!(
+                    "llama_model_load_from_file returned null for {}",
+                    path.display()
+                ))
+            }))
+        }
+
         /// Load a model from a raw `.gguf` file on disk via `llama_model_load_from_file`
         /// (for A/B parity testing against stock `llama-cli` / `llama-server`).
         pub fn load_from_gguf_file(
@@ -3167,7 +3378,8 @@ pub mod live {
             let cpath = CString::new(path_str).map_err(|_| {
                 EngineError::ModelLoad(format!("GGUF path contains NUL: {path_str}"))
             })?;
-            let mparams = build_model_params(config);
+            let mut mparams = build_model_params(config);
+            mparams.load_mode = ffi::LlamaLoadMode::Mmap.to_raw();
             let t_model = Instant::now();
 
             // SAFETY: `cpath` is a valid NUL-terminated string and `mparams` came from
@@ -6005,5 +6217,57 @@ mod tests {
             Some(8192)
         );
         assert_eq!(compute_grown_n_ctx(16384, 20000, Some(262144), AUTO_MAX_N_CTX), None);
+    }
+
+    #[test]
+    fn gpu_layer_budget_accounts_for_mmproj_and_steps_down_to_cpu_on_tight_vram() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let plan_32b = synthetic_layer_plan("qwen3vl", 64, 400 * mib, 1536 * mib, 8, 128);
+
+        // Create a real dummy mmproj file so `estimate_mmproj_vram_bytes` reads its on-disk size.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mmproj_path = dir.path().join("qwen3vl_mmproj.gguf");
+        let mmproj_file = fs::File::create(&mmproj_path).expect("create mmproj");
+        mmproj_file.set_len(1200 * mib).expect("set len");
+
+        let cfg_no_mmproj = EngineConfig {
+            n_gpu_layers: -1,
+            n_ctx: 4096,
+            ..Default::default()
+        };
+
+        let mut cfg_with_mmproj = cfg_no_mmproj.clone();
+        cfg_with_mmproj.mmproj_path = Some(mmproj_path);
+
+        let b_no = GpuLayerBudget::from_plan(&plan_32b, &cfg_no_mmproj, Some(23 * gib));
+        let b_mm = GpuLayerBudget::from_plan(&plan_32b, &cfg_with_mmproj, Some(23 * gib));
+        assert_eq!(b_no.mmproj_vram_bytes, 0);
+        assert!(b_mm.mmproj_vram_bytes > 1200 * mib);
+        assert!(
+            b_mm.planned_ngl < b_no.planned_ngl,
+            "mmproj reservation must reduce offloaded GPU layers on tight 24 GB VRAM ({} vs {})",
+            b_mm.planned_ngl,
+            b_no.planned_ngl
+        );
+        assert!(b_mm.allow_retry);
+
+        // Walk the full retry loop: guaranteed to reach CPU fallback (`0`) by the final attempt!
+        let mut ngl = b_mm.planned_ngl;
+        let mut saw_zero = false;
+        for attempt in 0..MAX_GPU_LOAD_ATTEMPTS {
+            match b_mm.resolve_retry_ngl(attempt, ngl, &plan_32b, &cfg_with_mmproj, Some(23 * gib))
+            {
+                Some(next) => {
+                    assert!(next < ngl, "retry must strictly decrease n_gpu_layers");
+                    ngl = next;
+                    if ngl == 0 {
+                        saw_zero = true;
+                    }
+                }
+                None => break,
+            }
+        }
+        assert!(saw_zero, "retry schedule must reach CPU fallback (0) before exhausting attempts");
     }
 }
