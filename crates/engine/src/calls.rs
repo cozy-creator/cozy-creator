@@ -508,7 +508,7 @@ impl Calls {
                 ("model_prefetch_unsupported", why)
             }),
             // A model the call reads now: what of it isn't here comes before everything else (cl-966), answered once it has.
-            Some(Request::ModelNeed(need)) => self.model_need(parent, frame.seq, need),
+            Some(Request::ModelNeed(need)) => self.model_need_inner(&parent.id, frame.seq, need),
             Some(Request::GpuRelease(_)) => {
                 let service = self.service.upgrade()
                     .ok_or_else(|| io::Error::other("the machine is stopping"))?;
@@ -528,11 +528,22 @@ impl Calls {
         ))
     }
 
-    fn model_need(&self, parent: &Parent, seq: u64, need: &ModelNeed) -> Result<Answer, (&'static str, String)> {
+    /// Handle an executor's `Request::ModelNeed` for run `id` (during `Load`, `PrepareRequest`,
+    /// or `Invoke`): downloads the requested component(s) or explicit object at
+    /// `priority::EMERGENCY`, pins the checkpoint under the run's live fetch hold, and returns the
+    /// wire `Answer`.
+    pub(crate) fn model_need_for(&self, id: &str, seq: u64, need: &ModelNeed) -> Answer {
+        self.model_need_inner(id, seq, need)
+            .unwrap_or_else(|(code, detail)| crate::device_executor::refused(seq, code, detail))
+    }
+
+    fn model_need_inner(&self, id: &str, seq: u64, need: &ModelNeed) -> Result<Answer, (&'static str, String)> {
         let runs = self.runs.upgrade().ok_or(("model_need_unsupported", "the machine is stopping".into()))?;
-        let held = runs.need(&parent.id, &need.manifest, &need.components).map_err(|error| (error.code, error.message))?;
+        let held = runs
+            .need(id, &need.manifest, &need.components, &need.object)
+            .map_err(|error| (error.code, error.message))?;
         // Held by its call until it ends, so the executor that asked opens it here (tfs-302).
-        let live = self.fetches.lock().unwrap().get(&parent.id).and_then(|live| live.iter().rev().find_map(Weak::upgrade));
+        let live = self.fetches.lock().unwrap().get(id).and_then(|live| live.iter().rev().find_map(Weak::upgrade));
         if let Some(fetch) = live {
             fetch.hold(vec![held]);
         }

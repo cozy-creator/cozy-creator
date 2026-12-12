@@ -34,5 +34,6 @@ mod ffi_gen;
 pub mod hf_gguf;
 pub mod loader;
 pub mod mmproj;
+mod model_need;
 pub mod server;
 pub mod vision;
