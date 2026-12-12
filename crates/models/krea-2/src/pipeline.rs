@@ -20,7 +20,8 @@ use crate::config::{
     KREA2_TURBO_DEFAULT_GUIDANCE, KREA2_TURBO_DEFAULT_STEPS,
 };
 use crate::model::{
-    Krea2ControlMode, Krea2ForwardConditioning, Krea2Transformer2DModel, build_krea2_rope,
+    Krea2ControlMode, Krea2ForwardConditioning, Krea2Transformer2DModel,
+    build_krea2_rope_with_specs,
 };
 
 /// Shared 194-tensor RGB 8× `AutoencoderKLQwenImage` VAE type reused from `qwen-image-2`.
@@ -310,6 +311,9 @@ struct Krea2CachedGeometry {
     dtype: DType,
     mode: Krea2ControlMode,
     ref_grid_shapes: Vec<(usize, usize)>,
+    ref_specs_key: Vec<(usize, usize, u32, u32, u32, bool, u32)>,
+    isolate_after_refs: bool,
+    after_refs_zero_timestep: bool,
     channel_control_shape: Option<Vec<usize>>,
     row_bias_shape: Option<Vec<usize>>,
     neg_row_bias_shape: Option<Vec<usize>>,
@@ -577,6 +581,7 @@ impl Krea2Pipeline {
             effective_neg_row_bias,
         );
 
+        let resolved_specs = cond.resolved_ref_specs();
         let target_geom = Krea2CachedGeometry {
             arena_id: ctx.scratch().arena_id(),
             batch,
@@ -587,6 +592,9 @@ impl Krea2Pipeline {
             dtype,
             mode: cond.mode,
             ref_grid_shapes: cond.ref_grid_shapes.clone(),
+            ref_specs_key: resolved_specs.iter().map(|s| s.cache_key()).collect(),
+            isolate_after_refs: cond.isolate_after_refs,
+            after_refs_zero_timestep: cond.after_refs_zero_timestep,
             channel_control_shape: cond.channel_control.map(|t| t.shape().to_vec()),
             row_bias_shape: cond.row_bias.map(|t| t.shape().to_vec()),
             neg_row_bias_shape: cond.neg_row_bias.map(|t| t.shape().to_vec()),
@@ -682,25 +690,25 @@ impl Krea2Pipeline {
                 };
                 let fused_pos = persist_tensor(ctx, &fused_pos_tmp)?;
                 let rope_pos = {
-                    let r_tmp = build_krea2_rope(
+                    let r_tmp = build_krea2_rope_with_specs(
                         ctx,
                         &self.transformer.config,
                         pos_text_len,
                         grid_h,
                         grid_w,
-                        &cond.ref_grid_shapes,
+                        &resolved_specs,
                     )?;
                     persist_rope(ctx, &r_tmp)?
                 };
                 let (fused_neg, rope_neg) = if let Some(ref f_neg_tmp) = fused_neg_tmp {
                     let f_neg = persist_tensor(ctx, f_neg_tmp)?;
-                    let r_neg_tmp = build_krea2_rope(
+                    let r_neg_tmp = build_krea2_rope_with_specs(
                         ctx,
                         &self.transformer.config,
                         neg_text_len,
                         grid_h,
                         grid_w,
-                        &cond.ref_grid_shapes,
+                        &resolved_specs,
                     )?;
                     let r_neg = persist_rope(ctx, &r_neg_tmp)?;
                     (Some(f_neg), Some(r_neg))
@@ -742,6 +750,9 @@ impl Krea2Pipeline {
                 channel_control: cache.channel_control.as_ref(),
                 ref_latents: cache.ref_latents.as_ref(),
                 ref_grid_shapes: cond.ref_grid_shapes.clone(),
+                ref_specs: resolved_specs.clone(),
+                isolate_after_refs: cond.isolate_after_refs,
+                after_refs_zero_timestep: cond.after_refs_zero_timestep,
                 row_bias: cache.row_bias.as_ref(),
                 neg_row_bias: cache.neg_row_bias.as_ref(),
                 text_row_bias: None,

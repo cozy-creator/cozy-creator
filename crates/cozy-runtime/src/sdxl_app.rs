@@ -36,11 +36,12 @@ use sdxl::inpaint::{
     inpaint_blend_euler_step_f32, prepare_inpaint_masks,
 };
 use sdxl::ip_adapter::{looks_like_clip_vision_vit_h, reject_unsupported_ip_adapter_component};
+#[cfg(any(feature = "cuda", feature = "metal", test))]
+use sdxl::ip_adapter::{IpAdapterPlusEncoder, preprocess_clip_images_rgb_u8};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::ip_adapter::{
-    ClipVisionConfig, ClipVisionEncoder, IpAdapterAttnWeights, IpAdapterPlusEncoder,
-    IpAdapterScale, IpAdapterSteering, PerceiverResampler, PerceiverResamplerConfig,
-    preprocess_clip_images_rgb_u8,
+    ClipVisionConfig, ClipVisionEncoder, IpAdapterAttnWeights, IpAdapterScale, IpAdapterSteering,
+    PerceiverResampler, PerceiverResamplerConfig,
 };
 use sdxl::png::{encode_png_rgb, f32_chw_to_rgb_u8};
 use sdxl::scheduler::{
@@ -60,7 +61,7 @@ use sdxl::SDXL_LATENT_SCALE;
 use serde_json::Value;
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", test))]
 use strassen::engine::Engine;
 use strassen::models::ModelFamily;
 use strassen::tokenizer::Tokenizer;
@@ -1093,7 +1094,7 @@ struct SdxlDenoiseBatch {
     global_step: u64,
 }
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", test))]
 struct PreparedSdxlIpTokens {
     tokens_f32: Vec<f32>,
     batch: usize,
@@ -1179,7 +1180,7 @@ fn load_sdxl_ip_adapter_attn(
     IpAdapterAttnWeights::load(model_cfg.clone(), &attn_loader)
 }
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", test))]
 fn encode_sdxl_ip_adapter_tokens(
     engine: &Arc<Engine>,
     ip_encoder: &mut IpAdapterPlusEncoder,
@@ -1201,7 +1202,11 @@ fn encode_sdxl_ip_adapter_tokens(
     let px = ip_ctx
         .from_host_f32_as_bf16(&batch_chw, [decoded.len(), 3, img_size, img_size])?
         .with_layout(Layout::Nchw);
-    let cond = ip_encoder.encode_pixels(&mut ip_ctx, &px, classifier_free, true)?;
+    // Match Diffusers `StableDiffusionXLPipeline.encode_image` & `packages/sdxl/sdxl/adapters.py:169,282`:
+    // encode `zeros_like(pixels)` through CLIP Vision + PerceiverResampler for the CFG unconditional
+    // branch (`zero_uncond_embeds = false`) rather than literal all-zero tokens, so CFG cancels
+    // PerceiverResampler's black-image baseline instead of amplifying constant bias by `guidance_scale`.
+    let cond = ip_encoder.encode_pixels(&mut ip_ctx, &px, classifier_free, false)?;
     let batch = cond.image_tokens.dim(0)?;
     let tokens_per_batch = cond.tokens_per_batch;
     let cross_dim = cond.image_tokens.dim(2)?;
@@ -2935,6 +2940,83 @@ mod tests {
         assert!(
             err.to_string().contains("2026-12-07") || err.to_string().contains("FaceID"),
             "expected explicit FaceID refusal citing Owner decision, got: {err}"
+        );
+    }
+
+    #[test]
+    fn encode_sdxl_ip_adapter_tokens_uses_zero_pixel_vision_uncond_not_literal_zeros() {
+        use sdxl::clip::{CLIP_LAYER_NORM_EPS, ClipActivation};
+        use sdxl::ip_adapter::{
+            ClipVisionConfig, ClipVisionEncoder, IpAdapterLayout, PerceiverResampler,
+            PerceiverResamplerConfig,
+        };
+        use strassen::kernels::{QuantLane, SmArch};
+        use strassen::v1::weights::WeightLoader;
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let vis_cfg = ClipVisionConfig {
+            image_size: 8,
+            patch_size: 4,
+            num_channels: 3,
+            hidden_size: 8,
+            intermediate_size: 16,
+            num_hidden_layers: 3,
+            num_attention_heads: 2,
+            layer_norm_eps: CLIP_LAYER_NORM_EPS,
+            activation: ClipActivation::GeluErf,
+            with_projection: true,
+            projection_dim: 6,
+        };
+        let res_cfg = PerceiverResamplerConfig {
+            embed_dims: 8,
+            hidden_dims: 8,
+            output_dims: 8,
+            depth: 1,
+            dim_head: 4,
+            heads: 2,
+            num_queries: 3,
+            ffn_ratio: 2,
+            layer_norm_eps: 1e-5,
+            layout: IpAdapterLayout::H94Raw,
+        };
+
+        let vis_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 101);
+        let res_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 202);
+        let vision = ClipVisionEncoder::load(vis_cfg, &vis_loader).unwrap();
+        let resampler = PerceiverResampler::load(res_cfg, &res_loader).unwrap();
+        let mut ip_encoder = IpAdapterPlusEncoder::new(vision, resampler).unwrap();
+
+        // Build a valid tiny 8x8 PNG reference image on disk.
+        let tmp = tempfile::tempdir().unwrap();
+        let png_path = tmp.path().join("ref.png");
+        let rgb = vec![180u8; 8 * 8 * 3];
+        let png = encode_png_rgb(&rgb, 8, 8).unwrap();
+        std::fs::write(&png_path, &png).unwrap();
+        let src = ImageInputSource::Path(png_path);
+
+        let prepared = encode_sdxl_ip_adapter_tokens(&engine, &mut ip_encoder, &[src], true).unwrap();
+        assert_eq!(prepared.batch, 2);
+        assert_eq!(prepared.tokens_per_batch, 3);
+        assert_eq!(prepared.cross_dim, 8);
+        let half = prepared.tokens_per_batch * prepared.cross_dim;
+        let uncond = &prepared.tokens_f32[..half];
+        let cond = &prepared.tokens_f32[half..];
+
+        // Uncond branch MUST be zero-pixel CLIP-Vision+Perceiver baseline (non-zero!), NOT literal zeros!
+        let uncond_max_abs = uncond.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(
+            uncond_max_abs > 1e-3,
+            "SDXL CFG IP-Adapter uncond branch must come from zero-pixel CLIP Vision + PerceiverResampler, not all zeros (max_abs={uncond_max_abs})"
+        );
+        // Cond branch must differ from uncond baseline on a non-black image.
+        let diff = uncond
+            .iter()
+            .zip(cond.iter())
+            .map(|(u, c)| (u - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff > 1e-3,
+            "SDXL CFG IP-Adapter cond tokens must differ from zero-pixel uncond baseline (diff={diff})"
         );
     }
 }

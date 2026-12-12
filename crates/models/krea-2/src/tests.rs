@@ -1773,3 +1773,315 @@ fn krea2_swiglu_split_prologue_matches_unfused_exact() {
 
     assert_eq!(fused, unfused);
 }
+
+#[test]
+fn krea2_identity_edit_before_refs_rope_origins_and_boost_matches_dense_row_bias() {
+    use crate::{
+        Krea2RefSpec, Krea2RowBias, RowBiasRange, build_krea2_rope_with_specs,
+        krea2_position_ids_with_specs,
+    };
+
+    let engine = tiny_cpu_engine();
+    let mut tf = build_tiny_model(&engine, 910);
+    let cfg = tf.config.clone();
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+
+    let text_len = 3usize;
+    let (grid_h, grid_w) = (2usize, 2usize);
+    let img_tokens = grid_h * grid_w;
+    let ref0 = Krea2RefSpec::before(1, 2, 1.0, 0.5, 0.0, 1.0); // 2 tokens (scene, aligned)
+    let ref1 = Krea2RefSpec::before(2, 1, 2.0, 0.0, grid_w as f32, 2.0); // 2 tokens (person, beside, boost=2)
+    let specs = vec![ref0, ref1];
+
+    // 1. Verify exact RoPE position ID order `[text | before0 | before1 | target]` with fractional/beside origins.
+    let pos_ids = krea2_position_ids_with_specs(text_len, grid_h, grid_w, &specs).unwrap();
+    let expected_total = text_len + 2 + 2 + img_tokens;
+    assert_eq!(pos_ids.len(), expected_total);
+    // ref0 starts at `text_len`: (frame=1.0, row=0.5, col=0.0), (1.0, 0.5, 1.0)
+    assert_eq!(pos_ids[text_len], vec![1.0, 0.5, 0.0]);
+    assert_eq!(pos_ids[text_len + 1], vec![1.0, 0.5, 1.0]);
+    // ref1 starts at `text_len + 2`: (frame=2.0, row=0.0, col=2.0), (2.0, 1.0, 2.0) (beside!)
+    assert_eq!(pos_ids[text_len + 2], vec![2.0, 0.0, 2.0]);
+    assert_eq!(pos_ids[text_len + 3], vec![2.0, 1.0, 2.0]);
+    // target starts at `text_len + 4`: (frame=0.0, row=0.0, col=0.0)
+    assert_eq!(pos_ids[text_len + 4], vec![0.0, 0.0, 0.0]);
+
+    let (lat, txt) = make_tiny_inputs(&ctx, &cfg, 1, text_len, grid_h, grid_w, 0.35);
+    let ref_vals: Vec<f32> = (0..4 * cfg.in_channels)
+        .map(|i| ((i as f32) * 0.13 + 0.4).sin() * 0.5)
+        .collect();
+    let ref_lat = ctx
+        .from_host_f32_as_bf16(&ref_vals, [1, 4, cfg.in_channels])
+        .unwrap();
+
+    let fused = tf.fuse_text(&ctx, &txt, None).unwrap();
+    let rope = build_krea2_rope_with_specs(&ctx, &cfg, text_len, grid_h, grid_w, &specs).unwrap();
+
+    // 2. Forward with segmented 1D `boost = 2.0` on ref1.
+    let cond_boost = Krea2ForwardConditioning::base()
+        .with_builtin(Krea2BuiltinAdapter::Edit)
+        .with_ref_latents(&ref_lat, vec![])
+        .with_ref_specs(specs.clone());
+    let out_segmented = tf
+        .forward_with_fused_text(&mut ctx, &lat, &fused, &[0.6], &rope, &cond_boost, None)
+        .unwrap()
+        .to_host_f32(&ctx)
+        .unwrap();
+
+    // 3. Equivalent explicit dense `[S, S]` RowBias with `boost = 1.0` in specs must match segmented 1D bias!
+    let total_seq = text_len + 4 + img_tokens;
+    let target_start = text_len + 4;
+    let dense_bias = Krea2RowBias::from_ranges(
+        &ctx,
+        total_seq,
+        total_seq,
+        &[RowBiasRange {
+            q_start: target_start,
+            q_end: target_start + img_tokens,
+            k_start: text_len + 2,
+            k_end: text_len + 4,
+            bias: 2.0f32.ln(),
+        }],
+    )
+    .unwrap();
+    let specs_unboosted = vec![ref0, Krea2RefSpec::before(2, 1, 2.0, 0.0, grid_w as f32, 1.0)];
+    let cond_dense = Krea2ForwardConditioning::base()
+        .with_builtin(Krea2BuiltinAdapter::Edit)
+        .with_ref_latents(&ref_lat, vec![])
+        .with_ref_specs(specs_unboosted.clone())
+        .with_row_bias(&dense_bias);
+    let out_dense = tf
+        .forward_with_fused_text(&mut ctx, &lat, &fused, &[0.6], &rope, &cond_dense, None)
+        .unwrap()
+        .to_host_f32(&ctx)
+        .unwrap();
+
+    let max_err = out_segmented
+        .iter()
+        .zip(out_dense.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err < 1e-4,
+        "segmented 1D ref_boost=2.0 must match dense [S, S] RowBias (max_err={max_err})"
+    );
+
+    // 4. Unboosted (`boost = 1.0`, no row_bias) must differ from boosted (`boost = 2.0`).
+    let cond_plain = Krea2ForwardConditioning::base()
+        .with_builtin(Krea2BuiltinAdapter::Edit)
+        .with_ref_latents(&ref_lat, vec![])
+        .with_ref_specs(specs_unboosted);
+    let out_plain = tf
+        .forward_with_fused_text(&mut ctx, &lat, &fused, &[0.6], &rope, &cond_plain, None)
+        .unwrap()
+        .to_host_f32(&ctx)
+        .unwrap();
+    let diff_boost = out_segmented
+        .iter()
+        .zip(out_plain.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        diff_boost > 1e-5,
+        "ref_boost=2.0 must change attention output vs boost=1.0 (diff={diff_boost})"
+    );
+}
+
+#[test]
+fn krea2_after_refs_zero_timestep_and_isolation_matches_dense_mask() {
+    use crate::{Krea2RefSpec, Krea2RowBias, RowBiasRange, build_krea2_rope_with_specs};
+
+    let engine = tiny_cpu_engine();
+    let mut tf = build_tiny_model(&engine, 911);
+    let cfg = tf.config.clone();
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+
+    let text_len = 3usize;
+    let (grid_h, grid_w) = (2usize, 2usize);
+    let img_tokens = grid_h * grid_w;
+    let after_spec = Krea2RefSpec::after(2, 2, 1.0);
+    let specs = vec![after_spec];
+
+    let (lat, txt) = make_tiny_inputs(&ctx, &cfg, 1, text_len, grid_h, grid_w, 0.25);
+    let ref_vals: Vec<f32> = (0..img_tokens * cfg.in_channels)
+        .map(|i| ((i as f32) * 0.21 - 0.3).cos() * 0.5)
+        .collect();
+    let ref_lat = ctx
+        .from_host_f32_as_bf16(&ref_vals, [1, img_tokens, cfg.in_channels])
+        .unwrap();
+    let fused = tf.fuse_text(&ctx, &txt, None).unwrap();
+    let rope = build_krea2_rope_with_specs(&ctx, &cfg, text_len, grid_h, grid_w, &specs).unwrap();
+
+    // 1. Segmented `-inf` isolation with `t = 0.0` split modulation.
+    let cond_iso = Krea2ForwardConditioning::base()
+        .with_builtin(Krea2BuiltinAdapter::Pose)
+        .with_ref_latents(&ref_lat, vec![])
+        .with_ref_specs(specs.clone())
+        .with_isolated_after_refs(true, true);
+    let out_iso = tf
+        .forward_with_fused_text(&mut ctx, &lat, &fused, &[0.7], &rope, &cond_iso, None)
+        .unwrap()
+        .to_host_f32(&ctx)
+        .unwrap();
+
+    // 2. Equivalent explicit dense `-inf` mask (with same `t = 0.0` split modulation) must match!
+    let total_seq = text_len + img_tokens + img_tokens;
+    let target_end = text_len + img_tokens;
+    let dense_iso = Krea2RowBias::from_ranges(
+        &ctx,
+        total_seq,
+        total_seq,
+        &[RowBiasRange {
+            q_start: target_end,
+            q_end: total_seq,
+            k_start: 0,
+            k_end: target_end,
+            bias: f32::NEG_INFINITY,
+        }],
+    )
+    .unwrap();
+    let cond_dense = Krea2ForwardConditioning::base()
+        .with_builtin(Krea2BuiltinAdapter::Pose)
+        .with_ref_latents(&ref_lat, vec![])
+        .with_ref_specs(specs.clone())
+        .with_isolated_after_refs(false, true)
+        .with_row_bias(&dense_iso);
+    let out_dense = tf
+        .forward_with_fused_text(&mut ctx, &lat, &fused, &[0.7], &rope, &cond_dense, None)
+        .unwrap()
+        .to_host_f32(&ctx)
+        .unwrap();
+
+    let max_err = out_iso
+        .iter()
+        .zip(out_dense.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err < 1e-4,
+        "segmented after-ref isolation must match dense -inf mask (max_err={max_err})"
+    );
+
+    // 3. Disabling `after_refs_zero_timestep` must produce a distinct output at t=0.7.
+    let cond_noisy_after = Krea2ForwardConditioning::base()
+        .with_builtin(Krea2BuiltinAdapter::Pose)
+        .with_ref_latents(&ref_lat, vec![])
+        .with_ref_specs(specs)
+        .with_isolated_after_refs(true, false);
+    let out_noisy_after = tf
+        .forward_with_fused_text(&mut ctx, &lat, &fused, &[0.7], &rope, &cond_noisy_after, None)
+        .unwrap()
+        .to_host_f32(&ctx)
+        .unwrap();
+    let diff_t0 = out_iso
+        .iter()
+        .zip(out_noisy_after.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        diff_t0 > 1e-5,
+        "after_refs_zero_timestep=true must differ from false at t=0.7 (diff={diff_t0})"
+    );
+}
+
+#[test]
+fn krea2_pipeline_warm_cache_invalidates_on_ref_spec_change() {
+    use crate::Krea2RefSpec;
+
+    let engine = tiny_cpu_engine();
+    let tf = build_tiny_model(&engine, 912);
+    let cfg = tf.config.clone();
+    let mut pipe = Krea2Pipeline::new(tf, None);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+
+    let stride = pipe.pixel_stride();
+    let params = Krea2GenerateParams::turbo(stride * 2, stride * 2).with_steps(2);
+    let (lat, txt) = make_tiny_inputs(&ctx, &cfg, 1, 3, 2, 2, 0.2);
+    let lat_p = strassen_components::rope::persist_tensor(&ctx, &lat).unwrap();
+    let txt_p = strassen_components::rope::persist_tensor(&ctx, &txt).unwrap();
+    let ref_vals: Vec<f32> = (0..4 * cfg.in_channels)
+        .map(|i| ((i as f32) * 0.17).sin() * 0.4)
+        .collect();
+    let ref_lat = strassen_components::rope::persist_tensor(
+        &ctx,
+        &ctx.from_host_f32_as_bf16(&ref_vals, [1, 4, cfg.in_channels])
+            .unwrap(),
+    )
+    .unwrap();
+
+    let cond1 = Krea2ForwardConditioning::base()
+        .with_ref_latents(&ref_lat, vec![])
+        .with_ref_specs(vec![Krea2RefSpec::before(2, 2, 1.0, 0.0, 0.0, 1.0)]);
+    let _ = pipe
+        .denoise(&mut ctx, &lat_p, &txt_p, None, &params, &cond1, |_, _, _| {})
+        .unwrap();
+    assert_eq!(pipe.graph_cache_misses(), 1);
+    assert_eq!(pipe.graph_cache_hits(), 0);
+
+    // Repeat identical spec -> warm hit.
+    let _ = pipe
+        .denoise(&mut ctx, &lat_p, &txt_p, None, &params, &cond1, |_, _, _| {})
+        .unwrap();
+    assert_eq!(pipe.graph_cache_hits(), 1);
+
+    // Change boost (1.0 -> 2.0) -> MUST invalidate!
+    let cond2 = Krea2ForwardConditioning::base()
+        .with_ref_latents(&ref_lat, vec![])
+        .with_ref_specs(vec![Krea2RefSpec::before(2, 2, 1.0, 0.0, 0.0, 2.0)]);
+    let _ = pipe
+        .denoise(&mut ctx, &lat_p, &txt_p, None, &params, &cond2, |_, _, _| {})
+        .unwrap();
+    assert_eq!(pipe.graph_cache_misses(), 2);
+
+    // Change RoPE origin_col (0.0 -> 2.0 beside) -> MUST invalidate and rebuild RoPE!
+    let cond3 = Krea2ForwardConditioning::base()
+        .with_ref_latents(&ref_lat, vec![])
+        .with_ref_specs(vec![Krea2RefSpec::before(2, 2, 1.0, 0.0, 2.0, 2.0)]);
+    let _ = pipe
+        .denoise(&mut ctx, &lat_p, &txt_p, None, &params, &cond3, |_, _, _| {})
+        .unwrap();
+    assert_eq!(pipe.graph_cache_misses(), 3);
+}
+
+#[test]
+fn krea2_branch_bias_segments_use_deterministic_scratch_storage_for_step_graph_safety() {
+    use crate::Krea2RefSpec;
+    use crate::model::build_branch_bias_segments;
+    use strassen::v1::tensor::StorageRef;
+
+    let engine = tiny_cpu_engine();
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+    let specs = vec![
+        Krea2RefSpec::before(2, 2, 1.0, 0.0, 0.0, 2.0),
+        Krea2RefSpec::after(2, 2, 2.0),
+    ];
+
+    let collect_offsets = |ctx: &mut StepCtx| -> Vec<usize> {
+        ctx.begin_step();
+        let segs = build_branch_bias_segments(ctx, 3, 4, &specs, true).unwrap();
+        assert_eq!(segs.len(), 3);
+        assert!(segs[0].bias_1d.is_none());
+        let mut offsets = Vec::new();
+        for (idx, seg) in segs.iter().enumerate().skip(1) {
+            let t = seg
+                .bias_1d
+                .as_ref()
+                .unwrap_or_else(|| panic!("segment {idx} expected bias_1d"));
+            match t.storage() {
+                StorageRef::Scratch { byte_offset, .. } => offsets.push(*byte_offset),
+                other => panic!(
+                    "segment {idx} bias_1d MUST use StorageRef::Scratch for CUDA StepGraph safety, got {other:?}"
+                ),
+            }
+        }
+        offsets
+    };
+
+    let step1_offsets = collect_offsets(&mut ctx);
+    let step2_offsets = collect_offsets(&mut ctx);
+    assert_eq!(step1_offsets.len(), 2);
+    assert_eq!(
+        step1_offsets, step2_offsets,
+        "scratch byte offsets must be identical across steps so captured CUDA StepGraphs replay safely"
+    );
+}
