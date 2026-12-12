@@ -1059,7 +1059,7 @@ jobs:
           fi
 
           # 2. Verify Metal buffer pool, Strassen Metal kernels, cozy-runtime Metal dispatch, and cozy-llm.
-          cargo test --locked -p varena --features metal --lib -- metal
+          cargo test --locked -p varena --no-default-features --features metal --lib -- metal
           STRASSEN_METALLIB_PATH="$PWD/$stage/strassen_kernels_apple.metallib" \
             cargo test --locked -p strassen --features metal --lib -- metal
           cargo test --locked -p cozy-runtime --lib --features metal

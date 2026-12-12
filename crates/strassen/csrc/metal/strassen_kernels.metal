@@ -648,8 +648,9 @@ kernel void group_norm_##SUFFIX(                                                
     constant GroupNormParams& p [[buffer(4)]],                                                  \
     uint2 tgid                  [[threadgroup_position_in_grid]],                               \
     uint tid                    [[thread_index_in_threadgroup]],                                \
-    uint tg_size                [[threads_per_threadgroup]])                                    \
+    uint2 tg_dims               [[threads_per_threadgroup]])                                    \
 {                                                                                               \
+    uint tg_size = tg_dims.x;                                                                   \
     uint g = tgid.x;                                                                            \
     uint n = tgid.y;                                                                            \
     if (g >= p.groups || n >= p.batch) return;                                                  \
