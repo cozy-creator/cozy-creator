@@ -669,6 +669,10 @@ impl WarmKandinsky6Runner {
         self.engine.release_ephemeral_buffers();
         self.engine.reclaim_own_vmm_weights();
     }
+
+    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
+        vec![Arc::clone(&self.engine)]
+    }
 }
 
 #[cfg(feature = "cuda")]

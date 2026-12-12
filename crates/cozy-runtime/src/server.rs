@@ -60,11 +60,11 @@ use crate::kandinsky_6_app::{
 use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{LlmClientConfig, ModelNeedRelay, SharedLlmClientCache};
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-use crate::llm_client::CozyLlamaClient;
+use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::llm_client::{
-    SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, shared_daemon_socket_path, soft_unload_verified_freed,
-    terminate_shared_daemon_pid,
+    SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, shared_daemon_socket_path,
+    soft_unload_verified_freed_with_rpc, terminate_shared_daemon_pid,
 };
 use crate::ltx25_app::{
     Ltx25Request, run_ltx25_synthetic_pipeline, write_ltx25_spool_outputs,
@@ -91,6 +91,12 @@ use crate::sdxl_app::SdxlRequestExtras;
 use crate::upscale_dat2_app::{
     UpscaleDat2Request, run_upscale_dat2_synthetic_pipeline, write_upscale_dat2_spool_outputs,
 };
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+use crate::vram_authority::{
+    AdmissionAction, CudnnAndGraphPool, LlmMemorySource, LlmSidecarResidency, SharedFlux2VaePool,
+    VmmScratchPoolHandle,
+};
+use crate::vram_authority::{GpuMemoryAuthority, ModelResidencyTier};
 use crate::warm_cache::{ConstructionWarmCache, WarmResidency, component_weights_fingerprint};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{SharedFlux2VaeCache, WarmRunner};
@@ -585,6 +591,7 @@ fn make_llm_vram_donor(cache: &SharedLlmClientCache, device: i32) -> Arc<LlmSide
         in_flight: Arc::clone(&cache.in_flight),
         child_pid: Arc::clone(&cache.child_pid),
         shared_daemon: Arc::clone(&cache.shared_daemon),
+        last_memory_snapshot: Arc::clone(&cache.last_memory_snapshot),
     })
 }
 
@@ -597,10 +604,26 @@ struct LlmSidecarVramDonor {
     in_flight: Arc<AtomicU32>,
     child_pid: Arc<AtomicU32>,
     shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
+    last_memory_snapshot: Arc<Mutex<Option<LlmMemorySnapshot>>>,
 }
 
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 impl LlmSidecarVramDonor {
+    fn record_rpc_snapshot(&self, snap: Option<LlmMemorySnapshot>) {
+        *self
+            .last_memory_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = snap;
+    }
+
+    fn rpc_vram_bytes(&self) -> Option<u64> {
+        self.last_memory_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
+    }
+
     fn holdings_with_probe(&self, probe: impl Fn(u32) -> Option<u64>) -> (u64, u64) {
         let active_pid = self.child_pid.load(Ordering::Acquire);
         let (pid, detached_shared) = if active_pid != 0 {
@@ -632,12 +655,16 @@ impl LlmSidecarVramDonor {
                         .is_some_and(|(ep, _)| ep.exists());
                     if !exists {
                         *self.shared_daemon.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        self.record_rpc_snapshot(None);
                         return (0, 0);
                     }
                 }
-                FALLBACK_LLM_SIDECAR_VRAM_BYTES
+                self.rpc_vram_bytes()
+                    .unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES)
             }
-            None => FALLBACK_LLM_SIDECAR_VRAM_BYTES,
+            None => self
+                .rpc_vram_bytes()
+                .unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES),
         };
         let idle = if self.in_flight.load(Ordering::Acquire) > 0 {
             0
@@ -704,7 +731,13 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 } else {
                     None
                 };
-                let unload_ok = probed.unload_to_ram().is_ok();
+                let before_rpc = probed
+                    .last_memory_snapshot()
+                    .and_then(LlmMemorySnapshot::authoritative_vram_bytes);
+                let (unload_ok, after_rpc) = match probed.unload_to_ram_with_snapshot() {
+                    Ok(snap) => (true, snap),
+                    Err(_) => (false, None),
+                };
                 let mut after_nvml = if pid != 0 {
                     varena::nvml_process_used_bytes(self.device, pid)
                 } else {
@@ -713,7 +746,13 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 let free_after = varena::device_free_bytes(self.device);
                 drop(probed);
                 let mut terminated = false;
-                if (!unload_ok || !soft_unload_verified_freed(after_nvml, free_before, free_after))
+                if (!unload_ok
+                    || !soft_unload_verified_freed_with_rpc(
+                        after_rpc.as_ref(),
+                        after_nvml,
+                        free_before,
+                        free_after,
+                    ))
                     && pid != 0
                     && self.in_flight.load(Ordering::Acquire) == 0
                 {
@@ -721,12 +760,20 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                     after_nvml = varena::nvml_process_used_bytes(self.device, pid);
                 }
                 let free_final = varena::device_free_bytes(self.device);
-                let freed = match (before_nvml, after_nvml) {
-                    (Some(b), Some(a)) => b.saturating_sub(a),
-                    _ => match (free_before, free_final) {
-                        (Some(fb), Some(ff)) => ff.saturating_sub(fb),
-                        _ if unload_ok || terminated => FALLBACK_LLM_SIDECAR_VRAM_BYTES,
-                        _ => 0,
+                let freed = match (
+                    before_rpc,
+                    after_rpc
+                        .as_ref()
+                        .and_then(LlmMemorySnapshot::authoritative_vram_bytes),
+                ) {
+                    (Some(b), Some(a)) if !terminated => b.saturating_sub(a),
+                    _ => match (before_nvml, after_nvml) {
+                        (Some(b), Some(a)) => b.saturating_sub(a),
+                        _ => match (free_before, free_final) {
+                            (Some(fb), Some(ff)) => ff.saturating_sub(fb),
+                            _ if unload_ok || terminated => FALLBACK_LLM_SIDECAR_VRAM_BYTES,
+                            _ => 0,
+                        },
                     },
                 };
                 tracing::info!(
@@ -742,18 +789,30 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 return freed;
             };
 
+            let before_rpc = self.rpc_vram_bytes();
             let before_nvml = varena::nvml_process_used_bytes(self.device, pid);
-            let unload_ok = SharedLlmClientCache::unload_detached_shared_daemon(
-                &self.shared_daemon,
-                &dev_spec,
-            );
+            let (unload_ok, after_rpc) =
+                SharedLlmClientCache::unload_detached_shared_daemon_with_snapshot(
+                    &self.shared_daemon,
+                    &dev_spec,
+                );
+            if unload_ok {
+                self.record_rpc_snapshot(after_rpc.clone());
+            }
             let mut after_nvml = varena::nvml_process_used_bytes(self.device, pid);
             let free_after = varena::device_free_bytes(self.device);
             let mut terminated = false;
-            if (!unload_ok || !soft_unload_verified_freed(after_nvml, free_before, free_after))
+            if (!unload_ok
+                || !soft_unload_verified_freed_with_rpc(
+                    after_rpc.as_ref(),
+                    after_nvml,
+                    free_before,
+                    free_after,
+                ))
                 && self.in_flight.load(Ordering::Acquire) == 0
             {
                 terminated = terminate_shared_daemon_pid(pid, Some(&endpoint));
+                self.record_rpc_snapshot(None);
                 let mut sg = self
                     .shared_daemon
                     .lock()
@@ -764,15 +823,27 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 after_nvml = varena::nvml_process_used_bytes(self.device, pid);
             }
             let free_final = varena::device_free_bytes(self.device);
-            let after_bytes = after_nvml.unwrap_or(0);
-            let freed = match (before_nvml, after_nvml) {
-                (Some(before_bytes), Some(a)) => before_bytes.saturating_sub(a),
-                _ => match (free_before, free_final) {
-                    (Some(fb), Some(ff)) => ff.saturating_sub(fb),
-                    _ if unload_ok || terminated => {
-                        FALLBACK_LLM_SIDECAR_VRAM_BYTES.saturating_sub(after_bytes)
-                    }
-                    _ => 0,
+            let after_bytes = after_rpc
+                .as_ref()
+                .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
+                .or(after_nvml)
+                .unwrap_or(0);
+            let freed = match (
+                before_rpc,
+                after_rpc
+                    .as_ref()
+                    .and_then(LlmMemorySnapshot::authoritative_vram_bytes),
+            ) {
+                (Some(b), Some(a)) if !terminated => b.saturating_sub(a),
+                _ => match (before_nvml, after_nvml) {
+                    (Some(before_bytes), Some(a)) => before_bytes.saturating_sub(a),
+                    _ => match (free_before, free_final) {
+                        (Some(fb), Some(ff)) => ff.saturating_sub(fb),
+                        _ if unload_ok || terminated => {
+                            FALLBACK_LLM_SIDECAR_VRAM_BYTES.saturating_sub(after_bytes)
+                        }
+                        _ => 0,
+                    },
                 },
             };
             tracing::info!(
@@ -792,13 +863,19 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         let pid = client.daemon_pid().unwrap_or(0);
         let is_shared = client.is_shared_daemon();
         let endpoint_opt = client.endpoint_path().map(Path::to_path_buf);
+        let before_rpc = client
+            .last_memory_snapshot()
+            .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
+            .or_else(|| self.rpc_vram_bytes());
         let before_nvml = if pid != 0 {
             varena::nvml_process_used_bytes(self.device, pid)
         } else {
             None
         };
         let free_before = varena::device_free_bytes(self.device);
-        let before_bytes = if pid != 0 {
+        let before_bytes = if let Some(rpc_b) = before_rpc {
+            rpc_b
+        } else if pid != 0 {
             before_nvml.unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES)
         } else {
             0
@@ -807,11 +884,16 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
         // First attempt a fast synchronous in-process unload (`Map(Level::Ram)` on `"*"`)
         // outside the lock: frees 8–24 GiB of LLM weights while keeping the shared `cozy-llama`
         // daemon + CUDA context warm (~0.3 GiB) so the next text encode avoids a 2–4s cold spawn.
-        // If `ggml-cuda`/`varena` still holds >1.5 GiB after soft unload (or inside Docker
-        // containers where per-PID NVML returns `None`, GPU-wide free memory did not jump by at
-        // least 512 MiB), fall through and terminate the bloated shared daemon so VRAM is
-        // guaranteed returned to the CUDA driver.
-        let soft_unload_ok = client.unload_to_ram().is_ok();
+        // Verifies reclaim authoritatively via `cozy-llama`'s RPC `AllocatorBridge::snapshot()`
+        // first (100% accurate inside Docker PID namespaces, WSL2, Windows, macOS, and Linux),
+        // falling back to NVML / free-delta verification only for legacy binaries.
+        let (soft_unload_ok, after_rpc) = match client.unload_to_ram_with_snapshot() {
+            Ok(snap) => {
+                self.record_rpc_snapshot(snap.clone());
+                (true, snap)
+            }
+            Err(_) => (false, None),
+        };
         if soft_unload_ok && is_shared {
             let after_nvml = if pid != 0 {
                 varena::nvml_process_used_bytes(self.device, pid)
@@ -819,13 +901,30 @@ impl varena::ExternalVramDonor for LlmSidecarVramDonor {
                 None
             };
             let free_after = varena::device_free_bytes(self.device);
-            if soft_unload_verified_freed(after_nvml, free_before, free_after) {
-                let after_bytes = after_nvml.unwrap_or(0);
-                let freed = match (before_nvml, after_nvml) {
+            if soft_unload_verified_freed_with_rpc(
+                after_rpc.as_ref(),
+                after_nvml,
+                free_before,
+                free_after,
+            ) {
+                let after_bytes = after_rpc
+                    .as_ref()
+                    .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
+                    .or(after_nvml)
+                    .unwrap_or(0);
+                let freed = match (
+                    before_rpc,
+                    after_rpc
+                        .as_ref()
+                        .and_then(LlmMemorySnapshot::authoritative_vram_bytes),
+                ) {
                     (Some(b), Some(a)) => b.saturating_sub(a),
-                    _ => match (free_before, free_after) {
-                        (Some(fb), Some(fa)) => fa.saturating_sub(fb),
-                        _ => before_bytes.saturating_sub(after_bytes),
+                    _ => match (before_nvml, after_nvml) {
+                        (Some(b), Some(a)) => b.saturating_sub(a),
+                        _ => match (free_before, free_after) {
+                            (Some(fb), Some(fa)) => fa.saturating_sub(fb),
+                            _ => before_bytes.saturating_sub(after_bytes),
+                        },
                     },
                 };
                 tracing::info!(
@@ -1654,6 +1753,10 @@ pub struct ExecutorSession {
     llm_client_cache: SharedLlmClientCache,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
+    /// Single authoritative per-GPU memory coordinator (`0..N-1`) tracking model weight pools,
+    /// registered ephemeral/cache pools (`VmmScratchPool`, `SharedFlux2VaeCache`, cuDNN/graph
+    /// mempools), and 1:1 `cozy-llama` RPC memory snapshots.
+    vram_authority: Arc<GpuMemoryAuthority>,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     external_vram_donors: BTreeMap<i32, varena::ExternalVramDonorGuard>,
     answer_rx: Option<mpsc::Receiver<Answer>>,
@@ -1741,11 +1844,17 @@ impl ExecutorSession {
             llm_client_cache,
             #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae: SharedFlux2VaeCache::new(),
+            vram_authority: Arc::new(GpuMemoryAuthority::new()),
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             external_vram_donors: BTreeMap::new(),
             answer_rx: None,
             active_fetcher,
         }
+    }
+
+    /// Access this session's single-authority per-GPU memory coordinator.
+    pub fn vram_authority(&self) -> Arc<GpuMemoryAuthority> {
+        Arc::clone(&self.vram_authority)
     }
 
     fn ensure_external_vram_donor_registered(&mut self) {
@@ -1758,23 +1867,133 @@ impl ExecutorSession {
             if devs.is_empty() {
                 return;
             }
+            self.vram_authority
+                .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
             let primary = devs[0];
-            let primary_total_vram = if self.vram_budget_bytes > 0 {
-                self.vram_budget_bytes
-            } else {
+            let primary_phys_vram =
                 strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(primary)
-                    .unwrap_or(0)
-            };
+                    .unwrap_or(0);
+            let primary_total_vram = effective_gpu_capacity_bytes(
+                primary_phys_vram,
+                self.vram_cap_bytes,
+                self.vram_budget_bytes,
+            );
             self.llm_client_cache
                 .set_gpu_vram_context(primary, primary_total_vram);
             self.external_vram_donors.retain(|dev, _| devs.contains(dev));
             for device in devs {
+                let phys_vram =
+                    strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device)
+                        .unwrap_or(primary_phys_vram);
+                let dev_total = effective_gpu_capacity_bytes(
+                    phys_vram,
+                    self.vram_cap_bytes,
+                    primary_total_vram,
+                );
+                let ctx = self.vram_authority.get_or_create_device(device, dev_total);
+                ctx.register_ephemeral_pool(Arc::new(CudnnAndGraphPool::new(device)));
+                ctx.register_ephemeral_pool(Arc::new(SharedFlux2VaePool::new(
+                    device,
+                    self.shared_flux2_vae.clone(),
+                )));
                 if self.external_vram_donors.contains_key(&device) {
                     continue;
                 }
                 let donor = make_llm_vram_donor(&self.llm_client_cache, device);
                 let guard = varena::register_external_vram_donor(device, donor);
                 self.external_vram_donors.insert(device, guard);
+            }
+        }
+    }
+
+    /// Synchronize live construction residency, `cozy-llama` RPC memory snapshots, and global
+    /// host-RAM budget into [`Self::vram_authority`] across all participating physical GPUs.
+    ///
+    /// Strictly attributes each construction ONLY to the GPU(s) owning its runner engines (or
+    /// `devs[0]` before instantiation) and attributes `cozy-llama` ONLY to its target GPU
+    /// (clearing other GPUs' LLM residency to `0`).
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    fn sync_vram_authority_for_devices(&self, devs: &[i32], effective_total_vram: u64) {
+        self.vram_authority
+            .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
+        let llm_snap = self.llm_client_cache.last_memory_snapshot();
+        let llm_in_flight = self.llm_client_cache.is_in_flight();
+        let llm_vram = self.llm_client_cache.live_vram_bytes();
+        let llm_host = self.llm_client_cache.live_host_ram_bytes();
+        let reclaim_dev = self.llm_client_cache.reclaim_device.load(Ordering::Acquire);
+        let llm_target_dev = resolve_llm_target_device(
+            llm_snap.as_ref().and_then(|s| s.device),
+            reclaim_dev,
+            devs,
+        );
+        for &dev in devs {
+            let ctx = self
+                .vram_authority
+                .get_or_create_device(dev, effective_total_vram);
+            for (name, c) in &self.constructions {
+                let tier = match c.warm_runner.residency() {
+                    Some(WarmResidency::Gpu) => ModelResidencyTier::Gpu,
+                    Some(WarmResidency::HostRam) => ModelResidencyTier::HostRam,
+                    None if c.warm_level == Some(Level::Gpu) => ModelResidencyTier::Gpu,
+                    None if c.warm_level == Some(Level::Ram) => ModelResidencyTier::HostRam,
+                    None => ModelResidencyTier::Cold,
+                };
+                let engines = c
+                    .warm_runner
+                    .with_runner(WarmRunner::engines)
+                    .unwrap_or_default();
+                let engine_devs: Vec<i32> = engines.iter().map(|e| e.device_ordinal()).collect();
+                let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device);
+                let target_devs = construction_target_devices(&engine_devs, cached_key_dev, devs);
+                if !target_devs.contains(&dev) {
+                    ctx.remove_model(name);
+                    continue;
+                }
+                let mut live_vmm_weight_bytes = 0u64;
+                for (idx, eng) in engines.iter().enumerate() {
+                    if eng.device_ordinal() == dev {
+                        live_vmm_weight_bytes =
+                            live_vmm_weight_bytes.saturating_add(eng.vmm_weight_vram_bytes());
+                        ctx.register_ephemeral_pool(Arc::new(VmmScratchPoolHandle::new(
+                            format!("gpu{dev}:vmm_scratch:{name}:{idx}"),
+                            dev,
+                            eng,
+                        )));
+                    }
+                }
+                let weight_vram_bytes = if live_vmm_weight_bytes > 0 {
+                    live_vmm_weight_bytes
+                } else {
+                    c.estimated_gpu_weight_bytes()
+                };
+                ctx.set_model_residency(
+                    name,
+                    tier,
+                    weight_vram_bytes,
+                    c.effective_verified_peak_vram(),
+                    c.estimated_host_ram_bytes(),
+                    c.warm_runner.last_used_seq().unwrap_or(0),
+                );
+            }
+            if llm_target_dev == Some(dev) {
+                if let Some(ref snap) = llm_snap {
+                    ctx.update_llm_from_rpc_snapshot(snap, llm_in_flight);
+                } else {
+                    ctx.update_llm_residency(LlmSidecarResidency {
+                        vram_bytes: llm_vram,
+                        host_ram_bytes: llm_host,
+                        active_allocations: 0,
+                        loaded_constructions: u64::from(llm_vram > 0),
+                        in_flight: llm_in_flight,
+                        source: if llm_vram > 0 {
+                            LlmMemorySource::LoadFacts
+                        } else {
+                            LlmMemorySource::None
+                        },
+                    });
+                }
+            } else {
+                ctx.update_llm_residency(LlmSidecarResidency::default());
             }
         }
     }
@@ -4669,19 +4888,26 @@ impl ExecutorSession {
         }
     }
 
-    /// Free-VRAM-driven LRU sibling eviction uniformly applied across EVERY GPU size (24 GB,
-    /// 32 GB, 80 GB, 141 GB, 192 GB — zero GPU-size magic thresholds).
+    /// Free-VRAM-driven admission & LRU eviction uniformly applied across EVERY GPU size (24 GB,
+    /// 32 GB, 80 GB, 141 GB, 192 GB — zero GPU-size magic thresholds) via [`GpuMemoryAuthority`].
     ///
     /// Queries live `cuMemGetInfo_v2` `(free, total)` VRAM on `devs[0]` (falling back to NVML),
-    /// compares it against `required_vram_headroom_bytes(verified_peak_vram, weight_bytes,
-    /// already_on_gpu, total_vram)`, and executes the ordered escalation plan from
-    /// [`plan_vram_pressure_evictions`] one step at a time — re-checking live free VRAM after each
-    /// step, upgrading the headroom target to full demand if device-wide `reclaim_idle` invalidates
-    /// `incoming`'s resident `varena` pages, and stopping as soon as headroom is met.
+    /// computes `required_vram_headroom_bytes`, synchronizes [`Self::vram_authority`], and runs
+    /// the deterministic 4-tier reclaim ladder:
+    /// 1. Idle registered ephemeral pools (`CudnnAndGraphPool`, `VmmScratchPool`,
+    ///    `SharedFlux2VaePool`) on the target GPU,
+    /// 2. Idle `cozy-llama` sidecar VRAM (`Map(Level::Ram)` via RPC, respecting active checkouts),
+    /// 3. LRU idle sibling weights (`DemoteModelToHostRam` via targeted `reclaim_own_vmm_weights`
+    ///    within the Phase 1 global pinned host-RAM budget, or `EvictModelToNvme`),
+    /// 4. Typed `InsufficientVram` reporting + sticky-sibling hard-eviction fallback when live
+    ///    VRAM remains below headroom.
+    ///
+    /// Returns the computed `initial_required_headroom` so `on_invoke` can arm continuous post-TE
+    /// headroom reclamation on [`SharedLlmClientCache`].
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    fn relieve_vram_pressure_for_invoke(&mut self, incoming_name: &str, devs: &[i32]) {
+    fn relieve_vram_pressure_for_invoke(&mut self, incoming_name: &str, devs: &[i32]) -> u64 {
         let Some(&dev) = devs.first() else {
-            return;
+            return 0;
         };
         // Keep one primary-context runtime handle open for the duration of this check so every
         // re-check calls synchronous `cuMemGetInfo_v2` directly (reflecting freed pages immediately).
@@ -4699,11 +4925,17 @@ impl ExecutorSession {
                 .load(Ordering::Acquire);
             Some((free, total))
         };
-        let Some((live_free, total_vram)) = query_mem() else {
-            return;
+        let Some((live_free, raw_total_vram)) = query_mem() else {
+            return 0;
         };
+        let total_vram = effective_gpu_capacity_bytes(
+            raw_total_vram,
+            self.vram_cap_bytes,
+            self.vram_budget_bytes,
+        );
+        self.sync_vram_authority_for_devices(devs, total_vram);
         let Some(incoming) = self.constructions.get(incoming_name) else {
-            return;
+            return 0;
         };
         let incoming_family = incoming.family();
         let verified_peak = incoming.effective_verified_peak_vram();
@@ -4719,158 +4951,275 @@ impl ExecutorSession {
         let full_required_headroom =
             required_vram_headroom_bytes(verified_peak, weight_bytes, false, total_vram);
         if live_free >= initial_required_headroom {
-            return;
+            return initial_required_headroom;
         }
 
-        let siblings: Vec<SiblingVramCandidate> = self
-            .constructions
-            .iter()
-            .filter(|(name, c)| {
-                name.as_str() != incoming_name
-                    && (c.warm_level.is_some() || c.warm_runner.is_occupied())
-            })
-            .map(|(name, c)| SiblingVramCandidate {
-                name: name.clone(),
-                last_used_seq: c.warm_runner.last_used_seq().unwrap_or(0),
-                residency: c.warm_runner.residency(),
-                warm_level: c.warm_level,
-            })
-            .collect();
-        let has_idle_llm = !self.llm_client_cache.is_in_flight();
-        let has_shared_flux2_vae = !self.shared_flux2_vae.is_empty();
-        let plan = plan_vram_pressure_evictions(
-            live_free,
-            initial_required_headroom,
-            &siblings,
-            has_idle_llm,
-            has_shared_flux2_vae,
-            incoming_already_on_gpu,
-        );
-        if plan.is_empty() {
-            return;
-        }
-
-        tracing::info!(
-            construction = %incoming_name,
-            family = ?incoming_family,
-            device = dev,
-            free_mib = live_free >> 20,
-            total_vram_mib = total_vram >> 20,
-            required_mib = initial_required_headroom >> 20,
-            full_required_mib = full_required_headroom >> 20,
-            verified_peak_mib = verified_peak >> 20,
-            weight_mib = weight_bytes >> 20,
-            incoming_already_on_gpu,
-            planned_actions = plan.len(),
-            "VRAM pressure detected before invoke; running LRU sibling eviction plan"
-        );
-
+        let protected = BTreeSet::from([incoming_name.to_owned()]);
         let query_free = || query_mem().map(|(free, _)| free);
         let mut demoted_any = false;
         let mut invalidated_incoming = false;
-        let applied = execute_vram_pressure_plan(
+        let mut active_required = initial_required_headroom;
+        let mut applied = 0usize;
+
+        match self.vram_authority.plan_admission_with_observed_free(
+            dev,
             initial_required_headroom,
-            full_required_headroom,
-            &plan,
-            &query_free,
-            |action| match action {
-                VramEvictionAction::DemoteSiblingToRam(name) => {
-                    if let Some(other) = self.constructions.get_mut(name) {
-                        let demoted = other.demote_warm_runner_to_ram(false);
-                        other.warm_level = Some(Level::Ram);
-                        if demoted {
-                            demoted_any = true;
+            Some(live_free),
+            &protected,
+        ) {
+            Ok(plan) => {
+                tracing::info!(
+                    construction = %incoming_name,
+                    family = ?incoming_family,
+                    device = dev,
+                    free_mib = live_free >> 20,
+                    total_vram_mib = total_vram >> 20,
+                    required_mib = initial_required_headroom >> 20,
+                    full_required_mib = full_required_headroom >> 20,
+                    verified_peak_mib = verified_peak >> 20,
+                    weight_mib = weight_bytes >> 20,
+                    incoming_already_on_gpu,
+                    planned_actions = plan.actions.len(),
+                    "VRAM pressure detected before invoke; executing GpuMemoryAuthority admission plan"
+                );
+                let gpu_ctx = self.vram_authority.get_or_create_device(dev, total_vram);
+                for action in &plan.actions {
+                    if let Some(free) = query_free()
+                        && free >= active_required
+                    {
+                        break;
+                    }
+                    match action {
+                        AdmissionAction::TrimCudnnAndGraphMemPool { .. } => {
+                            for &d in devs {
+                                strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                if let Ok(rt) =
+                                    strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(d, 0)
+                                {
+                                    let _ = rt.driver_arc().device_graph_mem_trim(d);
+                                }
+                            }
                         }
-                        // Targeted `Engine::reclaim_own_vmm_weights()` inside
-                        // `demote_warm_runner_to_ram` already unmaps `other`'s VMM weight pages
-                        // without disturbing `incoming`'s warm VRAM pages; also release any
-                        // persistent cuDNN workspace / NHWC scratch under pressure.
-                        for &d in devs {
-                            strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
+                        AdmissionAction::TrimEphemeralPool {
+                            pool_name,
+                            kind,
+                            ..
+                        } => {
+                            let freed = gpu_ctx.trim_ephemeral_pool(pool_name);
+                            if freed > 0 {
+                                tracing::info!(
+                                    incoming = %incoming_name,
+                                    device = dev,
+                                    pool = %pool_name,
+                                    kind = %kind,
+                                    freed_mib = freed >> 20,
+                                    free_after_mib = query_free().unwrap_or(0) >> 20,
+                                    "GpuMemoryAuthority Tier 1: trimmed registered ephemeral pool"
+                                );
+                            }
                         }
-                        tracing::info!(
-                            evicted_sibling = %name,
-                            incoming = %incoming_name,
-                            device = dev,
-                            free_after_mib = query_free().unwrap_or(0) >> 20,
-                            required_mib = initial_required_headroom >> 20,
-                            "VRAM pressure: demoted idle LRU sibling GPU -> HostRam (targeted VMM reclaim)"
-                        );
-                        false
-                    } else {
-                        false
+                        AdmissionAction::ReclaimIdleLlmSidecar { .. } => {
+                            let freed = self.llm_client_cache.reclaim_idle_if_above(
+                                dev,
+                                SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
+                                false,
+                            );
+                            if let Some(snap) = self.llm_client_cache.last_memory_snapshot() {
+                                gpu_ctx.update_llm_from_rpc_snapshot(
+                                    &snap,
+                                    self.llm_client_cache.is_in_flight(),
+                                );
+                            }
+                            if freed > 0 {
+                                tracing::info!(
+                                    incoming = %incoming_name,
+                                    device = dev,
+                                    freed_mib = freed >> 20,
+                                    free_after_mib = query_free().unwrap_or(0) >> 20,
+                                    "GpuMemoryAuthority Tier 2: reclaimed idle cozy-llama VRAM"
+                                );
+                            }
+                        }
+                        AdmissionAction::DemoteModelToHostRam { model, .. } => {
+                            if let Some(other) = self.constructions.get_mut(model) {
+                                let demoted = other.demote_warm_runner_to_ram(false);
+                                other.warm_level = Some(Level::Ram);
+                                if demoted {
+                                    demoted_any = true;
+                                }
+                                gpu_ctx.set_model_residency(
+                                    model,
+                                    ModelResidencyTier::HostRam,
+                                    0,
+                                    other.effective_verified_peak_vram(),
+                                    other.estimated_host_ram_bytes(),
+                                    other.warm_runner.last_used_seq().unwrap_or(0),
+                                );
+                                for &d in devs {
+                                    strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                }
+                                tracing::info!(
+                                    evicted_sibling = %model,
+                                    incoming = %incoming_name,
+                                    device = dev,
+                                    free_after_mib = query_free().unwrap_or(0) >> 20,
+                                    required_mib = active_required >> 20,
+                                    "GpuMemoryAuthority Tier 3: demoted idle LRU sibling GPU -> HostRam (targeted VMM reclaim)"
+                                );
+                            }
+                        }
+                        AdmissionAction::EvictModelToNvme { model, .. } => {
+                            if let Some(other) = self.constructions.get_mut(model) {
+                                other.clear_warm_runner(false);
+                                other.warm_level = None;
+                                gpu_ctx.set_model_residency(
+                                    model,
+                                    ModelResidencyTier::Cold,
+                                    0,
+                                    other.effective_verified_peak_vram(),
+                                    0,
+                                    0,
+                                );
+                                for &d in devs {
+                                    let _ = strassen::alloc::reclaim_idle(d, true);
+                                }
+                                invalidated_incoming = true;
+                                active_required = active_required.max(full_required_headroom);
+                                tracing::info!(
+                                    evicted_sibling = %model,
+                                    incoming = %incoming_name,
+                                    device = dev,
+                                    free_after_mib = query_free().unwrap_or(0) >> 20,
+                                    required_mib = active_required >> 20,
+                                    "GpuMemoryAuthority Tier 3: evicted idle LRU sibling to NVMe (host-RAM budget saturated)"
+                                );
+                            }
+                        }
+                    }
+                    applied += 1;
+                }
+            }
+            Err(insufficient) => {
+                tracing::warn!(
+                    construction = %incoming_name,
+                    family = ?incoming_family,
+                    device = dev,
+                    report = %insufficient,
+                    "GpuMemoryAuthority Tier 4: projected VRAM insufficient; trimming Tier-1 ephemera before fallback escalation"
+                );
+                // Always run Tier-1 cuDNN/graph/idle-ephemeral trim even when Tier 4 flags a
+                // capacity shortfall so idle scratch/VAE pools yield before fallback sibling eviction.
+                for &d in devs {
+                    strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
+                    if let Ok(rt) = strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(d, 0) {
+                        let _ = rt.driver_arc().device_graph_mem_trim(d);
                     }
                 }
-                VramEvictionAction::ReclaimIdleLlm => {
-                    let freed = self.llm_client_cache.reclaim_idle_if_above(
-                        dev,
-                        SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
-                        false,
-                    );
-                    if freed > 0 {
-                        tracing::info!(
-                            incoming = %incoming_name,
-                            device = dev,
-                            freed_mib = freed >> 20,
-                            free_after_mib = query_free().unwrap_or(0) >> 20,
-                            "VRAM pressure: reclaimed idle cozy-llama VRAM"
-                        );
-                    }
-                    false
+                let gpu_ctx = self.vram_authority.get_or_create_device(dev, total_vram);
+                let trimmed = gpu_ctx.trim_all_idle_ephemeral_pools();
+                if trimmed > 0 {
+                    applied += 1;
                 }
-                VramEvictionAction::ClearSharedFlux2Vae => {
-                    let cleared_devs = self.shared_flux2_vae.clear();
-                    // When `incoming` is still warm on GPU and we have not yet run device-wide
-                    // `reclaim_idle`, dropping `shared_flux2_vae` frees its GPU buffers without
-                    // unmapping `incoming`'s own `varena` weight pages.
-                    let ran_device_reclaim = !incoming_already_on_gpu || invalidated_incoming;
-                    if ran_device_reclaim {
-                        for d in &cleared_devs {
-                            reclaim_gpu_idle(*d);
+            }
+        }
+
+        // Fallback escalation: if live free VRAM is still below headroom (e.g. sticky non-varena
+        // allocations or Tier-4 capacity pressure), run the ordered escalation plan so any
+        // remaining idle sibling / shared VAE / LLM VRAM is reclaimed before allocation starts.
+        if let Some(free_now) = query_free()
+            && free_now < active_required
+        {
+            let siblings: Vec<SiblingVramCandidate> = self
+                .constructions
+                .iter()
+                .filter(|(name, c)| {
+                    name.as_str() != incoming_name
+                        && (c.warm_level.is_some() || c.warm_runner.is_occupied())
+                })
+                .map(|(name, c)| SiblingVramCandidate {
+                    name: name.clone(),
+                    last_used_seq: c.warm_runner.last_used_seq().unwrap_or(0),
+                    residency: c.warm_runner.residency(),
+                    warm_level: c.warm_level,
+                })
+                .collect();
+            let has_idle_llm = !self.llm_client_cache.is_in_flight();
+            let has_shared_flux2_vae = self.shared_flux2_vae.count_on_device(dev) > 0;
+            let fallback_plan = plan_vram_pressure_evictions(
+                free_now,
+                active_required,
+                &siblings,
+                has_idle_llm,
+                has_shared_flux2_vae,
+                incoming_already_on_gpu && !invalidated_incoming,
+            );
+            if !fallback_plan.is_empty() {
+                applied += execute_vram_pressure_plan(
+                    active_required,
+                    full_required_headroom,
+                    &fallback_plan,
+                    &query_free,
+                    |action| match action {
+                        VramEvictionAction::DemoteSiblingToRam(name) => {
+                            if let Some(other) = self.constructions.get_mut(name) {
+                                let demoted = other.demote_warm_runner_to_ram(false);
+                                other.warm_level = Some(Level::Ram);
+                                if demoted {
+                                    demoted_any = true;
+                                }
+                                for &d in devs {
+                                    strassen::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                }
+                                false
+                            } else {
+                                false
+                            }
                         }
-                    }
-                    if !cleared_devs.is_empty() {
-                        tracing::info!(
-                            incoming = %incoming_name,
-                            device = dev,
-                            free_after_mib = query_free().unwrap_or(0) >> 20,
-                            "VRAM pressure: cleared shared Flux2 VAE cache"
-                        );
-                    }
-                    ran_device_reclaim && !cleared_devs.is_empty()
-                }
-                VramEvictionAction::HardEvictSibling(name) => {
-                    if let Some(other) = self.constructions.get_mut(name) {
-                        other.clear_warm_runner(false);
-                        other.warm_level = None;
-                        for &d in devs {
-                            let _ = strassen::alloc::reclaim_idle(d, true);
+                        VramEvictionAction::ReclaimIdleLlm => {
+                            let _ = self.llm_client_cache.reclaim_idle_if_above(
+                                dev,
+                                SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
+                                false,
+                            );
+                            false
                         }
-                        invalidated_incoming = true;
-                        tracing::info!(
-                            evicted_sibling = %name,
-                            incoming = %incoming_name,
-                            device = dev,
-                            free_after_mib = query_free().unwrap_or(0) >> 20,
-                            required_mib = full_required_headroom >> 20,
-                            "VRAM pressure: hard-evicted idle LRU sibling runner"
-                        );
-                        true
-                    } else {
-                        false
-                    }
-                }
-            },
-        );
+                        VramEvictionAction::ClearSharedFlux2Vae => {
+                            let evicted = self.shared_flux2_vae.clear_device(dev);
+                            let ran_device_reclaim =
+                                !incoming_already_on_gpu || invalidated_incoming;
+                            if ran_device_reclaim && evicted > 0 {
+                                reclaim_gpu_idle(dev);
+                            }
+                            ran_device_reclaim && evicted > 0
+                        }
+                        VramEvictionAction::HardEvictSibling(name) => {
+                            if let Some(other) = self.constructions.get_mut(name) {
+                                other.clear_warm_runner(false);
+                                other.warm_level = None;
+                                for &d in devs {
+                                    let _ = strassen::alloc::reclaim_idle(d, true);
+                                }
+                                invalidated_incoming = true;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    },
+                );
+            }
+        }
+
         if demoted_any {
             self.enforce_host_ram_budget_excluding(Some(incoming_name));
         }
+        self.sync_vram_authority_for_devices(devs, total_vram);
+        let final_required = effective_post_te_headroom_bytes(
+            initial_required_headroom,
+            full_required_headroom,
+            invalidated_incoming,
+        );
         if applied > 0 {
-            let final_required = if invalidated_incoming {
-                full_required_headroom
-            } else {
-                initial_required_headroom
-            };
             tracing::info!(
                 construction = %incoming_name,
                 device = dev,
@@ -4881,11 +5230,15 @@ impl ExecutorSession {
                 "completed pre-invoke VRAM pressure relief"
             );
         }
+        final_required
     }
 
     fn on_release(&mut self, constructions: &[String]) {
         for name in constructions {
             self.prewarm.release(name);
+            for ctx in self.vram_authority.device_contexts() {
+                ctx.remove_model(name);
+            }
             if let Some(loaded) = self.constructions.remove(name) {
                 let reclaim_device_idle = !self.has_active_gpu_construction();
                 loaded.clear_warm_runner(reclaim_device_idle);
@@ -4964,6 +5317,38 @@ impl ExecutorSession {
             }
             self.enforce_host_ram_budget();
             self.evict_idle_llm_client_if_quiescent();
+        }
+        if let Some(c) = self.constructions.get(&map.construction) {
+            let session_devs = parse_all_cuda_devices(&self.devices);
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            let engine_devs: Vec<i32> = c
+                .warm_runner
+                .with_runner(WarmRunner::engines)
+                .unwrap_or_default()
+                .iter()
+                .map(|e| e.device_ordinal())
+                .collect();
+            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+            let engine_devs: Vec<i32> = Vec::new();
+            let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device);
+            let target_devs =
+                construction_target_devices(&engine_devs, cached_key_dev, &session_devs);
+            let tier = match map.level {
+                Level::Gpu => ModelResidencyTier::Gpu,
+                Level::Ram => ModelResidencyTier::HostRam,
+            };
+            for ctx in self.vram_authority.device_contexts() {
+                if target_devs.contains(&ctx.gpu_id()) {
+                    ctx.set_model_residency(
+                        &map.construction,
+                        tier,
+                        c.estimated_gpu_weight_bytes(),
+                        c.effective_verified_peak_vram(),
+                        c.estimated_host_ram_bytes(),
+                        c.warm_runner.last_used_seq().unwrap_or(0),
+                    );
+                }
+            }
         }
         let residency = match self
             .constructions
@@ -5149,13 +5534,37 @@ impl ExecutorSession {
             construction: invoke.construction.clone(),
         };
         // Uniformly relieve GPU VRAM pressure across ALL GPU sizes (24 GB, 32 GB, 80 GB, 141 GB,
-        // 192 GB) using the incoming construction's actual `verified_peak_vram()` + safety headroom
-        // vs. live `cuMemGetInfo_v2` free VRAM — with zero GPU-size magic thresholds.
+        // 192 GB) using `GpuMemoryAuthority` and the incoming construction's actual
+        // `verified_peak_vram()` + safety headroom vs. live `cuMemGetInfo_v2` free VRAM — with
+        // zero GPU-size magic thresholds.
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        if !self.config.cpu_smoke_mode && !self.devices.trim().is_empty() {
-            let devs = parse_all_cuda_devices(&self.devices);
-            self.relieve_vram_pressure_for_invoke(&invoke.construction, &devs);
+        struct PostTeHeadroomGuard(SharedLlmClientCache);
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        impl Drop for PostTeHeadroomGuard {
+            fn drop(&mut self) {
+                self.0.set_required_post_te_headroom_bytes(0);
+            }
         }
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        let (_post_te_headroom_guard, _active_model_leases) =
+            if !self.config.cpu_smoke_mode && !self.devices.trim().is_empty() {
+                let devs = parse_all_cuda_devices(&self.devices);
+                let required_headroom =
+                    self.relieve_vram_pressure_for_invoke(&invoke.construction, &devs);
+                self.llm_client_cache
+                    .set_required_post_te_headroom_bytes(required_headroom);
+                let leases: Vec<_> = devs
+                    .iter()
+                    .map(|&d| {
+                        self.vram_authority
+                            .get_or_create_device(d, self.vram_budget_bytes)
+                            .acquire_model_lease(&invoke.construction)
+                    })
+                    .collect();
+                (Some(PostTeHeadroomGuard(self.llm_client_cache.clone())), leases)
+            } else {
+                (None, Vec::new())
+            };
         let (output_schema, construction_application) = {
             let loaded_ref = self
                 .constructions
@@ -6841,6 +7250,83 @@ fn required_vram_headroom_bytes(
     } else {
         raw
     }
+}
+
+/// Align effective GPU capacity across `GpuDeviceContext` and `required_vram_headroom_bytes` so
+/// explicit `--vram-gib` (`vram_cap_bytes`) caps never diverge from physical `cuMemGetInfo_v2`.
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+fn effective_gpu_capacity_bytes(
+    physical_total_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    fallback_budget_bytes: u64,
+) -> u64 {
+    match vram_cap_bytes.filter(|&cap| cap > 0) {
+        Some(cap) if physical_total_bytes > 0 => physical_total_bytes.min(cap),
+        Some(cap) => cap,
+        None if physical_total_bytes > 0 => physical_total_bytes,
+        None => fallback_budget_bytes,
+    }
+}
+
+/// Compute the post-text-encode free-VRAM headroom armed on `SharedLlmClientCache`: upgrades to
+/// `full_required` whenever pre-invoke pressure relief invalidated `incoming`'s warm VRAM pages.
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+fn effective_post_te_headroom_bytes(
+    initial_required: u64,
+    full_required: u64,
+    invalidated_incoming: bool,
+) -> u64 {
+    if invalidated_incoming {
+        full_required
+    } else {
+        initial_required
+    }
+}
+
+/// Resolve the exact physical GPU ordinal(s) owning a construction's warm runner:
+/// prefers the runner's live `Engine::device_ordinal()` list, then `WarmRunnerKey::device`, and
+/// only falls back to `session_devs[0]` before any runner has been instantiated.
+fn construction_target_devices(
+    engine_devices: &[i32],
+    cached_key_device: Option<i32>,
+    session_devs: &[i32],
+) -> Vec<i32> {
+    if !engine_devices.is_empty() {
+        let mut deduped = Vec::with_capacity(engine_devices.len());
+        for &dev in engine_devices {
+            if !deduped.contains(&dev) {
+                deduped.push(dev);
+            }
+        }
+        return deduped;
+    }
+    if let Some(dev) = cached_key_device {
+        return vec![dev];
+    }
+    session_devs.first().copied().into_iter().collect()
+}
+
+/// Resolve the single GPU ordinal owning the `cozy-llama` sidecar so multi-GPU sync never
+/// duplicates GPU 0's LLM VRAM onto GPU 1..N-1.
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+fn resolve_llm_target_device(
+    rpc_device: Option<i32>,
+    reclaim_device: i32,
+    session_devs: &[i32],
+) -> Option<i32> {
+    rpc_device
+        .filter(|&d| d >= 0)
+        .or_else(|| (reclaim_device >= 0).then_some(reclaim_device))
+        .or_else(|| session_devs.first().copied())
 }
 
 /// Snapshot of an idle sibling construction considered during pre-invoke VRAM pressure relief.
@@ -8823,7 +9309,6 @@ fn parse_first_cuda_device(devices: &str) -> i32 {
     resolve_cuda_device_ordinal(devices, cvd.as_deref())
 }
 
-#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 fn parse_all_cuda_devices(devices: &str) -> Vec<i32> {
     let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     let mut ordinals = Vec::new();
@@ -16046,6 +16531,38 @@ mod tests {
                 VramEvictionAction::HardEvictSibling("gpu-sibling".into()),
             ]
         );
+    }
+
+    #[test]
+    fn phase2_review_regressions_capacity_alignment_post_te_upgrade_and_multi_gpu_attribution() {
+        let gib = 1024u64 * 1024 * 1024;
+
+        // Finding #5: invalidated_incoming upgrades returned post-TE headroom to full_required.
+        assert_eq!(
+            effective_post_te_headroom_bytes(6 * gib, 30 * gib, false),
+            6 * gib
+        );
+        assert_eq!(
+            effective_post_te_headroom_bytes(6 * gib, 30 * gib, true),
+            30 * gib
+        );
+
+        // Finding #6: multi-GPU construction & LLM attribution never smear GPU 0 onto GPU 1.
+        assert_eq!(construction_target_devices(&[0, 0], Some(1), &[0, 1]), vec![0]);
+        assert_eq!(construction_target_devices(&[0, 1], Some(0), &[0, 1]), vec![0, 1]);
+        assert_eq!(construction_target_devices(&[], Some(1), &[0, 1]), vec![1]);
+        assert_eq!(construction_target_devices(&[], None, &[0, 1]), vec![0]);
+        assert_eq!(resolve_llm_target_device(Some(1), 0, &[0, 1]), Some(1));
+        assert_eq!(resolve_llm_target_device(None, 0, &[0, 1]), Some(0));
+        assert_eq!(resolve_llm_target_device(Some(-1), -1, &[0, 1]), Some(0));
+
+        // Finding #7: `--vram-gib` cap aligns `GpuDeviceContext` capacity with `required_vram_headroom_bytes`.
+        let capped = effective_gpu_capacity_bytes(80 * gib, Some(24 * gib), 24 * gib);
+        assert_eq!(capped, 24 * gib);
+        let req = required_vram_headroom_bytes(26 * gib, 20 * gib, false, capped);
+        assert_eq!(req, 23 * gib, "required headroom must cap to effective 24 GiB - 1 GiB driver overhead");
+        let uncapped = effective_gpu_capacity_bytes(80 * gib, None, 24 * gib);
+        assert_eq!(uncapped, 80 * gib);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]

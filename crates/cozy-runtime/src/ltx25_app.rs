@@ -814,6 +814,10 @@ impl WarmLtx25Runner {
         self.pipeline.engine().release_ephemeral_buffers();
         self.pipeline.engine().reclaim_own_vmm_weights();
     }
+
+    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
+        vec![Arc::clone(self.pipeline.engine())]
+    }
 }
 
 /// Live CUDA GPU execution for `ModelFamily::Ltx25`.

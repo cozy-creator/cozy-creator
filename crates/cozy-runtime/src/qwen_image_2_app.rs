@@ -862,6 +862,10 @@ impl WarmQwenImage2Runner {
         self.engine.release_ephemeral_buffers();
         self.engine.reclaim_own_vmm_weights();
     }
+
+    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
+        vec![Arc::clone(&self.engine)]
+    }
 }
 
 /// Live CUDA GPU execution for `ModelFamily::QwenImage2` wired to real `cozy-llama` Qwen3-VL

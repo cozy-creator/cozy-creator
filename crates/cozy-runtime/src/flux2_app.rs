@@ -395,6 +395,18 @@ impl WarmFlux2Runner {
             shared.engine.release_ephemeral_buffers();
         }
     }
+
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn engines(&self) -> Vec<Arc<strassen::engine::Engine>> {
+        let mut out = vec![Arc::clone(self.runner.engine())];
+        if let Some(vae_engine) = &self.vae_engine {
+            out.push(Arc::clone(vae_engine));
+        }
+        out
+    }
 }
 
 /// Load all active TensorFS PEFT FLUX.2 LoRA slots into a runtime [`LoraSet`].

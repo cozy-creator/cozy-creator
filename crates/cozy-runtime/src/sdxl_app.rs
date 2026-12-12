@@ -1086,6 +1086,14 @@ impl WarmSdxlRunner {
         self.engine.release_ephemeral_buffers();
         self.engine.reclaim_own_vmm_weights();
     }
+
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
+        vec![Arc::clone(&self.engine)]
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
