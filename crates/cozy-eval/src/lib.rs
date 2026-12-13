@@ -155,8 +155,8 @@ pub use metrics::{
 pub use protocols::{
     DpgItemResult, DpgNodeResult, DpgProtocolSummary, EvalProtocolMode, GEditCategoryScore,
     GEditProtocolSummary, GEDIT_OFFICIAL_CATEGORIES, GenEvalCategoryStats, GenEvalConstraintResult,
-    GenEvalItemResult, GenEvalProtocolSummary, OcrItemResult, OcrProtocolSummary, OcrTargetScore,
-    ProtocolReports, VBench2ProtocolSummary, aggregate_dpg_protocol, aggregate_gedit_protocol,
+    GenEvalItemResult, GenEvalProtocolSummary, MAX_OCR_CHARS, MAX_OCR_WORDS, OcrItemResult,
+    OcrProtocolSummary, OcrTargetScore, ProtocolReports, VBench2ProtocolSummary, aggregate_dpg_protocol, aggregate_gedit_protocol,
     aggregate_geneval_protocol, aggregate_ocr_protocol, aggregate_vbench2_protocol,
     build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt, compute_protocol_reports,
     effective_expected_text, evaluate_dpg_dependency_graph, evaluate_geneval_results,

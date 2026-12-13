@@ -208,18 +208,22 @@ pub fn compute_bradley_terry_elo(
     if models.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let mut unique_models = Vec::with_capacity(models.len());
     for m in models {
         validate_target_label(m)?;
+        if !unique_models.contains(m) {
+            unique_models.push(m.clone());
+        }
     }
 
-    let n = models.len();
+    let n = unique_models.len();
     if n == 1 {
         let mut out = BTreeMap::new();
-        out.insert(models[0].clone(), ARENA_ELO_ANCHOR);
+        out.insert(unique_models[0].clone(), ARENA_ELO_ANCHOR);
         return Ok(out);
     }
 
-    let idx_by_model: BTreeMap<&str, usize> = models
+    let idx_by_model: BTreeMap<&str, usize> = unique_models
         .iter()
         .enumerate()
         .map(|(i, m)| (m.as_str(), i))
@@ -286,7 +290,7 @@ pub fn compute_bradley_terry_elo(
     let actual_mean = raw_elos.iter().sum::<f64>() / (n as f64);
 
     let mut out = BTreeMap::new();
-    for (i, m) in models.iter().enumerate() {
+    for (i, m) in unique_models.iter().enumerate() {
         let centered = raw_elos[i] - (actual_mean - ARENA_ELO_ANCHOR);
         out.insert(m.clone(), round2(centered));
     }
@@ -333,11 +337,23 @@ pub fn build_arena_report(
         matrix.insert(a.clone(), row);
     }
 
+    // Filter to valid head-to-head matches between distinct models present in `unique_models`
+    // before updating counters or computing Elo so malformed/self/out-of-roster records cannot
+    // skew win rates, total_matches, or position_bias_rate.
+    let valid_matches: Vec<ArenaMatchRecord> = matches
+        .into_iter()
+        .filter(|rec| {
+            rec.model_a != rec.model_b
+                && matrix.contains_key(&rec.model_a)
+                && matrix.contains_key(&rec.model_b)
+        })
+        .collect();
+
     let mut decisive_matches = 0usize;
     let mut explicit_ties = 0usize;
     let mut position_bias_ties = 0usize;
 
-    for rec in &matches {
+    for rec in &valid_matches {
         match rec.outcome {
             ArenaOutcome::WinA => {
                 decisive_matches += 1;
@@ -399,7 +415,7 @@ pub fn build_arena_report(
         }
     }
 
-    let elos = compute_bradley_terry_elo(&unique_models, &matches)?;
+    let elos = compute_bradley_terry_elo(&unique_models, &valid_matches)?;
 
     let mut ratings: Vec<ArenaModelRating> = unique_models
         .iter()
@@ -447,7 +463,7 @@ pub fn build_arena_report(
         r.rank = i + 1;
     }
 
-    let total_matches = matches.len();
+    let total_matches = valid_matches.len();
     let position_bias_rate = if total_matches > 0 {
         round4((position_bias_ties as f64) / (total_matches as f64))
     } else {
@@ -468,7 +484,7 @@ pub fn build_arena_report(
         position_bias_rate,
         ratings,
         pairwise_matrix: matrix,
-        matches,
+        matches: valid_matches,
         strips,
     })
 }
@@ -530,12 +546,36 @@ fn load_candidate_media(
     }
 }
 
+/// Stage a video file into `anon_dir` under an anonymous filename (`req_{seq:04}_{slot_id}.{ext}`)
+/// using a hard link (falling back to file copy) so neither `VlmRequest::videos` nor downstream
+/// `request.json` paths ever reveal the originating `<results_dir>/<model>/...` path.
+fn stage_anonymous_video(
+    src: &Path,
+    anon_dir: &Path,
+    req_seq: usize,
+    slot_id: &str,
+) -> Result<PathBuf> {
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("mp4");
+    let dst = anon_dir.join(format!("req_{req_seq:04}_{slot_id}.{ext}"));
+    if fs::hard_link(src, &dst).is_err() {
+        fs::copy(src, &dst)?;
+    }
+    Ok(dst.canonicalize().unwrap_or(dst))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_pair_vlm_request(
     item: &EvalItem,
     reference: Option<&RgbImage>,
     first: &LoadedCandidateMedia,
     second: &LoadedCandidateMedia,
     supports_native_video: bool,
+    anon_video_dir: &mut Option<tempfile::TempDir>,
+    req_seq: usize,
     cfg: &ArenaConfig,
 ) -> Result<VlmRequest> {
     let is_video = item.track == EvalTrack::VideoGeneration;
@@ -551,10 +591,10 @@ fn build_pair_vlm_request(
         });
     }
 
-    let push_candidate = |slot_id: &str,
-                          media: &LoadedCandidateMedia,
-                          images: &mut Vec<VlmImage>,
-                          videos: &mut Vec<PathBuf>|
+    let mut push_candidate = |slot_id: &str,
+                              media: &LoadedCandidateMedia,
+                              images: &mut Vec<VlmImage>,
+                              videos: &mut Vec<PathBuf>|
      -> Result<()> {
         match media {
             LoadedCandidateMedia::Image(img) => {
@@ -565,8 +605,16 @@ fn build_pair_vlm_request(
             }
             LoadedCandidateMedia::VideoFile { path, filmstrip } => {
                 if supports_native_video {
-                    let abs = path.canonicalize().or_else(|_| std::path::absolute(path))?;
-                    videos.push(abs);
+                    let dir = match anon_video_dir {
+                        Some(d) => d,
+                        None => anon_video_dir.insert(
+                            tempfile::Builder::new()
+                                .prefix("cozy_eval_arena_vid_")
+                                .tempdir()?,
+                        ),
+                    };
+                    let anon_path = stage_anonymous_video(path, dir.path(), req_seq, slot_id)?;
+                    videos.push(anon_path);
                 } else if let Some(strip) = filmstrip {
                     images.push(VlmImage {
                         id: slot_id.to_owned(),
@@ -696,6 +744,8 @@ pub fn run_arena<B: VlmJudgeBackend>(
     let mut pending_pairs = Vec::new();
     let mut requests = Vec::new();
     let mut strips_written = Vec::new();
+    // Keeps anonymized video hardlinks/copies alive across `backend.complete_batch(...)`.
+    let mut anon_video_dir: Option<tempfile::TempDir> = None;
 
     for &item in items {
         validate_target_label(&item.id)?;
@@ -753,23 +803,29 @@ pub fn run_arena<B: VlmJudgeBackend>(
                     None
                 };
 
+                let req_fwd_seq = requests.len();
                 let req_fwd = build_pair_vlm_request(
                     item,
                     ref_img.as_ref(),
                     med_a,
                     med_b,
                     supports_video,
+                    &mut anon_video_dir,
+                    req_fwd_seq,
                     cfg,
                 )?;
                 requests.push(req_fwd);
 
                 if cfg.swap_debiasing {
+                    let req_swap_seq = requests.len();
                     let req_swap = build_pair_vlm_request(
                         item,
                         ref_img.as_ref(),
                         med_b,
                         med_a,
                         supports_video,
+                        &mut anon_video_dir,
+                        req_swap_seq,
                         cfg,
                     )?;
                     requests.push(req_swap);

@@ -1178,6 +1178,21 @@ pub fn compare_reports(
             baseline.protocol.vlm_judge, candidate.protocol.vlm_judge
         ));
     }
+    if baseline.protocol.vlm_preset != candidate.protocol.vlm_preset {
+        let base_preset = if baseline.protocol.vlm_preset.is_empty() {
+            "unset"
+        } else {
+            baseline.protocol.vlm_preset.as_str()
+        };
+        let cand_preset = if candidate.protocol.vlm_preset.is_empty() {
+            "unset"
+        } else {
+            candidate.protocol.vlm_preset.as_str()
+        };
+        warnings.push(format!(
+            "VLM rubric preset drift: baseline={base_preset} vs candidate={cand_preset}"
+        ));
+    }
     if baseline.protocol.face_id_backend != candidate.protocol.face_id_backend {
         warnings.push(format!(
             "FaceID backend drift: baseline={} vs candidate={}",

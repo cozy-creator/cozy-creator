@@ -246,6 +246,13 @@ impl CompositeRewardScorer {
         let mut note_parts = Vec::new();
 
         for ((weight, scorer), bd) in self.entries.iter().zip(per_scorer.iter()) {
+            if !bd.scalar.is_finite() {
+                return Err(EvalError::Metric(format!(
+                    "CompositeRewardScorer received non-finite scalar `{}` from `{}`",
+                    bd.scalar,
+                    scorer.name()
+                )));
+            }
             let norm_w = *weight / total_w;
             let clamped = bd.scalar.clamp(0.0, 1.0);
             weighted_sum += norm_w * clamped;

@@ -43,6 +43,12 @@ pub const GEDIT_OFFICIAL_CATEGORIES: &[&str] = &[
     "text_edit",
 ];
 
+/// Hardened upper bound on characters processed per string in OCR Levenshtein DP.
+pub const MAX_OCR_CHARS: usize = 4096;
+
+/// Hardened upper bound on whitespace-delimited words scanned in OCR sliding windows.
+pub const MAX_OCR_WORDS: usize = 512;
+
 /// Canonical benchmark protocol mode enabled via `--protocol` on `cozy-eval score`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -390,6 +396,7 @@ pub fn parse_dpg_vqa_response(raw: &str, questions: &[DpgQuestion]) -> Result<BT
             }
         })
         .collect();
+    let expected_unique_ids: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
 
     for candidate in candidates {
         let Ok(val) = serde_json::from_str::<Value>(candidate) else {
@@ -404,15 +411,22 @@ pub fn parse_dpg_vqa_response(raw: &str, questions: &[DpgQuestion]) -> Result<BT
             .get("answers")
             .and_then(Value::as_object)
             .unwrap_or(obj);
+        let lower_map: BTreeMap<String, &Value> = ans_map
+            .iter()
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+            .collect();
         let mut parsed = BTreeMap::new();
         for id in &ids {
-            if let Some(v) = ans_map.get(id)
+            let val_opt = ans_map
+                .get(id)
+                .or_else(|| lower_map.get(&id.to_ascii_lowercase()).copied());
+            if let Some(v) = val_opt
                 && let Some(b) = parse_bool_like(v)
             {
                 parsed.insert(id.clone(), b);
             }
         }
-        if !parsed.is_empty() {
+        if !expected_unique_ids.is_empty() && parsed.len() == expected_unique_ids.len() {
             return Ok(parsed);
         }
 
@@ -420,12 +434,13 @@ pub fn parse_dpg_vqa_response(raw: &str, questions: &[DpgQuestion]) -> Result<BT
         if let Some(arr) = obj.get("answers").and_then(Value::as_array)
             && arr.len() == ids.len()
         {
+            parsed.clear();
             for (id, v) in ids.iter().zip(arr.iter()) {
                 if let Some(b) = parse_bool_like(v) {
                     parsed.insert(id.clone(), b);
                 }
             }
-            if parsed.len() == ids.len() {
+            if parsed.len() == expected_unique_ids.len() {
                 return Ok(parsed);
             }
         }
@@ -476,14 +491,16 @@ pub fn aggregate_dpg_protocol(
             .iter()
             .filter(|r| &r.model == model && r.status == "ok")
             .filter_map(|r| r.dpg.as_ref())
+            .filter(|d| d.item_score.is_finite() && d.raw_yes_rate.is_finite())
             .collect();
         if dpgs.is_empty() {
             continue;
         }
         let n = dpgs.len();
-        let mean_score = round4(dpgs.iter().map(|d| d.item_score).sum::<f64>() / (n as f64));
+        let mean_score = mean_opt(&dpgs.iter().map(|d| d.item_score).collect::<Vec<_>>())
+            .unwrap_or(0.0);
         let mean_raw_yes_rate =
-            round4(dpgs.iter().map(|d| d.raw_yes_rate).sum::<f64>() / (n as f64));
+            mean_opt(&dpgs.iter().map(|d| d.raw_yes_rate).collect::<Vec<_>>()).unwrap_or(0.0);
         let total_nodes = dpgs.iter().map(|d| d.nodes_total).sum();
         let total_zeroed_by_parent = dpgs.iter().map(|d| d.nodes_zeroed_by_parent).sum();
         out.insert(
@@ -548,17 +565,18 @@ pub fn normalize_ocr_text(s: &str) -> String {
         .join(" ")
 }
 
-/// Compute exact Unicode scalar (`char`) Levenshtein edit distance between `a` and `b`.
+/// Compute exact Unicode scalar (`char`) Levenshtein edit distance between `a` and `b`
+/// (bounded to [`MAX_OCR_CHARS`] characters per string to prevent quadratic blowup).
 pub fn levenshtein_distance(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
+    let a_chars: Vec<char> = a.chars().take(MAX_OCR_CHARS).collect();
+    let b_chars: Vec<char> = b.chars().take(MAX_OCR_CHARS).collect();
     if a_chars.is_empty() {
         return b_chars.len();
     }
     if b_chars.is_empty() {
         return a_chars.len();
     }
-    // Ensure `b_chars` is the shorter row for O(min(|a|, |b|)) space.
+    // Ensure `short` is the shorter row for O(min(|a|, |b|)) space.
     let (long, short) = if a_chars.len() >= b_chars.len() {
         (&a_chars, &b_chars)
     } else {
@@ -582,21 +600,55 @@ pub fn levenshtein_distance(a: &str, b: &str) -> usize {
     prev[m]
 }
 
+fn similarity_from_distance(dist: usize, len_a: usize, len_b: usize) -> f64 {
+    let max_len = len_a.min(MAX_OCR_CHARS).max(len_b.min(MAX_OCR_CHARS));
+    if max_len == 0 {
+        return 1.0;
+    }
+    round4((1.0 - (dist as f64) / (max_len as f64)).clamp(0.0, 1.0))
+}
+
 /// Pure-Rust normalized Levenshtein similarity (`1.0 - edit_dist / max_len`) after case-insensitive
 /// whitespace normalization. Returns `1.0` when both strings normalize to empty.
 pub fn normalized_levenshtein_similarity(expected: &str, observed: &str) -> f64 {
     let a = normalize_ocr_text(expected);
     let b = normalize_ocr_text(observed);
-    let max_len = a.chars().count().max(b.chars().count());
-    if max_len == 0 {
+    let a_len = a.chars().count();
+    let b_len = b.chars().count();
+    if a_len == 0 && b_len == 0 {
         return 1.0;
     }
     let dist = levenshtein_distance(&a, &b);
-    round4((1.0 - (dist as f64) / (max_len as f64)).clamp(0.0, 1.0))
+    similarity_from_distance(dist, a_len, b_len)
 }
 
-/// Extract quoted text targets from a prompt (supports `"..."`, curly `“...”`, and single-quoted
-/// `'...'` phrases while ignoring English contractions such as `don't` or `dog's`).
+fn is_leading_apostrophe_elision(chars: &[char], quote_idx: usize) -> bool {
+    let next_idx = quote_idx + 1;
+    if next_idx >= chars.len() {
+        return true;
+    }
+    // Skip decade/year elisions such as `'90s`, `'00s`, `'24`.
+    if chars[next_idx].is_ascii_digit() {
+        return true;
+    }
+    // Extract the immediately following ASCII alphabetic word to detect common English elisions.
+    let mut end = next_idx;
+    while end < chars.len() && chars[end].is_ascii_alphabetic() {
+        end += 1;
+    }
+    let word: String = chars[next_idx..end]
+        .iter()
+        .map(char::to_ascii_lowercase)
+        .collect();
+    matches!(
+        word.as_str(),
+        "tis" | "twas" | "cause" | "em" | "til" | "round" | "neath" | "n"
+    )
+}
+
+/// Extract quoted text targets from a prompt (supports `"..."` with `\"` escapes, curly `“...”`,
+/// and single-quoted `'...'` phrases while ignoring English contractions such as `don't`/`Bob's`
+/// and leading-apostrophe elisions such as `'90s`/`'til`).
 pub fn extract_quoted_text(prompt: &str) -> Vec<String> {
     let mut out = Vec::new();
     let chars: Vec<char> = prompt.chars().collect();
@@ -609,33 +661,48 @@ pub fn extract_quoted_text(prompt: &str) -> Vec<String> {
             '"' => Some('"'),
             '“' => Some('”'),
             '\'' => {
-                // Skip apostrophes inside contractions/possessives (`don't`, `Bob's`).
+                // Skip apostrophes inside contractions/possessives (`don't`, `Bob's`)
+                // and leading elisions (`'90s`, `'til`, `'cause`).
                 let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
-                if prev_alnum { None } else { Some('\'') }
+                if prev_alnum || is_leading_apostrophe_elision(&chars, i) {
+                    None
+                } else {
+                    Some('\'')
+                }
             }
             _ => None,
         };
         if let Some(closing) = close {
             let mut j = i + 1;
             let mut found = None;
+            let mut buf = String::new();
             while j < n {
+                if closing == '"' && chars[j] == '\\' && j + 1 < n {
+                    let esc = chars[j + 1];
+                    if esc == '"' || esc == '\\' {
+                        buf.push(esc);
+                        j += 2;
+                        continue;
+                    }
+                }
                 if chars[j] == closing {
                     if closing == '\''
                         && j + 1 < n
                         && chars[j + 1].is_alphanumeric()
                         && chars[j - 1].is_alphanumeric()
                     {
+                        buf.push(chars[j]);
                         j += 1;
                         continue;
                     }
                     found = Some(j);
                     break;
                 }
+                buf.push(chars[j]);
                 j += 1;
             }
             if let Some(end) = found {
-                let candidate: String = chars[i + 1..end].iter().collect();
-                let trimmed = candidate.trim();
+                let trimmed = buf.trim();
                 if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
                     out.push(trimmed.to_owned());
                 }
@@ -672,11 +739,33 @@ pub fn effective_expected_text(item: &EvalItem, allow_prompt_extraction: bool) -
     }
 }
 
+fn strip_outer_punct(tok: &str) -> &str {
+    let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.is_empty() { tok } else { trimmed }
+}
+
+fn token_has_punct(tok: &str) -> bool {
+    tok.chars().any(|c| !c.is_alphanumeric())
+}
+
+fn ocr_token_matches(obs_tok: &str, exp_tok: &str) -> bool {
+    if obs_tok == exp_tok {
+        return true;
+    }
+    if !token_has_punct(exp_tok) {
+        return strip_outer_punct(obs_tok) == exp_tok;
+    }
+    false
+}
+
 /// Score extracted OCR text against `expected_targets` using case-insensitive normalized
-/// Levenshtein similarity, exact substring/verbatim match, and multiset exact word accuracy.
+/// Levenshtein similarity, word-boundary exact phrase match, and punctuation-aware multiset
+/// exact word accuracy.
 pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> OcrItemResult {
-    let obs_norm = normalize_ocr_text(extracted_text);
-    let obs_words: Vec<&str> = obs_norm.split_whitespace().collect();
+    let obs_norm_full = normalize_ocr_text(extracted_text);
+    let obs_norm: String = obs_norm_full.chars().take(MAX_OCR_CHARS).collect();
+    let obs_norm_len = obs_norm.chars().count();
+    let obs_words: Vec<&str> = obs_norm.split_whitespace().take(MAX_OCR_WORDS).collect();
 
     if expected_targets.is_empty() {
         return OcrItemResult {
@@ -693,24 +782,39 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
     let mut sum_lev = 0.0_f64;
     let mut exact_hits = 0usize;
 
-    // Build multiset of observed words for exact word accuracy.
-    let mut obs_word_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for &w in &obs_words {
-        *obs_word_counts.entry(w).or_insert(0) += 1;
-    }
+    // Pool of observed words (marked consumed once matched) for exact multiset word accuracy.
+    let mut obs_word_used = vec![false; obs_words.len()];
     let mut total_expected_words = 0usize;
     let mut matched_expected_words = 0usize;
 
     for target in expected_targets {
-        let exp_norm = normalize_ocr_text(target);
-        let exp_words: Vec<&str> = exp_norm.split_whitespace().collect();
+        let exp_norm_full = normalize_ocr_text(target);
+        let exp_norm: String = exp_norm_full.chars().take(MAX_OCR_CHARS).collect();
+        let exp_norm_len = exp_norm.chars().count();
+        let exp_words: Vec<&str> = exp_norm.split_whitespace().take(MAX_OCR_WORDS).collect();
 
         for &w in &exp_words {
             total_expected_words += 1;
-            if let Some(cnt) = obs_word_counts.get_mut(w)
-                && *cnt > 0
-            {
-                *cnt -= 1;
+            // Prefer exact raw token match; fall back to punctuation-stripped match when target
+            // token contains no punctuation (e.g. `"hello"` matches `"hello,"`).
+            let exact_idx = obs_words
+                .iter()
+                .enumerate()
+                .find(|(idx, obs)| !obs_word_used[*idx] && **obs == w)
+                .map(|(idx, _)| idx);
+            let matched_idx = exact_idx.or_else(|| {
+                if token_has_punct(w) {
+                    None
+                } else {
+                    obs_words
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, obs)| !obs_word_used[*idx] && strip_outer_punct(obs) == w)
+                        .map(|(idx, _)| idx)
+                }
+            });
+            if let Some(idx) = matched_idx {
+                obs_word_used[idx] = true;
                 matched_expected_words += 1;
             }
         }
@@ -728,8 +832,16 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
             continue;
         }
 
-        // Exact match check (whole text or clean substring).
-        if obs_norm == exp_norm || obs_norm.contains(&exp_norm) {
+        // Exact match on word/token boundaries (contiguous token subsequence), so `"cat"` does
+        // NOT falsely match `"scattered"` while `"hello"` DOES match `"hello, world!"`.
+        let word_boundary_match = !exp_words.is_empty()
+            && obs_words.len() >= exp_words.len()
+            && obs_words.windows(exp_words.len()).any(|win| {
+                win.iter()
+                    .zip(exp_words.iter())
+                    .all(|(&o, &e)| ocr_token_matches(o, e))
+            });
+        if obs_norm == exp_norm || word_boundary_match {
             per_target.push(OcrTargetScore {
                 expected: target.clone(),
                 best_match: exp_norm.clone(),
@@ -742,21 +854,31 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
             continue;
         }
 
-        // Evaluate full observed text and sliding word windows of length `exp_words.len() +/- 1`
-        // so unrelated background signage doesn't artificially tank Levenshtein distance.
+        // Evaluate full observed text and bounded sliding word windows of length `exp_words.len() +/- 1`
+        // computing similarity directly from `dist` (single DP pass per candidate!).
         let mut best_match = obs_norm.clone();
         let mut best_dist = levenshtein_distance(&exp_norm, &obs_norm);
-        let mut best_sim = normalized_levenshtein_similarity(&exp_norm, &obs_norm);
+        let mut best_sim = similarity_from_distance(best_dist, exp_norm_len, obs_norm_len);
 
         let k = exp_words.len().max(1);
         let min_win = k.saturating_sub(1).max(1);
         let max_win = (k + 1).min(obs_words.len());
+        let strip_obs_punct = exp_words.iter().all(|w| !token_has_punct(w));
         if !obs_words.is_empty() {
             for win_len in min_win..=max_win {
                 for start in 0..=obs_words.len().saturating_sub(win_len) {
-                    let window = obs_words[start..start + win_len].join(" ");
+                    let window = if strip_obs_punct {
+                        obs_words[start..start + win_len]
+                            .iter()
+                            .map(|w| strip_outer_punct(w))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        obs_words[start..start + win_len].join(" ")
+                    };
+                    let win_len_chars = window.chars().count();
                     let dist = levenshtein_distance(&exp_norm, &window);
-                    let sim = normalized_levenshtein_similarity(&exp_norm, &window);
+                    let sim = similarity_from_distance(dist, exp_norm_len, win_len_chars);
                     if sim > best_sim || (sim == best_sim && dist < best_dist) {
                         best_sim = sim;
                         best_dist = dist;
@@ -877,23 +999,38 @@ pub fn aggregate_ocr_protocol(
             .iter()
             .filter(|r| &r.model == model && r.status == "ok")
             .filter_map(|r| r.ocr.as_ref())
+            .filter(|o| {
+                o.normalized_levenshtein.is_finite()
+                    && o.exact_match_accuracy.is_finite()
+                    && o.word_accuracy.is_finite()
+            })
             .collect();
         if ocrs.is_empty() {
             continue;
         }
-        let n = ocrs.len() as f64;
         out.insert(
             model.clone(),
             OcrProtocolSummary {
                 model: model.clone(),
                 items_evaluated: ocrs.len(),
-                mean_normalized_levenshtein: round4(
-                    ocrs.iter().map(|o| o.normalized_levenshtein).sum::<f64>() / n,
-                ),
-                mean_exact_match_accuracy: round4(
-                    ocrs.iter().map(|o| o.exact_match_accuracy).sum::<f64>() / n,
-                ),
-                mean_word_accuracy: round4(ocrs.iter().map(|o| o.word_accuracy).sum::<f64>() / n),
+                mean_normalized_levenshtein: mean_opt(
+                    &ocrs
+                        .iter()
+                        .map(|o| o.normalized_levenshtein)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap_or(0.0),
+                mean_exact_match_accuracy: mean_opt(
+                    &ocrs
+                        .iter()
+                        .map(|o| o.exact_match_accuracy)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap_or(0.0),
+                mean_word_accuracy: mean_opt(
+                    &ocrs.iter().map(|o| o.word_accuracy).collect::<Vec<_>>(),
+                )
+                .unwrap_or(0.0),
             },
         );
     }
@@ -1239,7 +1376,9 @@ pub fn aggregate_gedit_protocol(
                 &r.model == model
                     && r.track == EvalTrack::ImageEdit
                     && r.status == "ok"
-                    && r.vlm.is_some()
+                    && r.vlm
+                        .as_ref()
+                        .is_some_and(|v| v.sc.is_finite() && v.pq.is_finite())
             })
             .collect();
         if edit_rows.is_empty() {
@@ -1267,7 +1406,17 @@ pub fn aggregate_gedit_protocol(
                     .sum::<f64>()
                     / n,
             );
-            let g_o = round2((g_sc.max(0.0) * g_pq.max(0.0)).sqrt());
+            // Official Step1X-Edit GEdit-Bench: mean of per-item geometric mean `sqrt(SC * PQ)`.
+            let g_o = round2(
+                rows.iter()
+                    .filter_map(|r| {
+                        r.vlm
+                            .as_ref()
+                            .map(|v| (v.sc.max(0.0) * v.pq.max(0.0)).sqrt())
+                    })
+                    .sum::<f64>()
+                    / n,
+            );
             let copy_paste_count = rows
                 .iter()
                 .filter(|r| r.failure_flags.contains(&FailureFlag::VerbatimCopy))
@@ -1300,7 +1449,17 @@ pub fn aggregate_gedit_protocol(
                 .sum::<f64>()
                 / n_all,
         );
-        let overall_g_o = round2((overall_g_sc.max(0.0) * overall_g_pq.max(0.0)).sqrt());
+        let overall_g_o = round2(
+            edit_rows
+                .iter()
+                .filter_map(|r| {
+                    r.vlm
+                        .as_ref()
+                        .map(|v| (v.sc.max(0.0) * v.pq.max(0.0)).sqrt())
+                })
+                .sum::<f64>()
+                / n_all,
+        );
 
         out.insert(
             model.clone(),

@@ -4482,15 +4482,15 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
     assert_eq!(ge_sum.by_category["position"].accuracy, 0.0);
     assert_eq!(ge_sum.overall_score, 0.5);
 
-    // Verify GEdit-Bench: text_edit G_SC=4, G_PQ=9 -> G_O = sqrt(36) = 6.0
+    // Verify GEdit-Bench: text_edit G_SC=4, G_PQ=9 -> G_O = sqrt(36) = 6.0;
+    // official Step1X-Edit per-item G_O mean = (9.0 + 6.0) / 2 = 7.50 (NOT biased Jensen sqrt(58.5) = 7.65)
     let gedit_sum = &protos.gedit["m1"];
     assert_eq!(gedit_sum.items_evaluated, 2);
     assert_eq!(gedit_sum.categories["background_replace"].g_o, 9.0);
     assert_eq!(gedit_sum.categories["text_edit"].g_o, 6.0);
-    // Overall: mean G_SC=6.5, mean G_PQ=9.0 -> G_O = sqrt(58.5) ≈ 7.65
     assert_eq!(gedit_sum.overall_g_sc, 6.5);
     assert_eq!(gedit_sum.overall_g_pq, 9.0);
-    assert!((gedit_sum.overall_g_o - 58.5_f64.sqrt()).abs() < 0.02);
+    assert_eq!(gedit_sum.overall_g_o, 7.5);
 
     // Verify VBench-2.0 5-pillar rollup
     let vb = &protos.vbench2["m1"];
@@ -4530,4 +4530,316 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
     assert!(md.contains("## GenEval Structured Constraints"), "missing GenEval section:\n{md}");
     assert!(md.contains("## GEdit-Bench Official Edit Aggregation"), "missing GEdit section:\n{md}");
     assert!(md.contains("## VBench-2.0 5-Pillar Rollup"), "missing VBench-2.0 section:\n{md}");
+}
+
+struct RawScalarScorer {
+    name: String,
+    scalar: f64,
+}
+
+impl crate::metrics::reward::RewardScorer for RawScalarScorer {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn score(
+        &self,
+        _item: &EvalItem,
+        _output: &crate::metrics::reward::MediaOutput,
+        _reference: Option<&RgbImage>,
+    ) -> crate::Result<crate::metrics::reward::ScoreBreakdown> {
+        Ok(crate::metrics::reward::ScoreBreakdown {
+            scalar: self.scalar,
+            components: BTreeMap::new(),
+            notes: None,
+        })
+    }
+}
+
+struct NativeVideoMockVlm {
+    seen_video_paths: std::sync::Mutex<Vec<PathBuf>>,
+    responses: std::sync::Mutex<std::collections::VecDeque<String>>,
+}
+
+impl VlmJudgeBackend for NativeVideoMockVlm {
+    fn name(&self) -> &str {
+        "mock-native-video-vlm"
+    }
+
+    fn supports_native_video(&self) -> bool {
+        true
+    }
+
+    fn complete(&self, request: &VlmRequest) -> crate::Result<String> {
+        self.seen_video_paths
+            .lock()
+            .unwrap()
+            .extend(request.videos.iter().cloned());
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| EvalError::Judge("mock native video VLM exhausted".into()))
+    }
+}
+
+#[test]
+fn v2_adversarial_fixes_dpg_ocr_gedit_reward_arena_and_preset_drift() {
+    use crate::arena::{
+        ArenaConfig, ArenaMatchRecord, ArenaOutcome, build_arena_report, compute_bradley_terry_elo,
+        run_arena,
+    };
+    use crate::metrics::reward::{CompositeRewardScorer, MediaOutput, RewardScorer};
+    use crate::metrics::vlm_judge::PairwiseChoice;
+    use crate::protocols::{
+        MAX_OCR_CHARS, aggregate_dpg_protocol, aggregate_gedit_protocol, aggregate_ocr_protocol,
+        extract_quoted_text, levenshtein_distance, parse_dpg_vqa_response, score_ocr_targets,
+    };
+
+    // 1. DPG-Bench VQA parser rejects partial answers and accepts case-insensitive IDs
+    let dpg_qs = vec![
+        DpgQuestion {
+            id: "q1".to_owned(),
+            question: "Has cat?".to_owned(),
+            parent_ids: vec![],
+            expected: None,
+        },
+        DpgQuestion {
+            id: "q2".to_owned(),
+            question: "Cat is orange?".to_owned(),
+            parent_ids: vec!["q1".to_owned()],
+            expected: None,
+        },
+    ];
+    assert!(
+        parse_dpg_vqa_response(r#"{"answers": {"q1": true}}"#, &dpg_qs).is_err(),
+        "partial DPG response missing q2 must be rejected"
+    );
+    let case_ok =
+        parse_dpg_vqa_response(r#"{"answers": {" Q1 ": true, "Q2": "no"}}"#, &dpg_qs).unwrap();
+    assert_eq!(case_ok.get("q1"), Some(&true));
+    assert_eq!(case_ok.get("q2"), Some(&false));
+
+    // 2. OCR word-boundary exact match ("CAT" vs "SCATTERED"), punctuation-aware word accuracy
+    //    ("HELLO" vs "HELLO, WORLD!"), leading apostrophes ('90s / 'til) + escaped \" quotes,
+    //    and bounded MAX_OCR_CHARS Levenshtein.
+    let cat_vs_scattered = score_ocr_targets(&["CAT".to_owned()], "SCATTERED");
+    assert_eq!(
+        cat_vs_scattered.exact_match_accuracy, 0.0,
+        "CAT must not falsely exact-match substring inside SCATTERED"
+    );
+    assert_eq!(cat_vs_scattered.word_accuracy, 0.0);
+
+    let hello_punct = score_ocr_targets(&["HELLO".to_owned()], "HELLO, WORLD!");
+    assert_eq!(hello_punct.exact_match_accuracy, 1.0);
+    assert_eq!(hello_punct.word_accuracy, 1.0);
+    assert_eq!(hello_punct.normalized_levenshtein, 1.0);
+
+    let quotes_90s = extract_quoted_text(
+        "A '90s arcade poster open 'til dawn reading \"SAY \\\"HI\\\"\" and 'GAME ON'.",
+    );
+    assert_eq!(
+        quotes_90s,
+        vec!["SAY \"HI\"".to_owned(), "GAME ON".to_owned()]
+    );
+
+    let long_a = "a".repeat(MAX_OCR_CHARS + 500);
+    let long_b = "b".repeat(MAX_OCR_CHARS + 500);
+    assert_eq!(levenshtein_distance(&long_a, &long_b), MAX_OCR_CHARS);
+
+    // 3. GEdit-Bench per-item G_O (anti-Jensen) + non-finite filtering across GEdit, DPG, OCR
+    let mut g1 = make_scored_item("m1", EvalTrack::ImageEdit, "e1", 10.0, 0.0, None, false);
+    g1.category = "relighting".to_owned();
+    let mut g2 = make_scored_item("m1", EvalTrack::ImageEdit, "e2", 0.0, 10.0, None, false);
+    g2.category = "relighting".to_owned();
+    let mut g_nan = make_scored_item("m1", EvalTrack::ImageEdit, "e3", 8.0, 8.0, None, false);
+    g_nan.category = "relighting".to_owned();
+    g_nan.vlm.as_mut().unwrap().sc = f64::NAN;
+    let gedit_res = aggregate_gedit_protocol(&[g1, g2, g_nan], &["m1".to_owned()]);
+    let gs = &gedit_res["m1"];
+    assert_eq!(gs.items_evaluated, 2, "NaN item must be excluded");
+    assert_eq!(gs.overall_g_sc, 5.0);
+    assert_eq!(gs.overall_g_pq, 5.0);
+    assert_eq!(
+        gs.overall_g_o, 0.0,
+        "per-item G_O = mean(sqrt(10*0), sqrt(0*10)) = 0.0, NOT sqrt(5*5) = 5.0"
+    );
+    assert_eq!(gs.categories["relighting"].g_o, 0.0);
+
+    let mut dpg_nan = make_scored_item("m1", EvalTrack::TextToImage, "d1", 8.0, 8.0, None, false);
+    dpg_nan.dpg = Some(crate::protocols::DpgItemResult {
+        item_score: f64::NAN,
+        raw_yes_rate: 1.0,
+        nodes_total: 1,
+        nodes_passed: 1,
+        nodes_zeroed_by_parent: 0,
+        nodes: vec![],
+    });
+    assert!(aggregate_dpg_protocol(&[dpg_nan], &["m1".to_owned()]).is_empty());
+
+    let mut ocr_inf = make_scored_item("m1", EvalTrack::TextToImage, "o1", 8.0, 8.0, None, false);
+    ocr_inf.ocr = Some(crate::protocols::OcrItemResult {
+        expected_targets: vec!["A".to_owned()],
+        extracted_text: "A".to_owned(),
+        normalized_levenshtein: f64::INFINITY,
+        exact_match_accuracy: 1.0,
+        word_accuracy: 1.0,
+        per_target: vec![],
+    });
+    assert!(aggregate_ocr_protocol(&[ocr_inf], &["m1".to_owned()]).is_empty());
+
+    // 4. CompositeRewardScorer rejects ±Inf / NaN scalar BEFORE clamping
+    let item = &default_benchmark_suite().items[0];
+    let dummy_media = MediaOutput::Image(PathBuf::from("unused.png"));
+    for bad_scalar in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        let comp = CompositeRewardScorer::new("bad_mix")
+            .with_scorer(
+                1.0,
+                RawScalarScorer {
+                    name: "broken".to_owned(),
+                    scalar: bad_scalar,
+                },
+            )
+            .unwrap();
+        assert!(
+            comp.score(item, &dummy_media, None).is_err(),
+            "CompositeRewardScorer must reject non-finite scalar {bad_scalar} before clamping"
+        );
+    }
+
+    // 5. Arena deduplicates models in compute_bradley_terry_elo, filters invalid/self matches in
+    //    build_arena_report, and anonymizes native video paths in run_arena.
+    let dup_elos = compute_bradley_terry_elo(
+        &["m_a".to_owned(), "m_a".to_owned(), "m_b".to_owned()],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(dup_elos.len(), 2);
+    assert_eq!(dup_elos["m_a"], 1000.0);
+    assert_eq!(dup_elos["m_b"], 1000.0);
+
+    let noisy_matches = vec![
+        ArenaMatchRecord {
+            item_id: "i1".to_owned(),
+            track: EvalTrack::TextToImage,
+            model_a: "m_a".to_owned(),
+            model_b: "m_b".to_owned(),
+            forward_choice: PairwiseChoice::First,
+            swapped_choice: Some(PairwiseChoice::Second),
+            outcome: ArenaOutcome::WinA,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        },
+        // Self-match should be ignored
+        ArenaMatchRecord {
+            item_id: "i2".to_owned(),
+            track: EvalTrack::TextToImage,
+            model_a: "m_a".to_owned(),
+            model_b: "m_a".to_owned(),
+            forward_choice: PairwiseChoice::First,
+            swapped_choice: Some(PairwiseChoice::First),
+            outcome: ArenaOutcome::PositionBiasTie,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        },
+        // Unknown model should be ignored
+        ArenaMatchRecord {
+            item_id: "i3".to_owned(),
+            track: EvalTrack::TextToImage,
+            model_a: "m_a".to_owned(),
+            model_b: "outsider".to_owned(),
+            forward_choice: PairwiseChoice::First,
+            swapped_choice: Some(PairwiseChoice::First),
+            outcome: ArenaOutcome::PositionBiasTie,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        },
+    ];
+    let clean_rep = build_arena_report(
+        "s",
+        "j",
+        VlmRubricPreset::VieScore,
+        true,
+        &["m_a".to_owned(), "m_b".to_owned()],
+        noisy_matches,
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(clean_rep.total_matches, 1);
+    assert_eq!(clean_rep.position_bias_ties, 0);
+    assert_eq!(clean_rep.position_bias_rate, 0.0);
+
+    // Anonymized native video paths in run_arena
+    let dir = tempfile::tempdir().unwrap();
+    let res_dir = dir.path().join("results");
+    let vid_suite = default_video_benchmark_suite();
+    let vid_item = &vid_suite.items[0];
+    let mut mp4_bytes = vec![0u8; 256];
+    mp4_bytes[4..8].copy_from_slice(b"ftyp");
+    for m in ["secret_vid_alpha", "secret_vid_beta"] {
+        let p = res_dir.join(m).join("video").join(format!("{}.mp4", vid_item.id));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, &mp4_bytes).unwrap();
+    }
+    let vid_mock = NativeVideoMockVlm {
+        seen_video_paths: std::sync::Mutex::new(Vec::new()),
+        responses: std::sync::Mutex::new(
+            vec![
+                r#"{"winner": 1, "rationale": "v1"}"#.to_owned(),
+                r#"{"winner": 2, "rationale": "v2"}"#.to_owned(),
+            ]
+            .into(),
+        ),
+    };
+    let vid_arena = run_arena(
+        &vid_mock,
+        &["secret_vid_alpha".to_owned(), "secret_vid_beta".to_owned()],
+        &[vid_item],
+        &res_dir,
+        dir.path(),
+        None,
+        &ArenaConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(vid_arena.total_matches, 1);
+    let seen = vid_mock.seen_video_paths.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    for vp in seen.iter() {
+        let s = vp.to_string_lossy();
+        assert!(
+            !s.contains("secret_vid_alpha") && !s.contains("secret_vid_beta"),
+            "arena leaked model name in native video path: {s}"
+        );
+    }
+
+    // 6. compare_reports emits VLM rubric preset drift warning
+    let make_preset_report = |preset: &str| {
+        let row = make_scored_item("m1", EvalTrack::TextToImage, "t1", 8.5, 8.5, None, false);
+        let mut proto = EvalProtocol::new(
+            "preset_suite",
+            EvalLane::QualityBenchmark,
+            vec![ChangeKind::NewWeights],
+            42,
+        );
+        proto.vlm_judge = "cozy-run:qwen3.6/ask@kakeru".to_owned();
+        proto.vlm_preset = preset.to_owned();
+        let models = vec!["m1".to_owned()];
+        let agg = aggregate_report(std::slice::from_ref(&row), &models, &BTreeMap::new());
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        EvalReport::build(proto, models, vec![EvalTrack::TextToImage], agg, gate, vec![row])
+            .unwrap()
+    };
+    let rep_vie = make_preset_report("viescore");
+    let rep_ur = make_preset_report("unified-reward");
+    let cmp = compare_reports(&rep_vie, &rep_ur, &ComparisonConfig::default()).unwrap();
+    assert!(
+        cmp.warnings
+            .iter()
+            .any(|w| w.contains("VLM rubric preset drift")),
+        "expected VLM rubric preset drift warning, got: {:?}",
+        cmp.warnings
+    );
 }

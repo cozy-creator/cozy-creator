@@ -1814,16 +1814,27 @@ impl CozyLlamaJudge {
                 }
 
                 let mut vid_paths = Vec::with_capacity(req.videos.len());
-                for vid in &req.videos {
+                for (vid_idx, vid) in req.videos.iter().enumerate() {
                     if !vid.is_file() {
                         return Err(EvalError::Judge(format!(
                             "cozy run VLM video input does not exist: {}",
                             vid.display()
                         )));
                     }
-                    let abs_vid = vid
-                        .canonicalize()
-                        .or_else(|_| std::path::absolute(vid))?;
+                    // Stage under an anonymous path inside `tmp_dir` (hardlink, fallback to copy)
+                    // so raw `<results_dir>/<model>/...` paths never leak into `request.json`.
+                    let ext = vid
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
+                        .unwrap_or("mp4");
+                    let staged = tmp_dir
+                        .path()
+                        .join(format!("item_{req_idx:02}_vid_{vid_idx:02}.{ext}"));
+                    if fs::hard_link(vid, &staged).is_err() {
+                        fs::copy(vid, &staged)?;
+                    }
+                    let abs_vid = staged.canonicalize().unwrap_or(staged);
                     vid_paths.push(abs_vid);
                 }
 
