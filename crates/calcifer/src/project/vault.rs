@@ -12,6 +12,10 @@ use super::vault_operation::{self, Progress};
 #[path = "vault_decrypt_tests.rs"]
 mod decrypt_tests;
 
+#[cfg(test)]
+#[path = "vault_locking_tests.rs"]
+mod locking_tests;
+
 pub(super) const BACKING: &str = "project.vault.data";
 const RUNTIME_DIR: &str = ".vault-runtime";
 const RUNTIME_MARKER: &[u8] = b"cozy-project-mount-runtime/1\n";
@@ -111,9 +115,84 @@ fn off_the_workers<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+enum SessionMount {
+    Live(Mounted),
+    #[cfg(test)]
+    Test(TestMount),
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestMount {
+    view: PathBuf,
+    mounted: Arc<AtomicBool>,
+    busy_unmount: Arc<AtomicBool>,
+    forced_end: Arc<AtomicBool>,
+}
+
+impl SessionMount {
+    fn view(&self) -> &FsPath {
+        match self {
+            Self::Live(mount) => mount.view(),
+            #[cfg(test)]
+            Self::Test(mount) => &mount.view,
+        }
+    }
+
+    fn view_now(&self) -> Option<PathBuf> {
+        match self {
+            Self::Live(mount) => mount.view_now(),
+            #[cfg(test)]
+            Self::Test(mount) => Some(mount.view.clone()),
+        }
+    }
+
+    fn is_mounted(&self) -> project_mount::Result<bool> {
+        match self {
+            Self::Live(mount) => mount.is_mounted(),
+            #[cfg(test)]
+            Self::Test(mount) => Ok(mount.mounted.load(Ordering::Acquire)),
+        }
+    }
+
+    fn reconcile(&mut self) -> project_mount::Result<()> {
+        match self {
+            Self::Live(mount) => mount.reconcile(),
+            #[cfg(test)]
+            Self::Test(_) => Ok(()),
+        }
+    }
+
+    fn try_unmount(&mut self) -> project_mount::Result<()> {
+        match self {
+            Self::Live(mount) => mount.try_unmount(),
+            #[cfg(test)]
+            Self::Test(mount) => {
+                if mount.busy_unmount.load(Ordering::Acquire) {
+                    return Err(project_mount::Error::Busy(mount.view.clone()));
+                }
+                mount.mounted.store(false, Ordering::Release);
+                Ok(())
+            }
+        }
+    }
+
+    fn end(&mut self) -> project_mount::Result<()> {
+        match self {
+            Self::Live(mount) => mount.end(),
+            #[cfg(test)]
+            Self::Test(mount) => {
+                mount.forced_end.store(true, Ordering::Release);
+                mount.mounted.store(false, Ordering::Release);
+                Ok(())
+            }
+        }
+    }
+}
+
 struct Session {
     identity: MountIdentity,
-    mount: Mounted,
+    mount: SessionMount,
     secret: ProjectSecret,
     keybag: Keybag,
     idle: u64,
@@ -1140,9 +1219,9 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     let folder = (!cfg!(windows)).then(|| platform::watch::Watcher::new("vault-folder", &[(root, platform::watch::Writes::None)], stir)
         .inspect_err(|e| tracing::warn!("{}: its folder's removal is seen at its next deadline: {e}", root.display()))
         .ok()).flatten();
-    let session = Session { identity: MountIdentity(Arc::new(())), mount: mounted, secret, keybag, idle, maximum, timer: timer(idle, maximum), active_ms: super::now_ms(), began_ms: super::now_ms(), closing: false, readable: Arc::new(AtomicBool::new(true)), runtime, _folder: folder };
     // Its supervisor's exit is its mount's end: a lock, its provider dying, an unmount from outside.
-    let supervisor = session.mount.supervisor();
+    let supervisor = mounted.supervisor();
+    let session = Session { identity: MountIdentity(Arc::new(())), mount: SessionMount::Live(mounted), secret, keybag, idle, maximum, timer: timer(idle, maximum), active_ms: super::now_ms(), began_ms: super::now_ms(), closing: false, readable: Arc::new(AtomicBool::new(true)), runtime, _folder: folder };
     SESSIONS.lock().expect("vault sessions").insert(root.to_owned(), Arc::new(Mutex::new(session)));
     forget_said(root);
     match supervisor {
@@ -1250,14 +1329,32 @@ fn save_first(root: &FsPath, within: Duration) -> usize {
     tokio::runtime::Handle::current().block_on(crate::events::save_first(&[id], within))
 }
 
+/// Whether a vault close commits to locking (`SIGTERM` / explicit lock / deadline lock / conversion)
+/// or is abortable (`POST /v1/down`, `cozy update` / `cozy restart`), where a busy vault must refuse
+/// cleanly without stranding any session in `"locking"`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseMode {
+    Abortable,
+    Commit,
+}
+
 /// A run still writing into the project, as a deadline's or a stop's lock waits on it (cl-1060). It names no run and no project:
 /// this refusal is logged, outside the project.
-fn saving(api: &Arc<Api>, root: &FsPath) -> Option<Error> {
-    let projects = api.projects.now_open();
-    let project = projects.iter().find(|project| project.root == root)?;
-    api.calcifer.writing_into(&project.id)?;
-    holds(root, RUNS);
-    Some(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; it locks once that's done"))
+fn saving(api: &Arc<Api>, root: &FsPath, mode: CloseMode) -> Option<Error> {
+    let id = project_id(root).or_else(|| {
+        let projects = api.projects.now_open();
+        projects.iter().find(|project| project.root == root).map(|project| project.id.clone())
+    })?;
+    api.calcifer.writing_into(&id)?;
+    match mode {
+        CloseMode::Commit => {
+            holds(root, RUNS);
+            Some(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; it locks once that's done"))
+        }
+        CloseMode::Abortable => {
+            Some(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; retry after it finishes"))
+        }
+    }
 }
 
 /// Before a lock closes the machine's side of the project (cl-1060), which forgets what the machine still holds for it: every
@@ -1271,7 +1368,11 @@ fn saving(api: &Arc<Api>, root: &FsPath) -> Option<Error> {
 /// `EXPORT_SILENCE`, so the vault locks close to its deadline; its outputs read lost, saying local didn't answer. Still is judged by
 /// progress, from the later of its last bytes and the drain's start: a save whose bytes still come lands, and so does one from a
 /// local that came back as the drain began (review 6939581151).
-fn drain_saves(api: &Arc<Api>, root: &FsPath, mut local_gone: bool, mut saving: impl FnMut()) -> Result<(Vec<String>, Vec<String>), Error> {
+fn drain_saves(api: &Arc<Api>, root: &FsPath, local_gone: bool, saving: impl FnMut()) -> Result<(Vec<String>, Vec<String>), Error> {
+    drain_saves_while(api, root, local_gone, saving, || true, false)
+}
+
+fn drain_saves_while(api: &Arc<Api>, root: &FsPath, mut local_gone: bool, mut saving: impl FnMut(), keep_going: impl Fn() -> bool, acquire_lock: bool) -> Result<(Vec<String>, Vec<String>), Error> {
     let journal = |_: crate::store::StoreError| error("project_journal", "the project journal could not be checked");
     let projects = api.projects.now_open();
     let Some(project) = projects.iter().find(|project| project.root == root).cloned() else { return Ok((vec![], vec![])) };
@@ -1282,6 +1383,7 @@ fn drain_saves(api: &Arc<Api>, root: &FsPath, mut local_gone: bool, mut saving: 
     let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut asking = false;
     loop {
+        if !keep_going() { return Ok((vec![], vec![])); }
         // Its journal read waits its turn on the project, behind a transition that has it.
         let (owed, from_local) = {
             let store = owner.store().map_err(journal)?;
@@ -1323,10 +1425,16 @@ fn drain_saves(api: &Arc<Api>, root: &FsPath, mut local_gone: bool, mut saving: 
             false => api.calcifer.export_moving(id),
         };
         if owed.iter().any(|(id, _)| still_moving(id)) {
-            std::thread::sleep(Duration::from_millis(250));
+            if stirred_until(Instant::now() + Duration::from_millis(250), || !keep_going()) {
+                return Ok((vec![], vec![]));
+            }
             continue;
         }
         // Silent past `EXPORT_SILENCE`: cut, said so on the run and its items.
+        // When called without `operating(root)` (e.g. `lock_lapsed`), acquire it before any destructive
+        // export cancellation/failure and re-check `keep_going()` so an in-place unlock can never race.
+        let _operation = acquire_lock.then(|| operating(root));
+        if !keep_going() { return Ok((vec![], vec![])); }
         let ids: Vec<crate::RunId> = owed.iter().map(|(id, _)| id.clone()).collect();
         api.calcifer.end_exports_of(&ids);
         let store = owner.store().map_err(journal)?;
@@ -1334,6 +1442,7 @@ fn drain_saves(api: &Arc<Api>, root: &FsPath, mut local_gone: bool, mut saving: 
         for (id, number) in owed {
             let Ok(Some(row)) = store.run(id.as_str()) else { continue };
             let items = store.outputs_to_export(id.as_str()).unwrap_or_default();
+            if items.is_empty() { continue; }
             crate::outputs::drop_partials(&row, &items);
             // Its machine keeps the outputs: owed, saved when it answers (a rental's paid work is never thrown away).
             if row.machine.as_deref() != Some("local") {
@@ -1411,14 +1520,50 @@ fn unsaid(root: &FsPath) {
 }
 
 fn close(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Result<(), Error> {
+    close_with_mode(api, root, transition, CloseMode::Commit)
+}
+
+fn close_with_mode(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, mode: CloseMode) -> Result<(), Error> {
     // Under the project's turn and before anything is revoked: a run that still writes into it (one `drain_saves` didn't see
     // start) holds it (cl-1060).
-    if let Some(error) = saving(api, root) { return Err(error); }
+    if let Some(error) = saving(api, root, mode) { return Err(error); }
+    let was_closing = held(root).is_some_and(|session| session.lock().expect("vault session").closing);
     if let Some(session) = held(root) {
         let mut session = session.lock().expect("vault session");
         mark_closing(&mut session);
     }
-    vault_operation::revoke(root);
+    if mode == CloseMode::Commit {
+        vault_operation::revoke(root);
+    }
+    let result = close_marked(api, root, transition, mode);
+    if result.is_err() && mode == CloseMode::Abortable && !was_closing {
+        restore_session_after_abort(root);
+    }
+    result
+}
+
+fn restore_session_after_abort(root: &FsPath) {
+    let Some(session) = held(root) else { return };
+    let restored = {
+        let mut session = session.lock().expect("vault session");
+        if expired(&session) || !session.mount.is_mounted().unwrap_or(false) {
+            None
+        } else {
+            session.closing = false;
+            session.readable = Arc::new(AtomicBool::new(true));
+            Some(session.secret.project_id().to_owned())
+        }
+    };
+    if let Some(id) = restored {
+        HOLDING.lock().expect("vault holders").remove(root);
+        LOCK_NEXT.lock().expect("lock next").remove(root);
+        forget_said(root);
+        crate::events::project_vault(&id, "unlocked");
+        stir();
+    }
+}
+
+fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, mode: CloseMode) -> Result<(), Error> {
     // A lock never waits on a machine that doesn't answer (cl-1064): the project's runs on local settle here as the lock ends them,
     // and what local ran in its view is owed a clean-up for when it answers.
     let unanswered = settle_unanswered(api, root, Some(transition))?;
@@ -1465,6 +1610,9 @@ fn close(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Resul
         }
         if matches!(sealed, crate::private_io::Sealed::Closed) { retire_runtime(&session.runtime)?; }
         drop(session);
+        if mode == CloseMode::Abortable {
+            vault_operation::revoke(root);
+        }
         SESSIONS.lock().expect("vault sessions").remove(root);
         LOCK_NEXT.lock().expect("lock next").remove(root);
         HOLDING.lock().expect("vault holders").remove(root);
@@ -1639,16 +1787,69 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
 /// How long a forced close asks the machine to seal the project before it lets go of it, owed.
 const FORCE_ASK: Duration = Duration::from_secs(5);
 
+/// All-or-nothing preflight check for an abortable stop (`POST /v1/down`, `cozy update` / `cozy restart`):
+/// refuses before marking any session closing or closing any earlier vault.
+fn preflight_abortable_close(api: &Arc<Api>, root: &FsPath) -> Result<(), Error> {
+    let missing = |name: &str| fs::symlink_metadata(root.join(name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if missing(KEYBAG_FILE) && missing(BACKING) {
+        return Ok(());
+    }
+    if let Some(id) = project_id(root) && api.calcifer.writing_into(&id).is_some() {
+        return Err(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; retry after it finishes"));
+    }
+    if uploads_going(root) {
+        return Err(Error::new(Kind::Conflict, "project_busy", "an upload into the project is still going; retry after it finishes"));
+    }
+    if crate::local_code::private_process_active(root) {
+        return Err(Error::new(Kind::Conflict, "project_busy", "a project tool is still running; retry after it finishes"));
+    }
+    let mounted = !encrypted(root) || held(root).is_some_and(|session| session.lock().expect("vault session").mount.is_mounted().unwrap_or(false));
+    for project in api.projects.now_open().iter().filter(|project| project.root == root) {
+        if api.calcifer.writing_into(&project.id).is_some() {
+            return Err(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; retry after it finishes"));
+        }
+        if project.walking.try_lock().map_or(true, |walking| *walking)
+            || project.moving.try_lock().is_err()
+            || project.cutting.try_lock().is_err()
+        {
+            return Err(Error::new(Kind::Conflict, "project_busy", "The project is rendering, cutting or transferring files.").remedy("Wait for project work to finish, then retry."));
+        }
+        if mounted {
+            let inspection = inspection(root)?;
+            let store = api.projects.inspection_store(api, &project.id, &inspection)?;
+            if !store.unsettled().map_err(|_| error("project_journal", "the project journal could not be checked"))?.is_empty()
+                || !store.unsettled_here().map_err(|_| error("project_journal", "the project journal could not be checked"))?.is_empty()
+                || !store.exports_owed().map_err(|_| error("project_journal", "the project journal could not be checked"))?.is_empty()
+            {
+                return Err(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; retry after it finishes"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Every open vault closed, as a stop (`cozy restart`, an update, a service manager) closes them: each waits its turn on its project up to `until`.
-pub(crate) fn close_all(api: &Arc<Api>, until: Instant) -> Result<(), Error> {
+/// When `commit` is false (`POST /v1/down`), runs an all-or-nothing preflight across every open vault first and restores any still-mounted session
+/// if a late close step fails before unmount, so a refused stop never strands a vault in `"locking"`.
+pub(crate) fn close_all(api: &Arc<Api>, until: Instant, commit: bool) -> Result<(), Error> {
+    let mode = if commit { CloseMode::Commit } else { CloseMode::Abortable };
     let roots: Vec<_> = SESSIONS.lock().expect("vault sessions").keys().cloned().collect();
+    if mode == CloseMode::Abortable {
+        for root in &roots {
+            preflight_abortable_close(api, root)?;
+        }
+    }
     for root in roots {
         let _operation = operating(&root);
         if end_if_gone(api, &root) { continue; }
-        if let Some(session) = held(&root) { mark_closing(&mut session.lock().expect("vault session")); }
+        if mode == CloseMode::Commit
+            && let Some(session) = held(&root)
+        {
+            mark_closing(&mut session.lock().expect("vault session"));
+        }
         drain_saves(api, &root, false, || {})?;
         let transition = transition(api, &root, Closing::Closes, until)?;
-        close(api, &root, &transition)?;
+        close_with_mode(api, &root, &transition, mode)?;
         // No answer carries what this close says (logged as it was said): never the project's next one.
         unsaid(&root);
     }
@@ -1809,30 +2010,41 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
 /// Its pages aren't asked to send what they typed: a lapsed view takes no write. `unanswered`: its runs on a local that doesn't answer
 /// held it past its limit (cl-1064), a deadline lock too.
 fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
-    // An explicit operation going finishes first: a lock ends the session itself.
-    let _operation = operating(root);
     let still_needs = || held(root).is_some_and(|session| lapsed(&session.lock().expect("vault session")));
-    if !still_needs() { return; }
-    // A run its machine hasn't begun doesn't keep it open past its deadline (cl-1082): it ends before anything else, before a queued
-    // run can begin. An explicit lock (closing) has ended the project's runs its own way.
-    let clocked = unanswered || held(root).is_some_and(|session| { let session = session.lock().expect("vault session"); !session.closing && expired(&session) });
-    if let Some(id) = project_id(root).filter(|_| clocked)
-        && let Err(failure) = api.calcifer.end_unstarted(&id).map_err(refused(root, "run_cancel", "the project's runs not begun could not be ended"))
+    // An explicit operation going finishes first: a lock ends the session itself.
     {
+        let _operation = operating(root);
+        if !still_needs() { return; }
+        // A run its machine hasn't begun doesn't keep it open past its deadline (cl-1082): it ends before anything else, before a queued
+        // run can begin. An explicit lock (closing) has ended the project's runs its own way.
+        let clocked = unanswered || held(root).is_some_and(|session| { let session = session.lock().expect("vault session"); !session.closing && expired(&session) });
+        if let Some(id) = project_id(root).filter(|_| clocked)
+            && let Err(failure) = api.calcifer.end_unstarted(&id).map_err(refused(root, "run_cancel", "the project's runs not begun could not be ended"))
+        {
+            lock_failed(root, &failure);
+        }
+        // Its runs on a local that doesn't answer settle here, before its gate, as an explicit lock's do (cl-1064): a client following one
+        // holds the gate until it settles, and it settles only when the lock gives up on local.
+        if clocked && let Err(failure) = settle_unanswered(api, root, None) { lock_failed(root, &failure); }
+    }
+    // Never hold `operating(root)` across `drain_saves` waits: an explicit unlock can preempt cleanly at any point,
+    // while destructive export cuts re-acquire `operating(root)` and re-check `still_needs()`.
+    if let Err(failure) = drain_saves_while(api, root, unanswered, || {}, still_needs, true) {
+        if !still_needs() { return; }
         lock_failed(root, &failure);
     }
-    // Its runs on a local that doesn't answer settle here, before its gate, as an explicit lock's do (cl-1064): a client following one
-    // holds the gate until it settles, and it settles only when the lock gives up on local.
-    if clocked && let Err(failure) = settle_unanswered(api, root, None) { lock_failed(root, &failure); }
-    // What its runs still owe lands first, judged by progress (cl-1060); then the project's turn, and `close` revokes nothing while
-    // a writer is still active.
-    if let Err(failure) = drain_saves(api, root, unanswered, || {}) { lock_failed(root, &failure); }
+    const LOCK_LAPSED_SLICE: Duration = Duration::from_millis(250);
     let until = Instant::now() + LOCK_FORCE;
     let mut stirs = STIRS.subscribe();
     loop {
         // What ends from here, the attempt's own doing included, is seen: no holder's end goes unheard.
         stirs.borrow_and_update();
-        let failure = match transition(api, root, Closing::Closes, until) {
+        let operation = operating(root);
+        if !still_needs() { return; }
+        // Cap each single attempt under `operating(root)` to a short slice so an explicit unlock never blocks
+        // behind `LOCK_FORCE` even when a `Gate` reader or `forget_with()` wait is active.
+        let slice = until.min(Instant::now() + LOCK_LAPSED_SLICE);
+        let failure = match transition(api, root, Closing::Closes, slice) {
             Ok(transition) => {
                 let closed = close(api, root, &transition);
                 // No answer carries what a deadline's lock says (logged as it was said): never the project's next one. Cleared after
@@ -1847,14 +2059,39 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
             Err(failure) => failure,
         };
         if !still_needs() { return; }
+        let timed_out_slice = Instant::now() >= slice && Instant::now() < until;
         lock_failed(root, &failure);
         // Another program with a file open in its view says nothing as it lets go, so no stir can tell; its close is forced at the bound.
         // Cozy's own file there ends with its use, which stirs: tried again then.
         let view = held(root).map(|session| session.lock().expect("vault session").mount.view().to_owned());
         let files = HOLDING.lock().expect("vault holders").get(root) == Some(&FILES) && !view.is_some_and(|view| own_files(&view));
-        let stirred = !files && Instant::now() < until && block_on(Some(until), stirs.changed()).is_some();
+        if timed_out_slice && !files {
+            // Discard stirs from inside the timed-out slice before dropping `operating(root)`, so we genuinely
+            // yield for `pause` instead of waking immediately and stealing `operating(root)` back from a waiting unlock.
+            stirs.borrow_and_update();
+            drop(operation);
+            let pause = until.min(Instant::now() + Duration::from_millis(50));
+            let _ = block_on(Some(pause), stirs.changed());
+            if !still_needs() { return; }
+            continue;
+        }
+        // Release `operating(root)` before waiting so an explicit unlock never blocks behind `LOCK_FORCE`.
+        drop(operation);
+        if files {
+            while Instant::now() < until {
+                if !still_needs() { return; }
+                if block_on(Some(until), stirs.changed()).is_none() { break; }
+            }
+            let _operation = operating(root);
+            if !still_needs() { return; }
+            force_close(api, root, &still_holding(api, root, &failure));
+            return unsaid(root);
+        }
+        let stirred = Instant::now() < until && block_on(Some(until), stirs.changed()).is_some();
+        if !still_needs() { return; }
         if !stirred {
-            if files { block_on(Some(until), std::future::pending::<()>()); }
+            let _operation = operating(root);
+            if !still_needs() { return; }
             force_close(api, root, &still_holding(api, root, &failure));
             return unsaid(root);
         }
@@ -1944,6 +2181,12 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         ended = end_work(&api, &root)?;
         // Its runs on a local that doesn't answer settle here now (cl-1064), so the lock goes on rather than wait for them.
         unanswered = settle_unanswered(api, root, None)?;
+        // Give cancelled runs a bounded window to settle cleanly before draining saves and closing,
+        // so locking a project with in-process runs normally completes in `"locked"`.
+        if !ended.is_empty() && !unanswered {
+            progress.phase("ending its runs");
+            stirred_until(Instant::now() + LOCK_DRAIN, || runs_settled(api, root));
+        }
         // What the project's runs still owe lands before the machine's side closes, judged by progress (cl-1060).
         (cut, deferred) = drain_saves(api, root, false, || progress.phase("saving its outputs first"))?;
         // A request still holds the project: its view is revoked, and the sweeper locks once it ends.
@@ -2101,11 +2344,17 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     session.began_ms = super::now_ms(); session.active_ms = session.began_ms;
                     session.idle = ask.idle_timeout_s.unwrap_or(DEFAULT_IDLE); session.maximum = ask.max_duration_s.unwrap_or(0);
                     session.timer = timer(session.idle, session.maximum);
+                    drop(session);
+                    LOCK_NEXT.lock().expect("lock next").remove(root);
+                    HOLDING.lock().expect("vault holders").remove(root);
+                    forget_said(root);
                     stir();
                 } else {
                     session.mount.try_unmount().map_err(provider)?;
                     drop(session);
                     SESSIONS.lock().expect("vault sessions").remove(root);
+                    LOCK_NEXT.lock().expect("lock next").remove(root);
+                    HOLDING.lock().expect("vault holders").remove(root);
                     mount(api, root, keybag, secret, ask)?;
                 }
             } else { mount(api, root, keybag, secret, ask)?; }
@@ -2215,6 +2464,30 @@ fn say(root: &FsPath, what: &'static str, said: impl FnOnce() -> String) {
     if times.get(&(root.to_owned(), what)).is_some_and(|at| now.duration_since(*at) < Duration::from_secs(10)) { return; }
     times.insert((root.to_owned(), what), now);
     tracing::warn!("{}: {}", root.display(), said());
+}
+
+/// Whether every run of the project at `root` has finished writing and settled in its journal.
+fn runs_settled(api: &Arc<Api>, root: &FsPath) -> bool {
+    if let Some(id) = project_id(root) && api.calcifer.writing_into(&id).is_some() {
+        return false;
+    }
+    let mounted = !encrypted(root) || held(root).is_some_and(|session| session.lock().expect("vault session").mount.is_mounted().unwrap_or(false));
+    if !mounted {
+        return true;
+    }
+    for project in api.projects.now_open().iter().filter(|project| project.root == root) {
+        if api.calcifer.writing_into(&project.id).is_some() {
+            return false;
+        }
+        let Ok(inspection) = inspection(root) else { return false };
+        let Ok(store) = api.projects.inspection_store(api, &project.id, &inspection) else { return false };
+        if !store.unsettled().is_ok_and(|runs| runs.is_empty())
+            || !store.unsettled_here().is_ok_and(|runs| runs.is_empty())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Request cancellation in the owning journal before the exclusive close gate,

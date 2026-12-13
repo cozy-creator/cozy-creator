@@ -51,9 +51,9 @@ pub(crate) async fn address(ctx: &Context) -> Result<api::calcifer::project::Add
     })
 }
 
-/// `read`, with a locked project unlocked first at a terminal, as `cozy open` does (cl-1002): every verb goes on. `--json` and pipes never
-/// ask for a credential: they get `project_locked`, which names `cozy vault unlock`. A project busy locking or converting is not locked:
-/// its refusal stands, and nothing is asked.
+/// `read`, with a locked or pending-lock project unlocked first at a terminal, as `cozy open` does (cl-1002): every verb goes on.
+/// `--json` and pipes never ask for a credential: they get `project_locked`, which names `cozy vault unlock`. A project busy
+/// converting (`storage_update_required`) is not unlocked here: its refusal stands, and nothing is asked.
 async fn unlocking<T, F, Fut>(ctx: &Context, directory: Option<PathBuf>, read: F) -> Result<T, Error>
 where
     F: Fn() -> Fut,

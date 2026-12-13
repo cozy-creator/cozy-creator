@@ -77,9 +77,13 @@ fn retire(operation: &Operation) {
 
 pub(super) fn revoke(root: &std::path::Path) {
     for operation in OPERATIONS.lock().expect("vault operations").values().filter(|operation| operation.root.lock().expect("vault operation root").as_deref() == Some(root)) {
-        operation.locked.store(true, Ordering::Release);
         let completed = terminal(&operation.events.borrow());
-        if completed { retire(operation); }
+        if completed {
+            operation.locked.store(true, Ordering::Release);
+            retire(operation);
+        } else if operation.action != "unlock" {
+            operation.locked.store(true, Ordering::Release);
+        }
     }
 }
 

@@ -160,7 +160,7 @@ impl Api {
         *stopping = true;
         // Each vault waits its turn as an explicit lock does: a person waits on `cozy restart`.
         let until = std::time::Instant::now() + crate::project::vault::LOCK_DRAIN;
-        if let Err(error) = tokio::task::block_in_place(|| crate::project::vault::close_all(self, until)) {
+        if let Err(error) = tokio::task::block_in_place(|| crate::project::vault::close_all(self, until, keep_admission_closed)) {
             *stopping = was_stopping || keep_admission_closed;
             return Err(error);
         }
@@ -222,6 +222,11 @@ impl Api {
     /// True once Calcifer is stopping: what ends every stream.
     pub(crate) fn stop_signal(&self) -> watch::Receiver<bool> {
         self.stop.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn is_stopping(&self) -> bool {
+        *self.stopping.read().await
     }
 
     pub(crate) fn stopped(&self) -> impl Future<Output = ()> + use<> {

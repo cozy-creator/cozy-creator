@@ -417,7 +417,7 @@ impl From<StoreError> for Stop {
 
 /// A driver's task going (cl-1060), gone with the task however it ends: an entry in `drivers` with no task behind it (a drive asked
 /// after close) or one whose task ended counts for nothing.
-struct Driving {
+pub(crate) struct Driving {
     calcifer: Arc<Calcifer>,
     id: RunId,
 }
@@ -426,6 +426,7 @@ impl Drop for Driving {
     fn drop(&mut self) {
         lock(&self.calcifer.driving).remove(&self.id);
         lock(&self.calcifer.let_go).remove(&self.id);
+        crate::project::vault::stir();
     }
 }
 
@@ -762,6 +763,11 @@ impl Calcifer {
     fn driving(self: &Arc<Self>, id: &RunId) -> Driving {
         lock(&self.driving).insert(id.clone());
         Driving { calcifer: self.clone(), id: id.clone() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_driving(self: &Arc<Self>, id: &RunId) -> Driving {
+        self.driving(id)
     }
 
     /// The routed runs of `project`.
