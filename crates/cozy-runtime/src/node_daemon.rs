@@ -419,6 +419,8 @@ pub struct NodeDaemonState {
     shared_flux2_vae: SharedFlux2VaeCache,
     next_lane_id: AtomicU64,
     demotable_models: Mutex<BTreeMap<(u64, String), Arc<dyn DemotableLaneModel>>>,
+    cuda_poisoned: AtomicBool,
+    cuda_poisoned_reason: Mutex<Option<String>>,
 }
 
 impl NodeDaemonState {
@@ -440,7 +442,37 @@ impl NodeDaemonState {
             shared_flux2_vae: SharedFlux2VaeCache::new(),
             next_lane_id: AtomicU64::new(1),
             demotable_models: Mutex::new(BTreeMap::new()),
+            cuda_poisoned: AtomicBool::new(false),
+            cuda_poisoned_reason: Mutex::new(None),
         })
+    }
+
+    /// Latch this OS process's CUDA context as permanently poisoned after a sticky fatal driver
+    /// fault (`CUDA_ERROR_ILLEGAL_ADDRESS`, `CUDA_ERROR_LAUNCH_FAILED`, etc.) so neither this
+    /// lane nor any sibling lane serves another job before process exit.
+    pub fn mark_cuda_poisoned(&self, reason: impl Into<String>) {
+        let mut guard = self
+            .cuda_poisoned_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(reason.into());
+        }
+        drop(guard);
+        self.cuda_poisoned.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once any lane in this process has hit a sticky fatal CUDA driver fault.
+    pub fn is_cuda_poisoned(&self) -> bool {
+        self.cuda_poisoned.load(Ordering::Acquire)
+    }
+
+    /// First sticky CUDA fault reason recorded for this process, if poisoned.
+    pub fn cuda_poisoned_reason(&self) -> Option<String> {
+        self.cuda_poisoned_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Allocate a unique monotonic lane identifier inside this daemon process.
@@ -857,18 +889,18 @@ impl NodeDaemon {
                 std::io::Error::other("failed to open current process handle for IPC accept")
             })?;
         let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
-        while !self.shutdown.load(Ordering::Acquire) {
+        while !self.shutdown.load(Ordering::Acquire) && !self.state.is_cuda_poisoned() {
             workers.retain(|h| !h.is_finished());
             let stream = match listener.accept_unless(&own) {
                 Ok(Some(stream)) => stream,
                 Ok(None) => break,
-                Err(err) if self.shutdown.load(Ordering::Acquire) => {
+                Err(err) if self.shutdown.load(Ordering::Acquire) || self.state.is_cuda_poisoned() => {
                     let _ = err;
                     break;
                 }
                 Err(err) => return Err(Error::Io(err.into())),
             };
-            if self.shutdown.load(Ordering::Acquire) {
+            if self.shutdown.load(Ordering::Acquire) || self.state.is_cuda_poisoned() {
                 break;
             }
             let lane_id = self.state.allocate_lane_id();

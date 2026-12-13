@@ -28,6 +28,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value as Json;
 use tensorfs::format::decode::elem;
@@ -43,6 +44,59 @@ use crate::vision::{MtmdVisionContext, VisionError};
 
 /// Subdirectory under the trusted executor `root` holding synthesized `mmproj` GGUF files.
 pub const MMPROJ_CACHE_DIR: &str = "mmproj-cache";
+
+/// Default maximum total size of cached `mmproj` `.gguf` files under `<root>/mmproj-cache/` (8 GiB).
+///
+/// Override via `COZY_LLM_MMPROJ_CACHE_MAX_BYTES` or `COZY_LLM_MMPROJ_CACHE_MAX_GIB`.
+pub const DEFAULT_MAX_MMPROJ_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Environment variable configuring the byte cap of `<root>/mmproj-cache/`.
+pub const ENV_MMPROJ_CACHE_MAX_BYTES: &str = "COZY_LLM_MMPROJ_CACHE_MAX_BYTES";
+
+/// Orphaned `.tmp-mmproj-*` files older than this age (15 minutes) are removed during pruning.
+const STALE_MMPROJ_TMP_AGE: Duration = Duration::from_secs(900);
+
+/// Configuration governing `<root>/mmproj-cache/` bounded LRU disk retention.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MmprojCacheConfig {
+    pub max_cache_bytes: u64,
+}
+
+impl Default for MmprojCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_cache_bytes: DEFAULT_MAX_MMPROJ_CACHE_BYTES,
+        }
+    }
+}
+
+impl MmprojCacheConfig {
+    /// Load configuration from defaults plus optional environment overrides:
+    /// - `COZY_LLM_MMPROJ_CACHE_MAX_BYTES`
+    /// - `COZY_LLM_MMPROJ_CACHE_MAX_GIB`
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(raw) = std::env::var(ENV_MMPROJ_CACHE_MAX_BYTES)
+            && let Ok(bytes) = raw.trim().parse::<u64>()
+        {
+            cfg.max_cache_bytes = bytes;
+        } else if let Ok(raw) = std::env::var("COZY_LLM_MMPROJ_CACHE_MAX_GIB")
+            && let Ok(gib) = raw.trim().parse::<u64>()
+        {
+            cfg.max_cache_bytes = gib.saturating_mul(1024 * 1024 * 1024);
+        }
+        cfg
+    }
+}
+
+/// Summary returned by [`prune_mmproj_cache`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MmprojCachePruneResult {
+    pub evicted_files: usize,
+    pub evicted_bytes: u64,
+    pub removed_stale_tmps: usize,
+    pub remaining_bytes: u64,
+}
 
 /// GGUF binary version emitted by the synthesizer.
 const GGUF_VERSION: u32 = 3;
@@ -556,12 +610,190 @@ fn try_validate_cached_bundled_file(
     let mut prefix = [0u8; 24];
     f.read_exact(&mut prefix).ok()?;
     validate_gguf_magic_header(&prefix).ok()?;
+    touch_mmproj_lru_mtime(&canonical);
     Some(BundledMmprojResult {
         path: canonical,
         cache_hit: true,
         source_label: source_label.to_owned(),
         bytes_on_disk: meta.len(),
     })
+}
+
+/// Minimum age before a cache hit refreshes a file's `mtime` via `set_times` (avoids redundant
+/// metadata writes on rapid back-to-back hits while keeping 1-second LRU ordering accuracy).
+const LRU_MTIME_TOUCH_MIN_AGE: Duration = Duration::from_secs(1);
+
+fn touch_mmproj_lru_mtime(path: &Path) {
+    let now = SystemTime::now();
+    if let Ok(meta) = fs::metadata(path)
+        && let Ok(mtime) = meta.modified()
+        && now.duration_since(mtime).unwrap_or_default() < LRU_MTIME_TOUCH_MIN_AGE
+    {
+        return;
+    }
+    let times = fs::FileTimes::new().set_modified(now);
+    let _ = platform::durable::set_times(path, times);
+}
+
+fn is_mmproj_temp_filename(name: &str) -> bool {
+    name.starts_with(".tmp-mmproj-")
+        || name.starts_with(".tmp")
+        || name.contains(".tmp.")
+        || name.ends_with(".tmp")
+}
+
+fn cleanup_stale_mmproj_temps_at(cache_dir: &Path, now: SystemTime, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_mmproj_temp_filename(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(mtime).unwrap_or_default() >= max_age
+            && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Enforce a bounded LRU byte cap over `<root>/mmproj-cache/` (oldest `mtime` evicted first),
+/// removing orphaned stale `.tmp-mmproj-*` files while NEVER evicting `protect` (the currently
+/// requested or newly written `mmproj` file).
+pub fn prune_mmproj_cache(
+    cache_dir: &Path,
+    protect: Option<&Path>,
+    max_cache_bytes: u64,
+) -> MmprojCachePruneResult {
+    prune_mmproj_cache_at(
+        cache_dir,
+        protect,
+        max_cache_bytes,
+        SystemTime::now(),
+        STALE_MMPROJ_TMP_AGE,
+    )
+}
+
+fn prune_mmproj_cache_at(
+    cache_dir: &Path,
+    protect: Option<&Path>,
+    max_cache_bytes: u64,
+    now: SystemTime,
+    stale_tmp_age: Duration,
+) -> MmprojCachePruneResult {
+    let Ok(dir_meta) = fs::symlink_metadata(cache_dir) else {
+        return MmprojCachePruneResult::default();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return MmprojCachePruneResult::default();
+    }
+
+    let removed_stale_tmps = cleanup_stale_mmproj_temps_at(cache_dir, now, stale_tmp_age);
+    let protect_canonical = protect.and_then(|p| fs::canonicalize(p).ok());
+
+    struct Entry {
+        path: PathBuf,
+        bytes: u64,
+        mtime: SystemTime,
+    }
+
+    let Ok(read_dir) = fs::read_dir(cache_dir) else {
+        return MmprojCachePruneResult {
+            removed_stale_tmps,
+            ..MmprojCachePruneResult::default()
+        };
+    };
+
+    let mut evictable = Vec::new();
+    let mut protected_bytes = 0u64;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".gguf") || is_mmproj_temp_filename(name_str) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let is_protected = protect.is_some_and(|p| {
+            path == p
+                || (protect_canonical.is_some()
+                    && fs::canonicalize(&path).ok() == protect_canonical)
+        });
+        if is_protected {
+            protected_bytes = protected_bytes.saturating_add(meta.len());
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        evictable.push(Entry {
+            path,
+            bytes: meta.len(),
+            mtime,
+        });
+    }
+
+    evictable.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+    let mut total_bytes: u64 = protected_bytes
+        .saturating_add(evictable.iter().map(|e| e.bytes).sum::<u64>());
+    let mut evicted_files = 0usize;
+    let mut evicted_bytes = 0u64;
+
+    for entry in evictable {
+        if total_bytes <= max_cache_bytes {
+            break;
+        }
+        match fs::remove_file(&entry.path) {
+            Ok(()) => {
+                total_bytes = total_bytes.saturating_sub(entry.bytes);
+                evicted_files += 1;
+                evicted_bytes = evicted_bytes.saturating_add(entry.bytes);
+                tracing::info!(
+                    evicted_path = %entry.path.display(),
+                    evicted_mib = entry.bytes / (1024 * 1024),
+                    remaining_mib = total_bytes / (1024 * 1024),
+                    max_cache_mib = max_cache_bytes / (1024 * 1024),
+                    "evicted LRU mmproj cache entry to stay within cache budget"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %entry.path.display(),
+                    error = %err,
+                    "failed to remove LRU mmproj cache entry; continuing"
+                );
+            }
+        }
+    }
+
+    MmprojCachePruneResult {
+        evicted_files,
+        evicted_bytes,
+        removed_stale_tmps,
+        remaining_bytes: total_bytes,
+    }
 }
 
 /// Materialize and cache a bundled raw `mmproj*.gguf` asset or TensorFS-imported `mmproj` GGUF
@@ -602,14 +834,17 @@ pub fn ensure_cached_bundled_mmproj(
             let safe_asset =
                 sanitize_component_name(strip_gguf_suffix_ascii_case_insensitive(asset_name));
             let short_sha = &sha256[..sha256.len().min(16)];
-            let dest = root
-                .join(MMPROJ_CACHE_DIR)
-                .join(format!("{digest}_bundled_{short_sha}_{safe_asset}.gguf"));
+            let cache_dir = root.join(MMPROJ_CACHE_DIR);
+            let dest = cache_dir.join(format!("{digest}_bundled_{short_sha}_{safe_asset}.gguf"));
             let source_label = format!("{component}/{asset_name}");
+            let max_cache_bytes = MmprojCacheConfig::from_env().max_cache_bytes;
 
             if let Some(hit) = try_validate_cached_bundled_file(&dest, length, &source_label) {
+                let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), max_cache_bytes);
                 return Ok(hit);
             }
+
+            let _ = cleanup_stale_mmproj_temps_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
 
             // Stream asset in bounded 4 MiB chunks with a hard `length + 1` cap so a multi-GiB
             // bundled mmproj never buffers fully in RAM, validating the 24-byte GGUF magic header
@@ -631,7 +866,7 @@ pub fn ensure_cached_bundled_mmproj(
             })?;
             validate_gguf_magic_header(&header_prefix)?;
 
-            write_bundled_bytes_atomic(&dest, length, &source_label, |writer| {
+            let res = write_bundled_bytes_atomic(&dest, length, &source_label, |writer| {
                 writer.write_all(&header_prefix).map_err(|e| {
                     MmprojError::Io(format!("write bundled mmproj `{source_label}`: {e}"))
                 })?;
@@ -660,7 +895,10 @@ pub fn ensure_cached_bundled_mmproj(
                     )));
                 }
                 Ok(())
-            })
+            })?;
+            touch_mmproj_lru_mtime(&res.path);
+            let _ = prune_mmproj_cache(&cache_dir, Some(&res.path), max_cache_bytes);
+            Ok(res)
         }
         BundledMmprojSource::ImportedComponent { component } => {
             let plan = crate::loader::GgufMetadataPlan::from_checkpoint(ck, Some(component))
@@ -691,18 +929,25 @@ pub fn ensure_cached_bundled_mmproj(
             validate_gguf_magic_header(&layout.header_bytes)?;
 
             let safe_comp = sanitize_component_name(component);
-            let dest = root
-                .join(MMPROJ_CACHE_DIR)
-                .join(format!("{digest}_bundled_comp_{safe_comp}.gguf"));
+            let cache_dir = root.join(MMPROJ_CACHE_DIR);
+            let dest = cache_dir.join(format!("{digest}_bundled_comp_{safe_comp}.gguf"));
             let source_label = format!("component:{component}");
+            let max_cache_bytes = MmprojCacheConfig::from_env().max_cache_bytes;
 
             if let Some(hit) =
                 try_validate_cached_bundled_file(&dest, layout.expected_total_len, &source_label)
             {
+                let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), max_cache_bytes);
                 return Ok(hit);
             }
 
-            write_bundled_bytes_atomic(&dest, layout.expected_total_len, &source_label, |writer| {
+            let _ = cleanup_stale_mmproj_temps_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
+
+            let res = write_bundled_bytes_atomic(
+                &dest,
+                layout.expected_total_len,
+                &source_label,
+                |writer| {
                 writer
                     .write_all(&layout.header_bytes)
                     .map_err(|e| MmprojError::Io(format!("write bundled mmproj header: {e}")))?;
@@ -782,7 +1027,10 @@ pub fn ensure_cached_bundled_mmproj(
                     }
                 }
                 Ok(())
-            })
+            })?;
+            touch_mmproj_lru_mtime(&res.path);
+            let _ = prune_mmproj_cache(&cache_dir, Some(&res.path), max_cache_bytes);
+            Ok(res)
         }
     }
 }
@@ -2021,18 +2269,27 @@ pub fn ensure_cached_mmproj_with_lora(
         .checked_add(plan.total_data_bytes)
         .ok_or_else(|| MmprojError::Metadata("mmproj total file length overflow".into()))?;
 
+    let cache_dir = root.join(MMPROJ_CACHE_DIR);
+    let max_cache_bytes = MmprojCacheConfig::from_env().max_cache_bytes;
+
     if let Some(hit) = try_validate_cached_file(&dest, &plan, expected_total_len) {
+        let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), max_cache_bytes);
         return Ok(hit);
     }
 
-    write_mmproj_atomic(
+    let _ = cleanup_stale_mmproj_temps_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
+
+    let res = write_mmproj_atomic(
         ck,
         &plan,
         active_lora,
         &header_bytes,
         &dest,
         expected_total_len,
-    )
+    )?;
+    touch_mmproj_lru_mtime(&res.path);
+    let _ = prune_mmproj_cache(&cache_dir, Some(&res.path), max_cache_bytes);
+    Ok(res)
 }
 
 /// Synthesize an `mmproj` GGUF v3 file atomically to `dest_path` (always writing fresh via temp
@@ -2084,6 +2341,7 @@ fn try_validate_cached_file(
     {
         return None;
     }
+    touch_mmproj_lru_mtime(&canonical);
     Some(MmprojSynthesisResult {
         path: canonical,
         cache_hit: true,
@@ -3878,6 +4136,96 @@ mod tests {
         assert_eq!(
             written.bytes, expected_permuted,
             "ImportedComponent must write the permuted Q/K rows returned by permute_qk_rows"
+        );
+    }
+
+    #[test]
+    fn mmproj_cache_lru_pruning_protects_active_entry_touches_mtime_and_cleans_stale_tmps() {
+        assert_eq!(
+            MmprojCacheConfig::default().max_cache_bytes,
+            8 * 1024 * 1024 * 1024,
+            "default mmproj-cache cap must be bounded at 8 GiB"
+        );
+
+        let (_store_dir, ck) =
+            make_qwen3vl_fixture("Qwen3VLForConditionalGeneration", 2, &[], false);
+        let root = tempfile::tempdir().unwrap();
+        let cache_dir = root.path().join(MMPROJ_CACHE_DIR);
+
+        // 1. Cold synthesize into `<root>/mmproj-cache/` and backdate its mtime to 600s ago.
+        let first = ensure_cached_mmproj(&ck, Some("text_encoder"), root.path())
+            .expect("first synthesis");
+        assert!(!first.cache_hit);
+        let old_time = SystemTime::now() - Duration::from_secs(600);
+        platform::durable::set_times(&first.path, fs::FileTimes::new().set_modified(old_time))
+            .unwrap();
+
+        // 2. Plant two newer sibling `.gguf` entries + one stale temp + one fresh temp.
+        let make_file = |name: &str, size: u64, age_secs: u64| -> PathBuf {
+            let p = cache_dir.join(name);
+            let f = File::create(&p).unwrap();
+            f.set_len(size).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+                .unwrap();
+            p
+        };
+        let older_unused = make_file("1111_older.gguf", 4096, 300);
+        let newer_unused = make_file("2222_newer.gguf", 4096, 200);
+        let stale_tmp = make_file(".tmp-mmproj-99999-0.gguf", 1024, 2000);
+        let fresh_tmp = make_file(".tmp-mmproj-99999-1.gguf", 1024, 5);
+
+        // 3. Cache hit MUST refresh mtime of `first.path` (so `older_unused` becomes LRU!)
+        //    and clean up the stale temp file while keeping the fresh temp file!
+        let second = ensure_cached_mmproj(&ck, Some("text_encoder"), root.path())
+            .expect("second cache hit");
+        assert!(second.cache_hit);
+        assert_eq!(second.path, first.path);
+        let refreshed_mtime = fs::metadata(&second.path).unwrap().modified().unwrap();
+        assert!(
+            refreshed_mtime > old_time + Duration::from_secs(300),
+            "cache hit must refresh mmproj mtime for true LRU ordering"
+        );
+        assert!(!stale_tmp.exists(), "stale .tmp-mmproj-* must be cleaned");
+        assert!(fresh_tmp.exists(), "fresh in-flight .tmp-mmproj-* must be preserved");
+
+        // Plant another stale tmp to verify `prune_mmproj_cache_at` counter directly too.
+        let stale_tmp2 = make_file(".tmp-mmproj-88888-2.gguf", 512, 1500);
+
+        // 4. Prune with budget fitting `first` + `newer_unused` (evicting `older_unused` only).
+        let cap_two = first.bytes_on_disk + 4096;
+        let res = prune_mmproj_cache_at(
+            &cache_dir,
+            None,
+            cap_two,
+            SystemTime::now(),
+            STALE_MMPROJ_TMP_AGE,
+        );
+        assert_eq!(res.removed_stale_tmps, 1);
+        assert!(!stale_tmp2.exists());
+        assert!(fresh_tmp.exists());
+        assert_eq!(res.evicted_files, 1);
+        assert_eq!(res.evicted_bytes, 4096);
+        assert!(!older_unused.exists(), "oldest unhit mmproj entry must be evicted first");
+        assert!(newer_unused.exists(), "newer sibling must survive");
+        assert!(
+            first.path.exists(),
+            "recently-hit mmproj entry must survive LRU eviction"
+        );
+
+        // 5. Tight cap (`1` byte) with `protect = Some(&first.path)` MUST evict `newer_unused`
+        //    while NEVER evicting the protected active / newly written mmproj file!
+        let res_protected = prune_mmproj_cache_at(
+            &cache_dir,
+            Some(&first.path),
+            1,
+            SystemTime::now(),
+            STALE_MMPROJ_TMP_AGE,
+        );
+        assert_eq!(res_protected.evicted_files, 1);
+        assert!(!newer_unused.exists(), "unprotected sibling must be evicted");
+        assert!(
+            first.path.exists(),
+            "protected active/newly written mmproj entry must NEVER be evicted"
         );
     }
 }

@@ -18,7 +18,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-pub use executor_api::{MAX_FRAME, read_frame, write_frame};
+pub use executor_api::{
+    CUDA_CONTEXT_POISONED_CODE, MAX_FRAME, frame_cuda_poisoned_reason, is_sticky_cuda_fault,
+    read_frame, write_frame,
+};
 use executor_api::{
     Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome,
     Output, RESULT_DOCUMENT, ResultRef, SEALED_ENV_NAMES,
@@ -1538,6 +1541,25 @@ impl BackgroundPrewarmCoordinator {
 
     /// Stop the background worker thread and drop every retained prewarmed construction (e.g. on
     /// session teardown).
+    /// Non-blocking prewarm shutdown used after a sticky CUDA context fault so we cancel and
+    /// disarm future background prewarms without risking a join hang on a poisoned CUDA driver
+    /// call before flushing the `cuda_context_poisoned` IPC reply frame.
+    fn stop_without_join(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown = true;
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = None;
+        if let Some(flag) = state.active_cancel.take() {
+            flag.store(true, Ordering::Release);
+            state.cancel_count = state.cancel_count.saturating_add(1);
+        }
+        state.active_construction = None;
+        state.active_level = None;
+        state.completed_constructions.clear();
+        state.resolved_constructions.clear();
+        self.cv.notify_all();
+    }
+
     fn shutdown(&self) {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2032,20 +2054,25 @@ pub struct ExecutorSession {
 
 impl Drop for ExecutorSession {
     fn drop(&mut self) {
+        let cuda_poisoned = self.node_state.is_cuda_poisoned();
         // Unregister this lane's cross-lane demotion hooks and cooperative donors first.
         self.node_state.unregister_lane_models(self.lane_id);
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
             self.external_vram_donors.clear();
         }
-        self.prewarm.shutdown();
+        if cuda_poisoned {
+            self.prewarm.stop_without_join();
+        } else {
+            self.prewarm.shutdown();
+        }
         self.constructions.clear();
         if self.owns_node_state {
             // Root/standalone session owns sidecar shutdown and shared VAE cache teardown.
             drop(self.llm_client_cache.take());
             self.node_state.shutdown_all_llm_clients();
             #[cfg(any(feature = "cuda", feature = "metal"))]
-            {
+            if !cuda_poisoned {
                 for dev in self.shared_flux2_vae.clear() {
                     reclaim_gpu_idle(dev);
                 }
@@ -2053,9 +2080,10 @@ impl Drop for ExecutorSession {
         } else {
             // Child lane closing inside a running NodeDaemon: only reclaim this lane's GPUs'
             // shared VAE entries if no sibling lane is active or holds GPU models on that GPU;
-            // never kill sibling GPUs' sidecars.
+            // never kill sibling GPUs' sidecars and never call `reclaim_gpu_idle` on a poisoned
+            // CUDA context.
             #[cfg(any(feature = "cuda", feature = "metal"))]
-            if !self.devices.trim().is_empty() {
+            if !cuda_poisoned && !self.devices.trim().is_empty() {
                 for dev in parse_all_cuda_devices(&self.devices) {
                     if self
                         .node_state
@@ -2372,6 +2400,9 @@ impl ExecutorSession {
     }
 
     fn on_prewarm(&self, prewarm: executor_api::Prewarm) {
+        if self.node_state.is_cuda_poisoned() {
+            return;
+        }
         self.sync_prewarm_context();
         self.prewarm.submit(prewarm);
     }
@@ -2437,6 +2468,50 @@ impl ExecutorSession {
     /// at the next denoising step boundary upon receiving out-of-band `Command::Cancel`.
     pub fn cancel_registry(&self) -> Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>> {
         Arc::clone(&self.cancelled_ids)
+    }
+
+    /// Returns `true` once this process's CUDA context has been poisoned by a sticky fatal driver
+    /// fault and the worker must exit after flushing its terminal error reply.
+    pub fn is_cuda_poisoned(&self) -> bool {
+        self.node_state.is_cuda_poisoned()
+    }
+
+    /// Mark this worker/daemon process as CUDA-poisoned and clear host-only queued state without
+    /// running CUDA/NCCL `Drop` impls (`WarmRunner` / `SharedFlux2VaeCache`) BEFORE flushing the
+    /// terminal `cuda_context_poisoned` IPC reply frame (avoiding any `cuStreamSynchronize` /
+    /// `ncclCommDestroy` hang on a poisoned context).
+    fn poison_cuda_context(&mut self, reason: &str) {
+        self.node_state.mark_cuda_poisoned(reason);
+        self.prepared.clear();
+        self.prepared_quantize.clear();
+        self.prewarm.stop_without_join();
+        tracing::error!(
+            lane_id = self.lane_id,
+            reason = %reason,
+            "sticky fatal CUDA context fault detected; latched process poison and retiring worker after flushing reply"
+        );
+    }
+
+    fn poisoned_command_refusal(&self, reply: &str, request_id: String) -> Option<Frame> {
+        if !self.node_state.is_cuda_poisoned() {
+            return None;
+        }
+        let reason = self
+            .node_state
+            .cuda_poisoned_reason()
+            .unwrap_or_else(|| "CUDA context poisoned by a prior sticky fatal driver fault".into());
+        Some(Frame {
+            reply: reply.into(),
+            ok: false,
+            request_id,
+            code: CUDA_CONTEXT_POISONED_CODE.into(),
+            detail: reason.clone(),
+            terminal: "failed".into(),
+            origin: "runtime".into(),
+            quiescent: false,
+            poisoned: reason,
+            ..Frame::default()
+        })
     }
 
     /// Process a single decoded `executor_api::Command` (without streaming progress frames).
@@ -2509,6 +2584,9 @@ impl ExecutorSession {
     }
 
     fn on_open_lane(&mut self, open_lane: executor_api::OpenLane) -> Frame {
+        if let Some(frame) = self.poisoned_command_refusal("open_lane", String::new()) {
+            return frame;
+        }
         if self.config.disable_multi_lane
             || self.wasm_plugin.is_some()
             || self.config.wasm_module.is_some()
@@ -2623,6 +2701,9 @@ impl ExecutorSession {
     }
 
     fn on_start(&mut self, start: executor_api::Start) -> Frame {
+        if let Some(frame) = self.poisoned_command_refusal("start", String::new()) {
+            return frame;
+        }
         self.started = true;
         self.devices = start.devices;
         if !self.devices.trim().is_empty() {
@@ -2717,6 +2798,9 @@ impl ExecutorSession {
     }
 
     fn on_load(&mut self, load: executor_api::Load) -> Frame {
+        if let Some(frame) = self.poisoned_command_refusal("load", String::new()) {
+            return frame;
+        }
         let t0 = Instant::now();
         if !self.started {
             return refusal("load", "not_started", "executor received load before start");
@@ -3363,6 +3447,10 @@ impl ExecutorSession {
     }
 
     fn on_prepare(&mut self, mut prep: executor_api::PrepareRequest) -> Frame {
+        if let Some(frame) = self.poisoned_command_refusal("prepare_request", prep.request_id.clone())
+        {
+            return frame;
+        }
         Self::apply_attention_kernel_pin(&mut prep.payload.0, &prep.attention_kernel);
         if self.wasm_plugin.is_some() {
             if !self.wasm_constructions.contains(&prep.construction) {
@@ -5952,6 +6040,9 @@ impl ExecutorSession {
     }
 
     fn on_map(&mut self, map: executor_api::Map) -> Frame {
+        if let Some(frame) = self.poisoned_command_refusal("map", map.request_id.clone()) {
+            return frame;
+        }
         if self.weightless_constructions.contains_key(&map.construction)
             || (self.wasm_plugin.is_some() && self.wasm_constructions.contains(&map.construction))
         {
@@ -6090,6 +6181,26 @@ impl ExecutorSession {
         invoke: executor_api::Invoke,
         writer: &mut W,
     ) -> io::Result<Frame> {
+        if self.node_state.is_cuda_poisoned() {
+            let reason = self.node_state.cuda_poisoned_reason().unwrap_or_else(|| {
+                "CUDA context poisoned by a prior sticky fatal driver fault".into()
+            });
+            return Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: false,
+                poisoned: reason.clone(),
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "runtime".into(),
+                    code: CUDA_CONTEXT_POISONED_CODE.into(),
+                    message: reason,
+                    traceback: String::new(),
+                }),
+                ..Frame::default()
+            });
+        }
         if let Some(plugin) = self.wasm_plugin.clone() {
             return self.on_invoke_wasm(plugin, invoke, writer);
         }
@@ -6434,7 +6545,7 @@ impl ExecutorSession {
             let work = format!("{}:{}", construction_application, invoke.entrypoint);
             VarenaInvokeBoundaryGuard::begin(target_devs.clone(), work)
         });
-        let result: io::Result<Frame> = (|| {
+        let mut result: io::Result<Frame> = (|| {
         // Never check out `llm_client_cache` across the whole `on_invoke`: non-LLM models
         // (`Sdxl`, `BiRefNet`, `RelayVsr`, `UpscaleDat2`) never touch it, and LLM-backed families
         // scope `with_checked_out` strictly around each text-encoding RPC so `LlmSidecarVramDonor`
@@ -7572,6 +7683,18 @@ impl ExecutorSession {
         {
             guard.mark_completed();
         }
+        if let Ok(ref mut frame) = result
+            && let Some(reason) = frame_cuda_poisoned_reason(frame)
+        {
+            frame.quiescent = false;
+            if frame.poisoned.is_empty() {
+                frame.poisoned = reason.clone();
+            }
+            if let Some(ref mut outcome) = frame.outcome {
+                outcome.code = CUDA_CONTEXT_POISONED_CODE.into();
+            }
+            self.poison_cuda_context(&reason);
+        }
         result
     }
 
@@ -7815,7 +7938,17 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
                 message: err.to_string(),
             }
         }
-        other => InvokeError::ExecutionFailed(other.to_string()),
+        other => {
+            let message = other.to_string();
+            if is_sticky_cuda_fault(&message) {
+                InvokeError::Categorized {
+                    code: CUDA_CONTEXT_POISONED_CODE,
+                    message,
+                }
+            } else {
+                InvokeError::ExecutionFailed(message)
+            }
+        }
     }
 }
 
@@ -7849,42 +7982,65 @@ fn invoke_error_to_frame(
             }),
             ..Frame::default()
         }),
-        InvokeError::Categorized { code, message } => Ok(Frame {
-            reply: "invoke".into(),
-            ok: true,
-            request_id,
-            quiescent: true,
-            outcome: Some(Outcome {
-                terminal: "failed".into(),
-                origin: "runtime".into(),
-                code: code.into(),
-                message: format!("{variant_name} ({block_count} blocks) execution failed: {message}"),
-                traceback: String::new(),
-            }),
-            metrics: Some(Metrics {
-                handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                ..Default::default()
-            }),
-            ..Frame::default()
-        }),
-        InvokeError::ExecutionFailed(msg) => Ok(Frame {
-            reply: "invoke".into(),
-            ok: true,
-            request_id,
-            quiescent: true,
-            outcome: Some(Outcome {
-                terminal: "failed".into(),
-                origin: "runtime".into(),
-                code: "execution_failed".into(),
-                message: format!("{variant_name} ({block_count} blocks) execution failed: {msg}"),
-                traceback: String::new(),
-            }),
-            metrics: Some(Metrics {
-                handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                ..Default::default()
-            }),
-            ..Frame::default()
-        }),
+        InvokeError::Categorized { code, message } => {
+            let formatted = format!("{variant_name} ({block_count} blocks) execution failed: {message}");
+            let is_poisoned = code == CUDA_CONTEXT_POISONED_CODE;
+            Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id,
+                quiescent: !is_poisoned,
+                poisoned: if is_poisoned {
+                    formatted.clone()
+                } else {
+                    String::new()
+                },
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "runtime".into(),
+                    code: code.into(),
+                    message: formatted,
+                    traceback: String::new(),
+                }),
+                metrics: Some(Metrics {
+                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    ..Default::default()
+                }),
+                ..Frame::default()
+            })
+        }
+        InvokeError::ExecutionFailed(msg) => {
+            let is_poisoned = is_sticky_cuda_fault(&msg);
+            let code = if is_poisoned {
+                CUDA_CONTEXT_POISONED_CODE
+            } else {
+                "execution_failed"
+            };
+            let formatted = format!("{variant_name} ({block_count} blocks) execution failed: {msg}");
+            Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id,
+                quiescent: !is_poisoned,
+                poisoned: if is_poisoned {
+                    formatted.clone()
+                } else {
+                    String::new()
+                },
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "runtime".into(),
+                    code: code.into(),
+                    message: formatted,
+                    traceback: String::new(),
+                }),
+                metrics: Some(Metrics {
+                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    ..Default::default()
+                }),
+                ..Frame::default()
+            })
+        }
     }
 }
 
@@ -11330,6 +11486,10 @@ pub fn serve_stream<R: Read, W: Write + Send>(
         };
         if let Some(frame) = reply {
             write_frame(&mut *writer, &frame)?;
+            let _ = writer.flush();
+        }
+        if session.is_cuda_poisoned() {
+            break;
         }
     }
     Ok(())
@@ -11355,6 +11515,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     session.set_answer_receiver(answer_rx);
     let cancel_reg = session.cancel_registry();
     let prewarm_coord = session.prewarm_coordinator();
+    let reader_node_state = session.node_state();
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || loop {
@@ -11387,8 +11548,10 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
                         Ok(Command::Prewarm(prewarm)) => {
                             // Execute out-of-band immediately while active Model A is denoising so
                             // background CPU weight pre-packing + secondary-stream H2D overlap
-                            // without waiting for `on_invoke` to return.
-                            prewarm_coord.submit(*prewarm);
+                            // without waiting for `on_invoke` to return — unless poisoned!
+                            if !reader_node_state.is_cuda_poisoned() {
+                                prewarm_coord.submit(*prewarm);
+                            }
                         }
                         Ok(cmd) => {
                             if tx.send(ReaderMsg::Command(cmd)).is_err() {
@@ -11419,6 +11582,10 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
                         result = Err(Error::Io(err));
                         break;
                     }
+                    let _ = writer.flush();
+                    if session.is_cuda_poisoned() {
+                        break;
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -11445,7 +11612,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
         }
     }
     drop(rx);
-    if result.is_ok() {
+    if result.is_ok() && !session.is_cuda_poisoned() {
         let _ = reader_handle.join();
     }
     result
@@ -11483,6 +11650,7 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
     let cancel_reg = session.cancel_registry();
     let prewarm_coord = session.prewarm_coordinator();
     let lane_scheduler = session.lane_scheduler();
+    let reader_node_state = session.node_state();
     let reader_demux = Arc::clone(&demux);
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
@@ -11513,7 +11681,9 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
                                 }
                             }
                             Ok(Command::Prewarm(prewarm)) => {
-                                prewarm_coord.submit(*prewarm);
+                                if !reader_node_state.is_cuda_poisoned() {
+                                    prewarm_coord.submit(*prewarm);
+                                }
                             }
                             Ok(cmd) => {
                                 if tx.send(ReaderMsg::Command(cmd)).is_err() {
@@ -11549,6 +11719,10 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
                             result = Err(Error::Io(err));
                             break;
                         }
+                        let _ = shared_writer.flush();
+                        if session.is_cuda_poisoned() {
+                            break;
+                        }
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -11578,7 +11752,7 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
     }
     demux.close();
     drop(rx);
-    if result.is_ok() {
+    if result.is_ok() && !session.is_cuda_poisoned() {
         let _ = reader_handle.join();
     }
     result
@@ -11601,7 +11775,7 @@ pub fn serve_ipc_stream_with_session(
     let reader = stream.try_clone()?;
     let shutdown_handle = stream.try_clone().ok();
     let res = serve_stream_split_owned(reader, stream, &mut session);
-    if res.is_err()
+    if (res.is_err() || session.is_cuda_poisoned())
         && let Some(handle) = shutdown_handle
     {
         let _ = handle.shutdown(std::net::Shutdown::Both);
@@ -16606,6 +16780,193 @@ mod tests {
         )
         .unwrap();
         assert_eq!(miss_frame.outcome.unwrap().code, "missing_weights");
+    }
+
+    #[test]
+    fn sticky_cuda_fault_maps_to_cuda_context_poisoned_and_preserves_non_sticky_oom() {
+        let t0 = Instant::now();
+
+        // 1. Sticky CUDA driver fault via `map_strassen_invoke_err` -> `cuda_context_poisoned` +
+        //    `quiescent == false` + non-empty `poisoned` + verbatim detail preserved!
+        let illegal_detail =
+            "cuStreamSynchronize failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700) — GPU illegal memory access";
+        let frame = invoke_error_to_frame(
+            map_strassen_invoke_err(Error::Kernel(illegal_detail.into())),
+            "req-cuda-700".into(),
+            "flux-2-dev",
+            56,
+            0,
+            t0,
+        )
+        .unwrap();
+        assert!(!frame.quiescent, "sticky CUDA fault must clear quiescent");
+        assert!(
+            frame.poisoned.contains(illegal_detail),
+            "poisoned field must preserve verbatim detail: {}",
+            frame.poisoned
+        );
+        let outcome = frame.outcome.expect("outcome present");
+        assert_eq!(outcome.code, CUDA_CONTEXT_POISONED_CODE);
+        assert!(
+            outcome.message.contains(illegal_detail),
+            "outcome.message must preserve verbatim detail: {}",
+            outcome.message
+        );
+
+        // 2. Direct `InvokeError::ExecutionFailed` carrying an Xid / CUDA_ERROR_LAUNCH_FAILED also
+        //    classifies as `cuda_context_poisoned`.
+        let xid_frame = invoke_error_to_frame(
+            InvokeError::ExecutionFailed("NVRM: Xid (PCI:0000:01:00): 31, pid=4242".into()),
+            "req-xid-31".into(),
+            "minimax-h3",
+            32,
+            0,
+            t0,
+        )
+        .unwrap();
+        assert!(!xid_frame.quiescent);
+        assert!(!xid_frame.poisoned.is_empty());
+        let xid_out = xid_frame.outcome.expect("xid outcome");
+        assert_eq!(xid_out.code, CUDA_CONTEXT_POISONED_CODE);
+        assert!(xid_out.message.contains("Xid (PCI:0000:01:00): 31"));
+
+        // 3. OOM (`CUDA_ERROR_OUT_OF_MEMORY`) is NOT a sticky context fault -> stays quiescent!
+        let oom_frame = invoke_error_to_frame(
+            map_strassen_invoke_err(Error::OutOfMemory(
+                "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)".into(),
+            )),
+            "req-oom".into(),
+            "flux-2-dev",
+            56,
+            0,
+            t0,
+        )
+        .unwrap();
+        assert!(oom_frame.quiescent, "OOM must remain quiescent (non-sticky)");
+        assert!(oom_frame.poisoned.is_empty());
+        assert_eq!(oom_frame.outcome.unwrap().code, "device_out_of_memory");
+
+        // 4. Separate `cozy-llama` sidecar error does NOT poison cozy-runtime's CUDA context.
+        let te_frame = invoke_error_to_frame(
+            map_strassen_invoke_err(Error::TextEncoder(
+                "cozy-llama sidecar failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
+            )),
+            "req-te".into(),
+            "flux-2-dev",
+            56,
+            0,
+            t0,
+        )
+        .unwrap();
+        assert!(te_frame.quiescent);
+        assert!(te_frame.poisoned.is_empty());
+        assert_eq!(te_frame.outcome.unwrap().code, "text_encoder_failed");
+
+        // 5. Innocent non-CUDA errors with digits / "oxide" do NOT trigger poisoning.
+        let plain_frame = invoke_error_to_frame(
+            InvokeError::ExecutionFailed("iron oxide width=700 seed=999".into()),
+            "req-plain".into(),
+            "flux-2-dev",
+            56,
+            0,
+            t0,
+        )
+        .unwrap();
+        assert!(plain_frame.quiescent);
+        assert!(plain_frame.poisoned.is_empty());
+        assert_eq!(plain_frame.outcome.unwrap().code, "execution_failed");
+    }
+
+    #[test]
+    fn poisoned_session_refuses_further_commands_and_exits_serve_stream_after_flushing() {
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        assert!(!session.is_cuda_poisoned());
+        let reason = "cuLaunchKernel failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)";
+        session.poison_cuda_context(reason);
+        assert!(session.is_cuda_poisoned());
+
+        // Sibling lane sharing the same `NodeDaemonState` also observes the process-wide poison!
+        let mut sibling = ExecutorSession::new_in_daemon(
+            ServerConfig::default(),
+            session.node_state(),
+            2,
+            Some("cuda:1".into()),
+        );
+        assert!(sibling.is_cuda_poisoned());
+        let open_lane_reply = sibling
+            .handle_command(Command::OpenLane(executor_api::OpenLane {
+                lane_id: "lane-1".into(),
+                devices: "1".into(),
+                socket: PathBuf::from("/tmp/nonexistent.sock"),
+            }))
+            .expect("open_lane reply");
+        assert!(!open_lane_reply.ok);
+        assert!(!open_lane_reply.quiescent);
+        assert_eq!(open_lane_reply.code, CUDA_CONTEXT_POISONED_CODE);
+        assert!(open_lane_reply.poisoned.contains(reason));
+
+        // `Start` and `Load` must also refuse immediately on a poisoned session.
+        let start_reply = sibling
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "1".into(),
+                ..executor_api::Start::default()
+            }))
+            .expect("start reply");
+        assert!(!start_reply.ok);
+        assert!(!start_reply.quiescent);
+        assert_eq!(start_reply.code, CUDA_CONTEXT_POISONED_CODE);
+
+        let load_reply = sibling
+            .handle_command(Command::Load(Box::new(executor_api::Load {
+                construction: "c0".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "1".into(),
+                sequence_parallel_degree: 1,
+                models: Vec::new(),
+                attention_pin: String::new(),
+            })))
+            .expect("load reply");
+        assert!(!load_reply.ok);
+        assert!(!load_reply.quiescent);
+        assert_eq!(load_reply.code, CUDA_CONTEXT_POISONED_CODE);
+
+        // Feed TWO commands (`PrepareRequest` then `Hello`) into `serve_stream`: the poisoned
+        // session must flush the `cuda_context_poisoned` refusal for the first command and exit
+        // immediately WITHOUT processing the second command!
+        let mut input_wire = Vec::new();
+        write_frame(
+            &mut input_wire,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-after-poison",
+                "construction": "c0",
+                "entrypoint": "image",
+                "payload": {}
+            }),
+        )
+        .unwrap();
+        write_frame(&mut input_wire, &json!({ "cmd": "hello" })).unwrap();
+
+        let mut reader = io::Cursor::new(input_wire);
+        let mut output_wire = Vec::new();
+        serve_stream(&mut reader, &mut output_wire, &mut session).expect("serve_stream clean exit");
+
+        let mut out_cursor = io::Cursor::new(output_wire);
+        let first_raw = read_frame(&mut out_cursor)
+            .unwrap()
+            .expect("first refusal frame flushed");
+        let first: Frame = serde_json::from_slice(&first_raw).unwrap();
+        assert_eq!(first.reply, "prepare_request");
+        assert_eq!(first.request_id, "req-after-poison");
+        assert!(!first.ok);
+        assert!(!first.quiescent);
+        assert_eq!(first.code, CUDA_CONTEXT_POISONED_CODE);
+        assert!(first.poisoned.contains(reason));
+        assert!(
+            read_frame(&mut out_cursor).unwrap().is_none(),
+            "poisoned worker must exit immediately after flushing reply without serving subsequent commands"
+        );
     }
 
     #[test]

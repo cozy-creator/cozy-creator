@@ -30,6 +30,10 @@ pub const fn describe_cu_result(code: i32) -> Option<(&'static str, &'static str
             "CUDA_ERROR_NO_BINARY_FOR_GPU",
             "no precompiled kernel for this GPU SM architecture",
         )),
+        214 => Some((
+            "CUDA_ERROR_ECC_UNCORRECTABLE",
+            "uncorrectable ECC memory error detected on GPU",
+        )),
         218 => Some(("CUDA_ERROR_INVALID_PTX", "invalid PTX kernel image")),
         222 => Some((
             "CUDA_ERROR_UNSUPPORTED_PTX_VERSION",
@@ -44,7 +48,31 @@ pub const fn describe_cu_result(code: i32) -> Option<(&'static str, &'static str
             "kernel launch exceeded GPU register/shared-memory/block limits",
         )),
         702 => Some(("CUDA_ERROR_LAUNCH_TIMEOUT", "GPU kernel execution timed out")),
+        709 => Some((
+            "CUDA_ERROR_CONTEXT_IS_DESTROYED",
+            "CUDA context has been destroyed",
+        )),
+        710 => Some((
+            "CUDA_ERROR_ASSERT",
+            "GPU kernel triggered a device-side assert",
+        )),
+        714 => Some((
+            "CUDA_ERROR_HARDWARE_STACK_ERROR",
+            "GPU kernel hardware stack error",
+        )),
+        715 => Some((
+            "CUDA_ERROR_ILLEGAL_INSTRUCTION",
+            "GPU kernel encountered an illegal instruction",
+        )),
         716 => Some(("CUDA_ERROR_MISALIGNED_ADDRESS", "GPU misaligned memory access")),
+        717 => Some((
+            "CUDA_ERROR_INVALID_ADDRESS_SPACE",
+            "GPU kernel performed an operation on an invalid address space",
+        )),
+        718 => Some((
+            "CUDA_ERROR_INVALID_PC",
+            "GPU kernel encountered an invalid program counter",
+        )),
         719 => Some((
             "CUDA_ERROR_LAUNCH_FAILED",
             "GPU kernel launch failed (sticky fault from this or an earlier kernel)",
@@ -135,6 +163,19 @@ pub fn check_cublas(op: &str, code: i32) -> Result<()> {
     } else {
         Err(Error::Kernel(format_cublas_error(op, code)))
     }
+}
+
+/// Returns `true` when `code` is a sticky fatal CUDA Driver API `CUresult` after which the
+/// current process's CUDA context cannot safely execute further GPU work until process exit.
+///
+/// Transient / recoverable errors such as `CUDA_ERROR_OUT_OF_MEMORY` (`2`),
+/// `CUDA_ERROR_INVALID_VALUE` (`1`), `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` (`701`), and
+/// `CUDA_ERROR_NOT_READY` (`600`) intentionally return `false`.
+pub const fn is_sticky_cu_result(code: i32) -> bool {
+    matches!(
+        code,
+        214 | 700 | 702 | 709 | 710 | 714 | 715 | 716 | 717 | 718 | 719 | 999
+    )
 }
 
 /// Format a byte count into a human-readable string (e.g., `1.50 GiB`, `256.0 MiB`).
@@ -228,5 +269,21 @@ mod tests {
         let unsup = check_cublas("cublasLtMatmul", 15).unwrap_err().to_string();
         assert!(unsup.contains("CUBLAS_STATUS_NOT_SUPPORTED"), "{unsup}");
         assert!(unsup.contains("cublasStatus 15"), "{unsup}");
+    }
+
+    #[test]
+    fn sticky_cu_result_codes_and_descriptions_cover_fatal_faults_and_exclude_oom() {
+        for code in [214, 700, 702, 709, 710, 714, 715, 716, 717, 718, 719, 999] {
+            assert!(is_sticky_cu_result(code), "CUresult {code} must be sticky");
+            let (name, _hint) = describe_cu_result(code)
+                .unwrap_or_else(|| panic!("missing description for sticky CUresult {code}"));
+            assert!(name.starts_with("CUDA_ERROR_"), "{name}");
+        }
+        for code in [0, 1, 2, 3, 100, 101, 200, 201, 209, 301, 500, 600, 701, 800, 801, 901] {
+            assert!(
+                !is_sticky_cu_result(code),
+                "CUresult {code} must NOT be sticky"
+            );
+        }
     }
 }
