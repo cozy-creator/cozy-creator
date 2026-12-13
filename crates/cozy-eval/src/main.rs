@@ -10,29 +10,38 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use strassen::kernels::SmArch;
+use strassen::v1::engine::Engine;
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use cozy_eval::manifest::{
-    BenchmarkSuite, ChangeKind, EvalLane, EvalTrack, default_benchmark_suite,
-    default_model_catalog, resolve_hub_dataset, resolve_models,
+    BenchmarkSuite, ChangeKind, EvalLane, EvalTrack, ModelModality, default_benchmark_suite,
+    default_full_benchmark_suite, default_model_catalog, default_video_benchmark_suite,
+    resolve_hub_dataset, resolve_models,
 };
+use cozy_eval::metrics::face_id::{NativeFaceIdScorer, discover_face_id_weights};
 use cozy_eval::metrics::similarity::{
     ColorHistogramScorer, SubjectSimilarityScorer, compute_set_diversity,
 };
 use cozy_eval::metrics::ssim::{
     CopyPasteConfig, compute_copy_paste_report, compute_image_signal_stats,
 };
+use cozy_eval::metrics::video::{
+    DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig, compute_video_face_id_consistency,
+    evaluate_video_file, save_filmstrip_png,
+};
 use cozy_eval::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge};
 use cozy_eval::metrics::MetricRegistry;
 use cozy_eval::report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
-    render_trajectory_markdown, save_json_report,
+    render_null_control_markdown, render_trajectory_markdown, save_json_report,
 };
-use cozy_eval::runner::{CheckpointTarget, RunRecord, RunnerConfig, run_suite};
+use cozy_eval::runner::{CheckpointTarget, RunRecord, RunnerConfig, is_valid_video_file, run_suite};
 use cozy_eval::sheet::{ContactSheetConfig, generate_all_contact_sheets};
 use cozy_eval::validity::{
     CheckpointPoint, ComparisonConfig, EvalProtocol, EvalSeries, GateThresholds, ItemEvalScore,
-    Verdict, aggregate_report, analyze_trajectory, compare_reports, evaluate_gate,
+    NullControlReport, Verdict, aggregate_report, analyze_trajectory, compare_reports,
+    evaluate_gate, measure_null_control,
 };
 use cozy_eval::{EvalError, Result};
 
@@ -49,26 +58,32 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// List supported Cozy image models in the built-in benchmark catalog.
+    /// List supported Cozy image and video models in the built-in benchmark catalog.
     ListModels {
-        /// Include non-primary turbo/base variant aliases.
+        /// Include non-primary turbo/base and 80 GB class variant aliases.
         #[arg(long)]
         all: bool,
+        /// Optional modality filter (`image` or `video`).
+        #[arg(long)]
+        modality: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
     /// Execute real `cozy run` jobs across models/checkpoints and benchmark tracks.
     Run {
-        /// Optional path to a benchmark manifest JSON (defaults to built-in 32-item suite).
+        /// Optional path to a benchmark manifest JSON (overrides built-in suite).
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Comma-separated model names, `all` (11 primary), or `all-variants`.
+        /// Built-in benchmark suite selector (`image`, `video`, or `all`).
+        #[arg(long)]
+        suite: Option<String>,
+        /// Comma-separated model names, `all` (primary for selected tracks), `all-image`, `all-video`, or `all-variants`.
         #[arg(long, default_value = "all")]
         models: String,
-        /// Comma-separated tracks (`t2i,ref,edit,video`).
-        #[arg(long, default_value = "t2i,ref,edit")]
-        tracks: String,
+        /// Comma-separated tracks (`t2i,ref,edit,video`). Defaults to `video` when `--suite video`, else `t2i,ref,edit`.
+        #[arg(long)]
+        tracks: Option<String>,
         /// Optional comma-separated item IDs to run.
         #[arg(long)]
         items: Option<String>,
@@ -121,19 +136,23 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Score rendered outputs (signal integrity, SSIM/MS-SSIM, verbatim-copy guard, optional VLM judge)
-    /// and emit JSON + Markdown scorecard + optional PNG contact sheets.
+    /// Score rendered outputs (signal integrity, SSIM/MS-SSIM, verbatim-copy guard, video/audio
+    /// quality, optional native FaceID, optional VLM judge) and emit JSON + Markdown scorecard +
+    /// optional PNG contact sheets.
     Score {
-        /// Optional path to a benchmark manifest JSON (defaults to built-in 32-item suite).
+        /// Optional path to a benchmark manifest JSON (overrides built-in suite).
         #[arg(long)]
         manifest: Option<PathBuf>,
+        /// Built-in benchmark suite selector (`image`, `video`, or `all`).
+        #[arg(long)]
+        suite: Option<String>,
         /// Base directory for resolving relative dataset reference paths.
         #[arg(long, conflicts_with = "dataset")]
         datasets_dir: Option<PathBuf>,
         /// TensorHub dataset reference (`<org>/<name>[@<release|sha256:...>]`) to pull, verify, and materialize into the local cache.
         #[arg(long, value_name = "ORG/NAME[@REV]", conflicts_with = "datasets_dir")]
         dataset: Option<String>,
-        /// Directory containing `<model>/<track>/<item_id>.png` results.
+        /// Directory containing `<model>/<track>/<item_id>.{png,mp4}` results.
         #[arg(long, default_value = "eval_results")]
         results_dir: PathBuf,
         /// Output directory for `scores.json`, `scorecard.md`, and `contact_sheets/`.
@@ -145,9 +164,9 @@ enum Commands {
         /// Optional comma-separated models to score (defaults to all subdirs in `--results-dir`).
         #[arg(long)]
         models: Option<String>,
-        /// Comma-separated tracks to score.
-        #[arg(long, default_value = "t2i,ref,edit")]
-        tracks: String,
+        /// Comma-separated tracks to score (`t2i,ref,edit,video`). Defaults to `video` when `--suite video`, else `t2i,ref,edit`.
+        #[arg(long)]
+        tracks: Option<String>,
         /// Native `cozy-llama` IPC socket path for VIEScore VLM judging (e.g. Qwen2.5-VL-7B).
         #[arg(long)]
         vlm_socket: Option<PathBuf>,
@@ -163,6 +182,21 @@ enum Commands {
         /// Optional API key for `--vlm-url` (falls back to `COZY_EVAL_VLM_API_KEY`).
         #[arg(long)]
         vlm_api_key: Option<String>,
+        /// Path to native Strassen YuNet face detector `.safetensors` weights.
+        #[arg(long)]
+        yunet_model: Option<PathBuf>,
+        /// Path to native Strassen ArcFace embedder `.safetensors` weights.
+        #[arg(long)]
+        arcface_model: Option<PathBuf>,
+        /// Directory containing `yunet*.safetensors` and `arcface*.safetensors` for auto-discovery.
+        #[arg(long)]
+        face_id_dir: Option<PathBuf>,
+        /// Number of evenly spaced keyframes sampled per video clip (1..=32).
+        #[arg(long, default_value_t = DEFAULT_VIDEO_KEYFRAMES)]
+        video_keyframes: usize,
+        /// Optional path to a `NullControlReport` JSON file to apply to the release gate.
+        #[arg(long)]
+        null_control: Option<PathBuf>,
         /// Skip generating PNG contact sheets.
         #[arg(long)]
         no_sheets: bool,
@@ -179,11 +213,15 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
-    /// Generate paired PNG contact sheets from a results directory and optional `scores.json`.
+    /// Generate paired PNG contact sheets (and video filmstrip sheets) from a results directory
+    /// and optional `scores.json`.
     Sheet {
-        /// Optional path to a benchmark manifest JSON (defaults to built-in 32-item suite).
+        /// Optional path to a benchmark manifest JSON (overrides built-in suite).
         #[arg(long)]
         manifest: Option<PathBuf>,
+        /// Built-in benchmark suite selector (`image`, `video`, or `all`).
+        #[arg(long)]
+        suite: Option<String>,
         /// Base directory for resolving relative dataset reference paths.
         #[arg(long, conflicts_with = "dataset")]
         datasets_dir: Option<PathBuf>,
@@ -227,6 +265,28 @@ enum Commands {
         #[arg(long)]
         fail_on_regression: bool,
     },
+    /// Measure a zero-change (`seed-only`) null control across two same-weight, different-seed
+    /// `scores.json` reports and emit JSON + Markdown noise-budget summary.
+    NullControl {
+        /// Path to Arm A `scores.json` (seed A).
+        #[arg(long)]
+        arm_a: PathBuf,
+        /// Path to Arm B `scores.json` (seed B).
+        #[arg(long)]
+        arm_b: PathBuf,
+        /// Maximum tolerated VIEScore O seed-only delta before disregarding `vlm_overall`.
+        #[arg(long, default_value_t = 0.5)]
+        max_vlm_noise: f64,
+        /// Maximum tolerated FaceID seed-only delta before disregarding `face_id`.
+        #[arg(long, default_value_t = 0.05)]
+        max_face_noise: f64,
+        /// Optional output path for Markdown null-control summary.
+        #[arg(long)]
+        out_md: Option<PathBuf>,
+        /// Optional output path for JSON null-control report.
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
     /// Analyze a multi-checkpoint fine-tuning / LoRA / training series for Pareto frontier and
     /// overfitting / mode-collapse alerts.
     Trajectory {
@@ -260,6 +320,8 @@ fn main() -> ExitCode {
 
 fn load_suite_and_datasets_dir(
     manifest: Option<&Path>,
+    suite_selector: Option<&str>,
+    tracks_hint: Option<&[EvalTrack]>,
     datasets_dir: Option<&Path>,
     dataset: Option<&str>,
 ) -> Result<(BenchmarkSuite, PathBuf)> {
@@ -291,13 +353,78 @@ fn load_suite_and_datasets_dir(
             });
             Ok((suite, dir))
         }
-        None => Ok((
-            default_benchmark_suite(),
-            datasets_dir
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from(".")),
-        )),
+        None => {
+            let suite = match suite_selector.map(|s| s.trim().to_ascii_lowercase()) {
+                Some(ref s) if s == "video" => default_video_benchmark_suite(),
+                Some(ref s) if s == "all" || s == "full" => default_full_benchmark_suite(),
+                Some(ref s) if s == "image" || s.is_empty() => default_benchmark_suite(),
+                Some(other) => {
+                    return Err(EvalError::Config(format!(
+                        "unknown --suite `{other}` (expected: image, video, all)"
+                    )));
+                }
+                None => match tracks_hint {
+                    Some(ts) => {
+                        let has_video = ts.contains(&EvalTrack::VideoGeneration);
+                        let has_image = ts.iter().any(|t| *t != EvalTrack::VideoGeneration);
+                        if has_video && has_image {
+                            default_full_benchmark_suite()
+                        } else if has_video {
+                            default_video_benchmark_suite()
+                        } else {
+                            default_benchmark_suite()
+                        }
+                    }
+                    None => default_benchmark_suite(),
+                },
+            };
+            Ok((
+                suite,
+                datasets_dir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            ))
+        }
     }
+}
+
+fn default_tracks_for_suite(suite_selector: Option<&str>) -> &'static str {
+    match suite_selector.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("video") => "video",
+        Some("all" | "full") => "t2i,ref,edit,video",
+        _ => "t2i,ref,edit",
+    }
+}
+
+fn load_optional_face_id_scorer(
+    yunet_model: Option<&Path>,
+    arcface_model: Option<&Path>,
+    face_id_dir: Option<&Path>,
+) -> Result<Option<NativeFaceIdScorer>> {
+    let (yunet_path, arcface_path) = match (yunet_model, arcface_model, face_id_dir) {
+        (None, None, None) => return Ok(None),
+        (Some(y), Some(a), _) => (y.to_path_buf(), a.to_path_buf()),
+        (y_opt, a_opt, Some(dir)) => {
+            let (disc_y, disc_a) = discover_face_id_weights(dir)?;
+            (
+                y_opt.map(Path::to_path_buf).unwrap_or(disc_y),
+                a_opt.map(Path::to_path_buf).unwrap_or(disc_a),
+            )
+        }
+        (Some(_), None, None) => {
+            return Err(EvalError::Config(
+                "--yunet-model requires --arcface-model (or --face-id-dir)".into(),
+            ));
+        }
+        (None, Some(_), None) => {
+            return Err(EvalError::Config(
+                "--arcface-model requires --yunet-model (or --face-id-dir)".into(),
+            ));
+        }
+    };
+    let engine = Engine::cpu(SmArch::Sm89);
+    let scorer = NativeFaceIdScorer::from_safetensors_files(&yunet_path, &arcface_path, engine)?;
+    Ok(Some(scorer))
 }
 
 fn parse_tracks(csv: &str) -> Result<Vec<EvalTrack>> {
@@ -352,20 +479,43 @@ fn run_cli() -> Result<ExitCode> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::ListModels { all, json } => {
+        Commands::ListModels {
+            all,
+            modality,
+            json,
+        } => {
+            let modality_filter = match modality.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(m) if m.eq_ignore_ascii_case("image") => Some(ModelModality::Image),
+                Some(m) if m.eq_ignore_ascii_case("video") => Some(ModelModality::Video),
+                Some(other) => {
+                    return Err(EvalError::Config(format!(
+                        "unknown --modality `{other}` (expected: image, video)"
+                    )));
+                }
+            };
             let catalog: Vec<_> = default_model_catalog()
                 .into_iter()
                 .filter(|m| all || m.primary)
+                .filter(|m| modality_filter.is_none_or(|f| m.modality == f))
                 .collect();
             if json {
                 println!("{}", serde_json::to_string_pretty(&catalog)?);
             } else {
-                println!("{:<20} {:<30} {:<12} Notes", "Model", "Target", "PromptField");
-                println!("{}", "-".repeat(92));
+                println!(
+                    "{:<20} {:<8} {:<30} {:<12} Notes",
+                    "Model", "Modality", "Target", "PromptField"
+                );
+                println!("{}", "-".repeat(102));
                 for m in &catalog {
+                    let pf = if m.prompt_field.is_empty() {
+                        "—"
+                    } else {
+                        m.prompt_field.as_str()
+                    };
                     println!(
-                        "{:<20} {:<30} {:<12} {}",
-                        m.name, m.target, m.prompt_field, m.notes
+                        "{:<20} {:<8} {:<30} {:<12} {}",
+                        m.name, m.modality, m.target, pf, m.notes
                     );
                 }
             }
@@ -374,6 +524,7 @@ fn run_cli() -> Result<ExitCode> {
 
         Commands::Run {
             manifest,
+            suite: suite_selector,
             models,
             tracks,
             items,
@@ -394,19 +545,29 @@ fn run_cli() -> Result<ExitCode> {
             overwrite,
             dry_run,
         } => {
+            let tracks_csv = tracks
+                .as_deref()
+                .unwrap_or_else(|| default_tracks_for_suite(suite_selector.as_deref()));
+            let parsed_tracks = parse_tracks(tracks_csv)?;
             let (suite, ds_dir) = load_suite_and_datasets_dir(
                 manifest.as_deref(),
+                suite_selector.as_deref(),
+                Some(&parsed_tracks),
                 datasets_dir.as_deref(),
                 dataset.as_deref(),
             )?;
             let catalog = suite.model_catalog();
-            let selected_models = resolve_models(&models, &catalog)?;
+            let mut selected_models = resolve_models(&models, &catalog)?;
+            if models.trim().eq_ignore_ascii_case("all") {
+                let wanted_modalities: BTreeSet<ModelModality> =
+                    parsed_tracks.iter().map(|t| t.modality()).collect();
+                selected_models.retain(|m| wanted_modalities.contains(&m.modality));
+            }
             if label.is_some() && selected_models.len() > 1 {
                 return Err(EvalError::Config(
                     "--label can only be used when running a single model (otherwise outputs would collide)".into(),
                 ));
             }
-            let parsed_tracks = parse_tracks(&tracks)?;
             let item_ids = items.as_deref().map(parse_csv_list);
             let filtered = suite.filter_items(Some(&parsed_tracks), item_ids.as_deref());
             if filtered.is_empty() {
@@ -465,6 +626,7 @@ fn run_cli() -> Result<ExitCode> {
 
         Commands::Score {
             manifest,
+            suite: suite_selector,
             datasets_dir,
             dataset,
             results_dir,
@@ -477,19 +639,29 @@ fn run_cli() -> Result<ExitCode> {
             vlm_url,
             vlm_model,
             vlm_api_key,
+            yunet_model,
+            arcface_model,
+            face_id_dir,
+            video_keyframes,
+            null_control,
             no_sheets,
             git_sha,
             machine,
             gpu,
             seed,
         } => {
+            let tracks_csv = tracks
+                .as_deref()
+                .unwrap_or_else(|| default_tracks_for_suite(suite_selector.as_deref()));
+            let parsed_tracks = parse_tracks(tracks_csv)?;
             let (suite, ds_dir) = load_suite_and_datasets_dir(
                 manifest.as_deref(),
+                suite_selector.as_deref(),
+                Some(&parsed_tracks),
                 datasets_dir.as_deref(),
                 dataset.as_deref(),
             )?;
             let lane: EvalLane = eval_lane.parse()?;
-            let parsed_tracks = parse_tracks(&tracks)?;
             let filtered = suite.filter_items(Some(&parsed_tracks), None);
             let selected_models = match models {
                 Some(csv) => parse_csv_list(&csv),
@@ -513,28 +685,50 @@ fn run_cli() -> Result<ExitCode> {
                 None
             };
 
+            let face_scorer = load_optional_face_id_scorer(
+                yunet_model.as_deref(),
+                arcface_model.as_deref(),
+                face_id_dir.as_deref(),
+            )?;
+
+            let null_ctrl_report: Option<NullControlReport> = match null_control {
+                Some(ref p) => {
+                    let raw = fs::read_to_string(p)?;
+                    Some(serde_json::from_str(&raw)?)
+                }
+                None => None,
+            };
+
             let registry = MetricRegistry::with_builtin_cpu_metrics();
             let cp_cfg = CopyPasteConfig::default();
+            let video_cfg = VideoEvalConfig {
+                keyframe_count: video_keyframes.clamp(1, 32),
+                ..VideoEvalConfig::default()
+            };
             let thresholds = GateThresholds::default();
             let hist_scorer = ColorHistogramScorer::default();
+            let mut warned_missing_ffmpeg = false;
 
             let mut rows = Vec::new();
             let mut decoded_outputs_by_model: BTreeMap<String, Vec<RgbImage>> = BTreeMap::new();
 
             for model in &selected_models {
                 for &item in &filtered {
-                    let out_png = results_dir
-                        .join(model)
-                        .join(item.track.as_str())
-                        .join(format!("{}.png", item.id));
-                    let meta_json = results_dir
-                        .join(model)
-                        .join(item.track.as_str())
-                        .join(format!("{}.meta.json", item.id));
+                    let item_dir = results_dir.join(model).join(item.track.as_str());
+                    let is_video_track = item.track == EvalTrack::VideoGeneration;
+                    let out_png = item_dir.join(format!("{}.png", item.id));
+                    let out_mp4 = item_dir.join(format!("{}.mp4", item.id));
+                    let meta_json = item_dir.join(format!("{}.meta.json", item.id));
                     let run_meta: Option<RunRecord> = fs::read_to_string(&meta_json)
                         .ok()
                         .and_then(|s| serde_json::from_str(&s).ok());
                     let ref_path = item.reference_path().map(|rel| ds_dir.join(rel));
+
+                    let media_present = if is_video_track {
+                        is_valid_video_file(&out_mp4)
+                    } else {
+                        out_png.is_file()
+                    };
 
                     let mut row = ItemEvalScore {
                         model: model.clone(),
@@ -543,7 +737,7 @@ fn run_cli() -> Result<ExitCode> {
                         category: item.category.clone(),
                         is_human: item.is_human,
                         expect_scene_change: item.expect_scene_change,
-                        status: if out_png.is_file() {
+                        status: if media_present {
                             "ok".to_owned()
                         } else {
                             run_meta
@@ -552,13 +746,15 @@ fn run_cli() -> Result<ExitCode> {
                                 .unwrap_or_else(|| "missing".to_owned())
                         },
                         elapsed_s: run_meta.and_then(|m| m.elapsed_s),
-                        output_image: out_png
-                            .is_file()
+                        output_image: (!is_video_track && out_png.is_file())
                             .then(|| out_png.to_string_lossy().into_owned()),
+                        output_video: (is_video_track && media_present)
+                            .then(|| out_mp4.to_string_lossy().into_owned()),
                         input_image: ref_path
                             .as_ref()
                             .map(|p| p.to_string_lossy().into_owned()),
                         signal: None,
+                        video: None,
                         copy_paste: None,
                         face_id: None,
                         vlm: None,
@@ -569,46 +765,101 @@ fn run_cli() -> Result<ExitCode> {
                     };
 
                     if row.status == "ok" {
-                        match decode_image_file_rgb(&out_png) {
-                            Ok((ow, oh, odata)) => {
-                                let out_img = RgbImage::new(ow as usize, oh as usize, odata)?;
-                                row.signal = Some(compute_image_signal_stats(&out_img)?);
-
-                                let ref_img = match ref_path.as_deref() {
-                                    Some(rp) if rp.is_file() => {
-                                        let (rw, rh, rdata) = decode_image_file_rgb(rp)?;
-                                        Some(RgbImage::new(rw as usize, rh as usize, rdata)?)
-                                    }
-                                    _ => None,
-                                };
-
-                                if let Some(ref r_img) = ref_img {
-                                    row.copy_paste = Some(compute_copy_paste_report(
-                                        r_img,
-                                        &out_img,
-                                        item.track,
-                                        item.expect_scene_change,
-                                        &cp_cfg,
-                                    )?);
-                                    row.subject_sim =
-                                        Some(hist_scorer.score_subject_pair(r_img, &out_img)?);
-                                }
-
-                                if let Some(ref judge) = vlm_judge {
-                                    row.vlm = Some(judge.judge_item(
-                                        item,
-                                        &out_img,
-                                        ref_img.as_ref(),
-                                    )?);
-                                }
-
-                                decoded_outputs_by_model
-                                    .entry(model.clone())
-                                    .or_default()
-                                    .push(out_img);
+                        let ref_img = match ref_path.as_deref() {
+                            Some(rp) if rp.is_file() => {
+                                let (rw, rh, rdata) = decode_image_file_rgb(rp)?;
+                                Some(RgbImage::new(rw as usize, rh as usize, rdata)?)
                             }
-                            Err(_) => {
-                                row.status = "decode_error".to_owned();
+                            _ => None,
+                        };
+
+                        if is_video_track {
+                            match evaluate_video_file(&out_mp4, &video_cfg) {
+                                Ok(Some((mut vmetrics, keyframes))) => {
+                                    if let Some(first) = keyframes.first() {
+                                        row.signal = Some(compute_image_signal_stats(first)?);
+                                    }
+                                    if let Some(ref scorer) = face_scorer {
+                                        vmetrics.face_id_consistency =
+                                            compute_video_face_id_consistency(
+                                                &keyframes,
+                                                ref_img.as_ref(),
+                                                scorer,
+                                            );
+                                        if let (Some(r_img), Some(first)) =
+                                            (ref_img.as_ref(), keyframes.first())
+                                        {
+                                            row.face_id = Some(scorer.score_pair(r_img, first));
+                                        }
+                                    }
+                                    if let (Some(r_img), Some(first)) =
+                                        (ref_img.as_ref(), keyframes.first())
+                                    {
+                                        row.subject_sim =
+                                            Some(hist_scorer.score_subject_pair(r_img, first)?);
+                                    }
+                                    // Cache horizontal filmstrip PNG for contact sheets & auditability.
+                                    let strip_path = item_dir.join(format!("{}.filmstrip.png", item.id));
+                                    let _ = save_filmstrip_png(&keyframes, 192, 0, 4, &strip_path);
+
+                                    if let Some(ref judge) = vlm_judge {
+                                        row.vlm = Some(judge.judge_video_frames(
+                                            item,
+                                            &keyframes,
+                                            ref_img.as_ref(),
+                                        )?);
+                                    }
+                                    row.video = Some(vmetrics);
+                                }
+                                Ok(None) => {
+                                    if !warned_missing_ffmpeg {
+                                        eprintln!(
+                                            "warning: ffmpeg/ffprobe not found on PATH; skipping video frame/audio metric decoding"
+                                        );
+                                        warned_missing_ffmpeg = true;
+                                    }
+                                }
+                                Err(_) => {
+                                    row.status = "decode_error".to_owned();
+                                }
+                            }
+                        } else {
+                            match decode_image_file_rgb(&out_png) {
+                                Ok((ow, oh, odata)) => {
+                                    let out_img = RgbImage::new(ow as usize, oh as usize, odata)?;
+                                    row.signal = Some(compute_image_signal_stats(&out_img)?);
+
+                                    if let Some(ref r_img) = ref_img {
+                                        row.copy_paste = Some(compute_copy_paste_report(
+                                            r_img,
+                                            &out_img,
+                                            item.track,
+                                            item.expect_scene_change,
+                                            &cp_cfg,
+                                        )?);
+                                        row.subject_sim =
+                                            Some(hist_scorer.score_subject_pair(r_img, &out_img)?);
+                                        if let Some(ref scorer) = face_scorer {
+                                            row.face_id = Some(scorer.score_pair(r_img, &out_img));
+                                        }
+                                    }
+
+                                    if let Some(ref judge) = vlm_judge {
+                                        row.vlm = Some(judge.judge_item(
+                                            item,
+                                            &out_img,
+                                            ref_img.as_ref(),
+                                        )?);
+                                    }
+
+                                    decoded_outputs_by_model
+                                        .entry(model.clone())
+                                        .or_default()
+                                        .push(out_img);
+                                }
+                                Err(_) => {
+                                    row.status = "decode_error".to_owned();
+                                }
                             }
                         }
                     }
@@ -639,10 +890,15 @@ fn run_cli() -> Result<ExitCode> {
                 .as_ref()
                 .map(|j| j.backend_name().to_owned())
                 .unwrap_or_else(|| "disabled".to_owned());
+            protocol.face_id_backend = if face_scorer.is_some() {
+                "native-strassen-yunet-arcface".to_owned()
+            } else {
+                "disabled".to_owned()
+            };
             protocol.metric_impls = registry.impl_versions();
 
             let aggregates = aggregate_report(&rows, &selected_models, &diversity_by_model);
-            let gate = evaluate_gate(&protocol, &aggregates, &thresholds, None)?;
+            let gate = evaluate_gate(&protocol, &aggregates, &thresholds, null_ctrl_report.as_ref())?;
             let report = EvalReport::build(
                 protocol,
                 selected_models.clone(),
@@ -686,6 +942,7 @@ fn run_cli() -> Result<ExitCode> {
 
         Commands::Sheet {
             manifest,
+            suite: suite_selector,
             datasets_dir,
             dataset,
             results_dir,
@@ -695,6 +952,8 @@ fn run_cli() -> Result<ExitCode> {
         } => {
             let (suite, ds_dir) = load_suite_and_datasets_dir(
                 manifest.as_deref(),
+                suite_selector.as_deref(),
+                None,
                 datasets_dir.as_deref(),
                 dataset.as_deref(),
             )?;
@@ -771,6 +1030,52 @@ fn run_cli() -> Result<ExitCode> {
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+
+        Commands::NullControl {
+            arm_a,
+            arm_b,
+            max_vlm_noise,
+            max_face_noise,
+            out_md,
+            out_json,
+        } => {
+            let rep_a = load_json_report(&arm_a)?;
+            let rep_b = load_json_report(&arm_b)?;
+            if rep_a.protocol.suite_name != rep_b.protocol.suite_name {
+                eprintln!(
+                    "warning: null-control arm suites differ (`{}` vs `{}`)",
+                    rep_a.protocol.suite_name, rep_b.protocol.suite_name
+                );
+            }
+            let mut proto = rep_a.protocol.clone();
+            proto.changes = vec![ChangeKind::SeedOnly];
+            let nc = measure_null_control(
+                &rep_a.items,
+                &rep_b.items,
+                &proto,
+                max_vlm_noise,
+                max_face_noise,
+            )?;
+            let md = render_null_control_markdown(&nc, max_vlm_noise, max_face_noise);
+            if let Some(p) = out_md {
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&p, &md)?;
+            }
+            if let Some(p) = out_json {
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&p, serde_json::to_string_pretty(&nc)? + "\n")?;
+            }
+            print!("{md}");
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Trajectory {

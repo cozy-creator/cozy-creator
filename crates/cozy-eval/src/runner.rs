@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use strassen_media::{decode_image_file_rgb, write_image_rgb};
 
-use crate::manifest::{EvalItem, EvalTrack, ModelSpec};
+use crate::manifest::{EvalItem, EvalTrack, ModelModality, ModelSpec, PromptStyle, ReferenceStyle};
+use crate::metrics::video::probe_video_file;
 use crate::{EvalError, Result};
 
 /// Protected substrings refused for benchmark scratch project paths.
@@ -112,6 +113,7 @@ pub enum RunStatus {
     Failed,
     Timeout,
     NoOutputImage,
+    NoOutputVideo,
 }
 
 impl RunStatus {
@@ -142,6 +144,8 @@ pub struct RunRecord {
     pub seed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_video: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_size: Option<[u32; 2]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -281,8 +285,38 @@ pub fn build_request_payload(
 ) -> Result<Value> {
     let mut payload = Map::new();
     let seed = item.seed.unwrap_or(default_seed);
-    payload.insert(spec.prompt_field.clone(), Value::String(item.prompt.clone()));
+
+    let effective_duration = item.duration_s.or(spec.default_duration_s).unwrap_or(5);
+
+    match spec.prompt_style {
+        PromptStyle::Field => {
+            if !spec.prompt_field.is_empty() {
+                payload.insert(spec.prompt_field.clone(), Value::String(item.prompt.clone()));
+            }
+        }
+        PromptStyle::Beats => {
+            let beat_dur = effective_duration.clamp(1, 15);
+            payload.insert(
+                "beats".to_owned(),
+                json!([{
+                    "duration": beat_dur,
+                    "description": item.prompt,
+                }]),
+            );
+            if let Some(ref soundscape) = item.audio_prompt
+                && !soundscape.trim().is_empty()
+            {
+                payload.insert("soundscape".to_owned(), Value::String(soundscape.clone()));
+            }
+        }
+        PromptStyle::None => {}
+    }
+
     payload.insert("seed".to_owned(), json!(seed));
+
+    if spec.supports_duration_s {
+        payload.insert("duration_s".to_owned(), json!(effective_duration));
+    }
 
     if spec.supports_aspect_ratio
         && let Some(ar) = &item.aspect_ratio
@@ -319,26 +353,70 @@ pub fn build_request_payload(
         }
     }
 
-    if let Some(ref_rel) = item.reference_path() {
-        let candidate = Path::new(ref_rel);
-        let full = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            datasets_dir.join(candidate)
-        };
-        let abs = full.canonicalize().unwrap_or(full);
-        let abs_str = abs.to_string_lossy().into_owned();
-        payload.insert(
-            "references".to_owned(),
-            json!([{ "name": "ref1", "image": abs_str }]),
-        );
-        if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
-            payload.insert("image".to_owned(), Value::String(abs_str));
-            payload.insert("strength".to_owned(), json!(spec.edit_strength));
+    match spec.reference_style {
+        ReferenceStyle::VideoInput => {
+            let Some(vid_rel) = item.video_path() else {
+                return Err(EvalError::Config(format!(
+                    "model `{}` requires an input video (`input_video`), which item `{}` does not provide",
+                    spec.name, item.id
+                )));
+            };
+            let abs_str = resolve_media_path(vid_rel, datasets_dir);
+            payload.insert("video".to_owned(), Value::String(abs_str));
+        }
+        ReferenceStyle::Pictures => {
+            if let Some(ref_rel) = item.reference_path() {
+                let abs_str = resolve_media_path(ref_rel, datasets_dir);
+                payload.insert(
+                    "pictures".to_owned(),
+                    json!([{ "name": "ref1", "image": abs_str }]),
+                );
+            }
+        }
+        ReferenceStyle::FirstFrame => {
+            if let Some(ref_rel) = item.reference_path() {
+                let abs_str = resolve_media_path(ref_rel, datasets_dir);
+                payload.insert("first_frame".to_owned(), Value::String(abs_str.clone()));
+                if spec.prompt_style == PromptStyle::Beats && item.prompt.contains("<ref1>") {
+                    payload.insert(
+                        "references".to_owned(),
+                        json!([{ "name": "ref1", "image": abs_str }]),
+                    );
+                }
+            }
+        }
+        ReferenceStyle::InlineReferences => {
+            if let Some(ref_rel) = item.reference_path() {
+                let abs_str = resolve_media_path(ref_rel, datasets_dir);
+                payload.insert(
+                    "references".to_owned(),
+                    json!([{ "name": "ref1", "image": abs_str }]),
+                );
+                if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
+                    payload.insert("image".to_owned(), Value::String(abs_str));
+                    payload.insert("strength".to_owned(), json!(spec.edit_strength));
+                }
+            } else if spec.requires_reference {
+                return Err(EvalError::Config(format!(
+                    "model `{}` requires a reference image, which item `{}` does not provide",
+                    spec.name, item.id
+                )));
+            }
         }
     }
 
     Ok(Value::Object(payload))
+}
+
+fn resolve_media_path(rel_or_abs: &str, datasets_dir: &Path) -> String {
+    let candidate = Path::new(rel_or_abs);
+    let full = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        datasets_dir.join(candidate)
+    };
+    let abs = full.canonicalize().unwrap_or(full);
+    abs.to_string_lossy().into_owned()
 }
 
 /// Build the exact `cozy run ...` argv vector for a request.
@@ -406,31 +484,63 @@ pub fn is_valid_image_file(path: &Path) -> bool {
     decode_image_file_rgb(path).is_ok()
 }
 
+/// Check whether `path` exists and looks like a non-empty valid MP4/MOV/WebM video container.
+pub fn is_valid_video_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 128 {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 12];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    // ISO BMFF / MP4 / MOV box header (`ftyp`, `moov`, `mdat`, `free`, `wide`) or WebM/MKV EBML.
+    matches!(
+        &hdr[4..8],
+        b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide"
+    ) || hdr.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+}
+
 /// Find the largest exported image file (`.png`, `.webp`, `.jpg`, `.jpeg`, `.ppm`) under `dir`.
 fn find_exported_image(dir: &Path) -> Option<PathBuf> {
+    find_exported_by_ext(dir, &["png", "webp", "jpg", "jpeg", "ppm"])
+}
+
+/// Find the largest exported video file (`.mp4`, `.mov`, `.webm`, `.mkv`) under `dir`.
+fn find_exported_video(dir: &Path) -> Option<PathBuf> {
+    find_exported_by_ext(dir, &["mp4", "mov", "webm", "mkv"])
+}
+
+fn find_exported_by_ext(dir: &Path, exts: &[&str]) -> Option<PathBuf> {
     let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
-    collect_images_recursive(dir, &mut candidates);
+    collect_files_recursive(dir, exts, &mut candidates);
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
     candidates.into_iter().next().map(|(_, p)| p)
 }
 
-fn collect_images_recursive(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
+fn collect_files_recursive(dir: &Path, exts: &[&str], out: &mut Vec<(u64, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_images_recursive(&path, out);
+            collect_files_recursive(&path, exts, out);
         } else if path.is_file() {
             let ext = path
                 .extension()
                 .and_then(|s| s.to_str())
                 .map(str::to_ascii_lowercase);
-            if matches!(
-                ext.as_deref(),
-                Some("png" | "webp" | "jpg" | "jpeg" | "ppm")
-            ) && let Ok(meta) = entry.metadata()
+            if ext.as_deref().is_some_and(|e| exts.contains(&e))
+                && let Ok(meta) = entry.metadata()
                 && meta.len() > 0
             {
                 out.push((meta.len(), path));
@@ -539,20 +649,38 @@ pub fn run_one(
 ) -> Result<RunRecord> {
     validate_target_label(&target.label)?;
     let track = item.track;
+    let is_video = target.model.modality == ModelModality::Video;
+    let ext = target.model.output_extension();
     let out_dir = cfg.results_dir.join(&target.label).join(track.as_str());
-    let out_png = out_dir.join(format!("{}.png", item.id));
+    let out_media = out_dir.join(format!("{}.{ext}", item.id));
     let meta_path = out_dir.join(format!("{}.meta.json", item.id));
     let req_path = out_dir.join(format!("{}.request.json", item.id));
     let seed = item.seed.unwrap_or(cfg.seed);
 
-    if !cfg.dry_run && !cfg.overwrite && is_valid_image_file(&out_png) {
-        let prev_elapsed = fs::read_to_string(&meta_path)
+    let existing_valid = if is_video {
+        is_valid_video_file(&out_media)
+    } else {
+        is_valid_image_file(&out_media)
+    };
+
+    if !cfg.dry_run && !cfg.overwrite && existing_valid {
+        let prev_meta = fs::read_to_string(&meta_path)
             .ok()
-            .and_then(|s| serde_json::from_str::<RunRecord>(&s).ok())
-            .and_then(|r| r.elapsed_s);
-        let out_size = decode_image_file_rgb(&out_png)
-            .ok()
-            .map(|(w, h, _)| [w, h]);
+            .and_then(|s| serde_json::from_str::<RunRecord>(&s).ok());
+        let prev_elapsed = prev_meta.as_ref().and_then(|r| r.elapsed_s);
+        let out_size = if is_video {
+            prev_meta.as_ref().and_then(|r| r.output_size).or_else(|| {
+                probe_video_file(&out_media, 10)
+                    .ok()
+                    .flatten()
+                    .map(|p| [p.width, p.height])
+            })
+        } else {
+            decode_image_file_rgb(&out_media)
+                .ok()
+                .map(|(w, h, _)| [w, h])
+        };
+        let out_str = out_media.to_string_lossy().into_owned();
         return Ok(RunRecord {
             model: target.label.clone(),
             target: target.model.target.clone(),
@@ -565,7 +693,8 @@ pub fn run_one(
             machine: cfg.machine.clone(),
             lane: cfg.lane.clone(),
             seed,
-            output_image: Some(out_png.to_string_lossy().into_owned()),
+            output_image: (!is_video).then(|| out_str.clone()),
+            output_video: is_video.then_some(out_str),
             output_size: out_size,
             cmd: Vec::new(),
             request: None,
@@ -610,6 +739,7 @@ pub fn run_one(
             lane: cfg.lane.clone(),
             seed,
             output_image: None,
+            output_video: None,
             output_size: None,
             cmd,
             request: Some(payload),
@@ -649,14 +779,29 @@ pub fn run_one(
         status = RunStatus::Timeout;
     } else if exit_code != Some(0) {
         status = RunStatus::Failed;
+    } else if is_video {
+        if let Some(exported) = find_exported_video(tmp_export.path()) {
+            fs::copy(&exported, &out_media)?;
+            if !is_valid_video_file(&out_media) {
+                status = RunStatus::NoOutputVideo;
+            } else {
+                output_size = probe_video_file(&out_media, 10)
+                    .ok()
+                    .flatten()
+                    .map(|p| [p.width, p.height]);
+            }
+        } else {
+            status = RunStatus::NoOutputVideo;
+        }
     } else if let Some(exported) = find_exported_image(tmp_export.path()) {
         let (w, h, rgb) = decode_image_file_rgb(&exported)?;
-        write_image_rgb(&out_png, &rgb, w, h)?;
+        write_image_rgb(&out_media, &rgb, w, h)?;
         output_size = Some([w, h]);
     } else {
         status = RunStatus::NoOutputImage;
     }
 
+    let out_str = out_media.to_string_lossy().into_owned();
     let record = RunRecord {
         model: target.label.clone(),
         target: target.model.target.clone(),
@@ -669,11 +814,8 @@ pub fn run_one(
         machine: cfg.machine.clone(),
         lane: cfg.lane.clone(),
         seed,
-        output_image: if status == RunStatus::Ok {
-            Some(out_png.to_string_lossy().into_owned())
-        } else {
-            None
-        },
+        output_image: (status == RunStatus::Ok && !is_video).then(|| out_str.clone()),
+        output_video: (status == RunStatus::Ok && is_video).then_some(out_str),
         output_size,
         cmd,
         request: Some(payload),
@@ -697,12 +839,13 @@ pub fn run_suite(
 
     let mut records = Vec::with_capacity(targets.len() * items.len());
     let mut tracks_set = std::collections::BTreeSet::new();
-    for item in items {
-        tracks_set.insert(item.track);
-    }
 
     for target in targets {
         for item in items {
+            if !target.model.supports_item(item) {
+                continue;
+            }
+            tracks_set.insert(item.track);
             let rec = run_one(target, item, cfg)?;
             records.push(rec);
         }

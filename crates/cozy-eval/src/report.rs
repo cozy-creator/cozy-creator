@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::manifest::EvalTrack;
 use crate::validity::{
     ComparisonReport, EvalProtocol, FailureFlag, GateVerdict, ItemEvalScore, MetricStats,
-    ModelAggregate, TrajectoryReport,
+    ModelAggregate, NullControlReport, TrajectoryReport,
 };
 use crate::Result;
 
@@ -140,10 +140,21 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         lines.push(String::new());
     }
 
+    let has_video = report.tracks.contains(&EvalTrack::VideoGeneration)
+        || report
+            .aggregates
+            .values()
+            .any(|a| a.tracks.contains_key(&EvalTrack::VideoGeneration));
+
     lines.push("## Overall Leaderboard".to_owned());
     lines.push(String::new());
-    lines.push("| Model | Pass | VIEScore O | T2I O | Ref O | Edit O | FaceID | Subject Sim | Diversity | Copy-Paste Flags | Avg Time (s) |".to_owned());
-    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+    if has_video {
+        lines.push("| Model | Pass | VIEScore O | T2I O | Ref O | Edit O | Video O | FaceID | Subject Sim | Motion | T-SSIM | Audio RMS (dBFS) | Copy-Paste Flags | Avg Time (s) |".to_owned());
+        lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+    } else {
+        lines.push("| Model | Pass | VIEScore O | T2I O | Ref O | Edit O | FaceID | Subject Sim | Diversity | Copy-Paste Flags | Avg Time (s) |".to_owned());
+        lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+    }
 
     for m in &models_sorted {
         let s = &report.aggregates[*m];
@@ -169,24 +180,50 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
             .tracks
             .get(&EvalTrack::ImageEdit)
             .and_then(|t| t.vlm_overall.as_ref().map(|x| x.mean));
+        let video_o = s
+            .tracks
+            .get(&EvalTrack::VideoGeneration)
+            .and_then(|t| t.vlm_overall.as_ref().map(|x| x.mean));
         let div = s.diversity.as_ref().map(|d| d.diversity_score);
 
-        lines.push(format!(
-            "| `{}` | {}/{} ({:.0}%) | **{}** | {} | {} | {} | {} | {} | {} | {} | {} |",
-            md_cell(m),
-            s.passed,
-            s.total,
-            s.pass_rate * 100.0,
-            fmt_stat(&s.vlm_overall, 2),
-            fmt_opt(t2i_o, 2),
-            fmt_opt(ref_o, 2),
-            fmt_opt(edit_o, 2),
-            fmt_stat(&s.face_id, 3),
-            fmt_stat(&s.subject_sim, 3),
-            fmt_opt(div, 3),
-            cp_str,
-            fmt_stat(&s.elapsed_s, 1),
-        ));
+        if has_video {
+            lines.push(format!(
+                "| `{}` | {}/{} ({:.0}%) | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                md_cell(m),
+                s.passed,
+                s.total,
+                s.pass_rate * 100.0,
+                fmt_stat(&s.vlm_overall, 2),
+                fmt_opt(t2i_o, 2),
+                fmt_opt(ref_o, 2),
+                fmt_opt(edit_o, 2),
+                fmt_opt(video_o, 2),
+                fmt_stat(&s.face_id, 3),
+                fmt_stat(&s.subject_sim, 3),
+                fmt_stat(&s.motion_energy, 3),
+                fmt_stat(&s.temporal_ssim, 3),
+                fmt_stat(&s.audio_rms_dbfs, 1),
+                cp_str,
+                fmt_stat(&s.elapsed_s, 1),
+            ));
+        } else {
+            lines.push(format!(
+                "| `{}` | {}/{} ({:.0}%) | **{}** | {} | {} | {} | {} | {} | {} | {} | {} |",
+                md_cell(m),
+                s.passed,
+                s.total,
+                s.pass_rate * 100.0,
+                fmt_stat(&s.vlm_overall, 2),
+                fmt_opt(t2i_o, 2),
+                fmt_opt(ref_o, 2),
+                fmt_opt(edit_o, 2),
+                fmt_stat(&s.face_id, 3),
+                fmt_stat(&s.subject_sim, 3),
+                fmt_opt(div, 3),
+                cp_str,
+                fmt_stat(&s.elapsed_s, 1),
+            ));
+        }
     }
 
     for &track in &report.tracks {
@@ -213,6 +250,35 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                         t.total,
                         fmt_stat(&t.vlm_overall, 2),
                         fmt_stat(&t.image_text_sim, 3),
+                        fmt_stat(&t.elapsed_s, 1),
+                    ));
+                }
+            }
+        } else if track == EvalTrack::VideoGeneration {
+            lines.push("| Model | Pass | SC | PQ | O | Motion | T-SSIM | Flicker | Frozen | Blank | Subj Cons. | FaceID | Audio RMS (dBFS) | Peak (dBFS) | Clip | Silence | AV Δ (s) | Avg Time (s) |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            for m in &models_sorted {
+                if let Some(t) = report.aggregates[*m].tracks.get(&track) {
+                    lines.push(format!(
+                        "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                        md_cell(m),
+                        t.passed,
+                        t.total,
+                        fmt_stat(&t.vlm_sc, 2),
+                        fmt_stat(&t.vlm_pq, 2),
+                        fmt_stat(&t.vlm_overall, 2),
+                        fmt_stat(&t.motion_energy, 3),
+                        fmt_stat(&t.temporal_ssim, 3),
+                        fmt_stat(&t.temporal_flicker, 4),
+                        fmt_stat(&t.frozen_frame_ratio, 3),
+                        fmt_stat(&t.blank_frame_ratio, 3),
+                        fmt_stat(&t.video_subject_consistency, 3),
+                        fmt_stat(&t.face_id, 3),
+                        fmt_stat(&t.audio_rms_dbfs, 1),
+                        fmt_stat(&t.audio_peak_dbfs, 1),
+                        fmt_stat(&t.audio_clipping_ratio, 3),
+                        fmt_stat(&t.audio_silence_ratio, 3),
+                        fmt_stat(&t.av_duration_delta_s, 3),
                         fmt_stat(&t.elapsed_s, 1),
                     ));
                 }
@@ -425,6 +491,71 @@ pub fn render_trajectory_markdown(traj: &TrajectoryReport) -> String {
                 "- step `{}` (`{}`): **{}** — {}",
                 a.step, a.checkpoint, a.kind, a.detail
             ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// Render a zero-change (`seed-only`) [`NullControlReport`] as a concise Markdown summary.
+pub fn render_null_control_markdown(
+    report: &NullControlReport,
+    max_vlm_noise_budget: f64,
+    max_face_noise_budget: f64,
+) -> String {
+    let status = if report.disregarded_checks.is_empty() && report.sample_count > 0 {
+        "TRANSFERABLE"
+    } else {
+        "DISREGARDED_CHECKS"
+    };
+    let mut lines = vec![
+        "# Cozy Evaluation Null-Control Report".to_owned(),
+        String::new(),
+        format!("- **Status:** `{status}`"),
+        format!("- **Matched Samples:** `{}`", report.sample_count),
+        format!("- **Protocol Digest:** `{}`", report.protocol_digest),
+        String::new(),
+        "| Metric | Max Seed-Only Delta | Noise Budget | Status |".to_owned(),
+        "|---|---:|---:|---|".to_owned(),
+    ];
+
+    let vlm_status = if report
+        .disregarded_checks
+        .iter()
+        .any(|c| c == "vlm_overall")
+    {
+        "DISREGARDED"
+    } else if report.vlm_overall_delta_max.is_some() {
+        "OK"
+    } else {
+        "N/A"
+    };
+    lines.push(format!(
+        "| `vlm_overall` | {} | {:.3} | `{vlm_status}` |",
+        fmt_opt(report.vlm_overall_delta_max, 4),
+        max_vlm_noise_budget,
+    ));
+
+    let face_status = if report.disregarded_checks.iter().any(|c| c == "face_id") {
+        "DISREGARDED"
+    } else if report.face_id_delta_max.is_some() {
+        "OK"
+    } else {
+        "N/A"
+    };
+    lines.push(format!(
+        "| `face_id` | {} | {:.3} | `{face_status}` |",
+        fmt_opt(report.face_id_delta_max, 4),
+        max_face_noise_budget,
+    ));
+
+    if !report.disregarded_checks.is_empty() {
+        lines.push(String::new());
+        lines.push("## Disregarded Checks".to_owned());
+        lines.push(String::new());
+        for check in &report.disregarded_checks {
+            lines.push(format!("- `{}`", md_cell(check)));
         }
     }
 

@@ -12,6 +12,7 @@ use crate::manifest::{ChangeKind, EvalLane, EvalTrack};
 use crate::metrics::face_id::{FaceIdScore, FaceIdStatus};
 use crate::metrics::similarity::PairwiseDiversityReport;
 use crate::metrics::ssim::{CopyPasteReport, ImageSignalStats};
+use crate::metrics::video::VideoQualityMetrics;
 use crate::metrics::vlm_judge::VieScore;
 use crate::{EvalError, Result};
 
@@ -147,9 +148,13 @@ pub struct ItemEvalScore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_video: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<ImageSignalStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoQualityMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_paste: Option<CopyPasteReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,7 +178,9 @@ impl ItemEvalScore {
         if self.status != "ok" {
             flags.insert(FailureFlag::RenderError);
         }
-        if self.signal.as_ref().is_some_and(|s| s.is_degenerate) {
+        if self.signal.as_ref().is_some_and(|s| s.is_degenerate)
+            || self.video.as_ref().is_some_and(|v| v.blank_frame_ratio >= 0.9)
+        {
             flags.insert(FailureFlag::DegenerateOutput);
         }
         let cp_pixel = self
@@ -277,6 +284,28 @@ pub struct TrackAggregate {
     pub image_text_sim: Option<MetricStats>,
     pub ssim_luma: Option<MetricStats>,
     pub psnr_db: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_energy: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_ssim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_flicker: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blank_frame_ratio: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_frame_ratio: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_subject_consistency: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rms_dbfs: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_peak_dbfs: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_clipping_ratio: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_silence_ratio: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av_duration_delta_s: Option<MetricStats>,
     pub elapsed_s: Option<MetricStats>,
     pub flag_counts: BTreeMap<FailureFlag, usize>,
 }
@@ -295,6 +324,14 @@ pub struct ModelAggregate {
     pub face_id: Option<MetricStats>,
     pub subject_sim: Option<MetricStats>,
     pub image_text_sim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_energy: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_ssim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_flicker: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rms_dbfs: Option<MetricStats>,
     pub elapsed_s: Option<MetricStats>,
     pub diversity: Option<PairwiseDiversityReport>,
     pub flag_counts: BTreeMap<FailureFlag, usize>,
@@ -382,6 +419,35 @@ pub fn aggregate_report(
                         .filter_map(|r| r.image_text_sim)
                         .collect::<Vec<_>>(),
                 ),
+                motion_energy: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.video.as_ref().map(|v| v.motion_energy))
+                        .collect::<Vec<_>>(),
+                ),
+                temporal_ssim: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.video.as_ref().map(|v| v.mean_temporal_ssim))
+                        .collect::<Vec<_>>(),
+                ),
+                temporal_flicker: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.video.as_ref().map(|v| v.temporal_flicker))
+                        .collect::<Vec<_>>(),
+                ),
+                audio_rms_dbfs: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| {
+                            r.video
+                                .as_ref()
+                                .and_then(|v| v.audio.as_ref())
+                                .and_then(|a| a.rms_dbfs)
+                        })
+                        .collect::<Vec<_>>(),
+                ),
                 elapsed_s: MetricStats::from_values(
                     &ok_items.iter().filter_map(|r| r.elapsed_s).collect::<Vec<_>>(),
                 ),
@@ -451,6 +517,97 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
             &ok_items
                 .iter()
                 .filter_map(|r| r.copy_paste.as_ref().map(|c| c.psnr_db))
+                .collect::<Vec<_>>(),
+        ),
+        motion_energy: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.motion_energy))
+                .collect::<Vec<_>>(),
+        ),
+        temporal_ssim: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.mean_temporal_ssim))
+                .collect::<Vec<_>>(),
+        ),
+        temporal_flicker: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.temporal_flicker))
+                .collect::<Vec<_>>(),
+        ),
+        blank_frame_ratio: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.blank_frame_ratio))
+                .collect::<Vec<_>>(),
+        ),
+        frozen_frame_ratio: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.frozen_frame_ratio))
+                .collect::<Vec<_>>(),
+        ),
+        video_subject_consistency: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.subject_consistency))
+                .collect::<Vec<_>>(),
+        ),
+        audio_rms_dbfs: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.video
+                        .as_ref()
+                        .and_then(|v| v.audio.as_ref())
+                        .and_then(|a| a.rms_dbfs)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        audio_peak_dbfs: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.video
+                        .as_ref()
+                        .and_then(|v| v.audio.as_ref())
+                        .and_then(|a| a.peak_dbfs)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        audio_clipping_ratio: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.video
+                        .as_ref()
+                        .and_then(|v| v.audio.as_ref())
+                        .and_then(|a| a.clipping_ratio)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        audio_silence_ratio: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.video
+                        .as_ref()
+                        .and_then(|v| v.audio.as_ref())
+                        .and_then(|a| a.silence_ratio)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        av_duration_delta_s: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.video
+                        .as_ref()
+                        .and_then(|v| v.audio.as_ref())
+                        .and_then(|a| a.av_duration_delta_s)
+                })
                 .collect::<Vec<_>>(),
         ),
         elapsed_s: MetricStats::from_values(

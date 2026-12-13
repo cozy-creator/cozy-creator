@@ -12,11 +12,14 @@ use strassen::v1::weights::WeightLoader;
 use strassen_media::{RgbImage, decode_image_file_rgb, write_image_rgb};
 
 use crate::manifest::{
-    BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack,
-    default_benchmark_suite, default_model_catalog, primary_model_names, resolve_models,
-    verify_file_sha256,
+    BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, ModelModality,
+    PromptStyle, ReferenceStyle, default_benchmark_suite, default_full_benchmark_suite,
+    default_model_catalog, default_video_benchmark_suite, primary_image_model_names,
+    primary_model_names, primary_video_model_names, resolve_models, verify_file_sha256,
 };
-use crate::metrics::face_id::{FaceIdScorer, FaceIdStatus, NativeFaceIdScorer};
+use crate::metrics::face_id::{
+    FaceIdScorer, FaceIdStatus, NativeFaceIdScorer, discover_face_id_weights,
+};
 use crate::metrics::similarity::{
     ColorHistogramScorer, SubjectSimilarityScorer, compute_set_diversity, cosine_similarity_f64,
     dhash_64, perceptual_hash_similarity, rgb_histogram_similarity,
@@ -25,6 +28,11 @@ use crate::metrics::ssim::{
     CopyPasteConfig, compute_copy_paste_report, compute_image_signal_stats, compute_ms_ssim_luma,
     compute_psnr, compute_ssim_luma, compute_ssim_rgb, edge_preservation_diff,
 };
+use crate::metrics::video::{
+    AudioQualityMetrics, SILENCE_DBFS_FLOOR, VideoEvalConfig, compute_audio_metrics,
+    compute_video_face_id_consistency, compute_video_frame_metrics, render_filmstrip,
+    save_filmstrip_png,
+};
 use crate::metrics::vlm_judge::{
     VieScore, VieScoreJudge, VlmJudgeBackend, VlmRequest, build_viescore_prompt,
     parse_viescore_response, read_reply, strip_think_blocks,
@@ -32,11 +40,12 @@ use crate::metrics::vlm_judge::{
 use crate::metrics::{MetricInput, MetricRegistry};
 use crate::report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
-    render_trajectory_markdown, save_json_report,
+    render_null_control_markdown, render_trajectory_markdown, save_json_report,
 };
 use crate::runner::{
     CheckpointTarget, RunStatus, RunnerConfig, build_cozy_command, build_request_payload,
-    ensure_isolated_project, run_command_with_timeout, run_suite, validate_target_label,
+    ensure_isolated_project, is_valid_video_file, run_command_with_timeout, run_suite,
+    validate_target_label,
 };
 use crate::sheet::{ContactSheetConfig, generate_all_contact_sheets};
 use crate::validity::{
@@ -164,8 +173,29 @@ impl VlmJudgeBackend for MockVlmBackend {
 fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     let catalog = default_model_catalog();
     let primaries = primary_model_names();
-    assert_eq!(primaries.len(), 11, "expected 11 primary Cozy image models");
-    assert!(catalog.len() >= 16, "expected 11 primary + 5 variant aliases");
+    let primary_images = primary_image_model_names();
+    let primary_videos = primary_video_model_names();
+    assert_eq!(primary_images.len(), 12, "expected 12 primary Cozy image models (11 + hidream-o1)");
+    assert_eq!(primary_videos.len(), 6, "expected 6 primary Cozy video/AV/world/VSR models");
+    assert_eq!(primaries.len(), 18, "expected 18 total primary Cozy models");
+    assert!(catalog.len() >= 26, "expected 18 primary + 8 variant/80GB aliases");
+
+    let hidream = catalog
+        .iter()
+        .find(|m| m.name == "hidream-o1")
+        .expect("hidream-o1 in catalog");
+    assert!(hidream.primary);
+    assert_eq!(hidream.target, "hidream-o1/generate");
+    assert_eq!(hidream.reference_style, ReferenceStyle::Pictures);
+
+    let hunyuan3 = catalog
+        .iter()
+        .find(|m| m.name == "hunyuan-image-3")
+        .expect("hunyuan-image-3 in catalog");
+    assert!(!hunyuan3.primary, "hunyuan-image-3 must be non-default (80 GB class)");
+    assert_eq!(hunyuan3.target, "hunyuan-image-3/generate_turbo");
+    assert_eq!(hunyuan3.reference_style, ReferenceStyle::Pictures);
+    assert!(!hunyuan3.supports_megapixels);
 
     let minimax = catalog
         .iter()
@@ -195,6 +225,14 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert_eq!(counts[&EvalTrack::ReferenceIdentity], 10);
     assert_eq!(counts[&EvalTrack::ImageEdit], 10);
 
+    let video_suite = default_video_benchmark_suite();
+    video_suite.validate().expect("built-in video suite validates cleanly");
+    assert_eq!(video_suite.items.len(), 10);
+    assert_eq!(video_suite.counts_by_track()[&EvalTrack::VideoGeneration], 10);
+    let full_suite = default_full_benchmark_suite();
+    full_suite.validate().expect("full suite validates cleanly");
+    assert_eq!(full_suite.items.len(), 42);
+
     // Round-trip save/load and SHA-256 verification
     let dir = tempfile::tempdir().unwrap();
     let manifest_path = dir.path().join("suite.json");
@@ -208,7 +246,9 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert!(verify_file_sha256(&manifest_path, "deadbeef").is_err());
 
     // Model selector resolution
-    assert_eq!(resolve_models("all", &catalog).unwrap().len(), 11);
+    assert_eq!(resolve_models("all", &catalog).unwrap().len(), 18);
+    assert_eq!(resolve_models("all-image", &catalog).unwrap().len(), 12);
+    assert_eq!(resolve_models("all-video", &catalog).unwrap().len(), 6);
     assert_eq!(resolve_models("all-variants", &catalog).unwrap().len(), catalog.len());
     assert_eq!(
         resolve_models("qwen-image-2,flux-3-klein", &catalog)
@@ -840,8 +880,10 @@ fn make_scored_item(
         status: "ok".to_owned(),
         elapsed_s: Some(3.2),
         output_image: None,
+        output_video: None,
         input_image: None,
         signal: None,
+        video: None,
         copy_paste: None,
         face_id: face_sim.map(|s| crate::metrics::face_id::FaceIdScore {
             similarity: Some(s),
@@ -1211,7 +1253,11 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
                 height: Some(64),
             }),
             input_image: None,
+            input_video: None,
             aspect_ratio: Some("1:1".to_owned()),
+            duration_s: None,
+            expect_audio: false,
+            audio_prompt: None,
             seed: Some(42),
             is_human: true,
             expect_scene_change: true,
@@ -1276,10 +1322,10 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                     break;
                 }
-                if let Some((k, v)) = line.split_once(':') {
-                    if k.eq_ignore_ascii_case("content-length") {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
                 }
             }
             if content_len > 0 {
@@ -1387,4 +1433,716 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
             "expected unsafe legacy input_image refusal for {bad_path:?}, got: {err2}"
         );
     }
+}
+
+// ============================================================================
+// 9. Native Video & Audio Quality Metrics, Filmstrip & Schema Validation Tests
+// ============================================================================
+
+/// Generate a synthetic scene with a bright textured block moving smoothly across a gradient
+/// background (consistent luminance, real spatial motion, high subject color consistency).
+fn moving_object_frame(w: usize, h: usize, step: usize) -> RgbImage {
+    let mut data = Vec::with_capacity(w * h * 3);
+    let box_x = (step * 6) % (w.saturating_sub(24).max(1));
+    let box_y = h / 3;
+    for y in 0..h {
+        for x in 0..w {
+            let in_box = x >= box_x && x < box_x + 24 && y >= box_y && y < box_y + 24;
+            if in_box {
+                let r = 220u8;
+                let g = ((x.wrapping_sub(box_x) * 8) % 180 + 40) as u8;
+                let b = 60u8;
+                data.extend_from_slice(&[r, g, b]);
+            } else {
+                let r = (30 + (x * 100) / w.max(1)) as u8;
+                let g = (50 + (y * 100) / h.max(1)) as u8;
+                let b = (90 + ((x + y) * 60) / (w + h).max(1)) as u8;
+                data.extend_from_slice(&[r, g, b]);
+            }
+        }
+    }
+    RgbImage::new(w, h, data).expect("valid moving frame")
+}
+
+/// Generate a flickering frame sequence alternating dim and bright luminance frames.
+fn flickering_frame(w: usize, h: usize, bright: bool) -> RgbImage {
+    let base = moving_object_frame(w, h, 0);
+    let data: Vec<u8> = base
+        .data
+        .iter()
+        .map(|&v| {
+            if bright {
+                v.saturating_add(110)
+            } else {
+                v / 3
+            }
+        })
+        .collect();
+    RgbImage::new(w, h, data).expect("valid flickering frame")
+}
+
+#[test]
+fn video_frame_metrics_distinguish_moving_frozen_flickering_and_blank_sequences() {
+    let cfg = VideoEvalConfig::default();
+
+    // 1. Smoothly moving sequence (8 frames)
+    let moving: Vec<RgbImage> = (0..8).map(|i| moving_object_frame(96, 64, i)).collect();
+    let m_moving = compute_video_frame_metrics(&moving, Some(5.0), Some((1280, 720)), &cfg).unwrap();
+    assert_eq!(m_moving.frame_count, 8);
+    assert_eq!(m_moving.width, 1280);
+    assert_eq!(m_moving.height, 720);
+    assert_eq!(m_moving.video_duration_s, Some(5.0));
+    assert_eq!(m_moving.blank_frame_ratio, 0.0);
+    assert_eq!(m_moving.frozen_frame_ratio, 0.0);
+    assert!(
+        m_moving.motion_energy > 0.01 && m_moving.motion_energy < 0.5,
+        "moving video should have moderate motion energy, got {}",
+        m_moving.motion_energy
+    );
+    assert!(
+        m_moving.mean_temporal_ssim > 0.5 && m_moving.mean_temporal_ssim < 0.99,
+        "moving video should have healthy temporal SSIM, got {}",
+        m_moving.mean_temporal_ssim
+    );
+    assert!(
+        m_moving.temporal_flicker < 0.02,
+        "smoothly moving video should have near-zero luminance flicker, got {}",
+        m_moving.temporal_flicker
+    );
+    assert!(
+        m_moving.subject_consistency > 0.90,
+        "same subject moving should keep high histogram consistency, got {}",
+        m_moving.subject_consistency
+    );
+
+    // 2. Frozen sequence (identical frames repeated)
+    let frozen: Vec<RgbImage> = vec![moving[0].clone(); 8];
+    let m_frozen = compute_video_frame_metrics(&frozen, Some(5.0), None, &cfg).unwrap();
+    assert_eq!(m_frozen.blank_frame_ratio, 0.0);
+    assert_eq!(m_frozen.frozen_frame_ratio, 1.0);
+    assert_eq!(m_frozen.motion_energy, 0.0);
+    assert!((m_frozen.mean_temporal_ssim - 1.0).abs() < 1e-4);
+    assert_eq!(m_frozen.temporal_flicker, 0.0);
+    assert!((m_frozen.subject_consistency - 1.0).abs() < 1e-4);
+
+    // 3. Flickering sequence (alternating bright/dark)
+    let flickering: Vec<RgbImage> = (0..8).map(|i| flickering_frame(96, 64, i % 2 == 0)).collect();
+    let m_flicker = compute_video_frame_metrics(&flickering, Some(5.0), None, &cfg).unwrap();
+    assert_eq!(m_flicker.blank_frame_ratio, 0.0);
+    assert_eq!(m_flicker.frozen_frame_ratio, 0.0);
+    assert!(
+        m_flicker.temporal_flicker > 0.35,
+        "alternating bright/dark frames must produce high temporal_flicker, got {}",
+        m_flicker.temporal_flicker
+    );
+    assert!(
+        m_flicker.temporal_flicker > m_moving.temporal_flicker * 10.0,
+        "flicker ordering violated: flicker={} vs moving={}",
+        m_flicker.temporal_flicker,
+        m_moving.temporal_flicker
+    );
+    assert!(
+        m_flicker.mean_temporal_ssim < m_moving.mean_temporal_ssim,
+        "flicker temporal SSIM ({}) must be lower than smooth motion ({})",
+        m_flicker.mean_temporal_ssim,
+        m_moving.mean_temporal_ssim
+    );
+
+    // 4. Blank/black sequence (all degenerate)
+    let blank: Vec<RgbImage> = vec![solid_image(96, 64, [0, 0, 0]); 8];
+    let m_blank = compute_video_frame_metrics(&blank, Some(5.0), None, &cfg).unwrap();
+    assert_eq!(m_blank.blank_frame_ratio, 1.0);
+    assert_eq!(m_blank.frozen_frame_ratio, 1.0);
+
+    // 5. Partial blank sequence (half blank, half moving)
+    let mut mixed = moving[..4].to_vec();
+    mixed.extend(vec![solid_image(96, 64, [255, 255, 255]); 4]);
+    let m_mixed = compute_video_frame_metrics(&mixed, Some(5.0), None, &cfg).unwrap();
+    assert!((m_mixed.blank_frame_ratio - 0.5).abs() < 1e-4);
+
+    // Exact motion ordering: frozen < moving
+    assert!(m_frozen.motion_energy < m_moving.motion_energy);
+    assert!(m_frozen.frozen_frame_ratio > m_moving.frozen_frame_ratio);
+}
+
+#[test]
+fn audio_metrics_distinguish_clean_sine_silence_and_hard_clipping() {
+    let cfg = VideoEvalConfig::default();
+    let sr = 16_000u32;
+    let duration_s = 2.0_f64;
+    let n = (sr as f64 * duration_s) as usize;
+
+    // 1. Clean 440 Hz sine wave at amplitude 0.5 (-6.02 dBFS peak, -9.03 dBFS RMS)
+    let sine: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = (i as f64) / (sr as f64);
+            (0.5 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32
+        })
+        .collect();
+    let m_sine = compute_audio_metrics(&sine, sr, Some(2.0), None, &cfg);
+    assert!(m_sine.has_audio);
+    assert_eq!(m_sine.audio_duration_s, Some(2.0));
+    assert_eq!(m_sine.av_duration_delta_s, Some(0.0));
+    assert!(
+        (m_sine.peak_dbfs.unwrap() - (-6.0206)).abs() < 0.05,
+        "expected peak ~ -6.02 dBFS, got {:?}",
+        m_sine.peak_dbfs
+    );
+    assert!(
+        (m_sine.rms_dbfs.unwrap() - (-9.0309)).abs() < 0.05,
+        "expected rms ~ -9.03 dBFS, got {:?}",
+        m_sine.rms_dbfs
+    );
+    assert_eq!(m_sine.clipping_ratio, Some(0.0));
+    assert_eq!(m_sine.silence_ratio, Some(0.0));
+
+    // 2. Pure silence
+    let silence = vec![0.0_f32; n];
+    let m_silent = compute_audio_metrics(&silence, sr, Some(2.5), None, &cfg);
+    assert!(m_silent.has_audio);
+    assert_eq!(m_silent.av_duration_delta_s, Some(0.5));
+    assert_eq!(m_silent.rms_dbfs, Some(SILENCE_DBFS_FLOOR));
+    assert_eq!(m_silent.peak_dbfs, Some(SILENCE_DBFS_FLOOR));
+    assert_eq!(m_silent.clipping_ratio, Some(0.0));
+    assert_eq!(m_silent.silence_ratio, Some(1.0));
+
+    // 3. Hard-clipped overdriven wave (amplitude 2.0 clamped to [-1.0, 1.0])
+    let clipped: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = (i as f64) / (sr as f64);
+            (2.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()).clamp(-1.0, 1.0) as f32
+        })
+        .collect();
+    let m_clip = compute_audio_metrics(&clipped, sr, Some(2.0), None, &cfg);
+    assert!(m_clip.has_audio);
+    assert!(
+        m_clip.peak_dbfs.unwrap() > -0.05,
+        "hard-clipped peak should be ~0.0 dBFS, got {:?}",
+        m_clip.peak_dbfs
+    );
+    assert!(
+        m_clip.clipping_ratio.unwrap() > 0.5,
+        "2x overdriven sine should clip >50% of samples, got {:?}",
+        m_clip.clipping_ratio
+    );
+    assert_eq!(m_clip.silence_ratio, Some(0.0));
+    assert!(m_clip.rms_dbfs.unwrap() > m_sine.rms_dbfs.unwrap());
+    assert!(m_sine.rms_dbfs.unwrap() > m_silent.rms_dbfs.unwrap());
+
+    // 4. Absent audio
+    let absent = compute_audio_metrics(&[], sr, Some(2.0), None, &cfg);
+    assert!(!absent.has_audio);
+    assert!(absent.rms_dbfs.is_none());
+}
+
+#[test]
+fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
+    let frames: Vec<RgbImage> = (0..6).map(|i| moving_object_frame(160, 90, i)).collect();
+    let strip = render_filmstrip(&frames, 128, 72, 4).unwrap();
+    // Exact horizontal dimensions: 6 * 128 + 5 * 4 = 788, height = 72
+    assert_eq!(strip.width, 6 * 128 + 5 * 4);
+    assert_eq!(strip.height, 72);
+    assert!(
+        strip.data.iter().any(|&b| b > 100),
+        "filmstrip must contain non-empty rendered pixels"
+    );
+
+    // Auto-height preserves aspect ratio (160x90 -> 128x72)
+    let auto_strip = render_filmstrip(&frames, 128, 0, 4).unwrap();
+    assert_eq!(auto_strip.width, 6 * 128 + 5 * 4);
+    assert_eq!(auto_strip.height, 72);
+
+    // Save PNG round-trip
+    let dir = tempfile::tempdir().unwrap();
+    let strip_png = dir
+        .path()
+        .join("results/ltx-2.5/video/video_t2v_01_motion_physics_pour.filmstrip.png");
+    save_filmstrip_png(&frames, 128, 0, 4, &strip_png).unwrap();
+    let (dw, dh, _) = decode_image_file_rgb(&strip_png).unwrap();
+    assert_eq!(dw as usize, auto_strip.width);
+    assert_eq!(dh as usize, auto_strip.height);
+
+    // VieScoreJudge::judge_video_frames sends the filmstrip to the VLM backend
+    let video_suite = default_video_benchmark_suite();
+    let video_item = &video_suite.items[0];
+    let mock = MockVlmBackend::new(
+        r#"{"SC": 8.5, "PQ": 8.0, "copy_paste_detected": false, "rationale": "Smooth liquid pouring physics across all frames."}"#,
+    );
+    let judge = VieScoreJudge::new(mock);
+    let score = judge.judge_video_frames(video_item, &frames, None).unwrap();
+    assert_eq!(score.sc, 8.5);
+    assert_eq!(score.pq, 8.0);
+    assert!((score.overall - (8.5_f64 * 8.0).sqrt()).abs() < 0.02);
+
+    // Contact sheet generator renders video track & comparison sheets from cached filmstrip
+    let video_metrics =
+        compute_video_frame_metrics(&frames, Some(5.0), Some((1280, 720)), &VideoEvalConfig::default())
+            .unwrap();
+    let row = ItemEvalScore {
+        model: "ltx-2.5".to_owned(),
+        track: EvalTrack::VideoGeneration,
+        item_id: video_item.id.clone(),
+        category: video_item.category.clone(),
+        is_human: false,
+        expect_scene_change: false,
+        status: "ok".to_owned(),
+        elapsed_s: Some(12.4),
+        output_image: None,
+        output_video: Some("clip.mp4".to_owned()),
+        input_image: None,
+        signal: None,
+        video: Some(video_metrics),
+        copy_paste: None,
+        face_id: None,
+        vlm: Some(score),
+        subject_sim: None,
+        image_text_sim: None,
+        extra_metrics: BTreeMap::new(),
+        failure_flags: Vec::new(),
+    };
+    let sheet_dir = dir.path().join("sheets");
+    let written = generate_all_contact_sheets(
+        std::slice::from_ref(video_item),
+        &["ltx-2.5".to_owned()],
+        dir.path(),
+        &dir.path().join("results"),
+        &[row],
+        &sheet_dir,
+        &ContactSheetConfig::default(),
+    )
+    .unwrap();
+    assert!(
+        written.len() >= 2,
+        "expected per-model video sheet + comparison sheet, got {}",
+        written.len()
+    );
+    for p in &written {
+        assert!(p.is_file(), "expected contact sheet at {}", p.display());
+        let (sw, sh, _) = decode_image_file_rgb(p).unwrap();
+        assert!(sw > 200 && sh > 100);
+    }
+}
+
+#[test]
+fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
+    let builtins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../api/builtins");
+    assert!(
+        builtins_dir.is_dir(),
+        "expected crates/api/builtins at {}",
+        builtins_dir.display()
+    );
+
+    let catalog = default_model_catalog();
+    let image_suite = default_benchmark_suite();
+    let video_suite = default_video_benchmark_suite();
+    let ref_img_item = image_suite
+        .items
+        .iter()
+        .find(|i| i.track == EvalTrack::ReferenceIdentity)
+        .unwrap();
+    let edit_img_item = image_suite
+        .items
+        .iter()
+        .find(|i| i.track == EvalTrack::ImageEdit)
+        .unwrap();
+    let t2v_item = video_suite
+        .items
+        .iter()
+        .find(|i| i.category == "video_av")
+        .unwrap();
+    let i2v_item = video_suite
+        .items
+        .iter()
+        .find(|i| i.id == "video_i2v_02_orbit_aviator_bear")
+        .unwrap();
+    let vsr_item = video_suite
+        .items
+        .iter()
+        .find(|i| i.category == "video_vsr")
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    for spec in &catalog {
+        let (pkg, ep_name) = spec.target.split_once('/').unwrap_or_else(|| {
+            panic!("model `{}` target `{}` missing pkg/entrypoint", spec.name, spec.target)
+        });
+        let builtin_path = builtins_dir.join(format!("{pkg}.json"));
+        let raw = std::fs::read_to_string(&builtin_path).unwrap_or_else(|e| {
+            panic!(
+                "missing builtin schema {} for model `{}`: {e}",
+                builtin_path.display(),
+                spec.name
+            )
+        });
+        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let ep = doc["entrypoints"]
+            .as_array()
+            .expect("entrypoints array")
+            .iter()
+            .find(|e| e["name"].as_str() == Some(ep_name))
+            .unwrap_or_else(|| {
+                panic!(
+                    "entrypoint `{ep_name}` not found in {} for model `{}`",
+                    builtin_path.display(),
+                    spec.name
+                )
+            });
+
+        // 1. Verify result modality (`image` vs `video`)
+        let res_fields: Vec<&str> = ep["result"]["fields"]
+            .as_array()
+            .expect("result.fields")
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+        match spec.modality {
+            ModelModality::Image => assert!(
+                res_fields.contains(&"image"),
+                "image model `{}` target `{}` missing `image` result field: {res_fields:?}",
+                spec.name,
+                spec.target
+            ),
+            ModelModality::Video => assert!(
+                res_fields.contains(&"video"),
+                "video model `{}` target `{}` missing `video` result field: {res_fields:?}",
+                spec.name,
+                spec.target
+            ),
+        }
+
+        // 2. Collect schema request fields & required fields
+        let req_fields_json = ep["request"]["fields"].as_array().expect("request.fields");
+        let allowed_fields: Vec<&str> = req_fields_json
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+        let required_fields: Vec<&str> = req_fields_json
+            .iter()
+            .filter(|f| !matches!(f["wire"].as_str(), Some("optional" | "omissible")))
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+        let has_prompt_type = req_fields_json.iter().any(|f| {
+            f["type"].get("prompt").is_some()
+                || f["type"]
+                    .pointer("/list/fields")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|subs| subs.iter().any(|s| s["type"].get("prompt").is_some()))
+        });
+
+        // 3. Pick representative benchmark items and verify every emitted payload key & required field
+        let sample_items: Vec<&EvalItem> = match spec.modality {
+            ModelModality::Image => vec![ref_img_item, edit_img_item],
+            ModelModality::Video => match spec.reference_style {
+                ReferenceStyle::VideoInput => vec![vsr_item],
+                _ if spec.requires_reference => vec![i2v_item],
+                _ => vec![t2v_item, i2v_item],
+            },
+        };
+
+        for item in sample_items {
+            let payload =
+                build_request_payload(spec, item, tmp.path(), 42, Some(2.0)).unwrap_or_else(|e| {
+                    panic!(
+                        "build_request_payload failed for model `{}` on `{}`: {e}",
+                        spec.name, item.id
+                    )
+                });
+            let obj = payload.as_object().expect("payload object");
+
+            for &req in &required_fields {
+                assert!(
+                    obj.contains_key(req),
+                    "model `{}` (`{}`) payload missing required field `{req}` on item `{}`: {payload}",
+                    spec.name,
+                    spec.target,
+                    item.id
+                );
+            }
+
+            for key in obj.keys() {
+                if key == "references" && has_prompt_type {
+                    // Calcifer binds top-level `references` into `Type::Prompt` fields.
+                    continue;
+                }
+                assert!(
+                    allowed_fields.contains(&key.as_str()),
+                    "model `{}` (`{}`) emitted unknown field `{key}` not in builtin schema {allowed_fields:?}",
+                    spec.name,
+                    spec.target
+                );
+            }
+        }
+    }
+
+    // Spot-check specific schemas: hidream-o1, hunyuan-image-3, minimax-h3, relayvsr, orbit
+    let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
+    let p_hidream = build_request_payload(hidream, ref_img_item, tmp.path(), 42, Some(1.0)).unwrap();
+    assert!(p_hidream["pictures"].is_array());
+    assert!(p_hidream.get("references").is_none());
+
+    let hunyuan3 = catalog.iter().find(|m| m.name == "hunyuan-image-3").unwrap();
+    let p_hy3 = build_request_payload(hunyuan3, ref_img_item, tmp.path(), 42, Some(2.0)).unwrap();
+    assert!(p_hy3["pictures"].is_array());
+    assert!(p_hy3.get("megapixels").is_none());
+
+    let minimax_h3 = catalog.iter().find(|m| m.name == "minimax-h3").unwrap();
+    assert_eq!(minimax_h3.prompt_style, PromptStyle::Beats);
+    let p_h3 = build_request_payload(minimax_h3, t2v_item, tmp.path(), 42, None).unwrap();
+    assert!(p_h3["beats"].is_array());
+    assert!(p_h3["soundscape"].is_string());
+
+    let relayvsr = catalog.iter().find(|m| m.name == "relayvsr").unwrap();
+    assert_eq!(relayvsr.prompt_style, PromptStyle::None);
+    let p_vsr = build_request_payload(relayvsr, vsr_item, tmp.path(), 42, None).unwrap();
+    assert!(p_vsr["video"].is_string());
+    assert!(p_vsr.get("prompt").is_none());
+}
+
+#[test]
+fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_file = dir.path().join("bad.mp4");
+    std::fs::write(&bad_file, b"not a real mp4 file").unwrap();
+    assert!(!is_valid_video_file(&bad_file));
+
+    // Minimal valid ISO BMFF ftyp header >= 128 bytes
+    let mut mp4_bytes = vec![0u8; 256];
+    mp4_bytes[3] = 24;
+    mp4_bytes[4..8].copy_from_slice(b"ftyp");
+    mp4_bytes[8..12].copy_from_slice(b"isom");
+
+    let results_dir = dir.path().join("results");
+    let video_suite = default_video_benchmark_suite();
+    let item = &video_suite.items[0];
+    let existing_mp4 = results_dir
+        .join("ltx-2.5")
+        .join("video")
+        .join(format!("{}.mp4", item.id));
+    std::fs::create_dir_all(existing_mp4.parent().unwrap()).unwrap();
+    std::fs::write(&existing_mp4, &mp4_bytes).unwrap();
+    assert!(is_valid_video_file(&existing_mp4));
+
+    let catalog = default_model_catalog();
+    let ltx = catalog.into_iter().find(|m| m.name == "ltx-2.5").unwrap();
+    let proj_dir = dir.path().join("scratch_proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("project.db"), b"").unwrap();
+
+    let cfg = RunnerConfig {
+        project_dir: proj_dir,
+        datasets_dir: dir.path().to_path_buf(),
+        results_dir: results_dir.clone(),
+        dry_run: false,
+        overwrite: false,
+        ..RunnerConfig::default()
+    };
+    let log = run_suite(&[CheckpointTarget::from_model(ltx)], &[item], &cfg).unwrap();
+    assert_eq!(log.total, 1);
+    assert_eq!(log.skipped_existing, 1);
+    assert_eq!(log.records[0].status, RunStatus::SkippedExisting);
+    assert!(log.records[0].output_video.is_some());
+    assert!(log.records[0].output_image.is_none());
+
+    // Render video + audio scorecard and null-control markdown
+    let frames: Vec<RgbImage> = (0..4).map(|i| moving_object_frame(64, 48, i)).collect();
+    let mut vmetrics = compute_video_frame_metrics(
+        &frames,
+        Some(5.0),
+        Some((1280, 720)),
+        &VideoEvalConfig::default(),
+    )
+    .unwrap();
+    vmetrics.audio = Some(AudioQualityMetrics {
+        has_audio: true,
+        audio_duration_s: Some(5.0),
+        av_duration_delta_s: Some(0.02),
+        rms_dbfs: Some(-14.2),
+        peak_dbfs: Some(-2.1),
+        clipping_ratio: Some(0.0),
+        silence_ratio: Some(0.05),
+    });
+
+    let mut row = ItemEvalScore {
+        model: "ltx-2.5".to_owned(),
+        track: EvalTrack::VideoGeneration,
+        item_id: item.id.clone(),
+        category: item.category.clone(),
+        is_human: false,
+        expect_scene_change: false,
+        status: "ok".to_owned(),
+        elapsed_s: Some(18.5),
+        output_image: None,
+        output_video: Some(existing_mp4.to_string_lossy().into_owned()),
+        input_image: None,
+        signal: None,
+        video: Some(vmetrics),
+        copy_paste: None,
+        face_id: None,
+        vlm: Some(VieScore {
+            sc: 8.5,
+            pq: 8.0,
+            overall: 8.25,
+            copy_paste_detected: false,
+            rationale: "Good motion and audio.".to_owned(),
+            raw_response: String::new(),
+        }),
+        subject_sim: None,
+        image_text_sim: None,
+        extra_metrics: BTreeMap::new(),
+        failure_flags: Vec::new(),
+    };
+    row.compute_failure_flags(&GateThresholds::default());
+
+    let proto = EvalProtocol::new(
+        "cozy_video_quality_benchmark_v1",
+        EvalLane::QualityBenchmark,
+        vec![ChangeKind::NewWeights],
+        42,
+    );
+    let models = vec!["ltx-2.5".to_owned()];
+    let agg = aggregate_report(std::slice::from_ref(&row), &models, &BTreeMap::new());
+    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+    let report = EvalReport::build(
+        proto.clone(),
+        models,
+        vec![EvalTrack::VideoGeneration],
+        agg,
+        gate,
+        vec![row.clone()],
+    )
+    .unwrap();
+    let md = render_markdown_scorecard(&report);
+    assert!(md.contains("Track 4 - Video Generation"), "missing video section:\n{md}");
+    assert!(md.contains("Audio RMS (dBFS)"), "missing audio column:\n{md}");
+    assert!(md.contains("-14.2"), "missing audio RMS value:\n{md}");
+    assert!(md.contains("T-SSIM"), "missing temporal SSIM column:\n{md}");
+
+    let mut nc_proto = proto;
+    nc_proto.changes = vec![ChangeKind::SeedOnly];
+    let nc = measure_null_control(
+        std::slice::from_ref(&row),
+        std::slice::from_ref(&row),
+        &nc_proto,
+        0.5,
+        0.05,
+    )
+    .unwrap();
+    let nc_md = render_null_control_markdown(&nc, 0.5, 0.05);
+    assert!(nc_md.contains("TRANSFERABLE"));
+    assert!(nc_md.contains("vlm_overall"));
+}
+
+#[test]
+fn face_id_weight_discovery_and_video_keyframe_consistency() {
+    let dir = tempfile::tempdir().unwrap();
+    // Missing weights error clearly
+    assert!(discover_face_id_weights(dir.path()).is_err());
+
+    let yunet_path = dir.path().join("yunet_n_2023mar.safetensors");
+    let arcface_path = dir.path().join("arcface_ir_se50.safetensors");
+    std::fs::write(&yunet_path, b"stub").unwrap();
+    std::fs::write(&arcface_path, b"stub").unwrap();
+
+    let (found_y, found_a) = discover_face_id_weights(dir.path()).unwrap();
+    assert_eq!(found_y, yunet_path);
+    assert_eq!(found_a, arcface_path);
+
+    // Truncated safetensors file fails cleanly with EvalError::Config
+    let engine = Engine::cpu(SmArch::Sm89);
+    assert!(NativeFaceIdScorer::from_safetensors_files(&yunet_path, &arcface_path, engine.clone()).is_err());
+
+    // Video keyframe FaceID consistency with scripted detector + tiny ArcFace embedder
+    let arc_wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 99);
+    let arc = ArcFaceResNet::from_loader(&arc_wl, ArcFaceConfig::tiny()).unwrap();
+    let embedder = crate::metrics::face_id::PreAlignedArcFaceEmbedder(ArcFaceEmbedder::new(arc, engine));
+    let face = make_face(64.0, 64.0, 48.0, 56.0, 0.99);
+    let detector = ScriptedDetector::new(vec![vec![face.clone()]; 12]);
+    let scorer = FaceIdScorer::new(detector, embedder);
+
+    let frames = vec![gradient_image(128, 128, 10); 4];
+    let sim = compute_video_face_id_consistency(&frames, None, &scorer).unwrap();
+    assert!(
+        sim > 0.99,
+        "identical portrait keyframes must have FaceID consistency ~1.0, got {sim}"
+    );
+}
+
+#[test]
+fn real_ffmpeg_mp4_extraction_and_av_scoring_roundtrip() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mp4_path = dir.path().join("synthetic_av.mp4");
+    let synth_out = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=16000:duration=2",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&mp4_path)
+        .output();
+
+    let Ok(out) = synth_out else {
+        // ffmpeg not installed in environment; graceful skip verified.
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+
+    assert!(is_valid_video_file(&mp4_path));
+    let cfg = VideoEvalConfig {
+        keyframe_count: 6,
+        ..VideoEvalConfig::default()
+    };
+    let (metrics, keyframes) = crate::metrics::video::evaluate_video_file(&mp4_path, &cfg)
+        .unwrap()
+        .expect("ffmpeg is installed so evaluate_video_file must return Some");
+
+    assert_eq!(metrics.width, 160);
+    assert_eq!(metrics.height, 90);
+    assert!(
+        keyframes.len() >= 4 && keyframes.len() <= 6,
+        "expected 4..=6 keyframes, got {}",
+        keyframes.len()
+    );
+    assert_eq!(metrics.blank_frame_ratio, 0.0);
+    assert!(
+        metrics.motion_energy > 0.01,
+        "testsrc2 moving counter should have motion_energy > 0.01, got {}",
+        metrics.motion_energy
+    );
+    let audio = metrics.audio.expect("audio metrics present");
+    assert!(audio.has_audio);
+    // ffmpeg's lavfi `sine` defaults to amplitude 0.125 (-18.06 dBFS peak, ~-21.07 dBFS RMS).
+    assert!(
+        audio.rms_dbfs.unwrap() > -25.0 && audio.rms_dbfs.unwrap() < -15.0,
+        "expected lavfi sine RMS near -21 dBFS, got {:?}",
+        audio.rms_dbfs
+    );
+    assert!(
+        audio.silence_ratio.unwrap() < 0.2,
+        "continuous sine wave should have low silence_ratio, got {:?}",
+        audio.silence_ratio
+    );
+    assert!(
+        audio.av_duration_delta_s.unwrap() < 0.25,
+        "expected tight AV sync delta, got {:?}",
+        audio.av_duration_delta_s
+    );
 }

@@ -87,13 +87,15 @@ pub enum EvalError {
 pub type Result<T> = std::result::Result<T, EvalError>;
 
 pub use manifest::{
-    BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, ModelSpec,
-    ReferenceAsset, default_benchmark_suite, default_model_catalog, primary_model_names,
-    resolve_hub_dataset, resolve_hub_dataset_with, verify_file_sha256, verify_suite_references,
+    BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, ModelModality,
+    ModelSpec, PromptStyle, ReferenceAsset, ReferenceStyle, default_benchmark_suite,
+    default_full_benchmark_suite, default_model_catalog, default_video_benchmark_suite,
+    primary_image_model_names, primary_model_names, primary_video_model_names, resolve_hub_dataset,
+    resolve_hub_dataset_with, verify_file_sha256, verify_suite_references,
 };
 pub use metrics::face_id::{
     FaceIdScore, FaceIdScorer, FaceIdStatus, MatchedFacePair, NativeFaceIdScorer,
-    PreAlignedArcFaceEmbedder, select_primary_face,
+    PreAlignedArcFaceEmbedder, discover_face_id_weights, select_primary_face,
 };
 pub use metrics::similarity::{
     ColorHistogramScorer, DistributionScorer, ImageTextScorer, PairwiseDiversityReport,
@@ -106,6 +108,12 @@ pub use metrics::ssim::{
     compute_ms_ssim_luma, compute_psnr, compute_ssim_luma, compute_ssim_rgb,
     edge_preservation_diff,
 };
+pub use metrics::video::{
+    AudioQualityMetrics, DEFAULT_VIDEO_KEYFRAMES, ExtractedVideoData, VideoEvalConfig,
+    VideoExtractionOutcome, VideoProbeInfo, VideoQualityMetrics, compute_audio_metrics,
+    compute_video_face_id_consistency, compute_video_frame_metrics, evaluate_video_file,
+    extract_video_data, probe_video_file, render_filmstrip, save_filmstrip_png,
+};
 pub use metrics::vlm_judge::{
     CozyLlamaJudge, CozyLlamaTransport, VieScore, VieScoreJudge, VlmImage, VlmJudgeBackend,
     VlmRequest, build_viescore_prompt, parse_viescore_response, strip_think_blocks,
@@ -115,11 +123,12 @@ pub use metrics::{
 };
 pub use report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
-    render_trajectory_markdown, save_json_report,
+    render_null_control_markdown, render_trajectory_markdown, save_json_report,
 };
 pub use runner::{
     CheckpointTarget, RunLog, RunRecord, RunStatus, RunnerConfig, build_cozy_command,
-    build_request_payload, ensure_isolated_project, run_suite, validate_target_label,
+    build_request_payload, ensure_isolated_project, is_valid_image_file, is_valid_video_file,
+    run_suite, validate_target_label,
 };
 pub use sheet::{
     ContactSheetConfig, SheetTileScore, generate_all_contact_sheets, render_item_comparison_sheet,

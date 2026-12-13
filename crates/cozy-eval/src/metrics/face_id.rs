@@ -9,6 +9,9 @@
 //! 4. Cosine similarity via [`face_detailer::cosine_similarity`] (primary face or multi-face
 //!    bipartite Hungarian matching via [`face_detailer::match_faces_with_embeddings`]).
 
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use face_detailer::{
@@ -19,11 +22,14 @@ use face_swap::{
     AlignTemplate, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet, FaceSwapError, warp_face_align,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use strassen::tensor::DType;
 use strassen::v1::engine::Engine;
+use strassen::v1::tensor::DimVec;
 use strassen::v1::weights::WeightLoader;
 use strassen_media::{CropRegion, RgbImage, RoundingMode, crop_rgb_u8, resize_bilinear_rgb8};
 
-use crate::Result;
+use crate::{EvalError, Result};
 
 /// Canonical aligned crop resolution for ArcFace identity scoring.
 pub const DEFAULT_ARCFACE_ALIGN_SIZE: usize = 112;
@@ -427,5 +433,251 @@ impl NativeFaceIdScorer {
         let detector = YuNetDetector::new(yunet, engine.clone());
         let embedder = PreAlignedArcFaceEmbedder(ArcFaceEmbedder::new(arcface, engine));
         Ok(Self::new(detector, embedder).with_align_size(align_size))
+    }
+
+    /// Load YuNet and ArcFace directly from `.safetensors` files on `engine`, automatically
+    /// inferring the matching [`YuNetConfig`] (`yunet_n` vs `yunet_s`) and [`ArcFaceConfig`]
+    /// (`ir_se50`, `ir_50`, `resnet18`, or `tiny`) from the tensor header shapes and keys.
+    pub fn from_safetensors_files(
+        yunet_path: &Path,
+        arcface_path: &Path,
+        engine: Arc<Engine>,
+    ) -> Result<Self> {
+        let yunet_map = parse_safetensors_file(yunet_path, Some("yunet."))?;
+        let yunet_cfg = infer_yunet_config(&yunet_map);
+        let yunet_wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), yunet_map)
+            .map_err(|e| EvalError::Metric(format!("failed to load YuNet weights: {e}")))?;
+
+        let arcface_map = parse_safetensors_file(arcface_path, Some("arcface."))?;
+        let arcface_cfg = infer_arcface_config(&arcface_map);
+        let arcface_wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), arcface_map)
+            .map_err(|e| EvalError::Metric(format!("failed to load ArcFace weights: {e}")))?;
+
+        Self::from_strassen_weights(&yunet_wl, yunet_cfg, &arcface_wl, arcface_cfg, engine)
+    }
+}
+
+/// Auto-discover `yunet*.safetensors` and `arcface*.safetensors` inside `dir` (deterministic
+/// sorted filename order, case-insensitive prefix/extension match).
+pub fn discover_face_id_weights(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    if !dir.is_dir() {
+        return Err(EvalError::Config(format!(
+            "--face-id-dir `{}` does not exist or is not a directory",
+            dir.display()
+        )));
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    entries.sort();
+
+    let mut yunet = None;
+    let mut arcface = None;
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".safetensors") {
+            continue;
+        }
+        if yunet.is_none() && lower.starts_with("yunet") {
+            yunet = Some(path.clone());
+        } else if arcface.is_none() && lower.starts_with("arcface") {
+            arcface = Some(path.clone());
+        }
+    }
+
+    match (yunet, arcface) {
+        (Some(y), Some(a)) => Ok((y, a)),
+        (None, Some(_)) => Err(EvalError::Config(format!(
+            "no `yunet*.safetensors` found in `{}`",
+            dir.display()
+        ))),
+        (Some(_), None) => Err(EvalError::Config(format!(
+            "no `arcface*.safetensors` found in `{}`",
+            dir.display()
+        ))),
+        (None, None) => Err(EvalError::Config(format!(
+            "no `yunet*.safetensors` or `arcface*.safetensors` found in `{}`",
+            dir.display()
+        ))),
+    }
+}
+
+type TensorMap = BTreeMap<String, (Vec<u8>, DimVec, DType)>;
+
+/// Pure-Rust `.safetensors` parser producing a Strassen [`WeightLoader`] host tensor map.
+fn parse_safetensors_file(path: &Path, optional_prefix: Option<&str>) -> Result<TensorMap> {
+    const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
+    let raw = fs::read(path).map_err(|e| {
+        EvalError::Config(format!(
+            "failed to read safetensors weights `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    if raw.len() < 8 {
+        return Err(EvalError::Config(format!(
+            "safetensors file `{}` is truncated (< 8 bytes)",
+            path.display()
+        )));
+    }
+    let header_len_u64 = u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let header_len = usize::try_from(header_len_u64).map_err(|_| {
+        EvalError::Config(format!(
+            "safetensors file `{}` header length overflows usize",
+            path.display()
+        ))
+    })?;
+    if header_len > MAX_HEADER_BYTES {
+        return Err(EvalError::Config(format!(
+            "safetensors file `{}` header length {header_len} exceeds {MAX_HEADER_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let payload_start = 8usize.checked_add(header_len).ok_or_else(|| {
+        EvalError::Config(format!(
+            "safetensors file `{}` header offset overflow",
+            path.display()
+        ))
+    })?;
+    if payload_start > raw.len() {
+        return Err(EvalError::Config(format!(
+            "safetensors file `{}` header length {header_len} exceeds file size {}",
+            path.display(),
+            raw.len()
+        )));
+    }
+    let header_val: Value = serde_json::from_slice(&raw[8..payload_start]).map_err(|e| {
+        EvalError::Config(format!(
+            "safetensors file `{}` has invalid JSON header: {e}",
+            path.display()
+        ))
+    })?;
+    let obj = header_val.as_object().ok_or_else(|| {
+        EvalError::Config(format!(
+            "safetensors file `{}` header is not a JSON object",
+            path.display()
+        ))
+    })?;
+    let payload = &raw[payload_start..];
+    let mut map = BTreeMap::new();
+
+    for (raw_key, entry) in obj {
+        if raw_key == "__metadata__" {
+            continue;
+        }
+        let info = entry.as_object().ok_or_else(|| {
+            EvalError::Config(format!(
+                "safetensors tensor `{raw_key}` entry is not an object"
+            ))
+        })?;
+        let dtype_str = info
+            .get("dtype")
+            .and_then(Value::as_str)
+            .ok_or_else(|| EvalError::Config(format!("tensor `{raw_key}` missing dtype")))?;
+        let dtype = parse_safetensors_dtype(raw_key, dtype_str)?;
+        let shape_arr = info
+            .get("shape")
+            .and_then(Value::as_array)
+            .ok_or_else(|| EvalError::Config(format!("tensor `{raw_key}` missing shape")))?;
+        let mut dims = Vec::with_capacity(shape_arr.len());
+        for d in shape_arr {
+            let v = d.as_u64().ok_or_else(|| {
+                EvalError::Config(format!("tensor `{raw_key}` has non-integer shape dim"))
+            })?;
+            dims.push(usize::try_from(v).map_err(|_| {
+                EvalError::Config(format!("tensor `{raw_key}` shape dim overflows usize"))
+            })?);
+        }
+        let shape = DimVec::from_slice(&dims)
+            .map_err(|e| EvalError::Config(format!("tensor `{raw_key}` invalid shape: {e}")))?;
+
+        let offsets = info
+            .get("data_offsets")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| {
+                EvalError::Config(format!("tensor `{raw_key}` missing [start, end] data_offsets"))
+            })?;
+        let start = offsets[0]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| EvalError::Config(format!("tensor `{raw_key}` invalid start offset")))?;
+        let end = offsets[1]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| EvalError::Config(format!("tensor `{raw_key}` invalid end offset")))?;
+        if start > end || end > payload.len() {
+            return Err(EvalError::Config(format!(
+                "tensor `{raw_key}` offsets [{start}, {end}] out of payload bounds {}",
+                payload.len()
+            )));
+        }
+        let key = optional_prefix
+            .and_then(|p| raw_key.strip_prefix(p))
+            .unwrap_or(raw_key)
+            .to_owned();
+        map.insert(key, (payload[start..end].to_vec(), shape, dtype));
+    }
+
+    if map.is_empty() {
+        return Err(EvalError::Config(format!(
+            "safetensors file `{}` contains zero tensors",
+            path.display()
+        )));
+    }
+    Ok(map)
+}
+
+fn parse_safetensors_dtype(key: &str, raw: &str) -> Result<DType> {
+    match raw {
+        "F32" => Ok(DType::F32),
+        "BF16" => Ok(DType::Bf16),
+        "F16" => Ok(DType::Fp16),
+        "I8" => Ok(DType::I8),
+        "U8" => Ok(DType::U8),
+        "F8_E4M3" => Ok(DType::Fp8E4m3),
+        "I32" => Ok(DType::I32),
+        "I64" => Ok(DType::I64),
+        other => Err(EvalError::Config(format!(
+            "tensor `{key}` has unsupported safetensors dtype `{other}`"
+        ))),
+    }
+}
+
+fn infer_yunet_config(map: &TensorMap) -> YuNetConfig {
+    let stage1_out = map
+        .get("backbone.model1.conv2.pointwise.weight")
+        .or_else(|| map.get("backbone.model1.conv2.conv2.weight"))
+        .and_then(|(_, shape, _)| shape.as_slice().first().copied());
+    let has_shared = map.keys().any(|k| k.starts_with("bbox_head.multi_level_share_convs."));
+    if stage1_out == Some(32) || !has_shared {
+        YuNetConfig::yunet_s()
+    } else {
+        YuNetConfig::yunet_n()
+    }
+}
+
+fn infer_arcface_config(map: &TensorMap) -> ArcFaceConfig {
+    let stem_ch = map
+        .get("conv1.weight")
+        .and_then(|(_, shape, _)| shape.as_slice().first().copied())
+        .unwrap_or(64);
+    let has_se = map.keys().any(|k| k.contains(".se."));
+    let has_layer3_13 = map.keys().any(|k| k.starts_with("layer3.13."));
+    let has_layer3_1 = map.keys().any(|k| k.starts_with("layer3.1."));
+    if stem_ch == 8 && !has_layer3_1 {
+        ArcFaceConfig::tiny()
+    } else if !has_layer3_13 && has_layer3_1 && !has_se {
+        ArcFaceConfig::resnet18()
+    } else if has_se {
+        ArcFaceConfig::ir_se50()
+    } else {
+        ArcFaceConfig::ir_50()
     }
 }
