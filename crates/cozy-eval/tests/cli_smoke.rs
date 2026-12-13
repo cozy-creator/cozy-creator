@@ -333,4 +333,77 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
             .unwrap();
     assert_eq!(nc_json["sample_count"], 1);
     assert!((nc_json["vlm_overall_delta_max"].as_f64().unwrap() - 0.2).abs() < 1e-4);
+
+    // 4. `score` rejects path-traversal model label
+    let bad_score = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "score",
+            "--suite",
+            "video",
+            "--models",
+            "../escape",
+            "--results-dir",
+            "results",
+            "--out-dir",
+            "out_bad",
+            "--no-sheets",
+        ])
+        .output()
+        .expect("run cozy-eval score bad model");
+    assert!(!bad_score.status.success());
+
+    // 5. `score` respects `ModelSpec::supports_item`: relayvsr with only its VSR clip skips the
+    //    9 non-VSR video items instead of marking them missing/Fail.
+    let vsr_mp4 = dir
+        .path()
+        .join("results_vsr/relayvsr/video/video_vsr_01_upscale_street.mp4");
+    std::fs::create_dir_all(vsr_mp4.parent().unwrap()).unwrap();
+    let synth = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10:duration=1",
+            "-c:v",
+            "mpeg4",
+        ])
+        .arg(&vsr_mp4)
+        .output();
+    if synth.is_ok_and(|o| o.status.success()) {
+        let score_vsr = Command::new(bin)
+            .current_dir(dir.path())
+            .args([
+                "score",
+                "--suite",
+                "video",
+                "--models",
+                "relayvsr",
+                "--results-dir",
+                "results_vsr",
+                "--out-dir",
+                "out_vsr",
+            ])
+            .output()
+            .expect("run cozy-eval score relayvsr");
+        assert!(
+            score_vsr.status.success(),
+            "score relayvsr failed: {}",
+            String::from_utf8_lossy(&score_vsr.stderr)
+        );
+        let vsr_report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("out_vsr/scores.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            vsr_report["items"].as_array().unwrap().len(),
+            1,
+            "relayvsr should score only its 1 supported VSR item, skipping 9 unsupported items"
+        );
+        assert_eq!(vsr_report["gate"]["verdict"], "PASS");
+    }
 }

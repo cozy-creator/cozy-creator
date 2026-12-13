@@ -12,6 +12,7 @@
 //! - Renders horizontal N-frame filmstrip images ([`render_filmstrip`]) consumed by both contact
 //!   sheets (`sheet.rs`) and VIEScore VLM judging (`vlm_judge.rs`).
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -40,6 +41,9 @@ pub const MAX_VIDEO_KEYFRAMES: usize = 32;
 
 /// Maximum stdout/stderr bytes captured from a single `ffmpeg`/`ffprobe` invocation.
 const MAX_SUBPROCESS_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Allowed local media container demuxers passed to `ffprobe`/`ffmpeg` `-format_whitelist`.
+const ALLOWED_FFMPEG_FORMATS: &str = "mov,matroska,webm,avi,asf,mpeg,mpegts,flv";
 
 /// Decibel floor for zero-energy audio signals.
 pub const SILENCE_DBFS_FLOOR: f64 = -120.0;
@@ -383,10 +387,10 @@ pub fn compute_audio_metrics(
             has_audio: true,
             audio_duration_s: Some(round4(audio_duration_s)),
             av_duration_delta_s,
-            rms_dbfs: Some(SILENCE_DBFS_FLOOR),
-            peak_dbfs: Some(SILENCE_DBFS_FLOOR),
-            clipping_ratio: Some(0.0),
-            silence_ratio: Some(1.0),
+            rms_dbfs: None,
+            peak_dbfs: None,
+            clipping_ratio: None,
+            silence_ratio: None,
         };
     }
 
@@ -397,7 +401,14 @@ pub fn compute_audio_metrics(
     let clip_thresh = f64::from(cfg.clipping_threshold.clamp(0.0, 1.0));
 
     for &s in samples {
-        let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+        if s.is_nan() {
+            continue;
+        }
+        if s.is_infinite() {
+            clipped += 1;
+            continue;
+        }
+        let v = f64::from(s);
         let abs_v = v.abs();
         sq_sum += v * v;
         if abs_v > peak {
@@ -409,37 +420,50 @@ pub fn compute_audio_metrics(
         valid_count += 1;
     }
 
-    let rms = (sq_sum / (valid_count.max(1) as f64)).sqrt();
+    let total_count = samples.len();
+    let clipping_ratio = Some(round4((clipped as f64) / (total_count as f64)));
+
+    if valid_count == 0 {
+        return AudioQualityMetrics {
+            has_audio: true,
+            audio_duration_s: Some(round4(audio_duration_s)),
+            av_duration_delta_s,
+            rms_dbfs: None,
+            peak_dbfs: None,
+            clipping_ratio,
+            silence_ratio: None,
+        };
+    }
+
+    let rms = (sq_sum / (valid_count as f64)).sqrt();
     let rms_dbfs = linear_to_dbfs(rms);
     let peak_dbfs = linear_to_dbfs(peak);
-    let clipping_ratio = (clipped as f64) / (valid_count.max(1) as f64);
 
-    // 50ms non-overlapping windows for silence ratio (falls back to single window for very short clips).
+    // 50ms non-overlapping windows for silence ratio (excluding non-finite samples).
     let win_len = ((sr as usize) / 20).max(1).min(samples.len());
     let mut silent_windows = 0usize;
     let mut total_windows = 0usize;
     for chunk in samples.chunks(win_len) {
-        if chunk.is_empty() {
+        let mut w_sq = 0.0_f64;
+        let mut w_valid = 0usize;
+        for &s in chunk {
+            if s.is_finite() {
+                let v = f64::from(s);
+                w_sq += v * v;
+                w_valid += 1;
+            }
+        }
+        if w_valid == 0 {
             continue;
         }
-        let w_sq: f64 = chunk
-            .iter()
-            .map(|&s| {
-                let v = if s.is_finite() { f64::from(s) } else { 0.0 };
-                v * v
-            })
-            .sum();
-        let w_rms = (w_sq / (chunk.len() as f64)).sqrt();
+        let w_rms = (w_sq / (w_valid as f64)).sqrt();
         if linear_to_dbfs(w_rms) < cfg.silence_dbfs_threshold {
             silent_windows += 1;
         }
         total_windows += 1;
     }
-    let silence_ratio = if total_windows > 0 {
-        (silent_windows as f64) / (total_windows as f64)
-    } else {
-        1.0
-    };
+    let silence_ratio = (total_windows > 0)
+        .then(|| round4((silent_windows as f64) / (total_windows as f64)));
 
     AudioQualityMetrics {
         has_audio: true,
@@ -447,8 +471,8 @@ pub fn compute_audio_metrics(
         av_duration_delta_s,
         rms_dbfs: Some(round4(rms_dbfs)),
         peak_dbfs: Some(round4(peak_dbfs)),
-        clipping_ratio: Some(round4(clipping_ratio)),
-        silence_ratio: Some(round4(silence_ratio)),
+        clipping_ratio,
+        silence_ratio,
     }
 }
 
@@ -572,18 +596,37 @@ pub fn save_filmstrip_png(
 // Bounded `ffprobe` / `ffmpeg` Subprocess Extraction (Graceful Fallback)
 // ---------------------------------------------------------------------------
 
+/// Canonicalize `path` (or prefix relative paths with `./`) so `ffmpeg`/`ffprobe` never parse
+/// a leading `-` filename as an option flag and preserve raw non-UTF-8 OS path bytes.
+fn safe_ffmpeg_input_path(path: &Path) -> OsString {
+    if let Ok(canon) = path.canonicalize() {
+        return canon.into_os_string();
+    }
+    if path.is_relative() {
+        Path::new(".").join(path).into_os_string()
+    } else {
+        path.as_os_str().to_os_string()
+    }
+}
+
 /// Probe container dimensions, duration, frame count, and audio presence via `ffprobe`.
 ///
 /// Returns `Ok(None)` when `ffprobe` is not installed on `PATH`.
 pub fn probe_video_file(path: &Path, timeout_secs: u64) -> Result<Option<VideoProbeInfo>> {
-    let args = vec![
-        "-v".to_owned(),
-        "error".to_owned(),
-        "-print_format".to_owned(),
-        "json".to_owned(),
-        "-show_format".to_owned(),
-        "-show_streams".to_owned(),
-        path.to_string_lossy().into_owned(),
+    let safe_input = safe_ffmpeg_input_path(path);
+    let args: Vec<OsString> = vec![
+        OsString::from("-v"),
+        OsString::from("error"),
+        OsString::from("-protocol_whitelist"),
+        OsString::from("file"),
+        OsString::from("-format_whitelist"),
+        OsString::from(ALLOWED_FFMPEG_FORMATS),
+        OsString::from("-print_format"),
+        OsString::from("json"),
+        OsString::from("-show_format"),
+        OsString::from("-show_streams"),
+        OsString::from("-i"),
+        safe_input,
     ];
     let res = match run_tool_bounded("ffprobe", &args, Duration::from_secs(timeout_secs.max(1)))? {
         ToolRun::NotInstalled(msg) => {
@@ -714,6 +757,7 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
         {
             sample_fps = sample_fps.min(src_fps);
         }
+        sample_fps = sample_fps.max(1e-4);
         format!("fps={sample_fps:.6},{scale_expr}")
     } else {
         scale_expr
@@ -723,19 +767,24 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
         .prefix("cozy_eval_video_")
         .tempdir()?;
     let frame_pattern = tmp_dir.path().join("frame_%03d.png");
+    let safe_input = safe_ffmpeg_input_path(path);
 
-    let frame_args = vec![
-        "-v".to_owned(),
-        "error".to_owned(),
-        "-nostdin".to_owned(),
-        "-i".to_owned(),
-        path.to_string_lossy().into_owned(),
-        "-an".to_owned(),
-        "-vf".to_owned(),
-        vf,
-        "-frames:v".to_owned(),
-        effective_n.to_string(),
-        frame_pattern.to_string_lossy().into_owned(),
+    let frame_args: Vec<OsString> = vec![
+        OsString::from("-v"),
+        OsString::from("error"),
+        OsString::from("-nostdin"),
+        OsString::from("-protocol_whitelist"),
+        OsString::from("file"),
+        OsString::from("-format_whitelist"),
+        OsString::from(ALLOWED_FFMPEG_FORMATS),
+        OsString::from("-i"),
+        safe_input.clone(),
+        OsString::from("-an"),
+        OsString::from("-vf"),
+        OsString::from(vf),
+        OsString::from("-frames:v"),
+        OsString::from(effective_n.to_string()),
+        frame_pattern.into_os_string(),
     ];
 
     let timeout = Duration::from_secs(cfg.ffmpeg_timeout_secs.max(1));
@@ -788,22 +837,26 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
 
     if probe.has_audio {
         let pcm_path = tmp_dir.path().join("audio.f32");
-        let audio_args = vec![
-            "-v".to_owned(),
-            "error".to_owned(),
-            "-nostdin".to_owned(),
-            "-i".to_owned(),
-            path.to_string_lossy().into_owned(),
-            "-vn".to_owned(),
-            "-ac".to_owned(),
-            "1".to_owned(),
-            "-ar".to_owned(),
-            sr.to_string(),
-            "-t".to_owned(),
-            format!("{max_secs:.3}"),
-            "-f".to_owned(),
-            "f32le".to_owned(),
-            pcm_path.to_string_lossy().into_owned(),
+        let audio_args: Vec<OsString> = vec![
+            OsString::from("-v"),
+            OsString::from("error"),
+            OsString::from("-nostdin"),
+            OsString::from("-protocol_whitelist"),
+            OsString::from("file"),
+            OsString::from("-format_whitelist"),
+            OsString::from(ALLOWED_FFMPEG_FORMATS),
+            OsString::from("-i"),
+            safe_input,
+            OsString::from("-vn"),
+            OsString::from("-ac"),
+            OsString::from("1"),
+            OsString::from("-ar"),
+            OsString::from(sr.to_string()),
+            OsString::from("-t"),
+            OsString::from(format!("{max_secs:.3}")),
+            OsString::from("-f"),
+            OsString::from("f32le"),
+            pcm_path.as_os_str().to_os_string(),
         ];
 
         let audio_res = match run_tool_bounded("ffmpeg", &audio_args, timeout)? {
@@ -816,13 +869,25 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
                 path.display()
             )));
         }
-        if audio_res.exit_code == Some(0) && pcm_path.is_file() {
-            let max_bytes = ((sr as f64 * (max_secs + 1.0)).ceil() as usize).saturating_mul(4);
-            let raw = read_file_capped(&pcm_path, max_bytes)?;
-            audio_pcm.reserve(raw.len() / 4);
-            for &chunk in raw.as_chunks::<4>().0 {
-                audio_pcm.push(f32::from_le_bytes(chunk));
-            }
+        if audio_res.exit_code != Some(0) {
+            return Err(EvalError::Metric(format!(
+                "ffmpeg audio decode failed on {} (exit {:?}): {}",
+                path.display(),
+                audio_res.exit_code,
+                audio_res.stderr.trim()
+            )));
+        }
+        if !pcm_path.is_file() {
+            return Err(EvalError::Metric(format!(
+                "ffmpeg audio decode produced no PCM output for {}",
+                path.display()
+            )));
+        }
+        let max_bytes = ((sr as f64 * (max_secs + 1.0)).ceil() as usize).saturating_mul(4);
+        let raw = read_file_capped(&pcm_path, max_bytes)?;
+        audio_pcm.reserve(raw.len() / 4);
+        for &chunk in raw.as_chunks::<4>().0 {
+            audio_pcm.push(f32::from_le_bytes(chunk));
         }
     }
 
@@ -884,7 +949,7 @@ enum ToolRun {
     Completed(ToolOutput),
 }
 
-fn run_tool_bounded(program: &str, args: &[String], timeout: Duration) -> Result<ToolRun> {
+fn run_tool_bounded(program: &str, args: &[OsString], timeout: Duration) -> Result<ToolRun> {
     let mut child = match Command::new(program)
         .args(args)
         .stdin(Stdio::null())

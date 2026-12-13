@@ -610,9 +610,9 @@ impl BenchmarkSuite {
         }
         let mut seen = std::collections::BTreeSet::new();
         for item in &self.items {
-            if item.id.trim().is_empty() {
-                return Err(EvalError::Manifest("item id must not be empty".into()));
-            }
+            crate::runner::validate_target_label(&item.id).map_err(|e| {
+                EvalError::Manifest(format!("invalid item id `{}`: {e}", item.id))
+            })?;
             if !seen.insert(item.id.as_str()) {
                 return Err(EvalError::Manifest(format!(
                     "duplicate item id `{}` in suite `{}`",
@@ -699,6 +699,38 @@ fn verify_suite_references_inner(
     datasets_dir: &Path,
     allow_absolute_paths: bool,
 ) -> Result<usize> {
+    let canon_root = if !allow_absolute_paths {
+        Some(datasets_dir.canonicalize().map_err(|e| {
+            EvalError::Manifest(format!(
+                "failed to canonicalize datasets_dir `{}`: {e}",
+                datasets_dir.display()
+            ))
+        })?)
+    } else {
+        None
+    };
+
+    let check_symlink_containment = |full: &Path, item_id: &str| -> Result<()> {
+        if let Some(ref root) = canon_root
+            && fs::symlink_metadata(full).is_ok()
+        {
+            let canon = full.canonicalize().map_err(|e| {
+                EvalError::Manifest(format!(
+                    "item `{item_id}` reference path `{}` failed canonicalization: {e}",
+                    full.display()
+                ))
+            })?;
+            if !canon.starts_with(root) {
+                return Err(EvalError::Manifest(format!(
+                    "item `{item_id}` reference path `{}` escapes datasets_dir `{}` via symlink",
+                    full.display(),
+                    root.display()
+                )));
+            }
+        }
+        Ok(())
+    };
+
     let mut verified = 0usize;
     for item in &suite.items {
         // Validate every declared path field (`reference.path`, legacy `input_image`, and
@@ -717,6 +749,11 @@ fn verify_suite_references_inner(
             api::hub::datasets::validate_dataset_path(raw_path).map_err(|e| {
                 EvalError::Manifest(format!("item `{}` has unsafe reference path: {e}", item.id))
             })?;
+            let mut joined = datasets_dir.to_path_buf();
+            for seg in raw_path.split('/') {
+                joined.push(seg);
+            }
+            check_symlink_containment(&joined, &item.id)?;
         }
 
         let Some(expected_sha) = item.reference_sha256() else {
@@ -744,6 +781,7 @@ fn verify_suite_references_inner(
                 full_path.display()
             )));
         }
+        check_symlink_containment(&full_path, &item.id)?;
         verify_file_sha256(&full_path, expected_sha)?;
         verified += 1;
     }

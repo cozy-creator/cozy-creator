@@ -255,12 +255,12 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 }
             }
         } else if track == EvalTrack::VideoGeneration {
-            lines.push("| Model | Pass | SC | PQ | O | Motion | T-SSIM | Flicker | Frozen | Blank | Subj Cons. | FaceID | Audio RMS (dBFS) | Peak (dBFS) | Clip | Silence | AV Δ (s) | Avg Time (s) |".to_owned());
-            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            lines.push("| Model | Pass | SC | PQ | O | Motion | T-SSIM | Flicker | Frozen | Blank | Subj Cons. | FaceID | FaceID Cons. | Audio RMS (dBFS) | Peak (dBFS) | Clip | Silence | AV Δ (s) | Avg Time (s) |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
             for m in &models_sorted {
                 if let Some(t) = report.aggregates[*m].tracks.get(&track) {
                     lines.push(format!(
-                        "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                        "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                         md_cell(m),
                         t.passed,
                         t.total,
@@ -274,6 +274,7 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                         fmt_stat(&t.blank_frame_ratio, 3),
                         fmt_stat(&t.video_subject_consistency, 3),
                         fmt_stat(&t.face_id, 3),
+                        fmt_stat(&t.face_id_consistency, 3),
                         fmt_stat(&t.audio_rms_dbfs, 1),
                         fmt_stat(&t.audio_peak_dbfs, 1),
                         fmt_stat(&t.audio_clipping_ratio, 3),
@@ -378,6 +379,14 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
 
 /// Render a baseline-vs-candidate regression diff as Markdown.
 pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
+    let has_video_deltas = cmp.models.iter().any(|m| {
+        m.motion_energy.is_some()
+            || m.temporal_ssim.is_some()
+            || m.temporal_flicker.is_some()
+            || m.audio_rms_dbfs.is_some()
+            || m.face_id_consistency.is_some()
+    });
+
     let mut lines = vec![
         "# Cozy Evaluation Regression Comparison".to_owned(),
         String::new(),
@@ -387,9 +396,15 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
             cmp.baseline_suite, cmp.baseline_git_sha, cmp.candidate_suite, cmp.candidate_git_sha
         ),
         String::new(),
-        "| Model | Pass Rate Δ | VIEScore O Δ | SC Δ | PQ Δ | FaceID Δ | Copy-Paste (Base -> Cand) |".to_owned(),
-        "|---|---:|---:|---:|---:|---:|---:|".to_owned(),
     ];
+
+    if has_video_deltas {
+        lines.push("| Model | Pass Rate Δ | VIEScore O Δ | SC Δ | PQ Δ | FaceID Δ | FaceID Cons. Δ | Motion Δ | T-SSIM Δ | Flicker Δ | Audio RMS Δ | Copy-Paste (Base -> Cand) |".to_owned());
+        lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+    } else {
+        lines.push("| Model | Pass Rate Δ | VIEScore O Δ | SC Δ | PQ Δ | FaceID Δ | Copy-Paste (Base -> Cand) |".to_owned());
+        lines.push("|---|---:|---:|---:|---:|---:|---:|".to_owned());
+    }
 
     for m in &cmp.models {
         let fmt_d = |d: &Option<crate::validity::MetricDelta>, digits: usize| {
@@ -400,19 +415,40 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
                 )
             })
         };
-        lines.push(format!(
-            "| `{}` | {:.2} -> {:.2} ({:+.2}) | {} | {} | {} | {} | {} -> {} |",
-            md_cell(&m.model),
-            m.pass_rate.baseline,
-            m.pass_rate.candidate,
-            m.pass_rate.delta,
-            fmt_d(&m.vlm_overall, 2),
-            fmt_d(&m.vlm_sc, 2),
-            fmt_d(&m.vlm_pq, 2),
-            fmt_d(&m.face_id, 3),
-            m.baseline_copy_paste,
-            m.candidate_copy_paste,
-        ));
+        if has_video_deltas {
+            lines.push(format!(
+                "| `{}` | {:.2} -> {:.2} ({:+.2}) | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} -> {} |",
+                md_cell(&m.model),
+                m.pass_rate.baseline,
+                m.pass_rate.candidate,
+                m.pass_rate.delta,
+                fmt_d(&m.vlm_overall, 2),
+                fmt_d(&m.vlm_sc, 2),
+                fmt_d(&m.vlm_pq, 2),
+                fmt_d(&m.face_id, 3),
+                fmt_d(&m.face_id_consistency, 3),
+                fmt_d(&m.motion_energy, 3),
+                fmt_d(&m.temporal_ssim, 3),
+                fmt_d(&m.temporal_flicker, 4),
+                fmt_d(&m.audio_rms_dbfs, 1),
+                m.baseline_copy_paste,
+                m.candidate_copy_paste,
+            ));
+        } else {
+            lines.push(format!(
+                "| `{}` | {:.2} -> {:.2} ({:+.2}) | {} | {} | {} | {} | {} -> {} |",
+                md_cell(&m.model),
+                m.pass_rate.baseline,
+                m.pass_rate.candidate,
+                m.pass_rate.delta,
+                fmt_d(&m.vlm_overall, 2),
+                fmt_d(&m.vlm_sc, 2),
+                fmt_d(&m.vlm_pq, 2),
+                fmt_d(&m.face_id, 3),
+                m.baseline_copy_paste,
+                m.candidate_copy_paste,
+            ));
+        }
     }
 
     if !cmp.regressions.is_empty() {

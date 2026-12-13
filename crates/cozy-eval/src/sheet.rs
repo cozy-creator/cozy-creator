@@ -14,10 +14,11 @@ use strassen_media::{
     RgbImage, RoundingMode, decode_image_file_rgb, resize_lanczos3_rgb8, write_image_rgb,
 };
 
-use crate::manifest::{EvalItem, EvalTrack};
+use crate::manifest::{EvalItem, EvalTrack, ModelSpec, default_model_catalog};
 use crate::metrics::video::{
     VideoEvalConfig, VideoExtractionOutcome, extract_video_data, render_filmstrip,
 };
+use crate::runner::validate_target_label;
 use crate::validity::{FailureFlag, ItemEvalScore};
 use crate::{EvalError, Result};
 
@@ -426,6 +427,10 @@ pub fn render_model_track_sheet(
     out_path: &Path,
     cfg: &ContactSheetConfig,
 ) -> Result<PathBuf> {
+    validate_target_label(model)?;
+    for item in items {
+        validate_target_label(&item.id)?;
+    }
     let paired = track.expects_reference_image();
     let is_video = track == EvalTrack::VideoGeneration;
     let img_w = if paired {
@@ -579,6 +584,10 @@ pub fn render_item_comparison_sheet(
     out_path: &Path,
     cfg: &ContactSheetConfig,
 ) -> Result<PathBuf> {
+    validate_target_label(&item.id)?;
+    for m in models {
+        validate_target_label(m)?;
+    }
     struct Cell {
         label: String,
         img_path: Option<PathBuf>,
@@ -730,6 +739,13 @@ pub fn generate_all_contact_sheets(
     out_dir: &Path,
     cfg: &ContactSheetConfig,
 ) -> Result<Vec<PathBuf>> {
+    for model in models {
+        validate_target_label(model)?;
+    }
+    for item in items {
+        validate_target_label(&item.id)?;
+    }
+
     let mut score_map = BTreeMap::new();
     for row in eval_rows {
         score_map.insert((row.model.clone(), row.item_id.clone()), row.clone());
@@ -740,6 +756,22 @@ pub fn generate_all_contact_sheets(
         return Ok(written);
     }
 
+    let catalog_by_name: BTreeMap<String, ModelSpec> = default_model_catalog()
+        .into_iter()
+        .map(|spec| (spec.name.clone(), spec))
+        .collect();
+
+    let model_includes_item = |model: &str, item: &EvalItem| -> bool {
+        if has_item_output_artifact(results_dir, model, item.track, &item.id)
+            || score_map.contains_key(&(model.to_owned(), item.id.clone()))
+        {
+            return true;
+        }
+        catalog_by_name
+            .get(model)
+            .is_none_or(|spec| spec.supports_item(item))
+    };
+
     let mut by_track: BTreeMap<EvalTrack, Vec<&EvalItem>> = BTreeMap::new();
     for item in items {
         by_track.entry(item.track).or_default().push(item);
@@ -747,7 +779,12 @@ pub fn generate_all_contact_sheets(
 
     for model in models {
         for (&track, t_items) in &by_track {
-            let has_any = t_items.iter().any(|it| {
+            let applicable_items: Vec<&EvalItem> = t_items
+                .iter()
+                .copied()
+                .filter(|it| model_includes_item(model, it))
+                .collect();
+            let has_any = applicable_items.iter().any(|it| {
                 has_item_output_artifact(results_dir, model, track, &it.id)
                     || score_map.contains_key(&(model.clone(), it.id.clone()))
             });
@@ -758,7 +795,7 @@ pub fn generate_all_contact_sheets(
             written.push(render_model_track_sheet(
                 model,
                 track,
-                t_items,
+                &applicable_items,
                 datasets_dir,
                 results_dir,
                 &score_map,
@@ -769,7 +806,12 @@ pub fn generate_all_contact_sheets(
     }
 
     for item in items {
-        let has_any = models.iter().any(|m| {
+        let applicable_models: Vec<String> = models
+            .iter()
+            .filter(|m| model_includes_item(m, item))
+            .cloned()
+            .collect();
+        let has_any = applicable_models.iter().any(|m| {
             has_item_output_artifact(results_dir, m, item.track, &item.id)
                 || score_map.contains_key(&(m.clone(), item.id.clone()))
         });
@@ -779,7 +821,7 @@ pub fn generate_all_contact_sheets(
         let out_path = out_dir.join(format!("compare_{}.png", item.id));
         written.push(render_item_comparison_sheet(
             item,
-            models,
+            &applicable_models,
             datasets_dir,
             results_dir,
             &score_map,

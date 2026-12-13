@@ -388,6 +388,13 @@ pub fn build_request_payload(
         ReferenceStyle::InlineReferences => {
             if let Some(ref_rel) = item.reference_path() {
                 let abs_str = resolve_media_path(ref_rel, datasets_dir);
+                if spec.prompt_style == PromptStyle::Field
+                    && !spec.prompt_field.is_empty()
+                    && !item.prompt.contains("<ref1>")
+                {
+                    let bound_prompt = format!("<ref1> {}", item.prompt);
+                    payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
+                }
                 payload.insert(
                     "references".to_owned(),
                     json!([{ "name": "ref1", "image": abs_str }]),
@@ -531,10 +538,16 @@ fn collect_files_recursive(dir: &Path, exts: &[&str], out: &mut Vec<(u64, PathBu
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             collect_files_recursive(&path, exts, out);
-        } else if path.is_file() {
+        } else if ft.is_file() {
             let ext = path
                 .extension()
                 .and_then(|s| s.to_str())

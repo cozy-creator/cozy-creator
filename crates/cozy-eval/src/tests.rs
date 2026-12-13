@@ -2146,3 +2146,366 @@ fn real_ffmpeg_mp4_extraction_and_av_scoring_roundtrip() {
         audio.av_duration_delta_s
     );
 }
+
+// ============================================================================
+// 10. Adversarial Hardening & Regression Tests
+// ============================================================================
+
+#[test]
+fn path_traversal_and_symlink_escape_rejected_across_manifest_and_sheets() {
+    use crate::manifest::{ReferenceAsset, verify_suite_references};
+
+    // 1. BenchmarkSuite::validate rejects path-traversal item IDs
+    let mut bad_suite = default_video_benchmark_suite();
+    bad_suite.items[0].id = "../../etc/passwd".to_owned();
+    let err = bad_suite.validate().unwrap_err();
+    assert!(
+        err.to_string().contains("invalid item id"),
+        "expected invalid item id refusal, got: {err}"
+    );
+
+    // 2. Contact sheet generator rejects path-traversal model labels
+    let dir = tempfile::tempdir().unwrap();
+    let valid_suite = default_video_benchmark_suite();
+    let sheet_err = generate_all_contact_sheets(
+        &valid_suite.items[..1],
+        &["../escape".to_owned()],
+        dir.path(),
+        dir.path(),
+        &[],
+        &dir.path().join("sheets"),
+        &ContactSheetConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        sheet_err.to_string().contains("path separators"),
+        "expected model traversal refusal, got: {sheet_err}"
+    );
+
+    // 3. Symlink escape outside datasets_dir is rejected by verify_suite_references
+    #[cfg(unix)]
+    {
+        let ds_dir = dir.path().join("datasets");
+        let outside = dir.path().join("outside_secret.png");
+        std::fs::create_dir_all(ds_dir.join("images")).unwrap();
+        std::fs::write(&outside, b"secret-bytes").unwrap();
+        let link = ds_dir.join("images/leak.png");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let mut sym_suite = default_video_benchmark_suite();
+        sym_suite.items.truncate(1);
+        sym_suite.items[0].reference = Some(ReferenceAsset {
+            path: Some("images/leak.png".to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        });
+        sym_suite.items[0].input_image = None;
+        let sym_err = verify_suite_references(&sym_suite, &ds_dir).unwrap_err();
+        assert!(
+            sym_err.to_string().contains("escapes datasets_dir"),
+            "expected symlink escape refusal, got: {sym_err}"
+        );
+    }
+}
+
+#[test]
+fn safetensors_parser_rejects_overlapping_offsets_duplicates_and_size_mismatch() {
+    fn write_st(path: &Path, header: serde_json::Value, payload: &[u8]) {
+        let hdr_bytes = serde_json::to_vec(&header).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hdr_bytes);
+        out.extend_from_slice(payload);
+        std::fs::write(path, out).unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::cpu(SmArch::Sm89);
+    let dummy_arc = dir.path().join("arcface.safetensors");
+    write_st(
+        &dummy_arc,
+        json!({ "conv1.weight": { "dtype": "F32", "shape": [2], "data_offsets": [0, 8] } }),
+        &[0u8; 8],
+    );
+
+    // 1. Overlapping data_offsets rejected
+    let overlap_path = dir.path().join("yunet_overlap.safetensors");
+    write_st(
+        &overlap_path,
+        json!({
+            "a": { "dtype": "F32", "shape": [2], "data_offsets": [0, 8] },
+            "b": { "dtype": "F32", "shape": [2], "data_offsets": [4, 12] }
+        }),
+        &[0u8; 12],
+    );
+    let err = NativeFaceIdScorer::from_safetensors_files(&overlap_path, &dummy_arc, engine.clone())
+        .err()
+        .expect("overlapping offsets must be rejected");
+    assert!(
+        err.to_string().contains("overlapping data_offsets"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Duplicate stripped key (`a` and `yunet.a`) rejected
+    let dup_path = dir.path().join("yunet_dup.safetensors");
+    write_st(
+        &dup_path,
+        json!({
+            "a": { "dtype": "F32", "shape": [2], "data_offsets": [0, 8] },
+            "yunet.a": { "dtype": "F32", "shape": [2], "data_offsets": [8, 16] }
+        }),
+        &[0u8; 16],
+    );
+    let err2 = NativeFaceIdScorer::from_safetensors_files(&dup_path, &dummy_arc, engine.clone())
+        .err()
+        .expect("duplicate stripped keys must be rejected");
+    assert!(
+        err2.to_string().contains("duplicate tensor key"),
+        "unexpected error: {err2}"
+    );
+
+    // 3. Slice length != shape * dtype rejected
+    let mismatch_path = dir.path().join("yunet_mismatch.safetensors");
+    write_st(
+        &mismatch_path,
+        json!({
+            "a": { "dtype": "F32", "shape": [4], "data_offsets": [0, 8] }
+        }),
+        &[0u8; 8],
+    );
+    let err3 = NativeFaceIdScorer::from_safetensors_files(&mismatch_path, &dummy_arc, engine)
+        .err()
+        .expect("shape/slice byte mismatch must be rejected");
+    assert!(
+        err3.to_string().contains("does not match expected"),
+        "unexpected error: {err3}"
+    );
+}
+
+#[test]
+fn orbit_payload_always_binds_ref1_and_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = default_model_catalog();
+    let orbit = catalog.iter().find(|m| m.name == "orbit").unwrap();
+    let video_suite = default_video_benchmark_suite();
+
+    // Item whose prompt does NOT contain `<ref1>` must have `<ref1> ` automatically prepended
+    let i2v_no_tag = video_suite
+        .items
+        .iter()
+        .find(|i| i.id == "video_i2v_01_desert_sword_wind")
+        .unwrap();
+    assert!(!i2v_no_tag.prompt.contains("<ref1>"));
+    let p1 = build_request_payload(orbit, i2v_no_tag, dir.path(), 42, None).unwrap();
+    assert!(
+        p1["instructions"]
+            .as_str()
+            .unwrap()
+            .starts_with("<ref1> "),
+        "orbit payload must bind `<ref1>` in instructions, got: {p1}"
+    );
+    assert_eq!(p1["references"][0]["name"], json!("ref1"));
+
+    // Item whose prompt already contains `<ref1>` must not duplicate it
+    let i2v_with_tag = video_suite
+        .items
+        .iter()
+        .find(|i| i.id == "video_i2v_02_orbit_aviator_bear")
+        .unwrap();
+    let p2 = build_request_payload(orbit, i2v_with_tag, dir.path(), 42, None).unwrap();
+    assert!(p2["instructions"].as_str().unwrap().contains("<ref1>"));
+    assert!(!p2["instructions"].as_str().unwrap().starts_with("<ref1> "));
+    assert_eq!(p2["references"][0]["name"], json!("ref1"));
+}
+
+#[test]
+fn fade_in_video_with_black_first_frame_is_not_flagged_degenerate() {
+    let cfg = VideoEvalConfig::default();
+    let mut frames = vec![solid_image(64, 48, [0, 0, 0])];
+    for i in 1..8 {
+        frames.push(moving_object_frame(64, 48, i));
+    }
+    let first_signal = compute_image_signal_stats(&frames[0]).unwrap();
+    assert!(first_signal.is_degenerate, "frame 0 is pure black fade-in");
+    let vmetrics = compute_video_frame_metrics(&frames, Some(5.0), None, &cfg).unwrap();
+    assert!(vmetrics.blank_frame_ratio < 0.2);
+
+    let mut fade_row = ItemEvalScore {
+        model: "ltx-2.5".to_owned(),
+        track: EvalTrack::VideoGeneration,
+        item_id: "video_fade_in".to_owned(),
+        category: "video_t2v".to_owned(),
+        is_human: false,
+        expect_scene_change: false,
+        status: "ok".to_owned(),
+        elapsed_s: Some(5.0),
+        output_image: None,
+        output_video: Some("fade.mp4".to_owned()),
+        input_image: None,
+        signal: Some(first_signal),
+        video: Some(vmetrics),
+        copy_paste: None,
+        face_id: None,
+        vlm: None,
+        subject_sim: None,
+        image_text_sim: None,
+        extra_metrics: BTreeMap::new(),
+        failure_flags: Vec::new(),
+    };
+    fade_row.compute_failure_flags(&GateThresholds::default());
+    assert!(
+        !fade_row.failure_flags.contains(&FailureFlag::DegenerateOutput),
+        "fade-in video with 1/8 black frame must not be flagged DegenerateOutput: {:?}",
+        fade_row.failure_flags
+    );
+
+    // All-blank video IS still flagged DegenerateOutput
+    let all_blank = compute_video_frame_metrics(&vec![solid_image(64, 48, [0, 0, 0]); 8], Some(5.0), None, &cfg).unwrap();
+    fade_row.video = Some(all_blank);
+    fade_row.compute_failure_flags(&GateThresholds::default());
+    assert!(fade_row.failure_flags.contains(&FailureFlag::DegenerateOutput));
+}
+
+#[test]
+fn audio_metrics_handle_empty_nan_and_inf_pcm_cleanly() {
+    let cfg = VideoEvalConfig::default();
+
+    // 1. Empty samples with probed duration -> None loudness/silence/clipping
+    let empty_with_dur = compute_audio_metrics(&[], 16_000, Some(2.0), Some(2.0), &cfg);
+    assert!(empty_with_dur.has_audio);
+    assert!(empty_with_dur.rms_dbfs.is_none());
+    assert!(empty_with_dur.peak_dbfs.is_none());
+    assert!(empty_with_dur.silence_ratio.is_none());
+    assert!(empty_with_dur.clipping_ratio.is_none());
+
+    // 2. All NaN -> None loudness/silence, 0.0 clipping
+    let all_nan = compute_audio_metrics(&[f32::NAN; 100], 16_000, Some(1.0), None, &cfg);
+    assert!(all_nan.rms_dbfs.is_none());
+    assert!(all_nan.peak_dbfs.is_none());
+    assert!(all_nan.silence_ratio.is_none());
+    assert_eq!(all_nan.clipping_ratio, Some(0.0));
+
+    // 3. All ±Inf -> None loudness/silence, 1.0 clipping
+    let all_inf = compute_audio_metrics(
+        &[f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY],
+        16_000,
+        Some(1.0),
+        None,
+        &cfg,
+    );
+    assert!(all_inf.rms_dbfs.is_none());
+    assert!(all_inf.peak_dbfs.is_none());
+    assert!(all_inf.silence_ratio.is_none());
+    assert_eq!(all_inf.clipping_ratio, Some(1.0));
+
+    // 4. Mixed finite + NaN + Inf: RMS computed strictly over finite samples, Inf counted as clipped
+    let mixed = vec![0.5_f32, -0.5, f32::NAN, f32::INFINITY];
+    let m = compute_audio_metrics(&mixed, 16_000, Some(1.0), None, &cfg);
+    assert!(
+        (m.rms_dbfs.unwrap() - (-6.0206)).abs() < 0.05,
+        "RMS over [0.5, -0.5] should be -6.02 dBFS, got {:?}",
+        m.rms_dbfs
+    );
+    assert_eq!(m.clipping_ratio, Some(0.25));
+    assert_eq!(m.silence_ratio, Some(0.0));
+}
+
+#[test]
+fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency() {
+    let make_video_report = |temporal_ssim: f64,
+                             temporal_flicker: f64,
+                             motion_energy: f64,
+                             audio_rms: f64,
+                             face_cons: f64| {
+        let mut row = ItemEvalScore {
+            model: "ltx-2.5".to_owned(),
+            track: EvalTrack::VideoGeneration,
+            item_id: "video_av_01".to_owned(),
+            category: "video_av".to_owned(),
+            is_human: true,
+            expect_scene_change: false,
+            status: "ok".to_owned(),
+            elapsed_s: Some(15.0),
+            output_image: None,
+            output_video: Some("clip.mp4".to_owned()),
+            input_image: None,
+            signal: None,
+            video: Some(crate::metrics::video::VideoQualityMetrics {
+                frame_count: 8,
+                video_duration_s: Some(5.0),
+                width: 1280,
+                height: 720,
+                blank_frame_ratio: 0.0,
+                frozen_frame_ratio: 0.0,
+                motion_energy,
+                mean_temporal_ssim: temporal_ssim,
+                temporal_flicker,
+                subject_consistency: 0.95,
+                face_id_consistency: Some(face_cons),
+                audio: Some(AudioQualityMetrics {
+                    has_audio: true,
+                    audio_duration_s: Some(5.0),
+                    av_duration_delta_s: Some(0.01),
+                    rms_dbfs: Some(audio_rms),
+                    peak_dbfs: Some(-1.0),
+                    clipping_ratio: Some(0.0),
+                    silence_ratio: Some(0.0),
+                }),
+            }),
+            copy_paste: None,
+            face_id: None,
+            vlm: Some(VieScore {
+                sc: 8.5,
+                pq: 8.5,
+                overall: 8.5,
+                copy_paste_detected: false,
+                rationale: "ok".to_owned(),
+                raw_response: String::new(),
+            }),
+            subject_sim: None,
+            image_text_sim: None,
+            extra_metrics: BTreeMap::new(),
+            failure_flags: Vec::new(),
+        };
+        row.compute_failure_flags(&GateThresholds::default());
+        let proto = EvalProtocol::new(
+            "cozy_video_quality_benchmark_v1",
+            EvalLane::QualityBenchmark,
+            vec![ChangeKind::NewWeights],
+            42,
+        );
+        let models = vec!["ltx-2.5".to_owned()];
+        let agg = aggregate_report(std::slice::from_ref(&row), &models, &BTreeMap::new());
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        EvalReport::build(
+            proto,
+            models,
+            vec![EvalTrack::VideoGeneration],
+            agg,
+            gate,
+            vec![row],
+        )
+        .unwrap()
+    };
+
+    let base = make_video_report(0.92, 0.01, 0.12, -12.0, 0.85);
+    let cand = make_video_report(0.75, 0.09, 0.05, -24.0, 0.65);
+
+    assert_eq!(base.aggregates["ltx-2.5"].face_id_consistency.as_ref().unwrap().mean, 0.85);
+    let scorecard_md = render_markdown_scorecard(&base);
+    assert!(scorecard_md.contains("FaceID Cons."), "expected FaceID Cons. column:\n{scorecard_md}");
+
+    let cmp = compare_reports(&base, &cand, &ComparisonConfig::default()).unwrap();
+    assert_eq!(cmp.verdict, Verdict::Fail);
+    assert!(cmp.regressions.iter().any(|r| r.contains("temporal SSIM")));
+    assert!(cmp.regressions.iter().any(|r| r.contains("temporal flicker")));
+    assert!(cmp.regressions.iter().any(|r| r.contains("motion energy")));
+    assert!(cmp.regressions.iter().any(|r| r.contains("audio RMS")));
+    assert!(cmp.regressions.iter().any(|r| r.contains("video FaceID consistency")));
+
+    let cmp_md = render_comparison_markdown(&cmp);
+    assert!(cmp_md.contains("T-SSIM Δ"), "expected video columns in comparison markdown:\n{cmp_md}");
+    assert!(cmp_md.contains("Audio RMS Δ"), "expected audio column in comparison markdown:\n{cmp_md}");
+}

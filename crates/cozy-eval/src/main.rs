@@ -15,9 +15,9 @@ use strassen::v1::engine::Engine;
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use cozy_eval::manifest::{
-    BenchmarkSuite, ChangeKind, EvalLane, EvalTrack, ModelModality, default_benchmark_suite,
-    default_full_benchmark_suite, default_model_catalog, default_video_benchmark_suite,
-    resolve_hub_dataset, resolve_models,
+    BenchmarkSuite, ChangeKind, EvalLane, EvalTrack, ModelModality, ModelSpec,
+    default_benchmark_suite, default_full_benchmark_suite, default_model_catalog,
+    default_video_benchmark_suite, resolve_hub_dataset, resolve_models,
 };
 use cozy_eval::metrics::face_id::{NativeFaceIdScorer, discover_face_id_weights};
 use cozy_eval::metrics::similarity::{
@@ -36,7 +36,10 @@ use cozy_eval::report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
     render_null_control_markdown, render_trajectory_markdown, save_json_report,
 };
-use cozy_eval::runner::{CheckpointTarget, RunRecord, RunnerConfig, is_valid_video_file, run_suite};
+use cozy_eval::runner::{
+    CheckpointTarget, RunRecord, RunnerConfig, is_valid_video_file, run_suite,
+    validate_target_label,
+};
 use cozy_eval::sheet::{ContactSheetConfig, generate_all_contact_sheets};
 use cozy_eval::validity::{
     CheckpointPoint, ComparisonConfig, EvalProtocol, EvalSeries, GateThresholds, ItemEvalScore,
@@ -673,6 +676,14 @@ fn run_cli() -> Result<ExitCode> {
                     results_dir.display()
                 )));
             }
+            for model in &selected_models {
+                validate_target_label(model)?;
+            }
+            let catalog_by_name: BTreeMap<String, ModelSpec> = suite
+                .model_catalog()
+                .into_iter()
+                .map(|spec| (spec.name.clone(), spec))
+                .collect();
 
             let vlm_judge = if let Some(sock) = vlm_socket {
                 Some(VieScoreJudge::new(CozyLlamaJudge::from_ipc(sock, vlm_devices)))
@@ -729,6 +740,14 @@ fn run_cli() -> Result<ExitCode> {
                     } else {
                         out_png.is_file()
                     };
+
+                    if !media_present
+                        && catalog_by_name
+                            .get(model)
+                            .is_some_and(|spec| !spec.supports_item(item))
+                    {
+                        continue;
+                    }
 
                     let mut row = ItemEvalScore {
                         model: model.clone(),
@@ -958,7 +977,14 @@ fn run_cli() -> Result<ExitCode> {
                 dataset.as_deref(),
             )?;
             let eval_rows = match scores {
-                Some(ref p) if p.is_file() => load_json_report(p)?.items,
+                Some(ref p) if p.is_file() => {
+                    let loaded = load_json_report(p)?.items;
+                    for r in &loaded {
+                        validate_target_label(&r.model)?;
+                        validate_target_label(&r.item_id)?;
+                    }
+                    loaded
+                }
                 _ => Vec::new(),
             };
             let selected_models = match models {
@@ -973,6 +999,9 @@ fn run_cli() -> Result<ExitCode> {
                     }
                 }
             };
+            for model in &selected_models {
+                validate_target_label(model)?;
+            }
             let written = generate_all_contact_sheets(
                 &suite.items,
                 &selected_models,

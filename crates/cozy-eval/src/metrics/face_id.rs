@@ -9,8 +9,9 @@
 //! 4. Cosine similarity via [`face_detailer::cosine_similarity`] (primary face or multi-face
 //!    bipartite Hungarian matching via [`face_detailer::match_faces_with_embeddings`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -512,12 +513,58 @@ type TensorMap = BTreeMap<String, (Vec<u8>, DimVec, DType)>;
 /// Pure-Rust `.safetensors` parser producing a Strassen [`WeightLoader`] host tensor map.
 fn parse_safetensors_file(path: &Path, optional_prefix: Option<&str>) -> Result<TensorMap> {
     const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
-    let raw = fs::read(path).map_err(|e| {
+    const MAX_SAFETENSORS_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+    if cfg!(target_endian = "big") {
+        return Err(EvalError::Config(
+            "safetensors loading requires a little-endian host".into(),
+        ));
+    }
+
+    let meta = fs::metadata(path).map_err(|e| {
         EvalError::Config(format!(
-            "failed to read safetensors weights `{}`: {e}",
+            "failed to stat safetensors weights `{}`: {e}",
             path.display()
         ))
     })?;
+    if !meta.is_file() {
+        return Err(EvalError::Config(format!(
+            "safetensors path `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_SAFETENSORS_FILE_BYTES {
+        return Err(EvalError::Config(format!(
+            "safetensors file `{}` size {} exceeds maximum allowed {} bytes",
+            path.display(),
+            meta.len(),
+            MAX_SAFETENSORS_FILE_BYTES
+        )));
+    }
+
+    let file = fs::File::open(path).map_err(|e| {
+        EvalError::Config(format!(
+            "failed to open safetensors weights `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    let mut raw = Vec::new();
+    file.take(MAX_SAFETENSORS_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| {
+            EvalError::Config(format!(
+                "failed to read safetensors weights `{}`: {e}",
+                path.display()
+            ))
+        })?;
+    if (raw.len() as u64) > MAX_SAFETENSORS_FILE_BYTES {
+        return Err(EvalError::Config(format!(
+            "safetensors file `{}` grew past maximum allowed {} bytes during read",
+            path.display(),
+            MAX_SAFETENSORS_FILE_BYTES
+        )));
+    }
+
     if raw.len() < 8 {
         return Err(EvalError::Config(format!(
             "safetensors file `{}` is truncated (< 8 bytes)",
@@ -565,7 +612,17 @@ fn parse_safetensors_file(path: &Path, optional_prefix: Option<&str>) -> Result<
         ))
     })?;
     let payload = &raw[payload_start..];
-    let mut map = BTreeMap::new();
+
+    struct ParsedEntry {
+        key: String,
+        start: usize,
+        end: usize,
+        shape: DimVec,
+        dtype: DType,
+    }
+
+    let mut entries = Vec::new();
+    let mut seen_keys = BTreeSet::new();
 
     for (raw_key, entry) in obj {
         if raw_key == "__metadata__" {
@@ -618,18 +675,75 @@ fn parse_safetensors_file(path: &Path, optional_prefix: Option<&str>) -> Result<
                 payload.len()
             )));
         }
+        let expected_bytes = shape.byte_len(dtype).map_err(|e| {
+            EvalError::Config(format!("tensor `{raw_key}` shape byte size overflow: {e}"))
+        })?;
+        if end - start != expected_bytes {
+            return Err(EvalError::Config(format!(
+                "tensor `{raw_key}` slice length {} does not match expected {} bytes for shape {:?} ({dtype})",
+                end - start,
+                expected_bytes,
+                shape.as_slice()
+            )));
+        }
+
         let key = optional_prefix
             .and_then(|p| raw_key.strip_prefix(p))
             .unwrap_or(raw_key)
             .to_owned();
-        map.insert(key, (payload[start..end].to_vec(), shape, dtype));
+        if !seen_keys.insert(key.clone()) {
+            return Err(EvalError::Config(format!(
+                "safetensors file `{}` contains duplicate tensor key `{key}`",
+                path.display()
+            )));
+        }
+        entries.push(ParsedEntry {
+            key,
+            start,
+            end,
+            shape,
+            dtype,
+        });
     }
 
-    if map.is_empty() {
+    if entries.is_empty() {
         return Err(EvalError::Config(format!(
             "safetensors file `{}` contains zero tensors",
             path.display()
         )));
+    }
+
+    // Reject overlapping data_offsets ranges and enforce total copied bytes <= payload.len()
+    // before allocating any tensor buffers.
+    entries.sort_by_key(|e| (e.start, e.end));
+    let mut prev_end = 0usize;
+    let mut total_bytes = 0usize;
+    for e in &entries {
+        if e.start < prev_end {
+            return Err(EvalError::Config(format!(
+                "safetensors file `{}` has overlapping data_offsets at tensor `{}` ([{}, {}] overlaps previous end {prev_end})",
+                path.display(),
+                e.key,
+                e.start,
+                e.end
+            )));
+        }
+        prev_end = e.end;
+        total_bytes = total_bytes.checked_add(e.end - e.start).ok_or_else(|| {
+            EvalError::Config("safetensors total tensor byte count overflow".into())
+        })?;
+    }
+    if total_bytes > payload.len() {
+        return Err(EvalError::Config(format!(
+            "safetensors file `{}` total tensor bytes {total_bytes} exceed payload size {}",
+            path.display(),
+            payload.len()
+        )));
+    }
+
+    let mut map = BTreeMap::new();
+    for e in entries {
+        map.insert(e.key, (payload[e.start..e.end].to_vec(), e.shape, e.dtype));
     }
     Ok(map)
 }
