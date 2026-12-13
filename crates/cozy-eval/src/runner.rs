@@ -391,7 +391,12 @@ pub fn build_request_payload(
             if let Some(ref_rel) = item.reference_path() {
                 let abs_str = resolve_media_path(ref_rel, datasets_dir);
                 let is_edit_track = item.track == EvalTrack::ImageEdit;
-                let tool_pkg = spec.tool.split('/').next().unwrap_or(spec.tool.as_str());
+                let target_no_scope = spec
+                    .target
+                    .strip_prefix("_/")
+                    .or_else(|| spec.target.strip_prefix("local/"))
+                    .unwrap_or(spec.target.as_str());
+                let tool_pkg = target_no_scope.split('/').next().unwrap_or(target_no_scope);
                 // Only models whose prompt field is `Type::Prompt` and whose runtime parses
                 // `<edit:name>` / `"role": "edit"` should receive `<edit:ref1>` + `"role": "edit"`.
                 // `hidream-o1` (and `hunyuan-image-3` above) declare `prompt` as plain `Type::Str`.

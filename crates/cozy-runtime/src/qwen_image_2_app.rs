@@ -115,6 +115,10 @@ pub struct QwenImage2RequestExtras {
     /// non-`upscale` run. Drives automatic smart pixel preservation and disables reference-only
     /// scene-reframing instructions.
     pub has_edit_target: bool,
+    /// `true` when the edit target came from top-level `init_image`/`image` (`role == "edit"`)
+    /// rather than `reference_images[0]`, so pixel preservation uses `init_image` even if plain
+    /// `reference_images` are also present.
+    pub edit_from_init_image: bool,
     pub drop_idx: usize,
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
@@ -137,6 +141,7 @@ impl Default for QwenImage2RequestExtras {
             init_image: None,
             strength: 0.75,
             has_edit_target: false,
+            edit_from_init_image: false,
             drop_idx: 0,
             output_format: ImageFormat::Webp,
             hidden_states_path: None,
@@ -454,6 +459,7 @@ impl QwenImage2RequestExtras {
             }
         };
 
+        let edit_from_init_image = !upscale && init_image_has_edit_role;
         let has_edit_target = !upscale && (edit_ref_index.is_some() || init_image_has_edit_role);
 
         let drop_idx = match obj.get("drop_idx").filter(|v| !v.is_null()) {
@@ -504,6 +510,7 @@ impl QwenImage2RequestExtras {
             init_image,
             strength,
             has_edit_target,
+            edit_from_init_image,
             drop_idx,
             output_format,
             hidden_states_path,
@@ -763,7 +770,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         }
         // Retain full-resolution edit target BEFORE 1 MP VAE downscale so 2 MP / 4 MP `<edit:name>`
         // runs benefit from smart pixel preservation without triggering the >1.25x upscale bypass!
-        if idx == 0 && extras.has_edit_target && !extras.upscale {
+        if idx == 0 && extras.has_edit_target && !extras.edit_from_init_image && !extras.upscale {
             raw_edit_source = Some(
                 SourceImage::from_rgba8(w as usize, h as usize, rgba.clone())
                     .map_err(|e| Error::Config(e.to_string()))?,
@@ -799,6 +806,12 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     let init_source = match extras.init_image {
         Some(ref src) => {
             let (w, h, rgba) = src.decode_rgba()?;
+            if extras.edit_from_init_image && !extras.upscale {
+                raw_edit_source = Some(
+                    SourceImage::from_rgba8(w as usize, h as usize, rgba.clone())
+                        .map_err(|e| Error::Config(e.to_string()))?,
+                );
+            }
             let final_rgba = if (w, h) != (params.width, params.height) {
                 resize_rgba8_and_rgb8(&rgba, w, h, params.width, params.height)?.0
             } else {
