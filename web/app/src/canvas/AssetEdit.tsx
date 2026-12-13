@@ -16,6 +16,7 @@ import { atDefault, fieldsOf, fieldWords, fullRows, heldBeyond, mainText, newRow
 import { isFieldRelevant, sortChoiceOptions } from "./fieldOptions"
 import { Answer, Spread, Thumb, useWords } from "./Media"
 import { MentionText } from "./MentionText"
+import { PromptRewriteField } from "./PromptRewriteBar"
 import { promptPlaceholder } from "./promptTemplates"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { RenderTime } from "./RenderTime"
@@ -94,21 +95,53 @@ function Reset({ field, bound }: { field: ToolField; bound: Bound }) {
 function TextField({ name, field, bound, view, place, label, focus, named, block, framed }: Drawn) {
   const store = useCanvasStore()
   // In the frame its pictures are the frame's (Backdrop); elsewhere, small beside it.
-  const inFrame = Boolean(useContext(Sections)) || Boolean(framed)
-  const text = (
+  const sections = Boolean(useContext(Sections))
+  const inFrame = sections || Boolean(framed)
+  const value = said(bound.value)
+  const placeholder = promptPlaceholder(view.asset?.tool, place, field.placeholder) ?? (named ? "" : undefined)
+  const missing = view.asset?.missing ?? []
+  const text = field.type === "prompt" ? (
+    <PromptRewriteField
+      name={name}
+      place={place}
+      label={label}
+      view={view}
+      value={value}
+      framed={Boolean(framed) && !sections}
+      onDraft={bound.draft}
+      onSave={bound.save}
+      onSubmit={() => store.run(name)}
+    >
+      {({ onUserDraft, onUserSubmit }) => (
+        <MentionText
+          asset={name}
+          place={place}
+          field={field}
+          value={value}
+          label={label}
+          placeholder={placeholder}
+          missing={missing}
+          focus={focus}
+          thumbs={!inFrame}
+          onDraft={onUserDraft}
+          onSave={bound.save}
+          onSubmit={onUserSubmit}
+        />
+      )}
+    </PromptRewriteField>
+  ) : (
     <MentionText
       asset={name}
       place={place}
       field={field}
-      value={said(bound.value)}
+      value={value}
       label={label}
-      placeholder={promptPlaceholder(view.asset?.tool, place, field.placeholder) ?? (named ? "" : undefined)}
-      missing={view.asset?.missing ?? []}
+      placeholder={placeholder}
+      missing={missing}
       focus={focus}
       thumbs={!inFrame}
       onDraft={bound.draft}
       onSave={bound.save}
-      onSubmit={field.type === "prompt" ? () => store.run(name) : undefined}
     />
   )
   if (named)

@@ -1,0 +1,230 @@
+import { type FocusEvent, type KeyboardEvent, useEffect, useRef, useState } from "react"
+import { ApiError } from "../api/client"
+import { useConnection } from "../app/Connection"
+import { Icon } from "../ui/Icon"
+import type { ElementView } from "./CanvasStore"
+import { useCanvasStore } from "./context"
+import { canAutoDescribeAsset, formatVlmError, showAssetDescription } from "./rewrite"
+import { shownOf } from "./shown"
+
+/**
+ * Compact, quiet inline Asset Description control for image/character/prop/environment assets
+ * in Focus view (`#4408` Phase 3): click to edit inline (persisted via `PATCH /v1/projects/{id}/assets/{name}`),
+ * or click Auto-describe (`POST /v1/projects/{id}/assets/{name}/caption`) with spinner and error hint.
+ */
+export function AssetDescription({ name, view }: { name: string; view: ElementView }) {
+  const store = useCanvasStore()
+  const { client } = useConnection()
+  const raw = store.valueOf(name, "description")
+  const storeDescription = typeof raw === "string" ? raw : ""
+  const asset = view.asset
+  const canDescribe = canAutoDescribeAsset(asset)
+  const visible = showAssetDescription(asset, raw)
+
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [justDescribed, setJustDescribed] = useState<{ asset: string; base: string; text: string } | null>(null)
+
+  const containerRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      abortRef.current?.abort()
+      abortRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    setEditing(false)
+    setBusy(false)
+    setError(null)
+    setJustDescribed(null)
+  }, [name])
+
+  useEffect(() => {
+    if (justDescribed && (justDescribed.asset !== name || storeDescription === justDescribed.text)) {
+      setJustDescribed(null)
+    }
+  }, [justDescribed, name, storeDescription])
+
+  useEffect(() => {
+    if (!editing || !inputRef.current) return
+    const el = inputRef.current
+    el.focus({ preventScroll: true })
+    const end = el.value.length
+    el.setSelectionRange(end, end)
+  }, [editing])
+
+  if (!visible || !asset) return null
+
+  const shownDescription =
+    justDescribed && justDescribed.asset === name && storeDescription === justDescribed.base
+      ? justDescribed.text
+      : storeDescription
+
+  const openEditor = () => {
+    setError(null)
+    setDraft(shownDescription)
+    setEditing(true)
+  }
+
+  const commitEdit = () => {
+    const next = draft.trim()
+    setEditing(false)
+    setError(null)
+    if (next === shownDescription.trim()) return
+    setJustDescribed(null)
+    void store.setField(name, "description", next || null)
+  }
+
+  const cancelEdit = () => {
+    setEditing(false)
+    setDraft(shownDescription)
+  }
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing) return
+    if (event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+      cancelEdit()
+      return
+    }
+    if (event.key === "Enter" && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
+      event.preventDefault()
+      event.stopPropagation()
+      commitEdit()
+    }
+  }
+
+  const handleBlur = (event: FocusEvent<HTMLTextAreaElement>) => {
+    const nextTarget = event.relatedTarget as Node | null
+    if (nextTarget && containerRef.current?.contains(nextTarget)) return
+    commitEdit()
+  }
+
+  const autoDescribe = async () => {
+    if (busy || !canDescribe) return
+    const projectId = store.projectId
+    if (!projectId) return
+
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    setBusy(true)
+    setError(null)
+
+    const shown = shownOf(view)
+    const body = shown?.number !== undefined ? { version: shown.number } : {}
+
+    try {
+      const result = await client.captionAsset(projectId, store.servedName(name), body, controller.signal)
+      if (!mountedRef.current || controller.signal.aborted || abortRef.current !== controller) return
+      const description = result.description.trim()
+      if (description) {
+        setJustDescribed({ asset: name, base: storeDescription, text: description })
+        if (editing) setDraft(description)
+        store.readAgain([name])
+      }
+    } catch (caught) {
+      if (!mountedRef.current) return
+      if (caught instanceof DOMException && caught.name === "AbortError") return
+      const message = caught instanceof ApiError
+        ? formatVlmError(caught.body)
+        : caught instanceof Error
+          ? caught.message
+          : "Couldn't auto-describe this image."
+      setError(message)
+    } finally {
+      if (mountedRef.current && abortRef.current === controller) {
+        abortRef.current = null
+        setBusy(false)
+      }
+    }
+  }
+
+  const autoButton = canDescribe ? (
+    <button
+      type="button"
+      className={`desc-auto canvas-control ${busy ? "busy" : ""}`}
+      disabled={busy || !store.projectId}
+      aria-label={busy ? "Describing image" : "Auto-describe image"}
+      title={shownDescription ? "Regenerate description from image" : "Auto-describe this image"}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => void autoDescribe()}
+    >
+      {busy ? <span className="desc-spinner" aria-hidden="true" /> : <Icon name="touch" />}
+      {busy ? "Describing…" : "Auto-describe"}
+    </button>
+  ) : null
+
+  return (
+    <div ref={containerRef} className="asset-description canvas-control" data-asset-description="">
+      {editing ? (
+        <div className="desc-open">
+          <div className="desc-head">
+            <span className="desc-label">Description</span>
+            <div className="desc-actions">
+              {autoButton}
+              <button
+                type="button"
+                className="desc-done canvas-control"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={commitEdit}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+          <textarea
+            ref={inputRef}
+            className="field desc-input canvas-control"
+            rows={2}
+            aria-label="Asset description"
+            placeholder="Describe this asset (used when mentioned in prompts)…"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={handleKeyDown}
+            onBlur={handleBlur}
+          />
+        </div>
+      ) : (
+        <div className="desc-row">
+          <button
+            type="button"
+            className={`desc-line canvas-control ${shownDescription ? "" : "empty"}`}
+            aria-label={shownDescription ? `Edit description: ${shownDescription}` : "Add description"}
+            title={shownDescription || "Click to add a description"}
+            onClick={openEditor}
+          >
+            {shownDescription || "Add description…"}
+          </button>
+          {autoButton}
+        </div>
+      )}
+      {error && (
+        <div className="desc-error" role="alert">
+          <span>{error}</span>
+          <button
+            type="button"
+            className="prompt-rewrite-dismiss canvas-control"
+            aria-label="Dismiss description error"
+            title="Dismiss"
+            onClick={() => setError(null)}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}

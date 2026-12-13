@@ -85,6 +85,8 @@ import type {
   VaultEvent,
 } from "./calcifer"
 import { readEvents } from "./events"
+import { consumeRewriteStream } from "../canvas/rewrite"
+import type { CaptionAssetRequest, CaptionAssetResponse, RewriteDoneEvent, RewritePromptRequest, RewriteStreamHandlers } from "../canvas/rewrite"
 import type { MachineLogName, Rent } from "../types"
 import type { Transport } from "./transport"
 
@@ -591,6 +593,47 @@ export class Client {
   /** The box currently focused in `id` (or `null` on the canvas overview): Calcifer prefetches only this box when it has a tool attached. */
   async focus(id: string, name: string | null, signal?: AbortSignal): Promise<void> {
     await this.send(`${project(id)}/focus`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) }, { once: signal })
+  }
+
+  /** Streams a live prompt rewrite (`POST /v1/projects/{id}/rewrite`, SSE `delta` / `done` / `error`). */
+  async rewritePromptStream(
+    id: string,
+    body: RewritePromptRequest,
+    handlers: RewriteStreamHandlers = {},
+  ): Promise<RewriteDoneEvent | null> {
+    const response = await this.send(
+      `${project(id)}/rewrite`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify(body),
+      },
+      { once: handlers.signal },
+    )
+    if (!response.body) {
+      throw new ApiError(502, {
+        kind: "internal",
+        code: "rewrite_stream_empty",
+        message: "Cozy returned an empty rewrite stream.",
+      })
+    }
+    return consumeRewriteStream(response.body, handlers)
+  }
+
+  /** Auto-describes an image asset via VLM (`POST /v1/projects/{id}/assets/{name}/caption`) and persists its description unless `dry_run` is set. */
+  captionAsset(
+    id: string,
+    name: string,
+    body: CaptionAssetRequest = {},
+    signal?: AbortSignal,
+  ): Promise<CaptionAssetResponse> {
+    return this.write(
+      "POST",
+      `${project(id)}/assets/${encodeURIComponent(name)}/caption`,
+      body,
+      undefined,
+      { once: signal },
+    )
   }
 
   /** The project's history, newest first. */

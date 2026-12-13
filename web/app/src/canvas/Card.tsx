@@ -3,6 +3,7 @@ import type { MainFile, Tool, ToolField } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
+import { AssetDescription } from "./AssetDescription"
 import { AssetEdit, InFrame, RenderButton, TextAsset } from "./AssetEdit"
 import type { CanvasStore, CarriedFile, ElementView } from "./CanvasStore"
 import { carryOnMove } from "./carry"
@@ -12,6 +13,7 @@ import { useDragScroll } from "./dragScroll"
 import { downloadable, Media, Preview, Thumb, usePreview } from "./Media"
 import { caretToEnd } from "./MentionText"
 import { ratioWords } from "./ratios"
+import { showAssetDescription } from "./rewrite"
 import { ContinueFrom, LeadIn, Segments, VideoTransport } from "./Segments"
 import { aspectOf, bodyWidth, faceOf, madeHere, makes, makingShape, paints, ratioOf, reshapes, shownOf, takingOf, valuesOf, watched, widthFor } from "./shown"
 import { chipWords, noHash, piecesOf, rowsIn, took } from "./text"
@@ -38,7 +40,7 @@ function kindOf(view: ElementView): string {
 /** A button on a card does its one thing, and a field takes the click: neither selects it. Only those: a click on the card's panels
  *  (its fields, its takes) goes on up, as a drawer open beside it closes on a click that began outside it (Paul's click-off rule). */
 export function buttonsOnly(event: MouseEvent) {
-  if ((event.target as Element).closest("button, input, select, .mention-text")) event.stopPropagation()
+  if ((event.target as Element).closest("button, input, textarea, select, .mention-text")) event.stopPropagation()
 }
 
 type Version = NonNullable<NonNullable<ElementView["asset"]>["prefixes"]>[number]
@@ -630,8 +632,9 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   const looking = here && asset?.kind !== "image" && !view.hereWords && paints(view, tools)
   // An Edit is a video editor: its cut playing in the frame, its timeline under it, its versions beside it (cl-957).
   const cut = Boolean(asset?.timeline)
-  // Under it: its fields and Render, or what it says (Status).
-  const under = here && Boolean(asset) && !cut && (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)
+  const hasDescription = here && Boolean(asset) && !view.placing && showAssetDescription(asset, store.valueOf(name, "description"))
+  // Under it: its fields and Render, its description (on image assets with media), or what it says (Status).
+  const under = here && Boolean(asset) && !cut && (hasDescription || ((asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)))
   // Any other video plays on the same transport and track, its segments on it (cl-965).
   const plays = asset?.kind === "video" && !asset.timeline && !editing
   // Its fields show under it, Render first (cl-938).
@@ -639,7 +642,8 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   // An approved box says nothing but what's asked of it: what's wrong with its words is on its controls.
   // Looking at a take, nothing of its tool: its warnings and state are the next take's too.
   const warned = view.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking
-  const style: CSSProperties & Record<`--${string}`, string | number> = { width: "100%", "--focus-footer-room": `${!fielded || cut ? 0 : (asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220}px` }
+  const footerRoom = cut ? 0 : fielded ? ((asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220) : hasDescription || view.slowOpen ? 160 : 0
+  const style: CSSProperties & Record<`--${string}`, string | number> = { width: "100%", "--focus-footer-room": `${footerRoom}px` }
   return (
     <div
       className={`card focus-card ${view.here && !view.hereWords && view.asset?.pinned && !shownOf(view)?.absent && shownOf(view)?.number === view.asset.approved ? "showing-approved" : ""} ${here ? "here" : ""} ${view.hot ? "hot" : ""} ${cut ? "edits" : ""} ${plays ? "plays" : ""}`}
@@ -680,6 +684,7 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
               {/* Looking at a take an image tool made, only its description: its tool and words are the next take's, behind its +. */}
               {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}
               {!looking && (asset.kind !== "image" || editing) && Boolean(asset.tool) && <AssetEdit name={name} view={view} editing={editing} />}
+              {hasDescription && <AssetDescription name={name} view={view} />}
               {asset.kind !== "image" && !view.hereWords && <TakeName view={view} />}
               {view.warned && warned ? (
                 <div className="warned-lines">
