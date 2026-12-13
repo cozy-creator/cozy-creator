@@ -760,7 +760,7 @@ mod tests {
         let t2va_req = RewriteRequest {
             mentions: vec![],
             prompt: "A lone lighthouse beam cuts through thick fog at midnight".into(),
-            ..ref_req
+            ..ref_req.clone()
         };
         let (sys_t2va, _user_t2va, _prof_t2va) = build_messages(&t2va_req);
         assert!(sys_t2va.contains("[Shot 1]"));
