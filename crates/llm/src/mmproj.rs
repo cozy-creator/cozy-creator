@@ -2695,29 +2695,89 @@ fn read_embedding_row_f32(
             tensor.key, tensor.shape
         )));
     }
+    let vocab = tensor.shape[0];
     let hidden = tensor.shape[1];
+    if row_index >= vocab {
+        return Err(MmprojError::Metadata(format!(
+            "embedding row {row_index} out of bounds for `{}` (rows={vocab})",
+            tensor.key
+        )));
+    }
     if let Body::Data(loc) = &tensor.body
         && let Some(elem_bytes) = plain_dtype_byte_width(&tensor.dtype)
     {
         let row_bytes = hidden
             .checked_mul(elem_bytes)
             .ok_or_else(|| MmprojError::Metadata("embedding row byte overflow".into()))?;
-        let row_offset = loc
-            .offset
-            .checked_add(
-                row_index
-                    .checked_mul(row_bytes)
-                    .ok_or_else(|| MmprojError::Metadata("embedding offset overflow".into()))?,
-            )
-            .ok_or_else(|| MmprojError::Metadata("embedding location overflow".into()))?;
-        let slice_loc = Location {
-            chunk: loc.chunk,
-            offset: row_offset,
-            length: row_bytes,
-        };
-        let mut buf = vec![0u8; row_bytes as usize];
-        ck.bytes_into(&slice_loc, &mut buf)
-            .map_err(|e| wrap_mmproj_store_err(ck, component_name, &tensor.key, e))?;
+        let rel_start = row_index
+            .checked_mul(row_bytes)
+            .ok_or_else(|| MmprojError::Metadata("embedding offset overflow".into()))?;
+        let rel_end = rel_start
+            .checked_add(row_bytes)
+            .ok_or_else(|| MmprojError::Metadata("embedding range overflow".into()))?;
+        if rel_end > loc.length {
+            return Err(MmprojError::Metadata(format!(
+                "embedding row {row_index} byte range {rel_start}..{rel_end} exceeds tensor `{}` length {}",
+                tensor.key, loc.length
+            )));
+        }
+        let row_bytes_usize = usize::try_from(row_bytes)
+            .map_err(|_| MmprojError::Metadata("embedding row byte length overflows usize".into()))?;
+        let mut buf = vec![0u8; row_bytes_usize];
+        if row_bytes > 0 {
+            let mut sub_locs: Vec<Location> = Vec::new();
+            let mut cursor = 0u64;
+            for span in ck.header().spans(loc) {
+                let span_end = cursor.saturating_add(span.length);
+                if span_end <= rel_start {
+                    cursor = span_end;
+                    continue;
+                }
+                if cursor >= rel_end {
+                    break;
+                }
+                let take_start = rel_start.max(cursor) - cursor;
+                let take_end = rel_end.min(span_end) - cursor;
+                let take_len = take_end - take_start;
+                if take_len > 0 {
+                    let span_chunk = u64::try_from(span.chunk).map_err(|_| {
+                        MmprojError::Metadata("embedding chunk index overflow".into())
+                    })?;
+                    let sub_offset = span.start.checked_add(take_start).ok_or_else(|| {
+                        MmprojError::Metadata("embedding chunk offset overflow".into())
+                    })?;
+                    sub_locs.push(Location {
+                        chunk: span_chunk,
+                        offset: sub_offset,
+                        length: take_len,
+                    });
+                }
+                cursor = span_end;
+            }
+            let mut rest = buf.as_mut_slice();
+            let mut targets: Vec<(&Location, &mut [u8])> = Vec::with_capacity(sub_locs.len());
+            for sub in &sub_locs {
+                let len = sub.length as usize;
+                if len > rest.len() {
+                    return Err(MmprojError::Metadata(format!(
+                        "embedding row {row_index} for `{}` span length overflow",
+                        tensor.key
+                    )));
+                }
+                let (head, tail) = rest.split_at_mut(len);
+                targets.push((sub, head));
+                rest = tail;
+            }
+            if !rest.is_empty() {
+                return Err(MmprojError::Metadata(format!(
+                    "embedding row {row_index} for `{}` truncated ({} bytes remaining)",
+                    tensor.key,
+                    rest.len()
+                )));
+            }
+            ck.read_targets_host(&mut targets)
+                .map_err(|e| wrap_mmproj_store_err(ck, component_name, &tensor.key, e))?;
+        }
         return decode_logical_bytes_to_f32(&tensor.dtype, &buf, &tensor.key);
     }
 
@@ -4226,6 +4286,86 @@ mod tests {
         assert!(
             first.path.exists(),
             "protected active/newly written mmproj entry must NEVER be evicted"
+        );
+    }
+
+    #[test]
+    fn read_embedding_row_f32_reads_across_multiple_chunks_and_rejects_oob() {
+        // 8 rows x 6 BF16 elements = 12 bytes/row, 96 bytes total.
+        // Start at non-zero 4 KiB aligned offset 4096 in chunk 0 (length 4116 -> 20 bytes in chunk 0),
+        // continue through chunk 1 (length 34), chunk 2 (length 26), chunk 3 (length 40 -> 16 bytes used).
+        // Row boundaries cross chunk 0->1, chunk 1->2, and chunk 2->3!
+        let vocab = 8usize;
+        let hidden = 6usize;
+        let mut all_vals = Vec::with_capacity(vocab * hidden);
+        let mut payload = Vec::with_capacity(vocab * hidden * 2);
+        for r in 0..vocab {
+            for c in 0..hidden {
+                let v = ((r * 10 + c + 1) as f32) * 0.25;
+                let bf16_bits = (v.to_bits() >> 16) as u16;
+                let exact = f32::from_bits((bf16_bits as u32) << 16);
+                all_vals.push(exact);
+                payload.extend_from_slice(&bf16_bits.to_le_bytes());
+            }
+        }
+        assert_eq!(payload.len(), 96);
+
+        let mut chunk0 = vec![0xAAu8; 4096];
+        chunk0.extend_from_slice(&payload[0..20]); // 4116 bytes total
+        let chunk1 = payload[20..54].to_vec(); // 34 bytes
+        let chunk2 = payload[54..80].to_vec(); // 26 bytes
+        let mut chunk3 = payload[80..96].to_vec();
+        chunk3.extend_from_slice(&[0xBBu8; 24]); // 40 bytes total
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let c0 = store.put_bytes(&chunk0).unwrap();
+        let c1 = store.put_bytes(&chunk1).unwrap();
+        let c2 = store.put_bytes(&chunk2).unwrap();
+        let c3 = store.put_bytes(&chunk3).unwrap();
+
+        let tensor = Tensor {
+            key: "model.language_model.embed_tokens.weight".to_owned(),
+            dtype: Dtype::BF16,
+            shape: vec![vocab as u64, hidden as u64],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 4096,
+                length: payload.len() as u64,
+            }),
+        };
+        let header = Header::new(
+            vec![c0, c1, c2, c3],
+            None,
+            vec![Component {
+                name: "model".to_owned(),
+                class: ClassRef::new("transformers", "4", "Qwen3_5MoeForConditionalGeneration"),
+                config: serde_json::Map::new(),
+                tensors: vec![tensor],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let hdr_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&hdr_ref).unwrap();
+        let stored = ck
+            .tensor("model", "model.language_model.embed_tokens.weight")
+            .unwrap();
+
+        for r in 0..vocab {
+            let got = read_embedding_row_f32(&ck, "model", stored, r as u64)
+                .unwrap_or_else(|e| panic!("row {r} failed: {e}"));
+            let expected = &all_vals[r * hidden..(r + 1) * hidden];
+            assert_eq!(got, expected, "row {r} mismatch across multi-chunk spans");
+        }
+
+        let err = read_embedding_row_f32(&ck, "model", stored, vocab as u64)
+            .expect_err("out-of-bounds row must be rejected");
+        assert!(
+            err.to_string().contains("out of bounds"),
+            "unexpected oob error: {err}"
         );
     }
 }

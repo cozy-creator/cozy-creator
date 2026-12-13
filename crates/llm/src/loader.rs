@@ -668,6 +668,22 @@ pub enum TensorReadMode {
         cozy_key: String,
         logical_dtype: Dtype,
     },
+    /// Decode and concatenate multiple per-expert non-`ggml.*` TensorFS `Body::Encoded` tensors
+    /// (`cozy_keys[0..E]`, each 2D `[rows, cols]`) into a single stacked 3D `GGML_TYPE_Q8_0`
+    /// tensor (`ne = [cols, rows, E]`).
+    TranscodeStackedEncodedToQ8_0 {
+        component: String,
+        cozy_keys: Vec<String>,
+        logical_dtype: Dtype,
+    },
+    /// Decode and concatenate multiple per-expert non-`ggml.*` TensorFS `Body::Encoded` tensors
+    /// (`cozy_keys[0..E]`, each 2D `[rows, cols]`) into a single stacked 3D logical-dtype tensor
+    /// (`ne = [cols, rows, E]`, used when `cols` is not a multiple of 32).
+    DecodeStackedEncodedLogical {
+        component: String,
+        cozy_keys: Vec<String>,
+        logical_dtype: Dtype,
+    },
     /// Synthesize a 1D `F32` tensor filled with `1.0_f32` (used when an early-exit pre-norm
     /// HuggingFace checkpoint such as `cozy_h3.output == "pre_norm"` omits `output_norm.weight`).
     SyntheticOnesF32,
@@ -853,6 +869,53 @@ fn is_moe_gate_weight_requiring_f32(llama_name: &str) -> bool {
     parse_gguf_block_index(llama_name).is_some()
         && (llama_name.ends_with(".ffn_gate_inp.weight")
             || llama_name.ends_with(".ffn_gate_inp_shexp.weight"))
+}
+
+/// Parse a TensorFS / HuggingFace split per-expert MoE weight key into
+/// `(block_index, expert_index, target_gguf_name)` for architectures whose `llama.cpp`
+/// graph expects stacked 3D expert tensors (`blk.{bid}.ffn_*_exps.weight`).
+///
+/// Supports optional `model.` and/or `language_model.` prefixes:
+/// - `qwen35moe`:
+///   - `layers.{bid}.mlp.experts.{eid}.gate_and_up_proj.weight` (or `gate_up_proj.weight`) -> `blk.{bid}.ffn_gate_up_exps.weight`
+///   - `layers.{bid}.mlp.experts.{eid}.down_proj.weight` -> `blk.{bid}.ffn_down_exps.weight`
+///   - `layers.{bid}.mlp.experts.{eid}.gate_proj.weight` -> `blk.{bid}.ffn_gate_exps.weight`
+///   - `layers.{bid}.mlp.experts.{eid}.up_proj.weight` -> `blk.{bid}.ffn_up_exps.weight`
+/// - `qwen3moe`:
+///   - `layers.{bid}.mlp.experts.{eid}.gate_proj.weight` -> `blk.{bid}.ffn_gate_exps.weight`
+///   - `layers.{bid}.mlp.experts.{eid}.up_proj.weight` -> `blk.{bid}.ffn_up_exps.weight`
+///   - `layers.{bid}.mlp.experts.{eid}.down_proj.weight` -> `blk.{bid}.ffn_down_exps.weight`
+fn parse_split_moe_expert_key(arch: &str, hf_key: &str) -> Option<(usize, usize, String)> {
+    if !matches!(arch, "qwen35moe" | "qwen3moe") {
+        return None;
+    }
+    let rest = hf_key
+        .strip_prefix("model.language_model.")
+        .or_else(|| hf_key.strip_prefix("language_model.model."))
+        .or_else(|| hf_key.strip_prefix("model."))
+        .or_else(|| hf_key.strip_prefix("language_model."))
+        .unwrap_or(hf_key);
+    let rest = rest.strip_prefix("layers.")?;
+    let (bid_str, rest) = rest.split_once(".mlp.experts.")?;
+    if bid_str.is_empty() || !bid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bid = bid_str.parse::<usize>().ok()?;
+    let (eid_str, suffix) = rest.split_once('.')?;
+    if eid_str.is_empty() || !eid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let eid = eid_str.parse::<usize>().ok()?;
+    let gguf_suffix = match (arch, suffix) {
+        ("qwen35moe", "gate_and_up_proj.weight" | "gate_up_proj.weight") => {
+            "ffn_gate_up_exps.weight"
+        }
+        ("qwen35moe" | "qwen3moe", "down_proj.weight") => "ffn_down_exps.weight",
+        ("qwen35moe" | "qwen3moe", "gate_proj.weight") => "ffn_gate_exps.weight",
+        ("qwen35moe" | "qwen3moe", "up_proj.weight") => "ffn_up_exps.weight",
+        _ => return None,
+    };
+    Some((bid, eid, format!("blk.{bid}.{gguf_suffix}")))
 }
 
 /// Resolve Qwen3.5 / Qwen3.5-MoE `_LinearAttentionVReorderBase` V-head reordering for the 8 Gated
@@ -1349,6 +1412,7 @@ impl GgufMetadataPlan {
     ) -> Result<(Vec<MappedTensor>, BTreeMap<String, usize>)> {
         let mut tensors = Vec::with_capacity(component.tensors.len());
         let mut tensor_index = BTreeMap::new();
+        let mut split_experts: BTreeMap<String, Vec<(usize, &Tensor)>> = BTreeMap::new();
         let has_nextn_predict_layers = arch_name
             .and_then(|arch| kv_u64(kv, &format!("{arch}.nextn_predict_layers")))
             .is_some_and(|n| n > 0);
@@ -1362,6 +1426,21 @@ impl GgufMetadataPlan {
             // Skip Multi-Token Prediction (`mtp.*` / `model.mtp.*`) draft-head tensors when the
             // model metadata does not declare `nextn_predict_layers`.
             if !has_nextn_predict_layers && is_mtp_draft_tensor_key(&tensor.key) {
+                continue;
+            }
+            // TensorFS splits fused MoE banks into per-expert 2D tensors (`...experts.{eid}.*`);
+            // collect them here and coalesce each layer's `0..E` experts into one stacked 3D
+            // GGUF tensor (`blk.{bid}.ffn_*_exps.weight`) after the main loop.
+            if let Some(arch) = arch_name
+                && let Some((bid, eid, llama_name)) = parse_split_moe_expert_key(arch, &tensor.key)
+            {
+                if block_cap.is_some_and(|cap| bid >= cap) {
+                    continue;
+                }
+                split_experts
+                    .entry(llama_name)
+                    .or_default()
+                    .push((eid, tensor));
                 continue;
             }
 
@@ -1653,6 +1732,206 @@ impl GgufMetadataPlan {
             }
         }
 
+        // Coalesce collected split per-expert MoE tensors (`0..E`) into stacked 3D GGUF tensors
+        // (`ne = [cols, rows, E]`) preserving exact ggml row-major `[E, rows, cols]` layout.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum StackedSourceKind {
+            Direct,
+            TranscodeToQ8_0(Dtype),
+            DecodeLogical(Dtype),
+        }
+
+        let expected_expert_count = arch_name
+            .and_then(|arch| kv_u64(kv, &format!("{arch}.expert_count")));
+        for (llama_name, mut experts) in split_experts {
+            if tensor_index.contains_key(&llama_name) {
+                return Err(LoadError::Metadata(format!(
+                    "duplicate GGUF tensor name `{llama_name}` (both fused and split expert tensors present)"
+                )));
+            }
+            experts.sort_by_key(|(eid, _)| *eid);
+            for (expected_eid, (eid, tensor)) in experts.iter().enumerate() {
+                if *eid != expected_eid {
+                    if expected_eid > 0 && *eid == experts[expected_eid - 1].0 {
+                        return Err(LoadError::Metadata(format!(
+                            "duplicate expert index {eid} for `{llama_name}` (tensor `{}`)",
+                            tensor.key
+                        )));
+                    }
+                    return Err(LoadError::Metadata(format!(
+                        "non-contiguous expert indices for `{llama_name}`: expected expert {expected_eid}, found {eid} (tensor `{}`)",
+                        tensor.key
+                    )));
+                }
+            }
+            let expert_count = experts.len() as u64;
+            if let Some(expected_count) = expected_expert_count
+                && expert_count != expected_count
+            {
+                return Err(LoadError::Metadata(format!(
+                    "split expert count mismatch for `{llama_name}`: found {expert_count} experts, metadata expects {expected_count}"
+                )));
+            }
+
+            let mut expected_shape: Option<[u64; 2]> = None;
+            let mut expected_ty: Option<GgmlType> = None;
+            let mut expected_kind: Option<StackedSourceKind> = None;
+            let mut expert_nbytes = 0u64;
+            let mut direct_sources: Vec<Location> = Vec::new();
+            let mut encoded_keys: Vec<String> = Vec::new();
+
+            for (_, tensor) in &experts {
+                let resolved = resolve_tensor_ggml(tensor)?;
+                if !resolved.companions.is_empty() {
+                    return Err(LoadError::UnsupportedEncoding {
+                        tensor: llama_name.clone(),
+                        detail: format!(
+                            "split expert `{}` has companion parts which are unsupported for stacked expert coalescing",
+                            tensor.key
+                        ),
+                    });
+                }
+                if tensor.shape.len() != 2 || tensor.shape[0] == 0 || tensor.shape[1] == 0 {
+                    return Err(LoadError::InvalidShape {
+                        tensor: tensor.key.clone(),
+                        shape: tensor.shape.clone(),
+                        ggml_type: resolved.ggml_type.name.to_owned(),
+                        detail: format!(
+                            "split expert for `{llama_name}` must have non-empty 2D shape [rows, cols]"
+                        ),
+                    });
+                }
+                let shape_2d = [tensor.shape[0], tensor.shape[1]];
+                let ty = resolved.ggml_type;
+                let (kind, direct_loc) = match resolved.source {
+                    ResolvedSource::Direct(loc) => (StackedSourceKind::Direct, Some(loc)),
+                    ResolvedSource::TranscodeEncodedToQ8_0 { logical_dtype } => {
+                        (StackedSourceKind::TranscodeToQ8_0(logical_dtype), None)
+                    }
+                    ResolvedSource::DecodeEncodedLogical { logical_dtype } => {
+                        (StackedSourceKind::DecodeLogical(logical_dtype), None)
+                    }
+                };
+
+                if let Some(exp_shape) = expected_shape {
+                    if shape_2d != exp_shape {
+                        return Err(LoadError::InvalidShape {
+                            tensor: tensor.key.clone(),
+                            shape: tensor.shape.clone(),
+                            ggml_type: ty.name.to_owned(),
+                            detail: format!(
+                                "split expert shape mismatch for `{llama_name}`: expected {exp_shape:?}, found {shape_2d:?}"
+                            ),
+                        });
+                    }
+                    let exp_ty = expected_ty.expect("set alongside expected_shape");
+                    if ty.id != exp_ty.id {
+                        return Err(LoadError::UnsupportedEncoding {
+                            tensor: tensor.key.clone(),
+                            detail: format!(
+                                "split expert ggml type mismatch for `{llama_name}`: expected `{}`, found `{}`",
+                                exp_ty.name, ty.name
+                            ),
+                        });
+                    }
+                    let exp_kind = expected_kind.as_ref().expect("set alongside expected_shape");
+                    if &kind != exp_kind {
+                        return Err(LoadError::UnsupportedEncoding {
+                            tensor: tensor.key.clone(),
+                            detail: format!(
+                                "split expert encoding mode mismatch for `{llama_name}`: expected {exp_kind:?}, found {kind:?}"
+                            ),
+                        });
+                    }
+                } else {
+                    if ty.block > 1 && !shape_2d[1].is_multiple_of(ty.block) {
+                        return Err(LoadError::InvalidShape {
+                            tensor: tensor.key.clone(),
+                            shape: tensor.shape.clone(),
+                            ggml_type: ty.name.to_owned(),
+                            detail: format!(
+                                "split expert innermost dim {} is not a multiple of block size {}",
+                                shape_2d[1], ty.block
+                            ),
+                        });
+                    }
+                    let expert_ne = cozy_shape_to_ggml_ne(&tensor.key, ty, &shape_2d)?;
+                    let expert_numel: u64 = expert_ne.iter().product();
+                    expert_nbytes = ty
+                        .bytes(expert_numel)
+                        .expect("validated by cozy_shape_to_ggml_ne");
+                    expected_shape = Some(shape_2d);
+                    expected_ty = Some(ty);
+                    expected_kind = Some(kind);
+                    if direct_loc.is_some() {
+                        direct_sources.reserve(experts.len());
+                    } else {
+                        encoded_keys.reserve(experts.len());
+                    }
+                }
+
+                if let Some(loc) = direct_loc {
+                    if loc.length != expert_nbytes {
+                        return Err(LoadError::ByteLengthMismatch {
+                            tensor: tensor.key.clone(),
+                            expected: expert_nbytes,
+                            found: loc.length,
+                        });
+                    }
+                    direct_sources.push(loc);
+                } else {
+                    encoded_keys.push(tensor.key.clone());
+                }
+            }
+
+            let [rows, cols] = expected_shape.expect("non-empty split_experts group");
+            let ty = expected_ty.expect("non-empty split_experts group");
+            let kind = expected_kind.expect("non-empty split_experts group");
+            let ne = cozy_shape_to_ggml_ne(&llama_name, ty, &[expert_count, rows, cols])?;
+            let nbytes = expert_count.checked_mul(expert_nbytes).ok_or_else(|| {
+                LoadError::InvalidShape {
+                    tensor: llama_name.clone(),
+                    shape: vec![expert_count, rows, cols],
+                    ggml_type: ty.name.to_owned(),
+                    detail: "stacked expert byte length overflows u64".into(),
+                }
+            })?;
+            let (sources, read_mode) = match kind {
+                StackedSourceKind::Direct => (direct_sources, TensorReadMode::Direct),
+                StackedSourceKind::TranscodeToQ8_0(logical_dtype) => (
+                    Vec::new(),
+                    TensorReadMode::TranscodeStackedEncodedToQ8_0 {
+                        component: component.name.clone(),
+                        cozy_keys: encoded_keys,
+                        logical_dtype,
+                    },
+                ),
+                StackedSourceKind::DecodeLogical(logical_dtype) => (
+                    Vec::new(),
+                    TensorReadMode::DecodeStackedEncodedLogical {
+                        component: component.name.clone(),
+                        cozy_keys: encoded_keys,
+                        logical_dtype,
+                    },
+                ),
+            };
+            let idx = tensors.len();
+            tensor_index.insert(llama_name.clone(), idx);
+            tensors.push(MappedTensor {
+                llama_name,
+                source_key: None,
+                ggml_type_id: ty.id,
+                ggml_type_name: ty.name.to_owned(),
+                ne,
+                nbytes,
+                sources,
+                permute_heads: None,
+                read_mode,
+                f32_transform: F32ElementTransform::None,
+                qwen35_v_reorder: None,
+            });
+        }
+
         Ok((tensors, tensor_index))
     }
 
@@ -1821,6 +2100,8 @@ impl GgufMetadataPlan {
                 TensorReadMode::TranscodeEncodedToQ8_0 { .. }
                     | TensorReadMode::DecodeEncodedLogical { .. }
                     | TensorReadMode::PromoteEncodedToF32 { .. }
+                    | TensorReadMode::TranscodeStackedEncodedToQ8_0 { .. }
+                    | TensorReadMode::DecodeStackedEncodedLogical { .. }
             )
         })
     }
@@ -1880,11 +2161,20 @@ impl GgufMetadataPlan {
                 found: dst.len() as u64,
             });
         }
-        if let Some(overlay) = lora
-            && let Some(source_key) = info.source_key.as_deref()
-            && overlay.matches_key(source_key)
-        {
-            return self.read_tensor_bytes_baked_lora(ck, overlay, info, source_key, dst);
+        if let Some(overlay) = lora {
+            if let Some(source_key) = info.source_key.as_deref()
+                && overlay.matches_key(source_key)
+            {
+                return self.read_tensor_bytes_baked_lora(ck, overlay, info, source_key, dst);
+            }
+            if let TensorReadMode::TranscodeStackedEncodedToQ8_0 { cozy_keys, .. }
+            | TensorReadMode::DecodeStackedEncodedLogical { cozy_keys, .. } = &info.read_mode
+                && let Some(matched_key) = cozy_keys.iter().find(|k| overlay.matches_key(k))
+            {
+                return Err(LoadError::Metadata(format!(
+                    "cannot bake LoRA `{matched_key}` into stacked 3D expert tensor `{llama_name}`"
+                )));
+            }
         }
         match &info.read_mode {
             TensorReadMode::Direct => {
@@ -2108,6 +2398,247 @@ impl GgufMetadataPlan {
                     dst.copy_from_slice(&reordered);
                 }
             }
+            TensorReadMode::TranscodeStackedEncodedToQ8_0 {
+                component,
+                cozy_keys,
+                logical_dtype,
+            } => {
+                let expert_count = cozy_keys.len();
+                if expert_count == 0
+                    || info.ne.len() != 3
+                    || info.ne[2] != expert_count as u64
+                    || !dst.len().is_multiple_of(expert_count)
+                {
+                    return Err(LoadError::InvalidShape {
+                        tensor: llama_name.to_owned(),
+                        shape: info.ne.clone(),
+                        ggml_type: info.ggml_type_name.clone(),
+                        detail: format!(
+                            "stacked Q8_0 tensor metadata inconsistent with {expert_count} experts and {} bytes",
+                            dst.len()
+                        ),
+                    });
+                }
+                let expert_nbytes = dst.len() / expert_count;
+                let expert_ne = [info.ne[0], info.ne[1]];
+                let elem_bytes = logical_dtype_byte_width(logical_dtype).ok_or_else(|| {
+                    LoadError::UnsupportedEncoding {
+                        tensor: llama_name.to_owned(),
+                        detail: format!("cannot pack logical dtype {logical_dtype} to q8_0"),
+                    }
+                })?;
+                let expert_numel = expert_ne[0].checked_mul(expert_ne[1]).ok_or_else(|| {
+                    LoadError::InvalidShape {
+                        tensor: llama_name.to_owned(),
+                        shape: info.ne.clone(),
+                        ggml_type: info.ggml_type_name.clone(),
+                        detail: "expert element count overflows u64".into(),
+                    }
+                })?;
+                let expected_expert_logical = expert_numel
+                    .checked_mul(elem_bytes as u64)
+                    .ok_or_else(|| {
+                        LoadError::Metadata(format!(
+                            "expert logical byte length overflow for `{llama_name}`"
+                        ))
+                    })?;
+
+                let transcode_one = |cozy_key: &str,
+                                     expert_dst: &mut [u8],
+                                     allow_inner_parallel: bool|
+                 -> Result<()> {
+                    let handled = try_transcode_fp8_to_q8_0_inner(
+                        ck,
+                        component,
+                        cozy_key,
+                        logical_dtype,
+                        &expert_ne,
+                        None,
+                        allow_inner_parallel,
+                        expert_dst,
+                    )? || try_transcode_int8_to_q8_0_inner(
+                        ck,
+                        component,
+                        cozy_key,
+                        logical_dtype,
+                        &expert_ne,
+                        None,
+                        allow_inner_parallel,
+                        expert_dst,
+                    )?;
+                    if handled {
+                        return Ok(());
+                    }
+                    let decoded = ck.read(component, cozy_key).map_err(|e| {
+                        wrap_checkpoint_tensor_err(ck, Some(component), cozy_key, e)
+                    })?;
+                    if decoded.len() as u64 != expected_expert_logical {
+                        return Err(LoadError::ByteLengthMismatch {
+                            tensor: llama_name.to_owned(),
+                            expected: expected_expert_logical,
+                            found: decoded.len() as u64,
+                        });
+                    }
+                    pack_logical_to_q8_0_inner(
+                        logical_dtype,
+                        &decoded,
+                        expert_dst,
+                        llama_name,
+                        allow_inner_parallel,
+                    )
+                };
+
+                if expert_nbytes > 0 {
+                    let max_threads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        .min(32);
+                    let threads = max_threads.min(expert_count).max(1);
+                    if threads <= 1 {
+                        for (key, expert_dst) in
+                            cozy_keys.iter().zip(dst.chunks_exact_mut(expert_nbytes))
+                        {
+                            transcode_one(key, expert_dst, true)?;
+                        }
+                    } else {
+                        let experts_per_thread = expert_count.div_ceil(threads);
+                        let dst_chunk_bytes = experts_per_thread * expert_nbytes;
+                        let first_err: std::sync::Mutex<Option<LoadError>> =
+                            std::sync::Mutex::new(None);
+                        let failed = std::sync::atomic::AtomicBool::new(false);
+                        std::thread::scope(|scope| {
+                            for (key_chunk, dst_chunk) in cozy_keys
+                                .chunks(experts_per_thread)
+                                .zip(dst.chunks_mut(dst_chunk_bytes))
+                            {
+                                let first_err = &first_err;
+                                let failed = &failed;
+                                let transcode_one = &transcode_one;
+                                scope.spawn(move || {
+                                    for (key, expert_dst) in key_chunk
+                                        .iter()
+                                        .zip(dst_chunk.chunks_exact_mut(expert_nbytes))
+                                    {
+                                        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        if let Err(err) = transcode_one(key, expert_dst, false) {
+                                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            let mut guard = first_err
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            if guard.is_none() {
+                                                *guard = Some(err);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(err) = first_err
+                            .into_inner()
+                            .unwrap_or_else(|p| p.into_inner())
+                        {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            TensorReadMode::DecodeStackedEncodedLogical {
+                component,
+                cozy_keys,
+                ..
+            } => {
+                let expert_count = cozy_keys.len();
+                if expert_count == 0
+                    || info.ne.len() != 3
+                    || info.ne[2] != expert_count as u64
+                    || !dst.len().is_multiple_of(expert_count)
+                {
+                    return Err(LoadError::InvalidShape {
+                        tensor: llama_name.to_owned(),
+                        shape: info.ne.clone(),
+                        ggml_type: info.ggml_type_name.clone(),
+                        detail: format!(
+                            "stacked logical tensor metadata inconsistent with {expert_count} experts and {} bytes",
+                            dst.len()
+                        ),
+                    });
+                }
+                let expert_nbytes = dst.len() / expert_count;
+                let decode_one = |cozy_key: &str, expert_dst: &mut [u8]| -> Result<()> {
+                    let decoded = ck.read(component, cozy_key).map_err(|e| {
+                        wrap_checkpoint_tensor_err(ck, Some(component), cozy_key, e)
+                    })?;
+                    if decoded.len() != expert_nbytes {
+                        return Err(LoadError::ByteLengthMismatch {
+                            tensor: llama_name.to_owned(),
+                            expected: expert_nbytes as u64,
+                            found: decoded.len() as u64,
+                        });
+                    }
+                    expert_dst.copy_from_slice(&decoded);
+                    Ok(())
+                };
+
+                if expert_nbytes > 0 {
+                    let max_threads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        .min(32);
+                    let threads = max_threads.min(expert_count).max(1);
+                    if threads <= 1 {
+                        for (key, expert_dst) in
+                            cozy_keys.iter().zip(dst.chunks_exact_mut(expert_nbytes))
+                        {
+                            decode_one(key, expert_dst)?;
+                        }
+                    } else {
+                        let experts_per_thread = expert_count.div_ceil(threads);
+                        let dst_chunk_bytes = experts_per_thread * expert_nbytes;
+                        let first_err: std::sync::Mutex<Option<LoadError>> =
+                            std::sync::Mutex::new(None);
+                        let failed = std::sync::atomic::AtomicBool::new(false);
+                        std::thread::scope(|scope| {
+                            for (key_chunk, dst_chunk) in cozy_keys
+                                .chunks(experts_per_thread)
+                                .zip(dst.chunks_mut(dst_chunk_bytes))
+                            {
+                                let first_err = &first_err;
+                                let failed = &failed;
+                                let decode_one = &decode_one;
+                                scope.spawn(move || {
+                                    for (key, expert_dst) in key_chunk
+                                        .iter()
+                                        .zip(dst_chunk.chunks_exact_mut(expert_nbytes))
+                                    {
+                                        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        if let Err(err) = decode_one(key, expert_dst) {
+                                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            let mut guard = first_err
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            if guard.is_none() {
+                                                *guard = Some(err);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(err) = first_err
+                            .into_inner()
+                            .unwrap_or_else(|p| p.into_inner())
+                        {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
             TensorReadMode::SyntheticOnesF32 => {
                 if !dst.len().is_multiple_of(4) {
                     return Err(LoadError::ByteLengthMismatch {
@@ -2234,6 +2765,12 @@ impl GgufMetadataPlan {
                 let mut raw = vec![0u8; src_total];
                 read_locations_into(ck, &info.sources, &mut raw, llama_name)?;
                 decode_logical_dtype_to_f32(source_dtype, &raw, numel, llama_name)?
+            }
+            TensorReadMode::TranscodeStackedEncodedToQ8_0 { .. }
+            | TensorReadMode::DecodeStackedEncodedLogical { .. } => {
+                return Err(LoadError::Metadata(format!(
+                    "cannot bake LoRA into stacked 3D expert tensor `{llama_name}`"
+                )));
             }
             TensorReadMode::SyntheticOnesF32 | TensorReadMode::SyntheticF32Bits(_) => {
                 return Err(LoadError::Metadata(format!(
@@ -2684,13 +3221,24 @@ fn try_transcode_fp8_to_q8_0(
     col_reorder: Option<(u64, u64, u64)>,
     dst: &mut [u8],
 ) -> Result<bool> {
+    try_transcode_fp8_to_q8_0_inner(ck, component, cozy_key, logical_dtype, ne, col_reorder, true, dst)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_transcode_fp8_to_q8_0_inner(
+    ck: &Checkpoint,
+    component: &str,
+    cozy_key: &str,
+    logical_dtype: &Dtype,
+    ne: &[u64],
+    col_reorder: Option<(u64, u64, u64)>,
+    allow_parallel: bool,
+    dst: &mut [u8],
+) -> Result<bool> {
     if !matches!(logical_dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) || ne.len() < 2 {
         return Ok(false);
     }
-    let Ok(comp) = ck.component(component) else {
-        return Ok(false);
-    };
-    let Some(tensor) = comp.tensors.iter().find(|t| t.key == cozy_key) else {
+    let Ok(tensor) = ck.tensor(component, cozy_key) else {
         return Ok(false);
     };
     let Body::Encoded { encoding, parts } = &tensor.body else {
@@ -3019,7 +3567,7 @@ fn try_transcode_fp8_to_q8_0(
         .map(|n| n.get())
         .unwrap_or(1)
         .min(32);
-    let threads = if total_blocks >= 4096 {
+    let threads = if allow_parallel && total_blocks >= 4096 {
         max_threads.min(rows).max(1)
     } else {
         1
@@ -3162,13 +3710,24 @@ fn try_transcode_int8_to_q8_0(
     col_reorder: Option<(u64, u64, u64)>,
     dst: &mut [u8],
 ) -> Result<bool> {
+    try_transcode_int8_to_q8_0_inner(ck, component, cozy_key, logical_dtype, ne, col_reorder, true, dst)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_transcode_int8_to_q8_0_inner(
+    ck: &Checkpoint,
+    component: &str,
+    cozy_key: &str,
+    logical_dtype: &Dtype,
+    ne: &[u64],
+    col_reorder: Option<(u64, u64, u64)>,
+    allow_parallel: bool,
+    dst: &mut [u8],
+) -> Result<bool> {
     if !matches!(logical_dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) || ne.len() < 2 {
         return Ok(false);
     }
-    let Ok(comp) = ck.component(component) else {
-        return Ok(false);
-    };
-    let Some(tensor) = comp.tensors.iter().find(|t| t.key == cozy_key) else {
+    let Ok(tensor) = ck.tensor(component, cozy_key) else {
         return Ok(false);
     };
     let Body::Encoded { encoding, parts } = &tensor.body else {
@@ -3476,7 +4035,7 @@ fn try_transcode_int8_to_q8_0(
         Int8FastMode::ConvRot { .. } => 1024,
         _ => 4096,
     };
-    let threads = if total_blocks >= parallel_threshold {
+    let threads = if allow_parallel && total_blocks >= parallel_threshold {
         max_threads.min(rows).max(1)
     } else {
         1
@@ -3559,6 +4118,16 @@ pub fn pack_logical_to_q8_0(
     dst: &mut [u8],
     tensor_name: &str,
 ) -> Result<()> {
+    pack_logical_to_q8_0_inner(logical_dtype, logical_bytes, dst, tensor_name, true)
+}
+
+fn pack_logical_to_q8_0_inner(
+    logical_dtype: &Dtype,
+    logical_bytes: &[u8],
+    dst: &mut [u8],
+    tensor_name: &str,
+    allow_parallel: bool,
+) -> Result<()> {
     let elem_bytes = logical_dtype_byte_width(logical_dtype).ok_or_else(|| {
         LoadError::UnsupportedEncoding {
             tensor: tensor_name.to_owned(),
@@ -3589,7 +4158,7 @@ pub fn pack_logical_to_q8_0(
         .map(|n| n.get())
         .unwrap_or(1)
         .min(32);
-    let threads = if num_blocks >= 4096 {
+    let threads = if allow_parallel && num_blocks >= 4096 {
         max_threads.min(num_blocks / 1024).max(1)
     } else {
         1
@@ -4239,34 +4808,62 @@ impl GgufMetadataPlan {
             });
         }
 
+        let header = ck.header();
+        let cap = chunk_buf.len();
         let mut tensor_offset = 0u64;
+        let mut batch_locs: Vec<Location> = Vec::new();
+        let mut batch_bytes = 0usize;
+
         for loc in &info.sources {
-            let mut src_off = 0u64;
-            while src_off < loc.length {
-                let take = (loc.length - src_off).min(chunk_buf.len() as u64) as usize;
-                let next_offset = tensor_offset.checked_add(take as u64).ok_or_else(|| {
-                    LoadError::Metadata(format!("{llama_name}: streamed byte counter overflow"))
-                })?;
-                if next_offset > expected_nbytes {
-                    return Err(LoadError::ByteLengthMismatch {
-                        tensor: llama_name.to_owned(),
-                        expected: expected_nbytes,
-                        found: next_offset,
-                    });
+            validate_location_in_header(header, loc, llama_name)?;
+            for span in header.spans(loc) {
+                if span.length == 0 {
+                    continue;
                 }
-                let sub_loc = Location {
-                    chunk: loc.chunk,
-                    offset: loc.offset.checked_add(src_off).ok_or_else(|| {
+                let span_chunk = u64::try_from(span.chunk).map_err(|_| {
+                    LoadError::Metadata(format!("{llama_name}: chunk index overflow"))
+                })?;
+                let mut span_off = 0u64;
+                while span_off < span.length {
+                    let room = cap - batch_bytes;
+                    let take = (span.length - span_off).min(room as u64) as usize;
+                    let sub_offset = span.start.checked_add(span_off).ok_or_else(|| {
                         LoadError::Metadata(format!("{llama_name}: chunk offset overflow"))
-                    })?,
-                    length: take as u64,
-                };
-                ck.bytes_into(&sub_loc, &mut chunk_buf[..take])
-                    .map_err(|e| wrap_checkpoint_tensor_err(ck, None, llama_name, e))?;
-                on_chunk(tensor_offset, &chunk_buf[..take])?;
-                src_off = src_off.saturating_add(take as u64);
-                tensor_offset = next_offset;
+                    })?;
+                    batch_locs.push(Location {
+                        chunk: span_chunk,
+                        offset: sub_offset,
+                        length: take as u64,
+                    });
+                    batch_bytes += take;
+                    span_off += take as u64;
+
+                    if batch_bytes == cap {
+                        flush_direct_stream_batch(
+                            ck,
+                            llama_name,
+                            expected_nbytes,
+                            &batch_locs,
+                            &mut chunk_buf[..batch_bytes],
+                            &mut tensor_offset,
+                            &mut on_chunk,
+                        )?;
+                        batch_locs.clear();
+                        batch_bytes = 0;
+                    }
+                }
             }
+        }
+        if batch_bytes > 0 {
+            flush_direct_stream_batch(
+                ck,
+                llama_name,
+                expected_nbytes,
+                &batch_locs,
+                &mut chunk_buf[..batch_bytes],
+                &mut tensor_offset,
+                &mut on_chunk,
+            )?;
         }
         if tensor_offset != expected_nbytes {
             return Err(LoadError::ByteLengthMismatch {
@@ -4277,6 +4874,76 @@ impl GgufMetadataPlan {
         }
         Ok(())
     }
+}
+
+fn validate_location_in_header(
+    header: &tensorfs::format::Header,
+    loc: &Location,
+    label: &str,
+) -> Result<()> {
+    let mut chunk = usize::try_from(loc.chunk).map_err(|_| {
+        LoadError::Metadata(format!(
+            "{label}: chunk index {} overflows usize",
+            loc.chunk
+        ))
+    })?;
+    let mut start = loc.offset;
+    let mut left = loc.length;
+    while left > 0 {
+        let Some(c) = header.chunks.get(chunk) else {
+            return Err(LoadError::Metadata(format!(
+                "{label}: location references missing chunk {chunk} (header has {} chunks)",
+                header.chunks.len()
+            )));
+        };
+        if start > c.length {
+            return Err(LoadError::Metadata(format!(
+                "{label}: offset {start} exceeds chunk {chunk} length {}",
+                c.length
+            )));
+        }
+        let avail = c.length - start;
+        if avail == 0 {
+            chunk += 1;
+            start = 0;
+            continue;
+        }
+        let take = left.min(avail);
+        left -= take;
+        chunk += 1;
+        start = 0;
+    }
+    Ok(())
+}
+
+fn flush_direct_stream_batch<F>(
+    ck: &Checkpoint,
+    llama_name: &str,
+    expected_nbytes: u64,
+    batch_locs: &[Location],
+    buf: &mut [u8],
+    tensor_offset: &mut u64,
+    on_chunk: &mut F,
+) -> Result<()>
+where
+    F: FnMut(u64, &[u8]) -> Result<()>,
+{
+    let next_offset = tensor_offset
+        .checked_add(buf.len() as u64)
+        .ok_or_else(|| {
+            LoadError::Metadata(format!("{llama_name}: streamed byte counter overflow"))
+        })?;
+    if next_offset > expected_nbytes {
+        return Err(LoadError::ByteLengthMismatch {
+            tensor: llama_name.to_owned(),
+            expected: expected_nbytes,
+            found: next_offset,
+        });
+    }
+    read_locations_into(ck, batch_locs, buf, llama_name)?;
+    on_chunk(*tensor_offset, buf)?;
+    *tensor_offset = next_offset;
+    Ok(())
 }
 
 // --------------------------------------------------------------------------- live libllama bridge
@@ -7743,5 +8410,725 @@ mod tests {
         // 4. MTP draft-head tensors skipped cleanly.
         assert!(plan.tensor("mtp.fc.weight").is_none());
         assert!(plan.tensor("model.mtp.layers.0.mlp.gate.weight").is_none());
+    }
+
+    #[test]
+    fn stream_direct_tensor_chunks_spans_multiple_chunks_and_coalesces_sources() {
+        // Build a 100-byte BF16 tensor `[50]` stored in ONE Location starting at non-zero 4 KiB
+        // aligned offset 4096 in chunk 0 and spanning 4 chunks (chunks 0..=3):
+        //   chunk 0: 4096 padding + 19 payload bytes (4115 bytes)
+        //   chunk 1: 31 payload bytes
+        //   chunk 2: 29 payload bytes
+        //   chunk 3: 21 payload bytes + 11 trailing bytes (32 bytes)
+        // Total payload = 19 + 31 + 29 + 21 = 100 bytes.
+        let payload: Vec<u8> = (0u8..100).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        let mut c0 = vec![0xEEu8; 4096];
+        c0.extend_from_slice(&payload[0..19]);
+        let c1 = payload[19..50].to_vec();
+        let c2 = payload[50..79].to_vec();
+        let mut c3 = payload[79..100].to_vec();
+        c3.extend_from_slice(&[0xDDu8; 11]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let r0 = store.put_bytes(&c0).unwrap();
+        let r1 = store.put_bytes(&c1).unwrap();
+        let r2 = store.put_bytes(&c2).unwrap();
+        let r3 = store.put_bytes(&c3).unwrap();
+
+        let header = Header::new(
+            vec![r0, r1, r2, r3],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: "output.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![50],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 4096,
+                        length: payload.len() as u64,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+        let mut plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("plan");
+
+        let mut full = vec![0u8; payload.len()];
+        plan.read_tensor_bytes(&ck, "output.weight", &mut full)
+            .expect("read_tensor_bytes across 4 chunks");
+        assert_eq!(full, payload);
+
+        // Stream with tiny (< chunk), odd, exact-chunk, and larger-than-chunk buffers.
+        for buf_cap in [7usize, 19, 32, 64, 128] {
+            let mut streamed = vec![0u8; payload.len()];
+            let mut buf = vec![0u8; buf_cap];
+            let mut calls = 0usize;
+            let mut expected_off = 0u64;
+            plan.stream_direct_tensor_chunks(
+                &ck,
+                "output.weight",
+                payload.len() as u64,
+                &mut buf,
+                |off, slice| {
+                    assert_eq!(off, expected_off);
+                    assert!(slice.len() <= buf_cap);
+                    streamed[off as usize..off as usize + slice.len()].copy_from_slice(slice);
+                    expected_off += slice.len() as u64;
+                    calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|e| panic!("stream_direct_tensor_chunks cap={buf_cap} failed: {e}"));
+            assert_eq!(streamed, full, "cap={buf_cap} must match read_tensor_bytes");
+            assert_eq!(
+                calls,
+                payload.len().div_ceil(buf_cap),
+                "cap={buf_cap} must coalesce spans into full chunk_buf batches"
+            );
+        }
+
+        // Now also verify coalescing across multiple `sources` (e.g. 5 stacked slices of 20 bytes
+        // each, where slices cross chunk boundaries) into a 50-byte `chunk_buf` -> 2 callbacks!
+        let multi_sources: Vec<Location> = (0..5)
+            .map(|i| {
+                // Walk payload offset i*20 across chunks [19, 31, 29, 21] starting at (0, 4096).
+                let rel = (i * 20) as u64;
+                let (chunk, offset) = if rel < 19 {
+                    (0, 4096 + rel)
+                } else if rel < 50 {
+                    (1, rel - 19)
+                } else if rel < 79 {
+                    (2, rel - 50)
+                } else {
+                    (3, rel - 79)
+                };
+                Location {
+                    chunk,
+                    offset,
+                    length: 20,
+                }
+            })
+            .collect();
+        plan.tensors[0].sources = multi_sources;
+        let mut coalesced = vec![0u8; payload.len()];
+        let mut buf = vec![0u8; 50];
+        let mut calls = 0usize;
+        plan.stream_direct_tensor_chunks(
+            &ck,
+            "output.weight",
+            payload.len() as u64,
+            &mut buf,
+            |off, slice| {
+                coalesced[off as usize..off as usize + slice.len()].copy_from_slice(slice);
+                calls += 1;
+                Ok(())
+            },
+        )
+        .expect("coalesced multi-source stream");
+        assert_eq!(coalesced, payload);
+        assert_eq!(calls, 2, "5 x 20B sources into 50B buffer must coalesce into 2 calls");
+    }
+
+    #[test]
+    fn qwen35moe_split_experts_coalesce_bf16_int8_convrot_w4a8_convrot_and_logical_fallback() {
+        use serde_json::json;
+        use tensorfs::format::decode::PartBytes;
+        use tensorfs::format::encode::{
+            quantize_measured, Input, CONVROT_STRATEGY, FP8_ROWWISE_STRATEGY, W4A8_STRATEGY,
+        };
+        use tensorfs::format::Encoding;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+
+        let append_aligned = |chunk: &mut Vec<u8>, bytes: &[u8]| -> Location {
+            let aligned = chunk.len().next_multiple_of(4096);
+            chunk.resize(aligned, 0);
+            let offset = chunk.len() as u64;
+            chunk.extend_from_slice(bytes);
+            Location {
+                chunk: 0,
+                offset,
+                length: bytes.len() as u64,
+            }
+        };
+        let to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                raw.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            raw
+        };
+        let push_bf16 = |chunk: &mut Vec<u8>,
+                         tensors: &mut Vec<Tensor>,
+                         key: &str,
+                         shape: Vec<u64>,
+                         vals: &[f32]| {
+            let raw = to_bf16_bytes(vals);
+            let loc = append_aligned(chunk, &raw);
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::BF16,
+                shape,
+                body: Body::Data(loc),
+            });
+        };
+        let push_encoded = |chunk: &mut Vec<u8>,
+                            tensors: &mut Vec<Tensor>,
+                            key: &str,
+                            shape: Vec<u64>,
+                            vals: &[f32],
+                            encoding: Encoding,
+                            strategy: &str| {
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let arrays = BTreeMap::from([(
+                "values",
+                PartBytes {
+                    dtype: &Dtype::F32,
+                    shape: &shape,
+                    bytes: &raw,
+                },
+            )]);
+            let encoded = quantize_measured(
+                &Input {
+                    dtype: &Dtype::BF16,
+                    shape: &shape,
+                    encoding: &encoding,
+                    arrays: &arrays,
+                },
+                strategy,
+            )
+            .unwrap_or_else(|e| panic!("encode {key} ({strategy}): {e}"));
+            let mut parts = Vec::with_capacity(encoded.parts.len());
+            for p in encoded.parts {
+                let loc = append_aligned(chunk, &p.bytes);
+                parts.push(Part {
+                    role: p.role,
+                    dtype: p.dtype,
+                    shape: p.shape,
+                    chunk: loc.chunk,
+                    offset: loc.offset,
+                    length: loc.length,
+                });
+            }
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::BF16,
+                shape,
+                body: Body::Encoded { encoding, parts },
+            });
+        };
+
+        // Use H = 256, I = 256 so `int8.convrot(256)` and `w4a8.convrot(256)` both apply cleanly.
+        let n_embd = 256usize;
+        let n_ff_exp = 256usize;
+        let n_expert = 4usize;
+
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.embed_tokens.weight",
+            vec![4, n_embd as u64],
+            &vec![0.25; 4 * n_embd],
+        );
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.norm.weight",
+            vec![n_embd as u64],
+            &vec![0.5; n_embd],
+        );
+
+        let make_vals = |seed: usize, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| ((((i * 17 + seed * 31) % 29) as f32) - 14.0) * 0.0625)
+                .collect()
+        };
+
+        // Layer 0: plain BF16 split experts (inserted out-of-order: [2, 0, 3, 1]).
+        // Use small rows (4 rows for gate_and_up, 2 rows for down) while keeping cols = 256
+        // so test stays fast while exercising real 256-wide blocks.
+        let gu_rows = 4usize;
+        let dn_rows = 2usize;
+        let mut ref_bf16_gu = Vec::new();
+        let mut ref_bf16_dn = Vec::new();
+        let bf16_gu_per_exp: Vec<Vec<f32>> = (0..n_expert)
+            .map(|e| {
+                let v = make_vals(10 + e, gu_rows * n_embd);
+                ref_bf16_gu.extend_from_slice(&to_bf16_bytes(&v));
+                v
+            })
+            .collect();
+        let bf16_dn_per_exp: Vec<Vec<f32>> = (0..n_expert)
+            .map(|e| {
+                let v = make_vals(20 + e, dn_rows * n_ff_exp);
+                ref_bf16_dn.extend_from_slice(&to_bf16_bytes(&v));
+                v
+            })
+            .collect();
+        for &e in &[2usize, 0, 3, 1] {
+            push_bf16(
+                &mut chunk,
+                &mut tensors,
+                &format!("model.language_model.layers.0.mlp.experts.{e}.gate_and_up_proj.weight"),
+                vec![gu_rows as u64, n_embd as u64],
+                &bf16_gu_per_exp[e],
+            );
+            push_bf16(
+                &mut chunk,
+                &mut tensors,
+                &format!("model.language_model.layers.0.mlp.experts.{e}.down_proj.weight"),
+                vec![dn_rows as u64, n_ff_exp as u64],
+                &bf16_dn_per_exp[e],
+            );
+        }
+
+        // Layer 1: `int8.convrot(256)` split experts (out-of-order: [3, 1, 0, 2]).
+        for &e in &[3usize, 1, 0, 2] {
+            push_encoded(
+                &mut chunk,
+                &mut tensors,
+                &format!("model.language_model.layers.1.mlp.experts.{e}.gate_and_up_proj.weight"),
+                vec![gu_rows as u64, n_embd as u64],
+                &make_vals(30 + e, gu_rows * n_embd),
+                Encoding::int8_convrot(256),
+                CONVROT_STRATEGY,
+            );
+            push_encoded(
+                &mut chunk,
+                &mut tensors,
+                &format!("model.language_model.layers.1.mlp.experts.{e}.down_proj.weight"),
+                vec![dn_rows as u64, n_ff_exp as u64],
+                &make_vals(40 + e, dn_rows * n_ff_exp),
+                Encoding::int8_convrot(256),
+                CONVROT_STRATEGY,
+            );
+        }
+
+        // Layer 2: `w4a8.convrot(256)` split experts (exercises generic `ck.read` + `pack_logical_to_q8_0` fallback)
+        // AND `fp8.rowwise` with non-32-aligned cols=20 on `gate_proj` (exercises `DecodeStackedEncodedLogical`).
+        for e in 0..n_expert {
+            push_encoded(
+                &mut chunk,
+                &mut tensors,
+                &format!("model.language_model.layers.2.mlp.experts.{e}.gate_and_up_proj.weight"),
+                vec![gu_rows as u64, n_embd as u64],
+                &make_vals(50 + e, gu_rows * n_embd),
+                Encoding::w4a8_convrot(256),
+                W4A8_STRATEGY,
+            );
+            push_encoded(
+                &mut chunk,
+                &mut tensors,
+                &format!("model.language_model.layers.2.mlp.experts.{e}.down_proj.weight"),
+                vec![dn_rows as u64, n_ff_exp as u64],
+                &make_vals(60 + e, dn_rows * n_ff_exp),
+                Encoding::w4a8_convrot(256),
+                W4A8_STRATEGY,
+            );
+            push_encoded(
+                &mut chunk,
+                &mut tensors,
+                &format!("model.language_model.layers.2.mlp.experts.{e}.gate_proj.weight"),
+                vec![2, 20],
+                &make_vals(70 + e, 2 * 20),
+                Encoding::fp8_rowwise(),
+                FP8_ROWWISE_STRATEGY,
+            );
+        }
+
+        // Layer 3 split expert (out of `block_cap = 3` — must be skipped even though incomplete!).
+        push_bf16(
+            &mut chunk,
+            &mut tensors,
+            "model.language_model.layers.3.mlp.experts.0.gate_and_up_proj.weight",
+            vec![gu_rows as u64, n_embd as u64],
+            &make_vals(99, gu_rows * n_embd),
+        );
+
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+        let tok_json = serde_json::to_vec(&json!({
+            "model": { "vocab": {"a": 0, "b": 1}, "merges": ["a b"] }
+        }))
+        .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "processor/tokenizer.json".into(),
+            store.put_bytes(&tok_json).unwrap(),
+        );
+
+        let mut cfg = Config::new();
+        cfg.insert(
+            "architectures".into(),
+            json!(["Qwen3_5MoeForConditionalGeneration"]),
+        );
+        cfg.insert("model_type".into(), json!("qwen3_5_moe"));
+        cfg.insert(
+            "text_config".into(),
+            json!({
+                "hidden_size": n_embd,
+                "max_position_embeddings": 65536,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "num_hidden_layers": 3,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 4,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 16,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "linear_value_head_dim": 16,
+                "full_attention_interval": 3,
+                "layer_types": ["linear_attention", "linear_attention", "full_attention"],
+                "num_experts": n_expert,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": n_ff_exp,
+                "shared_expert_intermediate_size": n_ff_exp
+            }),
+        );
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "4", "Qwen3_5MoeForConditionalGeneration"),
+                config: cfg,
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("plan");
+
+        // Zero raw `experts.{e}.*` keys left in `plan.tensors`!
+        let raw_leftovers: Vec<&str> = plan
+            .tensors
+            .iter()
+            .filter(|t| t.llama_name.contains(".experts."))
+            .map(|t| t.llama_name.as_str())
+            .collect();
+        assert!(
+            raw_leftovers.is_empty(),
+            "raw split expert keys leaked into plan: {raw_leftovers:?}"
+        );
+        assert!(plan.has_transcoded_tensors());
+        assert!(plan.tensor("blk.3.ffn_gate_up_exps.weight").is_none());
+
+        // 1. Layer 0: BF16 Direct stacked experts.
+        let l0_gu = plan
+            .tensor("blk.0.ffn_gate_up_exps.weight")
+            .expect("blk.0 gate_up");
+        assert_eq!(l0_gu.ggml_type_name, "bf16");
+        assert_eq!(l0_gu.read_mode, TensorReadMode::Direct);
+        assert_eq!(l0_gu.sources.len(), n_expert);
+        assert_eq!(l0_gu.ne, vec![n_embd as u64, gu_rows as u64, n_expert as u64]);
+        let mut got_l0_gu = vec![0u8; l0_gu.nbytes as usize];
+        plan.read_tensor_bytes(&ck, "blk.0.ffn_gate_up_exps.weight", &mut got_l0_gu)
+            .expect("read l0 gate_up");
+        assert_eq!(got_l0_gu, ref_bf16_gu);
+
+        // Verify direct streaming coalesces 4 BF16 experts into 2 callbacks when chunk_buf = 2 experts.
+        assert!(plan.can_stream_direct_tensor("blk.0.ffn_gate_up_exps.weight", None));
+        let mut streamed_l0_gu = vec![0u8; l0_gu.nbytes as usize];
+        let mut stream_buf = vec![0u8; (l0_gu.nbytes as usize) / 2];
+        let mut stream_calls = 0usize;
+        plan.stream_direct_tensor_chunks(
+            &ck,
+            "blk.0.ffn_gate_up_exps.weight",
+            l0_gu.nbytes,
+            &mut stream_buf,
+            |off, bytes| {
+                streamed_l0_gu[off as usize..off as usize + bytes.len()].copy_from_slice(bytes);
+                stream_calls += 1;
+                Ok(())
+            },
+        )
+        .expect("stream l0 gate_up");
+        assert_eq!(stream_calls, 2);
+        assert_eq!(streamed_l0_gu, ref_bf16_gu);
+
+        let l0_dn = plan
+            .tensor("blk.0.ffn_down_exps.weight")
+            .expect("blk.0 down");
+        assert_eq!(l0_dn.ggml_type_name, "bf16");
+        assert_eq!(l0_dn.sources.len(), n_expert);
+        assert_eq!(l0_dn.ne, vec![n_ff_exp as u64, dn_rows as u64, n_expert as u64]);
+        let mut got_l0_dn = vec![0u8; l0_dn.nbytes as usize];
+        plan.read_tensor_bytes(&ck, "blk.0.ffn_down_exps.weight", &mut got_l0_dn)
+            .expect("read l0 down");
+        assert_eq!(got_l0_dn, ref_bf16_dn);
+
+        // Helper: compute exact reference Q8_0 stacked bytes via per-expert `ck.read` + `pack_logical_to_q8_0`.
+        let reference_stacked_q8_0 = |layer: usize, proj: &str| -> Vec<u8> {
+            let mut out = Vec::new();
+            for e in 0..n_expert {
+                let key = format!("model.language_model.layers.{layer}.mlp.experts.{e}.{proj}");
+                let decoded = ck.read("model", &key).expect("ck.read ref");
+                let num_blocks = decoded.len() / (32 * 2);
+                let mut q8 = vec![0u8; num_blocks * 34];
+                pack_logical_to_q8_0(&Dtype::BF16, &decoded, &mut q8, &key).expect("pack ref");
+                out.extend_from_slice(&q8);
+            }
+            out
+        };
+
+        // 2. Layer 1 (`int8.convrot` fast path) & Layer 2 (`w4a8.convrot` fallback path).
+        for (layer, label) in [(1usize, "int8.convrot"), (2usize, "w4a8.convrot")] {
+            for (gguf_suffix, hf_proj, rows, cols) in [
+                ("ffn_gate_up_exps.weight", "gate_and_up_proj.weight", gu_rows, n_embd),
+                ("ffn_down_exps.weight", "down_proj.weight", dn_rows, n_ff_exp),
+            ] {
+                let name = format!("blk.{layer}.{gguf_suffix}");
+                let info = plan.tensor(&name).unwrap_or_else(|| panic!("missing {name}"));
+                assert_eq!(info.ggml_type_name, "q8_0", "{label} {name}");
+                assert_eq!(info.ne, vec![cols as u64, rows as u64, n_expert as u64]);
+                assert!(
+                    matches!(
+                        &info.read_mode,
+                        TensorReadMode::TranscodeStackedEncodedToQ8_0 { cozy_keys, .. }
+                            if cozy_keys.len() == n_expert
+                    ),
+                    "{label} {name} must use TranscodeStackedEncodedToQ8_0"
+                );
+                let mut got = vec![0u8; info.nbytes as usize];
+                plan.read_tensor_bytes(&ck, &name, &mut got)
+                    .unwrap_or_else(|e| panic!("read {label} {name}: {e}"));
+                let expected = reference_stacked_q8_0(layer, hf_proj);
+                assert_eq!(
+                    got, expected,
+                    "{label} {name} stacked Q8_0 bytes must be bit-identical to reference"
+                );
+            }
+        }
+
+        // 3. Layer 2 `gate_proj` with cols=20 (% 32 != 0): `DecodeStackedEncodedLogical`.
+        let l2_gate = plan
+            .tensor("blk.2.ffn_gate_exps.weight")
+            .expect("blk.2 gate_exps");
+        assert_eq!(l2_gate.ggml_type_name, "bf16");
+        assert_eq!(l2_gate.ne, vec![20, 2, n_expert as u64]);
+        assert!(matches!(
+            &l2_gate.read_mode,
+            TensorReadMode::DecodeStackedEncodedLogical { cozy_keys, .. }
+                if cozy_keys.len() == n_expert
+        ));
+        let mut got_l2_gate = vec![0u8; l2_gate.nbytes as usize];
+        plan.read_tensor_bytes(&ck, "blk.2.ffn_gate_exps.weight", &mut got_l2_gate)
+            .expect("read stacked logical");
+        let mut ref_l2_gate = Vec::new();
+        for e in 0..n_expert {
+            let key = format!("model.language_model.layers.2.mlp.experts.{e}.gate_proj.weight");
+            ref_l2_gate.extend_from_slice(&ck.read("model", &key).unwrap());
+        }
+        assert_eq!(got_l2_gate, ref_l2_gate);
+
+        // 4. Cache key determinism for stacked modes.
+        let layout = plan.encode_gguf_header_and_layout().expect("layout");
+        let k1 = crate::gguf_cache::gguf_cache_key("fp", &plan, &layout);
+        let k2 = crate::gguf_cache::gguf_cache_key("fp", &plan, &layout);
+        assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn qwen35moe_split_experts_rejects_gaps_duplicates_count_and_shape_mismatches() {
+        use serde_json::json;
+
+        let build_plan_for = |arch: &str,
+                              expert_count: u32,
+                              extra_tensors: Vec<(&str, Dtype, Vec<u64>, bool)>|
+         -> Result<GgufMetadataPlan> {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let mut chunk = Vec::new();
+            let mut tensors = Vec::new();
+
+            let append = |chunk: &mut Vec<u8>, bytes: &[u8]| -> Location {
+                let aligned = chunk.len().next_multiple_of(4096);
+                chunk.resize(aligned, 0);
+                let offset = chunk.len() as u64;
+                chunk.extend_from_slice(bytes);
+                Location {
+                    chunk: 0,
+                    offset,
+                    length: bytes.len() as u64,
+                }
+            };
+
+            for (key, dtype, shape, encoded_fp8) in extra_tensors {
+                let numel: usize = shape.iter().product::<u64>() as usize;
+                if encoded_fp8 {
+                    let w_loc = append(&mut chunk, &vec![0x38u8; numel]);
+                    let s_loc = append(&mut chunk, &0.5f32.to_le_bytes());
+                    tensors.push(Tensor {
+                        key: key.to_owned(),
+                        dtype,
+                        shape: shape.clone(),
+                        body: Body::Encoded {
+                            encoding: tensorfs::format::Encoding::fp8_tensorwise(),
+                            parts: vec![
+                                Part {
+                                    role: "weight".into(),
+                                    dtype: Dtype::F8_E4M3,
+                                    shape,
+                                    chunk: w_loc.chunk,
+                                    offset: w_loc.offset,
+                                    length: w_loc.length,
+                                },
+                                Part {
+                                    role: "scale".into(),
+                                    dtype: Dtype::F32,
+                                    shape: vec![],
+                                    chunk: s_loc.chunk,
+                                    offset: s_loc.offset,
+                                    length: s_loc.length,
+                                },
+                            ],
+                        },
+                    });
+                } else {
+                    let elem_bytes = match dtype {
+                        Dtype::BF16 | Dtype::F16 => 2,
+                        Dtype::F32 => 4,
+                        _ => unreachable!(),
+                    };
+                    let loc = append(&mut chunk, &vec![0u8; numel * elem_bytes]);
+                    tensors.push(Tensor {
+                        key: key.to_owned(),
+                        dtype,
+                        shape,
+                        body: Body::Data(loc),
+                    });
+                }
+            }
+
+            let chunk_ref = store.put_bytes(&chunk).unwrap();
+            let mut cfg = Config::new();
+            cfg.insert(
+                "gguf".into(),
+                json!({
+                    "general.architecture": { "type": "string", "value": arch },
+                    format!("{arch}.expert_count"): { "type": "u32", "value": expert_count }
+                }),
+            );
+            let header = Header::new(
+                vec![chunk_ref],
+                None,
+                vec![Component {
+                    name: "model".into(),
+                    class: ClassRef::new("cozy", "0", "ggml"),
+                    config: cfg,
+                    tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                }],
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let ck = store
+                .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+                .unwrap();
+            GgufMetadataPlan::from_checkpoint(&ck, Some("model"))
+        };
+
+        // 1. Gap (missing expert 1: has 0 and 2).
+        let err = build_plan_for(
+            "qwen35moe",
+            3,
+            vec![
+                ("model.language_model.layers.0.mlp.experts.0.down_proj.weight", Dtype::BF16, vec![4, 32], false),
+                ("model.language_model.layers.0.mlp.experts.2.down_proj.weight", Dtype::BF16, vec![4, 32], false),
+            ],
+        )
+        .expect_err("gap must fail");
+        assert!(err.to_string().contains("non-contiguous"), "err: {err}");
+
+        // 2. Duplicate expert index (two aliases mapping to eid 0).
+        let err = build_plan_for(
+            "qwen35moe",
+            2,
+            vec![
+                ("model.language_model.layers.0.mlp.experts.0.down_proj.weight", Dtype::BF16, vec![4, 32], false),
+                ("layers.0.mlp.experts.0.down_proj.weight", Dtype::BF16, vec![4, 32], false),
+            ],
+        )
+        .expect_err("duplicate must fail");
+        assert!(err.to_string().contains("duplicate expert index"), "err: {err}");
+
+        // 3. Count mismatch (0, 1 present, metadata expects 4).
+        let err = build_plan_for(
+            "qwen35moe",
+            4,
+            vec![
+                ("model.language_model.layers.0.mlp.experts.0.down_proj.weight", Dtype::BF16, vec![4, 32], false),
+                ("model.language_model.layers.0.mlp.experts.1.down_proj.weight", Dtype::BF16, vec![4, 32], false),
+            ],
+        )
+        .expect_err("count mismatch must fail");
+        assert!(err.to_string().contains("count mismatch"), "err: {err}");
+
+        // 4. Shape mismatch across experts.
+        let err = build_plan_for(
+            "qwen35moe",
+            2,
+            vec![
+                ("model.language_model.layers.0.mlp.experts.0.down_proj.weight", Dtype::BF16, vec![4, 32], false),
+                ("model.language_model.layers.0.mlp.experts.1.down_proj.weight", Dtype::BF16, vec![8, 32], false),
+            ],
+        )
+        .expect_err("shape mismatch must fail");
+        assert!(err.to_string().contains("shape mismatch"), "err: {err}");
+
+        // 5. Encoding / ggml_type mismatch across experts.
+        let err = build_plan_for(
+            "qwen35moe",
+            2,
+            vec![
+                ("model.language_model.layers.0.mlp.experts.0.down_proj.weight", Dtype::BF16, vec![4, 32], false),
+                ("model.language_model.layers.0.mlp.experts.1.down_proj.weight", Dtype::BF16, vec![4, 32], true),
+            ],
+        )
+        .expect_err("encoding mismatch must fail");
+        assert!(err.to_string().contains("mismatch"), "err: {err}");
+
+        // 6. `qwen3moe` split experts (`gate_proj`, `up_proj`, `down_proj`) coalesce cleanly.
+        let plan = build_plan_for(
+            "qwen3moe",
+            2,
+            vec![
+                ("model.layers.0.mlp.experts.0.gate_proj.weight", Dtype::BF16, vec![4, 32], false),
+                ("model.layers.0.mlp.experts.1.gate_proj.weight", Dtype::BF16, vec![4, 32], false),
+                ("model.layers.0.mlp.experts.0.up_proj.weight", Dtype::BF16, vec![4, 32], false),
+                ("model.layers.0.mlp.experts.1.up_proj.weight", Dtype::BF16, vec![4, 32], false),
+                ("model.layers.0.mlp.experts.0.down_proj.weight", Dtype::BF16, vec![32, 4], false),
+                ("model.layers.0.mlp.experts.1.down_proj.weight", Dtype::BF16, vec![32, 4], false),
+            ],
+        )
+        .expect("qwen3moe split experts must coalesce");
+        assert_eq!(plan.tensor("blk.0.ffn_gate_exps.weight").unwrap().ne, vec![32, 4, 2]);
+        assert_eq!(plan.tensor("blk.0.ffn_up_exps.weight").unwrap().ne, vec![32, 4, 2]);
+        assert_eq!(plan.tensor("blk.0.ffn_down_exps.weight").unwrap().ne, vec![4, 32, 2]);
     }
 }

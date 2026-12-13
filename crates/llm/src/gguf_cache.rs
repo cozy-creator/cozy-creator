@@ -291,6 +291,32 @@ pub(crate) fn gguf_cache_key_with_schema(
                     hasher.update(&w.to_le_bytes());
                 }
             }
+            TensorReadMode::TranscodeStackedEncodedToQ8_0 {
+                component,
+                cozy_keys,
+                logical_dtype,
+            } => {
+                hasher.update(&[7u8]);
+                hash_bytes(&mut hasher, component.as_bytes());
+                hasher.update(&(cozy_keys.len() as u64).to_le_bytes());
+                for key in cozy_keys {
+                    hash_bytes(&mut hasher, key.as_bytes());
+                }
+                hash_dtype(&mut hasher, logical_dtype);
+            }
+            TensorReadMode::DecodeStackedEncodedLogical {
+                component,
+                cozy_keys,
+                logical_dtype,
+            } => {
+                hasher.update(&[8u8]);
+                hash_bytes(&mut hasher, component.as_bytes());
+                hasher.update(&(cozy_keys.len() as u64).to_le_bytes());
+                for key in cozy_keys {
+                    hash_bytes(&mut hasher, key.as_bytes());
+                }
+                hash_dtype(&mut hasher, logical_dtype);
+            }
         }
     }
 
