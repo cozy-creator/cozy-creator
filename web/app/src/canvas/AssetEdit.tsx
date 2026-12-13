@@ -13,12 +13,13 @@ import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, heldBeyond, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
+import { isFieldRelevant, sortChoiceOptions } from "./fieldOptions"
 import { Answer, Spread, Thumb, useWords } from "./Media"
 import { MentionText } from "./MentionText"
 import { promptPlaceholder } from "./promptTemplates"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { RenderTime } from "./RenderTime"
-import { makes, makingRun, watched } from "./shown"
+import { makes, makingRun, valuesOf, watched } from "./shown"
 import { mentionsIn, type Row, rowsIn, textsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
 import { WhenOff, whenOff } from "./When"
@@ -195,8 +196,12 @@ function NumberField({ field, bound, label }: Drawn) {
  *  nothing clips: the list this drew itself opened inside the box it sits at the bottom of and was cut off by it (Paul, 11-16, on H3
  *  Edit's Edit: "clipped by the bounding box it's inside of, so it's impossible (almost) to do anything with it"). */
 /** A choice's options, and a value it holds that isn't one of them (a preset's other value, or one written past them) as itself beside them. */
-const withHeld = (listed: unknown[], held: unknown) =>
-  held == null || listed.some((option) => JSON.stringify(option) === JSON.stringify(held)) ? listed : [...listed, held]
+const withHeld = (listed: unknown[], held: unknown) => {
+  const sorted = sortChoiceOptions(listed)
+  return held == null || sorted.some((option) => JSON.stringify(option) === JSON.stringify(held))
+    ? sorted
+    : sortChoiceOptions([...sorted, held])
+}
 
 function Described({ field, bound, label }: Drawn) {
   const listed = field.options ?? []
@@ -855,10 +860,11 @@ export function AssetEdit({ name, view, editing, children }: { name: string; vie
   const fields = makes(view) ? fieldsOf(view.asset, tools) : []
   const inFrame = framedOf(view, fields)
   const first = mainText(fields)
+  const values = valuesOf(view)
   // The box's own shape is its shape: its corner sets it.
-  const rest = fields.filter((field) => !inFrame.includes(field) && field.type !== "timeline" && field.type !== "shape")
+  const rest = fields.filter((field) => !inFrame.includes(field) && field.type !== "timeline" && field.type !== "shape" && isFieldRelevant(field, fields, values))
   const faced = editing ? rest : []
-  const beyond = heldBeyond({ ...view.asset.fields, ...view.sent, ...view.drafts }, fields)
+  const beyond = heldBeyond(values, fields)
   const folded = rest.filter((field) => !faced.includes(field))
   const expert = folded.filter((field) => field.advanced)
   const parameters = [...faced.filter(small), ...expert.filter(small)]
