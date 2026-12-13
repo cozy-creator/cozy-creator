@@ -160,27 +160,22 @@ pub fn resolve_qwen_image_2_upscale_dimensions(
     Ok((params_w, params_h))
 }
 
-/// Rewrite `<key>` prompt mentions matching `packages/qwen-image-2/qwen_image_2/__init__.py::label`
-/// in a single pass so keys cannot collide:
-/// - Multiple references (`count > 1`): `<key>` -> `<imageN>` (1-based).
-/// - Single reference (`count == 1`): `<key>` -> `key.replace('.', " ")`.
+/// Rewrite `<key>` prompt mentions to 1-based `<imageN>` labels in a single pass so keys cannot
+/// collide, matching Qwen3-VL's `<image1><__media__> ... <imageN><__media__>` prefix for both
+/// single-reference and multi-reference edits.
 pub fn rewrite_qwen_image_2_prompt_mentions(prompt: &str, reference_keys: &[String]) -> String {
     if reference_keys.is_empty() || !prompt.contains('<') {
         return prompt.to_owned();
     }
-    let multi = reference_keys.len() > 1;
     let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
     for (idx, key) in reference_keys.iter().enumerate() {
         let trimmed = key.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let label = if multi {
-            format!("<image{}>", idx + 1)
-        } else {
-            trimmed.replace('.', " ")
-        };
-        replacements.entry(trimmed).or_insert(label);
+        replacements
+            .entry(trimmed)
+            .or_insert_with(|| format!("<image{}>", idx + 1));
     }
     if replacements.is_empty() {
         return prompt.to_owned();
@@ -1898,8 +1893,51 @@ mod tests {
         inputs.insert("in0".into(), PathBuf::from("/tmp/kyogre.png"));
         inputs.insert("in1".into(), PathBuf::from("/tmp/beach.png"));
 
-        // Single reference: `<kyogre.2>` -> `kyogre 2`.
-        let single = QwenImage2RequestExtras::from_payload(
+        // Single reference: `<image_1>`, `<hero>`, and dotted `<kyogre.2>` all rewrite to `<image1>`
+        // so the prompt matches Qwen3-VL's `<image1><__media__>` vision prefix.
+        let single_img = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "instructions": {
+                    "text": "make <image_1> wear sunglasses",
+                    "references": [
+                        {"key": "image_1", "type": "image", "input": "in0"}
+                    ]
+                }
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(single_img.reference_keys, vec!["image_1"]);
+        assert_eq!(
+            rewrite_qwen_image_2_prompt_mentions(
+                "make <image_1> wear sunglasses",
+                &single_img.reference_keys,
+            ),
+            "make <image1> wear sunglasses"
+        );
+
+        let single_hero = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "instructions": {
+                    "text": "place <hero> in golden hour light",
+                    "references": [
+                        {"key": "hero", "type": "image", "input": "in0"}
+                    ]
+                }
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(single_hero.reference_keys, vec!["hero"]);
+        assert_eq!(
+            rewrite_qwen_image_2_prompt_mentions(
+                "place <hero> in golden hour light",
+                &single_hero.reference_keys,
+            ),
+            "place <image1> in golden hour light"
+        );
+
+        let single_dotted = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({
                 "instructions": {
                     "text": "paint <kyogre.2> swimming",
@@ -1911,13 +1949,39 @@ mod tests {
             &inputs,
         )
         .unwrap();
-        assert_eq!(single.reference_keys, vec!["kyogre.2"]);
+        assert_eq!(single_dotted.reference_keys, vec!["kyogre.2"]);
         assert_eq!(
-            rewrite_qwen_image_2_prompt_mentions("paint <kyogre.2> swimming", &single.reference_keys),
-            "paint kyogre 2 swimming"
+            rewrite_qwen_image_2_prompt_mentions(
+                "paint <kyogre.2> swimming",
+                &single_dotted.reference_keys,
+            ),
+            "paint <image1> swimming"
         );
 
-        // Multi reference: `<image2>` key + `<beach>` key -> single-pass `<image1>` + `<image2>` without collision!
+        // Multi reference: `<hero>`/`<bg>` -> `<image1>`/`<image2>`, and `<image2>`/`<beach>` ->
+        // single-pass `<image1>`/`<image2>` without collision!
+        let multi_named = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": {
+                    "text": "composite <hero> into <bg>",
+                    "references": [
+                        {"key": "hero", "type": "image", "input": "in0"},
+                        {"key": "bg", "type": "image", "input": "in1"}
+                    ]
+                }
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(multi_named.reference_keys, vec!["hero", "bg"]);
+        assert_eq!(
+            rewrite_qwen_image_2_prompt_mentions(
+                "composite <hero> into <bg>",
+                &multi_named.reference_keys,
+            ),
+            "composite <image1> into <image2>"
+        );
+
         let multi = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({
                 "prompt": {

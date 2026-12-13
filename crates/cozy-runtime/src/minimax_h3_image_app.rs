@@ -1193,13 +1193,32 @@ mod tests {
 
     #[test]
     fn minimax_h3_image_request_validation_cozy_llama_and_real_6step_cpu_pipeline() {
-        // 1. Validate canonical 16 MP aspect snapping & refusal of out-of-range megapixels.
+        // 1. Validate default 4 MP canvas, explicit 16 MP aspect snapping, & refusal of out-of-range megapixels.
+        let req_default = MinimaxH3ImageRequest::from_payload(
+            &json!({"prompt": "emerald teapot"}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(req_default.megapixels, 4.0);
+        assert_eq!((req_default.width, req_default.height), (2048, 2048));
+
+        let req_default_16_9 = MinimaxH3ImageRequest::from_payload(
+            &json!({"prompt": "emerald teapot", "aspect_ratio": "16:9"}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(req_default_16_9.megapixels, 4.0);
+        assert_eq!((req_default_16_9.width, req_default_16_9.height), (2720, 1536));
+
         let req_16mp = MinimaxH3ImageRequest::from_payload(
             &json!({"prompt": "emerald teapot", "aspect_ratio": "16:9", "megapixels": 16.0}),
             "generate",
             &BTreeMap::new(),
         )
         .unwrap();
+        assert_eq!(req_16mp.megapixels, 16.0);
         assert_eq!((req_16mp.width, req_16mp.height), (5472, 3072));
         assert!(
             MinimaxH3ImageRequest::from_payload(
@@ -1637,6 +1656,8 @@ mod tests {
         )
         .unwrap();
         assert!(!req_no_up.prompt_upsampling);
+        assert_eq!(req_no_up.megapixels, 4.0);
+        assert_eq!((req_no_up.width, req_no_up.height), (2048, 2048));
     }
 
     #[test]

@@ -233,7 +233,7 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         aliases: &[],
         release: "0.3.0",
         application: "minimax_h3_image:app",
-        summary: "MiniMax-H3-Image, MiniMax's image model: text to image, or an edit of up to 16 pictures, at 16 MP in 6 steps",
+        summary: "MiniMax-H3-Image, MiniMax's image model: text to image, or an edit of up to 16 pictures, at 4 MP (up to 20 MP) in 6 steps",
         runtime: BuiltinRuntime::Strassen,
         model_family: Some("minimax-h3-image"),
         interface_json: include_str!("../builtins/minimax-h3-image.json"),

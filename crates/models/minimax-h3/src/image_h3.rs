@@ -3,7 +3,7 @@
 //!
 //! Exact Rust port of `packages/minimax-h3-image/minimax_h3_image/{__init__,model,transformer}.py`
 //! and Diffusers `modular_pipelines/minimax_h3_image`:
-//! - Canvas rules: `GRID = 32`, side `[512..=8192]`, megapixels `[4.0..=20.0]` (default `16.0`),
+//! - Canvas rules: `GRID = 32`, side `[512..=8192]`, megapixels `[4.0..=20.0]` (default `4.0`),
 //!   aspect ratio `[9/21..=21/9]`, up to `MAX_PICTURES = 16` reference images.
 //! - Fixed 6-step PDD sigma schedule (no CFG):
 //!   `[1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132, 0.0]`.
@@ -70,10 +70,10 @@ pub const H3_IMAGE_GRID: u32 = H3_CANVAS_MULTIPLE;
 /// Supported per-side canvas bounds (`[512..=8192]` px).
 pub const H3_IMAGE_MIN_SIDE: u32 = 512;
 pub const H3_IMAGE_MAX_SIDE: u32 = 8192;
-/// Supported canvas area bounds in binary megapixels (`[4.0..=20.0]` MP, default `16.0` MP).
+/// Supported canvas area bounds in binary megapixels (`[4.0..=20.0]` MP, default `4.0` MP).
 pub const H3_IMAGE_MIN_MEGAPIXELS: f64 = 4.0;
 pub const H3_IMAGE_MAX_MEGAPIXELS: f64 = 20.0;
-pub const H3_IMAGE_DEFAULT_MEGAPIXELS: f64 = 16.0;
+pub const H3_IMAGE_DEFAULT_MEGAPIXELS: f64 = 4.0;
 /// Supported canvas aspect ratio bounds (`[9/21..=21/9]`).
 pub const H3_IMAGE_MIN_ASPECT: f64 = 9.0 / 21.0;
 pub const H3_IMAGE_MAX_ASPECT: f64 = 21.0 / 9.0;
@@ -2640,8 +2640,21 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.max_pictures, 16);
         assert_eq!(cfg.grid, 32);
+        assert_eq!(cfg.min_megapixels, 4.0);
+        assert_eq!(cfg.max_megapixels, 20.0);
+        assert_eq!(cfg.default_megapixels, 4.0);
 
-        // Official 16 MP presets from `minimax_h3_image/__init__.py`:
+        // Default 4 MP presets: 1:1 -> 2048x2048, 16:9 -> 2720x1536.
+        assert_eq!(
+            cfg.snap_canvas(1.0, 1.0, cfg.default_megapixels).unwrap(),
+            (2048, 2048)
+        );
+        assert_eq!(
+            cfg.snap_canvas(16.0, 9.0, cfg.default_megapixels).unwrap(),
+            (2720, 1536)
+        );
+
+        // Explicit 16 MP presets (`[4..=20]` MP selectable):
         // 1:1 -> 4096x4096, 16:9 -> 5472x3072, 21:9 -> 6272x2688.
         assert_eq!(cfg.snap_canvas(1.0, 1.0, 16.0).unwrap(), (4096, 4096));
         assert_eq!(cfg.snap_canvas(16.0, 9.0, 16.0).unwrap(), (5472, 3072));
