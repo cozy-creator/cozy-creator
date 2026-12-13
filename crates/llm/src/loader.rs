@@ -3743,6 +3743,343 @@ pub fn reorder_qwen35_v_heads(
     }
 }
 
+// --------------------------------------------------------------------------- pinned host-RAM weight cache payload
+
+/// Complete GGUF-ready model tensor payload packed into one page-locked
+/// [`crate::allocator::PinnedHostBuf`], ready for zero-copy, zero-I/O
+/// `ggml_backend_tensor_set` reloads after `Map(Level::Ram)`.
+pub struct PinnedModelWeights {
+    buf: crate::allocator::PinnedHostBuf,
+    /// Map from GGUF tensor name (`llama_name`) -> `(byte_offset, byte_len)` inside `buf`.
+    tensors: std::collections::HashMap<String, (usize, usize)>,
+}
+
+impl PinnedModelWeights {
+    /// Total pinned host-RAM bytes held by this cached model payload.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Number of cached tensors stored in this payload.
+    #[inline]
+    pub fn tensor_count(&self) -> usize {
+        self.tensors.len()
+    }
+
+    /// Look up `(byte_offset, byte_len)` inside [`Self::as_ptr`] for GGUF tensor `name`.
+    #[inline]
+    pub fn tensor_offset_and_len(&self, name: &str) -> Option<(usize, usize)> {
+        self.tensors.get(name).copied()
+    }
+
+    /// Immutable byte slice for GGUF tensor `name` if cached.
+    pub fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
+        let (off, len) = self.tensor_offset_and_len(name)?;
+        let end = off.checked_add(len)?;
+        self.buf.as_slice().get(off..end)
+    }
+
+    /// Base pointer to the page-locked host buffer.
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.buf.as_ptr()
+    }
+
+    /// Construct from pre-validated `(buf, tensors)` (drops any out-of-bounds entries defensively).
+    pub fn from_parts(
+        buf: crate::allocator::PinnedHostBuf,
+        tensors: std::collections::HashMap<String, (usize, usize)>,
+    ) -> Self {
+        let total = buf.len();
+        let valid = tensors
+            .into_iter()
+            .filter(|(_, (off, len))| off.checked_add(*len).is_some_and(|end| end <= total))
+            .collect();
+        Self {
+            buf,
+            tensors: valid,
+        }
+    }
+
+    /// Validate `(plan, layout)` tensor table alignment and build the `llama_name -> (off, len)`
+    /// map before allocating or reading a cached `.gguf` file into pinned host RAM.
+    pub fn build_cached_gguf_tensor_table(
+        plan: &GgufMetadataPlan,
+        layout: &GgufFileLayout,
+    ) -> std::io::Result<(usize, std::collections::HashMap<String, (usize, usize)>)> {
+        if plan.tensors.len() != layout.tensor_offsets.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "cached GGUF tensor table mismatch: plan has {} tensors, layout has {} offsets",
+                    plan.tensors.len(),
+                    layout.tensor_offsets.len()
+                ),
+            ));
+        }
+        let data_len = usize::try_from(layout.total_data_bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cached GGUF data section exceeds usize",
+            )
+        })?;
+        let mut tensors = std::collections::HashMap::with_capacity(plan.tensors.len());
+        for (spec, &raw_off) in plan.tensors.iter().zip(layout.tensor_offsets.iter()) {
+            let off = usize::try_from(raw_off).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "tensor offset overflow")
+            })?;
+            let len = usize::try_from(spec.nbytes).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "tensor length overflow")
+            })?;
+            let end = off.checked_add(len).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "tensor range overflow")
+            })?;
+            if end > data_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "cached GGUF tensor `{}` [{off}..{end}) exceeds data section {data_len}",
+                        spec.llama_name
+                    ),
+                ));
+            }
+            tensors.insert(spec.llama_name.clone(), (off, len));
+        }
+        Ok((data_len, tensors))
+    }
+
+    /// Populate a [`PinnedModelWeights`] directly from an already-validated on-disk cached `.gguf`
+    /// file (`<root>/gguf-cache/*.gguf`) by reading its aligned data section into `buf` using
+    /// parallel `pread` on Unix (sequential fallback elsewhere), avoiding repeated transcoding AND
+    /// eliminating `mmap` page faults on this and all subsequent warm reloads.
+    pub fn from_cached_gguf_file(
+        path: &std::path::Path,
+        plan: &GgufMetadataPlan,
+        layout: &GgufFileLayout,
+        mut buf: crate::allocator::PinnedHostBuf,
+    ) -> std::io::Result<Self> {
+        let (data_len, tensors) = Self::build_cached_gguf_tensor_table(plan, layout)?;
+        if buf.len() < data_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "pinned host buffer ({} B) smaller than cached GGUF data section ({data_len} B)",
+                    buf.len()
+                ),
+            ));
+        }
+        let header_len = layout.header_bytes.len() as u64;
+        let file = std::fs::File::open(path)?;
+        let dst = &mut buf.as_mut_slice()[..data_len];
+        read_file_exact_range(&file, header_len, dst)?;
+        Ok(Self { buf, tensors })
+    }
+
+    /// Allocate a [`crate::allocator::PinnedHostBuf`] and populate 100% of it directly from
+    /// `path`'s GGUF data section via parallel `pread` (skipping redundant multi-GiB zeroing!).
+    ///
+    /// Returns `Ok(None)` if live host admission declines or CUDA pinned allocation fails.
+    pub fn load_cached_gguf_file_direct(
+        path: &std::path::Path,
+        plan: &GgufMetadataPlan,
+        layout: &GgufFileLayout,
+        device: i32,
+    ) -> std::io::Result<Option<Self>> {
+        let (data_len, tensors) = Self::build_cached_gguf_tensor_table(plan, layout)?;
+        let header_len = layout.header_bytes.len() as u64;
+        let file = std::fs::File::open(path)?;
+        let Some(buf) = crate::allocator::PinnedHostBuf::try_alloc_from_file_range_for_device(
+            &file, header_len, data_len, device,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self { buf, tensors }))
+    }
+}
+
+fn read_file_exact_range(
+    file: &std::fs::File,
+    start_offset: u64,
+    dst: &mut [u8],
+) -> std::io::Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        const PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_WORKERS: usize = 8;
+
+        let read_at_exact = |mut off: u64, mut buf: &mut [u8]| -> std::io::Result<()> {
+            while !buf.is_empty() {
+                match file.read_at(buf, off) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF reading cached GGUF into pinned host RAM",
+                        ));
+                    }
+                    Ok(n) => {
+                        off += n as u64;
+                        buf = &mut buf[n..];
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        };
+
+        let workers = if dst.len() >= PARALLEL_MIN_BYTES {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(MAX_WORKERS)
+        } else {
+            1
+        };
+        if workers <= 1 {
+            return read_at_exact(start_offset, dst);
+        }
+        let chunk_len = dst.len().div_ceil(workers);
+        let first_err: Option<std::io::Error> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut rem = dst;
+            let mut cur_off = start_offset;
+            while !rem.is_empty() {
+                let take = rem.len().min(chunk_len);
+                let (piece, tail) = rem.split_at_mut(take);
+                let piece_off = cur_off;
+                cur_off += take as u64;
+                rem = tail;
+                handles.push(s.spawn(move || read_at_exact(piece_off, piece)));
+            }
+            let mut err = None;
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if err.is_none() {
+                            err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if err.is_none() {
+                            err = Some(std::io::Error::other(
+                                "parallel cached GGUF reader thread panicked",
+                            ));
+                        }
+                    }
+                }
+            }
+            err
+        });
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file.try_clone()?;
+        f.seek(SeekFrom::Start(start_offset))?;
+        f.read_exact(dst)
+    }
+}
+
+/// Incremental builder that captures every tensor written during a cold
+/// `llama_model_init_from_user` pass directly into one packed page-locked
+/// [`crate::allocator::PinnedHostBuf`] (zero `Vec<u8>` staging bounce, zero duplicate
+/// transcoding), reusable across `n_gpu_layers` OOM retries.
+pub struct PinnedModelWeightsBuilder {
+    buf: crate::allocator::PinnedHostBuf,
+    offsets: std::collections::HashMap<String, (usize, usize)>,
+    written: std::collections::HashSet<String>,
+}
+
+impl PinnedModelWeightsBuilder {
+    /// Compute the exact 32-byte-aligned packed byte size required to cache all tensors in `plan`.
+    pub fn packed_byte_len(plan: &GgufMetadataPlan) -> Option<usize> {
+        let align = GGUF_DEFAULT_ALIGNMENT as usize;
+        let mut cursor = 0usize;
+        for t in &plan.tensors {
+            let len = usize::try_from(t.nbytes).ok()?;
+            cursor = cursor.checked_next_multiple_of(align)?;
+            cursor = cursor.checked_add(len)?;
+        }
+        cursor.checked_next_multiple_of(align)
+    }
+
+    /// Create a builder backed by a pre-allocated [`crate::allocator::PinnedHostBuf`] large enough
+    /// to hold [`Self::packed_byte_len`] bytes for `plan`.
+    pub fn new(plan: &GgufMetadataPlan, buf: crate::allocator::PinnedHostBuf) -> Option<Self> {
+        let align = GGUF_DEFAULT_ALIGNMENT as usize;
+        let mut cursor = 0usize;
+        let mut offsets = std::collections::HashMap::with_capacity(plan.tensors.len());
+        for t in &plan.tensors {
+            let len = usize::try_from(t.nbytes).ok()?;
+            cursor = cursor.checked_next_multiple_of(align)?;
+            let end = cursor.checked_add(len)?;
+            if end > buf.len() {
+                return None;
+            }
+            offsets.insert(t.llama_name.clone(), (cursor, len));
+            cursor = end;
+        }
+        Some(Self {
+            buf,
+            offsets,
+            written: std::collections::HashSet::with_capacity(plan.tensors.len()),
+        })
+    }
+
+    /// Mutable destination slice for tensor `name` with expected `nbytes`, along with whether
+    /// this tensor was already populated on an earlier `n_gpu_layers` attempt.
+    pub fn slot_mut(&mut self, name: &str, nbytes: usize) -> Option<(bool, &mut [u8])> {
+        let &(off, len) = self.offsets.get(name)?;
+        if len != nbytes {
+            return None;
+        }
+        let end = off.checked_add(len)?;
+        let already_written = self.written.contains(name);
+        let slice = self.buf.as_mut_slice().get_mut(off..end)?;
+        Some((already_written, slice))
+    }
+
+    /// Record that tensor `name` has been populated with valid GGUF bytes.
+    pub fn mark_written(&mut self, name: &str) {
+        if !self.written.contains(name) {
+            self.written.insert(name.to_owned());
+        }
+    }
+
+    /// Number of distinct tensors populated so far.
+    #[inline]
+    pub fn written_count(&self) -> usize {
+        self.written.len()
+    }
+
+    /// Finalize into an immutable [`PinnedModelWeights`] containing every populated tensor.
+    pub fn finish(self) -> Option<PinnedModelWeights> {
+        if self.written.is_empty() {
+            return None;
+        }
+        let written = self.written;
+        let tensors = self
+            .offsets
+            .into_iter()
+            .filter(|(k, _)| written.contains(k))
+            .collect();
+        Some(PinnedModelWeights {
+            buf: self.buf,
+            tensors,
+        })
+    }
+}
+
 // --------------------------------------------------------------------------- live libllama bridge
 
 #[cfg(feature = "llama")]
@@ -3752,11 +4089,15 @@ pub mod live {
 
     use std::ffi::{c_void, CStr, CString};
     use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
     use tensorfs::store::Checkpoint;
 
-    use super::{GgufMetadataPlan, GgufScalarType, GgufValue, LoadError, Result};
+    use super::{
+        GgufMetadataPlan, GgufScalarType, GgufValue, LoadError, PinnedModelWeights,
+        PinnedModelWeightsBuilder, Result,
+    };
     use crate::ffi;
 
     /// Owned in-memory `gguf_context` + backing `ggml_context` for tensor descriptors.
@@ -4002,6 +4343,7 @@ pub mod live {
         host_to_device_ns: u64,
         error: Option<String>,
         cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
+        pinned_builder: Option<&'a mut PinnedModelWeightsBuilder>,
     }
 
     /// Context passed as `set_tensor_data_ud` to `llama_model_init_from_user`.
@@ -4018,7 +4360,7 @@ pub mod live {
 
     impl<'a> FillContext<'a> {
         pub fn new(checkpoint: &'a Checkpoint, plan: &'a GgufMetadataPlan) -> Self {
-            Self::new_with_cache_and_lora(checkpoint, plan, None, None)
+            Self::new_with_cache_lora_and_pinned(checkpoint, plan, None, None, None)
         }
 
         pub fn new_with_cache(
@@ -4026,7 +4368,7 @@ pub mod live {
             plan: &'a GgufMetadataPlan,
             cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
         ) -> Self {
-            Self::new_with_cache_and_lora(checkpoint, plan, cache_writer, None)
+            Self::new_with_cache_lora_and_pinned(checkpoint, plan, cache_writer, None, None)
         }
 
         pub fn new_with_cache_and_lora(
@@ -4035,12 +4377,23 @@ pub mod live {
             cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
             lora: Option<&'a crate::lora::LoraOverlay>,
         ) -> Self {
+            Self::new_with_cache_lora_and_pinned(checkpoint, plan, cache_writer, lora, None)
+        }
+
+        pub fn new_with_cache_lora_and_pinned(
+            checkpoint: &'a Checkpoint,
+            plan: &'a GgufMetadataPlan,
+            cache_writer: Option<&'a mut crate::gguf_cache::GgufWriteThroughSession>,
+            lora: Option<&'a crate::lora::LoraOverlay>,
+            pinned_builder: Option<&'a mut PinnedModelWeightsBuilder>,
+        ) -> Self {
             Self {
                 checkpoint,
                 plan,
                 lora,
                 state: Mutex::new(FillState {
                     cache_writer,
+                    pinned_builder,
                     ..FillState::default()
                 }),
             }
@@ -4117,47 +4470,86 @@ pub mod live {
                 .into_owned();
             // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
             let nbytes = unsafe { ffi::ggml_nbytes(tensor) };
-            if st.staging.len() < nbytes {
-                if st.staging.capacity() < nbytes {
-                    // Drop the previous staging buffer before allocating a larger one so
-                    // growth never holds both allocations simultaneously or copies stale bytes.
-                    st.staging = Vec::new();
-                    if nbytes >= 16 * 1024 * 1024 {
-                        st.staging.reserve_exact(nbytes);
-                    } else {
-                        st.staging.reserve(nbytes);
+
+            // Fast path: when a `PinnedModelWeightsBuilder` is attached, read/transcode directly
+            // into its page-locked slot (ZERO `Vec<u8>` bounce!) and pass the pinned pointer
+            // straight to `ggml_backend_tensor_set`!
+            let st_ref = &mut *st;
+            let mut handled_via_pinned = false;
+            if let Some(builder) = st_ref.pinned_builder.as_deref_mut()
+                && let Some((already_written, slot)) = builder.slot_mut(&name, nbytes)
+            {
+                if !already_written {
+                    let t_read = std::time::Instant::now();
+                    if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
+                        ctx.checkpoint,
+                        ctx.lora,
+                        &name,
+                        slot,
+                    ) {
+                        st_ref.error = Some(format!("{name}: {err}"));
+                        return;
+                    }
+                    let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
+                    if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                        writer.write_tensor(&name, slot);
                     }
                 }
-                st.staging.resize(nbytes, 0);
-            }
-            let t_read = std::time::Instant::now();
-            if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
-                ctx.checkpoint,
-                ctx.lora,
-                &name,
-                &mut st.staging[..nbytes],
-            ) {
-                st.error = Some(format!("{name}: {err}"));
-                return;
-            }
-            let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            st.disk_to_host_ns = st.disk_to_host_ns.saturating_add(read_ns);
-
-            // Tee the transcoded bytes to the optional disk-cache write-through session while
-            // they are already hot in `st.staging` (zero extra RAM, zero duplicate transcoding).
-            let st_ref = &mut *st;
-            if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
-                writer.write_tensor(&name, &st_ref.staging[..nbytes]);
+                let t_h2d = std::time::Instant::now();
+                // SAFETY: `slot` is a page-locked slice holding the exact `nbytes` bytes for `tensor`.
+                unsafe {
+                    ffi::ggml_backend_tensor_set(tensor, slot.as_ptr().cast(), 0, nbytes);
+                }
+                let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(h2d_ns);
+                st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
+                builder.mark_written(&name);
+                handled_via_pinned = true;
             }
 
-            let t_h2d = std::time::Instant::now();
-            // SAFETY: `st.staging[..nbytes]` holds the exact tensor bytes for `tensor`.
-            unsafe {
-                ffi::ggml_backend_tensor_set(tensor, st.staging.as_ptr().cast(), 0, nbytes);
+            if !handled_via_pinned {
+                if st_ref.staging.len() < nbytes {
+                    if st_ref.staging.capacity() < nbytes {
+                        // Drop the previous staging buffer before allocating a larger one so
+                        // growth never holds both allocations simultaneously or copies stale bytes.
+                        st_ref.staging = Vec::new();
+                        if nbytes >= 16 * 1024 * 1024 {
+                            st_ref.staging.reserve_exact(nbytes);
+                        } else {
+                            st_ref.staging.reserve(nbytes);
+                        }
+                    }
+                    st_ref.staging.resize(nbytes, 0);
+                }
+                let t_read = std::time::Instant::now();
+                if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
+                    ctx.checkpoint,
+                    ctx.lora,
+                    &name,
+                    &mut st_ref.staging[..nbytes],
+                ) {
+                    st_ref.error = Some(format!("{name}: {err}"));
+                    return;
+                }
+                let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
+
+                // Tee the transcoded bytes to the optional disk-cache write-through session while
+                // they are already hot in `st.staging` (zero extra RAM, zero duplicate transcoding).
+                if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                    writer.write_tensor(&name, &st_ref.staging[..nbytes]);
+                }
+
+                let t_h2d = std::time::Instant::now();
+                // SAFETY: `st.staging[..nbytes]` holds the exact tensor bytes for `tensor`.
+                unsafe {
+                    ffi::ggml_backend_tensor_set(tensor, st_ref.staging.as_ptr().cast(), 0, nbytes);
+                }
+                let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(h2d_ns);
+                st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
             }
-            let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            st.host_to_device_ns = st.host_to_device_ns.saturating_add(h2d_ns);
-            st.filled_bytes = st.filled_bytes.saturating_add(nbytes as u64);
         }));
         if outcome.is_err() {
             let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -4176,6 +4568,117 @@ pub mod live {
                         }
                     }
                 }
+            }));
+        }
+    }
+
+    /// Context passed as `set_tensor_data_ud` to `llama_model_init_from_user` for zero-copy
+    /// warm reloads directly from a cached [`PinnedModelWeights`] buffer in page-locked host RAM.
+    pub struct PinnedFillContext<'a> {
+        weights: &'a PinnedModelWeights,
+        filled_bytes: AtomicU64,
+        host_to_device_ns: AtomicU64,
+        error: Mutex<Option<String>>,
+    }
+
+    impl<'a> PinnedFillContext<'a> {
+        pub fn new(weights: &'a PinnedModelWeights) -> Self {
+            Self {
+                weights,
+                filled_bytes: AtomicU64::new(0),
+                host_to_device_ns: AtomicU64::new(0),
+                error: Mutex::new(None),
+            }
+        }
+
+        pub fn filled_bytes(&self) -> u64 {
+            self.filled_bytes.load(Ordering::Acquire)
+        }
+
+        pub fn host_to_device_ms(&self) -> f64 {
+            (self.host_to_device_ns.load(Ordering::Acquire) as f64) / 1_000_000.0
+        }
+
+        pub fn error(&self) -> Option<String> {
+            match self.error.lock() {
+                Ok(g) => g.clone(),
+                Err(poisoned) => poisoned
+                    .into_inner()
+                    .clone()
+                    .or_else(|| Some("fill_tensor_data_pinned mutex poisoned".into())),
+            }
+        }
+
+        fn record_error(&self, msg: String) {
+            if let Ok(mut g) = self.error.lock()
+                && g.is_none()
+            {
+                *g = Some(msg);
+            }
+        }
+    }
+
+    /// Zero-copy `set_tensor_data` callback for `llama_model_init_from_user` that passes a
+    /// page-locked pointer (`pinned_buf.as_ptr().add(off)`) directly into
+    /// `ggml_backend_tensor_set` — zero disk I/O, zero `mmap` page faults, zero `Vec<u8>`
+    /// staging bounce, zero transcoding.
+    ///
+    /// # Safety
+    /// `tensor` must be null or a valid `ggml_tensor*`, and `user_data` must be null or point to
+    /// a live `PinnedFillContext` outliving the `llama_model_init_from_user` call.
+    pub unsafe extern "C" fn fill_tensor_data_pinned(
+        tensor: *mut ffi::GgmlTensor,
+        user_data: *mut c_void,
+    ) {
+        if tensor.is_null() || user_data.is_null() {
+            return;
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: Caller guarantees `user_data` points to a live `PinnedFillContext`.
+            let ctx = unsafe { &*(user_data as *const PinnedFillContext<'_>) };
+            if ctx.error().is_some() {
+                return;
+            }
+            // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
+            let name_ptr = unsafe { ffi::ggml_get_name(tensor) };
+            if name_ptr.is_null() {
+                ctx.record_error("ggml_get_name returned null".into());
+                return;
+            }
+            // SAFETY: `name_ptr` is non-null and NUL-terminated per `ggml_get_name`.
+            let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
+            // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
+            let nbytes = unsafe { ffi::ggml_nbytes(tensor) };
+            let Some((off, len)) = ctx.weights.tensor_offset_and_len(name.as_ref()) else {
+                ctx.record_error(format!(
+                    "tensor `{name}` absent from pinned host-RAM weight cache"
+                ));
+                return;
+            };
+            if len != nbytes || off.checked_add(nbytes).is_none_or(|end| end > ctx.weights.byte_len())
+            {
+                ctx.record_error(format!(
+                    "tensor `{name}` byte length mismatch in pinned cache: cached {len} B, expected {nbytes} B"
+                ));
+                return;
+            }
+            let t_h2d = std::time::Instant::now();
+            // SAFETY: `off + nbytes <= ctx.weights.byte_len()` was verified above, and
+            // `ctx.weights` owns a live page-locked host buffer outliving this callback.
+            unsafe {
+                let pinned_ptr = ctx.weights.as_ptr().add(off).cast::<c_void>();
+                ffi::ggml_backend_tensor_set(tensor, pinned_ptr, 0, nbytes);
+            }
+            let h2d_ns = u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            ctx.host_to_device_ns.fetch_add(h2d_ns, Ordering::Relaxed);
+            ctx.filled_bytes
+                .fetch_add(nbytes as u64, Ordering::Relaxed);
+        }));
+        if outcome.is_err() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: `user_data` was verified non-null above and points to `PinnedFillContext`.
+                let ctx = unsafe { &*(user_data as *const PinnedFillContext<'_>) };
+                ctx.record_error("panic inside fill_tensor_data_pinned".into());
             }));
         }
     }
@@ -6604,5 +7107,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(k_baked, k_base, "unmatched k_proj must remain bit-identical");
+    }
+
+    #[test]
+    fn from_cached_gguf_file_rejects_mismatched_tensor_and_offset_lengths() {
+        let (_dir, ck) = make_ggml_fixture_checkpoint();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("plan");
+        assert!(plan.tensors.len() >= 2);
+        let mut layout = plan.encode_gguf_header_and_layout().expect("layout");
+        // Drop one offset so `plan.tensors.len() != layout.tensor_offsets.len()`.
+        layout.tensor_offsets.pop();
+
+        let roomy = 32i64 * 1024 * 1024 * 1024;
+        let buf = crate::allocator::PinnedHostBuf::try_alloc_for_test(
+            layout.total_data_bytes as usize,
+            roomy,
+        )
+        .expect("test pinned buf");
+        let dummy_path = _dir.path().join("nonexistent.gguf");
+        let err = PinnedModelWeights::from_cached_gguf_file(&dummy_path, &plan, &layout, buf)
+            .err()
+            .expect("mismatched tensor/offset table must return InvalidInput");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("mismatch"), "{err}");
     }
 }

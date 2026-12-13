@@ -33,8 +33,8 @@ use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
     ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver,
-    CudaScratchSlab, DeviceBuf, StrassenConvVaeOps, StrassenKernelOps, StreamHandle,
-    VmmScratchSlab,
+    CudaScratchSlab, DeviceBuf, PinnedDtoHBatch, StrassenConvVaeOps, StrassenKernelOps,
+    StreamHandle, VmmScratchSlab,
 };
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
@@ -1499,18 +1499,100 @@ impl Engine {
             if let Some(ref upload) = cuda.varena_upload {
                 let _ = upload.sync_copy_stream();
             }
-            let region_ids: Vec<u64> = {
+            let bounds: Vec<Arc<BoundBlockRegion>> = {
                 let map = cuda
                     .weight_regions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                map.values()
-                    .filter_map(|bound| bound.varena_region().map(|r| r.id()))
-                    .collect()
+                map.values().cloned().collect()
             };
+            let region_ids: Vec<u64> = bounds
+                .iter()
+                .filter_map(|bound| bound.varena_region().map(|r| r.id()))
+                .collect();
             if region_ids.is_empty() {
                 return 0;
             }
+
+            // Trigger 2 (Fast D2H Capture before demotion): for resident Direct-backed VMM
+            // regions that do not yet hold a cached pinned slab, copy them from VRAM -> pinned
+            // host RAM via a single batched `cuMemcpyDtoHAsync_v2` pass on `copy_stream` (one
+            // `stream_synchronize` across the batch), gated strictly by GlobalPinnedHostBudget
+            // AND live `host::admission >= alloc_len + 6 GiB`. Any decline/OOM skips cleanly for
+            // remaining regions — never failing the demotion!
+            let pinned_budget = crate::weights::global_pinned_host_budget();
+            let mut batch = PinnedDtoHBatch::new(Arc::clone(&cuda.driver), cuda.copy_stream);
+            for bound in &bounds {
+                let Some(alloc_len) = bound.needs_pinned_host_capture() else {
+                    continue;
+                };
+                if bound.try_attach_existing_pool_pinned() {
+                    continue;
+                }
+                if !crate::weights::live_host_admission_allows_pin(alloc_len) {
+                    let _ = crate::weights::evict_pinned_host_slabs_to_fit_excluding(
+                        alloc_len,
+                        bound.pinned_owner_tag(),
+                    );
+                    if !crate::weights::live_host_admission_allows_pin(alloc_len) {
+                        break;
+                    }
+                }
+                if pinned_budget.remaining_bytes() < alloc_len {
+                    let _ = crate::weights::evict_pinned_host_slabs_to_fit_excluding(
+                        alloc_len,
+                        bound.pinned_owner_tag(),
+                    );
+                }
+                let Some(pin) = bound.begin_d2h_capture_pin(cuda.copy_stream) else {
+                    continue;
+                };
+                match batch.alloc_and_enqueue_budgeted(
+                    bound.stable_va,
+                    alloc_len,
+                    pinned_budget,
+                    (Arc::clone(bound), pin),
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // Budget or host-RAM safety floor reached; stop capturing further blocks.
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            region = %bound.layout.name,
+                            error = %err,
+                            "skipping remaining D2H pinned captures on demotion"
+                        );
+                        break;
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                match batch.finish() {
+                    Ok(captured) => {
+                        let captured_regions = captured.len();
+                        let mut captured_bytes = 0usize;
+                        for (buf, (bound, pin)) in captured {
+                            captured_bytes = captured_bytes.saturating_add(buf.len());
+                            bound.attach_captured_pinned_buf(buf);
+                            drop(pin);
+                        }
+                        tracing::debug!(
+                            captured_regions,
+                            captured_mib = captured_bytes / (1024 * 1024),
+                            "captured demoted VMM weight regions into pinned host RAM via batched D2H"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "batched D2H pinned capture sync failed; continuing VMM reclaim"
+                        );
+                    }
+                }
+            }
+
             return varena::reclaim_regions(cuda.device, &region_ids, true).unwrap_or(0);
         }
         0
@@ -2907,6 +2989,9 @@ impl CudaEngineInner {
         activated: &Arc<AtomicBool>,
     ) {
         self.vmm_plans.register(plan, activated);
+        if let Some(ref upload) = self.varena_upload {
+            upload.set_streaming_hint(true);
+        }
     }
 
     /// Deactivate all active `varena::plan::Plan`s registered on this engine and stop background
