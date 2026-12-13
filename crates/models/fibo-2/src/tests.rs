@@ -781,23 +781,18 @@ fn fibo2_ffn_swiglu_split_prologue_matches_unfused_exact() {
     let model = BriaFibo2Transformer2DModel::load(&cfg, &loader).unwrap();
     let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
 
-    // Load separate unfused w1 / w3 / w2 with the exact same synthetic seed & prefix!
-    let ref_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 61);
-    let ff_pp = ref_loader.pp("layers.0.feed_forward");
-    let w1_ref = ff_pp.linear("w1", cfg.dim, cfg.ffn_hidden_dim).unwrap();
-    let w3_ref = ff_pp.linear("w3", cfg.dim, cfg.ffn_hidden_dim).unwrap();
-    let w2_ref = ff_pp.linear("w2", cfg.ffn_hidden_dim, cfg.dim).unwrap();
-
     let x_bytes = make_bf16_pattern(4 * cfg.dim, 0.3);
     let x = ctx.from_host_bf16(&x_bytes, [1, 4, cfg.dim]).unwrap();
 
     let ff = &model.layers.get(0).unwrap().feed_forward;
+    assert_eq!(ff.w1.out_features, cfg.ffn_hidden_dim);
+    assert_eq!(ff.w3.out_features, cfg.ffn_hidden_dim);
     let fused = ff.forward(&ctx, &x).unwrap().to_host_f32(&ctx).unwrap();
 
-    let gate = w1_ref.forward(&ctx, &x).unwrap();
-    let up = w3_ref.forward(&ctx, &x).unwrap();
+    let gate = ff.w1.forward(&ctx, &x).unwrap();
+    let up = ff.w3.forward(&ctx, &x).unwrap();
     let act = strassen::v1::nn::swiglu_split(&ctx, &gate, &up).unwrap();
-    let unfused = w2_ref.forward(&ctx, &act).unwrap().to_host_f32(&ctx).unwrap();
+    let unfused = ff.w2.forward(&ctx, &act).unwrap().to_host_f32(&ctx).unwrap();
 
     assert_eq!(fused, unfused);
 }
@@ -893,18 +888,19 @@ fn fibo2_pipeline_warm_lru_caches_alternating_prompts_and_noise_gate_branches() 
 }
 
 #[test]
-fn fibo2_fused_qkv_kv_swiglu_and_split_slices_adaln_into_match_unfused_and_manifest() {
+fn fibo2_prepared_qkv_swiglu_batched_adaln_and_split_slices_match_reference_and_manifest() {
     use crate::model::{TokenModLayout, build_fibo2_joint_rope};
+    use strassen::v1::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile};
     use strassen::v1::nn::{self, Attention, AttnSpec, GateMode};
 
-    // 1. Full 783-tensor canonical dev manifest bijection is preserved under fused QKV + [W_3; W_1].
+    // 1. Full 783-tensor canonical dev manifest bijection with separate Banded-swizzle Q/K/V and W1/W3.
     let full_loader = WeightLoader::manifest();
-    let _full = BriaFibo2Transformer2DModel::load(&Fibo2Config::dev(), &full_loader).unwrap();
+    let full = BriaFibo2Transformer2DModel::load(&Fibo2Config::dev(), &full_loader).unwrap();
     let full_manifest = full_loader.finish_manifest();
     assert_eq!(
         full_manifest.weights.len(),
         FIBO2_EXPECTED_TRANSFORMER_TENSORS,
-        "fused Fibo-2 loader must preserve exact 783-tensor manifest count"
+        "Fibo-2 loader must preserve exact 783-tensor manifest count"
     );
     assert!(
         full_manifest
@@ -913,9 +909,16 @@ fn fibo2_fused_qkv_kv_swiglu_and_split_slices_adaln_into_match_unfused_and_manif
             .all(|w| !w.key.contains("__concat__")),
         "manifest must never expose synthetic concat keys"
     );
+    let full_blk0 = full.layers.get(0).unwrap();
+    assert_eq!(full_blk0.attention.to_q.out_features, 3584);
+    assert_eq!(full_blk0.attention.to_k.out_features, 3584);
+    assert_eq!(full_blk0.attention.to_v.out_features, 3584);
+    assert_eq!(full_blk0.feed_forward.w1.out_features, 9536);
+    assert_eq!(full_blk0.feed_forward.w3.out_features, 9536);
 
-    // 2. Verify fused self-attn QKV, fused cross-attn KV, fused [W_3; W_1] ACT_SWIGLU, and
-    //    SplitSlices forward_adaln_into match an explicit unfused reference bit-for-bit on CPU.
+    // 2. Verify separate PreparedInt8Input Q/K/V + cross K/V + W1/W3 SwiGluSplit, batched
+    //    `[adaln_noisy; adaln_clean]` AdaLN, sub-block scratch scopes, and SplitSlices
+    //    `forward_adaln_into` match an explicit unfused reference bit-for-bit on CPU.
     let cfg = tiny_fibo2_config();
     let engine = Engine::cpu(SmArch::Sm120);
     let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 137);
@@ -978,7 +981,7 @@ fn fibo2_fused_qkv_kv_swiglu_and_split_slices_adaln_into_match_unfused_and_manif
     let adaln_c_bytes = make_bf16_pattern(cfg.adaln_embed_dim, 1.3);
     let bundle_bytes = make_bf16_pattern(5 * cfg.cap_feat_dim, 2.1);
 
-    let mut x_fused = ctx.from_host_bf16(&x_bytes, [1, seq, d]).unwrap();
+    let mut x_actual = ctx.from_host_bf16(&x_bytes, [1, seq, d]).unwrap();
     let x_ref = ctx.from_host_bf16(&x_bytes, [1, seq, d]).unwrap();
     let adaln_n = ctx
         .from_host_bf16(&adaln_n_bytes, [1, cfg.adaln_embed_dim])
@@ -1000,7 +1003,7 @@ fn fibo2_fused_qkv_kv_swiglu_and_split_slices_adaln_into_match_unfused_and_manif
     let blk = model.layers.get(1).unwrap();
     blk.forward_in_place(
         &ctx,
-        &mut x_fused,
+        &mut x_actual,
         &rope,
         &zero_shift,
         layout,
@@ -1081,8 +1084,16 @@ fn fibo2_fused_qkv_kv_swiglu_and_split_slices_adaln_into_match_unfused_and_manif
     }
 
     assert_eq!(
-        x_fused.to_host_f32(&ctx).unwrap(),
+        x_actual.to_host_f32(&ctx).unwrap(),
         x_ref.to_host_f32(&ctx).unwrap(),
-        "fused Fibo-2 block (QKV + cross KV + [W_3; W_1] + SplitSlices forward_adaln_into) must match unfused reference bit-for-bit"
+        "Fibo-2 block (PreparedInt8Input Q/K/V + W1/W3 SwiGluSplit + batched AdaLN + SplitSlices forward_adaln_into) must match reference bit-for-bit"
     );
+
+    // 3. Fibo2Pipeline defaults to lossless Quality/Auto AttentionPolicy and invalidates graphs on policy change.
+    let mut pipe = Fibo2Pipeline::new(Arc::clone(&engine), model);
+    assert_eq!(pipe.attn_policy().profile, InferenceProfile::Quality);
+    assert_eq!(pipe.attn_policy().backend, AttentionBackend::Auto);
+    let fast_pol = AttentionPolicy::for_image_model(InferenceProfile::Fast, SmArch::Sm120);
+    pipe.set_attn_policy(fast_pol.clone());
+    assert_eq!(pipe.attn_policy(), &fast_pol);
 }
