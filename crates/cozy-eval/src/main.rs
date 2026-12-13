@@ -15,10 +15,11 @@ use strassen::v1::engine::Engine;
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use cozy_eval::manifest::{
-    BenchmarkSuite, ChangeKind, EvalLane, EvalTrack, ModelModality, ModelSpec,
+    BenchmarkSuite, ChangeKind, EvalItem, EvalLane, EvalTrack, ModelModality, ModelSpec,
     default_benchmark_suite, default_full_benchmark_suite, default_model_catalog,
     default_video_benchmark_suite, resolve_hub_dataset, resolve_models,
 };
+use cozy_eval::metrics::clip::NativeClipScorer;
 use cozy_eval::metrics::face_id::{NativeFaceIdScorer, discover_face_id_weights};
 use cozy_eval::metrics::similarity::{
     ColorHistogramScorer, SubjectSimilarityScorer, compute_set_diversity,
@@ -30,7 +31,10 @@ use cozy_eval::metrics::video::{
     DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig, compute_video_face_id_consistency,
     evaluate_video_file, save_filmstrip_png,
 };
-use cozy_eval::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge};
+use cozy_eval::metrics::vlm_judge::{
+    CozyLlamaJudge, DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_COZY_VLM_TARGET, MAX_COZY_RUN_BATCH_SIZE,
+    VieScoreJudge, VlmBatchItem, VlmBatchMedia,
+};
 use cozy_eval::metrics::MetricRegistry;
 use cozy_eval::report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
@@ -60,6 +64,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// List supported Cozy image and video models in the built-in benchmark catalog.
     ListModels {
@@ -170,6 +175,21 @@ enum Commands {
         /// Comma-separated tracks to score (`t2i,ref,edit,video`). Defaults to `video` when `--suite video`, else `t2i,ref,edit`.
         #[arg(long)]
         tracks: Option<String>,
+        /// Target Cozy machine for native batched `cozy run qwen3.5/ask` VIEScore judging (e.g. `kakeru`, `local`).
+        #[arg(long)]
+        vlm_machine: Option<String>,
+        /// Built-in Cozy VLM entrypoint used with `--vlm-machine` (`qwen3.5/ask`, `qwen3/ask`, `qwen3.6/ask`).
+        #[arg(long, default_value = DEFAULT_COZY_VLM_TARGET)]
+        vlm_target: String,
+        /// Prompts packed per `cozy run <vlm-target>` call when using `--vlm-machine` (clamped `1..=16`).
+        #[arg(long, default_value_t = DEFAULT_COZY_VLM_BATCH_SIZE)]
+        vlm_batch_size: usize,
+        /// Path to the `cozy` binary (used with `--vlm-machine`).
+        #[arg(long, default_value = "cozy")]
+        cozy_bin: PathBuf,
+        /// Isolated scratch Cozy project directory for `--vlm-machine` (defaults to `<temp_dir>/cozy_eval_vlm_proj`).
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
         /// Native `cozy-llama` IPC socket path for VIEScore VLM judging (e.g. Qwen2.5-VL-7B).
         #[arg(long)]
         vlm_socket: Option<PathBuf>,
@@ -185,6 +205,15 @@ enum Commands {
         /// Optional API key for `--vlm-url` (falls back to `COZY_EVAL_VLM_API_KEY`).
         #[arg(long)]
         vlm_api_key: Option<String>,
+        /// Path to native Strassen CLIP vision `.safetensors` weights (enables CLIP-I, and CLIP-T with text+tokenizer).
+        #[arg(long)]
+        clip_vision_model: Option<PathBuf>,
+        /// Optional path to separate CLIP text `.safetensors` weights (omit if combined in `--clip-vision-model`).
+        #[arg(long)]
+        clip_text_model: Option<PathBuf>,
+        /// Path to CLIP tokenizer (`tokenizer.json` file, or directory with `tokenizer.json` or `vocab.json` + `merges.txt`).
+        #[arg(long)]
+        clip_tokenizer: Option<PathBuf>,
         /// Path to native Strassen YuNet face detector `.safetensors` weights.
         #[arg(long)]
         yunet_model: Option<PathBuf>,
@@ -430,6 +459,71 @@ fn load_optional_face_id_scorer(
     Ok(Some(scorer))
 }
 
+fn load_optional_clip_scorer(
+    clip_vision_model: Option<&Path>,
+    clip_text_model: Option<&Path>,
+    clip_tokenizer: Option<&Path>,
+) -> Result<Option<NativeClipScorer>> {
+    match (clip_vision_model, clip_text_model, clip_tokenizer) {
+        (None, None, None) => Ok(None),
+        (None, Some(_), _) | (None, _, Some(_)) => Err(EvalError::Config(
+            "--clip-text-model and --clip-tokenizer require --clip-vision-model".into(),
+        )),
+        (Some(vision_path), text_opt, tok_opt) => {
+            let engine = Engine::cpu(SmArch::Sm89);
+            let scorer = NativeClipScorer::from_safetensors_files(
+                vision_path,
+                text_opt,
+                tok_opt,
+                engine,
+            )?;
+            Ok(Some(scorer))
+        }
+    }
+}
+
+enum PendingVlmMedia {
+    Image(RgbImage),
+    VideoFrames(Vec<RgbImage>),
+    VideoFile(PathBuf),
+}
+
+struct PendingVlmJob<'a> {
+    row_idx: usize,
+    item: &'a EvalItem,
+    media: PendingVlmMedia,
+    reference: Option<RgbImage>,
+}
+
+fn flush_vlm_batch(
+    judge: &VieScoreJudge<CozyLlamaJudge>,
+    pending: &mut Vec<PendingVlmJob<'_>>,
+    rows: &mut [ItemEvalScore],
+    thresholds: &GateThresholds,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch_items: Vec<VlmBatchItem<'_>> = pending
+        .iter()
+        .map(|job| VlmBatchItem {
+            item: job.item,
+            media: match &job.media {
+                PendingVlmMedia::Image(img) => VlmBatchMedia::Image(img),
+                PendingVlmMedia::VideoFrames(frames) => VlmBatchMedia::VideoFrames(frames),
+                PendingVlmMedia::VideoFile(path) => VlmBatchMedia::VideoFile(path),
+            },
+            reference: job.reference.as_ref(),
+        })
+        .collect();
+    let scores = judge.judge_batch(&batch_items)?;
+    for (job, score) in pending.drain(..).zip(scores) {
+        rows[job.row_idx].vlm = Some(score);
+        rows[job.row_idx].compute_failure_flags(thresholds);
+    }
+    Ok(())
+}
+
 fn parse_tracks(csv: &str) -> Result<Vec<EvalTrack>> {
     let mut out = Vec::new();
     for part in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -637,11 +731,19 @@ fn run_cli() -> Result<ExitCode> {
             eval_lane,
             models,
             tracks,
+            vlm_machine,
+            vlm_target,
+            vlm_batch_size,
+            cozy_bin,
+            project_dir,
             vlm_socket,
             vlm_devices,
             vlm_url,
             vlm_model,
             vlm_api_key,
+            clip_vision_model,
+            clip_text_model,
+            clip_tokenizer,
             yunet_model,
             arcface_model,
             face_id_dir,
@@ -653,6 +755,14 @@ fn run_cli() -> Result<ExitCode> {
             gpu,
             seed,
         } => {
+            let vlm_backend_count = usize::from(vlm_machine.is_some())
+                + usize::from(vlm_socket.is_some())
+                + usize::from(vlm_url.is_some());
+            if vlm_backend_count > 1 {
+                return Err(EvalError::Config(
+                    "specify at most one of --vlm-machine, --vlm-socket, or --vlm-url".into(),
+                ));
+            }
             let tracks_csv = tracks
                 .as_deref()
                 .unwrap_or_else(|| default_tracks_for_suite(suite_selector.as_deref()));
@@ -685,7 +795,15 @@ fn run_cli() -> Result<ExitCode> {
                 .map(|spec| (spec.name.clone(), spec))
                 .collect();
 
-            let vlm_judge = if let Some(sock) = vlm_socket {
+            let clamped_vlm_batch = vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
+            let vlm_judge = if let Some(vlm_mach) = vlm_machine {
+                let proj_dir = project_dir
+                    .unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_vlm_proj"));
+                let backend =
+                    CozyLlamaJudge::from_cozy_run(cozy_bin, vlm_mach, vlm_target, proj_dir)
+                        .with_batch_size(clamped_vlm_batch);
+                Some(VieScoreJudge::new(backend))
+            } else if let Some(sock) = vlm_socket {
                 Some(VieScoreJudge::new(CozyLlamaJudge::from_ipc(sock, vlm_devices)))
             } else if let Some(url) = vlm_url {
                 let key = vlm_api_key.or_else(|| std::env::var("COZY_EVAL_VLM_API_KEY").ok());
@@ -695,11 +813,24 @@ fn run_cli() -> Result<ExitCode> {
             } else {
                 None
             };
+            let vlm_flush_chunk = if vlm_judge
+                .as_ref()
+                .is_some_and(|j| j.supports_native_video())
+            {
+                clamped_vlm_batch
+            } else {
+                1
+            };
 
             let face_scorer = load_optional_face_id_scorer(
                 yunet_model.as_deref(),
                 arcface_model.as_deref(),
                 face_id_dir.as_deref(),
+            )?;
+            let clip_scorer = load_optional_clip_scorer(
+                clip_vision_model.as_deref(),
+                clip_text_model.as_deref(),
+                clip_tokenizer.as_deref(),
             )?;
 
             let null_ctrl_report: Option<NullControlReport> = match null_control {
@@ -722,9 +853,18 @@ fn run_cli() -> Result<ExitCode> {
 
             let mut rows = Vec::new();
             let mut decoded_outputs_by_model: BTreeMap<String, Vec<RgbImage>> = BTreeMap::new();
+            let mut pending_vlm: Vec<PendingVlmJob<'_>> = Vec::new();
 
             for model in &selected_models {
+                let mut current_track: Option<EvalTrack> = None;
                 for &item in &filtered {
+                    if current_track.is_some_and(|t| t != item.track)
+                        && let Some(ref judge) = vlm_judge
+                    {
+                        flush_vlm_batch(judge, &mut pending_vlm, &mut rows, &thresholds)?;
+                    }
+                    current_track = Some(item.track);
+
                     let item_dir = results_dir.join(model).join(item.track.as_str());
                     let is_video_track = item.track == EvalTrack::VideoGeneration;
                     let out_png = item_dir.join(format!("{}.png", item.id));
@@ -779,9 +919,13 @@ fn run_cli() -> Result<ExitCode> {
                         vlm: None,
                         subject_sim: None,
                         image_text_sim: None,
+                        clip_i_sim: None,
+                        clip_t_sim: None,
                         extra_metrics: BTreeMap::new(),
                         failure_flags: Vec::new(),
                     };
+
+                    let mut vlm_media_for_row: Option<(PendingVlmMedia, Option<RgbImage>)> = None;
 
                     if row.status == "ok" {
                         let ref_img = match ref_path.as_deref() {
@@ -816,17 +960,38 @@ fn run_cli() -> Result<ExitCode> {
                                     {
                                         row.subject_sim =
                                             Some(hist_scorer.score_subject_pair(r_img, first)?);
+                                        if let Some(ref clip) = clip_scorer {
+                                            row.clip_i_sim =
+                                                Some(clip.clip_image_similarity(r_img, first)?);
+                                        }
+                                    }
+                                    if let Some(ref clip) = clip_scorer
+                                        && clip.has_text_encoder()
+                                        && let Some(mid) = keyframes.get(keyframes.len() / 2)
+                                    {
+                                        let sim = clip.clip_text_similarity(
+                                            item.effective_prompt_plain(),
+                                            mid,
+                                        )?;
+                                        row.clip_t_sim = Some(sim);
+                                        row.image_text_sim = Some(sim);
                                     }
                                     // Cache horizontal filmstrip PNG for contact sheets & auditability.
                                     let strip_path = item_dir.join(format!("{}.filmstrip.png", item.id));
                                     let _ = save_filmstrip_png(&keyframes, 192, 0, 4, &strip_path);
 
                                     if let Some(ref judge) = vlm_judge {
-                                        row.vlm = Some(judge.judge_video_frames(
-                                            item,
-                                            &keyframes,
-                                            ref_img.as_ref(),
-                                        )?);
+                                        if judge.supports_native_video() {
+                                            vlm_media_for_row = Some((
+                                                PendingVlmMedia::VideoFile(out_mp4.clone()),
+                                                ref_img,
+                                            ));
+                                        } else {
+                                            vlm_media_for_row = Some((
+                                                PendingVlmMedia::VideoFrames(keyframes),
+                                                ref_img,
+                                            ));
+                                        }
                                     }
                                     row.video = Some(vmetrics);
                                 }
@@ -836,6 +1001,14 @@ fn run_cli() -> Result<ExitCode> {
                                             "warning: ffmpeg/ffprobe not found on PATH; skipping video frame/audio metric decoding"
                                         );
                                         warned_missing_ffmpeg = true;
+                                    }
+                                    if let Some(ref judge) = vlm_judge
+                                        && judge.supports_native_video()
+                                    {
+                                        vlm_media_for_row = Some((
+                                            PendingVlmMedia::VideoFile(out_mp4.clone()),
+                                            ref_img,
+                                        ));
                                     }
                                 }
                                 Err(_) => {
@@ -861,14 +1034,27 @@ fn run_cli() -> Result<ExitCode> {
                                         if let Some(ref scorer) = face_scorer {
                                             row.face_id = Some(scorer.score_pair(r_img, &out_img));
                                         }
+                                        if let Some(ref clip) = clip_scorer {
+                                            row.clip_i_sim =
+                                                Some(clip.clip_image_similarity(r_img, &out_img)?);
+                                        }
+                                    }
+                                    if let Some(ref clip) = clip_scorer
+                                        && clip.has_text_encoder()
+                                    {
+                                        let sim = clip.clip_text_similarity(
+                                            item.effective_prompt_plain(),
+                                            &out_img,
+                                        )?;
+                                        row.clip_t_sim = Some(sim);
+                                        row.image_text_sim = Some(sim);
                                     }
 
-                                    if let Some(ref judge) = vlm_judge {
-                                        row.vlm = Some(judge.judge_item(
-                                            item,
-                                            &out_img,
-                                            ref_img.as_ref(),
-                                        )?);
+                                    if vlm_judge.is_some() {
+                                        vlm_media_for_row = Some((
+                                            PendingVlmMedia::Image(out_img.clone()),
+                                            ref_img,
+                                        ));
                                     }
 
                                     decoded_outputs_by_model
@@ -884,7 +1070,25 @@ fn run_cli() -> Result<ExitCode> {
                     }
 
                     row.compute_failure_flags(&thresholds);
+                    let row_idx = rows.len();
                     rows.push(row);
+
+                    if let (Some(judge), Some((media, reference))) =
+                        (vlm_judge.as_ref(), vlm_media_for_row)
+                    {
+                        pending_vlm.push(PendingVlmJob {
+                            row_idx,
+                            item,
+                            media,
+                            reference,
+                        });
+                        if pending_vlm.len() >= vlm_flush_chunk {
+                            flush_vlm_batch(judge, &mut pending_vlm, &mut rows, &thresholds)?;
+                        }
+                    }
+                }
+                if let Some(ref judge) = vlm_judge {
+                    flush_vlm_batch(judge, &mut pending_vlm, &mut rows, &thresholds)?;
                 }
             }
 
@@ -914,6 +1118,10 @@ fn run_cli() -> Result<ExitCode> {
             } else {
                 "disabled".to_owned()
             };
+            protocol.clip_backend = clip_scorer
+                .as_ref()
+                .map(|c| c.backend_label().to_owned())
+                .unwrap_or_else(|| "disabled".to_owned());
             protocol.metric_impls = registry.impl_versions();
 
             let aggregates = aggregate_report(&rows, &selected_models, &diversity_by_model);

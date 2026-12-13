@@ -17,6 +17,11 @@ use crate::manifest::{
     default_model_catalog, default_video_benchmark_suite, primary_image_model_names,
     primary_model_names, primary_video_model_names, resolve_models, verify_file_sha256,
 };
+use crate::metrics::clip::{
+    ClipActivation, ClipTextConfig, ClipTokenizer, ClipVisionConfig, NativeClipScorer,
+    clip_cosine_similarity, clip_shortest_edge_resize_hw, l2_normalize_f64,
+    preprocess_clip_image_rgb_u8,
+};
 use crate::metrics::face_id::{
     FaceIdScorer, FaceIdStatus, NativeFaceIdScorer, discover_face_id_weights,
 };
@@ -34,8 +39,10 @@ use crate::metrics::video::{
     save_filmstrip_png,
 };
 use crate::metrics::vlm_judge::{
-    VieScore, VieScoreJudge, VlmJudgeBackend, VlmRequest, build_viescore_prompt,
-    parse_viescore_response, read_reply, strip_think_blocks,
+    CozyLlamaJudge, CozyRunPromptInput, MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge,
+    VlmBackend, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend, VlmRequest,
+    build_cozy_run_ask_payload, build_cozy_run_vlm_command, build_viescore_prompt,
+    parse_cozy_run_texts, parse_viescore_response, read_reply, strip_think_blocks,
 };
 use crate::metrics::{MetricInput, MetricRegistry};
 use crate::report::{
@@ -902,6 +909,8 @@ fn make_scored_item(
         }),
         subject_sim: Some(0.82),
         image_text_sim: Some(0.31),
+        clip_i_sim: None,
+        clip_t_sim: None,
         extra_metrics: BTreeMap::new(),
         failure_flags: Vec::new(),
     };
@@ -1697,6 +1706,8 @@ fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
         vlm: Some(score),
         subject_sim: None,
         image_text_sim: None,
+        clip_i_sim: None,
+        clip_t_sim: None,
         extra_metrics: BTreeMap::new(),
         failure_flags: Vec::new(),
     };
@@ -1989,6 +2000,8 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
         }),
         subject_sim: None,
         image_text_sim: None,
+        clip_i_sim: None,
+        clip_t_sim: None,
         extra_metrics: BTreeMap::new(),
         failure_flags: Vec::new(),
     };
@@ -2351,6 +2364,8 @@ fn fade_in_video_with_black_first_frame_is_not_flagged_degenerate() {
         vlm: None,
         subject_sim: None,
         image_text_sim: None,
+        clip_i_sim: None,
+        clip_t_sim: None,
         extra_metrics: BTreeMap::new(),
         failure_flags: Vec::new(),
     };
@@ -2466,6 +2481,8 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
             }),
             subject_sim: None,
             image_text_sim: None,
+            clip_i_sim: None,
+            clip_t_sim: None,
             extra_metrics: BTreeMap::new(),
             failure_flags: Vec::new(),
         };
@@ -2508,4 +2525,652 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
     let cmp_md = render_comparison_markdown(&cmp);
     assert!(cmp_md.contains("T-SSIM Δ"), "expected video columns in comparison markdown:\n{cmp_md}");
     assert!(cmp_md.contains("Audio RMS Δ"), "expected audio column in comparison markdown:\n{cmp_md}");
+}
+
+// ============================================================================
+// Native Batched `cozy run qwen3.5/ask` VLM Judge (`VlmBackend::CozyRun`)
+// ============================================================================
+
+#[test]
+fn cozy_run_vlm_payload_bounds_and_command_format() {
+    // Empty batch refused
+    assert!(build_cozy_run_ask_payload(&[], "", 512, 0.0, 0).is_err());
+
+    // Over 16 prompts refused
+    let too_many: Vec<CozyRunPromptInput> = (0..=MAX_COZY_RUN_BATCH_SIZE)
+        .map(|i| CozyRunPromptInput {
+            text: format!("prompt {i}"),
+            images: vec![],
+            videos: vec![],
+        })
+        .collect();
+    assert!(build_cozy_run_ask_payload(&too_many, "", 512, 0.0, 0).is_err());
+
+    // Empty prompt text refused
+    assert!(
+        build_cozy_run_ask_payload(
+            &[CozyRunPromptInput {
+                text: "   ".to_owned(),
+                images: vec![],
+                videos: vec![],
+            }],
+            "",
+            512,
+            0.0,
+            0,
+        )
+        .is_err()
+    );
+
+    // >4 videos in one prompt refused
+    assert!(
+        build_cozy_run_ask_payload(
+            &[CozyRunPromptInput {
+                text: "score".to_owned(),
+                images: vec![],
+                videos: (0..5).map(|i| std::path::PathBuf::from(format!("/tmp/v{i}.mp4"))).collect(),
+            }],
+            "",
+            512,
+            0.0,
+            0,
+        )
+        .is_err()
+    );
+
+    // Valid mixed batch (image + native video)
+    let prompts = vec![
+        CozyRunPromptInput {
+            text: "Score image 1".to_owned(),
+            images: vec![
+                std::path::PathBuf::from("/tmp/ref.png"),
+                std::path::PathBuf::from("/tmp/out.png"),
+            ],
+            videos: vec![],
+        },
+        CozyRunPromptInput {
+            text: "Score video 1".to_owned(),
+            images: vec![],
+            videos: vec![std::path::PathBuf::from("/tmp/clip.mp4")],
+        },
+    ];
+    let payload = build_cozy_run_ask_payload(&prompts, "strict json", 512, 0.0, 0).unwrap();
+    assert_eq!(payload["thinking"], json!(false));
+    assert_eq!(payload["temperature"], json!(0.0));
+    assert_eq!(payload["seed"], json!(0));
+    assert_eq!(payload["max_tokens"], json!(512));
+    assert_eq!(payload["system"], json!("strict json"));
+    assert_eq!(payload["prompts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        payload["prompts"][0]["images"],
+        json!(["/tmp/ref.png", "/tmp/out.png"])
+    );
+    assert_eq!(payload["prompts"][1]["videos"], json!(["/tmp/clip.mp4"]));
+
+    // Command construction for qwen3.5/ask, qwen3/ask, qwen3.6/ask
+    let argv = build_cozy_run_vlm_command(
+        "cozy",
+        "qwen3.5/ask",
+        Path::new("/tmp/req.json"),
+        "kakeru",
+    );
+    assert_eq!(
+        argv,
+        vec![
+            "cozy",
+            "run",
+            "qwen3.5/ask",
+            "--input",
+            "/tmp/req.json",
+            "--json",
+            "-y",
+            "--on",
+            "kakeru"
+        ]
+    );
+    let argv_36 = build_cozy_run_vlm_command("cozy", "qwen3.6/ask", Path::new("/tmp/r.json"), "");
+    assert!(!argv_36.iter().any(|a| a == "--on"));
+    assert_eq!(argv_36[2], "qwen3.6/ask");
+}
+
+#[test]
+fn cozy_run_vlm_ndjson_parsing_and_reasoning_alias() {
+    let ndjson = concat!(
+        "{\"type\":\"run.created\",\"sequence_number\":1,\"run\":{\"status\":\"queued\"}}\n",
+        "{\"type\":\"run.in_progress\",\"sequence_number\":2,\"run\":{\"status\":\"in_progress\"}}\n",
+        "{\"type\":\"run.completed\",\"sequence_number\":3,\"run\":{\"status\":\"completed\",\"result\":{\"texts\":[\"<think>checking</think>```json\\n{\\\"SC\\\": 9, \\\"PQ\\\": 8.5, \\\"reasoning\\\": \\\"crisp match\\\"}\\n```\",\"{\\\"SC\\\": 4, \\\"PQ\\\": 9, \\\"copy_paste_detected\\\": true, \\\"rationale\\\": \\\"copied input\\\"}\"]}}}\n",
+    );
+    let texts = parse_cozy_run_texts(ndjson, 2).unwrap();
+    assert_eq!(texts.len(), 2);
+
+    let v0 = parse_viescore_response(&texts[0]).unwrap();
+    assert_eq!(v0.sc, 9.0);
+    assert_eq!(v0.pq, 8.5);
+    assert_eq!(v0.rationale, "crisp match");
+    assert!(!v0.copy_paste_detected);
+
+    let v1 = parse_viescore_response(&texts[1]).unwrap();
+    assert_eq!(v1.sc, 4.0);
+    assert_eq!(v1.pq, 9.0);
+    assert!(v1.copy_paste_detected);
+    assert_eq!(v1.rationale, "copied input");
+
+    // Wrong count is rejected cleanly
+    assert!(parse_cozy_run_texts(ndjson, 3).is_err());
+
+    // Failed run surfaces structured reason
+    let failed = "{\"type\":\"run.failed\",\"sequence_number\":2,\"run\":{\"status\":\"failed\",\"reason\":{\"code\":\"oom\",\"message\":\"GPU OOM on worker\"}}}\n";
+    let err = parse_cozy_run_texts(failed, 1).unwrap_err();
+    assert!(err.to_string().contains("GPU OOM on worker"));
+}
+
+#[test]
+fn cozy_run_vlm_rejects_forbidden_project_dirs() {
+    for bad in ["/tmp/luluka_vlm", "/tmp/Desktop/vlm_proj", "/tmp/Documents/eval"] {
+        let judge = CozyLlamaJudge::from_cozy_run(
+            "cozy",
+            "local",
+            "qwen3.5/ask",
+            bad,
+        );
+        assert!(matches!(judge.backend(), VlmBackend::CozyRun { .. }));
+        let req = VlmRequest {
+            prompt: "score".to_owned(),
+            images: vec![],
+            videos: vec![],
+            max_tokens: 128,
+            temperature: 0.0,
+            seed: 0,
+        };
+        let err = judge.complete(&req).unwrap_err();
+        assert!(
+            matches!(err, EvalError::ProtectedProjectPath(_)),
+            "expected ProtectedProjectPath for {bad}, got {err:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cozy_run_vlm_batched_execution_chunks_images_and_native_video() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("vlm_scratch_proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    // Pre-mark as initialized scratch project so fake binary only receives `cozy run`.
+    std::fs::write(proj_dir.join("project.db"), b"scratch").unwrap();
+
+    let call_log = tmp.path().join("calls.log");
+    let fake_cozy = tmp.path().join("fake_cozy.sh");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+REQ=""
+TARGET="${{2:-}}"
+shift 1 || true
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --input) REQ="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+# Count prompts in request JSON by counting occurrences of '"text":'
+COUNT=$(grep -c '"text":' "$REQ")
+HAS_VID=$(grep -c '\.mp4' "$REQ" || true)
+echo "$TARGET count=$COUNT has_vid=$HAS_VID" >> "{log}"
+TEXTS=""
+for ((i=0; i<COUNT; i++)); do
+  ENTRY="\"{{\\\"SC\\\": 8.5, \\\"PQ\\\": 9.0, \\\"copy_paste_detected\\\": false, \\\"reasoning\\\": \\\"batch item $i\\\"}}\""
+  if [[ -n "$TEXTS" ]]; then TEXTS="$TEXTS,$ENTRY"; else TEXTS="$ENTRY"; fi
+done
+printf '{{"type":"run.created","sequence_number":1,"run":{{"status":"queued"}}}}\n'
+printf '{{"type":"run.completed","sequence_number":2,"run":{{"status":"completed","result":{{"texts":[%s]}}}}}}\n' "$TEXTS"
+"#,
+        log = call_log.display()
+    );
+    std::fs::write(&fake_cozy, script).unwrap();
+    let mut perms = std::fs::metadata(&fake_cozy).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_cozy, perms).unwrap();
+
+    let backend = CozyLlamaJudge::from_cozy_run(&fake_cozy, "kakeru", "qwen3.5/ask", &proj_dir)
+        .with_batch_size(2);
+    assert_eq!(backend.batch_size(), 2);
+    let judge = VieScoreJudge::new(backend);
+    assert!(judge.supports_native_video());
+
+    let img_a = gradient_image(32, 32, 0);
+    let img_b = gradient_image(32, 32, 40);
+    let fake_mp4 = tmp.path().join("clip.mp4");
+    let mut mp4_bytes = vec![0u8; 256];
+    mp4_bytes[4..8].copy_from_slice(b"ftyp");
+    std::fs::write(&fake_mp4, &mp4_bytes).unwrap();
+
+    let suite = default_benchmark_suite();
+    let t2i_item = &suite.items[0];
+    let ref_item = suite
+        .items
+        .iter()
+        .find(|it| it.track == EvalTrack::ReferenceIdentity)
+        .unwrap();
+    let vid_suite = default_video_benchmark_suite();
+    let vid_item = &vid_suite.items[0];
+
+    // 5 items with batch_size=2 -> 3 cozy run calls (2 + 2 + 1)
+    let batch = vec![
+        VlmBatchItem {
+            item: t2i_item,
+            media: VlmBatchMedia::Image(&img_a),
+            reference: None,
+        },
+        VlmBatchItem {
+            item: ref_item,
+            media: VlmBatchMedia::Image(&img_b),
+            reference: Some(&img_a),
+        },
+        VlmBatchItem {
+            item: t2i_item,
+            media: VlmBatchMedia::Image(&img_b),
+            reference: None,
+        },
+        VlmBatchItem {
+            item: ref_item,
+            media: VlmBatchMedia::Image(&img_a),
+            reference: Some(&img_b),
+        },
+        VlmBatchItem {
+            item: vid_item,
+            media: VlmBatchMedia::VideoFile(&fake_mp4),
+            reference: None,
+        },
+    ];
+    let scores = judge.judge_batch(&batch).unwrap();
+    assert_eq!(scores.len(), 5);
+    for s in &scores {
+        assert_eq!(s.sc, 8.5);
+        assert_eq!(s.pq, 9.0);
+        assert!((s.overall - (8.5_f64 * 9.0).sqrt()).abs() < 0.02);
+    }
+
+    let log_text = std::fs::read_to_string(&call_log).unwrap();
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(lines.len(), 3, "expected 3 batched calls (2+2+1), got:\n{log_text}");
+    assert!(lines[0].contains("qwen3.5/ask count=2 has_vid=0"));
+    assert!(lines[1].contains("qwen3.5/ask count=2 has_vid=0"));
+    assert!(lines[2].contains("qwen3.5/ask count=1 has_vid=1"));
+
+    // Also verify single-item judge_video_file & judge_image convenience methods
+    let single_vid = judge.judge_video_file(vid_item, &fake_mp4, None).unwrap();
+    assert_eq!(single_vid.sc, 8.5);
+    let single_img = judge.judge_image(t2i_item, &img_a, None).unwrap();
+    assert_eq!(single_img.pq, 9.0);
+}
+
+// ============================================================================
+// Native Pure-Rust Strassen CLIP-I & CLIP-T Scorer (`metrics::clip`)
+// ============================================================================
+
+#[test]
+fn clip_cosine_and_l2_normalize_math_and_bounds() {
+    // Identical & scaled vectors -> 1.0
+    assert_eq!(clip_cosine_similarity(&[1.0, 2.0, 3.0], &[2.0, 4.0, 6.0]).unwrap(), 1.0);
+    // Orthogonal vectors -> 0.0
+    assert_eq!(clip_cosine_similarity(&[1.0, 0.0, 0.0], &[0.0, 1.0, 0.0]).unwrap(), 0.0);
+    // Opposite vectors -> -1.0
+    assert_eq!(clip_cosine_similarity(&[3.0, -4.0], &[-3.0, 4.0]).unwrap(), -1.0);
+
+    // L2 unit norm property
+    let u = l2_normalize_f64(&[3.0, 4.0]).unwrap();
+    assert!((u[0] - 0.6).abs() < 1e-12);
+    assert!((u[1] - 0.8).abs() < 1e-12);
+
+    // Error bounds: empty, dim mismatch, zero norm, NaN/Inf
+    assert!(l2_normalize_f64(&[]).is_err());
+    assert!(l2_normalize_f64(&[0.0, 0.0]).is_err());
+    assert!(l2_normalize_f64(&[1.0, f64::NAN]).is_err());
+    assert!(l2_normalize_f64(&[f64::INFINITY, 1.0]).is_err());
+    assert!(clip_cosine_similarity(&[1.0, 2.0], &[1.0]).is_err());
+    assert!(clip_cosine_similarity(&[], &[]).is_err());
+}
+
+#[test]
+fn clip_config_validation_and_preprocessing_bounds() {
+    assert!(ClipVisionConfig::openai_vit_b_32().validate().is_ok());
+    assert!(ClipVisionConfig::openai_vit_l_14().validate().is_ok());
+    assert!(ClipVisionConfig::openclip_vit_h_14().validate().is_ok());
+    assert!(ClipTextConfig::openai_vit_b_32().validate().is_ok());
+    assert!(ClipTextConfig::openai_vit_l_14().validate().is_ok());
+    assert!(ClipTextConfig::openclip_vit_h_14().validate().is_ok());
+
+    let mut bad_v = ClipVisionConfig::tiny_test();
+    bad_v.patch_size = 7; // does not divide image_size=16
+    assert!(bad_v.validate().is_err());
+
+    let mut bad_v2 = ClipVisionConfig::tiny_test();
+    bad_v2.projection_dim = 0; // invalid when with_projection=true
+    assert!(bad_v2.validate().is_err());
+
+    let mut bad_t = ClipTextConfig::tiny_test();
+    bad_t.num_attention_heads = 3; // does not divide hidden_size=16
+    assert!(bad_t.validate().is_err());
+
+    // Shortest-edge resize aspect ratio preservation
+    assert_eq!(clip_shortest_edge_resize_hw(100, 200, 224).unwrap(), (448, 224));
+    assert_eq!(clip_shortest_edge_resize_hw(200, 100, 224).unwrap(), (224, 448));
+    assert_eq!(clip_shortest_edge_resize_hw(64, 64, 16).unwrap(), (16, 16));
+    assert!(clip_shortest_edge_resize_hw(0, 64, 16).is_err());
+
+    // Preprocessor shape & buffer validation
+    let img = gradient_image(24, 16, 0);
+    let chw = preprocess_clip_image_rgb_u8(&img.data, img.width, img.height, 16).unwrap();
+    assert_eq!(chw.len(), 3 * 16 * 16);
+    assert!(chw.iter().all(|v| v.is_finite()));
+    assert!(preprocess_clip_image_rgb_u8(&[0u8; 10], 24, 16, 16).is_err());
+}
+
+fn build_tiny_clip_tokenizer() -> ClipTokenizer {
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("!".to_owned(), json!(0));
+    vocab.insert("red</w>".to_owned(), json!(1));
+    vocab.insert("blue</w>".to_owned(), json!(2));
+    vocab.insert("fox</w>".to_owned(), json!(3));
+    vocab.insert("cat</w>".to_owned(), json!(4));
+    vocab.insert("<|startoftext|>".to_owned(), json!(62));
+    vocab.insert("<|endoftext|>".to_owned(), json!(63));
+    let vocab_bytes = serde_json::to_vec(&serde_json::Value::Object(vocab)).unwrap();
+    let merges_bytes = b"#version: 0.2\n";
+    ClipTokenizer::from_vocab_and_merges(&vocab_bytes, merges_bytes, 16).unwrap()
+}
+
+fn write_synthetic_safetensors(
+    path: &Path,
+    tensors: &[(&str, Vec<usize>, Vec<f32>)],
+) {
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::new();
+    for (name, shape, vals) in tensors {
+        let start = payload.len();
+        for &v in vals {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let end = payload.len();
+        header.insert(
+            (*name).to_owned(),
+            json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [start, end],
+            }),
+        );
+    }
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+    file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(&header_bytes);
+    file_bytes.extend_from_slice(&payload);
+    std::fs::write(path, file_bytes).unwrap();
+}
+
+fn deterministic_f32_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
+    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((s >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0;
+        out.push(u * scale);
+    }
+    out
+}
+
+#[test]
+fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard() {
+    let vcfg = ClipVisionConfig::tiny_test();
+    let tcfg = ClipTextConfig::tiny_test();
+    let h = vcfg.hidden_size;
+    let inter = vcfg.intermediate_size;
+    let proj = vcfg.projection_dim;
+    let n_tokens = vcfg.num_tokens();
+
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let add = |out: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+               name: String,
+               shape: Vec<usize>,
+               seed: u64,
+               scale: f32| {
+        let numel: usize = shape.iter().product();
+        out.push((name, shape, deterministic_f32_vec(seed, numel, scale)));
+    };
+    let add_ones = |out: &mut Vec<(String, Vec<usize>, Vec<f32>)>, name: String, len: usize| {
+        out.push((name, vec![len], vec![1.0_f32; len]));
+    };
+    let add_zeros = |out: &mut Vec<(String, Vec<usize>, Vec<f32>)>, name: String, len: usize| {
+        out.push((name, vec![len], vec![0.0_f32; len]));
+    };
+
+    // Vision tower weights (Xavier-scale ~1/sqrt(h) so attention & MLP mix patch tokens into CLS)
+    add(&mut tensors, "vision_model.embeddings.class_embedding".into(), vec![h], 1, 0.25);
+    add(
+        &mut tensors,
+        "vision_model.embeddings.patch_embedding.weight".into(),
+        vec![h, 3, vcfg.patch_size, vcfg.patch_size],
+        2,
+        0.5,
+    );
+    add(
+        &mut tensors,
+        "vision_model.embeddings.position_embedding.weight".into(),
+        vec![n_tokens, h],
+        3,
+        0.2,
+    );
+    add_ones(&mut tensors, "vision_model.pre_layrnorm.weight".into(), h);
+    add_zeros(&mut tensors, "vision_model.pre_layrnorm.bias".into(), h);
+    for l in 0..vcfg.num_hidden_layers {
+        let p = format!("vision_model.encoder.layers.{l}");
+        add_ones(&mut tensors, format!("{p}.layer_norm1.weight"), h);
+        add_zeros(&mut tensors, format!("{p}.layer_norm1.bias"), h);
+        for (k, sd) in [("q_proj", 10), ("k_proj", 11), ("v_proj", 12), ("out_proj", 13)] {
+            add(&mut tensors, format!("{p}.self_attn.{k}.weight"), vec![h, h], (l as u64 + 1) * 100 + sd, 0.6);
+            add_zeros(&mut tensors, format!("{p}.self_attn.{k}.bias"), h);
+        }
+        add_ones(&mut tensors, format!("{p}.layer_norm2.weight"), h);
+        add_zeros(&mut tensors, format!("{p}.layer_norm2.bias"), h);
+        add(&mut tensors, format!("{p}.mlp.fc1.weight"), vec![inter, h], (l as u64 + 1) * 100 + 20, 0.5);
+        add_zeros(&mut tensors, format!("{p}.mlp.fc1.bias"), inter);
+        add(&mut tensors, format!("{p}.mlp.fc2.weight"), vec![h, inter], (l as u64 + 1) * 100 + 21, 0.5);
+        add_zeros(&mut tensors, format!("{p}.mlp.fc2.bias"), h);
+    }
+    add_ones(&mut tensors, "vision_model.post_layernorm.weight".into(), h);
+    add_zeros(&mut tensors, "vision_model.post_layernorm.bias".into(), h);
+    add(&mut tensors, "visual_projection.weight".into(), vec![proj, h], 99, 0.5);
+
+    // Text tower weights (combined in the same safetensors file!)
+    add(
+        &mut tensors,
+        "text_model.embeddings.token_embedding.weight".into(),
+        vec![tcfg.vocab_size, tcfg.hidden_size],
+        201,
+        0.2,
+    );
+    add(
+        &mut tensors,
+        "text_model.embeddings.position_embedding.weight".into(),
+        vec![tcfg.max_position_embeddings, tcfg.hidden_size],
+        202,
+        0.1,
+    );
+    for l in 0..tcfg.num_hidden_layers {
+        let p = format!("text_model.encoder.layers.{l}");
+        add_ones(&mut tensors, format!("{p}.layer_norm1.weight"), tcfg.hidden_size);
+        add_zeros(&mut tensors, format!("{p}.layer_norm1.bias"), tcfg.hidden_size);
+        for (k, sd) in [("q_proj", 30), ("k_proj", 31), ("v_proj", 32), ("out_proj", 33)] {
+            add(
+                &mut tensors,
+                format!("{p}.self_attn.{k}.weight"),
+                vec![tcfg.hidden_size, tcfg.hidden_size],
+                (l as u64 + 1) * 200 + sd,
+                0.1,
+            );
+            add_zeros(&mut tensors, format!("{p}.self_attn.{k}.bias"), tcfg.hidden_size);
+        }
+        add_ones(&mut tensors, format!("{p}.layer_norm2.weight"), tcfg.hidden_size);
+        add_zeros(&mut tensors, format!("{p}.layer_norm2.bias"), tcfg.hidden_size);
+        add(
+            &mut tensors,
+            format!("{p}.mlp.fc1.weight"),
+            vec![tcfg.intermediate_size, tcfg.hidden_size],
+            (l as u64 + 1) * 200 + 40,
+            0.1,
+        );
+        add_zeros(&mut tensors, format!("{p}.mlp.fc1.bias"), tcfg.intermediate_size);
+        add(
+            &mut tensors,
+            format!("{p}.mlp.fc2.weight"),
+            vec![tcfg.hidden_size, tcfg.intermediate_size],
+            (l as u64 + 1) * 200 + 41,
+            0.1,
+        );
+        add_zeros(&mut tensors, format!("{p}.mlp.fc2.bias"), tcfg.hidden_size);
+    }
+    add_ones(&mut tensors, "text_model.final_layer_norm.weight".into(), tcfg.hidden_size);
+    add_zeros(&mut tensors, "text_model.final_layer_norm.bias".into(), tcfg.hidden_size);
+    add(&mut tensors, "text_projection.weight".into(), vec![tcfg.projection_dim, tcfg.hidden_size], 299, 0.2);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let weights_path = tmp.path().join("clip_tiny.safetensors");
+    let refs: Vec<(&str, Vec<usize>, Vec<f32>)> = tensors
+        .iter()
+        .map(|(k, s, v)| (k.as_str(), s.clone(), v.clone()))
+        .collect();
+    write_synthetic_safetensors(&weights_path, &refs);
+
+    // Write matching vocab.json + merges.txt directory for tokenizer loading
+    let tok_dir = tmp.path().join("tokenizer");
+    std::fs::create_dir_all(&tok_dir).unwrap();
+    let _ = build_tiny_clip_tokenizer();
+    std::fs::write(
+        tok_dir.join("vocab.json"),
+        serde_json::to_vec(&json!({
+            "!": 0,
+            "red</w>": 1,
+            "blue</w>": 2,
+            "fox</w>": 3,
+            "cat</w>": 4,
+            "<|startoftext|>": 62,
+            "<|endoftext|>": 63
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(tok_dir.join("merges.txt"), b"#version: 0.2\n").unwrap();
+
+    // Load combined vision+text checkpoint from safetensors + tokenizer dir
+    let engine = Engine::cpu(SmArch::Sm89);
+    let scorer = NativeClipScorer::from_safetensors_files(
+        &weights_path,
+        None,
+        Some(&tok_dir),
+        engine.clone(),
+    )
+    .unwrap();
+    assert!(scorer.has_text_encoder());
+    assert_eq!(scorer.vision_config().image_size, 16);
+    assert_eq!(scorer.vision_config().patch_size, 8);
+    assert_eq!(scorer.vision_config().activation, ClipActivation::QuickGelu);
+    assert_eq!(scorer.text_config().unwrap().projection_dim, 12);
+
+    let img_grad = gradient_image(24, 24, 0);
+    let img_checker = checkerboard_image(24, 24, 4, [240, 20, 20], [10, 220, 240]);
+
+    // CLIP-I: self-similarity must be 1.0; distinct image must be finite and < 1.0
+    let self_sim = scorer.clip_image_similarity(&img_grad, &img_grad).unwrap();
+    assert!(
+        (self_sim - 1.0).abs() < 1e-4,
+        "expected CLIP-I self-similarity 1.0, got {self_sim}"
+    );
+    let diff_sim = scorer.clip_image_similarity(&img_grad, &img_checker).unwrap();
+    assert!((-1.0..=1.0).contains(&diff_sim));
+    assert!(diff_sim < 0.9999, "expected distinct images to have CLIP-I < 1.0, got {diff_sim}");
+
+    // CLIP-T: deterministic & in [-1.0, 1.0]
+    let t_sim_1 = scorer.clip_text_similarity("red fox", &img_grad).unwrap();
+    let t_sim_2 = scorer.clip_text_similarity("red fox", &img_grad).unwrap();
+    assert!((-1.0..=1.0).contains(&t_sim_1));
+    assert_eq!(t_sim_1, t_sim_2);
+
+    // Vision-only mode (no tokenizer) scores CLIP-I cleanly and refuses CLIP-T
+    let vision_only =
+        NativeClipScorer::from_safetensors_files(&weights_path, None, None, engine).unwrap();
+    assert!(!vision_only.has_text_encoder());
+    assert!((vision_only.clip_image_similarity(&img_grad, &img_grad).unwrap() - 1.0).abs() < 1e-4);
+    assert!(vision_only.clip_text_similarity("red fox", &img_grad).is_err());
+
+    // Aggregate & scorecard rendering include CLIP-I and CLIP-T columns
+    let mut row = ItemEvalScore {
+        model: "flux-3".to_owned(),
+        track: EvalTrack::ReferenceIdentity,
+        item_id: "ref_clip_01".to_owned(),
+        category: "subject".to_owned(),
+        is_human: false,
+        expect_scene_change: true,
+        status: "ok".to_owned(),
+        elapsed_s: Some(4.2),
+        output_image: None,
+        output_video: None,
+        input_image: None,
+        signal: None,
+        video: None,
+        copy_paste: None,
+        face_id: None,
+        vlm: Some(VieScore {
+            sc: 8.5,
+            pq: 9.0,
+            overall: 8.75,
+            copy_paste_detected: false,
+            rationale: "good".to_owned(),
+            raw_response: String::new(),
+        }),
+        subject_sim: Some(0.81),
+        image_text_sim: Some(t_sim_1),
+        clip_i_sim: Some(diff_sim),
+        clip_t_sim: Some(t_sim_1),
+        extra_metrics: BTreeMap::new(),
+        failure_flags: Vec::new(),
+    };
+    row.compute_failure_flags(&GateThresholds::default());
+    let models = vec!["flux-3".to_owned()];
+    let agg = aggregate_report(&[row.clone()], &models, &BTreeMap::new());
+    assert_eq!(agg["flux-3"].clip_i_sim.as_ref().unwrap().mean, diff_sim);
+    assert_eq!(agg["flux-3"].clip_t_sim.as_ref().unwrap().mean, t_sim_1);
+    assert_eq!(
+        agg["flux-3"].tracks[&EvalTrack::ReferenceIdentity]
+            .clip_i_sim
+            .as_ref()
+            .unwrap()
+            .mean,
+        diff_sim
+    );
+
+    let mut proto = EvalProtocol::new(
+        "clip-test",
+        EvalLane::QualityBenchmark,
+        vec![ChangeKind::NewWeights],
+        42,
+    );
+    proto.clip_backend = scorer.backend_label().to_owned();
+    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+    let report = EvalReport::build(
+        proto,
+        models,
+        vec![EvalTrack::ReferenceIdentity],
+        agg,
+        gate,
+        vec![row],
+    )
+    .unwrap();
+    let md = render_markdown_scorecard(&report);
+    assert!(md.contains("CLIP-I"), "expected CLIP-I column in scorecard:\n{md}");
+    assert!(md.contains("CLIP-T"), "expected CLIP-T column in scorecard:\n{md}");
+    assert!(md.contains("**CLIP:** `strassen:clip-i+t"), "expected CLIP backend header:\n{md}");
 }

@@ -508,12 +508,24 @@ pub fn discover_face_id_weights(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     }
 }
 
-type TensorMap = BTreeMap<String, (Vec<u8>, DimVec, DType)>;
+pub(crate) type TensorMap = BTreeMap<String, (Vec<u8>, DimVec, DType)>;
 
-/// Pure-Rust `.safetensors` parser producing a Strassen [`WeightLoader`] host tensor map.
+/// Pure-Rust `.safetensors` parser producing a Strassen [`WeightLoader`] host tensor map
+/// with the default 512 MiB file size cap (for lightweight detectors/embedders like YuNet/ArcFace).
 fn parse_safetensors_file(path: &Path, optional_prefix: Option<&str>) -> Result<TensorMap> {
-    const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
     const MAX_SAFETENSORS_FILE_BYTES: u64 = 512 * 1024 * 1024;
+    parse_safetensors_file_with_limit(path, optional_prefix, MAX_SAFETENSORS_FILE_BYTES)
+}
+
+/// Hardened pure-Rust `.safetensors` parser with caller-specified `max_file_bytes` bound,
+/// enforcing regular-file checks, TOCTOU-safe bounded reads, header limits, exact shape byte
+/// lengths, duplicate-key rejection, and non-overlapping `data_offsets`.
+pub(crate) fn parse_safetensors_file_with_limit(
+    path: &Path,
+    optional_prefix: Option<&str>,
+    max_file_bytes: u64,
+) -> Result<TensorMap> {
+    const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
 
     if cfg!(target_endian = "big") {
         return Err(EvalError::Config(
@@ -533,12 +545,12 @@ fn parse_safetensors_file(path: &Path, optional_prefix: Option<&str>) -> Result<
             path.display()
         )));
     }
-    if meta.len() > MAX_SAFETENSORS_FILE_BYTES {
+    if meta.len() > max_file_bytes {
         return Err(EvalError::Config(format!(
             "safetensors file `{}` size {} exceeds maximum allowed {} bytes",
             path.display(),
             meta.len(),
-            MAX_SAFETENSORS_FILE_BYTES
+            max_file_bytes
         )));
     }
 
@@ -549,7 +561,7 @@ fn parse_safetensors_file(path: &Path, optional_prefix: Option<&str>) -> Result<
         ))
     })?;
     let mut raw = Vec::new();
-    file.take(MAX_SAFETENSORS_FILE_BYTES + 1)
+    file.take(max_file_bytes.saturating_add(1))
         .read_to_end(&mut raw)
         .map_err(|e| {
             EvalError::Config(format!(
@@ -557,11 +569,11 @@ fn parse_safetensors_file(path: &Path, optional_prefix: Option<&str>) -> Result<
                 path.display()
             ))
         })?;
-    if (raw.len() as u64) > MAX_SAFETENSORS_FILE_BYTES {
+    if (raw.len() as u64) > max_file_bytes {
         return Err(EvalError::Config(format!(
             "safetensors file `{}` grew past maximum allowed {} bytes during read",
             path.display(),
-            MAX_SAFETENSORS_FILE_BYTES
+            max_file_bytes
         )));
     }
 

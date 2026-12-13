@@ -40,6 +40,8 @@ pub struct EvalProtocol {
     pub vlm_judge: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub face_id_backend: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clip_backend: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metric_impls: BTreeMap<String, String>,
 }
@@ -71,6 +73,7 @@ impl EvalProtocol {
             same_pod: true,
             vlm_judge: "disabled".to_owned(),
             face_id_backend: "disabled".to_owned(),
+            clip_backend: "disabled".to_owned(),
             metric_impls: BTreeMap::new(),
         }
     }
@@ -165,6 +168,10 @@ pub struct ItemEvalScore {
     pub subject_sim: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_text_sim: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_i_sim: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_t_sim: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_metrics: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -285,6 +292,10 @@ pub struct TrackAggregate {
     pub face_id: Option<MetricStats>,
     pub subject_sim: Option<MetricStats>,
     pub image_text_sim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_i_sim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_t_sim: Option<MetricStats>,
     pub ssim_luma: Option<MetricStats>,
     pub psnr_db: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +340,10 @@ pub struct ModelAggregate {
     pub face_id: Option<MetricStats>,
     pub subject_sim: Option<MetricStats>,
     pub image_text_sim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_i_sim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_t_sim: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_energy: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -426,6 +441,12 @@ pub fn aggregate_report(
                         .filter_map(|r| r.image_text_sim)
                         .collect::<Vec<_>>(),
                 ),
+                clip_i_sim: MetricStats::from_values(
+                    &ok_items.iter().filter_map(|r| r.clip_i_sim).collect::<Vec<_>>(),
+                ),
+                clip_t_sim: MetricStats::from_values(
+                    &ok_items.iter().filter_map(|r| r.clip_t_sim).collect::<Vec<_>>(),
+                ),
                 motion_energy: MetricStats::from_values(
                     &ok_items
                         .iter()
@@ -519,6 +540,12 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
                 .iter()
                 .filter_map(|r| r.image_text_sim)
                 .collect::<Vec<_>>(),
+        ),
+        clip_i_sim: MetricStats::from_values(
+            &ok_items.iter().filter_map(|r| r.clip_i_sim).collect::<Vec<_>>(),
+        ),
+        clip_t_sim: MetricStats::from_values(
+            &ok_items.iter().filter_map(|r| r.clip_t_sim).collect::<Vec<_>>(),
         ),
         ssim_luma: MetricStats::from_values(
             &ok_items

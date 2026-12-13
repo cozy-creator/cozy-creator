@@ -89,6 +89,8 @@ fn cli_bare_filenames_lora_forwarding_and_multi_model_label_refusal() {
         vlm: None,
         subject_sim: None,
         image_text_sim: None,
+        clip_i_sim: None,
+        clip_t_sim: None,
         extra_metrics: Default::default(),
         failure_flags: Vec::new(),
     };
@@ -268,6 +270,8 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
         }),
         subject_sim: None,
         image_text_sim: None,
+        clip_i_sim: None,
+        clip_t_sim: None,
         extra_metrics: Default::default(),
         failure_flags: Vec::new(),
     };

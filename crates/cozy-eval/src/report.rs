@@ -124,8 +124,15 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
             p.git_sha, p.runtime_version, p.machine, p.gpu_model
         ),
         format!(
-            "- **VLM Judge:** `{}` | **FaceID:** `{}` | **Protocol Digest:** `{}`",
-            p.vlm_judge, p.face_id_backend, report.protocol_digest
+            "- **VLM Judge:** `{}` | **FaceID:** `{}` | **CLIP:** `{}` | **Protocol Digest:** `{}`",
+            p.vlm_judge,
+            p.face_id_backend,
+            if p.clip_backend.is_empty() {
+                "disabled"
+            } else {
+                p.clip_backend.as_str()
+            },
+            report.protocol_digest
         ),
         format!("- **Timestamp (UTC):** `{}`", p.timestamp_utc),
         String::new(),
@@ -145,12 +152,24 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
             .aggregates
             .values()
             .any(|a| a.tracks.contains_key(&EvalTrack::VideoGeneration));
+    let has_clip = report
+        .aggregates
+        .values()
+        .any(|a| a.clip_i_sim.is_some() || a.clip_t_sim.is_some());
 
     lines.push("## Overall Leaderboard".to_owned());
     lines.push(String::new());
     if has_video {
-        lines.push("| Model | Pass | VIEScore O | T2I O | Ref O | Edit O | Video O | FaceID | Subject Sim | Motion | T-SSIM | Audio RMS (dBFS) | Copy-Paste Flags | Avg Time (s) |".to_owned());
-        lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+        if has_clip {
+            lines.push("| Model | Pass | VIEScore O | T2I O | Ref O | Edit O | Video O | FaceID | CLIP-I | CLIP-T | Subject Sim | Motion | T-SSIM | Audio RMS (dBFS) | Copy-Paste Flags | Avg Time (s) |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+        } else {
+            lines.push("| Model | Pass | VIEScore O | T2I O | Ref O | Edit O | Video O | FaceID | Subject Sim | Motion | T-SSIM | Audio RMS (dBFS) | Copy-Paste Flags | Avg Time (s) |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+        }
+    } else if has_clip {
+        lines.push("| Model | Pass | VIEScore O | T2I O | Ref O | Edit O | FaceID | CLIP-I | CLIP-T | Subject Sim | Diversity | Copy-Paste Flags | Avg Time (s) |".to_owned());
+        lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
     } else {
         lines.push("| Model | Pass | VIEScore O | T2I O | Ref O | Edit O | FaceID | Subject Sim | Diversity | Copy-Paste Flags | Avg Time (s) |".to_owned());
         lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
@@ -187,8 +206,52 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         let div = s.diversity.as_ref().map(|d| d.diversity_score);
 
         if has_video {
+            if has_clip {
+                lines.push(format!(
+                    "| `{}` | {}/{} ({:.0}%) | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    md_cell(m),
+                    s.passed,
+                    s.total,
+                    s.pass_rate * 100.0,
+                    fmt_stat(&s.vlm_overall, 2),
+                    fmt_opt(t2i_o, 2),
+                    fmt_opt(ref_o, 2),
+                    fmt_opt(edit_o, 2),
+                    fmt_opt(video_o, 2),
+                    fmt_stat(&s.face_id, 3),
+                    fmt_stat(&s.clip_i_sim, 3),
+                    fmt_stat(&s.clip_t_sim, 3),
+                    fmt_stat(&s.subject_sim, 3),
+                    fmt_stat(&s.motion_energy, 3),
+                    fmt_stat(&s.temporal_ssim, 3),
+                    fmt_stat(&s.audio_rms_dbfs, 1),
+                    cp_str,
+                    fmt_stat(&s.elapsed_s, 1),
+                ));
+            } else {
+                lines.push(format!(
+                    "| `{}` | {}/{} ({:.0}%) | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    md_cell(m),
+                    s.passed,
+                    s.total,
+                    s.pass_rate * 100.0,
+                    fmt_stat(&s.vlm_overall, 2),
+                    fmt_opt(t2i_o, 2),
+                    fmt_opt(ref_o, 2),
+                    fmt_opt(edit_o, 2),
+                    fmt_opt(video_o, 2),
+                    fmt_stat(&s.face_id, 3),
+                    fmt_stat(&s.subject_sim, 3),
+                    fmt_stat(&s.motion_energy, 3),
+                    fmt_stat(&s.temporal_ssim, 3),
+                    fmt_stat(&s.audio_rms_dbfs, 1),
+                    cp_str,
+                    fmt_stat(&s.elapsed_s, 1),
+                ));
+            }
+        } else if has_clip {
             lines.push(format!(
-                "| `{}` | {}/{} ({:.0}%) | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| `{}` | {}/{} ({:.0}%) | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 md_cell(m),
                 s.passed,
                 s.total,
@@ -197,12 +260,11 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 fmt_opt(t2i_o, 2),
                 fmt_opt(ref_o, 2),
                 fmt_opt(edit_o, 2),
-                fmt_opt(video_o, 2),
                 fmt_stat(&s.face_id, 3),
+                fmt_stat(&s.clip_i_sim, 3),
+                fmt_stat(&s.clip_t_sim, 3),
                 fmt_stat(&s.subject_sim, 3),
-                fmt_stat(&s.motion_energy, 3),
-                fmt_stat(&s.temporal_ssim, 3),
-                fmt_stat(&s.audio_rms_dbfs, 1),
+                fmt_opt(div, 3),
                 cp_str,
                 fmt_stat(&s.elapsed_s, 1),
             ));
@@ -231,8 +293,8 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         lines.push(format!("## {}", track.display_title()));
         lines.push(String::new());
         if track == EvalTrack::TextToImage {
-            lines.push("| Model | Pass | SC (mean/p10) | PQ (mean/p10) | O | Text Sim | Avg Time (s) |".to_owned());
-            lines.push("|---|---:|---:|---:|---:|---:|---:|".to_owned());
+            lines.push("| Model | Pass | SC (mean/p10) | PQ (mean/p10) | O | CLIP-T | Text Sim | Avg Time (s) |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|".to_owned());
             for m in &models_sorted {
                 if let Some(t) = report.aggregates[*m].tracks.get(&track) {
                     let sc = t
@@ -244,11 +306,12 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                         .as_ref()
                         .map_or("—".to_owned(), |x| format!("{:.2} / {:.2}", x.mean, x.p10));
                     lines.push(format!(
-                        "| `{}` | {}/{} | {sc} | {pq} | **{}** | {} | {} |",
+                        "| `{}` | {}/{} | {sc} | {pq} | **{}** | {} | {} | {} |",
                         md_cell(m),
                         t.passed,
                         t.total,
                         fmt_stat(&t.vlm_overall, 2),
+                        fmt_stat(&t.clip_t_sim, 3),
                         fmt_stat(&t.image_text_sim, 3),
                         fmt_stat(&t.elapsed_s, 1),
                     ));
@@ -285,8 +348,8 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 }
             }
         } else {
-            lines.push("| Model | Pass | SC | PQ | O | FaceID | Subject Sim | Mean SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
-            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            lines.push("| Model | Pass | SC | PQ | O | FaceID | CLIP-I | CLIP-T | Subject Sim | Mean SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
             for m in &models_sorted {
                 if let Some(t) = report.aggregates[*m].tracks.get(&track) {
                     let cp = t
@@ -300,7 +363,7 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                         "0".to_owned()
                     };
                     lines.push(format!(
-                        "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} |",
+                        "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} |",
                         md_cell(m),
                         t.passed,
                         t.total,
@@ -308,6 +371,8 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                         fmt_stat(&t.vlm_pq, 2),
                         fmt_stat(&t.vlm_overall, 2),
                         fmt_stat(&t.face_id, 3),
+                        fmt_stat(&t.clip_i_sim, 3),
+                        fmt_stat(&t.clip_t_sim, 3),
                         fmt_stat(&t.subject_sim, 3),
                         fmt_stat(&t.ssim_luma, 3),
                         fmt_stat(&t.psnr_db, 2),
