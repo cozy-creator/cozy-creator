@@ -1,11 +1,13 @@
-//! Exact SDXL scheduler math (`EulerDiscreteScheduler` and `DPMSolverMultistepScheduler`
-//! DPM++ 2M Karras), CFG blending, and micro-conditioning `time_ids` (`[H, W, 0, 0, H, W]`)
-//! sinusoidal embeddings.
+//! Exact SDXL scheduler math (`EulerDiscreteScheduler`, `DPMSolverMultistepScheduler`
+//! DPM++ 2M Karras, and `DDIMScheduler`), CFG blending, and micro-conditioning `time_ids`
+//! (`[H, W, 0, 0, H, W]`) sinusoidal embeddings.
 //!
-//! Matches HuggingFace Diffusers `EulerDiscreteScheduler` and `DPMSolverMultistepScheduler`
+//! Matches HuggingFace Diffusers `EulerDiscreteScheduler`, `DPMSolverMultistepScheduler`
 //! (`scaled_linear`, `beta_start = 0.00085`, `beta_end = 0.012`, `num_train_timesteps = 1000`,
-//! `algorithm_type = "dpmsolver++"`, `solver_order = 2`, `use_karras_sigmas = true`) and
-//! `UNet2DConditionModel` `Timesteps(flip_sin_to_cos=True, downscale_freq_shift=0)`.
+//! `algorithm_type = "dpmsolver++"`, `solver_order = 2`, `use_karras_sigmas = true`),
+//! `DDIMScheduler` (`steps_offset = 1`, `timestep_spacing = "leading"`, `clip_sample = false`,
+//! `set_alpha_to_one = false`), and `UNet2DConditionModel`
+//! `Timesteps(flip_sin_to_cos=True, downscale_freq_shift=0)`.
 
 use serde::{Deserialize, Serialize};
 use strassen::scheduler::f32_to_bf16_bits;
@@ -892,6 +894,320 @@ impl DpmSolverMultistepScheduler {
     }
 }
 
+// ============================================================================
+// DDIMScheduler (matching Diffusers SDXL & HiDiffusion η=1.0)
+// ============================================================================
+
+/// Configuration for [`DdimScheduler`] matching HuggingFace Diffusers `DDIMScheduler`.
+///
+/// Defaults match `stabilityai/sdxl` `scheduler_config.json` + HiDiffusion (`scaled_linear`,
+/// `beta_start = 0.00085`, `beta_end = 0.012`, `num_train_timesteps = 1000`,
+/// `timestep_spacing = Leading`, `steps_offset = 1`, `clip_sample = false`,
+/// `set_alpha_to_one = false`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DdimSchedulerConfig {
+    pub num_train_timesteps: usize,
+    pub beta_start: f64,
+    pub beta_end: f64,
+    pub prediction_type: PredictionType,
+    pub timestep_spacing: TimestepSpacing,
+    #[serde(default = "default_sdxl_steps_offset")]
+    pub steps_offset: usize,
+    pub clip_sample: bool,
+    pub clip_sample_range: f64,
+    pub set_alpha_to_one: bool,
+}
+
+impl Default for DdimSchedulerConfig {
+    fn default() -> Self {
+        Self::sdxl_ddim()
+    }
+}
+
+impl DdimSchedulerConfig {
+    /// Standard SDXL `DDIMScheduler` (`leading`, `steps_offset = 1`, `clip_sample = false`,
+    /// `set_alpha_to_one = false`, `epsilon` prediction).
+    pub fn sdxl_ddim() -> Self {
+        Self {
+            num_train_timesteps: SDXL_NUM_TRAIN_TIMESTEPS,
+            beta_start: SDXL_BETA_START,
+            beta_end: SDXL_BETA_END,
+            prediction_type: PredictionType::Epsilon,
+            timestep_spacing: TimestepSpacing::Leading,
+            steps_offset: 1,
+            clip_sample: false,
+            clip_sample_range: 1.0,
+            set_alpha_to_one: false,
+        }
+    }
+
+    /// SDXL `DDIMScheduler` configured for `v_prediction` checkpoints.
+    pub fn sdxl_ddim_v_prediction() -> Self {
+        Self {
+            prediction_type: PredictionType::VPrediction,
+            ..Self::sdxl_ddim()
+        }
+    }
+
+    /// Compute the exact `scaled_linear` discrete `alphas_cumprod[0..N]` table in FP64.
+    pub fn alphas_cumprod(&self) -> Vec<f64> {
+        scaled_linear_alphas_cumprod(self.num_train_timesteps, self.beta_start, self.beta_end)
+    }
+}
+
+/// Pure-Rust HuggingFace Diffusers `DDIMScheduler` supporting both deterministic DDIM (`eta = 0.0`)
+/// and stochastic DDIM (`eta = 1.0`, used by HiDiffusion), `Epsilon` and `VPrediction`, and
+/// img2img (`img2img_start_step` + `add_noise`).
+#[derive(Debug, Clone)]
+pub struct DdimScheduler {
+    config: DdimSchedulerConfig,
+    alphas_cumprod: Vec<f64>,
+    final_alpha_cumprod: f64,
+    timesteps: Vec<usize>,
+}
+
+impl DdimScheduler {
+    /// Construct a new `DdimScheduler` and precompute its `alphas_cumprod` table.
+    pub fn new(config: DdimSchedulerConfig) -> Self {
+        let alphas_cumprod = config.alphas_cumprod();
+        let final_alpha_cumprod = if config.set_alpha_to_one {
+            1.0
+        } else {
+            alphas_cumprod[0]
+        };
+        Self {
+            config,
+            alphas_cumprod,
+            final_alpha_cumprod,
+            timesteps: Vec::new(),
+        }
+    }
+
+    /// Construct an SDXL `DDIMScheduler` initialized for `num_inference_steps`.
+    pub fn sdxl_ddim(num_inference_steps: usize) -> Self {
+        let mut sched = Self::new(DdimSchedulerConfig::sdxl_ddim());
+        sched.set_timesteps(num_inference_steps);
+        sched
+    }
+
+    /// Scheduler configuration.
+    #[inline]
+    pub fn config(&self) -> &DdimSchedulerConfig {
+        &self.config
+    }
+
+    /// Full training `alphas_cumprod[0..num_train_timesteps]` table (FP64).
+    #[inline]
+    pub fn alphas_cumprod(&self) -> &[f64] {
+        &self.alphas_cumprod
+    }
+
+    /// Final cumulative alpha (`1.0` if `set_alpha_to_one`, else `alphas_cumprod[0]`).
+    #[inline]
+    pub fn final_alpha_cumprod(&self) -> f64 {
+        self.final_alpha_cumprod
+    }
+
+    /// Active discrete inference timesteps `t[0..steps]` in descending order.
+    #[inline]
+    pub fn timesteps(&self) -> &[usize] {
+        &self.timesteps
+    }
+
+    /// Number of configured inference steps (`timesteps().len()`).
+    #[inline]
+    pub fn num_inference_steps(&self) -> usize {
+        self.timesteps.len()
+    }
+
+    /// Standard deviation of the initial noise distribution (`1.0` for DDIM).
+    #[inline]
+    pub fn init_noise_sigma(&self) -> f64 {
+        1.0
+    }
+
+    /// Compute the starting step index for img2img given `strength` in `(0.0, 1.0]`.
+    #[inline]
+    pub fn img2img_start_step(&self, strength: f64) -> usize {
+        let steps = self.timesteps.len();
+        if steps == 0 {
+            return 0;
+        }
+        let active = ((steps as f64) * strength.clamp(0.0, 1.0))
+            .floor()
+            .clamp(1.0, steps as f64) as usize;
+        steps - active
+    }
+
+    /// Precompute discrete inference timesteps matching Diffusers `DDIMScheduler.set_timesteps`.
+    pub fn set_timesteps(&mut self, num_inference_steps: usize) {
+        let steps = num_inference_steps.max(1);
+        let n = self.config.num_train_timesteps.max(2);
+        self.timesteps = match self.config.timestep_spacing {
+            TimestepSpacing::Leading => {
+                let step_ratio = n / steps;
+                (0..steps)
+                    .rev()
+                    .map(|i| (i * step_ratio + self.config.steps_offset).min(n - 1))
+                    .collect()
+            }
+            TimestepSpacing::Linspace => {
+                if steps == 1 {
+                    vec![n - 1]
+                } else {
+                    (0..steps)
+                        .map(|i| {
+                            let t = ((n - 1) as f64) * (1.0 - (i as f64) / ((steps - 1) as f64));
+                            (t.round_ties_even() as usize).min(n - 1)
+                        })
+                        .collect()
+                }
+            }
+            TimestepSpacing::Trailing => {
+                let step_ratio = (n as f64) / (steps as f64);
+                (0..steps)
+                    .map(|i| {
+                        let v = (n as f64) - (i as f64) * step_ratio;
+                        (v.round_ties_even() - 1.0).clamp(0.0, (n - 1) as f64) as usize
+                    })
+                    .collect()
+            }
+        };
+    }
+
+    /// Scale model input before passing to the UNet (identity for DDIM).
+    #[inline]
+    pub fn scale_model_input<'a>(&self, sample: &'a [f32], _step_idx: usize) -> &'a [f32] {
+        sample
+    }
+
+    /// Forward-noise `clean_latents` to `step_idx` matching Diffusers `DDIMScheduler.add_noise`:
+    /// `noisy = sqrt(alpha_bar_t) * clean + sqrt(1 - alpha_bar_t) * noise`.
+    pub fn add_noise(&self, clean_latents: &[f32], noise: &[f32], step_idx: usize) -> Vec<f32> {
+        let mut out = vec![0.0_f32; clean_latents.len()];
+        self.add_noise_into(clean_latents, noise, step_idx, &mut out);
+        out
+    }
+
+    /// Zero-allocation version of [`Self::add_noise`].
+    pub fn add_noise_into(
+        &self,
+        clean_latents: &[f32],
+        noise: &[f32],
+        step_idx: usize,
+        out: &mut [f32],
+    ) {
+        assert_eq!(clean_latents.len(), noise.len());
+        assert_eq!(clean_latents.len(), out.len());
+        assert!(
+            step_idx < self.timesteps.len(),
+            "step_idx ({step_idx}) out of bounds for {} inference steps",
+            self.timesteps.len()
+        );
+        let alpha_prod_t = self.alphas_cumprod[self.timesteps[step_idx]];
+        let sqrt_alpha = alpha_prod_t.sqrt();
+        let sqrt_one_minus_alpha = (1.0 - alpha_prod_t).sqrt();
+        for ((dst, &clean), &eps) in out.iter_mut().zip(clean_latents.iter()).zip(noise.iter()) {
+            *dst = (sqrt_alpha * f64::from(clean) + sqrt_one_minus_alpha * f64::from(eps)) as f32;
+        }
+    }
+
+    /// Exact Diffusers `DDIMScheduler._get_variance(timestep, prev_timestep)`.
+    #[inline]
+    pub fn variance(&self, timestep: usize, prev_timestep: isize) -> f64 {
+        let alpha_prod_t = self.alphas_cumprod[timestep];
+        let alpha_prod_t_prev = if prev_timestep >= 0 {
+            self.alphas_cumprod[prev_timestep as usize]
+        } else {
+            self.final_alpha_cumprod
+        };
+        let beta_prod_t = 1.0 - alpha_prod_t;
+        let beta_prod_t_prev = 1.0 - alpha_prod_t_prev;
+        ((beta_prod_t_prev / beta_prod_t) * (1.0 - alpha_prod_t / alpha_prod_t_prev)).max(0.0)
+    }
+
+    /// Execute one exact Diffusers `DDIMScheduler.step` update at `step_idx` with stochasticity
+    /// parameter `eta` (`0.0` = deterministic DDIM, `1.0` = HiDiffusion stochastic DDIM) and
+    /// optional unit Gaussian `variance_noise` (applied when `eta > 0.0`).
+    pub fn step(
+        &self,
+        model_output: &[f32],
+        step_idx: usize,
+        sample: &[f32],
+        eta: f64,
+        variance_noise: Option<&[f32]>,
+    ) -> Vec<f32> {
+        let mut next = sample.to_vec();
+        self.step_in_place(&mut next, model_output, step_idx, eta, variance_noise);
+        next
+    }
+
+    /// In-place version of [`Self::step`].
+    pub fn step_in_place(
+        &self,
+        sample: &mut [f32],
+        model_output: &[f32],
+        step_idx: usize,
+        eta: f64,
+        variance_noise: Option<&[f32]>,
+    ) {
+        assert_eq!(sample.len(), model_output.len());
+        assert!(
+            step_idx < self.timesteps.len(),
+            "step_idx ({step_idx}) out of bounds for {} inference steps",
+            self.timesteps.len()
+        );
+        if let Some(vn) = variance_noise {
+            assert_eq!(sample.len(), vn.len());
+        }
+
+        let steps = self.timesteps.len();
+        let n = self.config.num_train_timesteps.max(2);
+        let timestep = self.timesteps[step_idx];
+        let prev_timestep = (timestep as isize) - ((n / steps) as isize);
+
+        let alpha_prod_t = self.alphas_cumprod[timestep];
+        let alpha_prod_t_prev = if prev_timestep >= 0 {
+            self.alphas_cumprod[prev_timestep as usize]
+        } else {
+            self.final_alpha_cumprod
+        };
+        let beta_prod_t = 1.0 - alpha_prod_t;
+        let sqrt_alpha_t = alpha_prod_t.sqrt();
+        let sqrt_beta_t = beta_prod_t.sqrt();
+        let sqrt_alpha_prev = alpha_prod_t_prev.sqrt();
+
+        let variance = self.variance(timestep, prev_timestep);
+        let std_dev_t = eta * variance.sqrt();
+        let dir_coeff = (1.0 - alpha_prod_t_prev - std_dev_t * std_dev_t)
+            .max(0.0)
+            .sqrt();
+
+        let clip_range = self.config.clip_sample_range;
+        let apply_noise = eta > 0.0 && std_dev_t > 0.0;
+
+        for (i, (x, &mo)) in sample.iter_mut().zip(model_output.iter()).enumerate() {
+            let xf = f64::from(*x);
+            let mof = f64::from(mo);
+            let (mut pred_x0, pred_eps) = match self.config.prediction_type {
+                PredictionType::Epsilon => ((xf - sqrt_beta_t * mof) / sqrt_alpha_t, mof),
+                PredictionType::VPrediction => (
+                    sqrt_alpha_t * xf - sqrt_beta_t * mof,
+                    sqrt_alpha_t * mof + sqrt_beta_t * xf,
+                ),
+            };
+            if self.config.clip_sample {
+                pred_x0 = pred_x0.clamp(-clip_range, clip_range);
+            }
+            let mut prev = sqrt_alpha_prev * pred_x0 + dir_coeff * pred_eps;
+            if apply_noise && let Some(vn) = variance_noise {
+                prev += std_dev_t * f64::from(vn[i]);
+            }
+            *x = prev as f32;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1327,6 +1643,135 @@ mod tests {
                 euler_discrete_step_f32(&mut x, &mo, s, s_next, pred);
             }
             assert_slice_close(&x, &x0_true, 1e-4, &format!("euler_f32_{pred:?}"));
+        }
+    }
+
+    #[test]
+    fn ddim_30_step_schedule_matches_diffusers_sdxl_config() {
+        let sched = DdimScheduler::sdxl_ddim(30);
+        assert_eq!(sched.num_inference_steps(), 30);
+        assert_eq!(sched.init_noise_sigma(), 1.0);
+        assert!(!sched.config().clip_sample);
+        assert!(!sched.config().set_alpha_to_one);
+        assert_eq!(sched.config().steps_offset, 1);
+        assert_eq!(sched.config().timestep_spacing, TimestepSpacing::Leading);
+        assert_eq!(sched.final_alpha_cumprod(), sched.alphas_cumprod()[0]);
+
+        // Exact Diffusers DDIMScheduler (num_train_timesteps=1000, steps=30, leading, offset=1):
+        // step_ratio = 1000 // 30 = 33 -> [958, 925, 892, ..., 67, 34, 1].
+        let expected: Vec<usize> = (0..30).rev().map(|i| i * 33 + 1).collect();
+        assert_eq!(sched.timesteps(), expected.as_slice());
+        assert_eq!(sched.timesteps()[0], 958);
+        assert_eq!(sched.timesteps()[1], 925);
+        assert_eq!(sched.timesteps()[28], 34);
+        assert_eq!(sched.timesteps()[29], 1);
+
+        assert_eq!(sched.img2img_start_step(0.2), 24);
+        assert_eq!(sched.img2img_start_step(1.0), 0);
+
+        let sample = [1.0_f32, -2.0, 0.5, 3.0];
+        assert_eq!(sched.scale_model_input(&sample, 0), &sample);
+    }
+
+    #[test]
+    fn ddim_eta_zero_vs_eta_one_and_epsilon_vs_v_prediction_consistency() {
+        let sched_eps = DdimScheduler::sdxl_ddim(30);
+        let mut sched_v = DdimScheduler::new(DdimSchedulerConfig::sdxl_ddim_v_prediction());
+        sched_v.set_timesteps(30);
+
+        let x0_true = [0.5_f32, -1.25, 0.75, 2.0];
+        let eps_true = [-0.4_f32, 0.8, 0.2, -0.6];
+        let var_noise = [0.3_f32, -0.9, 1.1, -0.2];
+
+        for step_idx in [0usize, 5, 15, 28, 29] {
+            let t = sched_eps.timesteps()[step_idx];
+            let alpha_t = sched_eps.alphas_cumprod()[t];
+            let sqrt_a = alpha_t.sqrt();
+            let sqrt_b = (1.0 - alpha_t).sqrt();
+
+            let x_t = sched_eps.add_noise(&x0_true, &eps_true, step_idx);
+            let v_true: Vec<f32> = x0_true
+                .iter()
+                .zip(eps_true.iter())
+                .map(|(&x0, &e)| (sqrt_a * f64::from(e) - sqrt_b * f64::from(x0)) as f32)
+                .collect();
+
+            // eta=0.0 ignores variance_noise and matches between Epsilon and VPrediction.
+            let det_none = sched_eps.step(&eps_true, step_idx, &x_t, 0.0, None);
+            let det_with_vn = sched_eps.step(&eps_true, step_idx, &x_t, 0.0, Some(&var_noise));
+            assert_eq!(det_none, det_with_vn);
+
+            let det_v = sched_v.step(&v_true, step_idx, &x_t, 0.0, None);
+            assert_slice_close(&det_none, &det_v, 1e-5, &format!("ddim_eta0_step{step_idx}"));
+
+            // eta=1.0 adds stochastic variance_noise and matches between Epsilon and VPrediction.
+            let stoch_eps = sched_eps.step(&eps_true, step_idx, &x_t, 1.0, Some(&var_noise));
+            let stoch_v = sched_v.step(&v_true, step_idx, &x_t, 1.0, Some(&var_noise));
+            assert_slice_close(&stoch_eps, &stoch_v, 1e-5, &format!("ddim_eta1_step{step_idx}"));
+
+            // Stochastic eta=1.0 step strictly differs from deterministic eta=0.0 step.
+            let diff = det_none
+                .iter()
+                .zip(stoch_eps.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                diff > 1e-4,
+                "DDIM eta=1.0 must differ from eta=0.0 at step {step_idx} (diff={diff})"
+            );
+        }
+    }
+
+    #[test]
+    fn ddim_30_step_converges_on_analytic_linear_field() {
+        let x0_true = [0.5_f32, -1.25, 0.75, 2.0];
+        let eps_true = [-0.4_f32, 0.8, 0.2, -0.6];
+
+        for set_alpha_to_one in [false, true] {
+            for pred in [PredictionType::Epsilon, PredictionType::VPrediction] {
+                let mut sched = DdimScheduler::new(DdimSchedulerConfig {
+                    prediction_type: pred,
+                    set_alpha_to_one,
+                    ..DdimSchedulerConfig::sdxl_ddim()
+                });
+                sched.set_timesteps(30);
+                let mut x = sched.add_noise(&x0_true, &eps_true, 0);
+                for step_idx in 0..sched.num_inference_steps() {
+                    let t = sched.timesteps()[step_idx];
+                    let alpha_t = sched.alphas_cumprod()[t];
+                    let sqrt_a = alpha_t.sqrt();
+                    let sqrt_b = (1.0 - alpha_t).sqrt();
+                    let mo: Vec<f32> = x
+                        .iter()
+                        .zip(x0_true.iter())
+                        .map(|(&xi, &x0)| {
+                            let eps_est = (f64::from(xi) - sqrt_a * f64::from(x0)) / sqrt_b;
+                            match pred {
+                                PredictionType::Epsilon => eps_est as f32,
+                                PredictionType::VPrediction => {
+                                    (sqrt_a * eps_est - sqrt_b * f64::from(x0)) as f32
+                                }
+                            }
+                        })
+                        .collect();
+                    sched.step_in_place(&mut x, &mo, step_idx, 0.0, None);
+                }
+                let final_a = sched.final_alpha_cumprod();
+                let expected: Vec<f32> = x0_true
+                    .iter()
+                    .zip(eps_true.iter())
+                    .map(|(&x0, &e)| {
+                        (final_a.sqrt() * f64::from(x0) + (1.0 - final_a).sqrt() * f64::from(e))
+                            as f32
+                    })
+                    .collect();
+                assert_slice_close(
+                    &x,
+                    &expected,
+                    1e-5,
+                    &format!("ddim_analytic_{pred:?}_alpha1_{set_alpha_to_one}"),
+                );
+            }
         }
     }
 }

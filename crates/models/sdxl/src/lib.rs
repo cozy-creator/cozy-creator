@@ -12,6 +12,7 @@
 
 pub mod clip;
 pub mod controlnet;
+pub mod hidiffusion;
 pub mod inpaint;
 pub mod ip_adapter;
 pub mod options;
@@ -38,11 +39,15 @@ pub use crate::inpaint::{
     prepare_inpaint_masks, restore_rgb_u8, validate_inpaint_unet_channels,
     validate_inpaint_unet_config,
 };
+pub use crate::hidiffusion::{
+    HiDiffusionConfig, HiDiffusionStep, RaunetMode, SDXL_HIDIFFUSION_DEFAULT_GUIDANCE,
+    SDXL_HIDIFFUSION_DEFAULT_STEPS, SDXL_HIDIFFUSION_NATIVE_MEGAPIXELS,
+    SDXL_HIDIFFUSION_NATIVE_PIXELS, SDXL_HIDIFFUSION_NEGATIVE,
+};
 pub use crate::options::{
-    SDXL_OWNER_DECISION_TAG, SDXL_RETIRED_FACEID_KEYS, SDXL_RETIRED_HIDIFFUSION_KEYS,
-    parse_sdxl_quant_policy, sdxl_clip_safe_quant_policy, sdxl_unet_default_quant_policy,
-    sdxl_vae_safe_quant_policy, validate_sdxl_option_keys, validate_sdxl_request_map,
-    validate_sdxl_request_options,
+    SDXL_OWNER_DECISION_TAG, SDXL_RETIRED_FACEID_KEYS, parse_sdxl_quant_policy,
+    sdxl_clip_safe_quant_policy, sdxl_unet_default_quant_policy, sdxl_vae_safe_quant_policy,
+    validate_sdxl_option_keys, validate_sdxl_request_map, validate_sdxl_request_options,
 };
 pub use crate::png::{
     ImageOutputFormat, WEBP_VP8L_MAX_DIMENSION, WebpHeader, decode_webp_lossless_header,
@@ -76,7 +81,8 @@ pub use crate::ip_adapter::{
     sdxl_ip_adapter_site_map,
 };
 pub use crate::scheduler::{
-    DpmSolverMultistepConfig, DpmSolverMultistepScheduler, FinalSigmasType, PredictionType,
+    DdimScheduler, DdimSchedulerConfig, DpmSolverMultistepConfig, DpmSolverMultistepScheduler,
+    FinalSigmasType, PredictionType,
 };
 pub use crate::vae::{
     VaeConfig, VaeDecoder, VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeTileConfig,
@@ -560,6 +566,7 @@ impl BasicTransformerBlock {
             hw,
             text_tokens,
             ip_site,
+            None,
         )
     }
 
@@ -574,21 +581,95 @@ impl BasicTransformerBlock {
         hw: usize,
         text_tokens: usize,
         ip_site: Option<(&IpAdapterAttnSite, &Tensor, usize, f32)>,
+        msw_msa: Option<(usize, usize, usize, usize)>,
     ) -> strassen::Result<()> {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
         let c = h * hd;
         let rows = batch * hw;
-        // Self-attention (shared ConvRot-256 INT8 pre-quantization across Q/K/V)
+        // Self-attention (shared ConvRot-256 INT8 pre-quantization across Q/K/V,
+        // with optional HiDiffusion MSW-MSA 2×2 shifted window attention).
         ctx.scope(|s| {
             let n = self.norm1.forward(s, x)?;
-            let n_prep =
-                Linear::prepare_int8_input(s, &n, &[&self.attn1_q, &self.attn1_k, &self.attn1_v])?;
-            let q = self.attn1_q.forward_prepared(s, &n_prep)?.view([batch, hw, h, hd])?;
-            let k = self.attn1_k.forward_prepared(s, &n_prep)?.view([batch, hw, h, hd])?;
-            let v = self.attn1_v.forward_prepared(s, &n_prep)?.view([batch, hw, h, hd])?;
-            let ao = self.attn.forward(s, &q, &k, &v, AttnSpec::new())?.view([rows, c])?;
-            let proj = self.attn1_out.forward(s, &ao)?;
-            nn::add_in_place(s, x, &proj)
+            if let Some((h_in, w_in, shift_h, shift_w)) = msw_msa {
+                let win_h = h_in.div_ceil(2);
+                let win_w = w_in.div_ceil(2);
+                let hp = win_h * 2;
+                let wp = win_w * 2;
+                let n_3d = if h_in != hp || w_in != wp {
+                    let n_nhwc = n.view([batch, h_in, w_in, c])?.with_layout(Layout::Nhwc);
+                    crate::hidiffusion::bicubic_upsample_nhwc(s, &n_nhwc, hp, wp)?
+                        .view([batch, hp * wp, c])?
+                } else {
+                    n.view([batch, h_in * w_in, c])?
+                };
+                let win_in = nn::window_partition_shift(
+                    s, &n_3d, hp, wp, hp, wp, win_h, win_w, shift_h, shift_w,
+                )?;
+                let win_batch = batch * 4;
+                let win_tokens = win_h * win_w;
+                let win_rows = win_batch * win_tokens;
+                let win_flat = win_in.view([win_rows, c])?;
+                let n_prep = Linear::prepare_int8_input(
+                    s,
+                    &win_flat,
+                    &[&self.attn1_q, &self.attn1_k, &self.attn1_v],
+                )?;
+                let q = self
+                    .attn1_q
+                    .forward_prepared(s, &n_prep)?
+                    .view([win_batch, win_tokens, h, hd])?;
+                let k = self
+                    .attn1_k
+                    .forward_prepared(s, &n_prep)?
+                    .view([win_batch, win_tokens, h, hd])?;
+                let v = self
+                    .attn1_v
+                    .forward_prepared(s, &n_prep)?
+                    .view([win_batch, win_tokens, h, hd])?;
+                let ao = self
+                    .attn
+                    .forward(s, &q, &k, &v, AttnSpec::new())?
+                    .view([win_rows, c])?;
+                let proj_win = self
+                    .attn1_out
+                    .forward(s, &ao)?
+                    .view([win_batch, win_tokens, c])?;
+                let unpart = nn::window_unpartition_unshift(
+                    s, &proj_win, batch, hp, wp, hp, wp, win_h, win_w, shift_h, shift_w,
+                )?;
+                let ao_flat = if h_in != hp || w_in != wp {
+                    let u_nhwc = unpart.view([batch, hp, wp, c])?.with_layout(Layout::Nhwc);
+                    crate::hidiffusion::bicubic_upsample_nhwc(s, &u_nhwc, h_in, w_in)?
+                        .view([rows, c])?
+                } else {
+                    unpart.view([rows, c])?
+                };
+                nn::add_in_place(s, x, &ao_flat)
+            } else {
+                let n_prep = Linear::prepare_int8_input(
+                    s,
+                    &n,
+                    &[&self.attn1_q, &self.attn1_k, &self.attn1_v],
+                )?;
+                let q = self
+                    .attn1_q
+                    .forward_prepared(s, &n_prep)?
+                    .view([batch, hw, h, hd])?;
+                let k = self
+                    .attn1_k
+                    .forward_prepared(s, &n_prep)?
+                    .view([batch, hw, h, hd])?;
+                let v = self
+                    .attn1_v
+                    .forward_prepared(s, &n_prep)?
+                    .view([batch, hw, h, hd])?;
+                let ao = self
+                    .attn
+                    .forward(s, &q, &k, &v, AttnSpec::new())?
+                    .view([rows, c])?;
+                let proj = self.attn1_out.forward(s, &ao)?;
+                nn::add_in_place(s, x, &proj)
+            }
         })?;
         // Cross-attention (+ optional IP-Adapter Plus decoupled cross-attention steering)
         ctx.scope(|s| {
@@ -709,6 +790,20 @@ impl Transformer2DModel {
         text_tokens: usize,
         ip: Option<(SdxlStageKind, &[IpAdapterAttnSite], &Tensor, usize, &IpAdapterScale)>,
     ) -> strassen::Result<Tensor> {
+        self.forward_with_conditioning(ctx, x, prompt_embeds, text_tokens, ip, None)
+    }
+
+    /// Execute `Transformer2DModel` with optional IP-Adapter Plus cross-attention sites and
+    /// optional HiDiffusion MSW-MSA window attention context `(seed, step_idx, base_window_idx)`.
+    pub fn forward_with_conditioning(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        prompt_embeds: &Tensor,
+        text_tokens: usize,
+        ip: Option<(SdxlStageKind, &[IpAdapterAttnSite], &Tensor, usize, &IpAdapterScale)>,
+        msw_msa_ctx: Option<(u64, usize, usize)>,
+    ) -> strassen::Result<Tensor> {
         let is_nhwc = x.layout() == Layout::Nhwc;
         let (b, c, h, w) = if is_nhwc {
             (x.dim(0)?, x.dim(3)?, x.dim(1)?, x.dim(2)?)
@@ -753,6 +848,18 @@ impl Transformer2DModel {
                         scale.scale_for(stage_kind, site.site_ordinal),
                     )
                 });
+                let msw_msa = msw_msa_ctx.map(|(seed, step_idx, base_window_idx)| {
+                    let win_h = h.div_ceil(2);
+                    let win_w = w.div_ceil(2);
+                    let (sh, sw) = crate::hidiffusion::msw_msa_shift(
+                        seed,
+                        step_idx,
+                        base_window_idx + blk_idx,
+                        win_h,
+                        win_w,
+                    );
+                    (h, w, sh, sw)
+                });
                 tb.forward_in_place_inner(
                     s,
                     &mut hidden,
@@ -762,6 +869,7 @@ impl Transformer2DModel {
                     hw,
                     text_tokens,
                     ip_site,
+                    msw_msa,
                 )?;
             }
             let mut proj = if is_nhwc {
@@ -1068,6 +1176,25 @@ impl SdxlStepState {
             .view([b, h, w, c])?
             .with_layout(Layout::Nhwc))
     }
+
+    fn view_skip_nhwc(
+        buf: &Tensor,
+        b: usize,
+        h: usize,
+        w: usize,
+        c: usize,
+    ) -> strassen::Result<Tensor> {
+        if buf.shape() == [b, h, w, c].as_slice() && buf.layout() == Layout::Nhwc {
+            return Ok(buf.clone());
+        }
+        let total = buf.numel();
+        let need = b * h * w * c;
+        Ok(buf
+            .view([total])?
+            .narrow(0, 0, need)?
+            .view([b, h, w, c])?
+            .with_layout(Layout::Nhwc))
+    }
 }
 
 /// Complete executable SDXL UNet on `strassen::v1` (runs identically on CPU & CUDA).
@@ -1186,6 +1313,7 @@ impl SdxlUnet {
             None,
             residuals,
             ip_adapter,
+            None,
         )?;
 
         let c0 = self.config.block_out_channels[0] as usize;
@@ -1337,6 +1465,7 @@ impl SdxlUnet {
             Some(sigma),
             residuals,
             ip_adapter,
+            None,
         )?;
 
         let c0 = self.config.block_out_channels[0] as usize;
@@ -1398,6 +1527,31 @@ impl SdxlUnet {
         residuals: Option<&ControlNetResiduals>,
         ip_adapter: Option<&IpAdapterSteering<'_>>,
     ) -> strassen::Result<()> {
+        self.predict_cfg_noise_with_hidiffusion(
+            ctx, state, graphs, timestep, sigma, guidance, residuals, ip_adapter, None,
+        )
+    }
+
+    /// Execute one SDXL UNet forward pass + CFG blend with optional [`ControlNetResiduals`],
+    /// [`IpAdapterSteering`], and [`HiDiffusionStep`] (RAU-Net + MSW-MSA), writing the raw
+    /// CFG-blended model prediction directly into `state.latent_x` for lossless FP32 scheduler
+    /// accumulation.
+    ///
+    /// When `hidiffusion` is `Some(_)`, CUDA `StepGraph` capture/replay is bypassed for the step
+    /// because MSW-MSA shift offsets and RAU-Net spatial dimensions vary per step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_cfg_noise_with_hidiffusion(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        timestep: f64,
+        sigma: f64,
+        guidance: f32,
+        residuals: Option<&ControlNetResiduals>,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+        hidiffusion: Option<HiDiffusionStep>,
+    ) -> strassen::Result<()> {
         if self.config.in_channels != self.config.out_channels {
             return Err(strassen::Error::Config(format!(
                 "SdxlUnet::predict_cfg_noise requires in_channels == out_channels (got in_channels={}, out_channels={}); \
@@ -1415,6 +1569,7 @@ impl SdxlUnet {
             Some(sigma),
             residuals,
             ip_adapter,
+            hidiffusion,
         )?;
 
         let c0 = self.config.block_out_channels[0] as usize;
@@ -1448,6 +1603,41 @@ impl SdxlUnet {
         sigma_for_latent: Option<f64>,
         residuals: Option<&ControlNetResiduals>,
         ip_adapter: Option<&IpAdapterSteering<'_>>,
+        hidiffusion: Option<HiDiffusionStep>,
+    ) -> strassen::Result<()> {
+        let raunet = match hidiffusion {
+            Some(hd) if hd.config.apply_raunet => {
+                RaunetMode::for_sdxl(state.h0, state.w0, hd.step_idx, hd.total_steps)
+            }
+            _ => RaunetMode::default(),
+        };
+        self.run_unet_stages_with_raunet(
+            ctx,
+            state,
+            graphs,
+            explicit_sample,
+            timestep,
+            sigma_for_latent,
+            residuals,
+            ip_adapter,
+            hidiffusion,
+            raunet,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_unet_stages_with_raunet(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        explicit_sample: Option<&Tensor>,
+        timestep: f64,
+        sigma_for_latent: Option<f64>,
+        residuals: Option<&ControlNetResiduals>,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+        hidiffusion: Option<HiDiffusionStep>,
+        raunet: RaunetMode,
     ) -> strassen::Result<()> {
         let [c0, c1, c2] = [
             self.config.block_out_channels[0] as usize,
@@ -1456,6 +1646,12 @@ impl SdxlUnet {
         ];
         let (b, h0, w0, tt) = (state.batch, state.h0, state.w0, state.text_tokens);
         if let Some(res) = residuals {
+            if raunet.pool_down1 || raunet.stride4_down1 {
+                return Err(strassen::Error::Config(
+                    "ControlNet residuals cannot be combined with HiDiffusion RAU-Net spatial scaling"
+                        .into(),
+                ));
+            }
             res.validate_for_unet(&self.config, b, h0, w0)?;
         }
         let validated_ip = match ip_adapter {
@@ -1471,6 +1667,18 @@ impl SdxlUnet {
         };
         let (h1, w1) = ((h0 / 2).max(1), (w0 / 2).max(1));
         let (h2, w2) = ((h1 / 2).max(1), (w1 / 2).max(1));
+        let (hp1, wp1) = if raunet.pool_down1 {
+            (h1.div_ceil(2), w1.div_ceil(2))
+        } else {
+            (h1, w1)
+        };
+        let (h2_eff, w2_eff) = if raunet.stride4_down1 {
+            (hp1.div_ceil(4), wp1.div_ceil(4))
+        } else if raunet.pool_down1 {
+            (hp1.div_ceil(2), wp1.div_ceil(2))
+        } else {
+            (h2, w2)
+        };
         let ip_len_geom = validated_ip.as_ref().map_or(0, |(_, _, l)| *l);
         let ip_scale_fp = validated_ip
             .as_ref()
@@ -1488,6 +1696,9 @@ impl SdxlUnet {
             ip_len_geom,
             (ip_scale_fp & 0xffff_ffff) as usize,
             (ip_scale_fp >> 32) as usize,
+            usize::from(hidiffusion.is_some()),
+            usize::from(raunet.pool_down1),
+            usize::from(raunet.stride4_down1),
         ]);
 
         // 1. Pinned prefix: time_embedding, add_embedding, conv_in -> cur_a + skip[0].
@@ -1540,20 +1751,23 @@ impl SdxlUnet {
         })?;
 
         // 2. All 13 sequential stages via `StreamedBlocks` + `StepGraph` (ping-pong `cur_a` <-> `cur_b`).
+        //    When HiDiffusion is active, bypass CUDA graph capture because MSW-MSA shift offsets
+        //    and RAU-Net spatial geometry vary per step.
+        let stage_graphs = if hidiffusion.is_some() { None } else { graphs };
         let io_dims: [(usize, usize, usize, usize, usize, usize); 13] = [
-            (c0, h0, w0, c0, h1, w1), // 0: Down0Conv
-            (c0, h1, w1, c1, h1, w1), // 1: Down1Stage0
-            (c1, h1, w1, c1, h2, w2), // 2: Down1Stage1
-            (c1, h2, w2, c2, h2, w2), // 3: Down2Stage0
-            (c2, h2, w2, c2, h2, w2), // 4: Down2Stage1
-            (c2, h2, w2, c2, h2, w2), // 5: MidBlock
-            (c2, h2, w2, c2, h2, w2), // 6: Up0Stage0
-            (c2, h2, w2, c2, h2, w2), // 7: Up0Stage1
-            (c2, h2, w2, c2, h1, w1), // 8: Up0Stage2
-            (c2, h1, w1, c1, h1, w1), // 9: Up1Stage0
-            (c1, h1, w1, c1, h1, w1), // 10: Up1Stage1
-            (c1, h1, w1, c1, h0, w0), // 11: Up1Stage2
-            (c1, h0, w0, c0, h0, w0), // 12: Up2Conv
+            (c0, h0, w0, c0, h1, w1),                 // 0: Down0Conv
+            (c0, h1, w1, c1, hp1, wp1),               // 1: Down1Stage0
+            (c1, hp1, wp1, c1, h2_eff, w2_eff),       // 2: Down1Stage1
+            (c1, h2_eff, w2_eff, c2, h2_eff, w2_eff), // 3: Down2Stage0
+            (c2, h2_eff, w2_eff, c2, h2_eff, w2_eff), // 4: Down2Stage1
+            (c2, h2_eff, w2_eff, c2, h2_eff, w2_eff), // 5: MidBlock
+            (c2, h2_eff, w2_eff, c2, h2_eff, w2_eff), // 6: Up0Stage0
+            (c2, h2_eff, w2_eff, c2, h2_eff, w2_eff), // 7: Up0Stage1
+            (c2, h2_eff, w2_eff, c2, hp1, wp1),       // 8: Up0Stage2
+            (c2, hp1, wp1, c1, hp1, wp1),             // 9: Up1Stage0
+            (c1, hp1, wp1, c1, h1, w1),               // 10: Up1Stage1
+            (c1, h1, w1, c1, h0, w0),                 // 11: Up1Stage2
+            (c1, h0, w0, c0, h0, w0),                 // 12: Up2Conv
         ];
         let emb_silu = &state.emb_silu;
         let prompt_embeds = &state.prompt_embeds;
@@ -1570,98 +1784,180 @@ impl SdxlUnet {
             (&*ip.weights.pinned, flat_tokens, *ip_len, &ip.scale)
         });
 
-        self.stages.for_each_with_geometry(ctx, geom, graphs, |c, idx, stage| {
-            let (ci, hi, wi, co, ho, wo) = io_dims[idx];
-            let (src_flat, dst_flat) = if idx.is_multiple_of(2) {
-                (&*cur_a, &mut *cur_b)
-            } else {
-                (&*cur_b, &mut *cur_a)
-            };
-            let src = SdxlStepState::view_flat_nhwc(src_flat, b, hi, wi, ci)?;
-            let mut dst = SdxlStepState::view_flat_nhwc(dst_flat, b, ho, wo, co)?;
-            let stage_kind = SdxlStageKind::ALL[idx];
-            let ip_stage = ip_ctx_info.map(|(mods, ip_tokens, ip_len, scale)| {
-                (stage_kind, mods.stage_sites(idx), ip_tokens, ip_len, scale)
-            });
+        self.stages
+            .for_each_with_geometry(ctx, geom, stage_graphs, |c, idx, stage| {
+                let (ci, hi, wi, co, ho, wo) = io_dims[idx];
+                let (src_flat, dst_flat) = if idx.is_multiple_of(2) {
+                    (&*cur_a, &mut *cur_b)
+                } else {
+                    (&*cur_b, &mut *cur_a)
+                };
+                let src = SdxlStepState::view_flat_nhwc(src_flat, b, hi, wi, ci)?;
+                let mut dst = SdxlStepState::view_flat_nhwc(dst_flat, b, ho, wo, co)?;
+                let stage_kind = SdxlStageKind::ALL[idx];
+                let ip_stage = ip_ctx_info.map(|(mods, ip_tokens, ip_len, scale)| {
+                    (stage_kind, mods.stage_sites(idx), ip_tokens, ip_len, scale)
+                });
+                let msw_msa_stage = match hidiffusion {
+                    Some(hd) if hd.config.apply_window_attn => match stage_kind {
+                        SdxlStageKind::Down1Stage0 => Some((hd.seed, hd.step_idx, 0)),
+                        SdxlStageKind::Down1Stage1 => Some((hd.seed, hd.step_idx, 2)),
+                        SdxlStageKind::Up1Stage0 => Some((hd.seed, hd.step_idx, 4)),
+                        SdxlStageKind::Up1Stage1 => Some((hd.seed, hd.step_idx, 6)),
+                        SdxlStageKind::Up1Stage2 => Some((hd.seed, hd.step_idx, 8)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
 
-            c.scope(|s| {
-                let out = match stage {
-                    SdxlStage::Down0(blk) => {
-                        let h = blk.res0.forward(s, &src, emb_silu)?;
-                        nn::copy_into(s, &h, &mut skips[1])?;
-                        let h = blk.res1.forward(s, &h, emb_silu)?;
-                        nn::copy_into(s, &h, &mut skips[2])?;
-                        let d = blk.downsample.forward(s, &h)?;
-                        nn::copy_into(s, &d, &mut skips[3])?;
-                        d
-                    }
-                    SdxlStage::CrossDown(blk) => {
-                        let h = blk.resnet.forward(s, &src, emb_silu)?;
-                        let h =
-                            blk.attn
-                                .forward_with_ip_adapter(s, &h, prompt_embeds, tt, ip_stage)?;
-                        nn::copy_into(s, &h, &mut skips[blk.skip_out])?;
-                        if let (Some(ds), Some(dskip)) = (&blk.downsample, blk.down_skip_out) {
-                            let d = ds.forward(s, &h)?;
-                            nn::copy_into(s, &d, &mut skips[dskip])?;
+                c.scope(|s| {
+                    let out = match stage {
+                        SdxlStage::Down0(blk) => {
+                            let h = blk.res0.forward(s, &src, emb_silu)?;
+                            nn::copy_into(s, &h, &mut skips[1])?;
+                            let h = blk.res1.forward(s, &h, emb_silu)?;
+                            nn::copy_into(s, &h, &mut skips[2])?;
+                            let d = blk.downsample.forward(s, &h)?;
+                            nn::copy_into(s, &d, &mut skips[3])?;
                             d
-                        } else {
-                            h
                         }
-                    }
-                    SdxlStage::Mid(blk) => {
-                        let h = blk.res0.forward(s, &src, emb_silu)?;
-                        let h =
-                            blk.attn
-                                .forward_with_ip_adapter(s, &h, prompt_embeds, tt, ip_stage)?;
-                        let mut h = blk.res1.forward(s, &h, emb_silu)?;
-                        if let Some(res) = residuals {
-                            let mid_nhwc = res.mid_block_res_sample.to_layout(s, Layout::Nhwc)?;
-                            nn::add_in_place(s, &mut h, &mid_nhwc)?;
-                            for (skip, delta) in
-                                skips.iter_mut().zip(res.down_block_res_samples.iter())
+                        SdxlStage::CrossDown(blk) => {
+                            let h = blk.resnet.forward(s, &src, emb_silu)?;
+                            let h = blk.attn.forward_with_conditioning(
+                                s,
+                                &h,
+                                prompt_embeds,
+                                tt,
+                                ip_stage,
+                                msw_msa_stage,
+                            )?;
+                            let h = if stage_kind == SdxlStageKind::Down1Stage0
+                                && raunet.pool_down1
                             {
-                                let delta_nhwc = delta.to_layout(s, Layout::Nhwc)?;
-                                nn::add_in_place(s, skip, &delta_nhwc)?;
+                                crate::hidiffusion::avg_pool2d_2x2_ceil_nhwc(s, &h)?
+                            } else {
+                                h
+                            };
+                            let mut skip_dst = SdxlStepState::view_skip_nhwc(
+                                &skips[blk.skip_out],
+                                b,
+                                h.dim(1)?,
+                                h.dim(2)?,
+                                h.dim(3)?,
+                            )?;
+                            nn::copy_into(s, &h, &mut skip_dst)?;
+                            if let (Some(ds), Some(dskip)) = (&blk.downsample, blk.down_skip_out) {
+                                let d = if stage_kind == SdxlStageKind::Down1Stage1
+                                    && raunet.stride4_down1
+                                {
+                                    let mut ds_raunet = ds.clone();
+                                    ds_raunet.config = ds_raunet
+                                        .config
+                                        .with_stride((4, 4))
+                                        .with_padding((2, 2))
+                                        .with_dilation((2, 2));
+                                    ds_raunet.forward(s, &h)?
+                                } else {
+                                    ds.forward(s, &h)?
+                                };
+                                let mut dskip_dst = SdxlStepState::view_skip_nhwc(
+                                    &skips[dskip],
+                                    b,
+                                    d.dim(1)?,
+                                    d.dim(2)?,
+                                    d.dim(3)?,
+                                )?;
+                                nn::copy_into(s, &d, &mut dskip_dst)?;
+                                d
+                            } else {
+                                h
                             }
                         }
-                        h
-                    }
-                    SdxlStage::CrossUp(blk) => {
-                        let cat = Tensor::cat(s, &[&src, &skips[blk.skip_in]], 3)?
-                            .with_layout(Layout::Nhwc);
-                        let h = blk.resnet.forward(s, &cat, emb_silu)?;
-                        let h =
-                            blk.attn
-                                .forward_with_ip_adapter(s, &h, prompt_embeds, tt, ip_stage)?;
-                        if let Some(ref us) = blk.upsample {
-                            let up = nn::upsample_nearest_2d(s, &h, 2)?;
-                            us.forward(s, &up)?
-                        } else {
+                        SdxlStage::Mid(blk) => {
+                            let h = blk.res0.forward(s, &src, emb_silu)?;
+                            let h = blk.attn.forward_with_ip_adapter(
+                                s,
+                                &h,
+                                prompt_embeds,
+                                tt,
+                                ip_stage,
+                            )?;
+                            let mut h = blk.res1.forward(s, &h, emb_silu)?;
+                            if let Some(res) = residuals {
+                                let mid_nhwc =
+                                    res.mid_block_res_sample.to_layout(s, Layout::Nhwc)?;
+                                nn::add_in_place(s, &mut h, &mid_nhwc)?;
+                                for (skip, delta) in
+                                    skips.iter_mut().zip(res.down_block_res_samples.iter())
+                                {
+                                    let delta_nhwc = delta.to_layout(s, Layout::Nhwc)?;
+                                    nn::add_in_place(s, skip, &delta_nhwc)?;
+                                }
+                            }
                             h
                         }
-                    }
-                    SdxlStage::Up2(blk) => {
-                        let h = blk.res0.forward(
-                            s,
-                            &Tensor::cat(s, &[&src, &skips[2]], 3)?.with_layout(Layout::Nhwc),
-                            emb_silu,
-                        )?;
-                        let h = blk.res1.forward(
-                            s,
-                            &Tensor::cat(s, &[&h, &skips[1]], 3)?.with_layout(Layout::Nhwc),
-                            emb_silu,
-                        )?;
-                        blk.res2.forward(
-                            s,
-                            &Tensor::cat(s, &[&h, &skips[0]], 3)?.with_layout(Layout::Nhwc),
-                            emb_silu,
-                        )?
-                    }
-                };
-                nn::copy_into(s, &out, &mut dst)
+                        SdxlStage::CrossUp(blk) => {
+                            let skip_c = skips[blk.skip_in].dim(3)?;
+                            let skip_view = SdxlStepState::view_skip_nhwc(
+                                &skips[blk.skip_in],
+                                b,
+                                hi,
+                                wi,
+                                skip_c,
+                            )?;
+                            let cat = Tensor::cat(s, &[&src, &skip_view], 3)?
+                                .with_layout(Layout::Nhwc);
+                            let h = blk.resnet.forward(s, &cat, emb_silu)?;
+                            let h = blk.attn.forward_with_conditioning(
+                                s,
+                                &h,
+                                prompt_embeds,
+                                tt,
+                                ip_stage,
+                                msw_msa_stage,
+                            )?;
+                            let h = if stage_kind == SdxlStageKind::Up1Stage1 && raunet.pool_down1
+                            {
+                                crate::hidiffusion::bicubic_upsample_nhwc(s, &h, h1, w1)?
+                            } else {
+                                h
+                            };
+                            if let Some(ref us) = blk.upsample {
+                                let up = if stage_kind == SdxlStageKind::Up0Stage2
+                                    && (raunet.pool_down1 || raunet.stride4_down1)
+                                {
+                                    crate::hidiffusion::upsample_nearest_to_hw_nhwc(
+                                        s, &h, hp1, wp1,
+                                    )?
+                                } else {
+                                    nn::upsample_nearest_2d(s, &h, 2)?
+                                };
+                                us.forward(s, &up)?
+                            } else {
+                                h
+                            }
+                        }
+                        SdxlStage::Up2(blk) => {
+                            let h = blk.res0.forward(
+                                s,
+                                &Tensor::cat(s, &[&src, &skips[2]], 3)?.with_layout(Layout::Nhwc),
+                                emb_silu,
+                            )?;
+                            let h = blk.res1.forward(
+                                s,
+                                &Tensor::cat(s, &[&h, &skips[1]], 3)?.with_layout(Layout::Nhwc),
+                                emb_silu,
+                            )?;
+                            blk.res2.forward(
+                                s,
+                                &Tensor::cat(s, &[&h, &skips[0]], 3)?.with_layout(Layout::Nhwc),
+                                emb_silu,
+                            )?
+                        }
+                    };
+                    nn::copy_into(s, &out, &mut dst)
+                })
             })
-        })
     }
 }
 
@@ -2504,5 +2800,157 @@ mod tests {
             max_tr_diff < 1e-5,
             "Transformer2DModel NCHW vs NHWC diff={max_tr_diff}"
         );
+    }
+
+    #[test]
+    fn cpu_e2e_hidiffusion_all_four_raunet_modes_msw_msa_determinism_and_scratch_rewind() {
+        let cfg = mini_sdxl_config();
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 314);
+        let mut unet = SdxlUnet::load(cfg.clone(), &loader).unwrap();
+        let mut ctx = StepCtx::with_engine(engine, 2 * 1024 * 1024).unwrap();
+
+        // 1. Exercise ALL 4 RAU-Net modes (`Normal`, `Stride4Only`, `PoolOnly`, `PoolAndStride4`)
+        //    + MSW-MSA on 16×16 latent (`h1=8, h2=4`), verifying finite outputs, determinism,
+        //    0-byte scratch rewind, and that StepGraph is never captured when HiDiffusion is on.
+        let mut state = SdxlStepState::allocate(&ctx, &cfg, 2, 16, 16, 3).unwrap();
+        let lat_init = deterministic_f32_vec(100, 4 * 16 * 16, 0.4);
+        let pe = deterministic_f32_vec(101, 2 * 3 * 8, 0.1);
+        let add = deterministic_f32_vec(102, 2 * 20, 0.1);
+        ctx.upload_f32_as_bf16_into(&mut state.prompt_embeds, &pe)
+            .unwrap();
+        ctx.upload_f32_as_bf16_into(&mut state.add_emb_in, &add)
+            .unwrap();
+
+        let modes = [
+            (
+                "normal",
+                RaunetMode {
+                    pool_down1: false,
+                    stride4_down1: false,
+                },
+                15usize,
+            ),
+            (
+                "stride4_only",
+                RaunetMode {
+                    pool_down1: false,
+                    stride4_down1: true,
+                },
+                0usize,
+            ),
+            (
+                "pool_only",
+                RaunetMode {
+                    pool_down1: true,
+                    stride4_down1: false,
+                },
+                5usize,
+            ),
+            (
+                "pool_and_stride4",
+                RaunetMode {
+                    pool_down1: true,
+                    stride4_down1: true,
+                },
+                1usize,
+            ),
+        ];
+
+        let mut graph = StepGraph::new(true);
+        let c0 = cfg.block_out_channels[0] as usize;
+        for (label, mode, step_idx) in modes {
+            let hd = HiDiffusionStep {
+                config: HiDiffusionConfig::default(),
+                step_idx,
+                total_steps: 30,
+                seed: 777,
+            };
+            let mut run_once = || -> Vec<f32> {
+                ctx.begin_step();
+                ctx.upload_f32_as_bf16_into(&mut state.latent_x, &lat_init)
+                    .unwrap();
+                unet.run_unet_stages_with_raunet(
+                    &mut ctx,
+                    &mut state,
+                    Some(&mut graph),
+                    None,
+                    900.0,
+                    Some(0.0),
+                    None,
+                    None,
+                    Some(hd),
+                    mode,
+                )
+                .unwrap();
+                assert_eq!(
+                    ctx.scratch().cursor(),
+                    0,
+                    "0-byte scratch rewind after HiDiffusion mode {label}"
+                );
+                let final_cur = SdxlStepState::view_flat_nhwc(&state.cur_b, 2, 16, 16, c0).unwrap();
+                ctx.to_host_f32(&final_cur).unwrap()
+            };
+
+            let out_a = run_once();
+            let out_b = run_once();
+            assert_eq!(out_a, out_b, "HiDiffusion mode {label} must be deterministic");
+            assert!(
+                out_a.iter().all(|v| v.is_finite()),
+                "HiDiffusion mode {label} produced non-finite output"
+            );
+            assert!(
+                out_a.iter().any(|&v| v.abs() > 1e-4),
+                "HiDiffusion mode {label} produced near-zero output"
+            );
+        }
+        let st = graph.stats();
+        assert_eq!(
+            (st.warmups, st.captures, st.replays),
+            (0, 0, 0),
+            "StepGraph must never be captured/replayed while HiDiffusion is active"
+        );
+
+        // 2. Public `predict_cfg_noise_with_hidiffusion` on Regime A steps (Stride4Only, PoolOnly, Normal)
+        //    plus odd-window spatial size `12×12` (`h1=6 -> hp1=3`, exercising odd MSW-MSA bicubic
+        //    pad/crop and non-divisible `upsample_nearest_to_hw_nhwc`).
+        let mut state_odd = SdxlStepState::allocate(&ctx, &cfg, 2, 12, 12, 3).unwrap();
+        let lat_odd = deterministic_f32_vec(200, 4 * 12 * 12, 0.4);
+        ctx.upload_f32_as_bf16_into(&mut state_odd.prompt_embeds, &pe)
+            .unwrap();
+        ctx.upload_f32_as_bf16_into(&mut state_odd.add_emb_in, &add)
+            .unwrap();
+
+        for step_idx in [0usize, 5, 15] {
+            ctx.begin_step();
+            ctx.upload_f32_as_bf16_into(&mut state_odd.latent_x, &lat_odd)
+                .unwrap();
+            let hd = HiDiffusionStep {
+                config: HiDiffusionConfig::default(),
+                step_idx,
+                total_steps: 30,
+                seed: 99,
+            };
+            unet.predict_cfg_noise_with_hidiffusion(
+                &mut ctx,
+                &mut state_odd,
+                Some(&mut graph),
+                958.0 - (step_idx as f64) * 33.0,
+                0.0,
+                7.5,
+                None,
+                None,
+                Some(hd),
+            )
+            .unwrap();
+            assert_eq!(
+                ctx.scratch().cursor(),
+                0,
+                "0-byte scratch rewind after odd-spatial HiDiffusion step {step_idx}"
+            );
+            let pred = ctx.to_host_f32(&state_odd.latent_x).unwrap();
+            assert_eq!(pred.len(), 4 * 12 * 12);
+            assert!(pred.iter().all(|v| v.is_finite()));
+        }
     }
 }
