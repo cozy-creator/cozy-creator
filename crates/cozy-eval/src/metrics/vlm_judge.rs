@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use strassen_media::{RgbImage, RoundingMode, encode_png_rgb, resize_lanczos3_rgb8};
 
 use crate::manifest::{EvalItem, EvalTrack};
+use crate::metrics::video::render_filmstrip;
 use crate::{EvalError, Result};
 
 static IPC_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -418,7 +419,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         self.backend.name()
     }
 
-    /// Judge an item using `output` (and optional `reference` for Ref-ID / Edit tracks).
+    /// Judge an item using `output` (and optional `reference` for Ref-ID / Edit / I2V tracks).
     pub fn judge_item(
         &self,
         item: &EvalItem,
@@ -432,9 +433,16 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
                 image: resize_for_vlm(ref_img, self.max_side)?,
             });
         }
+        // Horizontal video filmstrips are much wider than square images; allow a wider max side so
+        // each keyframe in an 8-frame strip stays legible to Qwen2.5-VL / cozy-llama.
+        let out_max_side = if item.track == EvalTrack::VideoGeneration {
+            self.max_side.max(1536)
+        } else {
+            self.max_side
+        };
         images.push(VlmImage {
             id: "output".to_owned(),
-            image: resize_for_vlm(output, self.max_side)?,
+            image: resize_for_vlm(output, out_max_side)?,
         });
 
         let request = VlmRequest {
@@ -446,6 +454,18 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         };
         let raw = self.backend.complete(&request)?;
         parse_viescore_response(&raw)
+    }
+
+    /// Render an ordered keyframe sequence into a horizontal filmstrip and score it under the
+    /// `EvalTrack::VideoGeneration` VIEScore rubric.
+    pub fn judge_video_frames(
+        &self,
+        item: &EvalItem,
+        frames: &[RgbImage],
+        reference: Option<&RgbImage>,
+    ) -> Result<VieScore> {
+        let filmstrip = render_filmstrip(frames, 192, 0, 4)?;
+        self.judge_item(item, &filmstrip, reference)
     }
 }
 

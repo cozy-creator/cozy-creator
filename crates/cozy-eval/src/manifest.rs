@@ -1,11 +1,16 @@
 //! Typed benchmark manifests, tracks, evaluation lanes, model catalog, and curated suite data.
 //!
 //! Ships with:
-//! - [`default_model_catalog`]: all 11 primary Cozy image models plus fast/base variant aliases
-//!   verified against `crates/api/builtins/*.json`.
-//! - [`default_benchmark_suite`]: all 32 curated benchmark items spanning Track 1 (`t2i`, 12
+//! - [`default_model_catalog`]: primary Cozy image models (including `hidream-o1`), fast/base and
+//!   80 GB class (`hunyuan-image-3`) variants, plus all 6 Cozy video / AV / world / VSR models
+//!   (`minimax-h3`, `ltx-2.5`, `kandinsky-6`, `hy-nomas`, `orbit`, `relayvsr`), all verified
+//!   against `crates/api/builtins/*.json`.
+//! - [`default_benchmark_suite`]: 32 curated image benchmark items spanning Track 1 (`t2i`, 12
 //!   items), Track 2 (`ref`, 10 items including diagnostic portrait prompts), and Track 3 (`edit`,
 //!   10 items).
+//! - [`default_video_benchmark_suite`]: curated video benchmark suite spanning motion physics,
+//!   camera motion, human face/hands consistency, text/signage, synchronized AV, I2V/orbit, and
+//!   video super-resolution (`video_t2v`, `video_i2v`, `video_av`, `video_vsr`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -68,6 +73,75 @@ impl EvalTrack {
     pub fn image_tracks() -> &'static [Self] {
         &[Self::TextToImage, Self::ReferenceIdentity, Self::ImageEdit]
     }
+
+    /// Output modality produced by items in this track.
+    pub fn modality(self) -> ModelModality {
+        match self {
+            Self::VideoGeneration => ModelModality::Video,
+            Self::TextToImage | Self::ReferenceIdentity | Self::ImageEdit => ModelModality::Image,
+        }
+    }
+}
+
+/// Output media modality produced by a model (`image` -> `.png`, `video` -> `.mp4`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelModality {
+    #[default]
+    Image,
+    Video,
+}
+
+impl ModelModality {
+    /// Canonical lowercase modality slug (`"image"` or `"video"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+        }
+    }
+
+    /// Canonical output file extension (`"png"` or `"mp4"`).
+    pub fn output_extension(self) -> &'static str {
+        match self {
+            Self::Image => "png",
+            Self::Video => "mp4",
+        }
+    }
+}
+
+impl fmt::Display for ModelModality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How a model's request JSON carries the text prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptStyle {
+    /// Standard top-level string/prompt field named by `ModelSpec::prompt_field` (`"prompt"` or `"instructions"`).
+    #[default]
+    Field,
+    /// MiniMax-H3 structured timeline (`beats: [{ duration, description }]` + optional `soundscape`).
+    Beats,
+    /// Model accepts no text prompt field (e.g. `relayvsr/upscale`).
+    None,
+}
+
+/// How a model's request JSON carries reference media inputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceStyle {
+    /// Calcifer inline `references: [{ name: "ref1", image: "<path>" }]` bound to `<ref1>` in prompts.
+    #[default]
+    InlineReferences,
+    /// Explicit `pictures: [{ name: "ref1", image: "<path>" }]` list (`hidream-o1`, `hunyuan-image-3`).
+    Pictures,
+    /// Video I2V `first_frame: "<path>"` (and inline `references` when `<ref1>` is referenced in a `Prompt` field).
+    FirstFrame,
+    /// Video-to-video / VSR `video: "<path>"` input (`relayvsr/upscale`).
+    VideoInput,
 }
 
 impl fmt::Display for EvalTrack {
@@ -250,9 +324,21 @@ pub struct EvalItem {
     /// Compatibility alias for flat string path manifests (`"input_image": "images/ref/..."`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_image: Option<String>,
+    /// Optional input video path for video-to-video / VSR items (e.g. `"videos/vsr/..."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_video: Option<String>,
     /// Optional aspect ratio string (e.g. `"1:1"`, `"3:4"`, `"16:9"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
+    /// Optional target duration in seconds for video benchmark items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<u32>,
+    /// Whether this video item expects synchronized audio output (AV benchmark items).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expect_audio: bool,
+    /// Optional separate soundscape/audio prompt cue (used by AV models with a `soundscape` field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_prompt: Option<String>,
     /// Optional per-item deterministic seed override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -301,6 +387,15 @@ impl EvalItem {
     pub fn reference_sha256(&self) -> Option<&str> {
         self.reference.as_ref().and_then(|r| r.sha256.as_deref())
     }
+
+    /// Resolve the input video path for VSR / video-to-video items.
+    pub fn video_path(&self) -> Option<&str> {
+        self.input_video.as_deref()
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Verified Cozy CLI target and payload schema specification for one model.
@@ -310,9 +405,30 @@ pub struct ModelSpec {
     pub name: String,
     /// Cozy `cozy run <target>` entrypoint (e.g. `"flux.3-klein/generate_turbo"`).
     pub target: String,
+    /// Output media modality (`image` -> `.png`, `video` -> `.mp4`).
+    #[serde(default)]
+    pub modality: ModelModality,
+    /// How the text prompt is encoded into the request payload.
+    #[serde(default)]
+    pub prompt_style: PromptStyle,
     /// Input JSON field name carrying the prompt (`"prompt"` or `"instructions"`).
     #[serde(default = "default_prompt_field")]
     pub prompt_field: String,
+    /// How reference media (`image` / `video`) is encoded into the request payload.
+    #[serde(default)]
+    pub reference_style: ReferenceStyle,
+    /// Whether this model requires an input reference image to run (e.g. `orbit/orbit`).
+    #[serde(default)]
+    pub requires_reference: bool,
+    /// Whether this model produces native synchronized audio (e.g. `minimax-h3`, `ltx-2.5`, `kandinsky-6`).
+    #[serde(default)]
+    pub supports_audio: bool,
+    /// Whether the model accepts `duration_s` directly in the top-level request payload.
+    #[serde(default)]
+    pub supports_duration_s: bool,
+    /// Default video duration in seconds when an item does not specify `duration_s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_duration_s: Option<u32>,
     /// Optional `--model slot=ref` overrides forwarded to `cozy run`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_overrides: BTreeMap<String, String>,
@@ -364,12 +480,19 @@ fn default_true() -> bool {
 }
 
 impl ModelSpec {
-    /// Construct a standard `prompt`-based model spec with sensible defaults.
+    /// Construct a standard `prompt`-based image model spec with sensible defaults.
     pub fn standard(name: impl Into<String>, target: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             target: target.into(),
+            modality: ModelModality::Image,
+            prompt_style: PromptStyle::Field,
             prompt_field: "prompt".to_owned(),
+            reference_style: ReferenceStyle::InlineReferences,
+            requires_reference: false,
+            supports_audio: false,
+            supports_duration_s: false,
+            default_duration_s: None,
             model_overrides: BTreeMap::new(),
             lora_overrides: Vec::new(),
             extra_inputs: BTreeMap::new(),
@@ -382,6 +505,37 @@ impl ModelSpec {
             megapixels_max: None,
             primary: true,
             notes: String::new(),
+        }
+    }
+
+    /// Construct a standard video model spec (`ModelModality::Video`, `.mp4` outputs, no `megapixels`).
+    pub fn video(name: impl Into<String>, target: impl Into<String>) -> Self {
+        let mut spec = Self::standard(name, target);
+        spec.modality = ModelModality::Video;
+        spec.reference_style = ReferenceStyle::FirstFrame;
+        spec.supports_megapixels = false;
+        spec
+    }
+
+    /// Canonical output file extension for this model (`"png"` or `"mp4"`).
+    pub fn output_extension(&self) -> &'static str {
+        self.modality.output_extension()
+    }
+
+    /// Whether this model can validly execute `item` given modality and required media inputs.
+    pub fn supports_item(&self, item: &EvalItem) -> bool {
+        if self.modality != item.track.modality() {
+            return false;
+        }
+        match self.modality {
+            ModelModality::Image => true,
+            ModelModality::Video => match self.reference_style {
+                ReferenceStyle::VideoInput => item.video_path().is_some(),
+                _ if self.requires_reference => {
+                    item.reference_path().is_some() && item.video_path().is_none()
+                }
+                _ => item.video_path().is_none(),
+            },
         }
     }
 
@@ -456,9 +610,9 @@ impl BenchmarkSuite {
         }
         let mut seen = std::collections::BTreeSet::new();
         for item in &self.items {
-            if item.id.trim().is_empty() {
-                return Err(EvalError::Manifest("item id must not be empty".into()));
-            }
+            crate::runner::validate_target_label(&item.id).map_err(|e| {
+                EvalError::Manifest(format!("invalid item id `{}`: {e}", item.id))
+            })?;
             if !seen.insert(item.id.as_str()) {
                 return Err(EvalError::Manifest(format!(
                     "duplicate item id `{}` in suite `{}`",
@@ -545,13 +699,46 @@ fn verify_suite_references_inner(
     datasets_dir: &Path,
     allow_absolute_paths: bool,
 ) -> Result<usize> {
+    let canon_root = if !allow_absolute_paths {
+        Some(datasets_dir.canonicalize().map_err(|e| {
+            EvalError::Manifest(format!(
+                "failed to canonicalize datasets_dir `{}`: {e}",
+                datasets_dir.display()
+            ))
+        })?)
+    } else {
+        None
+    };
+
+    let check_symlink_containment = |full: &Path, item_id: &str| -> Result<()> {
+        if let Some(ref root) = canon_root
+            && fs::symlink_metadata(full).is_ok()
+        {
+            let canon = full.canonicalize().map_err(|e| {
+                EvalError::Manifest(format!(
+                    "item `{item_id}` reference path `{}` failed canonicalization: {e}",
+                    full.display()
+                ))
+            })?;
+            if !canon.starts_with(root) {
+                return Err(EvalError::Manifest(format!(
+                    "item `{item_id}` reference path `{}` escapes datasets_dir `{}` via symlink",
+                    full.display(),
+                    root.display()
+                )));
+            }
+        }
+        Ok(())
+    };
+
     let mut verified = 0usize;
     for item in &suite.items {
-        // Validate every declared path field (`reference.path` and legacy `input_image`) even when
-        // `sha256` is `None`.
+        // Validate every declared path field (`reference.path`, legacy `input_image`, and
+        // `input_video`) even when `sha256` is `None`.
         for raw_path in [
             item.reference.as_ref().and_then(|r| r.path.as_deref()),
             item.input_image.as_deref(),
+            item.input_video.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -562,6 +749,11 @@ fn verify_suite_references_inner(
             api::hub::datasets::validate_dataset_path(raw_path).map_err(|e| {
                 EvalError::Manifest(format!("item `{}` has unsafe reference path: {e}", item.id))
             })?;
+            let mut joined = datasets_dir.to_path_buf();
+            for seg in raw_path.split('/') {
+                joined.push(seg);
+            }
+            check_symlink_containment(&joined, &item.id)?;
         }
 
         let Some(expected_sha) = item.reference_sha256() else {
@@ -589,6 +781,7 @@ fn verify_suite_references_inner(
                 full_path.display()
             )));
         }
+        check_symlink_containment(&full_path, &item.id)?;
         verify_file_sha256(&full_path, expected_sha)?;
         verified += 1;
     }
@@ -669,7 +862,8 @@ pub fn resolve_hub_dataset(
     ))
 }
 
-/// Canonical catalog of all 11 primary Cozy image models plus fast/base variant aliases.
+/// Canonical catalog of Cozy image models (12 primary + turbo/base & 80 GB class variants) and
+/// all 6 Cozy video / AV / world / VSR models, verified against `crates/api/builtins/*.json`.
 pub fn default_model_catalog() -> Vec<ModelSpec> {
     let mut qwen_tracks = BTreeMap::new();
     qwen_tracks.insert(
@@ -735,7 +929,33 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
     anima.notes = "Anima 1.0; Track 2 uses SigLIP2+IP-Adapter, Track 3 adds img2img image+strength"
         .to_owned();
 
-    // Variant aliases (primary = false)
+    let mut hidream = ModelSpec::standard("hidream-o1", "hidream-o1/generate");
+    hidream.reference_style = ReferenceStyle::Pictures;
+    hidream.notes =
+        "HiDream-O1-Image 50-step UniPC CFG 5.0; uses `pictures` list for ref/edit inputs"
+            .to_owned();
+
+    // Image variant & 80 GB class aliases (primary = false)
+    let mut hidream_turbo = ModelSpec::standard("hidream-o1-turbo", "hidream-o1/generate_turbo");
+    hidream_turbo.primary = false;
+    hidream_turbo.reference_style = ReferenceStyle::Pictures;
+    hidream_turbo.notes = "HiDream-O1-Image-Dev 28-step distilled CFG-free; uses `pictures`"
+        .to_owned();
+
+    let mut hunyuan3 = ModelSpec::standard("hunyuan-image-3", "hunyuan-image-3/generate_turbo");
+    hunyuan3.primary = false;
+    hunyuan3.reference_style = ReferenceStyle::Pictures;
+    hunyuan3.supports_megapixels = false;
+    hunyuan3.notes = "HunyuanImage 3.0 Instruct-Distil 8-step (80 GB class, non-default); uses `pictures`, no megapixels"
+        .to_owned();
+
+    let mut hunyuan3_base = ModelSpec::standard("hunyuan-image-3-base", "hunyuan-image-3/generate");
+    hunyuan3_base.primary = false;
+    hunyuan3_base.reference_style = ReferenceStyle::Pictures;
+    hunyuan3_base.supports_megapixels = false;
+    hunyuan3_base.notes = "HunyuanImage 3.0 Instruct 50-step CFG 2.5 (80 GB class, non-default); uses `pictures`, no megapixels"
+        .to_owned();
+
     let mut qwen_turbo = ModelSpec::standard("qwen-image-2-turbo", "qwen-image-2/generate_turbo");
     qwen_turbo.primary = false;
     qwen_turbo.track_overrides = qwen_tracks;
@@ -760,6 +980,66 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
     krea2_turbo.primary = false;
     krea2_turbo.notes = "Krea 2 Turbo 8-step".to_owned();
 
+    // Primary Video / AV / World / VSR models (primary = true, modality = Video)
+    let mut minimax_h3 = ModelSpec::video("minimax-h3", "minimax-h3/generate");
+    minimax_h3.prompt_style = PromptStyle::Beats;
+    minimax_h3.prompt_field = "beats".to_owned();
+    minimax_h3.reference_style = ReferenceStyle::FirstFrame;
+    minimax_h3.supports_audio = true;
+    minimax_h3.default_duration_s = Some(5);
+    minimax_h3
+        .extra_inputs
+        .insert("turbo".to_owned(), serde_json::json!(true));
+    minimax_h3.notes =
+        "MiniMax-H3 native AV video generator; uses `beats` timeline + optional `soundscape` & `first_frame`"
+            .to_owned();
+
+    let mut ltx25 = ModelSpec::video("ltx-2.5", "ltx-2.5/generate");
+    ltx25.supports_audio = true;
+    ltx25.supports_duration_s = true;
+    ltx25.default_duration_s = Some(5);
+    ltx25
+        .extra_inputs
+        .insert("audio".to_owned(), serde_json::json!(true));
+    ltx25.notes = "LTX-2.5 Distilled two-stage 1080p AV video generator; T2V + `first_frame` I2V"
+        .to_owned();
+
+    let mut kandinsky6 = ModelSpec::video("kandinsky-6", "kandinsky-6/generate");
+    kandinsky6.supports_audio = true;
+    kandinsky6.supports_duration_s = true;
+    kandinsky6.default_duration_s = Some(5);
+    kandinsky6
+        .extra_inputs
+        .insert("audio".to_owned(), serde_json::json!(true));
+    kandinsky6.notes =
+        "Kandinsky 6.0 native 44.1 kHz AV video generator; T2V + `first_frame` I2V".to_owned();
+
+    let mut hy_nomas = ModelSpec::video("hy-nomas", "hy-nomas/generate");
+    hy_nomas.supports_aspect_ratio = false;
+    hy_nomas.supports_duration_s = true;
+    hy_nomas.default_duration_s = Some(5);
+    hy_nomas.notes =
+        "Hy-Nomas 8.55B 8-step 720p 24fps interactive world model; T2V + `first_frame` I2V"
+            .to_owned();
+
+    let mut orbit = ModelSpec::video("orbit", "orbit/orbit");
+    orbit.prompt_field = "instructions".to_owned();
+    orbit.reference_style = ReferenceStyle::InlineReferences;
+    orbit.requires_reference = true;
+    orbit.supports_aspect_ratio = false;
+    orbit.notes = "ORB360 360-degree clockwise camera orbit video from `<ref1>` picture".to_owned();
+
+    let mut relayvsr = ModelSpec::video("relayvsr", "relayvsr/upscale");
+    relayvsr.prompt_style = PromptStyle::None;
+    relayvsr.prompt_field = String::new();
+    relayvsr.reference_style = ReferenceStyle::VideoInput;
+    relayvsr.requires_reference = true;
+    relayvsr
+        .extra_inputs
+        .insert("resolution".to_owned(), serde_json::json!("1080p"));
+    relayvsr.notes =
+        "RelayVSR 4x video super-resolution upscaler; takes `video` MP4 input".to_owned();
+
     vec![
         qwen,
         flux3,
@@ -772,6 +1052,16 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
         sdxl,
         ideogram,
         anima,
+        hidream,
+        minimax_h3,
+        ltx25,
+        kandinsky6,
+        hy_nomas,
+        orbit,
+        relayvsr,
+        hidream_turbo,
+        hunyuan3,
+        hunyuan3_base,
         qwen_turbo,
         flux3_base,
         flux2_9b,
@@ -780,7 +1070,7 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
     ]
 }
 
-/// Names of the 11 primary Cozy image models in canonical catalog order.
+/// Names of all primary Cozy models (image + video) in canonical catalog order.
 pub fn primary_model_names() -> Vec<String> {
     default_model_catalog()
         .into_iter()
@@ -789,12 +1079,44 @@ pub fn primary_model_names() -> Vec<String> {
         .collect()
 }
 
-/// Resolve a comma-separated model selector (`"all"`, `"all-variants"`, or `"m1,m2,..."`) against
-/// a model catalog.
+/// Names of primary Cozy image models in canonical catalog order.
+pub fn primary_image_model_names() -> Vec<String> {
+    default_model_catalog()
+        .into_iter()
+        .filter(|m| m.primary && m.modality == ModelModality::Image)
+        .map(|m| m.name)
+        .collect()
+}
+
+/// Names of primary Cozy video / AV / world / VSR models in canonical catalog order.
+pub fn primary_video_model_names() -> Vec<String> {
+    default_model_catalog()
+        .into_iter()
+        .filter(|m| m.primary && m.modality == ModelModality::Video)
+        .map(|m| m.name)
+        .collect()
+}
+
+/// Resolve a comma-separated model selector (`"all"`, `"all-image"`, `"all-video"`,
+/// `"all-variants"`, or `"m1,m2,..."`) against a model catalog.
 pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<ModelSpec>> {
     let trimmed = selector.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
         return Ok(catalog.iter().filter(|m| m.primary).cloned().collect());
+    }
+    if trimmed.eq_ignore_ascii_case("all-image") || trimmed.eq_ignore_ascii_case("images") {
+        return Ok(catalog
+            .iter()
+            .filter(|m| m.primary && m.modality == ModelModality::Image)
+            .cloned()
+            .collect());
+    }
+    if trimmed.eq_ignore_ascii_case("all-video") || trimmed.eq_ignore_ascii_case("videos") {
+        return Ok(catalog
+            .iter()
+            .filter(|m| m.primary && m.modality == ModelModality::Video)
+            .cloned()
+            .collect());
     }
     if trimmed.eq_ignore_ascii_case("all-variants") {
         return Ok(catalog.to_vec());
@@ -840,7 +1162,11 @@ fn make_t2i(
         prompt_plain: prompt.to_owned(),
         reference: None,
         input_image: None,
+        input_video: None,
         aspect_ratio: Some(aspect_ratio.to_owned()),
+        duration_s: None,
+        expect_audio: false,
+        audio_prompt: None,
         seed: None,
         is_human,
         expect_scene_change: false,
@@ -882,7 +1208,11 @@ fn make_paired(
             height: None,
         }),
         input_image: Some(rel_img.to_owned()),
+        input_video: None,
         aspect_ratio: Some(aspect_ratio.to_owned()),
+        duration_s: None,
+        expect_audio: false,
+        audio_prompt: None,
         seed: None,
         is_human,
         expect_scene_change,
@@ -1335,4 +1665,259 @@ pub fn default_benchmark_suite() -> BenchmarkSuite {
         items,
         models: Vec::new(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_video(
+    id: &str,
+    category: &str,
+    prompt: &str,
+    prompt_plain: &str,
+    rel_img: Option<&str>,
+    rel_video: Option<&str>,
+    aspect_ratio: &str,
+    duration_s: u32,
+    is_human: bool,
+    expect_audio: bool,
+    audio_prompt: Option<&str>,
+    checks: &[&str],
+) -> EvalItem {
+    EvalItem {
+        id: id.to_owned(),
+        track: EvalTrack::VideoGeneration,
+        category: category.to_owned(),
+        prompt: prompt.to_owned(),
+        prompt_plain: prompt_plain.to_owned(),
+        reference: rel_img.map(|p| ReferenceAsset {
+            path: Some(p.to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        }),
+        input_image: rel_img.map(str::to_owned),
+        input_video: rel_video.map(str::to_owned),
+        aspect_ratio: Some(aspect_ratio.to_owned()),
+        duration_s: Some(duration_s),
+        expect_audio,
+        audio_prompt: audio_prompt.map(str::to_owned),
+        seed: None,
+        is_human,
+        expect_scene_change: false,
+        diagnostic_priority: false,
+        expected_checks: checks.iter().map(|s| (*s).to_owned()).collect(),
+        dpg_questions: Vec::new(),
+        source_dataset: "cozy/video-benchmark-v1".to_owned(),
+        source_id: id.to_owned(),
+    }
+}
+
+/// Built-in 10-item Cozy Video Quality Benchmark v1 suite spanning motion physics, camera motion,
+/// human face/hands consistency, text/signage, synchronized audio (AV), I2V/orbit, and VSR.
+pub fn default_video_benchmark_suite() -> BenchmarkSuite {
+    let items = vec![
+        make_video(
+            "video_t2v_01_motion_physics_pour",
+            "video_t2v",
+            "A clear glass pitcher slowly pours amber iced tea into a tall crystal glass filled with ice cubes on a sunlit wooden kitchen table, crisp liquid stream, rising bubbles, and light refracting through the glass.",
+            "A clear glass pitcher slowly pours amber iced tea into a tall crystal glass filled with ice cubes on a sunlit wooden kitchen table, crisp liquid stream and rising bubbles.",
+            None,
+            None,
+            "16:9",
+            5,
+            false,
+            false,
+            None,
+            &[
+                "continuous pouring liquid physics",
+                "ice cubes shift naturally as glass fills",
+                "no frozen or flickering frames",
+            ],
+        ),
+        make_video(
+            "video_t2v_02_camera_motion_dolly",
+            "video_t2v",
+            "Smooth slow cinematic dolly-in down a rain-slicked Tokyo side street at twilight, warm paper lanterns swaying gently in the breeze, glowing shop reflections shimmering across wet pavement.",
+            "Smooth slow cinematic dolly-in down a rain-slicked Tokyo side street at twilight with swaying paper lanterns and reflections on wet pavement.",
+            None,
+            None,
+            "16:9",
+            5,
+            false,
+            false,
+            None,
+            &[
+                "steady forward dolly camera motion",
+                "consistent 3D street geometry and reflections",
+                "no warping architecture",
+            ],
+        ),
+        make_video(
+            "video_t2v_03_human_face_hands_violin",
+            "video_t2v",
+            "Close-up cinematic portrait of a young woman playing a polished wooden violin in warm studio key light, expressive natural facial focus, steady left-hand fingering on the neck and smooth right-hand bow strokes across the strings.",
+            "Close-up cinematic portrait of a young woman playing a wooden violin in warm studio light with natural facial expression and accurate bowing hands.",
+            None,
+            None,
+            "16:9",
+            5,
+            true,
+            false,
+            None,
+            &[
+                "stable facial identity across full clip",
+                "anatomically accurate hands and fingers on bow and neck",
+                "realistic violin bow motion",
+            ],
+        ),
+        make_video(
+            "video_t2v_04_text_signage_cafe",
+            "video_t2v",
+            "Steady horizontal tracking shot past a vintage red-brick coffee shop storefront at dusk whose warm glowing neon window sign clearly reads \"OPEN 24 HOURS\" as a pedestrian walks past carrying an umbrella.",
+            "Steady horizontal tracking shot past a red-brick coffee shop storefront with a glowing neon sign reading \"OPEN 24 HOURS\" as a pedestrian walks past.",
+            None,
+            None,
+            "16:9",
+            5,
+            false,
+            false,
+            None,
+            &[
+                "legible stable text 'OPEN 24 HOURS' across frames",
+                "smooth tracking camera motion",
+                "coherent pedestrian walk cycle",
+            ],
+        ),
+        make_video(
+            "video_av_01_sync_campfire_guitar",
+            "video_av",
+            "A musician seated beside a crackling wood campfire in a quiet pine forest clearing at night strums a warm fingerpicked acoustic guitar melody as embers drift upward into the dark sky.",
+            "A musician seated beside a crackling wood campfire in a forest clearing at night strums an acoustic guitar as embers drift upward.",
+            None,
+            None,
+            "16:9",
+            5,
+            true,
+            true,
+            Some("Warm crackling wood campfire flames, soft night crickets, and crisp fingerpicked acoustic guitar chords."),
+            &[
+                "synchronized campfire crackle and acoustic guitar audio",
+                "flickering firelight illuminating hands and guitar",
+                "non-silent non-clipping audio track matching video duration",
+            ],
+        ),
+        make_video(
+            "video_av_02_sync_jazz_drummer",
+            "video_av",
+            "Medium close-up of a jazz drummer in a dimly lit club playing a crisp rhythmic groove on a snare drum and shimmering bronze ride cymbal with wooden drumsticks, dramatic rim lighting.",
+            "Medium close-up of a jazz drummer playing snare drum and ride cymbal with wooden drumsticks under moody club lighting.",
+            None,
+            None,
+            "16:9",
+            5,
+            true,
+            true,
+            Some("Crisp rhythmic jazz snare drum hits and bright shimmering bronze ride cymbal strikes in a small acoustic club."),
+            &[
+                "drumstick strikes aligned with audible snare/cymbal transients",
+                "stable drummer face and hand anatomy",
+                "clean dynamic audio levels without clipping",
+            ],
+        ),
+        make_video(
+            "video_av_03_sync_rain_train",
+            "video_av",
+            "Wide locked-off shot of a silver commuter train gliding smoothly past a rain-soaked rural station platform at dusk while heavy rain sheets off the corrugated metal canopy.",
+            "Wide shot of a silver commuter train gliding past a rain-soaked rural station platform at dusk under heavy rain.",
+            None,
+            None,
+            "16:9",
+            5,
+            false,
+            true,
+            Some("Steady heavy rainfall pattering on a corrugated metal canopy with rhythmic steel train wheel clatter passing left to right."),
+            &[
+                "consistent train cars moving smoothly across frame",
+                "rain streaks and puddle ripples",
+                "synchronized rain and passing train soundscape",
+            ],
+        ),
+        make_video(
+            "video_i2v_01_desert_sword_wind",
+            "video_i2v",
+            "Slow cinematic push-in as warm desert wind sweeps across the sunlit dunes, blowing the red-haired traveler's hair and weathered cloak while she steadies the ornate steel sword.",
+            "Slow cinematic push-in on the red-haired desert traveler as wind blows her hair and cloak while she holds the ornate steel sword.",
+            Some("images/ref/ref_01_human_woman_desert_sword.png"),
+            None,
+            "16:9",
+            5,
+            true,
+            false,
+            None,
+            &[
+                "faithful continuation from first_frame identity and attire",
+                "natural wind motion in hair and cloak",
+                "smooth camera push-in",
+            ],
+        ),
+        make_video(
+            "video_i2v_02_orbit_aviator_bear",
+            "video_i2v",
+            "Smooth 360-degree clockwise orbital camera rotation around <ref1> resting centered on a softly lit neutral studio pedestal, keeping exact object proportions and textures from every angle.",
+            "Smooth 360-degree clockwise camera orbit around the aviator teddy bear on a softly lit studio pedestal.",
+            Some("images/ref/ref_09_object_aviator_bear.png"),
+            None,
+            "16:9",
+            5,
+            false,
+            false,
+            None,
+            &[
+                "consistent 3D geometry during camera orbit",
+                "preserves aviator goggles, leather jacket, and fur details",
+                "smooth loopable motion without popping",
+            ],
+        ),
+        make_video(
+            "video_vsr_01_upscale_street",
+            "video_vsr",
+            "4x video super-resolution restoration preserving natural brick textures, shop lettering, and pedestrian motion without temporal flicker or ringing.",
+            "4x video super-resolution sharpening fine architectural brick detail, shop lettering, and pedestrian motion without temporal flicker.",
+            None,
+            Some("videos/vsr/vsr_01_street_360p.mp4"),
+            "16:9",
+            5,
+            false,
+            false,
+            None,
+            &[
+                "sharp high-frequency detail recovery at 1080p",
+                "low temporal flicker and high temporal SSIM",
+                "no edge halos or checkerboard artifacts",
+            ],
+        ),
+    ];
+
+    BenchmarkSuite {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        suite_name: "cozy_video_quality_benchmark_v1".to_owned(),
+        description: "10 curated video items covering T2V motion physics, camera motion, human face/hands, text/signage, synchronized AV, I2V/orbit, and VSR".to_owned(),
+        sources: vec!["cozy/video-benchmark-v1".to_owned()],
+        items,
+        models: Vec::new(),
+    }
+}
+
+/// Combined built-in image (32 items) + video (10 items) benchmark suite (42 items total).
+pub fn default_full_benchmark_suite() -> BenchmarkSuite {
+    let mut image = default_benchmark_suite();
+    let video = default_video_benchmark_suite();
+    image.suite_name = "cozy_full_quality_benchmark_v1".to_owned();
+    image.description = format!(
+        "{} + {}",
+        image.description, video.description
+    );
+    image.sources.extend(video.sources);
+    image.items.extend(video.items);
+    image
 }

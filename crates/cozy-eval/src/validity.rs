@@ -12,6 +12,7 @@ use crate::manifest::{ChangeKind, EvalLane, EvalTrack};
 use crate::metrics::face_id::{FaceIdScore, FaceIdStatus};
 use crate::metrics::similarity::PairwiseDiversityReport;
 use crate::metrics::ssim::{CopyPasteReport, ImageSignalStats};
+use crate::metrics::video::VideoQualityMetrics;
 use crate::metrics::vlm_judge::VieScore;
 use crate::{EvalError, Result};
 
@@ -147,9 +148,13 @@ pub struct ItemEvalScore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_video: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<ImageSignalStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoQualityMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_paste: Option<CopyPasteReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,7 +178,12 @@ impl ItemEvalScore {
         if self.status != "ok" {
             flags.insert(FailureFlag::RenderError);
         }
-        if self.signal.as_ref().is_some_and(|s| s.is_degenerate) {
+        let is_degenerate = if let Some(ref v) = self.video {
+            v.blank_frame_ratio >= 0.9
+        } else {
+            self.signal.as_ref().is_some_and(|s| s.is_degenerate)
+        };
+        if is_degenerate {
             flags.insert(FailureFlag::DegenerateOutput);
         }
         let cp_pixel = self
@@ -277,6 +287,30 @@ pub struct TrackAggregate {
     pub image_text_sim: Option<MetricStats>,
     pub ssim_luma: Option<MetricStats>,
     pub psnr_db: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_energy: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_ssim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_flicker: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blank_frame_ratio: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_frame_ratio: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_subject_consistency: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_id_consistency: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rms_dbfs: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_peak_dbfs: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_clipping_ratio: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_silence_ratio: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av_duration_delta_s: Option<MetricStats>,
     pub elapsed_s: Option<MetricStats>,
     pub flag_counts: BTreeMap<FailureFlag, usize>,
 }
@@ -295,6 +329,16 @@ pub struct ModelAggregate {
     pub face_id: Option<MetricStats>,
     pub subject_sim: Option<MetricStats>,
     pub image_text_sim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_energy: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_ssim: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_flicker: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_id_consistency: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rms_dbfs: Option<MetricStats>,
     pub elapsed_s: Option<MetricStats>,
     pub diversity: Option<PairwiseDiversityReport>,
     pub flag_counts: BTreeMap<FailureFlag, usize>,
@@ -382,6 +426,41 @@ pub fn aggregate_report(
                         .filter_map(|r| r.image_text_sim)
                         .collect::<Vec<_>>(),
                 ),
+                motion_energy: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.video.as_ref().map(|v| v.motion_energy))
+                        .collect::<Vec<_>>(),
+                ),
+                temporal_ssim: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.video.as_ref().map(|v| v.mean_temporal_ssim))
+                        .collect::<Vec<_>>(),
+                ),
+                temporal_flicker: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.video.as_ref().map(|v| v.temporal_flicker))
+                        .collect::<Vec<_>>(),
+                ),
+                face_id_consistency: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| r.video.as_ref().and_then(|v| v.face_id_consistency))
+                        .collect::<Vec<_>>(),
+                ),
+                audio_rms_dbfs: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| {
+                            r.video
+                                .as_ref()
+                                .and_then(|v| v.audio.as_ref())
+                                .and_then(|a| a.rms_dbfs)
+                        })
+                        .collect::<Vec<_>>(),
+                ),
                 elapsed_s: MetricStats::from_values(
                     &ok_items.iter().filter_map(|r| r.elapsed_s).collect::<Vec<_>>(),
                 ),
@@ -451,6 +530,103 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
             &ok_items
                 .iter()
                 .filter_map(|r| r.copy_paste.as_ref().map(|c| c.psnr_db))
+                .collect::<Vec<_>>(),
+        ),
+        motion_energy: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.motion_energy))
+                .collect::<Vec<_>>(),
+        ),
+        temporal_ssim: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.mean_temporal_ssim))
+                .collect::<Vec<_>>(),
+        ),
+        temporal_flicker: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.temporal_flicker))
+                .collect::<Vec<_>>(),
+        ),
+        blank_frame_ratio: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.blank_frame_ratio))
+                .collect::<Vec<_>>(),
+        ),
+        frozen_frame_ratio: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.frozen_frame_ratio))
+                .collect::<Vec<_>>(),
+        ),
+        video_subject_consistency: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.subject_consistency))
+                .collect::<Vec<_>>(),
+        ),
+        face_id_consistency: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| r.video.as_ref().and_then(|v| v.face_id_consistency))
+                .collect::<Vec<_>>(),
+        ),
+        audio_rms_dbfs: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.video
+                        .as_ref()
+                        .and_then(|v| v.audio.as_ref())
+                        .and_then(|a| a.rms_dbfs)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        audio_peak_dbfs: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.video
+                        .as_ref()
+                        .and_then(|v| v.audio.as_ref())
+                        .and_then(|a| a.peak_dbfs)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        audio_clipping_ratio: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.video
+                        .as_ref()
+                        .and_then(|v| v.audio.as_ref())
+                        .and_then(|a| a.clipping_ratio)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        audio_silence_ratio: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.video
+                        .as_ref()
+                        .and_then(|v| v.audio.as_ref())
+                        .and_then(|a| a.silence_ratio)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        av_duration_delta_s: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.video
+                        .as_ref()
+                        .and_then(|v| v.audio.as_ref())
+                        .and_then(|a| a.av_duration_delta_s)
+                })
                 .collect::<Vec<_>>(),
         ),
         elapsed_s: MetricStats::from_values(
@@ -794,8 +970,36 @@ pub struct ComparisonConfig {
     pub max_face_id_drop: f64,
     /// Maximum allowed drop in overall pass rate before flagging regression (default `0.05`).
     pub max_pass_rate_drop: f64,
+    /// Maximum allowed drop in video mean temporal SSIM before flagging regression (default `0.05`).
+    #[serde(default = "default_max_temporal_ssim_drop")]
+    pub max_temporal_ssim_drop: f64,
+    /// Maximum allowed increase in video temporal flicker before flagging regression (default `0.03`).
+    #[serde(default = "default_max_temporal_flicker_increase")]
+    pub max_temporal_flicker_increase: f64,
+    /// Maximum allowed drop in video motion energy before flagging regression (default `0.02`).
+    #[serde(default = "default_max_motion_energy_drop")]
+    pub max_motion_energy_drop: f64,
+    /// Maximum allowed drop in audio RMS dBFS before flagging regression (default `6.0` dB).
+    #[serde(default = "default_max_audio_rms_drop_db")]
+    pub max_audio_rms_drop_db: f64,
     /// Require identical `suite_name` and `eval_lane` between baseline and candidate.
     pub strict_protocol_match: bool,
+}
+
+fn default_max_temporal_ssim_drop() -> f64 {
+    0.05
+}
+
+fn default_max_temporal_flicker_increase() -> f64 {
+    0.03
+}
+
+fn default_max_motion_energy_drop() -> f64 {
+    0.02
+}
+
+fn default_max_audio_rms_drop_db() -> f64 {
+    6.0
 }
 
 impl Default for ComparisonConfig {
@@ -805,6 +1009,10 @@ impl Default for ComparisonConfig {
             max_vlm_sc_drop: 0.6,
             max_face_id_drop: 0.05,
             max_pass_rate_drop: 0.05,
+            max_temporal_ssim_drop: default_max_temporal_ssim_drop(),
+            max_temporal_flicker_increase: default_max_temporal_flicker_increase(),
+            max_motion_energy_drop: default_max_motion_energy_drop(),
+            max_audio_rms_drop_db: default_max_audio_rms_drop_db(),
             strict_protocol_match: true,
         }
     }
@@ -837,6 +1045,16 @@ pub struct ModelComparison {
     pub vlm_sc: Option<MetricDelta>,
     pub vlm_pq: Option<MetricDelta>,
     pub face_id: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_id_consistency: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_energy: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_ssim: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_flicker: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rms_dbfs: Option<MetricDelta>,
     pub baseline_copy_paste: usize,
     pub candidate_copy_paste: usize,
     pub regressions: Vec<String>,
@@ -961,6 +1179,26 @@ pub fn compare_reports(
             (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
             _ => None,
         };
+        let face_id_consistency = match (&base.face_id_consistency, &cand.face_id_consistency) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let motion_energy = match (&base.motion_energy, &cand.motion_energy) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let temporal_ssim = match (&base.temporal_ssim, &cand.temporal_ssim) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let temporal_flicker = match (&base.temporal_flicker, &cand.temporal_flicker) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let audio_rms_dbfs = match (&base.audio_rms_dbfs, &cand.audio_rms_dbfs) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
 
         let base_cp = base
             .flag_counts
@@ -1035,6 +1273,66 @@ pub fn compare_reports(
             }
         }
 
+        if let Some(ref d) = face_id_consistency {
+            if d.delta < -cfg.max_face_id_drop {
+                regressions.push(format!(
+                    "{model}: video FaceID consistency dropped {:.3} -> {:.3} ({:+.3})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            } else if d.delta > cfg.max_face_id_drop {
+                improvements.push(format!(
+                    "{model}: video FaceID consistency improved {:.3} -> {:.3} ({:+.3})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            }
+        }
+
+        if let Some(ref d) = temporal_ssim {
+            if d.delta < -cfg.max_temporal_ssim_drop {
+                regressions.push(format!(
+                    "{model}: temporal SSIM dropped {:.3} -> {:.3} ({:+.3})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            } else if d.delta > cfg.max_temporal_ssim_drop {
+                improvements.push(format!(
+                    "{model}: temporal SSIM improved {:.3} -> {:.3} ({:+.3})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            }
+        }
+
+        if let Some(ref d) = temporal_flicker {
+            if d.delta > cfg.max_temporal_flicker_increase {
+                regressions.push(format!(
+                    "{model}: temporal flicker increased {:.4} -> {:.4} ({:+.4})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            } else if d.delta < -cfg.max_temporal_flicker_increase {
+                improvements.push(format!(
+                    "{model}: temporal flicker reduced {:.4} -> {:.4} ({:+.4})",
+                    d.baseline, d.candidate, d.delta
+                ));
+            }
+        }
+
+        if let Some(ref d) = motion_energy
+            && d.delta < -cfg.max_motion_energy_drop
+        {
+            regressions.push(format!(
+                "{model}: motion energy dropped {:.3} -> {:.3} ({:+.3})",
+                d.baseline, d.candidate, d.delta
+            ));
+        }
+
+        if let Some(ref d) = audio_rms_dbfs
+            && d.delta < -cfg.max_audio_rms_drop_db
+        {
+            regressions.push(format!(
+                "{model}: audio RMS dropped {:.1} -> {:.1} dBFS ({:+.1} dB)",
+                d.baseline, d.candidate, d.delta
+            ));
+        }
+
         all_regressions.extend(regressions.iter().cloned());
         all_improvements.extend(improvements.iter().cloned());
 
@@ -1045,6 +1343,11 @@ pub fn compare_reports(
             vlm_sc,
             vlm_pq,
             face_id,
+            face_id_consistency,
+            motion_energy,
+            temporal_ssim,
+            temporal_flicker,
+            audio_rms_dbfs,
             baseline_copy_paste: base_cp,
             candidate_copy_paste: cand_cp,
             regressions,

@@ -14,7 +14,11 @@ use strassen_media::{
     RgbImage, RoundingMode, decode_image_file_rgb, resize_lanczos3_rgb8, write_image_rgb,
 };
 
-use crate::manifest::{EvalItem, EvalTrack};
+use crate::manifest::{EvalItem, EvalTrack, ModelSpec, default_model_catalog};
+use crate::metrics::video::{
+    VideoEvalConfig, VideoExtractionOutcome, extract_video_data, render_filmstrip,
+};
+use crate::runner::validate_target_label;
 use crate::validity::{FailureFlag, ItemEvalScore};
 use crate::{EvalError, Result};
 
@@ -87,12 +91,33 @@ impl SheetTileScore {
             p1.push(format!("Sub={sub:.2}"));
         }
         if p1.is_empty()
+            && let Some(ref vid) = score.video
+        {
+            p1.push(format!(
+                "Mot={:.2} TSSIM={:.2} Flk={:.3}",
+                vid.motion_energy, vid.mean_temporal_ssim, vid.temporal_flicker
+            ));
+        }
+        if p1.is_empty()
             && let Some(ref cp) = score.copy_paste
         {
             p1.push(format!("SSIM={:.2}", cp.ssim_luma));
         }
 
         let mut p2 = Vec::new();
+        if let Some(ref vid) = score.video {
+            p2.push(format!(
+                "Frz={:.0}% Blk={:.0}%",
+                vid.frozen_frame_ratio * 100.0,
+                vid.blank_frame_ratio * 100.0
+            ));
+            if let Some(ref aud) = vid.audio
+                && aud.has_audio
+                && let Some(rms) = aud.rms_dbfs
+            {
+                p2.push(format!("Aud={rms:.1}dB"));
+            }
+        }
         if let Some(ref cp) = score.copy_paste {
             p2.push(format!("SSIM={:.2} L1={:.2}", cp.ssim_luma, cp.norm_l1));
         }
@@ -311,6 +336,85 @@ fn fit_image_or_placeholder(
     RgbImage::new(box_w, box_h, tile.data).expect("valid tile")
 }
 
+fn fit_rgb_into_box(img: &RgbImage, box_w: usize, box_h: usize) -> RgbImage {
+    let box_w = box_w.max(16);
+    let box_h = box_h.max(16);
+    let mut tile = Canvas::new(box_w, box_h, PLACEHOLDER_BG).expect("valid bounded tile");
+    let scale = ((box_w as f64) / (img.width.max(1) as f64))
+        .min((box_h as f64) / (img.height.max(1) as f64))
+        .min(1.0);
+    let nw = ((img.width as f64 * scale).round() as usize).clamp(1, box_w);
+    let nh = ((img.height as f64 * scale).round() as usize).clamp(1, box_h);
+    let resized = if nw == img.width && nh == img.height {
+        img.data.clone()
+    } else {
+        resize_lanczos3_rgb8(
+            &img.data,
+            img.width,
+            img.height,
+            nw,
+            nh,
+            RoundingMode::HalfAwayFromZero,
+        )
+        .unwrap_or_else(|_| img.data.clone())
+    };
+    if let Ok(fitted) = RgbImage::new(nw, nh, resized) {
+        let ox = (box_w - nw) / 2;
+        let oy = (box_h - nh) / 2;
+        tile.blit(&fitted, ox, oy);
+    }
+    RgbImage::new(box_w, box_h, tile.data).expect("valid tile")
+}
+
+/// Resolve an item output into a tile image: supports `.png` images, cached `.filmstrip.png`, and
+/// on-demand horizontal filmstrip rendering from `.mp4` videos.
+fn fit_output_media_or_placeholder(
+    results_dir: &Path,
+    model: &str,
+    track: EvalTrack,
+    item_id: &str,
+    box_w: usize,
+    box_h: usize,
+    placeholder: &str,
+) -> RgbImage {
+    let base = results_dir.join(model).join(track.as_str());
+    if track == EvalTrack::VideoGeneration {
+        let cached_strip = base.join(format!("{item_id}.filmstrip.png"));
+        if cached_strip.is_file() {
+            return fit_image_or_placeholder(Some(&cached_strip), box_w, box_h, placeholder);
+        }
+        let mp4_path = base.join(format!("{item_id}.mp4"));
+        if mp4_path.is_file() {
+            if let Ok(VideoExtractionOutcome::Extracted(data)) =
+                extract_video_data(&mp4_path, &VideoEvalConfig::default())
+                && let Ok(strip) = render_filmstrip(&data.keyframes, 160, 0, 4)
+            {
+                return fit_rgb_into_box(&strip, box_w, box_h);
+            }
+            let mut tile =
+                Canvas::new(box_w.max(16), box_h.max(16), PLACEHOLDER_BG).expect("valid tile");
+            tile.draw_text(
+                12usize.min(box_w.saturating_sub(4)),
+                (box_h / 2).saturating_sub(4),
+                "VIDEO (NO FFMPEG)",
+                1,
+                TEXT_MUTED,
+                box_w.saturating_sub(24),
+            );
+            return RgbImage::new(box_w.max(16), box_h.max(16), tile.data).expect("valid tile");
+        }
+    }
+    let out_png = base.join(format!("{item_id}.png"));
+    fit_image_or_placeholder(Some(&out_png), box_w, box_h, placeholder)
+}
+
+fn has_item_output_artifact(results_dir: &Path, model: &str, track: EvalTrack, item_id: &str) -> bool {
+    let base = results_dir.join(model).join(track.as_str());
+    base.join(format!("{item_id}.png")).exists()
+        || base.join(format!("{item_id}.mp4")).exists()
+        || base.join(format!("{item_id}.filmstrip.png")).exists()
+}
+
 /// Render a per-model track grid PNG (`<model>_<track>.png`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_model_track_sheet(
@@ -323,20 +427,31 @@ pub fn render_model_track_sheet(
     out_path: &Path,
     cfg: &ContactSheetConfig,
 ) -> Result<PathBuf> {
+    validate_target_label(model)?;
+    for item in items {
+        validate_target_label(&item.id)?;
+    }
     let paired = track.expects_reference_image();
+    let is_video = track == EvalTrack::VideoGeneration;
     let img_w = if paired {
         cfg.paired_tile_size.max(16)
     } else {
         cfg.single_tile_size.max(16)
     };
-    let img_h = img_w;
     let gap = 6;
-    let tile_w = if paired { img_w * 2 + gap } else { img_w };
-    let tile_h = img_h;
+    let (tile_w, tile_h, cols) = if is_video {
+        let strip_w = cfg.single_tile_size.max(256).saturating_mul(3).min(1280);
+        let strip_h = 168usize;
+        (strip_w, strip_h, 1usize)
+    } else if paired {
+        (img_w * 2 + gap, img_w, 2usize)
+    } else {
+        (img_w, img_w, 3usize)
+    };
+    let img_h = tile_h;
     let header_h: usize = 46;
     let footer_h: usize = 56;
     let pad = cfg.padding.max(4);
-    let cols = if paired { 2 } else { 3 };
     let rows = items.len().div_ceil(cols).max(1);
 
     let sheet_w = cols
@@ -388,15 +503,18 @@ pub fn render_model_track_sheet(
             border,
         );
 
-        let out_img_path = results_dir
-            .join(model)
-            .join(track.as_str())
-            .join(format!("{}.png", item.id));
-
         if paired {
             let ref_path = item.reference_path().map(|rel| datasets_dir.join(rel));
             let im_ref = fit_image_or_placeholder(ref_path.as_deref(), img_w, img_h, "NO REF");
-            let im_out = fit_image_or_placeholder(Some(&out_img_path), img_w, img_h, "MISSING");
+            let im_out = fit_output_media_or_placeholder(
+                results_dir,
+                model,
+                track,
+                &item.id,
+                img_w,
+                img_h,
+                "MISSING",
+            );
             canvas.blit(&im_ref, x, y);
             canvas.blit(&im_out, x + img_w + gap, y);
             canvas.draw_badge(x + 6, y + 6, "INPUT REF", BADGE_REF, 1);
@@ -412,8 +530,19 @@ pub fn render_model_track_sheet(
             };
             canvas.draw_badge(x + img_w + gap + 6, y + 6, out_badge, out_bg, 1);
         } else {
-            let im_out = fit_image_or_placeholder(Some(&out_img_path), tile_w, tile_h, "MISSING");
+            let im_out = fit_output_media_or_placeholder(
+                results_dir,
+                model,
+                track,
+                &item.id,
+                tile_w,
+                tile_h,
+                "MISSING",
+            );
             canvas.blit(&im_out, x, y);
+            if is_video {
+                canvas.draw_badge(x + 6, y + 6, "FILMSTRIP", BADGE_OUT, 1);
+            }
         }
 
         let text_w = tile_w.saturating_sub(12);
@@ -455,6 +584,10 @@ pub fn render_item_comparison_sheet(
     out_path: &Path,
     cfg: &ContactSheetConfig,
 ) -> Result<PathBuf> {
+    validate_target_label(&item.id)?;
+    for m in models {
+        validate_target_label(m)?;
+    }
     struct Cell {
         label: String,
         img_path: Option<PathBuf>,
@@ -493,12 +626,16 @@ pub fn render_item_comparison_sheet(
         });
     }
 
-    let tw = cfg.compare_tile_size.max(16);
-    let th = tw;
+    let (tw, th, cols) = if item.track == EvalTrack::VideoGeneration {
+        let strip_w = cfg.compare_tile_size.max(240).saturating_mul(3).min(1024);
+        (strip_w, 150usize, 1usize)
+    } else {
+        let side = cfg.compare_tile_size.max(16);
+        (side, side, cells.len().clamp(1, 6))
+    };
     let header_h: usize = 54;
     let footer_h: usize = 46;
     let pad = cfg.padding.max(4);
-    let cols = cells.len().clamp(1, 6);
     let rows = cells.len().div_ceil(cols).max(1);
 
     let sheet_w = cols
@@ -554,12 +691,19 @@ pub fn render_item_comparison_sheet(
             border,
         );
 
-        let im = fit_image_or_placeholder(
-            cell.img_path.as_deref(),
-            tw,
-            th,
-            if cell.is_ref { "NO REF" } else { "MISSING" },
-        );
+        let im = if cell.is_ref {
+            fit_image_or_placeholder(cell.img_path.as_deref(), tw, th, "NO REF")
+        } else {
+            fit_output_media_or_placeholder(
+                results_dir,
+                &cell.label,
+                item.track,
+                &item.id,
+                tw,
+                th,
+                "MISSING",
+            )
+        };
         canvas.blit(&im, x, y);
 
         if cell.is_ref {
@@ -595,6 +739,13 @@ pub fn generate_all_contact_sheets(
     out_dir: &Path,
     cfg: &ContactSheetConfig,
 ) -> Result<Vec<PathBuf>> {
+    for model in models {
+        validate_target_label(model)?;
+    }
+    for item in items {
+        validate_target_label(&item.id)?;
+    }
+
     let mut score_map = BTreeMap::new();
     for row in eval_rows {
         score_map.insert((row.model.clone(), row.item_id.clone()), row.clone());
@@ -605,6 +756,22 @@ pub fn generate_all_contact_sheets(
         return Ok(written);
     }
 
+    let catalog_by_name: BTreeMap<String, ModelSpec> = default_model_catalog()
+        .into_iter()
+        .map(|spec| (spec.name.clone(), spec))
+        .collect();
+
+    let model_includes_item = |model: &str, item: &EvalItem| -> bool {
+        if has_item_output_artifact(results_dir, model, item.track, &item.id)
+            || score_map.contains_key(&(model.to_owned(), item.id.clone()))
+        {
+            return true;
+        }
+        catalog_by_name
+            .get(model)
+            .is_none_or(|spec| spec.supports_item(item))
+    };
+
     let mut by_track: BTreeMap<EvalTrack, Vec<&EvalItem>> = BTreeMap::new();
     for item in items {
         by_track.entry(item.track).or_default().push(item);
@@ -612,12 +779,13 @@ pub fn generate_all_contact_sheets(
 
     for model in models {
         for (&track, t_items) in &by_track {
-            let has_any = t_items.iter().any(|it| {
-                results_dir
-                    .join(model)
-                    .join(track.as_str())
-                    .join(format!("{}.png", it.id))
-                    .exists()
+            let applicable_items: Vec<&EvalItem> = t_items
+                .iter()
+                .copied()
+                .filter(|it| model_includes_item(model, it))
+                .collect();
+            let has_any = applicable_items.iter().any(|it| {
+                has_item_output_artifact(results_dir, model, track, &it.id)
                     || score_map.contains_key(&(model.clone(), it.id.clone()))
             });
             if !has_any {
@@ -627,7 +795,7 @@ pub fn generate_all_contact_sheets(
             written.push(render_model_track_sheet(
                 model,
                 track,
-                t_items,
+                &applicable_items,
                 datasets_dir,
                 results_dir,
                 &score_map,
@@ -638,12 +806,13 @@ pub fn generate_all_contact_sheets(
     }
 
     for item in items {
-        let has_any = models.iter().any(|m| {
-            results_dir
-                .join(m)
-                .join(item.track.as_str())
-                .join(format!("{}.png", item.id))
-                .exists()
+        let applicable_models: Vec<String> = models
+            .iter()
+            .filter(|m| model_includes_item(m, item))
+            .cloned()
+            .collect();
+        let has_any = applicable_models.iter().any(|m| {
+            has_item_output_artifact(results_dir, m, item.track, &item.id)
                 || score_map.contains_key(&(m.clone(), item.id.clone()))
         });
         if !has_any {
@@ -652,7 +821,7 @@ pub fn generate_all_contact_sheets(
         let out_path = out_dir.join(format!("compare_{}.png", item.id));
         written.push(render_item_comparison_sheet(
             item,
-            models,
+            &applicable_models,
             datasets_dir,
             results_dir,
             &score_map,
