@@ -488,9 +488,9 @@ fn resolve_caption(
             return Ok(rewritten);
         };
         let cfg = upsampler_llm_config(llm_cfg, binding, "upsampler");
-        match resolve_fibo2_upsampler_caption(&cfg, llm_cache, &rewritten, None, seed)
-        {
+        match resolve_fibo2_upsampler_caption(&cfg, llm_cache, &rewritten, None, seed) {
             Ok(cleaned) => Ok(cleaned),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
             Err(err) => {
                 tracing::warn!("fibo-2 prompt upsampler failed ({err}); sending prompt as typed");
                 Ok(rewritten)
@@ -512,6 +512,7 @@ fn resolve_caption(
             seed,
         ) {
             Ok(cleaned) => Ok(cleaned),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
             Err(err) => {
                 tracing::warn!(
                     "fibo-2 edit prompt upsampler failed ({err}); sending prompt as typed"
@@ -583,6 +584,10 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         edit_upsampler_binding,
         llm_cache,
     )?;
+
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok((Vec::new(), true, 0));
+    }
 
     // 3. Preserve `edit_images[0]` aspect ratio at requested/default megapixels (1.0 MP) when
     //    editing without explicit `aspect_ratio`/`width`/`height` (`packages/fibo-2/__init__.py:139`),
@@ -686,6 +691,10 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         None
     };
 
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok((Vec::new(), true, 0));
+    }
+
     // 6. Encode edit reference crops through shared `Flux2Vae`.
     let context_latents = if vae_crops.is_empty() {
         Vec::new()
@@ -693,6 +702,10 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         let _ = send_stage_frame(writer, request_id, "encoding reference images");
         pipeline.encode_reference_crops(&vae_crops)?
     };
+
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok((Vec::new(), true, 0));
+    }
 
     let cond = Fibo2DenoiseConditioning {
         prompt: prompt_bundles,

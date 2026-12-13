@@ -14,13 +14,13 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use executor_api::{
-    Answer, Binding, Command, Frame, Invoke, Json, Level, Load, Map, PrepareRequest, Request,
-    RESULT_DOCUMENT, Release, Start, read_frame, write_frame,
+    Answer, Binding, Cancel, Command, Frame, Invoke, Json, Level, Load, MAX_FRAME, Map,
+    PrepareRequest, RESULT_DOCUMENT, Release, Request, Start, read_frame, write_frame,
 };
 use platform::ipc::LocalStream;
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,71 @@ pub const FLUX2_KLEIN_LAYERS: [usize; 3] = [8, 17, 26];
 pub const DEFAULT_LLM_MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
 
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Poll interval while waiting for byte 0 of a `cozy-llama` reply frame when a cancel flag is
+/// armed, ensuring cancellation is observed promptly without ever corrupting frame boundaries.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Grace window after sending `Command::Cancel` to let `cozy-llama` finish cooperatively (keeping
+/// the IPC stream and loaded weights warm) before forcibly shutting down the stream.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// Optional cooperative cancellation flag passed into [`LlmClientConfig`] so long-running
+/// `cozy-llama` RPCs (`Load`, `PrepareRequest`, `Invoke`) abort promptly when a run is cancelled.
+#[derive(Clone, Default)]
+pub struct CancelFlag(pub Option<Arc<AtomicBool>>);
+
+impl CancelFlag {
+    pub fn is_cancelled(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+impl std::fmt::Debug for CancelFlag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(flag) => f
+                .debug_tuple("CancelFlag")
+                .field(&flag.load(Ordering::Relaxed))
+                .finish(),
+            None => f.write_str("CancelFlag(None)"),
+        }
+    }
+}
+
+impl PartialEq for CancelFlag {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CancelFlag {}
+
+/// Bidirectional byte stream supported by [`CozyLlamaClient`] (defaulting to
+/// [`platform::ipc::LocalStream`]) with read-timeout polling and forcible shutdown for bounded
+/// cancellation.
+pub trait LlmIpcStream: Read + Write {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        let _ = timeout;
+        Ok(())
+    }
+
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        let _ = how;
+        Ok(())
+    }
+}
+
+impl LlmIpcStream for LocalStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        LocalStream::set_read_timeout(self, timeout)
+    }
+
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        LocalStream::shutdown(self, how)
+    }
+}
 
 /// Optional parent-IPC `Request::ModelNeed` relay passed into [`LlmClientConfig`] so a
 /// companion `cozy-llama` process can transparently fetch missing TensorFS chunks/assets through
@@ -164,6 +229,8 @@ pub struct LlmClientConfig {
     /// Optional `Request::ModelNeed` relay forwarding `cozy-llama` fetch-on-miss requests up to
     /// `engine` over `cozy-runtime`'s parent IPC channel.
     pub model_need_relay: ModelNeedRelay,
+    /// Optional cooperative cancellation flag interrupting in-flight `cozy-llama` RPCs.
+    pub cancel_flag: CancelFlag,
     /// Optional pre-computed stored weight footprint (bytes) of the target LLM component in
     /// `model_snapshot` (populated directly from an already-opened `Checkpoint` header when
     /// available). Used by [`SharedLlmClientCache::with_checked_out_for`] to ensure sufficient
@@ -195,6 +262,7 @@ impl Default for LlmClientConfig {
             max_output_bytes: DEFAULT_LLM_MAX_OUTPUT_BYTES,
             spool_root: None,
             model_need_relay: ModelNeedRelay::default(),
+            cancel_flag: CancelFlag::default(),
             estimated_weight_bytes: None,
         }
     }
@@ -269,6 +337,7 @@ impl LlmClientConfig {
             max_output_bytes: self.max_output_bytes,
             spool_root: self.spool_root.clone(),
             model_need_relay: self.model_need_relay.clone(),
+            cancel_flag: self.cancel_flag.clone(),
             estimated_weight_bytes: self.estimated_weight_bytes,
         }
     }
@@ -1869,9 +1938,9 @@ impl LlmMemorySnapshot {
     }
 }
 
-/// Persistent `cozy-llama` IPC client over any bidirectional `Read + Write` stream (defaults to
+/// Persistent `cozy-llama` IPC client over any bidirectional `LlmIpcStream` (defaults to
 /// cross-platform `platform::ipc::LocalStream`).
-pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
+pub struct CozyLlamaClient<S: LlmIpcStream = LocalStream> {
     // Field order matters: `stream` MUST drop before `managed_child` so `cozy-llama` receives a
     // clean EOF before `ManagedLlamaProcess::drop` waits / kills / reaps it.
     stream: S,
@@ -1902,9 +1971,13 @@ pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
     /// Most recent authoritative memory residency snapshot piggybacked on `cozy-llama` RPC replies.
     last_memory_snapshot: Option<LlmMemorySnapshot>,
     model_need_fetcher: Option<Arc<dyn tensorfs::store::ObjectFetcher>>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    /// Set when an in-flight RPC was forcefully aborted (stream shutdown / mid-request I/O error)
+    /// so `with_reused_client` always discards this client instead of reusing a broken stream.
+    unsettled: bool,
 }
 
-impl<S: Read + Write> CozyLlamaClient<S> {
+impl<S: LlmIpcStream> CozyLlamaClient<S> {
     /// OS process ID of the managed companion `cozy-llama` child process, when auto-spawned.
     pub fn child_pid(&self) -> Option<u32> {
         self.managed_child.as_ref().map(|child| child.child.id())
@@ -2049,10 +2122,16 @@ impl CozyLlamaClient<LocalStream> {
     /// (or private companion child when `shared_daemon == false`) — and perform the
     /// `Hello -> Start -> [Load]` handshake.
     pub fn connect(config: &LlmClientConfig) -> Result<Self> {
+        if config.cancel_flag.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let is_shared_auto =
             config.endpoint.is_none() && config.auto_spawn && config.shared_daemon;
         let max_attempts = if is_shared_auto { 2 } else { 1 };
         for attempt in 0..max_attempts {
+            if config.cancel_flag.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             let (stream, managed_child, endpoint_path) =
                 if let Some(endpoint) = config.endpoint.as_deref() {
                     let stream = connect_local_stream(endpoint).map_err(|e| {
@@ -2083,6 +2162,7 @@ impl CozyLlamaClient<LocalStream> {
             client.managed_child = managed_child;
             client.endpoint_path = endpoint_path;
             client.model_need_fetcher = config.model_need_relay.0.clone();
+            client.cancel_flag = config.cancel_flag.0.clone();
             match client.handshake_inner_with_lora(
                 config.model_snapshot.as_deref(),
                 config.model_store.as_deref(),
@@ -2093,6 +2173,10 @@ impl CozyLlamaClient<LocalStream> {
                 config.lora_component.as_deref(),
             ) {
                 Ok(()) => return Ok(client),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(Error::Io(_)) if config.cancel_flag.is_cancelled() => {
+                    return Err(Error::Cancelled);
+                }
                 Err(Error::Io(_)) if attempt + 1 < max_attempts => {
                     // Race with shared daemon idle-timeout shutdown right after `connect` succeeded:
                     // drop the closed stream and retry once to transparently respawn.
@@ -2113,6 +2197,9 @@ impl CozyLlamaClient<LocalStream> {
     /// new process, and performs `Hello -> Start -> [Load]` only if a daemon is already listening.
     /// Returns `Ok(None)` cleanly when no shared daemon is listening.
     pub fn try_connect_existing_shared_llama(config: &LlmClientConfig) -> Result<Option<Self>> {
+        if config.cancel_flag.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let endpoint = match config.endpoint.as_deref() {
             Some(ep) => ep.to_path_buf(),
             None if config.shared_daemon => shared_daemon_socket_path(config),
@@ -2130,6 +2217,7 @@ impl CozyLlamaClient<LocalStream> {
         );
         client.endpoint_path = Some(endpoint);
         client.model_need_fetcher = config.model_need_relay.0.clone();
+        client.cancel_flag = config.cancel_flag.0.clone();
         match client.handshake_inner_with_lora(
             config.model_snapshot.as_deref(),
             config.model_store.as_deref(),
@@ -2139,7 +2227,12 @@ impl CozyLlamaClient<LocalStream> {
             config.lora_store.as_deref(),
             config.lora_component.as_deref(),
         ) {
-            Ok(()) => Ok(Some(client)),
+            Ok(()) => {
+                client.cancel_flag = None;
+                Ok(Some(client))
+            }
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(Error::Io(_)) if config.cancel_flag.is_cancelled() => Err(Error::Cancelled),
             Err(Error::Io(_)) => Ok(None),
             Err(err) => Err(client.enrich_io_error("try_connect_existing_shared_llama", err)),
         }
@@ -2195,6 +2288,9 @@ impl CozyLlamaClient<LocalStream> {
         context: &str,
         mut op: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        if config.cancel_flag.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let device_changed = cache
             .as_ref()
             .is_some_and(|c| !config.devices.is_empty() && c.devices != config.devices);
@@ -2205,6 +2301,7 @@ impl CozyLlamaClient<LocalStream> {
         let was_cached = cache.is_some();
         if let Some(client) = cache.as_mut() {
             client.model_need_fetcher = config.model_need_relay.0.clone();
+            client.cancel_flag = config.cancel_flag.0.clone();
             let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
             let norm_lora_comp = config.lora_component.as_deref().filter(|c| !c.is_empty());
             let binding_changed = config.model_snapshot.is_some()
@@ -2269,8 +2366,35 @@ impl CozyLlamaClient<LocalStream> {
                             );
                         }
                     }
+                    Err(Error::Cancelled) => {
+                        if client.unsettled {
+                            *cache = None;
+                        } else {
+                            if same_weights && !old_construction.is_empty() {
+                                // `old_construction` was intentionally kept warm (pre-release
+                                // skipped) and cancellation fired before `Load` was sent: restore
+                                // its metadata so `old_construction` is never leaked or orphaned.
+                                client.construction = old_construction;
+                                client.loaded = true;
+                            } else {
+                                client.loaded_snapshot = None;
+                                client.loaded_store = None;
+                                client.loaded_component = None;
+                                client.loaded_lora_snapshot = None;
+                                client.loaded_lora_store = None;
+                                client.loaded_lora_component = None;
+                                client.loaded_weights_fingerprint = None;
+                                client.loaded_vram_bytes = 0;
+                            }
+                            client.cancel_flag = None;
+                        }
+                        return Err(Error::Cancelled);
+                    }
                     Err(Error::Io(_)) => {
                         *cache = None;
+                        if config.cancel_flag.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
                         *cache = Some(Self::connect(config)?);
                     }
                     Err(other) => {
@@ -2278,7 +2402,7 @@ impl CozyLlamaClient<LocalStream> {
                         // and the replacement `Load` failed, release `old_construction` when it
                         // differs from the target construction (or clear loaded state cleanly) so
                         // `cozy-llama` never leaks an orphaned construction handle.
-                        if same_weights && !old_construction.is_empty() {
+                        if same_weights && !old_construction.is_empty() && !client.unsettled {
                             let _ = write_frame(
                                 &mut client.stream,
                                 &Command::Release(Release {
@@ -2286,14 +2410,19 @@ impl CozyLlamaClient<LocalStream> {
                                 }),
                             );
                         }
-                        client.loaded_snapshot = None;
-                        client.loaded_store = None;
-                        client.loaded_component = None;
-                        client.loaded_lora_snapshot = None;
-                        client.loaded_lora_store = None;
-                        client.loaded_lora_component = None;
-                        client.loaded_weights_fingerprint = None;
-                        client.loaded_vram_bytes = 0;
+                        if client.unsettled {
+                            *cache = None;
+                        } else {
+                            client.loaded_snapshot = None;
+                            client.loaded_store = None;
+                            client.loaded_component = None;
+                            client.loaded_lora_snapshot = None;
+                            client.loaded_lora_store = None;
+                            client.loaded_lora_component = None;
+                            client.loaded_weights_fingerprint = None;
+                            client.loaded_vram_bytes = 0;
+                            client.cancel_flag = None;
+                        }
                         return Err(other);
                     }
                 }
@@ -2305,25 +2434,67 @@ impl CozyLlamaClient<LocalStream> {
         if was_cached {
             let first_try = op(cache.as_mut().expect("client initialized above"));
             match first_try {
-                Ok(val) => Ok(val),
+                Ok(val) => {
+                    if let Some(c) = cache.as_mut() {
+                        c.cancel_flag = None;
+                    }
+                    Ok(val)
+                }
+                Err(Error::Cancelled) => {
+                    if cache.as_ref().is_some_and(|c| c.unsettled) {
+                        *cache = None;
+                    } else if let Some(c) = cache.as_mut() {
+                        c.cancel_flag = None;
+                    }
+                    Err(Error::Cancelled)
+                }
                 Err(Error::Io(_)) => {
                     *cache = None;
+                    if config.cancel_flag.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
                     let mut fresh = Self::connect(config)?;
                     match op(&mut fresh) {
                         Ok(val) => {
+                            fresh.cancel_flag = None;
                             *cache = Some(fresh);
                             Ok(val)
+                        }
+                        Err(Error::Cancelled) => {
+                            if !fresh.unsettled {
+                                fresh.cancel_flag = None;
+                                *cache = Some(fresh);
+                            }
+                            Err(Error::Cancelled)
                         }
                         Err(err) => Err(fresh.enrich_io_error(context, err)),
                     }
                 }
-                Err(other) => Err(other),
+                Err(other) => {
+                    if let Some(c) = cache.as_mut() {
+                        if c.unsettled {
+                            *cache = None;
+                        } else {
+                            c.cancel_flag = None;
+                        }
+                    }
+                    Err(other)
+                }
             }
         } else {
             let client = cache.as_mut().expect("client initialized above");
             let res = op(client).map_err(|e| client.enrich_io_error(context, e));
-            if res.is_err() {
-                *cache = None;
+            match &res {
+                Ok(_) => {
+                    client.cancel_flag = None;
+                }
+                Err(Error::Cancelled) if !client.unsettled => {
+                    // Cooperative cancellation left IPC framing intact and weights warm.
+                    client.cancel_flag = None;
+                }
+                Err(_) => {
+                    *cache = None;
+                }
             }
             res
         }
@@ -3774,7 +3945,7 @@ impl Drop for LlmClientCheckout {
     }
 }
 
-impl<S: Read + Write> CozyLlamaClient<S> {
+impl<S: LlmIpcStream> CozyLlamaClient<S> {
     /// Wrap an already-connected byte stream (e.g. `LocalStream` or `platform::ipc::pair()`).
     pub fn from_stream(
         stream: S,
@@ -3820,7 +3991,26 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             loaded_vram_bytes: 0,
             last_memory_snapshot: None,
             model_need_fetcher: None,
+            cancel_flag: None,
+            unsettled: false,
         }
+    }
+
+    /// Attach a cooperative cancellation flag interrupting in-flight `cozy-llama` RPCs.
+    pub fn with_cancel_flag(mut self, flag: Option<Arc<AtomicBool>>) -> Self {
+        self.cancel_flag = flag;
+        self
+    }
+
+    /// Update the cooperative cancellation flag on an existing client.
+    pub fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.cancel_flag = flag;
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Attach an [`tensorfs::store::ObjectFetcher`] used to relay `Request::ModelNeed` frames
@@ -3897,6 +4087,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         lora_store: Option<&Path>,
         lora_component: Option<&str>,
     ) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         if !self.started {
             let hello = self.send_and_recv(&Command::Hello)?;
             if !hello.ok {
@@ -4030,6 +4223,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         &mut self,
         query: &LlmHiddenStateQuery,
     ) -> Result<ExtractedHiddenStates> {
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         if !self.started {
             self.handshake_inner(None, None, None, None)?;
         }
@@ -4047,6 +4243,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             input_metadata: BTreeMap::new(),
         }))?;
         if !prep.ok {
+            if is_cancelled_code(&prep.code) || self.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             return Err(Error::TextEncoder(format_cozy_llama_refusal(
                 "PrepareRequest",
                 &prep.code,
@@ -4091,6 +4290,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 .as_ref()
                 .map(|o| (o.code.as_str(), o.message.as_str()))
                 .unwrap_or((invoke_reply.code.as_str(), invoke_reply.detail.as_str()));
+            if is_cancelled_code(code) || self.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             return Err(Error::TextEncoder(format_cozy_llama_refusal(
                 "Invoke",
                 code,
@@ -4102,6 +4304,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         if let Some(ref outcome) = invoke_reply.outcome
             && outcome.terminal != "succeeded"
         {
+            if is_cancelled_code(&outcome.terminal) || is_cancelled_code(&outcome.code) {
+                return Err(Error::Cancelled);
+            }
             return Err(Error::TextEncoder(format_cozy_llama_refusal(
                 "Invoke",
                 &outcome.code,
@@ -4207,6 +4412,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         &mut self,
         query: &LlmHiddenStateQuery,
     ) -> Result<ExtractedHiddenStatesF32> {
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let (canon, raw_safetensors) = self.invoke_hidden_states_raw(query)?;
         let mut parsed =
             parse_hidden_states_safetensors_f32(&raw_safetensors, query.expected_hidden_dim)?;
@@ -4226,6 +4434,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         &mut self,
         query: &LlmHiddenStateQuery,
     ) -> Result<(Value, Vec<u8>)> {
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         if !self.started {
             self.handshake_inner(None, None, None, None)?;
         }
@@ -4243,6 +4454,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             input_metadata: BTreeMap::new(),
         }))?;
         if !prep.ok {
+            if is_cancelled_code(&prep.code) || self.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             return Err(Error::TextEncoder(format_cozy_llama_refusal(
                 "PrepareRequest",
                 &prep.code,
@@ -4287,6 +4501,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 .as_ref()
                 .map(|o| (o.code.as_str(), o.message.as_str()))
                 .unwrap_or((invoke_reply.code.as_str(), invoke_reply.detail.as_str()));
+            if is_cancelled_code(code) || self.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             return Err(Error::TextEncoder(format_cozy_llama_refusal(
                 "Invoke",
                 code,
@@ -4298,6 +4515,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         if let Some(ref outcome) = invoke_reply.outcome
             && outcome.terminal != "succeeded"
         {
+            if is_cancelled_code(&outcome.terminal) || is_cancelled_code(&outcome.code) {
+                return Err(Error::Cancelled);
+            }
             return Err(Error::TextEncoder(format_cozy_llama_refusal(
                 "Invoke",
                 &outcome.code,
@@ -4361,6 +4581,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
     }
 
     fn generate_caption_inner(&mut self, query: &LlmGenerateQuery) -> Result<String> {
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         if !self.started {
             self.handshake_inner(None, None, None, None)?;
         }
@@ -4378,6 +4601,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             input_metadata: BTreeMap::new(),
         }))?;
         if !prep.ok {
+            if is_cancelled_code(&prep.code) || self.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             return Err(Error::TextEncoder(format_cozy_llama_refusal(
                 "generate PrepareRequest",
                 &prep.code,
@@ -4422,6 +4648,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 .as_ref()
                 .map(|o| (o.code.as_str(), o.message.as_str()))
                 .unwrap_or((invoke_reply.code.as_str(), invoke_reply.detail.as_str()));
+            if is_cancelled_code(code) || self.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             return Err(Error::TextEncoder(format_cozy_llama_refusal(
                 "generate Invoke",
                 code,
@@ -4433,6 +4662,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         if let Some(ref outcome) = invoke_reply.outcome
             && outcome.terminal != "succeeded"
         {
+            if is_cancelled_code(&outcome.terminal) || is_cancelled_code(&outcome.code) {
+                return Err(Error::Cancelled);
+            }
             return Err(Error::TextEncoder(format_cozy_llama_refusal(
                 "generate Invoke",
                 &outcome.code,
@@ -4490,9 +4722,70 @@ impl<S: Read + Write> CozyLlamaClient<S> {
     }
 
     fn send_and_recv(&mut self, cmd: &Command) -> Result<Frame> {
-        write_frame(&mut self.stream, cmd)?;
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let active_request_id = match cmd {
+            Command::Invoke(inv) => Some(inv.request_id.as_str()),
+            Command::PrepareRequest(prep) => Some(prep.request_id.as_str()),
+            _ => None,
+        };
+        if let Err(err) = write_frame(&mut self.stream, cmd) {
+            self.unsettled = true;
+            if self.is_cancelled() {
+                let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                return Err(Error::Cancelled);
+            }
+            return Err(Error::Io(err));
+        }
+
+        let cancel_flag = self.cancel_flag.clone();
+        let mut cancel_sent_at: Option<Instant> = None;
+
         loop {
-            let Some(raw) = read_frame(&mut self.stream)? else {
+            poll_cancel_action(
+                &mut self.stream,
+                cancel_flag.as_deref(),
+                active_request_id,
+                &mut cancel_sent_at,
+                &mut self.unsettled,
+            )?;
+
+            let raw_opt = match read_frame_poll_cancel(
+                &mut self.stream,
+                cancel_flag.as_deref(),
+                CANCEL_POLL_INTERVAL,
+                &mut |stream| {
+                    poll_cancel_action(
+                        stream,
+                        cancel_flag.as_deref(),
+                        active_request_id,
+                        &mut cancel_sent_at,
+                        &mut self.unsettled,
+                    )
+                },
+            ) {
+                Ok(frame) => frame,
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(Error::Io(io_err)) => {
+                    self.unsettled = true;
+                    if cancel_flag.as_deref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                        return Err(Error::Cancelled);
+                    }
+                    return Err(Error::Io(io_err));
+                }
+                Err(other) => {
+                    self.unsettled = true;
+                    return Err(other);
+                }
+            };
+
+            let Some(raw) = raw_opt else {
+                self.unsettled = true;
+                if cancel_flag.as_deref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                    return Err(Error::Cancelled);
+                }
                 return Err(Error::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "cozy-llama IPC stream closed before reply frame",
@@ -4502,8 +4795,19 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 .map_err(|e| Error::TextEncoder(format!("failed to decode cozy-llama Frame: {e}")))?;
             if val.get("event").and_then(Value::as_str) == Some("request") {
                 let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
-                let answer = self.handle_llama_request(seq, val);
-                write_frame(&mut self.stream, &answer)?;
+                let answer = if cancel_flag.as_deref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                    Answer::unavailable(seq)
+                } else {
+                    self.handle_llama_request(seq, val)
+                };
+                if let Err(err) = write_frame(&mut self.stream, &answer) {
+                    self.unsettled = true;
+                    if cancel_flag.as_deref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                        return Err(Error::Cancelled);
+                    }
+                    return Err(Error::Io(err));
+                }
                 continue;
             }
             let frame: Frame = serde_json::from_value(val)
@@ -4547,6 +4851,117 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             Err(err) => Answer::refused(seq, "model_fetch_failed", err.to_string()),
         }
     }
+}
+
+fn is_cancelled_code(code: &str) -> bool {
+    matches!(code, "canceled" | "cancelled")
+}
+
+/// Evaluate cooperative cancellation state while waiting for a `cozy-llama` reply frame:
+/// - For request-scoped commands (`Invoke` / `PrepareRequest`), sends `Command::Cancel` once when
+///   `cancel_flag` flips `true` and grants a `CANCEL_GRACE` window so a cooperatively cancelled
+///   `cozy-llama` keeps the IPC stream and loaded weights warm.
+/// - Once `CANCEL_GRACE` expires (or immediately for non-request commands like `Load` that have
+///   no `Command::Cancel`), shuts down the IPC stream, marks the client `unsettled`, and returns
+///   `Err(Error::Cancelled)`.
+fn poll_cancel_action<S: LlmIpcStream>(
+    stream: &mut S,
+    cancel_flag: Option<&AtomicBool>,
+    active_request_id: Option<&str>,
+    cancel_sent_at: &mut Option<Instant>,
+    unsettled: &mut bool,
+) -> Result<()> {
+    if !cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Ok(());
+    }
+    match active_request_id {
+        Some(req_id) => {
+            if let Some(sent_at) = *cancel_sent_at {
+                if sent_at.elapsed() >= CANCEL_GRACE {
+                    *unsettled = true;
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return Err(Error::Cancelled);
+                }
+            } else {
+                *cancel_sent_at = Some(Instant::now());
+                if write_frame(
+                    &mut *stream,
+                    &Command::Cancel(Cancel {
+                        request_id: req_id.to_owned(),
+                    }),
+                )
+                .is_err()
+                {
+                    *unsettled = true;
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return Err(Error::Cancelled);
+                }
+            }
+            Ok(())
+        }
+        None => {
+            *unsettled = true;
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            Err(Error::Cancelled)
+        }
+    }
+}
+
+/// Frame-safe cancellation-polling reader for 4-byte big-endian length-prefixed frames:
+/// applies `poll_interval` ONLY while waiting for byte 0 (`header[..1]`) so `WouldBlock` /
+/// `TimedOut` consumes 0 bytes and never corrupts framing; clears `read_timeout` before reading
+/// `header[1..]` and the frame body, and always restores `set_read_timeout(None)` before exit.
+fn read_frame_poll_cancel<S: LlmIpcStream>(
+    stream: &mut S,
+    cancel_flag: Option<&AtomicBool>,
+    poll_interval: Duration,
+    on_poll_tick: &mut impl FnMut(&mut S) -> Result<()>,
+) -> Result<Option<Vec<u8>>> {
+    if cancel_flag.is_none() {
+        return read_frame(stream).map_err(Error::Io);
+    }
+
+    let mut header = [0u8; 4];
+    loop {
+        on_poll_tick(stream)?;
+        stream
+            .set_read_timeout(Some(poll_interval))
+            .map_err(Error::Io)?;
+        let read_res = stream.read(&mut header[..1]);
+        let clear_res = stream.set_read_timeout(None);
+        match read_res {
+            Ok(0) => return Ok(None),
+            Ok(_) => {
+                clear_res.map_err(Error::Io)?;
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+
+    stream.read_exact(&mut header[1..]).map_err(Error::Io)?;
+    let length = u32::from_be_bytes(header) as usize;
+    if length == 0 || length > MAX_FRAME {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame length {length} outside 1..={MAX_FRAME}"),
+        )));
+    }
+    let mut bytes = Vec::with_capacity(length.min(1 << 20));
+    Read::read_to_end(&mut Read::take(stream, length as u64), &mut bytes).map_err(Error::Io)?;
+    if bytes.len() < length {
+        return Err(Error::Io(io::ErrorKind::UnexpectedEof.into()));
+    }
+    Ok(Some(bytes))
 }
 
 /// Translate `cozy-llama` machine error codes into human-readable explanations while preserving
@@ -7133,6 +7548,14 @@ fn connect_or_spawn_shared_llama(
 
     let deadline = Instant::now() + DEFAULT_AUTO_SPAWN_TIMEOUT;
     let stream = loop {
+        if config.cancel_flag.is_cancelled() {
+            let _ = std::thread::Builder::new()
+                .name("cozy-llama-shared-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            return Err(Error::Cancelled);
+        }
         let last_connect_err = match connect_local_stream(&socket_path) {
             Ok(stream) => break stream,
             Err(err) => err,
@@ -10588,5 +11011,323 @@ pub(crate) mod tests {
         assert_eq!(resolve_pre_llm_cuda_device("cuda:1", 0), Some(1));
         assert_eq!(resolve_pre_llm_cuda_device("", 0), Some(0));
         assert_eq!(resolve_pre_llm_cuda_device("", -1), None);
+    }
+
+    #[test]
+    fn cancel_flag_interrupts_hanging_invoke_and_load_without_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone, Copy)]
+        enum MockBehavior {
+            HangInvokeIgnoreCancel,
+            CancelInvokeCooperatively,
+            HangLoad,
+        }
+
+        let spawn_mock = |behavior: MockBehavior| {
+            let dir = tempfile::tempdir().unwrap();
+            let socket_path = dir.path().join("mock-cancel-llama.ipc");
+            let listener = platform::ipc::LocalListener::bind(&socket_path).unwrap();
+            let connect_count = Arc::new(AtomicUsize::new(0));
+            let cancel_count = Arc::new(AtomicUsize::new(0));
+            let reached_hang = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::new(AtomicBool::new(false));
+
+            let cc = Arc::clone(&connect_count);
+            let canc = Arc::clone(&cancel_count);
+            let rh = Arc::clone(&reached_hang);
+            let st = Arc::clone(&stop_srv);
+            let handle = std::thread::spawn(move || {
+                let own = platform::process::Birth::own()
+                    .and_then(|b| platform::process::Exact::open(&b))
+                    .unwrap()
+                    .unwrap();
+                while !st.load(Ordering::Acquire) {
+                    let Ok(Some(mut stream)) =
+                        listener.accept_unless_timeout(&own, Duration::from_millis(50))
+                    else {
+                        continue;
+                    };
+                    cc.fetch_add(1, Ordering::AcqRel);
+                    while let Ok(Some(raw)) = read_frame(&mut stream) {
+                        let Ok(cmd) = Command::decode(&raw) else {
+                            continue;
+                        };
+                        match cmd {
+                            Command::Hello => {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &json!({ "reply": "hello", "ok": true, "pid": 12345 }),
+                                );
+                            }
+                            Command::Start(_) => {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &json!({ "reply": "start", "ok": true }),
+                                );
+                            }
+                            Command::Load(_) => {
+                                if matches!(behavior, MockBehavior::HangLoad) {
+                                    rh.store(true, Ordering::Release);
+                                    while !st.load(Ordering::Acquire) {
+                                        match read_frame(&mut stream) {
+                                            Ok(None) | Err(_) => break,
+                                            Ok(Some(_)) => {}
+                                        }
+                                    }
+                                    break;
+                                }
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &json!({ "reply": "load", "ok": true, "reused": false }),
+                                );
+                            }
+                            Command::PrepareRequest(_) => {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &json!({ "reply": "prepare_request", "ok": true }),
+                                );
+                            }
+                            Command::Invoke(inv) => {
+                                rh.store(true, Ordering::Release);
+                                let req_id = inv.request_id;
+                                match behavior {
+                                    MockBehavior::HangInvokeIgnoreCancel => {
+                                        while let Ok(Some(next_raw)) = read_frame(&mut stream) {
+                                            if let Ok(Command::Cancel(c)) =
+                                                Command::decode(&next_raw)
+                                                && c.request_id == req_id
+                                            {
+                                                canc.fetch_add(1, Ordering::AcqRel);
+                                            }
+                                            // Deliberately ignore Cancel and never reply.
+                                        }
+                                        break;
+                                    }
+                                    MockBehavior::CancelInvokeCooperatively => {
+                                        while let Ok(Some(next_raw)) = read_frame(&mut stream) {
+                                            if let Ok(Command::Cancel(c)) =
+                                                Command::decode(&next_raw)
+                                                && c.request_id == req_id
+                                            {
+                                                canc.fetch_add(1, Ordering::AcqRel);
+                                                let _ = write_frame(
+                                                    &mut stream,
+                                                    &json!({
+                                                        "reply": "invoke",
+                                                        "ok": true,
+                                                        "request_id": req_id,
+                                                        "outcome": {
+                                                            "terminal": "canceled",
+                                                            "origin": "request",
+                                                            "code": "canceled",
+                                                            "message": "canceled cooperatively",
+                                                            "traceback": ""
+                                                        }
+                                                    }),
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    MockBehavior::HangLoad => {}
+                                }
+                            }
+                            Command::Cancel(_) => {
+                                canc.fetch_add(1, Ordering::AcqRel);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            (dir, socket_path, connect_count, cancel_count, reached_hang, stop_srv, handle)
+        };
+
+        // 1. Hanging `encode_hidden_states` where server ignores `Cancel`: sends `Cancel` once,
+        //    aborts right after `CANCEL_GRACE` (~2s), returns `Error::Cancelled`, drops dirty
+        //    client, and NEVER retries/reconnects.
+        {
+            let (_dir, ep, connects, cancels, reached, stop, srv) =
+                spawn_mock(MockBehavior::HangInvokeIgnoreCancel);
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let flipper_flag = Arc::clone(&cancel_flag);
+            let flipper_reached = Arc::clone(&reached);
+            let flipper = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !flipper_reached.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                flipper_flag.store(true, Ordering::Release);
+            });
+
+            let cfg = LlmClientConfig {
+                endpoint: Some(ep),
+                construction: "test-cancel-hs".into(),
+                cancel_flag: CancelFlag(Some(Arc::clone(&cancel_flag))),
+                ..LlmClientConfig::default()
+            };
+            let mut cache: Option<CozyLlamaClient> = None;
+            let query = LlmHiddenStateQuery::minimax_h3_qwen3_vl(
+                "hello",
+                Qwen3VlMode::T2va,
+                Vec::new(),
+                None,
+            );
+            let t0 = Instant::now();
+            let err = CozyLlamaClient::extract_reusing(&mut cache, &cfg, &query)
+                .expect_err("hanging encode_hidden_states must abort on cancel");
+            let elapsed = t0.elapsed();
+            flipper.join().unwrap();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+
+            assert!(matches!(err, Error::Cancelled), "expected Error::Cancelled, got {err:?}");
+            assert!(
+                elapsed >= CANCEL_GRACE.saturating_sub(Duration::from_millis(100))
+                    && elapsed < Duration::from_secs(4),
+                "expected abort right around CANCEL_GRACE (2s), took {elapsed:?}"
+            );
+            assert_eq!(cancels.load(Ordering::Acquire), 1, "must send Command::Cancel once");
+            assert_eq!(connects.load(Ordering::Acquire), 1, "must NOT retry/reconnect on cancel");
+            assert!(cache.is_none(), "dirty shut-down client must be dropped from cache");
+        }
+
+        // 2. Hanging `generate` where server ignores `Cancel`: sends `Cancel` once, aborts after
+        //    `CANCEL_GRACE`, returns `Error::Cancelled`, drops dirty client, does NOT retry.
+        {
+            let (_dir, ep, connects, cancels, reached, stop, srv) =
+                spawn_mock(MockBehavior::HangInvokeIgnoreCancel);
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let flipper_flag = Arc::clone(&cancel_flag);
+            let flipper_reached = Arc::clone(&reached);
+            let flipper = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !flipper_reached.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                flipper_flag.store(true, Ordering::Release);
+            });
+
+            let cfg = LlmClientConfig {
+                endpoint: Some(ep),
+                construction: "test-cancel-gen".into(),
+                cancel_flag: CancelFlag(Some(Arc::clone(&cancel_flag))),
+                ..LlmClientConfig::default()
+            };
+            let mut cache: Option<CozyLlamaClient> = None;
+            let gen_query = LlmGenerateQuery::fibo2_upsampler("hello", None, 42);
+            let t0 = Instant::now();
+            let err = CozyLlamaClient::generate_caption_reusing(&mut cache, &cfg, &gen_query)
+                .expect_err("hanging generate must abort on cancel");
+            let elapsed = t0.elapsed();
+            flipper.join().unwrap();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+
+            assert!(matches!(err, Error::Cancelled), "expected Error::Cancelled, got {err:?}");
+            assert!(
+                elapsed >= CANCEL_GRACE.saturating_sub(Duration::from_millis(100))
+                    && elapsed < Duration::from_secs(4),
+                "expected abort right around CANCEL_GRACE (2s), took {elapsed:?}"
+            );
+            assert_eq!(cancels.load(Ordering::Acquire), 1, "must send Command::Cancel once");
+            assert_eq!(connects.load(Ordering::Acquire), 1, "must NOT retry/reconnect on cancel");
+            assert!(cache.is_none(), "dirty shut-down client must be dropped from cache");
+        }
+
+        // 3. Cooperative `encode_hidden_states` cancellation keeps the warm connection cached
+        //    and clears the stale `cancel_flag` from the cached client.
+        {
+            let (_dir, ep, connects, cancels, reached, stop, srv) =
+                spawn_mock(MockBehavior::CancelInvokeCooperatively);
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let flipper_flag = Arc::clone(&cancel_flag);
+            let flipper_reached = Arc::clone(&reached);
+            let flipper = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !flipper_reached.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                flipper_flag.store(true, Ordering::Release);
+            });
+
+            let cfg = LlmClientConfig {
+                endpoint: Some(ep),
+                construction: "test-cancel-coop".into(),
+                cancel_flag: CancelFlag(Some(Arc::clone(&cancel_flag))),
+                ..LlmClientConfig::default()
+            };
+            let mut cache: Option<CozyLlamaClient> = None;
+            let query = LlmHiddenStateQuery::minimax_h3_qwen3_vl(
+                "hello",
+                Qwen3VlMode::T2va,
+                Vec::new(),
+                None,
+            );
+            let t0 = Instant::now();
+            let err = CozyLlamaClient::extract_reusing(&mut cache, &cfg, &query)
+                .expect_err("cooperative cancel must return Error::Cancelled");
+            let elapsed = t0.elapsed();
+            flipper.join().unwrap();
+
+            assert!(matches!(err, Error::Cancelled), "expected Error::Cancelled, got {err:?}");
+            assert!(elapsed < Duration::from_secs(1), "cooperative cancel must be fast: {elapsed:?}");
+            assert_eq!(cancels.load(Ordering::Acquire), 1);
+            assert_eq!(connects.load(Ordering::Acquire), 1);
+            assert!(cache.is_some(), "cooperative cancel must preserve warm cached connection");
+            assert!(
+                cache.as_ref().unwrap().cancel_flag.is_none(),
+                "stale cancelled flag must be cleared before returning client to cache"
+            );
+
+            drop(cache);
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+        }
+
+        // 4. Hanging `Load` aborts promptly on cancel, returns `Error::Cancelled`, drops client,
+        //    and does NOT retry.
+        {
+            let (_dir, ep, connects, _cancels, reached, stop, srv) =
+                spawn_mock(MockBehavior::HangLoad);
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let flipper_flag = Arc::clone(&cancel_flag);
+            let flipper_reached = Arc::clone(&reached);
+            let flipper = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !flipper_reached.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                flipper_flag.store(true, Ordering::Release);
+            });
+
+            let cfg = LlmClientConfig {
+                endpoint: Some(ep),
+                construction: "test-cancel-load".into(),
+                model_snapshot: Some(PathBuf::from("sha256:deadbeef")),
+                cancel_flag: CancelFlag(Some(Arc::clone(&cancel_flag))),
+                ..LlmClientConfig::default()
+            };
+            let mut cache: Option<CozyLlamaClient> = None;
+            let query = LlmHiddenStateQuery::minimax_h3_qwen3_vl(
+                "hello",
+                Qwen3VlMode::T2va,
+                Vec::new(),
+                None,
+            );
+            let t0 = Instant::now();
+            let err = CozyLlamaClient::extract_reusing(&mut cache, &cfg, &query)
+                .expect_err("hanging Load must abort on cancel");
+            let elapsed = t0.elapsed();
+            flipper.join().unwrap();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+
+            assert!(matches!(err, Error::Cancelled), "expected Error::Cancelled, got {err:?}");
+            assert!(elapsed < Duration::from_secs(2), "Load cancel must abort promptly: {elapsed:?}");
+            assert_eq!(connects.load(Ordering::Acquire), 1, "must NOT retry/reconnect on Load cancel");
+            assert!(cache.is_none(), "aborted Load client must not remain cached");
+        }
     }
 }

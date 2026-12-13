@@ -140,6 +140,24 @@ impl LocalStream {
         Ok(())
     }
 
+    /// Sets the read timeout for this stream (`None` waits indefinitely; `Some(Duration::ZERO)`
+    /// returns `InvalidInput`, matching `UnixStream::set_read_timeout`).
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        let ms = match timeout {
+            None => 0,
+            Some(dur) if dur.is_zero() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot set a 0 duration timeout",
+                ));
+            }
+            Some(dur) => dur.as_millis().clamp(1, (INFINITE - 1) as u128) as u32,
+        };
+        self.read_timeout_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The process on the other end.
     pub(crate) fn peer_pid(&self) -> io::Result<u32> {
         let mut pid = 0u32;

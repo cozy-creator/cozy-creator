@@ -326,6 +326,12 @@ pub(crate) struct Cancellation {
     /// sibling GPU lanes running in the same daemon process.
     lane_attached: bool,
 }
+/// Maximum wall-clock grace after asking an executor to cancel before force-stopping it,
+/// regardless of how long prior steps took or whether non-terminal frames keep arriving.
+const MAX_CANCEL_GRACE: Duration = Duration::from_secs(10);
+/// Default silence grace when an invocation has not yet measured a prior inter-frame gap.
+const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
+
 /// The invoke that may be asked to stop: whether it reported a step, whether it was asked and the
 /// steps it reported since, when it was last heard from and the longest it was silent.
 #[derive(Default)]
@@ -333,6 +339,7 @@ struct Stopping {
     request: String,
     stepped: bool,
     asked: bool,
+    asked_at: Option<Instant>,
     since: u32,
     heard: Option<Instant>,
     longest: Duration,
@@ -363,17 +370,24 @@ impl Cancellation {
                 return Ok(());
             }
             if self.line.get().is_some_and(|line| line.send(&Command::Cancel(Cancel { request_id: request.into() }))) {
+                let now = Instant::now();
                 stopping.request = request.into();
                 stopping.asked = true;
-                stopping.heard.get_or_insert_with(Instant::now);
-                if stopping.longest.is_zero() {
-                    stopping.longest = Duration::from_secs(30);
-                }
+                stopping.asked_at = Some(now);
+                // Measure post-cancel silence from the moment cancellation was requested rather
+                // than inheriting pre-cancel silence (e.g. an LLM prompt-encoding phase).
+                stopping.heard = Some(now);
                 let (this, request) = (self.clone(), request.to_owned());
+                drop(stopping);
+                drop(serving);
                 std::thread::Builder::new().name("cancel-watch".into()).spawn(move || this.watch(&request))?;
                 return Ok(());
             }
         }
+        // Release BOTH `stopping` and `serving` before calling `self.kill()`, which locks
+        // `self.serving` on `lane_attached` handles.
+        drop(stopping);
+        drop(serving);
         self.kill()
     }
     fn kill(&self) -> io::Result<()> {
@@ -393,18 +407,65 @@ impl Cancellation {
         }
         self.exact.kill().map_err(io::Error::from)
     }
-    /// Until its call replies: killed once it is silent twice as long as it ever was before.
+    /// Compute remaining wait time before force-stopping a cancelled call, bounded by both:
+    /// 1. Silence deadline: `(longest * 2).clamp(default_grace, max_grace)` since `heard.max(asked_at)`
+    ///    so cooperative cancellation always gets at least `default_grace` (never sub-second on
+    ///    quick startup stage frames or 0ms after pre-cancel silence) and never exceeds `max_grace`.
+    /// 2. Absolute wall-clock deadline: `max_grace` from `asked_at` (never reset by incoming
+    ///    non-terminal frames).
+    /// Returns `None` once either deadline has expired.
+    fn cancel_wait_remaining(
+        stopping: &mut Stopping,
+        now: Instant,
+        default_grace: Duration,
+        max_grace: Duration,
+    ) -> Option<Duration> {
+        let asked_at = *stopping.asked_at.get_or_insert(now);
+        let wall_left = max_grace.checked_sub(now.saturating_duration_since(asked_at))?;
+        if wall_left.is_zero() {
+            return None;
+        }
+        let heard = (*stopping.heard.get_or_insert(now)).max(asked_at);
+        let min_grace = default_grace.min(max_grace);
+        let silence_limit = stopping.longest.saturating_mul(2).clamp(min_grace, max_grace);
+        let silence_left = silence_limit.checked_sub(now.saturating_duration_since(heard))?;
+        if silence_left.is_zero() {
+            return None;
+        }
+        Some(wall_left.min(silence_left))
+    }
+    /// Until its call replies: killed once silent past its capped silence grace OR once
+    /// `MAX_CANCEL_GRACE` elapses since cancellation was requested (whichever comes first).
     fn watch(&self, request: &str) {
+        self.watch_with_bounds(request, DEFAULT_CANCEL_GRACE, MAX_CANCEL_GRACE);
+    }
+    fn watch_with_bounds(&self, request: &str, default_grace: Duration, max_grace: Duration) {
         loop {
             let left = {
+                if self.killed.load(Ordering::Acquire) {
+                    return;
+                }
                 let mut stopping = self.stopping.lock().unwrap();
                 if stopping.request != request || !stopping.asked {
                     return;
                 }
-                let heard = *stopping.heard.get_or_insert_with(Instant::now);
-                let silent = heard.elapsed();
-                let Some(left) = (stopping.longest * 2).checked_sub(silent).filter(|left| !left.is_zero()) else {
-                    tracing::warn!(%request, ?silent, lane_attached = self.lane_attached, "a call asked to stop is silent twice as long as it ever was: stopping");
+                let now = Instant::now();
+                let Some(left) = Self::cancel_wait_remaining(&mut stopping, now, default_grace, max_grace) else {
+                    let elapsed = stopping
+                        .asked_at
+                        .map(|t| now.saturating_duration_since(t))
+                        .unwrap_or_default();
+                    let silent = stopping
+                        .heard
+                        .map(|t| now.saturating_duration_since(t))
+                        .unwrap_or_default();
+                    tracing::warn!(
+                        %request,
+                        ?elapsed,
+                        ?silent,
+                        lane_attached = self.lane_attached,
+                        "a call asked to stop exceeded cancel grace deadline: stopping"
+                    );
                     drop(stopping);
                     let _ = self.kill();
                     return;
@@ -437,7 +498,11 @@ impl Cancellation {
         }
         stopping.since += 1;
         if stopping.since >= 2 {
-            tracing::warn!(request = %stopping.request, "a call asked to stop reported two steps since: killed");
+            let request = stopping.request.clone();
+            // Drop `stopping` before calling `self.kill()` so `kill()` can acquire `self.serving`
+            // without inverting `cancel()`'s `serving -> stopping` lock order (AB-BA deadlock).
+            drop(stopping);
+            tracing::warn!(%request, "a call asked to stop reported two steps since: killed");
             let _ = self.kill();
         }
     }
@@ -1710,4 +1775,409 @@ fn scan(value: &Value) -> io::Result<()> {
         _ => (),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_wait_remaining_caps_long_step_and_ignores_non_step_resets() {
+        let t0 = Instant::now();
+
+        // 1. A 300s prior step MUST be capped at `MAX_CANCEL_GRACE` (10s), never 600s.
+        let mut long_stopping = Stopping {
+            request: "req-long".into(),
+            stepped: true,
+            asked: true,
+            asked_at: Some(t0),
+            since: 0,
+            heard: Some(t0),
+            longest: Duration::from_secs(300),
+        };
+        assert_eq!(
+            Cancellation::cancel_wait_remaining(
+                &mut long_stopping,
+                t0,
+                DEFAULT_CANCEL_GRACE,
+                MAX_CANCEL_GRACE
+            ),
+            Some(MAX_CANCEL_GRACE)
+        );
+        assert_eq!(
+            Cancellation::cancel_wait_remaining(
+                &mut long_stopping,
+                t0 + MAX_CANCEL_GRACE,
+                DEFAULT_CANCEL_GRACE,
+                MAX_CANCEL_GRACE
+            ),
+            None
+        );
+
+        // 2. Continuous non-step frames resetting `heard = now` MUST NOT extend past `asked_at + MAX_CANCEL_GRACE`.
+        let mut chatty_stopping = Stopping {
+            request: "req-chatty".into(),
+            stepped: true,
+            asked: true,
+            asked_at: Some(t0),
+            since: 0,
+            heard: Some(t0 + Duration::from_secs(9)),
+            longest: Duration::from_millis(500),
+        };
+        assert_eq!(
+            Cancellation::cancel_wait_remaining(
+                &mut chatty_stopping,
+                t0 + Duration::from_secs(9) + Duration::from_millis(500),
+                DEFAULT_CANCEL_GRACE,
+                MAX_CANCEL_GRACE
+            ),
+            Some(Duration::from_millis(500))
+        );
+        chatty_stopping.heard = Some(t0 + MAX_CANCEL_GRACE);
+        assert_eq!(
+            Cancellation::cancel_wait_remaining(
+                &mut chatty_stopping,
+                t0 + MAX_CANCEL_GRACE,
+                DEFAULT_CANCEL_GRACE,
+                MAX_CANCEL_GRACE
+            ),
+            None,
+            "wall-clock cap from asked_at must fire even when heard == now"
+        );
+
+        // 3. Zero prior `longest` uses `DEFAULT_CANCEL_GRACE` (5s), never 60s.
+        let mut zero_stopping = Stopping {
+            request: "req-zero".into(),
+            stepped: false,
+            asked: true,
+            asked_at: Some(t0),
+            since: 0,
+            heard: Some(t0),
+            longest: Duration::ZERO,
+        };
+        assert_eq!(
+            Cancellation::cancel_wait_remaining(
+                &mut zero_stopping,
+                t0,
+                DEFAULT_CANCEL_GRACE,
+                MAX_CANCEL_GRACE
+            ),
+            Some(DEFAULT_CANCEL_GRACE)
+        );
+
+        // 4. Pre-cancel silence (e.g. 6s elapsed since `"encoding prompt"` before cancel was
+        //    asked) MUST still grant the full `DEFAULT_CANCEL_GRACE` (never 0ms).
+        let t_cancel = t0 + Duration::from_secs(6);
+        let mut pre_silent = Stopping {
+            request: "req-presilent".into(),
+            stepped: false,
+            asked: true,
+            asked_at: Some(t_cancel),
+            since: 0,
+            heard: Some(t0),
+            longest: Duration::ZERO,
+        };
+        assert_eq!(
+            Cancellation::cancel_wait_remaining(
+                &mut pre_silent,
+                t_cancel,
+                DEFAULT_CANCEL_GRACE,
+                MAX_CANCEL_GRACE
+            ),
+            Some(DEFAULT_CANCEL_GRACE),
+            "pre-cancel silence must not eat into post-cancel cooperative grace"
+        );
+
+        // 5. Quick 10ms startup stage frames (`longest = 10ms`) MUST be floored to
+        //    `DEFAULT_CANCEL_GRACE` (5s), never 20ms (< 150ms LLM poll / 2s LLM cancel grace).
+        let mut quick_stages = Stopping {
+            request: "req-quick".into(),
+            stepped: false,
+            asked: true,
+            asked_at: Some(t0),
+            since: 0,
+            heard: Some(t0),
+            longest: Duration::from_millis(10),
+        };
+        assert_eq!(
+            Cancellation::cancel_wait_remaining(
+                &mut quick_stages,
+                t0,
+                DEFAULT_CANCEL_GRACE,
+                MAX_CANCEL_GRACE
+            ),
+            Some(DEFAULT_CANCEL_GRACE),
+            "quick startup stage frames must not shrink cooperative grace below DEFAULT_CANCEL_GRACE"
+        );
+    }
+
+    #[test]
+    fn lane_attached_cancel_and_heard_kill_do_not_deadlock() {
+        let birth = Birth::own().expect("own birth");
+        let exact = Arc::new(Exact::open(&birth).expect("open own").expect("exact"));
+
+        // 1. `cancel()` on a `lane_attached` handle whose IPC stream is closed (send fails ->
+        //    falls through to `self.kill()`): MUST NOT self-deadlock on `self.serving`.
+        {
+            let (engine_stream, exec_stream) = platform::ipc::pair().expect("ipc pair");
+            drop(exec_stream); // Force `line.send(&Command::Cancel)` to fail with BrokenPipe.
+            let writer = Arc::new(Mutex::new(engine_stream));
+            let line = Line(Arc::downgrade(&writer));
+            let line_lock = Arc::new(OnceLock::new());
+            let _ = line_lock.set(line);
+
+            let cancellation = Cancellation {
+                enabled: Arc::new(Mutex::new(true)),
+                exact: Arc::clone(&exact),
+                serving: Arc::new(Mutex::new("req-broken-lane".into())),
+                killed: Arc::new(AtomicBool::new(false)),
+                line: line_lock,
+                stopping: Arc::new(Mutex::new(Stopping {
+                    request: "req-broken-lane".into(),
+                    stepped: false,
+                    asked: false,
+                    asked_at: None,
+                    since: 0,
+                    heard: Some(Instant::now() - Duration::from_secs(6)),
+                    longest: Duration::from_millis(10),
+                })),
+                lane_attached: true,
+            };
+
+            cancellation
+                .cancel("req-broken-lane")
+                .expect("cancel on broken lane must fall through to kill without deadlock");
+            assert!(cancellation.killed.load(Ordering::Acquire));
+            drop(writer);
+        }
+
+        // 2. `heard()` hitting `since >= 2` on a `lane_attached` handle: MUST drop `stopping`
+        //    before calling `self.kill()` (avoiding AB-BA lock inversion with `cancel()`).
+        {
+            let (engine_stream, mut exec_stream) = platform::ipc::pair().expect("ipc pair");
+            let writer = Arc::new(Mutex::new(engine_stream));
+            let line = Line(Arc::downgrade(&writer));
+            let line_lock = Arc::new(OnceLock::new());
+            let _ = line_lock.set(line);
+
+            let cancellation = Cancellation {
+                enabled: Arc::new(Mutex::new(true)),
+                exact: Arc::clone(&exact),
+                serving: Arc::new(Mutex::new("req-two-steps".into())),
+                killed: Arc::new(AtomicBool::new(false)),
+                line: line_lock,
+                stopping: Arc::new(Mutex::new(Stopping {
+                    request: "req-two-steps".into(),
+                    stepped: true,
+                    asked: true,
+                    asked_at: Some(Instant::now()),
+                    since: 1,
+                    heard: Some(Instant::now()),
+                    longest: Duration::from_millis(50),
+                })),
+                lane_attached: true,
+            };
+
+            let step_frame = Frame {
+                event: Some(Event::Progress),
+                request_id: "req-two-steps".into(),
+                position: Some(2),
+                total: Some(10),
+                step_ms: Some(12.5),
+                ..Frame::default()
+            };
+            cancellation.heard(&step_frame);
+            assert!(cancellation.killed.load(Ordering::Acquire));
+
+            let mut saw_eof = false;
+            for _ in 0..4 {
+                match executor_api::read_frame(&mut exec_stream) {
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => {
+                        saw_eof = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_eof, "heard() kill must shut down the lane stream cleanly");
+            drop(writer);
+        }
+
+        // 3. `cancel()` resets `stopping.heard` to `now` so pre-cancel silence never triggers
+        //    instant 0ms escalation.
+        {
+            let (engine_stream, _exec_stream) = platform::ipc::pair().expect("ipc pair");
+            let writer = Arc::new(Mutex::new(engine_stream));
+            let line = Line(Arc::downgrade(&writer));
+            let line_lock = Arc::new(OnceLock::new());
+            let _ = line_lock.set(line);
+
+            let old_heard = Instant::now() - Duration::from_secs(6);
+            let cancellation = Cancellation {
+                enabled: Arc::new(Mutex::new(true)),
+                exact: Arc::clone(&exact),
+                serving: Arc::new(Mutex::new("req-reset-heard".into())),
+                killed: Arc::new(AtomicBool::new(false)),
+                line: line_lock,
+                stopping: Arc::new(Mutex::new(Stopping {
+                    request: "req-reset-heard".into(),
+                    stepped: false,
+                    asked: false,
+                    asked_at: None,
+                    since: 0,
+                    heard: Some(old_heard),
+                    longest: Duration::from_millis(10),
+                })),
+                lane_attached: true,
+            };
+
+            cancellation.cancel("req-reset-heard").expect("cancel ok");
+            {
+                let st = cancellation.stopping.lock().unwrap();
+                let asked_at = st.asked_at.expect("asked_at stamped");
+                let heard = st.heard.expect("heard stamped");
+                assert!(
+                    heard >= asked_at,
+                    "cancel() must reset stopping.heard to >= asked_at (not keep 6s-old pre-cancel heard)"
+                );
+            }
+            *cancellation.stopping.lock().unwrap() = Stopping::default();
+            drop(writer);
+        }
+    }
+
+    #[test]
+    fn cancellation_watch_escalates_with_long_step_and_continuous_non_step_frames() {
+        let birth = Birth::own().expect("own birth");
+        let exact = Arc::new(Exact::open(&birth).expect("open own").expect("exact"));
+
+        // Case A: `stopping.longest = 300s` + continuous non-step frames arriving every 20ms after
+        // cancel -> `watch_with_bounds` MUST still escalate to `kill()` within `max_grace`.
+        {
+            let (engine_stream, mut exec_stream) = platform::ipc::pair().expect("ipc pair");
+            let writer = Arc::new(Mutex::new(engine_stream));
+            let line = Line(Arc::downgrade(&writer));
+            let line_lock = Arc::new(OnceLock::new());
+            let _ = line_lock.set(line);
+
+            let cancellation = Cancellation {
+                enabled: Arc::new(Mutex::new(true)),
+                exact: Arc::clone(&exact),
+                serving: Arc::new(Mutex::new("req-bounded".into())),
+                killed: Arc::new(AtomicBool::new(false)),
+                line: line_lock,
+                stopping: Arc::new(Mutex::new(Stopping {
+                    request: "req-bounded".into(),
+                    stepped: true,
+                    asked: true,
+                    asked_at: Some(Instant::now()),
+                    since: 0,
+                    heard: Some(Instant::now()),
+                    longest: Duration::from_secs(300),
+                })),
+                lane_attached: true,
+            };
+
+            let stop_pumper = Arc::new(AtomicBool::new(false));
+            let pumper_flag = Arc::clone(&stop_pumper);
+            let pumper_cancel = cancellation.clone();
+            let pumper = std::thread::spawn(move || {
+                let non_step = Frame {
+                    event: Some(Event::Progress),
+                    request_id: "req-bounded".into(),
+                    stage: "expanding prompt".into(),
+                    ..Frame::default()
+                };
+                while !pumper_flag.load(Ordering::Acquire) {
+                    pumper_cancel.heard(&non_step);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+
+            let t0 = Instant::now();
+            cancellation.watch_with_bounds(
+                "req-bounded",
+                Duration::from_millis(120),
+                Duration::from_millis(250),
+            );
+            let elapsed = t0.elapsed();
+            stop_pumper.store(true, Ordering::Release);
+            pumper.join().unwrap();
+
+            assert!(
+                cancellation.killed.load(Ordering::Acquire),
+                "watch must escalate to kill() despite continuous non-step frames and longest=300s"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+                "expected bounded wall-clock escalation around 250ms, took {elapsed:?}"
+            );
+
+            // `kill()` on a lane-attached Cancellation sends a final Cancel and shuts down the
+            // lane stream (EOF) without killing the process.
+            let mut saw_cancel = false;
+            let mut saw_eof = false;
+            for _ in 0..4 {
+                match executor_api::read_frame(&mut exec_stream) {
+                    Ok(Some(raw)) => {
+                        if let Ok(Command::Cancel(c)) = Command::decode(&raw) {
+                            if c.request_id == "req-bounded" {
+                                saw_cancel = true;
+                            }
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        saw_eof = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_cancel, "lane_attached kill must emit final Cancel");
+            assert!(saw_eof, "lane_attached kill must shut down the lane stream");
+            drop(writer);
+        }
+
+        // Case B: `Cancellation::cancel` records `asked_at` and sends cooperative `Command::Cancel`.
+        {
+            let (engine_stream, mut exec_stream) = platform::ipc::pair().expect("ipc pair");
+            let writer = Arc::new(Mutex::new(engine_stream));
+            let line = Line(Arc::downgrade(&writer));
+            let line_lock = Arc::new(OnceLock::new());
+            let _ = line_lock.set(line);
+
+            let cancellation = Cancellation {
+                enabled: Arc::new(Mutex::new(true)),
+                exact: Arc::clone(&exact),
+                serving: Arc::new(Mutex::new("req-cancel-api".into())),
+                killed: Arc::new(AtomicBool::new(false)),
+                line: line_lock,
+                stopping: Arc::new(Mutex::new(Stopping {
+                    request: "req-cancel-api".into(),
+                    stepped: true,
+                    asked: false,
+                    asked_at: None,
+                    since: 0,
+                    heard: Some(Instant::now()),
+                    longest: Duration::from_secs(300),
+                })),
+                lane_attached: true,
+            };
+
+            cancellation.cancel("req-cancel-api").expect("cancel ok");
+            {
+                let st = cancellation.stopping.lock().unwrap();
+                assert!(st.asked);
+                assert!(st.asked_at.is_some(), "cancel() must stamp asked_at");
+                assert_eq!(st.longest, Duration::from_secs(300));
+            }
+            let raw = executor_api::read_frame(&mut exec_stream)
+                .expect("read")
+                .expect("cancel frame");
+            let cmd = Command::decode(&raw).expect("decode Cancel");
+            assert!(matches!(cmd, Command::Cancel(c) if c.request_id == "req-cancel-api"));
+            // Mark finished so the spawned watch thread exits promptly.
+            *cancellation.stopping.lock().unwrap() = Stopping::default();
+            drop(writer);
+        }
+    }
 }

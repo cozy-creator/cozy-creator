@@ -557,17 +557,21 @@ pub fn prepare_minimax_h3_image_conditioning_cached(
 
 /// Optionally expand `req.prompt` through `MiniMax-H3-Image-PE` (`generate.models.expander`),
 /// turning terse user instructions into MiniMax's three-part `<Subject N>` edit / T2I caption.
+/// Propagates `Err(Error::Cancelled)` immediately while gracefully falling back to `Ok(None)` on
+/// non-cancellation expander failures.
 fn maybe_expand_minimax_h3_image_prompt(
     req: &MinimaxH3ImageRequest,
     ref_decoded: &[(u32, u32, Vec<u8>)],
     llm_cfg: &LlmClientConfig,
     expander_slot: Option<&H3ImageExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
-) -> Option<H3ImageExpansion> {
+) -> Result<Option<H3ImageExpansion>> {
     if !req.prompt_upsampling || req.prompt.trim().is_empty() || req.hidden_states_path.is_some() {
-        return None;
+        return Ok(None);
     }
-    let slot = expander_slot?;
+    let Some(slot) = expander_slot else {
+        return Ok(None);
+    };
     let picture_sizes: Vec<(u32, u32)> = ref_decoded.iter().map(|&(w, h, _)| (w, h)).collect();
     let (chat_prompt, ratio_key) = format_h3_image_pe_prompt(
         &req.prompt,
@@ -591,7 +595,7 @@ fn maybe_expand_minimax_h3_image_prompt(
                 tracing::warn!(
                     "minimax-h3-image expander image prep failed ({err}); rendering prompt as written"
                 );
-                return None;
+                return Ok(None);
             }
         }
     }
@@ -604,18 +608,19 @@ fn maybe_expand_minimax_h3_image_prompt(
         &pe_images,
         req.seed,
     ) {
-        Ok(Some(found)) => Some(found),
+        Ok(Some(found)) => Ok(Some(found)),
         Ok(None) => {
             tracing::warn!(
                 "minimax-h3-image prompt expander gave no caption twice; rendering prompt as written"
             );
-            None
+            Ok(None)
         }
+        Err(Error::Cancelled) => Err(Error::Cancelled),
         Err(err) => {
             tracing::warn!(
                 "minimax-h3-image prompt expander failed ({err}); rendering prompt as written"
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -676,7 +681,7 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         let _ = send_stage_frame(writer, request_id, "expanding prompt");
     }
     let expansion =
-        maybe_expand_minimax_h3_image_prompt(req, &ref_decoded, llm_cfg, expander_slot, llm_cache);
+        maybe_expand_minimax_h3_image_prompt(req, &ref_decoded, llm_cfg, expander_slot, llm_cache)?;
     let effective_prompt = expansion
         .as_ref()
         .map_or(req.prompt.as_str(), |e| e.caption.as_str());
@@ -737,6 +742,9 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
             let _ = send_stage_frame(writer, request_id, "encoding reference images");
             let enc_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
             for (idx, (vw, vh, vae_rgb)) in ref_vae_resized.iter().enumerate() {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
+                }
                 let (lh, lw, vals) = enc_ctx.scope(|s| {
                     let lat_t = vae_bridge
                         .encode_reference_rgb8(

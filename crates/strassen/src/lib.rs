@@ -103,6 +103,8 @@ pub enum Error {
     Runtime(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Offline inspection report produced by `--inspect-plan` on a `tensorfs` checkpoint.

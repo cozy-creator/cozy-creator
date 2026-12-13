@@ -58,7 +58,7 @@ use crate::kandinsky_6_app::{
     Kandinsky6Request, run_kandinsky6_synthetic_pipeline, write_kandinsky6_spool_outputs,
 };
 use crate::krea2_app::Krea2RequestExtras;
-use crate::llm_client::{LlmClientConfig, ModelNeedRelay, SharedLlmClientCache};
+use crate::llm_client::{CancelFlag, LlmClientConfig, ModelNeedRelay, SharedLlmClientCache};
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -1898,13 +1898,14 @@ impl BackgroundPrewarmCoordinator {
                 .filter(|c| !c.tensors.is_empty())
                 .and_then(|_| component_weights_fingerprint(te_ck, comp).ok());
             let te_tuple = (snap.clone(), store.clone(), comp.clone());
-            let te_cfg = resolve_llm_client_config(
+            let mut te_cfg = resolve_llm_client_config(
                 &ctx.llm_client,
                 &ctx.devices,
                 resolved_model.family(),
                 Some(&te_tuple),
                 te_weights_fp.as_deref(),
             );
+            te_cfg.cancel_flag = CancelFlag(Some(Arc::clone(&cancel)));
             if te_cfg.model_snapshot.is_some()
                 && te_stored_bytes > 0
                 && !cancel.load(Ordering::Acquire)
@@ -6465,6 +6466,7 @@ impl ExecutorSession {
         {
             llm_client_cfg.estimated_weight_bytes = loaded.text_encoder_estimated_weight_bytes();
         }
+        llm_client_cfg.cancel_flag = CancelFlag(Some(Arc::clone(&cancel_flag)));
 
         let input_paths = crate::media_io::build_invoke_input_paths(
             &invoke.inputs,
@@ -7774,6 +7776,7 @@ fn unwrap_optional_schema(schema: &Value) -> &Value {
 
 enum InvokeError {
     Io(io::Error),
+    Cancelled,
     #[cfg_attr(all(feature = "metal", not(feature = "cuda")), allow(dead_code))]
     CudaUnavailable(String),
     Categorized {
@@ -7787,6 +7790,7 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
     // Reserve `InvokeError::Io` strictly for outer IPC socket writer failures so clients always
     // receive an explicit error frame instead of raw EOF when an internal call hits an I/O error.
     match err {
+        Error::Cancelled => InvokeError::Cancelled,
         Error::OutOfMemory(_) => InvokeError::Categorized {
             code: "device_out_of_memory",
             message: err.to_string(),
@@ -7825,6 +7829,7 @@ fn invoke_error_to_frame(
 ) -> io::Result<Frame> {
     match err {
         InvokeError::Io(io_err) => Err(io_err),
+        InvokeError::Cancelled => Ok(cancelled_invoke_frame(&request_id, t0)),
         InvokeError::CudaUnavailable(detail) => Ok(Frame {
             reply: "invoke".into(),
             ok: true,
@@ -11166,6 +11171,13 @@ fn mark_cancelled(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>, request_i
         .or_insert_with(|| Arc::new(AtomicBool::new(true)));
 }
 
+fn cancel_all_active(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>) {
+    let map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    for flag in map.values() {
+        flag.store(true, Ordering::Release);
+    }
+}
+
 fn acquire_cancel_flag(
     registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     request_id: &str,
@@ -11348,6 +11360,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
         .spawn(move || loop {
             match read_frame(&mut reader) {
                 Ok(None) => {
+                    cancel_all_active(&cancel_reg);
                     let _ = tx.send(ReaderMsg::Eof);
                     break;
                 }
@@ -11390,6 +11403,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
                     }
                 }
                 Err(err) => {
+                    cancel_all_active(&cancel_reg);
                     let _ = tx.send(ReaderMsg::IoError(err));
                     break;
                 }
@@ -11476,6 +11490,8 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
             loop {
                 match read_frame(&mut reader) {
                     Ok(None) => {
+                        cancel_all_active(&cancel_reg);
+                        lane_scheduler.notify_all();
                         reader_demux.close();
                         let _ = tx.send(ReaderMsg::Eof);
                         break;
@@ -11512,6 +11528,8 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
                         }
                     }
                     Err(err) => {
+                        cancel_all_active(&cancel_reg);
+                        lane_scheduler.notify_all();
                         reader_demux.close();
                         let _ = tx.send(ReaderMsg::IoError(err));
                         break;
@@ -18996,6 +19014,7 @@ mod tests {
             Err(InvokeError::ExecutionFailed(msg)) => msg,
             Err(InvokeError::Categorized { message, .. }) => message,
             Err(InvokeError::CudaUnavailable(msg)) => msg,
+            Err(InvokeError::Cancelled) => "cancelled".to_owned(),
             Err(InvokeError::Io(e)) => e.to_string(),
         };
         assert!(
@@ -19044,6 +19063,7 @@ mod tests {
                 Err(InvokeError::CudaUnavailable(msg)) => {
                     panic!("bound orb360 lora failed: {msg}")
                 }
+                Err(InvokeError::Cancelled) => panic!("bound orb360 lora cancelled"),
                 Err(InvokeError::Io(e)) => panic!("bound orb360 lora io error: {e}"),
             };
         assert!(extracted.is_file());
@@ -19104,5 +19124,64 @@ mod tests {
         assert_eq!(donor.rpc_vram_bytes(), Some(12 * GIB));
         assert_eq!(donor.holdings_with_probe(|_| Some(12 * GIB)), (12 * GIB, 12 * GIB));
         assert!(!donor.should_short_circuit_reclaim_with_probe(4 * GIB, |_| Some(12 * GIB)));
+    }
+
+    #[test]
+    fn serve_stream_split_owned_eof_flips_active_cancel_flags_and_unwinds() {
+        let (mut client, server) = platform::ipc::pair().expect("ipc pair");
+        let server_reader = server.try_clone().expect("clone server reader");
+
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let cancel_reg = session.cancel_registry();
+        let active_flag = acquire_cancel_flag(&cancel_reg, "req-hung-eof");
+        assert!(!active_flag.load(Ordering::Acquire));
+
+        let worker_flag = Arc::clone(&active_flag);
+        let worker = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !worker_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            worker_flag.load(Ordering::Acquire)
+        });
+
+        let srv_thread = std::thread::spawn(move || {
+            serve_stream_split_owned(server_reader, server, &mut session)
+        });
+
+        // Confirm the reader loop is actively serving before inducing EOF.
+        write_frame(&mut client, &Command::Hello).expect("send Hello");
+        let raw = read_frame(&mut client).expect("read Hello").expect("frame");
+        let frame: Frame = serde_json::from_slice(&raw).expect("decode Hello");
+        assert!(frame.ok);
+
+        // Simulate Engine's `line.shutdown()` / abrupt disconnect.
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        drop(client);
+
+        let observed_cancel = worker.join().expect("worker join");
+        assert!(
+            observed_cancel,
+            "EOF on serve_stream_split_owned must immediately flip active cancel_reg entries"
+        );
+        srv_thread
+            .join()
+            .expect("server thread join")
+            .expect("clean EOF exit");
+
+        // Also verify `Error::Cancelled` maps cleanly to a `canceled` terminal invoke frame.
+        let frame = invoke_error_to_frame(
+            map_strassen_invoke_err(Error::Cancelled),
+            "req-cancelled-map".into(),
+            "test-variant",
+            4,
+            0,
+            Instant::now(),
+        )
+        .expect("cancelled frame");
+        assert!(frame.ok);
+        let outcome = frame.outcome.expect("outcome");
+        assert_eq!(outcome.terminal, "canceled");
+        assert_eq!(outcome.code, "canceled");
     }
 }

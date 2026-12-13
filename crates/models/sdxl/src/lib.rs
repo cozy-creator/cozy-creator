@@ -178,6 +178,7 @@ impl From<strassen::Error> for SdxlError {
             strassen::Error::Format(e) => Self::Format(e),
             strassen::Error::Io(e) => Self::Io(e),
             strassen::Error::Json(e) => Self::Json(e),
+            strassen::Error::Cancelled => Self::Config("cancelled".into()),
         }
     }
 }
