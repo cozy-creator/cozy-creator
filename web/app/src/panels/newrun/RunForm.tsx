@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { sortChoiceOptions } from "../../canvas/fieldOptions"
 import type { RequestField } from "../../types"
 import { type Dropped, DropZone, FileRow } from "../FileDrop"
 import { acceptOf, hintOf, isFile, widgetOf } from "./fields"
@@ -146,7 +147,7 @@ function Control({ field, value, files, onChange }: { field: RequestField; value
           onChange={(event) => onChange(event.target.value === "" ? undefined : JSON.parse(event.target.value))}
         >
           <option value="">{hint ? `Default: ${hint}` : "Default"}</option>
-          {widget.options.map((option) => (
+          {sortChoiceOptions(widget.options).map((option) => (
             <option key={JSON.stringify(option)} value={JSON.stringify(option)}>
               {String(option)}
             </option>
