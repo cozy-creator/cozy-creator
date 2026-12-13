@@ -1082,11 +1082,11 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     progress("checking its family", 0, 0);
     let checked = match as_is {
         true => verify::Checked::default(),
-        false => verify::check(&verify::Input {
+        false => verify::check(&mut verify::Input {
             set: &set,
             tables,
             recognized: &recognized,
-            planned: &planned,
+            planned: &mut planned,
             layout: &layout,
             sources: &sources,
             gguf: !ggufs_planned.is_empty(),

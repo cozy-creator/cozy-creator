@@ -779,6 +779,48 @@ impl Planned {
         (self.dtype, part.dtype) = (to.clone(), to.clone());
         true
     }
+
+    /// Whether this tensor is a pure transpose (`permute: [1, 0]`) of a square `[n, n]` source
+    /// tensor (`n > 1`, plain or unit-scaled FP8) whose orientation cannot be told from shape
+    /// alone.
+    pub(crate) fn is_square_transpose(&self) -> bool {
+        let [n, m] = self.shape.as_slice() else {
+            return false;
+        };
+        if n != m || *n <= 1 {
+            return false;
+        }
+        let weight = match (&self.encoding, self.parts.as_slice()) {
+            (None, [part]) => part,
+            (Some(enc), [weight, scale])
+                if enc.scheme == "fp8.rowwise"
+                    && weight.role == "weight"
+                    && scale.role == "scale"
+                    && scale.read.inline.is_some() =>
+            {
+                weight
+            }
+            _ => return false,
+        };
+        let r = &weight.read;
+        r.inline.is_none()
+            && r.derive.is_none()
+            && n.checked_mul(*n).and_then(|numel| numel.checked_mul(r.unit)) == Some(r.len)
+            && r.runs.is_square_transpose(&self.shape)
+    }
+
+    /// Returns a copy of this square-transposed tensor with its transpose removed (reading the
+    /// source `[n, n]` tensor in stored row-major order, keeping any dtype cast), or `None` if it
+    /// is not a square transpose.
+    pub(crate) fn untransposed(&self) -> Option<Planned> {
+        if !self.is_square_transpose() {
+            return None;
+        }
+        let n = self.shape[0];
+        let mut alt = self.clone();
+        alt.parts[0].read.runs = Runs::contiguous(n * n);
+        Some(alt)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -876,6 +918,34 @@ impl Runs {
             at += d.stride * d.idx.as_ref().map_or(i, |idx| idx[i as usize]);
         }
         at
+    }
+
+    /// Whether these runs are a pure 2D transpose (`permute: [1, 0]`) of a square `[n, n]` tensor
+    /// (`n > 1`).
+    pub(crate) fn is_square_transpose(&self, shape: &[u64]) -> bool {
+        let [rows, cols] = shape else {
+            return false;
+        };
+        *rows == *cols
+            && *rows > 1
+            && self.run == 1
+            && self.base == 0
+            && matches!(
+                self.outer.as_slice(),
+                [
+                    Dim { size: s0, stride: 1, idx: None },
+                    Dim { size: s1, stride: st1, idx: None },
+                ] if *s0 == *rows && *s1 == *rows && *st1 == *rows
+            )
+    }
+
+    /// Contiguous row-major runs over `numel` units (`base = 0`, no outer dims).
+    pub(crate) fn contiguous(numel: u64) -> Runs {
+        Runs {
+            run: numel,
+            base: 0,
+            outer: vec![],
+        }
     }
 }
 
@@ -1929,5 +1999,84 @@ mod tests {
         let err = recognize(&set, all, Some("sdxl.single_file")).unwrap_err();
         assert_eq!(err.code, Code::MISSING_TENSOR);
         assert!(err.detail.contains("unexpected.extra.weight"));
+    }
+
+    #[test]
+    fn square_transpose_detection_and_untransposed_streaming() {
+        use std::io::Write as _;
+
+        // 2x2 F32 matrix [[1.0, 2.0], [3.0, 4.0]] cast to F16.
+        let vals: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+        let raw_f32: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&raw_f32).unwrap();
+        let file = File::open(tmp.path()).unwrap();
+
+        let t = Tensor {
+            dtype: Dtype::F32,
+            shape: vec![2, 2],
+            file: 0,
+            start: 0,
+            len: raw_f32.len() as u64,
+            encoded: None,
+            derive: None,
+        };
+        let transpose = Ops {
+            permute: Some(vec![1, 0]),
+            ..Ops::default()
+        };
+        let p = planned("text_encoder_2", "text_projection.weight", &t, &transpose, Some(&Dtype::F16)).unwrap();
+        assert!(p.is_square_transpose());
+
+        // Transposed read yields [[1, 3], [2, 4]] in F16.
+        let mut got_t = Vec::new();
+        TensorReader::new(&file, &p.parts[0].read, "t".into()).unwrap().read_to_end(&mut got_t).unwrap();
+        let want_t: Vec<u8> = [1.0f32, 3.0, 2.0, 4.0]
+            .iter()
+            .flat_map(|v| f32_to_f16(v.to_bits()).to_le_bytes())
+            .collect();
+        assert_eq!(got_t, want_t);
+
+        // Un-transposed read yields [[1, 2], [3, 4]] in F16 (preserving the F32->F16 cast).
+        let alt = p.untransposed().expect("untransposed copy");
+        assert!(!alt.is_square_transpose());
+        assert_eq!(alt.dtype, Dtype::F16);
+        assert_eq!(alt.parts[0].read.cast, Some(Dtype::F16));
+        let mut got_u = Vec::new();
+        TensorReader::new(&file, &alt.parts[0].read, "u".into()).unwrap().read_to_end(&mut got_u).unwrap();
+        let want_u: Vec<u8> = vals.iter().flat_map(|v| f32_to_f16(v.to_bits()).to_le_bytes()).collect();
+        assert_eq!(got_u, want_u);
+
+        // Non-square, non-permuted, 1x1, and sliced tensors are NOT square transposes.
+        let rect = stub_tensor(vec![2, 3]);
+        assert!(!planned("c", "k", &rect, &transpose, None).unwrap().is_square_transpose());
+        assert!(!planned("c", "k", &t, &Ops::default(), None).unwrap().is_square_transpose());
+        let one = stub_tensor(vec![1, 1]);
+        assert!(!planned("c", "k", &one, &transpose, None).unwrap().is_square_transpose());
+        let sliced_src = stub_tensor(vec![3, 2, 2]);
+        let slice_t = Ops {
+            take: Some((0, vec![0])),
+            permute: Some(vec![0, 2, 1]),
+            shape: Some(vec![2, 2]),
+            ..Ops::default()
+        };
+        assert!(!planned("c", "k", &sliced_src, &slice_t, None).unwrap().is_square_transpose());
+
+        // Unit-scaled FP8 square transpose is supported too.
+        let fp8 = Tensor {
+            dtype: Dtype::F8_E4M3,
+            shape: vec![4, 4],
+            file: 0,
+            start: 0,
+            len: 16,
+            encoded: None,
+            derive: None,
+        };
+        let p_fp8 = planned("c", "k", &fp8, &transpose, Some(&Dtype::F16)).unwrap();
+        assert!(p_fp8.is_square_transpose());
+        let alt_fp8 = p_fp8.untransposed().expect("untransposed fp8");
+        assert!(!alt_fp8.is_square_transpose());
+        assert_eq!(alt_fp8.parts[0].read.runs.count(), 1);
+        assert_eq!(alt_fp8.parts[0].read.runs.run, 16);
     }
 }

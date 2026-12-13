@@ -8,8 +8,12 @@
 //! right layout keeps each block's direction; a block holding other rows does not. Ingest
 //! computes the same sketch of the converted tensor and compares by cosine, block by block, with
 //! each variant of the component (H3's FL2VA and Ref2VA transformers). Measured on H3 (dims 32):
-//! fine-tunes of either variant agree ≥ 0.998 on every block, other blocks' rows ≤ 0.54, and
-//! the variant a fine-tune derives from is 6–10× nearer than the other in mean distance.
+//! fine-tunes of either variant agree ≥ 0.998 on every block, other blocks' rows ≤ 0.54,
+//! transposed matrices ~0.0, and the variant a fine-tune derives from is 6–10× nearer than the
+//! other in mean distance. Heavy SDXL CLIP-G fine-tunes (Pony v6, Illustrious, Nova Anime XL,
+//! Hassaku XL) drift down to ~0.82–0.87 on individual attention blocks, while wrong layouts /
+//! transposes still score ≤ 0.54 (~0.0 worst block), so each family sets `min_cosine` accordingly
+//! (0.9 for H3 / Ideogram 4; 0.7 for SDXL).
 
 use std::collections::BTreeMap;
 
@@ -113,4 +117,74 @@ pub(crate) fn agreements(probe: &Probe, tensor: &Tensor, sketches: &[Vec<f64>]) 
         out.push(Agreement { variant: variant.clone(), worst_block, worst, distance });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_f16_sketch(values: &[f64]) -> String {
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| crate::import::engine::f32_to_f16((v as f32).to_bits()).to_le_bytes())
+            .collect();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// Returns a vector whose cosine similarity with `reference` is `target` (`-1.0..=1.0`).
+    fn vector_at_cosine(reference: &[f64], target: f64) -> Vec<f64> {
+        let norm = reference.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let u: Vec<f64> = reference.iter().map(|x| x / norm).collect();
+        // Pick a basis vector not collinear with `u`, orthogonalize via Gram-Schmidt.
+        let mut basis = vec![0.0; u.len()];
+        let idx = usize::from(u[0].abs() > 0.9);
+        basis[idx] = 1.0;
+        let dot: f64 = basis.iter().zip(&u).map(|(a, b)| a * b).sum();
+        let mut v: Vec<f64> = basis.iter().zip(&u).map(|(a, b)| a - dot * b).collect();
+        let v_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        for x in &mut v {
+            *x /= v_norm;
+        }
+        let sin = (1.0 - target * target).max(0.0).sqrt();
+        u.iter().zip(&v).map(|(a, b)| target * a + sin * b).collect()
+    }
+
+    #[test]
+    fn sdxl_probe_threshold_accepts_heavy_finetune_and_rejects_wrong_layout() {
+        let sdxl = crate::family::named("sdxl").expect("sdxl family");
+        let probe = sdxl.probe.as_ref().expect("sdxl probe");
+        assert!((probe.min_cosine - 0.7).abs() < 1e-12, "expected sdxl min_cosine 0.7, got {}", probe.min_cosine);
+
+        // Verify threshold separates heavy CLIP-G fine-tunes (e.g. Pony v6 0.826) from wrong-layout
+        // blocks (<= 0.54) and transposed matrices (~0.0 / -0.01).
+        let ref_vals: Vec<f64> = (0..32).map(|i| if i % 2 == 0 { 1.5 + i as f64 * 0.1 } else { -1.0 - i as f64 * 0.05 }).collect();
+        let tensor = Tensor {
+            component: "text_encoder_2".into(),
+            key: "text_model.encoder.layers.0.self_attn.k_proj.weight".into(),
+            blocks: vec![0, 6],
+            sketch: BTreeMap::from([(
+                "text_encoder_2".into(),
+                encode_f16_sketch(&[ref_vals.as_slice(), ref_vals.as_slice()].concat()),
+            )]),
+        };
+        let reference = tensor.sketches("text_encoder_2", probe.dims).unwrap();
+
+        let finetune = vec![vector_at_cosine(&reference[0], 0.95), vector_at_cosine(&reference[1], 0.82)];
+        let res = agreements(probe, &tensor, &finetune);
+        assert_eq!(res.len(), 1);
+        let a = &res[0];
+        assert_eq!(a.worst_block, 6);
+        assert!((a.worst - 0.82).abs() < 1e-6);
+        assert!(a.worst >= probe.min_cosine, "heavy fine-tune at 0.82 must pass sdxl min_cosine");
+
+        for (label, bad_cos) in [("other-block", 0.54), ("transposed", -0.01)] {
+            let wrong = vec![vector_at_cosine(&reference[0], 0.95), vector_at_cosine(&reference[1], bad_cos)];
+            let res = agreements(probe, &tensor, &wrong);
+            assert_eq!(res.len(), 1);
+            let a = &res[0];
+            assert_eq!(a.worst_block, 6);
+            assert!((a.worst - bad_cos).abs() < 1e-6);
+            assert!(a.worst < probe.min_cosine, "{label} at {bad_cos} must fail sdxl min_cosine");
+        }
+    }
 }
