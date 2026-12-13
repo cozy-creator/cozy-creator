@@ -109,15 +109,27 @@ pub use metrics::clip::{
     argmax_token_pos, clip_cosine_similarity, clip_shortest_edge_resize_hw, compute_pick_score,
     l2_normalize_f64, preprocess_clip_image_rgb_u8,
 };
+pub use metrics::dinov2::{
+    DEFAULT_DINOV2_IMAGE_SIZE, DEFAULT_DINOV2_RESIZE_SHORTEST_EDGE, DINOV2_IMAGE_MEAN,
+    DINOV2_IMAGE_STD, DINOV2_LAYER_NORM_EPS, Dinov2Config, MAX_DINOV2_SAFETENSORS_BYTES,
+    NativeDinov2Scorer, dinov2_shortest_edge_resize_hw, interpolate_dinov2_pos_embeddings,
+    preprocess_dinov2_image_rgb_u8,
+};
 pub use metrics::face_id::{
     FaceIdScore, FaceIdScorer, FaceIdStatus, MatchedFacePair, NativeFaceIdScorer,
     PreAlignedArcFaceEmbedder, discover_face_id_weights, select_primary_face,
 };
+pub use metrics::fid::{
+    DEFAULT_KID_NUM_SUBSETS, DEFAULT_KID_SUBSET_SIZE, Dinov2DistributionScorer, DistributionReport,
+    compute_mean_and_covariance, frechet_distance, frechet_distance_f32,
+    frechet_distance_from_stats, kernel_inception_distance, kernel_inception_distance_f32,
+    symmetric_eigendecomposition, symmetric_eigenvalues,
+};
 pub use metrics::reward::{
-    ClipImageRewardScorer, ClipTextRewardScorer, CompositeRewardScorer, DpgRewardScorer,
-    FaceIdRewardScorer, GenEvalRewardScorer, MediaOutput, OcrRewardScorer, PickScoreRewardScorer,
-    RewardScorer, ScoreBreakdown, VerbatimCopyPenaltyScorer, VideoQualityRewardScorer,
-    VlmRewardScorer,
+    ClipImageRewardScorer, ClipTextRewardScorer, CompositeRewardScorer, Dinov2RewardScorer,
+    DpgRewardScorer, FaceIdRewardScorer, GenEvalRewardScorer, MediaOutput, OcrRewardScorer,
+    PickScoreRewardScorer, RewardScorer, ScoreBreakdown, VerbatimCopyPenaltyScorer,
+    VideoQualityRewardScorer, VlmRewardScorer,
 };
 pub use metrics::similarity::{
     ColorHistogramScorer, DistributionScorer, ImageTextScorer, PairwiseDiversityReport,
@@ -166,8 +178,9 @@ pub use protocols::{
     score_ocr_targets,
 };
 pub use report::{
-    EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
-    render_null_control_markdown, render_trajectory_markdown, save_json_report,
+    EvalReport, load_json_report, render_comparison_markdown, render_distribution_markdown,
+    render_markdown_scorecard, render_null_control_markdown, render_trajectory_markdown,
+    save_json_report,
 };
 pub use runner::{
     CheckpointTarget, RunLog, RunRecord, RunStatus, RunnerConfig, build_cozy_command,

@@ -1541,6 +1541,12 @@ pub fn aggregate_vbench2_protocol(
                 if let Some(fc) = v.face_id_consistency {
                     h_parts.push(fc.clamp(0.0, 1.0));
                 }
+                if let Some(dc) = r
+                    .dinov2_subject_consistency
+                    .or(v.dinov2_subject_consistency)
+                {
+                    h_parts.push(dc.clamp(0.0, 1.0));
+                }
                 h_parts.push(v.subject_consistency.clamp(0.0, 1.0));
             }
             if r.is_human

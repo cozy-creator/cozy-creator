@@ -1939,6 +1939,14 @@ impl NativeClipScorer {
         self.vision.encode_preprocessed(&ctx, &pre)
     }
 
+    /// Extract raw unnormalized CLIP vision feature vector (`visual_projection(post_layernorm(CLS))`,
+    /// falling back to `post_layernorm(CLS)` when `visual_projection` is absent), suitable for
+    /// CLIP-FID and CLIP-KID distribution metrics.
+    pub fn extract_image_features(&self, rgb: &RgbImage) -> Result<Vec<f64>> {
+        let (pooled, projected) = self.encode_image_raw(rgb)?;
+        Ok(projected.unwrap_or(pooled))
+    }
+
     /// Extract L2-normalized CLIP vision pooled embedding (`post_layernorm(CLS)`).
     pub fn encode_image_pooled(&self, rgb: &RgbImage) -> Result<Vec<f64>> {
         let (pooled, _projected) = self.encode_image_raw(rgb)?;

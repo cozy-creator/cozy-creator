@@ -24,7 +24,11 @@ use cozy_eval::manifest::{
     default_video_benchmark_suite, resolve_hub_dataset, resolve_models,
 };
 use cozy_eval::metrics::clip::NativeClipScorer;
+use cozy_eval::metrics::dinov2::NativeDinov2Scorer;
 use cozy_eval::metrics::face_id::{NativeFaceIdScorer, discover_face_id_weights};
+use cozy_eval::metrics::fid::{
+    DEFAULT_KID_NUM_SUBSETS, DEFAULT_KID_SUBSET_SIZE, DistributionReport,
+};
 use cozy_eval::metrics::similarity::{
     ColorHistogramScorer, SubjectSimilarityScorer, compute_set_diversity,
 };
@@ -46,8 +50,9 @@ use cozy_eval::protocols::{
     parse_protocol_modes,
 };
 use cozy_eval::report::{
-    EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
-    render_null_control_markdown, render_trajectory_markdown, save_json_report,
+    EvalReport, load_json_report, render_comparison_markdown, render_distribution_markdown,
+    render_markdown_scorecard, render_null_control_markdown, render_trajectory_markdown,
+    save_json_report,
 };
 use cozy_eval::runner::{
     CheckpointTarget, RunRecord, RunnerConfig, is_valid_video_file, run_suite,
@@ -241,6 +246,9 @@ enum Commands {
         /// Optional path to PickScore tokenizer (falls back to sibling tokenizer or `--clip-tokenizer`).
         #[arg(long)]
         pickscore_tokenizer: Option<PathBuf>,
+        /// Path to native Strassen DINOv2 `.safetensors` weights (enables DINOv2-I subject similarity and video subject consistency).
+        #[arg(long)]
+        dinov2_weights: Option<PathBuf>,
         /// Comma-separated canonical benchmark protocol graders to enable (`dpg,ocr,geneval,gedit,vbench2,all`).
         #[arg(long)]
         protocol: Option<String>,
@@ -450,6 +458,32 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_VIDEO_KEYFRAMES)]
         video_keyframes: usize,
     },
+    /// Compute pure-Rust Clean-FID / DINOv2-FID & unbiased polynomial-kernel KID between two
+    /// directories of real and generated images.
+    #[command(visible_alias = "fid")]
+    Distribution {
+        /// Directory of real / reference images.
+        #[arg(long)]
+        real_dir: PathBuf,
+        /// Directory of generated / candidate images.
+        #[arg(long)]
+        gen_dir: PathBuf,
+        /// Path to native Strassen DINOv2 `.safetensors` weights (computes DINOv2-FID & DINOv2-KID).
+        #[arg(long)]
+        dinov2_weights: Option<PathBuf>,
+        /// Path to native Strassen CLIP vision `.safetensors` weights (computes CLIP-FID & CLIP-KID).
+        #[arg(long)]
+        clip_weights: Option<PathBuf>,
+        /// Number of deterministic random subsets for KID estimation.
+        #[arg(long, default_value_t = DEFAULT_KID_NUM_SUBSETS)]
+        num_subsets: usize,
+        /// Subset size per KID draw (clamped to `min(n_real, n_gen)`).
+        #[arg(long, default_value_t = DEFAULT_KID_SUBSET_SIZE)]
+        subset_size: usize,
+        /// Optional output path for structured JSON `DistributionReport`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -649,6 +683,68 @@ fn load_optional_pickscore_scorer(
         .clone();
     let scorer = NativeClipScorer::from_pickscore_files(model_path, &tok_path, engine)?;
     Ok(Some(scorer))
+}
+
+fn load_optional_dinov2_scorer(
+    dinov2_weights: Option<&Path>,
+    shared_engine: &mut Option<Arc<Engine>>,
+) -> Result<Option<NativeDinov2Scorer>> {
+    let Some(weights_path) = dinov2_weights else {
+        return Ok(None);
+    };
+    let engine = shared_engine
+        .get_or_insert_with(default_strassen_engine)
+        .clone();
+    let scorer = NativeDinov2Scorer::from_safetensors_file(weights_path, engine)?;
+    Ok(Some(scorer))
+}
+
+fn is_supported_image_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') || name.ends_with(".filmstrip.png") {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
+    )
+}
+
+fn collect_sorted_image_paths(dir: &Path) -> Result<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        return Err(EvalError::Config(format!(
+            "image directory `{}` does not exist or is not a directory",
+            dir.display()
+        )));
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    let mut images = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&cur)?
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .collect();
+        entries.sort();
+        for p in entries {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() && is_supported_image_path(&p) {
+                images.push(p);
+            }
+        }
+    }
+    images.sort();
+    Ok(images)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1001,6 +1097,7 @@ fn run_cli() -> Result<ExitCode> {
             clip_tokenizer,
             pickscore_model,
             pickscore_tokenizer,
+            dinov2_weights,
             protocol: protocol_csv,
             yunet_model,
             arcface_model,
@@ -1096,6 +1193,8 @@ fn run_cli() -> Result<ExitCode> {
                 clip_tokenizer.as_deref(),
                 &mut strassen_engine,
             )?;
+            let dinov2_scorer =
+                load_optional_dinov2_scorer(dinov2_weights.as_deref(), &mut strassen_engine)?;
 
             let null_ctrl_report: Option<NullControlReport> = match null_control {
                 Some(ref p) => {
@@ -1186,6 +1285,8 @@ fn run_cli() -> Result<ExitCode> {
                         clip_i_sim: None,
                         clip_t_sim: None,
                         pick_score: None,
+                        dinov2_i: None,
+                        dinov2_subject_consistency: None,
                         dpg: None,
                         ocr: None,
                         geneval: None,
@@ -1232,6 +1333,16 @@ fn run_cli() -> Result<ExitCode> {
                                             row.clip_i_sim =
                                                 Some(clip.clip_image_similarity(r_img, first)?);
                                         }
+                                        if let Some(ref dinov2) = dinov2_scorer {
+                                            row.dinov2_i = Some(dinov2.dinov2_i(r_img, first)?);
+                                        }
+                                    }
+                                    if let Some(ref dinov2) = dinov2_scorer
+                                        && !keyframes.is_empty()
+                                    {
+                                        let cons = dinov2.dinov2_video_consistency(&keyframes)?;
+                                        vmetrics.dinov2_subject_consistency = Some(cons);
+                                        row.dinov2_subject_consistency = Some(cons);
                                     }
                                     if let Some(ref clip) = clip_scorer
                                         && clip.has_text_encoder()
@@ -1313,6 +1424,10 @@ fn run_cli() -> Result<ExitCode> {
                                         if let Some(ref clip) = clip_scorer {
                                             row.clip_i_sim =
                                                 Some(clip.clip_image_similarity(r_img, &out_img)?);
+                                        }
+                                        if let Some(ref dinov2) = dinov2_scorer {
+                                            row.dinov2_i =
+                                                Some(dinov2.dinov2_i(r_img, &out_img)?);
                                         }
                                     }
                                     if let Some(ref clip) = clip_scorer
@@ -1458,6 +1573,9 @@ fn run_cli() -> Result<ExitCode> {
                 .unwrap_or_else(|| "disabled".to_owned());
             if let Some(ref ps) = pickscore_scorer {
                 protocol.pickscore_backend = ps.backend_label().to_owned();
+            }
+            if let Some(ref dinov2) = dinov2_scorer {
+                protocol.dinov2_backend = dinov2.backend_label().to_owned();
             }
             protocol.metric_impls = registry.impl_versions();
 
@@ -1832,6 +1950,104 @@ fn run_cli() -> Result<ExitCode> {
                 arena_json.display(),
                 arena_md.display()
             );
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Distribution {
+            real_dir,
+            gen_dir,
+            dinov2_weights,
+            clip_weights,
+            num_subsets,
+            subset_size,
+            out,
+        } => {
+            if dinov2_weights.is_some() && clip_weights.is_some() {
+                return Err(EvalError::Config(
+                    "specify either --dinov2-weights or --clip-weights, not both".into(),
+                ));
+            }
+            if dinov2_weights.is_none() && clip_weights.is_none() {
+                return Err(EvalError::Config(
+                    "distribution requires either --dinov2-weights or --clip-weights".into(),
+                ));
+            }
+
+            let real_paths = collect_sorted_image_paths(&real_dir)?;
+            let gen_paths = collect_sorted_image_paths(&gen_dir)?;
+            if real_paths.len() < 2 {
+                return Err(EvalError::Config(format!(
+                    "--real-dir `{}` must contain at least 2 images, found {}",
+                    real_dir.display(),
+                    real_paths.len()
+                )));
+            }
+            if gen_paths.len() < 2 {
+                return Err(EvalError::Config(format!(
+                    "--gen-dir `{}` must contain at least 2 images, found {}",
+                    gen_dir.display(),
+                    gen_paths.len()
+                )));
+            }
+
+            let load_rgb = |p: &Path| -> Result<RgbImage> {
+                let (w, h, data) = decode_image_file_rgb(p)?;
+                Ok(RgbImage::new(w as usize, h as usize, data)?)
+            };
+
+            let engine = default_strassen_engine();
+            let report = if let Some(ref weights) = dinov2_weights {
+                let scorer = NativeDinov2Scorer::from_safetensors_file(weights, engine)?;
+                let mut real_feats = Vec::with_capacity(real_paths.len());
+                for p in &real_paths {
+                    let img = load_rgb(p)?;
+                    real_feats.push(scorer.extract_features(&img)?);
+                }
+                let mut gen_feats = Vec::with_capacity(gen_paths.len());
+                for p in &gen_paths {
+                    let img = load_rgb(p)?;
+                    gen_feats.push(scorer.extract_features(&img)?);
+                }
+                DistributionReport::from_features_f32(
+                    scorer.backend_label(),
+                    &real_feats,
+                    &gen_feats,
+                    num_subsets,
+                    subset_size,
+                )?
+            } else if let Some(ref weights) = clip_weights {
+                let scorer =
+                    NativeClipScorer::from_safetensors_files(weights, None, None, engine)?;
+                let mut real_feats = Vec::with_capacity(real_paths.len());
+                for p in &real_paths {
+                    let img = load_rgb(p)?;
+                    real_feats.push(scorer.extract_image_features(&img)?);
+                }
+                let mut gen_feats = Vec::with_capacity(gen_paths.len());
+                for p in &gen_paths {
+                    let img = load_rgb(p)?;
+                    gen_feats.push(scorer.extract_image_features(&img)?);
+                }
+                DistributionReport::from_features(
+                    scorer.backend_label(),
+                    &real_feats,
+                    &gen_feats,
+                    num_subsets,
+                    subset_size,
+                )?
+            } else {
+                unreachable!("validated above")
+            };
+
+            if let Some(ref out_path) = out {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(out_path, serde_json::to_string_pretty(&report)? + "\n")?;
+            }
+            print!("{}", render_distribution_markdown(&report));
             Ok(ExitCode::SUCCESS)
         }
     }
