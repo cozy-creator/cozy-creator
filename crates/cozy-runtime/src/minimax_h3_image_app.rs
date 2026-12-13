@@ -173,6 +173,7 @@ pub struct H3ImageExpanderSlot {
     pub snapshot: PathBuf,
     pub store: Option<PathBuf>,
     pub component: String,
+    pub estimated_weight_bytes: u64,
     pub t2i_system: String,
     pub t2i_task: String,
     pub edit_task: String,
@@ -210,10 +211,13 @@ impl H3ImageExpanderSlot {
         let t2i_system = read_asset(H3_IMAGE_PE_T2I_SYSTEM_ASSET)?.trim().to_owned();
         let t2i_task = read_asset(H3_IMAGE_PE_T2I_TASK_ASSET)?;
         let edit_task = read_asset(H3_IMAGE_PE_EDIT_TASK_ASSET)?;
+        let estimated_weight_bytes =
+            crate::llm_client::estimate_llm_component_stored_bytes(checkpoint, Some(&component));
         Ok(Self {
             snapshot,
             store,
             component,
+            estimated_weight_bytes,
             t2i_system,
             t2i_task,
             edit_task,
@@ -226,9 +230,11 @@ fn expander_llm_config(base: &LlmClientConfig, slot: &H3ImageExpanderSlot) -> Ll
     cfg.model_snapshot = Some(slot.snapshot.clone());
     cfg.model_store = slot.store.clone();
     cfg.model_component = Some(slot.component.clone());
-    // Clear inherited text-encoder `weights_fingerprint` so switching between the 27B expander
-    // and 32B Qwen3-VL text encoder always releases the prior model cleanly!
+    // Clear inherited text-encoder `weights_fingerprint` and `estimated_weight_bytes` so
+    // switching between the 27B expander and 32B Qwen3-VL text encoder always releases the prior
+    // model cleanly and sizes pre-LLM VRAM relief from the expander's own checkpoint!
     cfg.weights_fingerprint = None;
+    cfg.estimated_weight_bytes = (slot.estimated_weight_bytes > 0).then_some(slot.estimated_weight_bytes);
     cfg.construction = "minimax-h3-image-expander".to_owned();
     cfg
 }
@@ -1761,12 +1767,14 @@ mod tests {
             snapshot: PathBuf::from("sha256:expander"),
             store: None,
             component: "model".into(),
+            estimated_weight_bytes: 29 * 1024 * 1024 * 1024,
             t2i_system: "T2I sys".into(),
             t2i_task: "T2I: {}".into(),
             edit_task: "Edit task.\n".into(),
         };
         let exp_cfg = expander_llm_config(&llm_cfg, &expander);
         assert!(exp_cfg.weights_fingerprint.is_none());
+        assert_eq!(exp_cfg.estimated_weight_bytes, Some(29 * 1024 * 1024 * 1024));
         assert_eq!(exp_cfg.construction, "minimax-h3-image-expander");
 
         let engine = Engine::cpu(SmArch::Sm120);

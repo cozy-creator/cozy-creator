@@ -729,6 +729,89 @@ impl NodeDaemonState {
 
         report
     }
+
+    /// Demote idle GPU-resident models on `gpu_id` (excluding `protected_models` and any model
+    /// holding an active lease in [`GpuMemoryAuthority`]) to shared Host RAM in LRU order
+    /// (oldest `last_used_seq` first), stopping early as soon as `should_stop()` returns `true`.
+    ///
+    /// Used by pre-LLM VRAM relief (`SharedLlmClientCache::ensure_vram_for_llm_load`) so idle
+    /// sibling DiT/VAE models yield VRAM before an incoming model's own weights are demoted.
+    pub fn demote_idle_models_on_gpu_until(
+        &self,
+        gpu_id: i32,
+        protected_models: &BTreeSet<String>,
+        should_stop: &dyn Fn() -> bool,
+    ) -> usize {
+        let mut candidates: Vec<(u64, Arc<dyn DemotableLaneModel>)> = {
+            let mut map = self
+                .demotable_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, m| m.is_alive());
+            map.values()
+                .filter(|m| {
+                    !protected_models.contains(m.construction_name())
+                        && m.is_gpu_resident()
+                        && m.gpu_ids().contains(&gpu_id)
+                })
+                .map(|m| {
+                    let seq = self
+                        .vram_authority
+                        .device(gpu_id)
+                        .and_then(|ctx| ctx.model(m.construction_name()))
+                        .map_or(0, |rec| rec.last_used_seq);
+                    (seq, Arc::clone(m))
+                })
+                .collect()
+        };
+        candidates.sort_by_key(|(seq, _)| *seq);
+
+        let mut demoted = 0usize;
+        for (_, model) in candidates {
+            if should_stop() {
+                break;
+            }
+            let name = model.construction_name().to_owned();
+            let model_gpus = model.gpu_ids();
+            let has_active_lease = model_gpus.iter().any(|&g| {
+                self.vram_authority
+                    .device(g)
+                    .and_then(|ctx| ctx.model(&name))
+                    .is_some_and(|rec| rec.active_leases > 0)
+            });
+            if has_active_lease {
+                continue;
+            }
+            let freed = model.demote_to_host_ram();
+            for &g in &model_gpus {
+                if let Some(ctx) = self.vram_authority.device(g) {
+                    let prev = ctx.model(&name);
+                    let peak = prev.as_ref().map_or(0, |r| r.verified_peak_vram_bytes);
+                    let host_bytes = prev
+                        .as_ref()
+                        .map(|r| {
+                            if r.host_ram_bytes > 0 {
+                                r.host_ram_bytes
+                            } else {
+                                r.weight_vram_bytes.max(freed)
+                            }
+                        })
+                        .unwrap_or(freed);
+                    let seq = prev.as_ref().map_or(0, |r| r.last_used_seq);
+                    ctx.set_model_residency(
+                        &name,
+                        ModelResidencyTier::HostRam,
+                        0,
+                        peak,
+                        host_bytes,
+                        seq,
+                    );
+                }
+            }
+            demoted += 1;
+        }
+        demoted
+    }
 }
 
 /// Multi-lane node-wide `cozy-runtime` daemon accepting concurrent `executor-api` IPC lane
@@ -1381,5 +1464,55 @@ mod tests {
             ModelResidencyTier::HostRam
         );
         assert!(state.is_gpu_quiescent_across_lanes(0, Some(lane_b_id)));
+    }
+
+    #[test]
+    fn demote_idle_models_on_gpu_until_respects_lru_order_leases_and_early_stop() {
+        let state = NodeDaemonState::new(&[0]);
+        let lane0 = state.allocate_lane_id();
+        let gpu0 = state.vram_authority().get_or_create_device(0, 80 * GIB);
+
+        let oldest = MockDemotableModel::new("sdxl-old", 0, 6 * GIB);
+        let middle = MockDemotableModel::new("flux2-mid", 0, 20 * GIB);
+        let leased = MockDemotableModel::new("h3-leased", 0, 40 * GIB);
+        let incoming = MockDemotableModel::new("h3-incoming", 0, 48 * GIB);
+
+        for (m, seq, vram) in [
+            (&oldest, 10u64, 6 * GIB),
+            (&middle, 20, 20 * GIB),
+            (&leased, 5, 40 * GIB),
+            (&incoming, 30, 48 * GIB),
+        ] {
+            state.register_demotable_model(lane0, m.clone());
+            gpu0.set_model_residency(
+                m.construction_name(),
+                ModelResidencyTier::Gpu,
+                vram,
+                vram,
+                vram,
+                seq,
+            );
+        }
+        let _active_lease = gpu0.acquire_model_lease("h3-leased");
+
+        let protected = BTreeSet::from(["h3-incoming".to_owned()]);
+        let free = std::sync::atomic::AtomicU64::new(20 * GIB);
+        let target = 25 * GIB;
+        let demoted = state.demote_idle_models_on_gpu_until(0, &protected, &|| {
+            // Once `oldest` (6 GiB) is demoted, simulated free jumps to 26 GiB >= 25 GiB.
+            let extra = if !oldest.is_gpu_resident() { 6 * GIB } else { 0 }
+                + if !middle.is_gpu_resident() { 20 * GIB } else { 0 };
+            free.load(Ordering::Acquire) + extra >= target
+        });
+
+        assert_eq!(demoted, 1, "must stop immediately after demoting oldest LRU sibling");
+        assert!(!oldest.is_gpu_resident(), "oldest idle sibling must be demoted");
+        assert!(middle.is_gpu_resident(), "newer sibling must remain resident after early stop");
+        assert!(leased.is_gpu_resident(), "active-leased model must never be demoted");
+        assert!(incoming.is_gpu_resident(), "protected incoming model must never be demoted");
+        assert_eq!(
+            gpu0.model("sdxl-old").unwrap().residency,
+            ModelResidencyTier::HostRam
+        );
     }
 }

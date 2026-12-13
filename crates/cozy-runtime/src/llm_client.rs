@@ -164,6 +164,12 @@ pub struct LlmClientConfig {
     /// Optional `Request::ModelNeed` relay forwarding `cozy-llama` fetch-on-miss requests up to
     /// `engine` over `cozy-runtime`'s parent IPC channel.
     pub model_need_relay: ModelNeedRelay,
+    /// Optional pre-computed stored weight footprint (bytes) of the target LLM component in
+    /// `model_snapshot` (populated directly from an already-opened `Checkpoint` header when
+    /// available). Used by [`SharedLlmClientCache::with_checked_out_for`] to ensure sufficient
+    /// live GPU VRAM before `cozy-llama` plans `n_gpu_layers`; when `None`, falls back to
+    /// inspecting `(model_snapshot, model_store, model_component)` metadata.
+    pub estimated_weight_bytes: Option<u64>,
 }
 
 impl Default for LlmClientConfig {
@@ -189,6 +195,7 @@ impl Default for LlmClientConfig {
             max_output_bytes: DEFAULT_LLM_MAX_OUTPUT_BYTES,
             spool_root: None,
             model_need_relay: ModelNeedRelay::default(),
+            estimated_weight_bytes: None,
         }
     }
 }
@@ -262,8 +269,292 @@ impl LlmClientConfig {
             max_output_bytes: self.max_output_bytes,
             spool_root: self.spool_root.clone(),
             model_need_relay: self.model_need_relay.clone(),
+            estimated_weight_bytes: self.estimated_weight_bytes,
         }
     }
+}
+
+/// Compute the stored weight footprint (bytes) of `component` inside an opened TensorFS
+/// [`tensorfs::store::Checkpoint`] by summing only that component's tensor storage locations
+/// (so bundled checkpoints containing both a DiT and a text encoder only count the LLM component).
+///
+/// - When `component` is `Some(non_empty)`, resolves ONLY that named component (never falling back
+///   to another component such as `"transformer"` or all header objects); if that component has no
+///   tensor entries (e.g. bundled GGUF asset), sums `comp.assets.values()`.
+/// - Only falls back to summing all `checkpoint.header().objects()` when `component` is `None`/empty.
+pub fn estimate_llm_component_stored_bytes(
+    checkpoint: &tensorfs::store::Checkpoint,
+    component: Option<&str>,
+) -> u64 {
+    let requested = component.map(str::trim).filter(|c| !c.is_empty());
+    let comp = match requested {
+        Some(name) => match checkpoint.header().component(name) {
+            Some(c) => Some(c),
+            None => return 0,
+        },
+        None => checkpoint
+            .components()
+            .iter()
+            .find(|c| !c.tensors.is_empty())
+            .or_else(|| checkpoint.components().first()),
+    };
+    if let Some(comp) = comp {
+        let mut tensor_bytes = 0u64;
+        for tensor in &comp.tensors {
+            for (_, loc) in tensor.locations() {
+                tensor_bytes = tensor_bytes.saturating_add(loc.length);
+            }
+        }
+        if tensor_bytes > 0 {
+            return tensor_bytes;
+        }
+        let asset_bytes = comp
+            .assets
+            .values()
+            .fold(0u64, |acc, o| acc.saturating_add(o.length));
+        if asset_bytes > 0 {
+            return asset_bytes;
+        }
+        if requested.is_some() {
+            return 0;
+        }
+    }
+    checkpoint
+        .header()
+        .objects()
+        .fold(0u64, |acc, o| acc.saturating_add(o.length))
+}
+
+/// Resolve the stored weight footprint (bytes) of the target LLM described by `config`:
+/// prefers pre-computed [`LlmClientConfig::estimated_weight_bytes`], falling back to a lightweight
+/// header-only inspection of `(model_snapshot, model_store, model_component)` (never mutating a
+/// non-store directory on disk).
+pub(crate) fn estimate_config_llm_weight_bytes(config: &LlmClientConfig) -> Option<u64> {
+    if let Some(bytes) = config.estimated_weight_bytes.filter(|&b| b > 0) {
+        return Some(bytes);
+    }
+    let snap = config.model_snapshot.as_deref()?;
+    let raw = snap.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digest = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Some(store_root) = config
+            .model_store
+            .as_deref()
+            .or(config.companion_root.as_deref())
+            .filter(|p| p.join("blobs").is_dir())
+        && let Ok(store) = tensorfs::store::Store::open(store_root)
+        && let Ok(ck) = store.checkpoint_by_digest(&digest.to_ascii_lowercase())
+    {
+        let bytes = estimate_llm_component_stored_bytes(&ck, config.model_component.as_deref());
+        if bytes > 0 {
+            return Some(bytes);
+        }
+    }
+    if snap.is_dir() {
+        if let Ok(ck) = tensorfs::store::Checkpoint::folder(snap, None) {
+            let bytes =
+                estimate_llm_component_stored_bytes(&ck, config.model_component.as_deref());
+            if bytes > 0 {
+                return Some(bytes);
+            }
+        }
+        // Fallback for plain model folders holding `.safetensors` / `.gguf` files directly.
+        if let Ok(entries) = fs::read_dir(snap) {
+            let mut sum = 0u64;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("gguf")
+                    })
+                    && let Ok(meta) = entry.metadata()
+                {
+                    sum = sum.saturating_add(meta.len());
+                }
+            }
+            if sum > 0 {
+                return Some(sum);
+            }
+        }
+    } else if snap.is_file() {
+        // Thin `.cozytensors` header files are only a few KiB on disk; parse their header via
+        // `Checkpoint::folder` before falling back to raw file length for `.gguf`/`.safetensors`.
+        if snap
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cozytensors"))
+            && let Ok(ck) = tensorfs::store::Checkpoint::folder(snap, None)
+        {
+            let bytes =
+                estimate_llm_component_stored_bytes(&ck, config.model_component.as_deref());
+            if bytes > 0 {
+                return Some(bytes);
+            }
+        }
+        if let Ok(meta) = fs::metadata(snap)
+            && meta.len() > 0
+        {
+            return Some(meta.len());
+        }
+    }
+    None
+}
+
+/// Continuous pre-load GPU VRAM target (bytes) required so `cozy-llama` plans full GPU offload
+/// (`planned_ngl = -1`) instead of spilling layers to CPU when a warm DiT/VAE occupies the GPU:
+/// - `1.10 * stored_weight_bytes` covers FP8/INT8 -> Q8_0 (`34/32 = 1.0625x`), optional `mmproj`
+///   weights, and allocator alignment rounding.
+/// - `1.5 GiB` compute scratch reserve (matching `cozy-llama`'s `DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES`).
+/// - Scaled KV-cache reserve `clamp(stored_weight_bytes / 8, 512 MiB, 4 GiB)`.
+/// - Capped at `total_vram_bytes - MIN_DRIVER_OVERHEAD_BYTES` when `total_vram_bytes > 0` so models
+///   larger than a tight GPU still trigger full relief and get maximum possible GPU layers.
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+pub(crate) fn required_llm_vram_bytes(stored_weight_bytes: u64, total_vram_bytes: u64) -> u64 {
+    if stored_weight_bytes == 0 {
+        return 0;
+    }
+    let weights_with_overhead = stored_weight_bytes.saturating_add(stored_weight_bytes / 10);
+    let compute_reserve = 1536 * 1024 * 1024;
+    let kv_reserve = (stored_weight_bytes / 8).clamp(512 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+    let raw = weights_with_overhead
+        .saturating_add(compute_reserve)
+        .saturating_add(kv_reserve);
+    if total_vram_bytes > 0 {
+        raw.min(total_vram_bytes.saturating_sub(crate::server::MIN_DRIVER_OVERHEAD_BYTES))
+    } else {
+        raw
+    }
+}
+
+/// Determine whether executing `config` against `client` will require `cozy-llama` to load weights
+/// onto GPU, and whether an existing differently-weighted construction in `cozy-llama` will be
+/// released first.
+///
+/// Mirrors [`CozyLlamaClient::with_reused_client`] so an already-resident model (or a different
+/// snapshot sharing identical `weights_fingerprint` and LoRA binding) is never misclassified as
+/// needing a reload.
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+pub(crate) fn client_needs_gpu_load(
+    client: Option<&CozyLlamaClient>,
+    config: &LlmClientConfig,
+) -> (bool, bool) {
+    let Some(client) = client else {
+        return (config.model_snapshot.is_some(), false);
+    };
+    let device_changed = !config.devices.is_empty() && client.devices != config.devices;
+    if device_changed {
+        return (config.model_snapshot.is_some(), false);
+    }
+    let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
+    let norm_lora_comp = config.lora_component.as_deref().filter(|c| !c.is_empty());
+    let binding_changed = config.model_snapshot.is_some()
+        && (client.loaded_snapshot != config.model_snapshot
+            || client.loaded_store != config.model_store
+            || client.loaded_component.as_deref() != norm_comp
+            || client.loaded_lora_snapshot != config.lora_snapshot
+            || client.loaded_lora_store != config.lora_store
+            || client.loaded_lora_component.as_deref() != norm_lora_comp);
+    let needs_load = client.construction != config.construction
+        || (!client.loaded && config.model_snapshot.is_some())
+        || binding_changed;
+    if !needs_load {
+        return (false, false);
+    }
+    let same_weights = client.loaded
+        && client.loaded_weights_fingerprint.is_some()
+        && client.loaded_weights_fingerprint == config.weights_fingerprint
+        && client.loaded_lora_snapshot == config.lora_snapshot
+        && client.loaded_lora_store == config.lora_store
+        && client.loaded_lora_component.as_deref() == norm_lora_comp;
+    if same_weights {
+        return (false, false);
+    }
+    (true, client.loaded && !client.construction.is_empty())
+}
+
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+fn parse_cuda_device_ordinal(devices: &str) -> Option<i32> {
+    let first = devices.split(',').next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let lower = first.to_ascii_lowercase();
+    if lower == "cpu" || lower == "metal" || lower.starts_with("metal:") {
+        return None;
+    }
+    if let Some(rest) = lower.strip_prefix("cuda:") {
+        return rest.trim().parse::<i32>().ok().filter(|&d| d >= 0);
+    }
+    if lower == "cuda" {
+        return Some(0);
+    }
+    lower.parse::<i32>().ok().filter(|&d| d >= 0)
+}
+
+/// Resolve the target CUDA ordinal for pre-LLM VRAM relief:
+/// - When `config_devices` is non-empty, honors it strictly (returning `None` for `"cpu"` /
+///   `"metal"` so non-CUDA LLM calls never trigger GPU relief).
+/// - Falls back to `reclaim_device` only when `config_devices` is empty.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn resolve_pre_llm_cuda_device(
+    config_devices: &str,
+    reclaim_device: i32,
+) -> Option<i32> {
+    if !config_devices.trim().is_empty() {
+        return parse_cuda_device_ordinal(config_devices);
+    }
+    (reclaim_device >= 0).then_some(reclaim_device)
+}
+
+/// Compute conservative GPU VRAM bytes guaranteed to be freed by `cozy-llama` when releasing an
+/// existing differently-weighted construction prior to loading a replacement:
+/// - Uses ONLY actual GPU-live allocator bytes (`vram_live_bytes` / `allocator.live_bytes`) from
+///   the RPC snapshot (ignoring `resident_weight_bytes`, which includes CPU-offloaded weights on
+///   partial-offload loads, and returning `0` when loaded on another device or already unloaded).
+/// - Clamps against live per-PID NVML bytes when available (`Some(nvml)`), so an exited or
+///   peer-unloaded shared daemon contributes `0`.
+/// - Subtracts a conservative 512 MiB buffer for `ggml-cuda` residual context overhead.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn releasable_llm_vram_credit_bytes(
+    will_release_old: bool,
+    device: i32,
+    rpc_snapshot: Option<&LlmMemorySnapshot>,
+    nvml_pid_bytes: Option<u64>,
+) -> u64 {
+    if !will_release_old {
+        return 0;
+    }
+    let gpu_live = rpc_snapshot.and_then(|snap| {
+        if snap.loaded_constructions == 0 || snap.device.is_some_and(|d| d != device) {
+            return Some(0);
+        }
+        match (
+            snap.vram_live_bytes,
+            snap.allocator.as_ref().map(|a| a.live_bytes),
+        ) {
+            (Some(v), Some(a)) => Some(v.max(a)),
+            (Some(v), None) => Some(v),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    });
+    let current_gpu_vram = match (gpu_live, nvml_pid_bytes) {
+        (Some(live), Some(nvml)) => live.min(nvml),
+        (Some(live), None) => live,
+        (None, Some(nvml)) => nvml,
+        (None, None) => 0,
+    };
+    current_gpu_vram.saturating_sub(512 * 1024 * 1024)
 }
 
 fn normalize_llm_component_tag(component: Option<&str>) -> Option<String> {
@@ -2352,6 +2643,103 @@ pub(crate) fn should_reclaim_te_after_encode(
     false
 }
 
+/// Host callback implemented by `server.rs` (`NodeDaemonState` + `GpuMemoryAuthority`) so
+/// [`SharedLlmClientCache`] can trim registered ephemeral pools and demote idle sibling GPU
+/// constructions to host RAM before demoting the incoming construction's own VMM weight pages.
+pub trait PreLlmVramHost: Send + Sync {
+    /// Trim idle registered ephemeral pools (cuDNN/graph/VMM scratch/shared VAE) on `device`.
+    fn trim_ephemeral_pools(&self, device: i32) -> u64;
+    /// Demote idle GPU-resident sibling models on `device` (excluding the active/protected
+    /// construction and any active-leased model) in LRU order until `should_stop()` returns `true`.
+    fn demote_idle_siblings_until(&self, device: i32, should_stop: &dyn Fn() -> bool) -> usize;
+}
+
+/// Summary of actions taken by [`relieve_vram_for_llm_load_with`] prior to invoking `cozy-llama`.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreLlmReliefStats {
+    pub free_before_bytes: u64,
+    pub free_after_bytes: u64,
+    pub ephemera_freed_bytes: u64,
+    pub siblings_demoted: usize,
+    pub incoming_vmm_freed_bytes: u64,
+    pub device_idle_freed_bytes: u64,
+    pub tiers_executed: u8,
+}
+
+/// Execute the ordered 4-tier pre-LLM VRAM relief ladder when live free VRAM (plus any VRAM
+/// `cozy-llama` is guaranteed to release when replacing a different loaded construction) is below
+/// `needed_llm_bytes`:
+/// 1. Trim incoming ephemera + registered ephemeral pools (`0` weight demotion).
+/// 2. Demote idle sibling GPU models to host RAM in LRU order (stopping early once sufficient).
+/// 3. Demote incoming construction's own VMM weight pages to host RAM (`reclaim_own_vmm_weights`,
+///    preserving exact VA reservations, host-RAM backing, and captured CUDA graphs).
+/// 4. Device-wide idle `varena` slab sweep (`reclaim_idle`) if free VRAM is still short.
+///
+/// Stops immediately at the first tier where `live_free + will_release_llm_bytes >= needed_llm_bytes`.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn relieve_vram_for_llm_load_with(
+    needed_llm_bytes: u64,
+    will_release_llm_bytes: u64,
+    query_free: impl Fn() -> Option<u64>,
+    mut trim_ephemera: impl FnMut() -> u64,
+    mut demote_idle_siblings: impl FnMut(&dyn Fn() -> bool) -> usize,
+    mut demote_incoming_vmm: impl FnMut() -> u64,
+    mut reclaim_device_idle: impl FnMut() -> u64,
+) -> PreLlmReliefStats {
+    let mut stats = PreLlmReliefStats::default();
+    let Some(free0) = query_free() else {
+        return stats;
+    };
+    stats.free_before_bytes = free0;
+    stats.free_after_bytes = free0;
+    if needed_llm_bytes == 0 || free0.saturating_add(will_release_llm_bytes) >= needed_llm_bytes {
+        return stats;
+    }
+
+    let has_enough = |free_now: u64| free_now.saturating_add(will_release_llm_bytes) >= needed_llm_bytes;
+
+    // Tier 1: Ephemera only (scratch slabs, cuDNN scratch, CUDA graph mempool, idle pools).
+    stats.tiers_executed = 1;
+    stats.ephemera_freed_bytes = trim_ephemera();
+    if let Some(f) = query_free() {
+        stats.free_after_bytes = f;
+        if has_enough(f) {
+            return stats;
+        }
+    }
+
+    // Tier 2: Idle sibling GPU models -> Host RAM (LRU, stopping as soon as headroom is met).
+    stats.tiers_executed = 2;
+    let should_stop = || query_free().is_some_and(has_enough);
+    stats.siblings_demoted = demote_idle_siblings(&should_stop);
+    if let Some(f) = query_free() {
+        stats.free_after_bytes = f;
+        if has_enough(f) {
+            return stats;
+        }
+    }
+
+    // Tier 3: Incoming construction's own VMM weight pages -> Host RAM (stable VAs kept intact).
+    stats.tiers_executed = 3;
+    stats.incoming_vmm_freed_bytes = demote_incoming_vmm();
+    if let Some(f) = query_free() {
+        stats.free_after_bytes = f;
+        if has_enough(f) {
+            return stats;
+        }
+    }
+
+    // Tier 4: Device-wide idle `varena` working slab sweep.
+    stats.tiers_executed = 4;
+    stats.device_idle_freed_bytes = reclaim_device_idle();
+    if let Some(f) = query_free() {
+        stats.free_after_bytes = f;
+    }
+    stats
+}
+
 #[derive(Clone)]
 pub struct SharedLlmClientCache {
     pub(crate) slot: Arc<Mutex<Option<CozyLlamaClient>>>,
@@ -2372,8 +2760,13 @@ pub struct SharedLlmClientCache {
     pub(crate) required_post_te_headroom_bytes: Arc<AtomicU64>,
     /// Weak handles to the active invoke's warm [`strassen::engine::Engine`]s so
     /// `LlmClientCheckout::drop` can query live post-TE resident VMM weight bytes after TE
-    /// allocation (accounting for any `varena` pages evicted during prompt encoding).
+    /// allocation (accounting for any `varena` pages evicted during prompt encoding) AND
+    /// [`Self::ensure_vram_for_llm_load`] can trim ephemera / demote VMM weight pages to host RAM
+    /// before `cozy-llama` loads a large PE/TE that cannot coexist with the warm DiT.
     pub(crate) incoming_engines: Arc<Mutex<Vec<Weak<strassen::engine::Engine>>>>,
+    /// Optional host callback for Tier-1 ephemeral pool trimming and Tier-2 idle sibling demotion
+    /// before `cozy-llama` loads a model under tight live VRAM.
+    pub(crate) pre_llm_vram_host: Arc<Mutex<Option<Arc<dyn PreLlmVramHost>>>>,
 }
 
 impl Default for SharedLlmClientCache {
@@ -2396,6 +2789,7 @@ impl SharedLlmClientCache {
             last_memory_snapshot: Arc::new(Mutex::new(None)),
             required_post_te_headroom_bytes: Arc::new(AtomicU64::new(0)),
             incoming_engines: Arc::new(Mutex::new(Vec::new())),
+            pre_llm_vram_host: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2436,6 +2830,15 @@ impl SharedLlmClientCache {
             .collect();
     }
 
+    /// Register the active invoke's pre-LLM VRAM host hook (ephemeral pool trimming + idle
+    /// sibling GPU->HostRAM demotion). Cleared automatically by [`Self::clear_post_te_headroom_context`].
+    pub fn set_pre_llm_vram_host(&self, host: Option<Arc<dyn PreLlmVramHost>>) {
+        *self
+            .pre_llm_vram_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = host;
+    }
+
     /// Disarm post-text-encode headroom context when the active invoke completes.
     pub fn clear_post_te_headroom_context(&self) {
         self.required_post_te_headroom_bytes
@@ -2444,6 +2847,10 @@ impl SharedLlmClientCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *self
+            .pre_llm_vram_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -2808,6 +3215,160 @@ impl SharedLlmClientCache {
     pub fn with_checked_out<T>(&self, f: impl FnOnce(&mut Option<CozyLlamaClient>) -> T) -> T {
         let mut guard = self.checkout();
         f(guard.as_mut())
+    }
+
+    /// Run `f` with exclusive RAII checkout of the cached [`CozyLlamaClient`], first ensuring
+    /// sufficient live GPU VRAM for `config` if `cozy-llama` will load a new model onto GPU
+    /// (preventing `#4371`'s `initial_available_vram = free.min(cap)` from silently offloading
+    /// large prompt expanders / text encoders onto CPU when a warm DiT/VAE still occupies VRAM).
+    pub fn with_checked_out_for<T>(
+        &self,
+        config: &LlmClientConfig,
+        f: impl FnOnce(&mut Option<CozyLlamaClient>) -> T,
+    ) -> T {
+        let mut guard = self.checkout();
+        self.ensure_vram_for_llm_load(guard.as_mut().as_ref(), config);
+        f(guard.as_mut())
+    }
+
+    /// Ensure GPU VRAM has room for `config` before `cozy-llama` loads it. No-op when:
+    /// - the requested model (or same `weights_fingerprint`) is already loaded in `cozy-llama`,
+    /// - `live_free + will_release_old_llm >= required_llm_vram_bytes`, or
+    /// - running on CPU / non-CUDA builds.
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    fn ensure_vram_for_llm_load(
+        &self,
+        cached_client: Option<&CozyLlamaClient>,
+        config: &LlmClientConfig,
+    ) {
+        let (needs_load, will_release_old) = client_needs_gpu_load(cached_client, config);
+        if !needs_load {
+            return;
+        }
+        let Some(dev) =
+            resolve_pre_llm_cuda_device(&config.devices, self.reclaim_device.load(Ordering::Acquire))
+        else {
+            return;
+        };
+        let Some(stored_bytes) = estimate_config_llm_weight_bytes(config) else {
+            return;
+        };
+        let total_vram = self.vram_budget_bytes.load(Ordering::Acquire);
+        let needed_llm_bytes = required_llm_vram_bytes(stored_bytes, total_vram);
+        if needed_llm_bytes == 0 {
+            return;
+        }
+
+        let llm_rpc_snap = cached_client
+            .and_then(CozyLlamaClient::last_memory_snapshot)
+            .cloned()
+            .or_else(|| self.last_memory_snapshot());
+        let llm_pid = cached_client
+            .and_then(CozyLlamaClient::daemon_pid)
+            .unwrap_or_else(|| self.child_pid.load(Ordering::Acquire));
+        let llm_nvml = (llm_pid != 0)
+            .then(|| varena::nvml_process_used_bytes(dev, llm_pid))
+            .flatten();
+        let will_release_llm_bytes = releasable_llm_vram_credit_bytes(
+            will_release_old,
+            dev,
+            llm_rpc_snap.as_ref(),
+            llm_nvml,
+        );
+
+        let cu_rt = strassen::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev, 0).ok();
+        let query_free = || -> Option<u64> {
+            if let Some(ref rt) = cu_rt
+                && let Ok((free, _)) = rt.driver_arc().mem_info()
+            {
+                return Some(free as u64);
+            }
+            varena::device_free_bytes(dev)
+        };
+
+        let incoming_engines: Vec<Arc<strassen::engine::Engine>> = {
+            let mut guard = self
+                .incoming_engines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(guard.len());
+            guard.retain(|weak| {
+                if let Some(eng) = weak.upgrade() {
+                    if eng.device_ordinal() == dev {
+                        live.push(eng);
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        };
+        let vram_host = self
+            .pre_llm_vram_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let stats = relieve_vram_for_llm_load_with(
+            needed_llm_bytes,
+            will_release_llm_bytes,
+            &query_free,
+            || {
+                let mut freed = 0u64;
+                for eng in &incoming_engines {
+                    freed = freed.saturating_add(eng.release_ephemeral_buffers_reporting());
+                    let _ = eng.trim_device_graph_mempool();
+                    let _ = eng.release_cudnn_scratch();
+                }
+                strassen::cuda_ffi::release_loaded_cudnn_scratch(dev);
+                if let Some(ref rt) = cu_rt {
+                    let _ = rt.driver_arc().device_graph_mem_trim(dev);
+                }
+                if let Some(ref host) = vram_host {
+                    freed = freed.saturating_add(host.trim_ephemeral_pools(dev));
+                }
+                freed
+            },
+            |should_stop| match vram_host {
+                Some(ref host) => host.demote_idle_siblings_until(dev, should_stop),
+                None => 0,
+            },
+            || {
+                let mut freed = 0u64;
+                for eng in &incoming_engines {
+                    freed = freed.saturating_add(eng.reclaim_own_vmm_weights() as u64);
+                }
+                freed
+            },
+            || strassen::alloc::reclaim_idle(dev, true).unwrap_or(0) as u64,
+        );
+
+        if stats.tiers_executed > 0 {
+            tracing::info!(
+                device = dev,
+                construction = %config.construction,
+                stored_llm_mib = stored_bytes >> 20,
+                needed_llm_mib = needed_llm_bytes >> 20,
+                will_release_llm_mib = will_release_llm_bytes >> 20,
+                free_before_mib = stats.free_before_bytes >> 20,
+                free_after_mib = stats.free_after_bytes >> 20,
+                tiers_executed = stats.tiers_executed,
+                ephemera_freed_mib = stats.ephemera_freed_bytes >> 20,
+                siblings_demoted = stats.siblings_demoted,
+                incoming_vmm_freed_mib = stats.incoming_vmm_freed_bytes >> 20,
+                device_idle_freed_mib = stats.device_idle_freed_bytes >> 20,
+                "pre-LLM VRAM relief freed GPU headroom before cozy-llama load (preserving full GPU offload)"
+            );
+        }
+    }
+
+    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+    fn ensure_vram_for_llm_load(
+        &self,
+        _cached_client: Option<&CozyLlamaClient>,
+        _config: &LlmClientConfig,
+    ) {
     }
 
     pub(crate) fn checkout(&self) -> LlmClientCheckout {
@@ -3843,7 +4404,9 @@ pub fn resolve_minimax_h3_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -3899,7 +4462,9 @@ pub fn resolve_flux2_text_embeds_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::flux2(prompt, profile);
         let raw = match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query))?,
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            })?,
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)?
@@ -3963,7 +4528,9 @@ pub fn resolve_qwen_image_2_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -4024,7 +4591,7 @@ pub fn resolve_kandinsky6_qwen25vl_hidden_states_cached(
         let query = LlmHiddenStateQuery::kandinsky6_qwen25vl(prompt, Some(expected_hidden_dim));
         return match client_cache {
             Some(slot) => {
-                slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query))
+                slot.with_checked_out_for(&eff, |c| CozyLlamaClient::extract_reusing(c, &eff, &query))
             }
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -4072,7 +4639,9 @@ pub fn resolve_ltx25_gemma_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -4116,7 +4685,7 @@ pub fn resolve_ideogram46_hidden_states_cached(
         );
         return match client_cache {
             Some(slot) => {
-                slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query))
+                slot.with_checked_out_for(&eff, |c| CozyLlamaClient::extract_reusing(c, &eff, &query))
             }
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -4156,7 +4725,7 @@ pub fn resolve_hy_nomas_hidden_states_cached(
         let query = LlmHiddenStateQuery::hy_nomas(prompt, turn_index, Some(expected_hidden_dim));
         return match client_cache {
             Some(slot) => {
-                slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query))
+                slot.with_checked_out_for(&eff, |c| CozyLlamaClient::extract_reusing(c, &eff, &query))
             }
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
@@ -4219,7 +4788,9 @@ pub fn resolve_minimax_h3_image_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -4286,7 +4857,9 @@ pub fn resolve_p_h3_image_hidden_states_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -4340,7 +4913,9 @@ pub fn resolve_flux3_klein_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::flux3_klein_qwen3_vl(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -4420,7 +4995,9 @@ pub fn resolve_krea2_hidden_states_with_pictures_cached(
             Some(expected_hidden_dim),
         );
         return match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -4499,10 +5076,21 @@ pub fn resolve_moss_image_hidden_states_cached(
     prompt: &str,
     expected_hidden_dim: usize,
 ) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if precomputed_override.is_some() || eff.precomputed_safetensors.is_some() {
+        let mut local = None;
+        return resolve_moss_image_hidden_states_with_client(
+            &eff,
+            &mut local,
+            precomputed_override,
+            prompt,
+            expected_hidden_dim,
+        );
+    }
     match client_cache {
-        Some(slot) => slot.with_checked_out(|c| {
+        Some(slot) => slot.with_checked_out_for(&eff, |c| {
             resolve_moss_image_hidden_states_with_client(
-                config,
+                &eff,
                 c,
                 precomputed_override,
                 prompt,
@@ -4512,7 +5100,7 @@ pub fn resolve_moss_image_hidden_states_cached(
         None => {
             let mut local = None;
             resolve_moss_image_hidden_states_with_client(
-                config,
+                &eff,
                 &mut local,
                 precomputed_override,
                 prompt,
@@ -4753,7 +5341,9 @@ pub fn resolve_fibo2_bundles_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::fibo2(prompt, images, Some(expected_15_dim));
         let raw = match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_f32_reusing(c, &eff, &query))?,
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::extract_f32_reusing(c, &eff, &query)
+            })?,
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states_f32(&query)?
@@ -4810,9 +5400,9 @@ pub fn resolve_minimax_h3_image_expander_caption(
             attempt_seed,
         );
         let raw_text = match client_cache {
-            Some(slot) => {
-                slot.with_checked_out(|c| CozyLlamaClient::generate_caption_reusing(c, &eff, &query))?
-            }
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::generate_caption_reusing(c, &eff, &query)
+            })?,
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.generate_caption(&query)?
@@ -4858,7 +5448,9 @@ pub fn resolve_fibo2_upsampler_caption(
     }
     let query = LlmGenerateQuery::fibo2_upsampler(prompt, edit_image, seed);
     let raw_text = match client_cache {
-        Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::generate_caption_reusing(c, &eff, &query))?,
+        Some(slot) => slot.with_checked_out_for(&eff, |c| {
+            CozyLlamaClient::generate_caption_reusing(c, &eff, &query)
+        })?,
         None => {
             let mut client = CozyLlamaClient::connect(&eff)?;
             client.generate_caption(&query)?
@@ -4897,9 +5489,9 @@ pub fn resolve_ideogram46_magic_prompt_caption(
     }
     let run_generate = |query: &LlmGenerateQuery| -> Result<String> {
         match client_cache {
-            Some(slot) => {
-                slot.with_checked_out(|c| CozyLlamaClient::generate_caption_reusing(c, &eff, query))
-            }
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::generate_caption_reusing(c, &eff, query)
+            }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.generate_caption(query)
@@ -4976,7 +5568,9 @@ pub fn resolve_anima_hidden_states_cached(
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::anima_qwen3(prompt, Some(expected_hidden_dim));
         return match client_cache {
-            Some(slot) => slot.with_checked_out(|c| CozyLlamaClient::extract_reusing(c, &eff, &query)),
+            Some(slot) => slot.with_checked_out_for(&eff, |c| {
+                CozyLlamaClient::extract_reusing(c, &eff, &query)
+            }),
             None => {
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 client.extract_hidden_states(&query)
@@ -9184,5 +9778,452 @@ pub(crate) mod tests {
             ),
             "MOSS-Image + Qwen3.5-9B TE on 80 GiB H100 must keep TE resident"
         );
+    }
+
+    #[test]
+    fn required_llm_vram_bytes_scales_continuously_and_caps_at_usable_gpu_capacity() {
+        let gib = 1024u64 * 1024 * 1024;
+        let total_24g = 24 * gib;
+        let total_80g = 80 * gib;
+        let total_141g = 141 * gib;
+
+        // 4.5 GiB FP8 4B TE fits alongside an 8 GiB DiT on 24 GiB (15 GiB free >= ~7.0 GiB).
+        let te_4b = required_llm_vram_bytes(4_500 * 1024 * 1024, total_24g);
+        assert!(te_4b > 6 * gib && te_4b < 8 * gib, "got {} MiB", te_4b >> 20);
+
+        // 9.5 GiB Qwen3.5-9B TE on 24 GiB needs ~13.1 GiB -> exceeds 3 GiB free next to 20 GiB MOSS DiT.
+        let te_9b_24g = required_llm_vram_bytes(9_500 * 1024 * 1024, total_24g);
+        assert!(te_9b_24g > 12 * gib && te_9b_24g < 15 * gib);
+
+        // 29 GiB minimax-h3-image-pe on 80 GiB H100 needs ~37 GiB -> triggers relief when warm DiT leaves 19 GiB free.
+        let pe_27b_80g = required_llm_vram_bytes(29 * gib, total_80g);
+        assert!(pe_27b_80g > 35 * gib && pe_27b_80g < 40 * gib);
+
+        // 33 GiB Qwen3-VL-32B on 80 GiB H100 needs ~41.8 GiB, and on 141 GiB H200 fits cleanly in 79 GiB free!
+        let te_32b_80g = required_llm_vram_bytes(33 * gib, total_80g);
+        assert!(te_32b_80g > 40 * gib && te_32b_80g < 44 * gib);
+        assert_eq!(required_llm_vram_bytes(33 * gib, total_141g), te_32b_80g);
+
+        // 33 GiB TE on 24 GiB GPU caps at usable capacity (23 GiB) so relief still fires fully.
+        assert_eq!(required_llm_vram_bytes(33 * gib, total_24g), 23 * gib);
+        assert_eq!(required_llm_vram_bytes(0, total_80g), 0);
+    }
+
+    #[test]
+    fn estimate_llm_component_stored_bytes_counts_only_target_component_in_bundled_checkpoint() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let gib = 1024u64 * 1024 * 1024;
+        let hdr = Header::new(
+            vec![ObjectRef {
+                sha256: "ab".repeat(32),
+                length: 60 * gib,
+            }],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("", "", ""),
+                    config: Config::default(),
+                    tensors: vec![Tensor {
+                        key: "blocks.0.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![24 * gib],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: 48 * gib,
+                        }),
+                    }],
+                    assets: BTreeMap::new(),
+                    ..Default::default()
+                },
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("", "", ""),
+                    config: Config::default(),
+                    tensors: vec![Tensor {
+                        key: "model.layers.0.weight".into(),
+                        dtype: Dtype::F8_E4M3,
+                        shape: vec![12 * gib],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 48 * gib,
+                            length: 12 * gib,
+                        }),
+                    }],
+                    assets: BTreeMap::new(),
+                    ..Default::default()
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap();
+        let rf = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint_by_digest(&rf.sha256).unwrap();
+
+        assert_eq!(
+            estimate_llm_component_stored_bytes(&ck, Some("text_encoder")),
+            12 * gib,
+            "bundled checkpoint must count ONLY text_encoder tensor bytes (12 GiB), not the 48 GiB DiT"
+        );
+
+        // Also verify config fallback resolves from `(model_snapshot, model_store, model_component)`.
+        let cfg = LlmClientConfig {
+            model_snapshot: Some(PathBuf::from(format!("sha256:{}", rf.sha256))),
+            model_store: Some(dir.path().to_path_buf()),
+            model_component: Some("text_encoder".into()),
+            ..Default::default()
+        };
+        assert_eq!(estimate_config_llm_weight_bytes(&cfg), Some(12 * gib));
+    }
+
+    #[test]
+    fn pre_llm_vram_relief_ladder_fixes_h100_h3_image_pe_and_preserves_coexistence_on_headroom() {
+        let gib = 1024u64 * 1024 * 1024;
+
+        // 1. Live H100 80 GB minimax-h3-image Run 2 regression:
+        //    cozy-runtime holds 60.3 GiB (47 GiB DiT+VAE VMM + 13.3 GiB ephemera/slabs), leaving
+        //    19.3 GiB free. 27B PE needs ~37 GiB.
+        //    Tier 1 trims 10 GiB ephemera -> 29.3 GiB (still < 37 GiB).
+        //    Tier 2 has 0 siblings.
+        //    Tier 3 demotes 47 GiB incoming DiT+VAE VMM pages -> 76.3 GiB >= 37 GiB! Stops before Tier 4!
+        let live_free = AtomicU64::new(19 * gib);
+        let stats = relieve_vram_for_llm_load_with(
+            37 * gib,
+            0,
+            || Some(live_free.load(Ordering::Acquire)),
+            || {
+                live_free.fetch_add(10 * gib, Ordering::AcqRel);
+                10 * gib
+            },
+            |_| 0,
+            || {
+                live_free.fetch_add(47 * gib, Ordering::AcqRel);
+                47 * gib
+            },
+            || {
+                panic!("Tier 4 device-wide reclaim_idle must NOT run when Tier 3 satisfied needed_llm_bytes");
+            },
+        );
+        assert_eq!(stats.tiers_executed, 3);
+        assert_eq!(stats.ephemera_freed_bytes, 10 * gib);
+        assert_eq!(stats.incoming_vmm_freed_bytes, 47 * gib);
+        assert_eq!(stats.free_after_bytes, 76 * gib);
+
+        // 2. Fast-path coexistence (H200 141 GB with 79 GiB free, or 80 GB H100 MOSS + 9B TE):
+        //    ZERO tiers executed, ZERO ephemera trimmed, ZERO weights demoted!
+        let stats_noop = relieve_vram_for_llm_load_with(
+            37 * gib,
+            0,
+            || Some(79 * gib),
+            || panic!("Tier 1 must not run when free >= needed"),
+            |_| panic!("Tier 2 must not run when free >= needed"),
+            || panic!("Tier 3 must not run when free >= needed"),
+            || panic!("Tier 4 must not run when free >= needed"),
+        );
+        assert_eq!(stats_noop.tiers_executed, 0);
+
+        // 3. Tier 1 alone sufficient (trimming ephemera frees enough VRAM -> 0 weights demoted!).
+        let free_t1 = AtomicU64::new(26 * gib);
+        let stats_t1 = relieve_vram_for_llm_load_with(
+            34 * gib,
+            0,
+            || Some(free_t1.load(Ordering::Acquire)),
+            || {
+                free_t1.fetch_add(10 * gib, Ordering::AcqRel);
+                10 * gib
+            },
+            |_| panic!("Tier 2 must not run when Tier 1 satisfied headroom"),
+            || panic!("Tier 3 must not run when Tier 1 satisfied headroom"),
+            || panic!("Tier 4 must not run when Tier 1 satisfied headroom"),
+        );
+        assert_eq!(stats_t1.tiers_executed, 1);
+        assert_eq!(stats_t1.free_after_bytes, 36 * gib);
+
+        // 4. Tier 2 demotes idle siblings BEFORE touching incoming weights.
+        let free_t2 = AtomicU64::new(20 * gib);
+        let stats_t2 = relieve_vram_for_llm_load_with(
+            34 * gib,
+            0,
+            || Some(free_t2.load(Ordering::Acquire)),
+            || 0,
+            |should_stop| {
+                assert!(!should_stop());
+                free_t2.fetch_add(16 * gib, Ordering::AcqRel);
+                assert!(should_stop());
+                1
+            },
+            || panic!("Tier 3 must not demote incoming weights when idle sibling freed enough VRAM"),
+            || panic!("Tier 4 must not run"),
+        );
+        assert_eq!(stats_t2.tiers_executed, 2);
+        assert_eq!(stats_t2.siblings_demoted, 1);
+        assert_eq!(stats_t2.free_after_bytes, 36 * gib);
+
+        // 5. Tier 4 fallback runs only when Tier 1..3 still leave live_free < needed_llm_bytes.
+        let free_t4 = AtomicU64::new(3 * gib);
+        let stats_t4 = relieve_vram_for_llm_load_with(
+            14 * gib,
+            0,
+            || Some(free_t4.load(Ordering::Acquire)),
+            || 0,
+            |_| 0,
+            || {
+                free_t4.fetch_add(8 * gib, Ordering::AcqRel);
+                8 * gib
+            },
+            || {
+                free_t4.fetch_add(6 * gib, Ordering::AcqRel);
+                6 * gib
+            },
+        );
+        assert_eq!(stats_t4.tiers_executed, 4);
+        assert_eq!(stats_t4.device_idle_freed_bytes, 6 * gib);
+        assert_eq!(stats_t4.free_after_bytes, 17 * gib);
+
+        // 6. Credits `will_release_llm_bytes` when switching models inside cozy-llama.
+        let stats_switch = relieve_vram_for_llm_load_with(
+            35 * gib,
+            29 * gib,
+            || Some(10 * gib),
+            || panic!("10 GiB free + 29 GiB old LLM being released = 39 GiB >= 35 GiB; must be no-op"),
+            |_| panic!("must be no-op"),
+            || panic!("must be no-op"),
+            || panic!("must be no-op"),
+        );
+        assert_eq!(stats_switch.tiers_executed, 0);
+    }
+
+    #[test]
+    fn client_needs_gpu_load_detects_already_loaded_same_weights_and_model_switches() {
+        let (a, _b) = platform::ipc::pair().unwrap();
+        let mut client = CozyLlamaClient::from_stream_with_devices(
+            a,
+            "cuda:0",
+            "llm-pe",
+            DEFAULT_LLM_MAX_OUTPUT_BYTES,
+            None,
+        );
+        client.loaded = true;
+        client.loaded_snapshot = Some(PathBuf::from("sha256:1111"));
+        client.loaded_component = Some("model".into());
+        client.loaded_weights_fingerprint = Some("fp-pe".into());
+
+        let same_cfg = LlmClientConfig {
+            devices: "cuda:0".into(),
+            construction: "llm-pe".into(),
+            model_snapshot: Some(PathBuf::from("sha256:1111")),
+            model_component: Some("model".into()),
+            weights_fingerprint: Some("fp-pe".into()),
+            ..Default::default()
+        };
+        assert_eq!(client_needs_gpu_load(Some(&client), &same_cfg), (false, false));
+
+        // Different snapshot with identical weights_fingerprint -> 0s weight reuse, no GPU load!
+        let reused_fp_cfg = LlmClientConfig {
+            construction: "llm-pe-alt-chat".into(),
+            model_snapshot: Some(PathBuf::from("sha256:2222")),
+            ..same_cfg.clone()
+        };
+        assert_eq!(
+            client_needs_gpu_load(Some(&client), &reused_fp_cfg),
+            (false, false)
+        );
+
+        // Switching to a different model -> needs GPU load AND will release existing model.
+        let diff_cfg = LlmClientConfig {
+            construction: "llm-te-32b".into(),
+            model_snapshot: Some(PathBuf::from("sha256:3333")),
+            weights_fingerprint: Some("fp-te".into()),
+            ..same_cfg.clone()
+        };
+        assert_eq!(client_needs_gpu_load(Some(&client), &diff_cfg), (true, true));
+
+        // Unloaded cached client -> needs GPU load, nothing to release.
+        client.loaded = false;
+        assert_eq!(client_needs_gpu_load(Some(&client), &same_cfg), (true, false));
+
+        // No cached client yet with snapshot -> needs GPU load, nothing to release.
+        assert_eq!(client_needs_gpu_load(None, &same_cfg), (true, false));
+    }
+
+    #[test]
+    fn releasable_llm_vram_credit_ignores_cpu_offloaded_weights_and_clamps_to_nvml() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+
+        // Partial CPU offload: 30 GiB model where only 12 GiB is live on GPU (`vram_live_bytes`),
+        // 18 GiB offloaded to CPU (`resident_weight_bytes = 30 GiB`). Must credit ~11.5 GiB, NOT 29.5 GiB!
+        let partial_snap = LlmMemorySnapshot {
+            allocator: Some(LlmAllocatorSnapshot {
+                live_bytes: 12 * gib,
+                peak_bytes: 12 * gib,
+                budget_bytes: None,
+                active_allocations: 10,
+                total_allocations: 10,
+                refused_allocations: 0,
+                ..Default::default()
+            }),
+            vram_live_bytes: Some(12 * gib),
+            resident_weight_bytes: 30 * gib,
+            loaded_constructions: 1,
+            host_rss_bytes: Some(18 * gib),
+            peak_host_rss_bytes: Some(18 * gib),
+            device: Some(0),
+        };
+        assert_eq!(
+            releasable_llm_vram_credit_bytes(true, 0, Some(&partial_snap), None),
+            12 * gib - 512 * mib,
+            "credit must use GPU-live allocator bytes, never CPU-offloaded resident_weight_bytes"
+        );
+
+        // If a peer unloaded the shared daemon (NVML observes 0 B or 300 MiB residual), clamp to NVML!
+        assert_eq!(
+            releasable_llm_vram_credit_bytes(true, 0, Some(&partial_snap), Some(0)),
+            0,
+            "exited/unloaded shared daemon with 0 NVML bytes must contribute 0 credit"
+        );
+        assert_eq!(
+            releasable_llm_vram_credit_bytes(true, 0, Some(&partial_snap), Some(4 * gib)),
+            4 * gib - 512 * mib,
+            "credit must clamp against live NVML process VRAM"
+        );
+
+        // Model loaded on GPU 1 must never credit VRAM toward GPU 0.
+        assert_eq!(
+            releasable_llm_vram_credit_bytes(true, 1, Some(&partial_snap), Some(12 * gib)),
+            0,
+            "different-device snapshot must contribute 0 credit"
+        );
+        // `will_release_old == false` always returns 0.
+        assert_eq!(
+            releasable_llm_vram_credit_bytes(false, 0, Some(&partial_snap), Some(12 * gib)),
+            0
+        );
+    }
+
+    #[test]
+    fn estimate_llm_weights_handles_thin_cozytensors_gguf_assets_missing_component_and_plain_folders() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor,
+        };
+        use tensorfs::store::Store;
+
+        let gib = 1024u64 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+
+        // 1. Bundled checkpoint: `transformer` (48 GiB tensors) + `text_encoder` (10 GiB GGUF asset, 0 tensors).
+        let mut te_assets = BTreeMap::new();
+        te_assets.insert(
+            "model.gguf".into(),
+            ObjectRef {
+                sha256: "cd".repeat(32),
+                length: 10 * gib,
+            },
+        );
+        let hdr = Header::new(
+            vec![ObjectRef {
+                sha256: "ab".repeat(32),
+                length: 48 * gib,
+            }],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("", "", ""),
+                    config: Config::default(),
+                    tensors: vec![Tensor {
+                        key: "blocks.0.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![24 * gib],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: 48 * gib,
+                        }),
+                    }],
+                    assets: BTreeMap::new(),
+                    ..Default::default()
+                },
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("", "", ""),
+                    config: Config::default(),
+                    tensors: Vec::new(),
+                    assets: te_assets,
+                    ..Default::default()
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap();
+        let cbor = hdr.to_cbor().unwrap();
+        let rf = store.put_bytes(&cbor).unwrap();
+        let ck = store.checkpoint_by_digest(&rf.sha256).unwrap();
+
+        assert_eq!(
+            estimate_llm_component_stored_bytes(&ck, Some("text_encoder")),
+            10 * gib,
+            "GGUF-asset component must sum comp.assets lengths (10 GiB), not transformer objects (48 GiB)"
+        );
+        assert_eq!(
+            estimate_llm_component_stored_bytes(&ck, Some("nonexistent_component")),
+            0,
+            "missing named component must return 0 rather than falling back to transformer"
+        );
+
+        // 2. Thin `.cozytensors` file on disk (a few hundred bytes file size -> must read header = 10 GiB!).
+        let thin_dir = dir.path().join("thin_model");
+        fs::create_dir_all(&thin_dir).unwrap();
+        let thin_path = thin_dir.join("model.cozytensors");
+        fs::write(&thin_path, &cbor).unwrap();
+        assert!(fs::metadata(&thin_path).unwrap().len() < 4096);
+        let thin_cfg = LlmClientConfig {
+            model_snapshot: Some(thin_path),
+            model_component: Some("text_encoder".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            estimate_config_llm_weight_bytes(&thin_cfg),
+            Some(10 * gib),
+            "thin .cozytensors file must read header tensor/asset bytes, not tiny CBOR file length"
+        );
+
+        // 3. Plain folder without `.cozytensors` holding `.safetensors` / `.gguf` shards directly.
+        let plain_dir = dir.path().join("plain_folder");
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::write(plain_dir.join("model-00001.safetensors"), vec![0u8; 4096]).unwrap();
+        fs::write(plain_dir.join("model-00002.safetensors"), vec![0u8; 2048]).unwrap();
+        fs::write(plain_dir.join("mmproj.gguf"), vec![0u8; 1024]).unwrap();
+        fs::write(plain_dir.join("README.md"), vec![0u8; 500]).unwrap();
+        let plain_cfg = LlmClientConfig {
+            model_snapshot: Some(plain_dir),
+            ..Default::default()
+        };
+        assert_eq!(
+            estimate_config_llm_weight_bytes(&plain_cfg),
+            Some(4096 + 2048 + 1024),
+            "plain folder fallback must sum .safetensors and .gguf files"
+        );
+    }
+
+    #[test]
+    fn resolve_pre_llm_cuda_device_honors_explicit_cpu_metal_and_target_gpu() {
+        assert_eq!(
+            resolve_pre_llm_cuda_device("cpu", 0),
+            None,
+            "explicit `devices=\"cpu\"` must be a no-op even when reclaim_device is 0"
+        );
+        assert_eq!(resolve_pre_llm_cuda_device("metal:0", 0), None);
+        assert_eq!(resolve_pre_llm_cuda_device("cuda:1", 0), Some(1));
+        assert_eq!(resolve_pre_llm_cuda_device("", 0), Some(0));
+        assert_eq!(resolve_pre_llm_cuda_device("", -1), None);
     }
 }

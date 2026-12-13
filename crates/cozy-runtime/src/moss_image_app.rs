@@ -628,9 +628,14 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         };
         Ok((pos, neg))
     };
-    let (pos_hs, neg_hs) = match llm_cache {
-        Some(cache) => cache.with_checked_out(encode_pair)?,
-        None => {
+    let eff_llm_cfg = llm_cfg.with_env_defaults();
+    let needs_live_llm = eff_llm_cfg.precomputed_safetensors.is_none()
+        && (extras.hidden_states_path.is_none()
+            || (use_cfg && extras.negative_hidden_states_path.is_none()));
+    let (pos_hs, neg_hs) = match (llm_cache, needs_live_llm) {
+        (Some(cache), true) => cache.with_checked_out_for(&eff_llm_cfg, encode_pair)?,
+        (Some(cache), false) => cache.with_checked_out(encode_pair)?,
+        (None, _) => {
             let mut local_client = None;
             encode_pair(&mut local_client)?
         }

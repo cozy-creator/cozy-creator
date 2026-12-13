@@ -398,9 +398,11 @@ fn upsampler_llm_config(
     cfg.model_snapshot = Some(binding.0.clone());
     cfg.model_store = binding.1.clone();
     cfg.model_component = Some(binding.2.clone());
-    // Clear any inherited text-encoder `weights_fingerprint` so switching between the text
-    // encoder and an upsampler VLM never falsely treats them as sharing weights.
+    // Clear any inherited text-encoder `weights_fingerprint` and `estimated_weight_bytes` so
+    // switching between the text encoder and an upsampler VLM never falsely treats them as
+    // sharing weights or mis-sizes pre-LLM VRAM relief.
     cfg.weights_fingerprint = None;
+    cfg.estimated_weight_bytes = None;
     cfg.construction = format!("fibo2-{tag}");
     cfg
 }

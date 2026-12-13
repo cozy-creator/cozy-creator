@@ -448,6 +448,28 @@ impl LoadedConstruction {
         }
     }
 
+    /// Estimated stored weight bytes of this construction's bound `text_encoder` component
+    /// (zero disk I/O: summed directly from the already-opened `Checkpoint` header).
+    fn text_encoder_estimated_weight_bytes(&self) -> Option<u64> {
+        let (snap, _, comp) = self.text_encoder_binding.as_ref()?;
+        let snap_str = snap.to_string_lossy();
+        let snap_sha = snap_str.strip_prefix("sha256:").unwrap_or(&snap_str);
+        let ck = self
+            .slots
+            .values()
+            .find(|s| s.checkpoint.id().sha256.eq_ignore_ascii_case(snap_sha))
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .find(|(k, _)| slot_leaf_name(k) == "text_encoder")
+                    .map(|(_, s)| s)
+            })
+            .map(|s| &s.checkpoint)
+            .unwrap_or(&self.primary_checkpoint);
+        let bytes = crate::llm_client::estimate_llm_component_stored_bytes(ck, Some(comp));
+        (bytes > 0).then_some(bytes)
+    }
+
     /// Estimated host-RAM footprint (bytes) of this construction's packed weights when retained in
     /// `WarmResidency::HostRam`.
     fn estimated_host_ram_bytes(&self) -> u64 {
@@ -743,6 +765,28 @@ pub(crate) fn resolve_vram_policy(
 /// Conservative fallback VRAM estimate when NVML is unavailable in a nested PID namespace.
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 const FALLBACK_LLM_SIDECAR_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+struct NodePreLlmVramHost {
+    node_state: Arc<NodeDaemonState>,
+    protected_construction: String,
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+impl crate::llm_client::PreLlmVramHost for NodePreLlmVramHost {
+    fn trim_ephemeral_pools(&self, device: i32) -> u64 {
+        self.node_state
+            .vram_authority()
+            .device(device)
+            .map_or(0, |ctx| ctx.trim_all_idle_ephemeral_pools())
+    }
+
+    fn demote_idle_siblings_until(&self, device: i32, should_stop: &dyn Fn() -> bool) -> usize {
+        let protected = BTreeSet::from([self.protected_construction.clone()]);
+        self.node_state
+            .demote_idle_models_on_gpu_until(device, &protected, should_stop)
+    }
+}
 
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 fn make_llm_vram_donor(cache: &SharedLlmClientCache, device: i32) -> Arc<LlmSidecarVramDonor> {
@@ -6190,6 +6234,10 @@ impl ExecutorSession {
                     effective_total_vram,
                     incoming_engines,
                 );
+                invoke_llm_cache.set_pre_llm_vram_host(Some(Arc::new(NodePreLlmVramHost {
+                    node_state: Arc::clone(&self.node_state),
+                    protected_construction: invoke.construction.clone(),
+                })));
                 let leases: Vec<_> = target_devs
                     .iter()
                     .map(|&d| {
@@ -6252,13 +6300,19 @@ impl ExecutorSession {
         let variant_name = loaded.variant_name();
         let block_count = loaded.block_count();
         let verified_peak_vram = loaded.verified_peak_vram();
-        let llm_client_cfg = resolve_llm_client_config(
+        let mut llm_client_cfg = resolve_llm_client_config(
             &llm_client_cfg,
             &devices,
             family,
             loaded.text_encoder_binding.as_ref(),
             loaded.text_encoder_weights_fingerprint.as_deref(),
         );
+        if llm_client_cfg.estimated_weight_bytes.is_none()
+            && llm_client_cfg.model_snapshot.as_ref()
+                == loaded.text_encoder_binding.as_ref().map(|(s, _, _)| s)
+        {
+            llm_client_cfg.estimated_weight_bytes = loaded.text_encoder_estimated_weight_bytes();
+        }
 
         let input_paths = crate::media_io::build_invoke_input_paths(
             &invoke.inputs,
