@@ -27,9 +27,12 @@ interface PromptTemplateSpec {
 const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
   "minimax-h3/generate": {
     // Official T2VA Case 1 from `VIDEO_PROMPT_WRITING_GUIDE_base_en.md` (§2.1, §2.2, §4.1–4.7, §5):
-    // T2VA has no `summary` header and opens with `[Shot 1]` style + composition, natural camera
+    // T2VA starter leaves `summary` empty and opens with `[Shot 1]` style + composition, natural camera
     // motion (type + amplitude + speed), speaker `(S1)` + `<d>[Language] ...</d>`, `[Shot 2] At MM:SS.mmm,`,
     // plus `soundscape` (`overall_soundscape`) and `music` (`non_diegetic_music`).
+    // Because `summary` starts blank, its placeholder immediately shows the official 3-block Ref2VA
+    // template (`subject_definitions:`, `summary:` with `[reference generation]`, `retention_analysis:`)
+    // from `VIDEO_PROMPT_WRITING_GUIDE_ref_en.md` (§3, §5).
     starter: {
       beats: [
         {
@@ -46,8 +49,15 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
     },
     blankOnly: ["soundscape", "music"],
     placeholders: {
-      summary:
-        "Optional (for multi-beat or full-reference shots): [reference generation] Summarize the target video and the role of each mentioned <asset>. Keep camera moves inside beats.",
+      summary: [
+        "subject_definitions:",
+        "<asset> is the character shown in <Picture 1>.",
+        "summary:",
+        "[reference generation] One-sentence overview of the target shot and how each <asset> is used.",
+        "retention_analysis:",
+        "<asset>: fully_preserved - keep the subject's identity and look; place them in the new scene and motion.",
+        "(Optional: leave blank for plain text-to-video, or omit subject_definitions/retention_analysis to let Cozy auto-fill them from <asset> mentions.)",
+      ].join("\n"),
       "beats.description": [
         "[Shot 1] Style, initial composition, subjects, action, and camera motion (e.g. pushes in with small amplitude at slow speed). Speaker (S1) says: <d>[English] verbatim dialogue.</d>",
         "[Shot 2] At 00:05.000, the camera cuts to ... (use <scenetrans> across cuts, <cutoff> if truncated, \"quoted text\" for visible signs)",
@@ -76,8 +86,15 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
       ],
     },
     placeholders: {
-      summary:
-        "[video editing] Summarize what changes over the guide plate, what stays preserved, and any mentioned <asset> references.",
+      summary: [
+        "subject_definitions:",
+        "<asset> is the character shown in <Picture 1>.",
+        "summary:",
+        "[video editing] Summarize what changes over the guide plate, what stays preserved, and how each <asset> is used.",
+        "retention_analysis:",
+        "<asset>: fully_preserved - keep the subject's identity and look while following the guide plate's motion and framing.",
+        "(Optional: omit subject_definitions/retention_analysis to let Cozy auto-fill them from <asset> mentions.)",
+      ].join("\n"),
       "beats.description": [
         "[Shot 1] Describe visual style, visible changes over the plate, preserved elements, and synchronized sound.",
         "At 00:05.000, continuous timed change (or [Shot 2] At 00:05.000, the shot cuts to ...; speaker (S1) says: <d>[English] verbatim dialogue.</d>)",

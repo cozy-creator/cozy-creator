@@ -441,7 +441,11 @@ impl MinimaxH3Request {
             } else {
                 let mut sections = Vec::new();
                 if !summary_txt.is_empty() {
-                    sections.push(format!("summary:\n{summary_txt}"));
+                    if starts_with_story_section_header(&summary_txt) {
+                        sections.push(summary_txt.trim().to_owned());
+                    } else {
+                        sections.push(format!("summary:\n{summary_txt}"));
+                    }
                 }
                 if !beat_lines.is_empty() {
                     sections.push(format!("detailed_description:\n{}", beat_lines.join("\n")));
@@ -3582,15 +3586,40 @@ struct ParsedStoryRef {
     always_include: bool,
 }
 
+/// Returns `true` when the first non-whitespace line of `text` begins with a recognized
+/// MiniMax-H3 canonical section header (`subject_definitions:`, `summary:`, `retention_analysis:`,
+/// `detailed_description:`, `overall_soundscape:`, or `non_diegetic_music:`, case-insensitive
+/// with space/underscore/hyphen normalization matching `minimax_h3::story::parse_sections`).
+fn starts_with_story_section_header(text: &str) -> bool {
+    let Some(first_line) = text.trim_start().lines().next() else {
+        return false;
+    };
+    let Some((head, _)) = first_line.split_once(':') else {
+        return false;
+    };
+    let trimmed = head.trim_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed.starts_with(['_', '-']) || trimmed.ends_with(['_', '-']) {
+        return false;
+    }
+    let mut norm = String::with_capacity(trimmed.len());
+    let mut prev_sep = false;
+    for ch in trimmed.chars() {
+        if matches!(ch, ' ' | '_' | '-') {
+            if !prev_sep {
+                norm.push('_');
+                prev_sep = true;
+            }
+        } else {
+            norm.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        }
+    }
+    h3_story::STORY_SECTIONS.contains(&norm.as_str())
+}
+
 fn inject_plate_trigger_preserving_sections(prompt: &str, mode: PlateMode) -> String {
     let trimmed = prompt.trim();
-    let starts_with_section = trimmed.lines().next().is_some_and(|first_line| {
-        first_line.split_once(':').is_some_and(|(head, _)| {
-            let norm = h3_story::name_key(head).replace(' ', "_");
-            h3_story::STORY_SECTIONS.contains(&norm.as_str())
-        })
-    });
-    if starts_with_section {
+    if starts_with_story_section_header(trimmed) {
         let injected = inject_plate_trigger(trimmed, mode);
         if injected == trimmed {
             trimmed.to_owned()
@@ -9149,6 +9178,147 @@ mod tests {
         assert!(!t2va_beats.effective_prompt.contains("retention_analysis:"));
         assert!(t2va_beats.effective_prompt.contains("audio: N/A"));
         assert!(t2va_beats.effective_prompt.contains("non_diegetic_music: N/A"));
+    }
+
+    #[test]
+    fn minimax_h3_author_written_ref2va_headers_in_summary_pass_through_cleanly() {
+        let empty = BTreeMap::new();
+
+        // 1. Author writes canonical 3-block Ref2VA headers directly in `summary` (plus a second
+        //    unlisted reference `<Dock>` mentioned in `beats` so `story.rs` auto-fills only what
+        //    is missing). No bogus empty `summary:` header may appear before `subject_definitions:`.
+        let req = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": {
+                    "text": "subject_definitions:\n<Theo> is the grizzled sailor shown in <Picture 1>.\nsummary:\n[reference generation] <Theo> walks across <Dock> at dusk.\nretention_analysis:\n<Theo>: fully_preserved - keep his weathered face and wool coat; place him on the pier."
+                },
+                "beats": [
+                    {
+                        "duration": 6,
+                        "description": {
+                            "text": "[Shot 1] Live-action, cinematic, <Theo> walks slowly along <Dock>."
+                        }
+                    }
+                ],
+                "soundscape": { "text": "Harbor gulls and creaking wood." },
+                "references": [
+                    {
+                        "name": "Theo",
+                        "asset_type": "character",
+                        "image": "/tmp/theo.png"
+                    },
+                    {
+                        "name": "Dock",
+                        "asset_type": "environment",
+                        "image": "/tmp/dock.png"
+                    }
+                ]
+            }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+
+        assert!(
+            req.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            req.warnings
+        );
+        assert_eq!(req.references.len(), 2);
+        let ep = &req.effective_prompt;
+        assert!(
+            ep.starts_with("subject_definitions:\n"),
+            "must not prepend empty `summary:` before author-written `subject_definitions:`:\n{ep}"
+        );
+        assert_eq!(
+            ep.matches("summary:\n").count(),
+            1,
+            "must have exactly one `summary:` header:\n{ep}"
+        );
+        assert_eq!(
+            ep.matches("<Theo> is the").count(),
+            1,
+            "author-written subject definition must not be duplicated:\n{ep}"
+        );
+        assert!(ep.contains("<Theo> is the grizzled sailor shown in <Picture 1>."));
+        assert!(ep.contains("<Dock> is the background shown in <Picture 2>."));
+        assert!(
+            ep.contains("summary:\n[reference generation] <Theo> walks across <Dock> at dusk.")
+        );
+        assert_eq!(
+            ep.matches("<Theo>:").count(),
+            1,
+            "author-written retention line must not be duplicated:\n{ep}"
+        );
+        assert!(ep.contains(
+            "<Theo>: fully_preserved - keep his weathered face and wool coat; place him on the pier."
+        ));
+        assert!(ep.contains(&format!(
+            "<Dock>: {}",
+            minimax_h3::story::KEEP_LOOK_RETENTION
+        )));
+        assert!(ep.contains(
+            "detailed_description:\n[Shot 1] Live-action, cinematic, <Theo> walks slowly along <Dock>."
+        ));
+        assert!(ep.contains("overall_soundscape:\nHarbor gulls and creaking wood."));
+        assert!(ep.contains("non_diegetic_music:\nN/A"));
+
+        // Canonical 6-section order preserved.
+        let order: Vec<usize> = minimax_h3::story::STORY_SECTIONS
+            .iter()
+            .map(|sec| {
+                ep.find(&format!("{sec}:"))
+                    .unwrap_or_else(|| panic!("missing {sec}: in:\n{ep}"))
+            })
+            .collect();
+        assert!(
+            order.windows(2).all(|w| w[0] < w[1]),
+            "sections out of canonical order:\n{ep}"
+        );
+
+        // 2. Case-insensitive leading `Summary:` header in `summary` field must not double-wrap.
+        let summary_hdr = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": { "text": "Summary:\n[reference generation] <Theo> stands on the pier." },
+                "beats": [
+                    { "duration": 5, "description": { "text": "[Shot 1] <Theo> looks out to sea." } }
+                ],
+                "references": [
+                    { "name": "Theo", "asset_type": "character", "image": "/tmp/theo.png" }
+                ]
+            }),
+            "generate",
+            &empty,
+        )
+        .unwrap();
+        assert!(summary_hdr.warnings.is_empty());
+        assert!(
+            !summary_hdr.effective_prompt.contains("summary:\nSummary:"),
+            "must not double-wrap leading `Summary:` header:\n{}",
+            summary_hdr.effective_prompt
+        );
+        assert!(
+            summary_hdr
+                .effective_prompt
+                .contains("Summary:\n[reference generation] <Theo> stands on the pier.")
+        );
+
+        // 3. Helper rejects non-header lines (timestamps, bullets) and matches case/separator variants.
+        assert!(starts_with_story_section_header(
+            "subject_definitions:\nfoo"
+        ));
+        assert!(starts_with_story_section_header(
+            "  Subject Definitions:\nfoo"
+        ));
+        assert!(starts_with_story_section_header("Retention-Analysis:\nfoo"));
+        assert!(starts_with_story_section_header("SUMMARY: inline"));
+        assert!(!starts_with_story_section_header(
+            "[reference generation] foo"
+        ));
+        assert!(!starts_with_story_section_header("At 00:05.000, foo"));
+        assert!(!starts_with_story_section_header(
+            "- summary: bulleted line"
+        ));
     }
 
     #[test]
