@@ -82,7 +82,7 @@ impl Default for HiDreamO1RequestExtras {
             negative_prompt_explicit: None,
             steps_explicit: None,
             guidance_explicit: None,
-            output_format: ImageFormat::Png,
+            output_format: ImageFormat::Webp,
             tokenizer_path: None,
         }
     }
@@ -442,7 +442,7 @@ impl HiDreamO1RequestExtras {
             .map(|g| g as f32);
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
-            None => ImageFormat::Png,
+            None => ImageFormat::Webp,
         };
         let tokenizer_path = obj
             .get("tokenizer_path")
@@ -892,7 +892,8 @@ mod tests {
         assert!(!cancelled);
         assert_eq!(imgs.len(), 1);
         assert_eq!((imgs[0].width, imgs[0].height), (16, 16));
-        assert!(imgs[0].png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&imgs[0].png_bytes[..4], b"RIFF");
+        assert_eq!(&imgs[0].png_bytes[8..12], b"WEBP");
     }
 
     #[test]

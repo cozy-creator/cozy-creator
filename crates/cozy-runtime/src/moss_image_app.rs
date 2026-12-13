@@ -115,7 +115,7 @@ impl Default for MossImageRequestExtras {
             denoise: 1.0,
             upscale: false,
             regions: Vec::new(),
-            output_format: ImageFormat::Png,
+            output_format: ImageFormat::Webp,
             hidden_states_path: None,
             negative_hidden_states_path: None,
             profile: InferenceProfile::Quality,
@@ -242,7 +242,7 @@ impl MossImageRequestExtras {
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
-            None => ImageFormat::Png,
+            None => ImageFormat::Webp,
         };
 
         let hidden_states_path = obj
@@ -1111,7 +1111,8 @@ mod tests {
         assert!(!cancelled);
         assert_eq!(images.len(), 1);
         assert_eq!((images[0].width, images[0].height), (8, 8));
-        assert_eq!(&images[0].png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&images[0].png_bytes[..4], b"RIFF");
+        assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
 
         // Refuses silent fallback when no cozy-llama socket or precomputed file is set.
         assert!(

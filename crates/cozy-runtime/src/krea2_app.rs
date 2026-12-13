@@ -180,7 +180,7 @@ impl Default for Krea2RequestExtras {
             denoise: None,
             reference_images: Vec::new(),
             reference_keys: Vec::new(),
-            output_format: ImageFormat::Png,
+            output_format: ImageFormat::Webp,
             hidden_states_path: None,
             negative_hidden_states_path: None,
         }
@@ -876,7 +876,7 @@ impl Krea2RequestExtras {
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
-            None => ImageFormat::Png,
+            None => ImageFormat::Webp,
         };
 
         let hidden_states_path = obj
@@ -2176,7 +2176,8 @@ mod tests {
         assert!(!cancelled);
         assert_eq!(images.len(), 1);
         assert_eq!((images[0].width, images[0].height), (side, side));
-        assert_eq!(&images[0].png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&images[0].png_bytes[..4], b"RIFF");
+        assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
 
         // Refuses silent fallback when no cozy-llama socket or precomputed file is set.
         assert!(
@@ -2420,7 +2421,8 @@ mod tests {
             ..Krea2RequestExtras::default()
         };
         let inpaint_png = run_case(&mut pipeline, "inpaint-ov", &inpaint_extras).unwrap();
-        assert_eq!(&inpaint_png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&inpaint_png[..4], b"RIFF");
+        assert_eq!(&inpaint_png[8..12], b"WEBP");
 
         // G. Img2img (Base + init_image + denoise < 1.0) executes cleanly and differs from Base!
         pipeline.transformer.set_img_in_override(None).unwrap();
@@ -2431,7 +2433,8 @@ mod tests {
             ..Krea2RequestExtras::default()
         };
         let img2img_png = run_case(&mut pipeline, "img2img", &img2img_extras).unwrap();
-        assert_eq!(&img2img_png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&img2img_png[..4], b"RIFF");
+        assert_eq!(&img2img_png[8..12], b"WEBP");
         assert_ne!(
             img2img_png, base_png,
             "Krea 2 img2img with init_image + denoise must condition start latents"

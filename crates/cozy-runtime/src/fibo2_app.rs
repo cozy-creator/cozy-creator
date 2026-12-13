@@ -98,7 +98,7 @@ impl Default for Fibo2RequestExtras {
             prompt_upsampling: true,
             render_text_images: true,
             is_canvas_box: false,
-            output_format: ImageFormat::Png,
+            output_format: ImageFormat::Webp,
             hidden_states_path: None,
             negative_hidden_states_path: None,
             megapixels: None,
@@ -286,7 +286,7 @@ impl Fibo2RequestExtras {
             .unwrap_or(true);
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
-            None => ImageFormat::Png,
+            None => ImageFormat::Webp,
         };
         let hidden_states_path = obj
             .get("hidden_states_path")
@@ -1246,6 +1246,7 @@ mod tests {
         )
         .unwrap();
         assert!(extras.is_canvas_box);
+        assert_eq!(extras.output_format, ImageFormat::Png);
         assert_eq!(extras.images.len(), 2);
         assert_eq!(extras.reference_keys, vec!["cat.1", "sofa.2"]);
 
@@ -1430,7 +1431,8 @@ mod tests {
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].width, 32);
         assert_eq!(images[0].height, 32);
-        assert!(images[0].png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&images[0].png_bytes[..4], b"RIFF");
+        assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
 
         // `upsampler_llm_config` must clear any inherited text-encoder `weights_fingerprint` so
         // switching between upsampler VLM and text_encoder always releases the prior model!

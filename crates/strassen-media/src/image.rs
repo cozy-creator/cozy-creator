@@ -566,6 +566,9 @@ pub fn write_image_rgb(path: &Path, rgb: &[u8], width: u32, height: u32) -> Resu
 /// Maximum width or height encodable in a VP8L 14-bit lossless WebP header (`2^14 = 16384`).
 pub const WEBP_VP8L_MAX_DIMENSION: u32 = 16_384;
 const VP8L_SIGNATURE: u8 = 0x2f;
+const VP8L_TRANSFORM_PREDICTOR: u32 = 0;
+const VP8L_TRANSFORM_SUBTRACT_GREEN: u32 = 2;
+const VP8L_PREDICTOR_CANDIDATES: [u8; 5] = [1, 2, 7, 11, 12];
 const VP8L_CODE_LENGTH_ORDER: [usize; 19] = [
     17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 ];
@@ -634,6 +637,247 @@ fn validate_webp_dims(width: u32, height: u32) -> Result<usize> {
         .ok_or_else(|| MediaError::Codec("WebP pixel count overflow".into()))
 }
 
+enum Vp8lTransform {
+    Predictor {
+        size_bits: usize,
+        bw: usize,
+        modes: Vec<u8>,
+    },
+    SubtractGreen,
+}
+
+#[inline]
+fn vp8l_avg2_ch(a: u8, b: u8) -> u8 {
+    ((u16::from(a) + u16::from(b)) / 2) as u8
+}
+
+#[inline]
+fn vp8l_avg2(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    [
+        vp8l_avg2_ch(a[0], b[0]),
+        vp8l_avg2_ch(a[1], b[1]),
+        vp8l_avg2_ch(a[2], b[2]),
+        vp8l_avg2_ch(a[3], b[3]),
+    ]
+}
+
+#[inline]
+fn vp8l_clamp_u8(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
+}
+
+#[inline]
+fn vp8l_select_predictor(l: [u8; 4], t: [u8; 4], tl: [u8; 4]) -> [u8; 4] {
+    let mut pl = 0i32;
+    let mut pt = 0i32;
+    for c in 0..4 {
+        let lv = i32::from(l[c]);
+        let tv = i32::from(t[c]);
+        let tlv = i32::from(tl[c]);
+        let p = lv + tv - tlv;
+        pl += (p - lv).abs();
+        pt += (p - tv).abs();
+    }
+    if pl < pt { l } else { t }
+}
+
+#[inline]
+fn vp8l_clamp_add_subtract_full(l: [u8; 4], t: [u8; 4], tl: [u8; 4]) -> [u8; 4] {
+    [
+        vp8l_clamp_u8(i32::from(l[0]) + i32::from(t[0]) - i32::from(tl[0])),
+        vp8l_clamp_u8(i32::from(l[1]) + i32::from(t[1]) - i32::from(tl[1])),
+        vp8l_clamp_u8(i32::from(l[2]) + i32::from(t[2]) - i32::from(tl[2])),
+        vp8l_clamp_u8(i32::from(l[3]) + i32::from(t[3]) - i32::from(tl[3])),
+    ]
+}
+
+#[inline]
+fn vp8l_clamp_add_subtract_half(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    [
+        vp8l_clamp_u8(i32::from(a[0]) + (i32::from(a[0]) - i32::from(b[0])) / 2),
+        vp8l_clamp_u8(i32::from(a[1]) + (i32::from(a[1]) - i32::from(b[1])) / 2),
+        vp8l_clamp_u8(i32::from(a[2]) + (i32::from(a[2]) - i32::from(b[2])) / 2),
+        vp8l_clamp_u8(i32::from(a[3]) + (i32::from(a[3]) - i32::from(b[3])) / 2),
+    ]
+}
+
+#[inline]
+fn vp8l_predict_pixel(
+    mode: u8,
+    l: [u8; 4],
+    t: [u8; 4],
+    tr: [u8; 4],
+    tl: [u8; 4],
+) -> Result<[u8; 4]> {
+    Ok(match mode {
+        0 => [0, 0, 0, 255],
+        1 => l,
+        2 => t,
+        3 => tr,
+        4 => tl,
+        5 => vp8l_avg2(vp8l_avg2(l, tr), t),
+        6 => vp8l_avg2(l, tl),
+        7 => vp8l_avg2(l, t),
+        8 => vp8l_avg2(tl, t),
+        9 => vp8l_avg2(t, tr),
+        10 => vp8l_avg2(vp8l_avg2(l, tl), vp8l_avg2(t, tr)),
+        11 => vp8l_select_predictor(l, t, tl),
+        12 => vp8l_clamp_add_subtract_full(l, t, tl),
+        13 => vp8l_clamp_add_subtract_half(vp8l_avg2(l, t), tl),
+        other => {
+            return Err(MediaError::Codec(format!(
+                "invalid VP8L predictor mode {other} (expected 0..=13)"
+            )));
+        }
+    })
+}
+
+fn select_vp8l_predictor_modes(
+    pixels: &[[u8; 4]],
+    w: usize,
+    h: usize,
+    size_bits: usize,
+    alpha_is_used: bool,
+) -> (usize, usize, Vec<u8>) {
+    let block_size = 1usize << size_bits;
+    let bw = w.div_ceil(block_size);
+    let bh = h.div_ceil(block_size);
+    let mut modes = vec![1u8; bw * bh];
+
+    for by in 0..bh {
+        let y0 = by << size_bits;
+        let y1 = (y0 + block_size).min(h);
+        let iy0 = y0.max(1);
+        for bx in 0..bw {
+            let x0 = bx << size_bits;
+            let x1 = (x0 + block_size).min(w);
+            let ix0 = x0.max(1);
+            let mut best_mode = VP8L_PREDICTOR_CANDIDATES[0];
+            let mut best_cost = u64::MAX;
+
+            for &cand in &VP8L_PREDICTOR_CANDIDATES {
+                let mut cost = 0u64;
+                for y in iy0..y1 {
+                    let row = y * w;
+                    for x in ix0..x1 {
+                        let idx = row + x;
+                        let pred = vp8l_predict_pixel(
+                            cand,
+                            pixels[idx - 1],
+                            pixels[idx - w],
+                            pixels[idx - w + 1],
+                            pixels[idx - w - 1],
+                        )
+                        .expect("candidate predictor mode is in 0..=13");
+                        let px = pixels[idx];
+                        let dr = px[0].wrapping_sub(pred[0]);
+                        let dg = px[1].wrapping_sub(pred[1]);
+                        let db = px[2].wrapping_sub(pred[2]);
+                        let dr_sg = dr.wrapping_sub(dg);
+                        let db_sg = db.wrapping_sub(dg);
+                        cost += u64::from(dr_sg.min(dr_sg.wrapping_neg()));
+                        cost += u64::from(dg.min(dg.wrapping_neg()));
+                        cost += u64::from(db_sg.min(db_sg.wrapping_neg()));
+                        if alpha_is_used {
+                            let da = px[3].wrapping_sub(pred[3]);
+                            cost += u64::from(da.min(da.wrapping_neg()));
+                        }
+                    }
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_mode = cand;
+                }
+            }
+            modes[by * bw + bx] = best_mode;
+        }
+    }
+
+    (bw, bh, modes)
+}
+
+fn write_vp8l_image_data(bw: &mut BitWriter, pixels: &[[u8; 4]], is_main_image: bool) {
+    let mut g_counts = [0u32; 280];
+    let mut r_counts = [0u32; 256];
+    let mut b_counts = [0u32; 256];
+    let mut a_counts = [0u32; 256];
+    for &[r, g, b, a] in pixels {
+        g_counts[usize::from(g)] += 1;
+        r_counts[usize::from(r)] += 1;
+        b_counts[usize::from(b)] += 1;
+        a_counts[usize::from(a)] += 1;
+    }
+
+    // No color cache (0); main `spatially-coded-image` also carries `use_meta` (0), while
+    // transform sub-images (`entropy-coded-image`) omit `use_meta` per RFC 9649 §4.
+    bw.write_bits(0, 1);
+    if is_main_image {
+        bw.write_bits(0, 1);
+    }
+
+    let g_table = write_vp8l_prefix_code(bw, &g_counts);
+    let r_table = write_vp8l_prefix_code(bw, &r_counts);
+    let b_table = write_vp8l_prefix_code(bw, &b_counts);
+    let a_table = write_vp8l_prefix_code(bw, &a_counts);
+    let mut dist_counts = [0u32; 40];
+    dist_counts[0] = 1;
+    let _ = write_vp8l_prefix_code(bw, &dist_counts);
+
+    for &[r, g, b, a] in pixels {
+        g_table.write(bw, usize::from(g));
+        r_table.write(bw, usize::from(r));
+        b_table.write(bw, usize::from(b));
+        a_table.write(bw, usize::from(a));
+    }
+}
+
+fn read_vp8l_image_data(
+    br: &mut BitReader<'_>,
+    pixel_count: usize,
+    is_main_image: bool,
+) -> Result<Vec<u8>> {
+    if br.read_bits(1)? != 0 {
+        return Err(MediaError::Codec(
+            "decode_webp_lossless_rgba does not support VP8L color cache".into(),
+        ));
+    }
+    if is_main_image && br.read_bits(1)? != 0 {
+        return Err(MediaError::Codec(
+            "decode_webp_lossless_rgba does not support VP8L meta prefix codes".into(),
+        ));
+    }
+
+    let g_dec = read_vp8l_prefix_code(br, 280)?;
+    let r_dec = read_vp8l_prefix_code(br, 256)?;
+    let b_dec = read_vp8l_prefix_code(br, 256)?;
+    let a_dec = read_vp8l_prefix_code(br, 256)?;
+    let _d_dec = read_vp8l_prefix_code(br, 40)?;
+
+    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    for _ in 0..pixel_count {
+        let g = g_dec.decode(br)?;
+        if g >= 256 {
+            return Err(MediaError::Codec(
+                "decode_webp_lossless_rgba encountered LZ77 length symbol".into(),
+            ));
+        }
+        let r = r_dec.decode(br)?;
+        let b = b_dec.decode(br)?;
+        let a = a_dec.decode(br)?;
+        rgba.push(r as u8);
+        rgba.push(g as u8);
+        rgba.push(b as u8);
+        rgba.push(a as u8);
+    }
+    Ok(rgba)
+}
+
+#[inline]
+fn rgba_pixel_at(rgba: &[u8], idx: usize) -> [u8; 4] {
+    let base = idx * 4;
+    [rgba[base], rgba[base + 1], rgba[base + 2], rgba[base + 3]]
+}
+
 fn encode_vp8l_pixels(
     width: u32,
     height: u32,
@@ -641,19 +885,13 @@ fn encode_vp8l_pixels(
     pixel_count: usize,
     pixel_at: impl Fn(usize) -> (u8, u8, u8, u8),
 ) -> Result<Vec<u8>> {
-    let mut g_counts = [0u32; 280];
-    let mut r_counts = [0u32; 256];
-    let mut b_counts = [0u32; 256];
-    let mut a_counts = [0u32; 256];
+    let mut pixels = Vec::with_capacity(pixel_count);
     for i in 0..pixel_count {
         let (r, g, b, a) = pixel_at(i);
-        g_counts[usize::from(g)] += 1;
-        r_counts[usize::from(r)] += 1;
-        b_counts[usize::from(b)] += 1;
-        a_counts[usize::from(a)] += 1;
+        pixels.push([r, g, b, a]);
     }
 
-    let mut bw = BitWriter::with_capacity(64 + pixel_count * 3);
+    let mut bw = BitWriter::with_capacity(64 + pixel_count * 2);
     // VP8L 5-byte header: signature + 14b width-1 + 14b height-1 + 1b alpha_is_used (bit 28) + 3b version=0.
     bw.write_bits(u32::from(VP8L_SIGNATURE), 8);
     bw.write_bits(width - 1, 14);
@@ -661,25 +899,73 @@ fn encode_vp8l_pixels(
     bw.write_bits(u32::from(alpha_is_used), 1);
     bw.write_bits(0, 3);
 
-    // No transforms (0), no color cache (0), no meta prefix codes (0).
-    bw.write_bits(0, 1);
-    bw.write_bits(0, 1);
-    bw.write_bits(0, 1);
+    let w = width as usize;
+    let h = height as usize;
+    if w >= 4 && h >= 4 {
+        // RFC 9649 §3: transforms are listed in forward-application order and inverted in reverse
+        // order on decode. Applying Predictor first on real `[0, 255]` pixels avoids wrap-around
+        // distortion in averaging/clamping predictors, and SubtractGreen second decorrelates the
+        // RGB residuals (`dR - dG`, `dG`, `dB - dG`).
+        let size_bits = if w >= 32 && h >= 32 { 4usize } else { 3usize };
+        let (bw_blocks, _bh_blocks, modes) =
+            select_vp8l_predictor_modes(&pixels, w, h, size_bits, alpha_is_used);
 
-    let g_table = write_vp8l_prefix_code(&mut bw, &g_counts);
-    let r_table = write_vp8l_prefix_code(&mut bw, &r_counts);
-    let b_table = write_vp8l_prefix_code(&mut bw, &b_counts);
-    let a_table = write_vp8l_prefix_code(&mut bw, &a_counts);
-    let mut dist_counts = [0u32; 40];
-    dist_counts[0] = 1;
-    let _ = write_vp8l_prefix_code(&mut bw, &dist_counts);
+        let mut residuals = Vec::with_capacity(pixel_count);
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let idx = row + x;
+                let pred = if y == 0 && x == 0 {
+                    [0, 0, 0, 255]
+                } else if y == 0 {
+                    pixels[idx - 1]
+                } else if x == 0 {
+                    pixels[idx - w]
+                } else {
+                    let mode = modes[(y >> size_bits) * bw_blocks + (x >> size_bits)];
+                    vp8l_predict_pixel(
+                        mode,
+                        pixels[idx - 1],
+                        pixels[idx - w],
+                        pixels[idx - w + 1],
+                        pixels[idx - w - 1],
+                    )?
+                };
+                let p = pixels[idx];
+                let dr = p[0].wrapping_sub(pred[0]);
+                let dg = p[1].wrapping_sub(pred[1]);
+                let db = p[2].wrapping_sub(pred[2]);
+                let da = p[3].wrapping_sub(pred[3]);
+                residuals.push([dr.wrapping_sub(dg), dg, db.wrapping_sub(dg), da]);
+            }
+        }
 
-    for i in 0..pixel_count {
-        let (r, g, b, a) = pixel_at(i);
-        g_table.write(&mut bw, usize::from(g));
-        r_table.write(&mut bw, usize::from(r));
-        b_table.write(&mut bw, usize::from(b));
-        a_table.write(&mut bw, usize::from(a));
+        // 1. Predictor transform (`transform_type = 0`, 3-bit `size_bits - 2`, sub-image of modes).
+        bw.write_bits(1, 1);
+        bw.write_bits(VP8L_TRANSFORM_PREDICTOR, 2);
+        bw.write_bits((size_bits - 2) as u32, 3);
+        let mode_pixels: Vec<[u8; 4]> = modes.iter().map(|&m| [0, m, 0, 255]).collect();
+        write_vp8l_image_data(&mut bw, &mode_pixels, false);
+
+        // 2. SubtractGreen transform (`transform_type = 2`, zero payload).
+        bw.write_bits(1, 1);
+        bw.write_bits(VP8L_TRANSFORM_SUBTRACT_GREEN, 2);
+
+        // End of transforms (0) + main `spatially-coded-image`.
+        bw.write_bits(0, 1);
+        write_vp8l_image_data(&mut bw, &residuals, true);
+    } else if pixel_count >= 4 {
+        for px in &mut pixels {
+            px[0] = px[0].wrapping_sub(px[1]);
+            px[2] = px[2].wrapping_sub(px[1]);
+        }
+        bw.write_bits(1, 1);
+        bw.write_bits(VP8L_TRANSFORM_SUBTRACT_GREEN, 2);
+        bw.write_bits(0, 1);
+        write_vp8l_image_data(&mut bw, &pixels, true);
+    } else {
+        bw.write_bits(0, 1);
+        write_vp8l_image_data(&mut bw, &pixels, true);
     }
 
     let vp8l = bw.finish();
@@ -773,52 +1059,106 @@ pub fn decode_webp_lossless_header(data: &[u8]) -> Result<WebpHeader> {
     })
 }
 
-/// Pure-Rust decoder for non-transformed RFC 9649 lossless WebP (`VP8L`) streams (returns
-/// interleaved RGBA `[height * width * 4]` + `(width, height)`).
+/// Pure-Rust decoder for RFC 9649 lossless WebP (`VP8L`) streams supporting Predictor
+/// (`transform_type = 0`, all 14 RFC 9649 modes) and SubtractGreen (`transform_type = 2`)
+/// transforms (returns interleaved RGBA `[height * width * 4]` + `(width, height)`).
 pub fn decode_webp_lossless_rgba(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     let hdr = decode_webp_lossless_header(data)?;
     let payload = &data[20..20 + hdr.vp8l_payload_len];
     let mut br = BitReader::new(&payload[5..]);
 
-    if br.read_bits(1)? != 0 {
-        return Err(MediaError::Codec(
-            "decode_webp_lossless_rgba only decodes non-transformed VP8L streams".into(),
-        ));
-    }
-    if br.read_bits(1)? != 0 {
-        return Err(MediaError::Codec(
-            "decode_webp_lossless_rgba does not support VP8L color cache".into(),
-        ));
-    }
-    if br.read_bits(1)? != 0 {
-        return Err(MediaError::Codec(
-            "decode_webp_lossless_rgba does not support VP8L meta prefix codes".into(),
-        ));
-    }
+    let w = hdr.width as usize;
+    let h = hdr.height as usize;
+    let mut transforms = Vec::new();
+    let mut seen_transforms: u8 = 0;
 
-    let g_dec = read_vp8l_prefix_code(&mut br, 280)?;
-    let r_dec = read_vp8l_prefix_code(&mut br, 256)?;
-    let b_dec = read_vp8l_prefix_code(&mut br, 256)?;
-    let a_dec = read_vp8l_prefix_code(&mut br, 256)?;
-    let _d_dec = read_vp8l_prefix_code(&mut br, 40)?;
-
-    let pixel_count = (hdr.width as usize) * (hdr.height as usize);
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for _ in 0..pixel_count {
-        let g = g_dec.decode(&mut br)?;
-        if g >= 256 {
-            return Err(MediaError::Codec(
-                "decode_webp_lossless_rgba encountered LZ77 length symbol".into(),
-            ));
+    while br.read_bits(1)? == 1 {
+        let ttype = br.read_bits(2)?;
+        let bit = 1u8 << ttype;
+        if (seen_transforms & bit) != 0 {
+            return Err(MediaError::Codec(format!(
+                "duplicate VP8L transform type {ttype}"
+            )));
         }
-        let r = r_dec.decode(&mut br)?;
-        let b = b_dec.decode(&mut br)?;
-        let a = a_dec.decode(&mut br)?;
-        rgba.push(r as u8);
-        rgba.push(g as u8);
-        rgba.push(b as u8);
-        rgba.push(a as u8);
+        seen_transforms |= bit;
+        match ttype {
+            VP8L_TRANSFORM_PREDICTOR => {
+                let size_bits = (br.read_bits(3)? as usize) + 2;
+                let block_size = 1usize << size_bits;
+                let bw = w.div_ceil(block_size);
+                let bh = h.div_ceil(block_size);
+                let mode_rgba = read_vp8l_image_data(&mut br, bw * bh, false)?;
+                let mut modes = Vec::with_capacity(bw * bh);
+                for px in mode_rgba.as_chunks::<4>().0 {
+                    modes.push(px[1]);
+                }
+                transforms.push(Vp8lTransform::Predictor {
+                    size_bits,
+                    bw,
+                    modes,
+                });
+            }
+            VP8L_TRANSFORM_SUBTRACT_GREEN => {
+                transforms.push(Vp8lTransform::SubtractGreen);
+            }
+            other => {
+                return Err(MediaError::Codec(format!(
+                    "decode_webp_lossless_rgba does not support VP8L transform type {other}"
+                )));
+            }
+        }
     }
+
+    let pixel_count = w
+        .checked_mul(h)
+        .ok_or_else(|| MediaError::Codec("WebP pixel count overflow".into()))?;
+    let mut rgba = read_vp8l_image_data(&mut br, pixel_count, true)?;
+
+    // RFC 9649 §3: apply inverse transforms in reverse order of appearance in the bitstream.
+    for transform in transforms.into_iter().rev() {
+        match transform {
+            Vp8lTransform::SubtractGreen => {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px[0] = px[0].wrapping_add(px[1]);
+                    px[2] = px[2].wrapping_add(px[1]);
+                }
+            }
+            Vp8lTransform::Predictor {
+                size_bits,
+                bw,
+                modes,
+            } => {
+                for y in 0..h {
+                    let row = y * w;
+                    for x in 0..w {
+                        let idx = row + x;
+                        let pred = if y == 0 && x == 0 {
+                            [0, 0, 0, 255]
+                        } else if y == 0 {
+                            rgba_pixel_at(&rgba, idx - 1)
+                        } else if x == 0 {
+                            rgba_pixel_at(&rgba, idx - w)
+                        } else {
+                            let mode = modes[(y >> size_bits) * bw + (x >> size_bits)];
+                            vp8l_predict_pixel(
+                                mode,
+                                rgba_pixel_at(&rgba, idx - 1),
+                                rgba_pixel_at(&rgba, idx - w),
+                                rgba_pixel_at(&rgba, idx - w + 1),
+                                rgba_pixel_at(&rgba, idx - w - 1),
+                            )?
+                        };
+                        let base = idx * 4;
+                        rgba[base] = rgba[base].wrapping_add(pred[0]);
+                        rgba[base + 1] = rgba[base + 1].wrapping_add(pred[1]);
+                        rgba[base + 2] = rgba[base + 2].wrapping_add(pred[2]);
+                        rgba[base + 3] = rgba[base + 3].wrapping_add(pred[3]);
+                    }
+                }
+            }
+        }
+    }
+
     Ok((rgba, hdr.width, hdr.height))
 }
 
@@ -1799,12 +2139,180 @@ mod tests {
         assert_eq!(dec_a.len(), 2 * 2 * 4);
         assert_eq!(&dec_a[0..4], &[10, 20, 30, 255]);
 
+        // Also verify `ffmpeg` (libwebp) decodes our transformed VP8L RGB & RGBA streams bit-for-bit!
+        let mut grad_rgb = Vec::with_capacity(64 * 64 * 3);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                grad_rgb.push((x * 4) as u8);
+                grad_rgb.push((y * 4) as u8);
+                grad_rgb.push(((x + y) * 2) as u8);
+            }
+        }
+        let webp_rgb_path = dir.path().join("transformed_rgb.webp");
+        std::fs::write(&webp_rgb_path, encode_webp_rgb(&grad_rgb, 64, 64).unwrap()).unwrap();
+        let (fw, fh, fdec) = decode_image_rgb_via_ffmpeg(&webp_rgb_path).unwrap();
+        assert_eq!((fw, fh), (64, 64));
+        assert_eq!(fdec, grad_rgb);
+
+        let mut grad_rgba = Vec::with_capacity(17 * 19 * 4);
+        for y in 0..19u32 {
+            for x in 0..17u32 {
+                grad_rgba.push(((x * 13 + y * 5) & 0xff) as u8);
+                grad_rgba.push(((x * 7 + y * 11) & 0xff) as u8);
+                grad_rgba.push(((x * 3 + y * 17) & 0xff) as u8);
+                grad_rgba.push(((x * 15 + y * 3) & 0xff) as u8);
+            }
+        }
+        let webp_rgba_path = dir.path().join("transformed_rgba.webp");
+        std::fs::write(&webp_rgba_path, encode_webp_rgba(&grad_rgba, 17, 19).unwrap()).unwrap();
+        let (faw, fah, fadec) = decode_image_rgba_via_ffmpeg(&webp_rgba_path).unwrap();
+        assert_eq!((faw, fah), (17, 19));
+        assert_eq!(fadec, grad_rgba);
+
         #[cfg(unix)]
         {
             let link = dir.path().join("link.png");
             std::os::unix::fs::symlink(&png_path, &link).unwrap();
             assert!(decode_image_file_rgb(&link).is_err());
         }
+    }
+
+    #[test]
+    fn vp8l_transforms_bit_exact_round_trip_and_compression() {
+        let assert_rgb_round_trip = |rgb: &[u8], w: u32, h: u32| -> Vec<u8> {
+            let webp = encode_webp_rgb(rgb, w, h).unwrap();
+            let hdr = decode_webp_lossless_header(&webp).unwrap();
+            assert_eq!((hdr.width, hdr.height, hdr.alpha_is_used, hdr.version), (w, h, false, 0));
+            assert_eq!(webp.len() % 2, 0);
+            let (dec_rgba, dw, dh) = decode_webp_lossless_rgba(&webp).unwrap();
+            assert_eq!((dw, dh), (w, h));
+            let expected_pixels = (w as usize) * (h as usize);
+            assert_eq!(dec_rgba.len(), expected_pixels * 4);
+            for i in 0..expected_pixels {
+                assert_eq!(&dec_rgba[i * 4..i * 4 + 3], &rgb[i * 3..i * 3 + 3]);
+                assert_eq!(dec_rgba[i * 4 + 3], 255);
+            }
+            webp
+        };
+
+        let assert_rgba_round_trip = |rgba: &[u8], w: u32, h: u32, expect_alpha: bool| -> Vec<u8> {
+            let webp = encode_webp_rgba(rgba, w, h).unwrap();
+            let hdr = decode_webp_lossless_header(&webp).unwrap();
+            assert_eq!(
+                (hdr.width, hdr.height, hdr.alpha_is_used, hdr.version),
+                (w, h, expect_alpha, 0)
+            );
+            assert_eq!(webp.len() % 2, 0);
+            let (dec_rgba, dw, dh) = decode_webp_lossless_rgba(&webp).unwrap();
+            assert_eq!((dw, dh), (w, h));
+            assert_eq!(dec_rgba, rgba);
+            webp
+        };
+
+        // 1x1 (no transforms), 2x2 and 3x3 (SubtractGreen only), 7x13 and 17x19 (Predictor 8x8 + SubtractGreen).
+        assert_rgb_round_trip(&[17, 129, 243], 1, 1);
+        assert_rgba_round_trip(&[17, 129, 243, 64], 1, 1, true);
+
+        let rgb_2x2 = [10u8, 20, 30, 200, 150, 100, 5, 250, 128, 99, 88, 77];
+        assert_rgb_round_trip(&rgb_2x2, 2, 2);
+
+        let mut rgb_3x3 = Vec::with_capacity(3 * 3 * 3);
+        for i in 0..9u8 {
+            rgb_3x3.extend_from_slice(&[i * 27, 255 - i * 19, i * 13 + 7]);
+        }
+        assert_rgb_round_trip(&rgb_3x3, 3, 3);
+
+        for (w, h) in [(7u32, 13u32), (17u32, 19u32)] {
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            let mut st = 0x9e37_79b9_7f4a_7c15_u64 ^ u64::from(w * 31 + h);
+            for y in 0..h {
+                for x in 0..w {
+                    st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let r = ((x * 11 + y * 7) as u8).wrapping_add((st >> 56) as u8 & 0x1f);
+                    let g = ((x * 5 + y * 13) as u8).wrapping_add((st >> 48) as u8 & 0x1f);
+                    let b = ((x * 9 + y * 3) as u8).wrapping_add((st >> 40) as u8 & 0x1f);
+                    let a = ((x * 14 + y * 9) & 0xff) as u8;
+                    rgb.extend_from_slice(&[r, g, b]);
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+            assert_rgb_round_trip(&rgb, w, h);
+            assert_rgba_round_trip(&rgba, w, h, true);
+        }
+
+        // 64x64 smooth RGB gradient: must round-trip bit-exact and compress >= 2x vs raw 64*64*3.
+        let raw_64_bytes = 64 * 64 * 3;
+        let mut grad = Vec::with_capacity(raw_64_bytes);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                grad.push((x * 4) as u8);
+                grad.push((y * 4) as u8);
+                grad.push(((x + y) * 2) as u8);
+            }
+        }
+        let grad_webp = assert_rgb_round_trip(&grad, 64, 64);
+        assert!(
+            grad_webp.len() * 2 <= raw_64_bytes,
+            "64x64 smooth gradient VP8L ({} B) must be at least 2x smaller than raw ({raw_64_bytes} B)",
+            grad_webp.len()
+        );
+
+        // 64x64 checkerboard: must round-trip bit-exact and compress >= 2x vs raw 64*64*3.
+        let mut checker = Vec::with_capacity(raw_64_bytes);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                if ((x / 8) + (y / 8)) % 2 == 0 {
+                    checker.extend_from_slice(&[24, 96, 180]);
+                } else {
+                    checker.extend_from_slice(&[230, 190, 60]);
+                }
+            }
+        }
+        let checker_webp = assert_rgb_round_trip(&checker, 64, 64);
+        assert!(
+            checker_webp.len() * 2 <= raw_64_bytes,
+            "64x64 checkerboard VP8L ({} B) must be at least 2x smaller than raw ({raw_64_bytes} B)",
+            checker_webp.len()
+        );
+
+        // 64x64 mixed photographic noise + sharp step edges + RGBA alpha gradient.
+        let mut noisy = Vec::with_capacity(raw_64_bytes);
+        let mut rgba_grad = Vec::with_capacity(64 * 64 * 4);
+        let mut st = 0xfeed_face_cafe_beef_u64;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let edge = if x < 32 && y < 32 {
+                    [20u8, 40, 210]
+                } else if x >= 32 && y < 32 {
+                    [240u8, 220, 30]
+                } else {
+                    [(x * 3) as u8, (y * 3) as u8, ((x ^ y) * 3) as u8]
+                };
+                let n = ((st >> 56) as u8) % 17;
+                let r = edge[0].wrapping_add(n);
+                let g = edge[1].wrapping_add(((st >> 48) as u8) % 17);
+                let b = edge[2].wrapping_add(((st >> 40) as u8) % 17);
+                let a = ((x * 2 + y * 2) & 0xff) as u8;
+                noisy.extend_from_slice(&[r, g, b]);
+                rgba_grad.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        assert_rgb_round_trip(&noisy, 64, 64);
+        assert_rgba_round_trip(&rgba_grad, 64, 64, true);
+
+        // Validate all 14 RFC 9649 predictor modes (0..=13) and reject mode 14.
+        let l = [100, 120, 140, 255];
+        let t = [110, 90, 160, 200];
+        let tr = [130, 80, 150, 180];
+        let tl = [95, 115, 135, 220];
+        for mode in 0..=13u8 {
+            assert!(vp8l_predict_pixel(mode, l, t, tr, tl).is_ok());
+        }
+        assert!(vp8l_predict_pixel(14, l, t, tr, tl).is_err());
     }
 
     #[test]

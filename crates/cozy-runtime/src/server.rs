@@ -4657,13 +4657,23 @@ impl ExecutorSession {
             features.insert("residency_mode".into(), mode);
         }
 
-        if family == ModelFamily::Flux2 && !flux2_extras.references.is_empty() {
+        if family == ModelFamily::Flux2 {
             features.insert(
-                "reference_count".into(),
-                Value::from(flux2_extras.references.len()),
+                "output_format".into(),
+                Value::from(flux2_extras.output_format.as_str()),
             );
+            if !flux2_extras.references.is_empty() {
+                features.insert(
+                    "reference_count".into(),
+                    Value::from(flux2_extras.references.len()),
+                );
+            }
         }
         if family == ModelFamily::Sdxl {
+            features.insert(
+                "output_format".into(),
+                Value::from(sdxl_extras.output_format.as_str()),
+            );
             features.insert("scheduler".into(), Value::from(sdxl_extras.scheduler.as_str()));
             if sdxl_extras.init_image.is_some() {
                 features.insert("img2img".into(), Value::from(true));
@@ -7563,6 +7573,27 @@ impl ExecutorSession {
             }
         }
 
+        let image_format = match family {
+            ModelFamily::Flux2 => flux2_extras.output_format,
+            ModelFamily::Sdxl => sdxl_extras.output_format,
+            ModelFamily::QwenImage2 => qwen2_extras.output_format,
+            ModelFamily::Flux3Klein => flux3_klein_extras.output_format,
+            ModelFamily::Krea2 => krea2_extras.output_format,
+            ModelFamily::MossImage => moss_image_extras.output_format,
+            ModelFamily::Fibo2 => fibo2_extras.output_format,
+            ModelFamily::Ideogram46 => ideogram46_extras.output_format,
+            ModelFamily::Anima => anima_extras.output_format,
+            ModelFamily::HiDreamO1 => hidream_o1_extras.output_format,
+            ModelFamily::HunyuanImage3 => hunyuan_image_3_extras.output_format,
+            ModelFamily::MinimaxH3Image => h3_image_req
+                .as_ref()
+                .map_or(ImageFormat::Webp, |r| r.output_format),
+            ModelFamily::PH3Image => ph3_image_req
+                .as_ref()
+                .map_or(ImageFormat::Webp, |r| r.output_format),
+            _ => ImageFormat::Webp,
+        };
+
         let exec_result = if cpu_smoke_mode {
             run_cpu_smoke_pipeline(
                 &invoke.request_id,
@@ -7571,6 +7602,7 @@ impl ExecutorSession {
                 &params,
                 &timesteps,
                 prompt_tokens.as_ref(),
+                image_format,
                 &cancel_flag,
                 writer,
             )
@@ -7631,26 +7663,7 @@ impl ExecutorSession {
             params.prompt = rewritten;
         }
 
-        let image_format = match family {
-            ModelFamily::QwenImage2 => qwen2_extras.output_format,
-            ModelFamily::Flux3Klein => flux3_klein_extras.output_format,
-            ModelFamily::Krea2 => krea2_extras.output_format,
-            ModelFamily::MossImage => moss_image_extras.output_format,
-            ModelFamily::Fibo2 => fibo2_extras.output_format,
-            ModelFamily::Ideogram46 => ideogram46_extras.output_format,
-            ModelFamily::Anima => anima_extras.output_format,
-            ModelFamily::HiDreamO1 => hidream_o1_extras.output_format,
-            ModelFamily::HunyuanImage3 => hunyuan_image_3_extras.output_format,
-            ModelFamily::MinimaxH3Image => h3_image_req
-                .as_ref()
-                .map_or(ImageFormat::Png, |r| r.output_format),
-            ModelFamily::PH3Image => ph3_image_req
-                .as_ref()
-                .map_or(ImageFormat::Png, |r| r.output_format),
-            _ => ImageFormat::Png,
-        };
-
-        // Write generated PNG/WebP artifacts into `<spool>/image-{i}` and canonical `result.canonical`
+        // Write generated WebP/PNG artifacts into `<spool>/image-{i}` and canonical `result.canonical`
         // matching TensorD's exact `device_executor::read_result` + `bind` + `runs::read::rewrite_assets` contract.
         Ok(finalize_spool_result(
             write_invoke_outputs_with_format(
@@ -7659,11 +7672,7 @@ impl ExecutorSession {
                 &variant_name,
                 &params,
                 &outcome.images,
-                if cpu_smoke_mode {
-                    ImageFormat::Png
-                } else {
-                    image_format
-                },
+                image_format,
             ),
             &invoke,
             outcome.peak_vram_bytes.max(verified_peak_vram),
@@ -9526,6 +9535,7 @@ fn run_cpu_smoke_pipeline<W: Write>(
     params: &GenerationParams,
     timesteps: &[f64],
     prompt_tokens: Option<&EncodedSequence>,
+    output_format: ImageFormat,
     cancel_flag: &AtomicBool,
     writer: &mut W,
 ) -> std::result::Result<ExecutionOutcome, InvokeError> {
@@ -9604,8 +9614,9 @@ fn run_cpu_smoke_pipeline<W: Write>(
 
         let decode_t0 = Instant::now();
         let rgb = render_deterministic_rgb(params.width, params.height, acc);
-        let png_bytes = strassen_media::image::encode_png_rgb(&rgb, params.width, params.height)
-            .map_err(|e| InvokeError::ExecutionFailed(format!("PNG encode failed: {e}")))?;
+        let png_bytes =
+            crate::media_io::encode_rgb_with_format(&rgb, params.width, params.height, output_format)
+                .map_err(|e| InvokeError::ExecutionFailed(format!("image encode failed: {e}")))?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(ExecutionOutcome {
@@ -12625,6 +12636,12 @@ mod tests {
         assert_eq!((w, h), (expected_w, expected_h));
     }
 
+    fn verify_webp_dimensions(webp: &[u8], expected_w: u32, expected_h: u32) {
+        let hdr = strassen_media::image::decode_webp_lossless_header(webp)
+            .expect("valid lossless WebP header");
+        assert_eq!((hdr.width, hdr.height), (expected_w, expected_h));
+    }
+
     #[test]
     fn executor_api_full_lifecycle_round_trip_with_real_cozytensors_header() {
         let dir = tempfile::tempdir().unwrap();
@@ -12866,12 +12883,15 @@ mod tests {
             assert_eq!(out.output_id, format!("images[{i}]"));
             assert_eq!(out.asset_ref, format!("attempt:req-flux2-e2e/image/{i}"));
             assert_eq!(out.kind, "image");
-            assert_eq!(out.media_type, "image/png");
-            let png = fs::read(spool.join(format!("image-{i}"))).unwrap();
-            assert_eq!(out.size_bytes, Some(png.len() as u64));
-            verify_png_dimensions(&png, 128, 96);
+            assert_eq!(out.media_type, "image/webp");
+            let webp = fs::read(spool.join(format!("image-{i}"))).unwrap();
+            assert_eq!(out.size_bytes, Some(webp.len() as u64));
+            verify_webp_dimensions(&webp, 128, 96);
             assert_eq!(imgs[i]["asset_ref"], json!(out.asset_ref));
-            assert_eq!(imgs[i]["digest"], json!(format!("sha256:{}", hex_digest(&png))));
+            assert_eq!(
+                imgs[i]["digest"],
+                json!(format!("sha256:{}", hex_digest(&webp)))
+            );
         }
     }
 
@@ -12999,6 +13019,7 @@ mod tests {
         assert!(frames[4].ok);
         assert_eq!(frames[4].features.get("width"), Some(&json!(1344)));
         assert_eq!(frames[4].features.get("height"), Some(&json!(768)));
+        assert_eq!(frames[4].features.get("output_format"), Some(&json!("webp")));
 
         let reply = frames.last().unwrap();
         assert_eq!(reply.reply, "invoke");
@@ -13006,14 +13027,134 @@ mod tests {
         assert_eq!(reply.outputs.len(), 1);
         assert_eq!(reply.outputs[0].output_id, "image");
         assert_eq!(reply.outputs[0].asset_ref, "attempt:req-sdxl-1/image/0");
+        assert_eq!(reply.outputs[0].media_type, "image/webp");
 
         let rref = reply.result_ref.as_ref().unwrap();
         let doc_bytes = fs::read(spool.join(RESULT_DOCUMENT)).unwrap();
         assert_eq!(format!("sha256:{}", hex_digest(&doc_bytes)), rref.digest);
         let doc: Value = serde_json::from_slice(&doc_bytes).unwrap();
         assert_eq!(doc["image"]["asset_ref"], json!("attempt:req-sdxl-1/image/0"));
+        let webp = fs::read(spool.join("image-0")).unwrap();
+        verify_webp_dimensions(&webp, 1344, 768);
+    }
+
+    #[test]
+    fn e2e_sdxl_cpu_smoke_honors_explicit_png_output_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("sdxl.cozytensors");
+        fs::write(&header_path, build_synthetic_sdxl_header_cbor()).unwrap();
+
+        let iface_path = dir.path().join("package-interface.json");
+        fs::write(
+            &iface_path,
+            json!({
+                "format": "cozy.package.interface/1",
+                "entrypoints": [{
+                    "name": "generate",
+                    "result": {
+                        "fields": [
+                            { "name": "image", "type": { "asset": "image" } }
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let spool = dir.path().join("spool-sdxl-png");
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        };
+        let commands = vec![
+            Command::Hello,
+            Command::Start(Start {
+                devices: "cuda:0".into(),
+                application: "sdxl".into(),
+                package_interface: iface_path,
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: Some(8 * 1024 * 1024 * 1024),
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
+            }),
+            Command::Load(Box::new(Load {
+                construction: "sdxl-png".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "UNet2DConditionModel".into(),
+                    model_binding_path: "generate.models.unet".into(),
+                    snapshot: header_path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            })),
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-sdxl-png".into(),
+                construction: "sdxl-png".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({
+                    "prompt": "explicit png test",
+                    "width": 128,
+                    "height": 128,
+                    "steps": 2,
+                    "seed": 42,
+                    "output_format": "png"
+                })),
+                attention_kernel: String::new(),
+                bits: 0,
+                input_metadata: BTreeMap::new(),
+            }),
+            Command::Invoke(Box::new(Invoke {
+                tensorfs: None,
+                max_output_bytes: 16 << 20,
+                request_id: "req-sdxl-png".into(),
+                construction: "sdxl-png".into(),
+                entrypoint: "generate".into(),
+                spool: spool.clone(),
+                deadline_s: None,
+                attention_kernel: String::new(),
+                attention_capture: String::new(),
+                bits: 0,
+                inputs: BTreeMap::new(),
+                trees: BTreeMap::new(),
+                sources: BTreeMap::new(),
+                unbound: BTreeMap::new(),
+                weights: BTreeMap::new(),
+                destination: String::new(),
+                actor: String::new(),
+                operation: String::new(),
+                family: String::new(),
+                display_limit: vec![],
+                scratch: None,
+                store: None,
+                target_devices: Vec::new(),
+            })),
+        ];
+
+        let frames = round_trip_commands(commands, cfg);
+        assert_eq!(frames[3].reply, "prepare_request");
+        assert!(frames[3].ok);
+        assert_eq!(frames[3].features.get("output_format"), Some(&json!("png")));
+
+        let reply = frames.last().unwrap();
+        assert_eq!(reply.reply, "invoke");
+        assert!(reply.ok);
+        assert_eq!(reply.outputs.len(), 1);
+        assert_eq!(reply.outputs[0].media_type, "image/png");
         let png = fs::read(spool.join("image-0")).unwrap();
-        verify_png_dimensions(&png, 1344, 768);
+        verify_png_dimensions(&png, 128, 128);
     }
 
     #[test]

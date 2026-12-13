@@ -132,7 +132,7 @@ impl Default for QwenImage2RequestExtras {
             strength: 0.75,
             keep_unchanged: false,
             drop_idx: 0,
-            output_format: ImageFormat::Png,
+            output_format: ImageFormat::Webp,
             hidden_states_path: None,
             profile: InferenceProfile::Quality,
             attention_backend: None,
@@ -337,7 +337,7 @@ impl QwenImage2RequestExtras {
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
-            None => ImageFormat::Png,
+            None => ImageFormat::Webp,
         };
 
         let hidden_states_path = obj
@@ -1351,7 +1351,8 @@ mod tests {
         assert!(!cancelled);
         assert_eq!(images.len(), 1);
         assert_eq!((images[0].width, images[0].height), (32, 32));
-        assert_eq!(&images[0].png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&images[0].png_bytes[..4], b"RIFF");
+        assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
 
         // Refuses silent fallback when no cozy-llama socket or precomputed file is configured!
         assert!(
