@@ -38,6 +38,7 @@ pub(crate) fn plain(ty: Type) -> Option<Dtype> {
         "i16" => Dtype::I16,
         "i32" => Dtype::I32,
         "i64" => Dtype::I64,
+        "f8_e4m3" => Dtype::F8_E4M3,
         _ => return None,
     })
 }
@@ -1094,5 +1095,50 @@ mod tests {
         assert!(g4_keys.contains(&"model.language_model.layers.47.post_feedforward_layernorm.weight"));
         assert!(g4_keys.contains(&"model.language_model.layers.47.layer_scalar"));
         assert!(g4_keys.contains(&"model.language_model.norm.weight"));
+    }
+
+    #[test]
+    fn qwen4exp_preserves_tensor_names_and_fp8_ple_type() {
+        let f8 = Type::by_id(43).expect("ggml f8_e4m3 type id 43");
+        assert_eq!(f8.name, "f8_e4m3");
+        assert_eq!(super::plain(f8), Some(super::Dtype::F8_E4M3));
+
+        let f32_ty = Type::by_name("f32").unwrap();
+        let kv = vec![
+            ("general.architecture".into(), "string".into(), "qwen4exp".into()),
+            ("qwen4exp.block_count".into(), "u32".into(), 40u32.into()),
+        ];
+        let hdr = super::header(
+            3,
+            &kv,
+            &[
+                ("per_layer_token_embd.weight".into(), vec![4, 8], f8),
+                ("per_layer_token_embd.scale".into(), vec![1], f32_ty),
+                ("blk.0.hc_attn_down_inject.weight".into(), vec![4, 4], f32_ty),
+            ],
+        )
+        .expect("qwen4exp header with f8_e4m3");
+        let mut buf = hdr;
+        buf.resize(buf.len() + 32 + 32 + 64, 0);
+        struct Mem(Vec<u8>);
+        impl super::At for Mem {
+            fn size(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, offset: u64, out: &mut [u8]) -> super::Result<()> {
+                let s = offset as usize;
+                out.copy_from_slice(&self.0[s..s + out.len()]);
+                Ok(())
+            }
+        }
+        let parsed = super::read(&Mem(buf)).expect("parse qwen4exp gguf");
+        let planned = super::plan(&parsed, "model").expect("plan qwen4exp");
+        assert_eq!(planned.tensors.len(), 3);
+        assert_eq!(planned.tensors[0].key, "per_layer_token_embd.weight");
+        assert_eq!(planned.tensors[0].dtype, super::Dtype::F8_E4M3);
+        assert!(planned.tensors[0].encoding.is_none());
+        assert_eq!(planned.tensors[1].key, "per_layer_token_embd.scale");
+        assert_eq!(planned.tensors[2].key, "blk.0.hc_attn_down_inject.weight");
+        assert_eq!(planned.meta.tensors[0].ty, "f8_e4m3");
     }
 }

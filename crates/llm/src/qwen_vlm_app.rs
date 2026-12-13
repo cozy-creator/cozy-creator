@@ -1,10 +1,10 @@
-//! Native `qwen3` / `qwen3.5` / `qwen3.6` (`ask`, `caption`, `write`) entrypoint adapter for
-//! `cozy-llama`.
+//! Native `qwen3` / `qwen3.5` / `qwen3.6` / `qwen4` (`ask`, `caption`, `write`) entrypoint
+//! adapter for `cozy-llama`.
 //!
 //! Translates Calcifer / `cozy run` payloads (`AskRequest` and `TextBox`) into `GenerationRequest`
-//! turns with Qwen3/3.5/3.6 ChatML formatting, `thinking` control, batched `prompts[]` execution,
-//! `<refN>` reference binding, and hardened local image/video asset decoding (TensorFS `"sha256:..."`
-//! blobs and staged `Invoke.inputs` files).
+//! turns with Qwen3/3.5/3.6 and Qwen4 ChatML formatting, `thinking` control, batched `prompts[]`
+//! execution, `<refN>` reference binding, and hardened local image/video asset decoding (TensorFS
+//! `"sha256:..."` blobs and staged `Invoke.inputs` files).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -75,7 +75,7 @@ pub fn is_qwen_vlm_entrypoint(entrypoint: &str) -> bool {
 /// Output document shape expected by Calcifer / `cozy run` for this Qwen VLM invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QwenVlmResponseKind {
-    /// `AskResult`: `{"texts": [str, ...]}` (`ask` on all versions, `caption` on `qwen3.5`/`qwen3.6`).
+    /// `AskResult`: `{"texts": [str, ...]}` (`ask` on all versions, `caption` on `qwen3.5`/`qwen3.6`/`qwen4`).
     AskTexts,
     /// `TextResult`: `{"text": str}` (`write` on all versions, `caption` on `qwen3`).
     SingleText,
@@ -134,8 +134,8 @@ pub struct VideoSamplingParams {
     pub video_end: Option<f64>,
 }
 
-/// Validated `qwen3` / `qwen3.5` / `qwen3.6` `ask` / `caption` / `write` request prepared during
-/// `Command::PrepareRequest` (zero disk/GPU work for asset refs).
+/// Validated `qwen3` / `qwen3.5` / `qwen3.6` / `qwen4` `ask` / `caption` / `write` request
+/// prepared during `Command::PrepareRequest` (zero disk/GPU work for asset refs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QwenVlmRequest {
     pub entrypoint: String,
@@ -143,6 +143,12 @@ pub struct QwenVlmRequest {
     pub turns: Vec<QwenVlmTurn>,
     pub system: String,
     pub thinking: bool,
+    /// When `true`, emit Qwen4's upstream ChatML framing (`Reasoning effort is set to <effort>.`
+    /// system prefix and `<think></think>` / `<think>` tags matching `Qwen4-35B-A3B.jinja`).
+    #[serde(default)]
+    pub is_qwen4: bool,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub top_p: f32,
@@ -184,15 +190,35 @@ impl QwenVlmRequest {
                 "`system` must not contain reserved media marker `{DEFAULT_MEDIA_MARKER}`"
             ));
         }
-        let thinking = parse_optional_bool(obj, "thinking", false)?;
-        // Validate `reasoning_effort` literal constraint when supplied (`qwen3.json`).
-        let _ = parse_reasoning_effort(obj)?;
+        let explicit_thinking = parse_optional_bool_opt(obj, "thinking")?;
+        let is_qwen4 = app_trimmed.eq_ignore_ascii_case("qwen4:app");
+        // Validate `reasoning_effort` literal constraint when supplied (`qwen3.json` / `qwen4`).
+        let reasoning_effort = parse_reasoning_effort(obj)?;
+        let thinking = if is_qwen4 {
+            match (explicit_thinking, reasoning_effort.as_deref()) {
+                (Some(true), Some("off")) => {
+                    return Err(
+                        "conflicting thinking settings: `thinking=true` cannot be combined with `reasoning_effort=\"off\"`"
+                            .into(),
+                    );
+                }
+                (Some(false), Some(eff)) if eff != "off" => {
+                    return Err(format!(
+                        "conflicting thinking settings: `thinking=false` cannot be combined with `reasoning_effort=\"{eff}\"`"
+                    ));
+                }
+                (None, Some(eff)) if eff != "off" => true,
+                (explicit, _) => explicit.unwrap_or(false),
+            }
+        } else {
+            explicit_thinking.unwrap_or(false)
+        };
         let max_tokens = parse_max_tokens(obj, 1024)?;
 
         // Determine `caption`'s contract strictly from `(application, entrypoint)` whenever
-        // `application` is known (`qwen3:app` `caption` -> `TextBox`/`SingleText`; `qwen3_5:app`
-        // and `qwen3_6:app` `caption` -> `AskRequest`/`AskTexts`), falling back to payload
-        // heuristics only when `application` is empty (standalone socket calls).
+        // `application` is known (`qwen3:app` `caption` -> `TextBox`/`SingleText`; `qwen3_5:app`,
+        // `qwen3_6:app`, and `qwen4:app` `caption` -> `AskRequest`/`AskTexts`), falling back to
+        // payload heuristics only when `application` is empty (standalone socket calls).
         let is_textbox_mode = match ep.as_str() {
             "write" => true,
             "caption" => {
@@ -252,6 +278,8 @@ impl QwenVlmRequest {
             turns,
             system,
             thinking,
+            is_qwen4,
+            reasoning_effort,
             max_tokens,
             temperature,
             top_p,
@@ -440,7 +468,16 @@ impl QwenVlmRequest {
             ));
         };
 
-        let prompt = format_qwen_chatml_prompt(&self.system, &user_content, self.thinking);
+        let prompt = if self.is_qwen4 {
+            format_qwen4_chatml_prompt(
+                &self.system,
+                &user_content,
+                self.thinking,
+                self.reasoning_effort.as_deref(),
+            )
+        } else {
+            format_qwen_chatml_prompt(&self.system, &user_content, self.thinking)
+        };
 
         let multimodal = if ordered_refs.is_empty() {
             None
@@ -499,6 +536,45 @@ impl QwenVlmRequest {
             raw.to_owned()
         }
     }
+}
+
+/// Format a single-turn Qwen4 ChatML prompt matching upstream `llama.cpp`'s
+/// `models/templates/Qwen4-35B-A3B.jinja`.
+///
+/// Emits the leading `<|im_start|>system\nReasoning effort is set to <effort>.<|im_end|>\n` header,
+/// any caller-supplied `system` block, the `user` block, and `<|im_start|>assistant\n<think>` (or
+/// `<think></think>` when thinking is disabled / `effort == "off"`).
+pub fn format_qwen4_chatml_prompt(
+    system: &str,
+    user_content: &str,
+    thinking: bool,
+    reasoning_effort: Option<&str>,
+) -> String {
+    let effort = if !thinking {
+        "off"
+    } else {
+        match reasoning_effort {
+            Some("xhigh") => "xhigh",
+            Some("low" | "minimal") => "low",
+            _ => "high",
+        }
+    };
+    let mut out = String::new();
+    out.push_str("<|im_start|>system\nReasoning effort is set to ");
+    out.push_str(effort);
+    out.push_str(".<|im_end|>\n");
+    if !system.is_empty() {
+        out.push_str("<|im_start|>system\n");
+        out.push_str(system);
+        out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>user\n");
+    out.push_str(user_content);
+    out.push_str("<|im_end|>\n<|im_start|>assistant\n<think>");
+    if effort == "off" {
+        out.push_str("</think>");
+    }
+    out
 }
 
 /// Format a single-turn Qwen3 / Qwen3.5 / Qwen3.6 ChatML prompt with explicit `thinking` control.
@@ -627,10 +703,10 @@ fn parse_optional_str(
     }
 }
 
-fn parse_optional_bool(obj: &Map<String, Value>, key: &str, default: bool) -> Result<bool, String> {
+fn parse_optional_bool_opt(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::Bool(b)) => Ok(*b),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(format!("`{key}` must be a boolean")),
     }
 }
@@ -642,12 +718,12 @@ fn parse_reasoning_effort(obj: &Map<String, Value>) -> Result<Option<String>, St
             let norm = s.trim().to_ascii_lowercase();
             if matches!(
                 norm.as_str(),
-                "high" | "low" | "medium" | "minimal" | "xhigh"
+                "off" | "high" | "low" | "medium" | "minimal" | "xhigh"
             ) {
                 Ok(Some(norm))
             } else {
                 Err(format!(
-                    "unsupported `reasoning_effort` {s:?} (expected minimal, low, medium, high, or xhigh)"
+                    "unsupported `reasoning_effort` {s:?} (expected off, minimal, low, medium, high, or xhigh)"
                 ))
             }
         }
@@ -2620,5 +2696,101 @@ mod tests {
         let mut unclosed = ThinkStreamFilter::new(true);
         assert_eq!(unclosed.push("still thinking"), "");
         assert_eq!(unclosed.finish(), "still thinking");
+    }
+
+    #[test]
+    fn qwen4_app_maps_entrypoints_and_emits_qwen4_chatml_template() {
+        // 1. `qwen4:app` `ask` -> `AskTexts`, thinking=false -> effort=off + `<think></think>`.
+        let ask = QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "ask",
+            &json!({
+                "prompt": "Score this render 1-5.",
+                "system": "Be concise."
+            }),
+        )
+        .unwrap();
+        assert_eq!(ask.response_kind, QwenVlmResponseKind::AskTexts);
+        assert!(ask.is_qwen4);
+        let turns = ask
+            .materialize_turns(&BTreeMap::new(), None, None, None)
+            .unwrap();
+        assert_eq!(
+            turns[0].prompt,
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+             <|im_start|>system\nBe concise.<|im_end|>\n\
+             <|im_start|>user\nScore this render 1-5.<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>"
+        );
+
+        // 2. `qwen4:app` `caption` -> `AskTexts` (matches `qwen3_5:app`/`qwen3_6:app`).
+        let cap = QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "caption",
+            &json!({ "images": ["img0"] }),
+        )
+        .unwrap();
+        assert_eq!(cap.response_kind, QwenVlmResponseKind::AskTexts);
+        assert!(cap.is_qwen4);
+
+        // 3. `qwen4:app` `write` -> `SingleText`, thinking=true + reasoning_effort=xhigh.
+        let write = QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "write",
+            &json!({
+                "instructions": { "text": "Draft a scene description." },
+                "thinking": true,
+                "reasoning_effort": "xhigh"
+            }),
+        )
+        .unwrap();
+        assert_eq!(write.response_kind, QwenVlmResponseKind::SingleText);
+        assert!(write.is_qwen4);
+        let write_turns = write
+            .materialize_turns(&BTreeMap::new(), None, None, None)
+            .unwrap();
+        assert_eq!(
+            write_turns[0].prompt,
+            "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n\
+             <|im_start|>user\nDraft a scene description.<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
+        assert_eq!(
+            write.postprocess_output("checking details</think>A rainy harbor at dusk."),
+            "A rainy harbor at dusk."
+        );
+
+        // 4. Conflicting `thinking=true` + `reasoning_effort="off"` and `thinking=false` + non-off
+        //    `reasoning_effort` are rejected cleanly (matching `Qwen4-35B-A3B.jinja:105-112`).
+        assert!(QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "ask",
+            &json!({ "prompt": "hi", "thinking": true, "reasoning_effort": "off" })
+        )
+        .is_err());
+        assert!(QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "ask",
+            &json!({ "prompt": "hi", "thinking": false, "reasoning_effort": "high" })
+        )
+        .is_err());
+
+        // 5. Omitting `thinking` with explicit non-off `reasoning_effort` enables thinking cleanly.
+        let implicit_think = QwenVlmRequest::from_payload(
+            "qwen4:app",
+            "ask",
+            &json!({ "prompt": "reason carefully", "reasoning_effort": "low" }),
+        )
+        .unwrap();
+        assert!(implicit_think.thinking);
+        let implicit_turns = implicit_think
+            .materialize_turns(&BTreeMap::new(), None, None, None)
+            .unwrap();
+        assert!(
+            implicit_turns[0]
+                .prompt
+                .contains("Reasoning effort is set to low.<|im_end|>\n")
+                && implicit_turns[0].prompt.ends_with("<|im_start|>assistant\n<think>")
+        );
     }
 }

@@ -60,7 +60,10 @@ use crate::loader::{
     PinnedModelWeightsBuilder,
 };
 use crate::lora::LoraOverlay;
-use crate::mmproj::{checkpoint_has_vision_encoder, ensure_cached_mmproj_with_lora};
+use crate::mmproj::{
+    bundled_mmproj_identity, checkpoint_has_bundled_mmproj, checkpoint_has_vision_encoder,
+    ensure_cached_bundled_mmproj, ensure_cached_mmproj_with_lora,
+};
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
 use crate::qwen_vlm_app::{
     is_qwen_vlm_entrypoint, parse_seed as parse_qwen_seed, QwenVlmRequest,
@@ -920,6 +923,9 @@ impl PinnedGgufHostCache {
         layout: &crate::loader::GgufFileLayout,
         device: i32,
     ) -> io::Result<Option<PinnedModelWeights>> {
+        if crate::engine::ple_cpu_resident_bytes(plan) > 0 {
+            return Ok(None);
+        }
         let Ok(data_len) = usize::try_from(layout.total_data_bytes) else {
             return Ok(None);
         };
@@ -936,6 +942,9 @@ impl PinnedGgufHostCache {
         plan: &GgufMetadataPlan,
         device: i32,
     ) -> Option<PinnedModelWeightsBuilder> {
+        if crate::engine::ple_cpu_resident_bytes(plan) > 0 {
+            return None;
+        }
         let needed = PinnedModelWeightsBuilder::packed_byte_len(plan)?;
         let buf = self.try_alloc_for_entry(needed, device)?;
         PinnedModelWeightsBuilder::new(plan, buf)
@@ -2059,12 +2068,22 @@ impl ExecutorServer {
         // Vision-encoder compatibility guard: a non-vision resident slot (`mmproj_path == None`)
         // MUST NOT be reused when the incoming checkpoint or engine config requires `mmproj`.
         let base_weights_fingerprint = compute_llm_weights_fingerprint(&checkpoint, component);
-        let weights_fingerprint = match lora_overlay.as_ref() {
+        let lora_combined_fingerprint = match lora_overlay.as_ref() {
             Some(overlay) => overlay.combine_weights_fingerprint(&base_weights_fingerprint),
             None => base_weights_fingerprint,
         };
+        // Mix any bundled `mmproj` identity into `weights_fingerprint` so two checkpoints that
+        // share identical text weights with different bundled vision projectors never alias in
+        // `resident_weights`.
+        let weights_fingerprint = match bundled_mmproj_identity(&checkpoint, component) {
+            Some(mmproj_id) => hex_digest(
+                format!("{lora_combined_fingerprint}|mmproj:{mmproj_id}").as_bytes(),
+            ),
+            None => lora_combined_fingerprint,
+        };
         let needs_mmproj = self.engine_config.mmproj_path.is_some()
-            || checkpoint_has_vision_encoder(&checkpoint, component);
+            || checkpoint_has_vision_encoder(&checkpoint, component)
+            || checkpoint_has_bundled_mmproj(&checkpoint, component);
         let plan_opts = LoadPlanOptions {
             max_layer: self.engine_config.max_layer,
             skip_lm_head: self.engine_config.skip_lm_head,
@@ -2262,6 +2281,30 @@ impl ExecutorServer {
                         "mmproj_synthesis_failed",
                         format!(
                             "failed to prepare vision projector (mmproj) for model {model_label} (component {comp_label:?}): {err}"
+                        ),
+                    );
+                }
+            }
+        } else if checkpoint_has_bundled_mmproj(&checkpoint, component) {
+            let t_mmproj = Instant::now();
+            match ensure_cached_bundled_mmproj(&checkpoint, component, &self.root) {
+                Ok(res) => {
+                    mmproj_synth_ms = Some(t_mmproj.elapsed().as_secs_f64() * 1000.0);
+                    tracing::info!(
+                        path = %res.path.display(),
+                        cache_hit = res.cache_hit,
+                        source = %res.source_label,
+                        bytes = res.bytes_on_disk,
+                        "resolved bundled TensorFS mmproj vision projector"
+                    );
+                    Some(res.path)
+                }
+                Err(err) => {
+                    return refusal(
+                        "load",
+                        "mmproj_synthesis_failed",
+                        format!(
+                            "failed to materialize bundled vision projector (mmproj) for model {model_label} (component {comp_label:?}): {err}"
                         ),
                     );
                 }
@@ -6911,5 +6954,50 @@ mod tests {
         assert_eq!(rep["ok"], true);
         assert_eq!(rep["pinned_host_cache_hit"], false);
         assert!(server.pinned_host_cache().is_empty());
+    }
+
+    #[test]
+    fn pinned_host_cache_skips_plans_with_cpu_resident_ple_table() {
+        use crate::loader::{F32ElementTransform, GgufValue, MappedTensor, TensorReadMode};
+
+        let mut cache = PinnedGgufHostCache::with_budget(1024 * 1024 * 1024);
+        cache.set_admission_override(Some(32 * 1024 * 1024 * 1024));
+
+        let mut tensor_index = BTreeMap::new();
+        tensor_index.insert("per_layer_token_embd.weight".into(), 0);
+        let plan = GgufMetadataPlan {
+            version: 3,
+            kv: vec![(
+                "general.architecture".into(),
+                GgufValue::String("qwen4exp".into()),
+            )],
+            tensors: vec![MappedTensor {
+                llama_name: "per_layer_token_embd.weight".into(),
+                source_key: None,
+                ggml_type_id: crate::ffi::GGML_TYPE_F8_E4M3,
+                ggml_type_name: "f8_e4m3".into(),
+                ne: vec![256, 1024],
+                nbytes: 256 * 1024,
+                sources: Vec::new(),
+                permute_heads: None,
+                read_mode: TensorReadMode::Direct,
+                f32_transform: F32ElementTransform::None,
+                qwen35_v_reorder: None,
+            }],
+            tensor_index,
+        };
+
+        assert!(
+            cache.try_prepare_builder(&plan, 0).is_none(),
+            "PinnedGgufHostCache must never page-lock models carrying CPU-resident PLE tables"
+        );
+        let layout = plan.encode_gguf_header_and_layout().expect("layout");
+        assert!(
+            cache
+                .try_load_cached_gguf_file(Path::new("/nonexistent.gguf"), &plan, &layout, 0)
+                .expect("ok")
+                .is_none(),
+            "try_load_cached_gguf_file must also skip PLE models"
+        );
     }
 }

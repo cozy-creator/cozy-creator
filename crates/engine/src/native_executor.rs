@@ -403,8 +403,8 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
     }
 
     // Native libllama LLM families (`cozy-llm`): exact `"llm"` or known native LLM slugs/prefixes
-    // (`qwen3`, `qwen3.5`, `qwen3.6`, `qwen-3*`, `cozy-llm*`, `cozy-llama*`).
-    const LLM_PREFIXES: &[&str] = &["qwen3", "qwen-3", "cozy-llm", "cozy-llama"];
+    // (`qwen3`, `qwen3.5`, `qwen3.6`, `qwen-3*`, `qwen4`, `qwen-4*`, `cozy-llm*`, `cozy-llama*`).
+    const LLM_PREFIXES: &[&str] = &["qwen3", "qwen-3", "qwen4", "qwen-4", "cozy-llm", "cozy-llama"];
     if normalized == "llm"
         || LLM_PREFIXES
             .iter()
@@ -701,6 +701,11 @@ mod tests {
             "cozy-creator/qwen3.5",
             "cozy-creator/qwen3.6",
             "cozy/qwen-3-32b",
+            "qwen4",
+            "_/qwen4",
+            "cozy-creator/qwen4",
+            "cozy-creator/qwen4-35b-a3b",
+            "cozy/qwen-4",
             "cozy-creator/llm",
             "cozy/cozy-llm",
             "cozy/cozy-llama",

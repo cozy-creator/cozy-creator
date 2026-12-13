@@ -2,11 +2,11 @@
 
 - **Patch file:** `0001-ggml-cuda-external-device-memory.patch`
 - **Upstream repo:** `https://github.com/ggml-org/llama.cpp`
-- **Upstream base tag:** `b12466` (MIT license)
+- **Upstream base tag:** `b13235` (MIT license)
 - **Original blob hashes:**
   - `ggml/include/ggml-cuda.h` (`1cd81ee..27e4ed1`)
-  - `ggml/src/ggml-cuda/common.cuh` (`bfbd6b6..0c3fed7`)
-  - `ggml/src/ggml-cuda/ggml-cuda.cu` (`cdd889c..5108239`)
+  - `ggml/src/ggml-cuda/common.cuh` (`a5b13d6..32d8c1f`)
+  - `ggml/src/ggml-cuda/ggml-cuda.cu` (`42e2d77..6ab9062`)
 - **Diffstat:** `3 files changed, 128 insertions(+), 13 deletions(-)` (based on `tracker:evidence/xs-212/xs-212-llama-spike.tgz` with safety guards for `device < 0`, paired `.alloc`/`.free` checks, `ptr == nullptr` free short-circuit before `cudaDeviceSynchronize`, and `size == 0` allocation handling)
 
 ## Rationale
@@ -35,12 +35,12 @@ default `ggml-cuda` behavior when unset:
 ## Applying
 
 ```bash
-git clone --branch b12466 --depth 1 https://github.com/ggml-org/llama.cpp.git
+git clone --branch b13235 --depth 1 https://github.com/ggml-org/llama.cpp.git
 git -C llama.cpp apply /path/to/crates/llm/patches/0001-ggml-cuda-external-device-memory.patch
 git -C llama.cpp apply /path/to/crates/llm/patches/0002-llama-user-loader-optional-tensors.patch
 ```
 
-Or run `crates/llm/scripts/build_llama_cuda.sh` which clones `b12466`, applies both patches, and builds the shared libraries automatically.
+Or run `crates/llm/scripts/build_llama_cuda.sh` which clones `b13235`, applies both patches, and builds the shared libraries automatically.
 
 ## Optional-Tensor Patch (`0002-llama-user-loader-optional-tensors.patch`)
 
@@ -50,8 +50,11 @@ per-layer FP8 scales `k_scale`/`v_scale`/`attn_*.scale`, optional biases, or unt
 `output.weight`) as `GGML_TYPE_F32` even when absent from the caller-supplied `gguf_context`.
 When the caller populates `metadata` with the real model tensor table (`gguf_get_n_tensors(metadata) > 0`),
 `0002-llama-user-loader-optional-tensors.patch` skips missing `TENSOR_NOT_REQUIRED` tensors so
-real models (such as Qwen3 / Qwen3.5 with tied embeddings and no FP8 scale tensors) load cleanly
-with zero GGUF files on disk while keeping synthetic `n_tensors == 0` callers unchanged.
+real models (such as Qwen3 / Qwen3.5 / Qwen4 with tied embeddings and no FP8 scale tensors) load
+cleanly with zero GGUF files on disk while keeping synthetic `n_tensors == 0` callers unchanged.
+For `TENSOR_READ_LAZY` tables (such as Qwen4's padded `per_layer_token_embd.weight` where
+`ml.get_weight()` returns null in `files.empty()` mode), it also adopts the padded row count
+`ne[1]` from `gguf_get_tensor_ne(metadata, tid)` when `ne[0]` matches and `ne[1]` is larger.
 
 ## C++ ABI Shim (`../csrc/llama_shim.cpp`)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducibly clone, patch, and build `llama.cpp` at tag `b12466` with CUDA and
+# Reproducibly clone, patch, and build `llama.cpp` at tag `b13235` with CUDA and
 # `cozy-llm`'s `varena` external device memory + user-loader optional-tensor patches.
 #
 # Usage:
@@ -7,9 +7,9 @@
 #   CMAKE_CUDA_ARCHITECTURES=89 LLAMA_BUILD_ROOT=/w/cozy-llama crates/llm/scripts/build_llama_cuda.sh
 #
 # Environment variables:
-#   LLAMA_BUILD_ROOT          Output parent dir (default: /w/cozy-llama-b12466)
+#   LLAMA_BUILD_ROOT          Output parent dir (default: /w/cozy-llama-b13235)
 #   CMAKE_CUDA_ARCHITECTURES  CUDA SM target(s), e.g. 89 for RTX 4090, 86;89;90 (default: 89)
-#   GGML_CUDA_FA_ALL_QUANTS   Compile all FlashAttention KV quant combos (default: OFF; b12466 default)
+#   GGML_CUDA_FA_ALL_QUANTS   Compile all FlashAttention KV quant combos (default: OFF; b13235 default)
 #   JOBS                      Parallel build jobs (default: nproc)
 #   BUILD_TOOLS               Set 1 to also build llama-cli & llama-server for A/B parity (default: 1)
 #   CLEAN_SRC                 Set 1 to reset an existing llama.cpp checkout before patching (default: 0)
@@ -18,7 +18,7 @@
 
 set -euo pipefail
 
-LLAMA_TAG="b12466"
+LLAMA_TAG="b13235"
 LLAMA_REPO="https://github.com/ggml-org/llama.cpp.git"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRATE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
