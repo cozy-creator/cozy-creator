@@ -120,6 +120,13 @@ pub struct LlmClientConfig {
     /// Optional component name inside `model_snapshot` (e.g. `"text_encoder"`) sent in
     /// `Binding.components` during `Command::Load`.
     pub model_component: Option<String>,
+    /// Optional PEFT LoRA adapter checkpoint (`sha256:...` or path) baked onto `model_snapshot`
+    /// inside `cozy-llama` (e.g. Ideogram 4.6 `magic_prompt_lora`).
+    pub lora_snapshot: Option<PathBuf>,
+    /// Optional TensorFS store path accompanying `lora_snapshot` (defaults to `model_store`).
+    pub lora_store: Option<PathBuf>,
+    /// Optional component name inside `lora_snapshot` (e.g. `"model"`).
+    pub lora_component: Option<String>,
     /// Optional content-addressed weight-tensor SHA-256 fingerprint (`component_weights_fingerprint`)
     /// identifying the LLM's weight tensors strictly excluding tokenizer/chat-template/header
     /// metadata. When two checkpoints share identical weights, `cozy-llama` reuses the resident
@@ -168,6 +175,9 @@ impl Default for LlmClientConfig {
             model_snapshot: None,
             model_store: None,
             model_component: None,
+            lora_snapshot: None,
+            lora_store: None,
+            lora_component: None,
             weights_fingerprint: None,
             precomputed_safetensors: None,
             allow_synthetic_fallback: false,
@@ -235,6 +245,9 @@ impl LlmClientConfig {
             model_snapshot: self.model_snapshot.clone().or(env_cfg.model_snapshot),
             model_store: self.model_store.clone().or(env_cfg.model_store),
             model_component: self.model_component.clone().or(env_cfg.model_component),
+            lora_snapshot: self.lora_snapshot.clone(),
+            lora_store: self.lora_store.clone(),
+            lora_component: self.lora_component.clone(),
             weights_fingerprint: self.weights_fingerprint.clone(),
             precomputed_safetensors: self
                 .precomputed_safetensors
@@ -1255,6 +1268,30 @@ impl LlmGenerateQuery {
         }
     }
 
+    /// Build an Ideogram 4.6 Magic Prompt generation query (`magic_prompt_lora/generation_config.json`:
+    /// `temperature=0.7`, `top_p=0.8`, `top_k=20`, `max_tokens=4096`, `n_ctx=8192`).
+    pub fn ideogram46_magic_prompt(
+        chat_prompt: String,
+        images: Vec<LlmRgbImage>,
+        seed: u64,
+    ) -> Self {
+        Self {
+            prompt: chat_prompt,
+            max_tokens: ideogram_4_6::IDEOGRAM46_MAGIC_PROMPT_MAX_TOKENS,
+            temperature: ideogram_4_6::IDEOGRAM46_MAGIC_PROMPT_TEMPERATURE,
+            top_p: ideogram_4_6::IDEOGRAM46_MAGIC_PROMPT_TOP_P,
+            top_k: Some(ideogram_4_6::IDEOGRAM46_MAGIC_PROMPT_TOP_K),
+            presence_penalty: None,
+            seed: (seed & 0xFFFF_FFFF) as u32,
+            stop: ideogram_4_6::IDEOGRAM46_MAGIC_PROMPT_STOP_TOKENS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            images,
+            n_ctx: Some(ideogram_4_6::IDEOGRAM46_MAGIC_PROMPT_MIN_N_CTX),
+        }
+    }
+
     pub fn to_prepare_payload(&self) -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("mode".into(), json!("generate"));
@@ -1563,6 +1600,9 @@ pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
     loaded_snapshot: Option<PathBuf>,
     loaded_store: Option<PathBuf>,
     loaded_component: Option<String>,
+    loaded_lora_snapshot: Option<PathBuf>,
+    loaded_lora_store: Option<PathBuf>,
+    loaded_lora_component: Option<String>,
     loaded_weights_fingerprint: Option<String>,
     /// VRAM bytes reported by `cozy-llama`'s `Load.facts` (`max(allocator_bytes, filled_bytes)`),
     /// reset to `0` on `unload_to_ram()`. Used together with [`Self::last_memory_snapshot`] for
@@ -1651,9 +1691,13 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             return false;
         }
         let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
+        let norm_lora_comp = config.lora_component.as_deref().filter(|c| !c.is_empty());
         self.loaded_snapshot == config.model_snapshot
             && self.loaded_store == config.model_store
             && self.loaded_component.as_deref() == norm_comp
+            && self.loaded_lora_snapshot == config.lora_snapshot
+            && self.loaded_lora_store == config.lora_store
+            && self.loaded_lora_component.as_deref() == norm_lora_comp
     }
 
     /// Synchronously unload all resident model weights inside the connected `cozy-llama` process
@@ -1691,6 +1735,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         self.loaded_snapshot = None;
         self.loaded_store = None;
         self.loaded_component = None;
+        self.loaded_lora_snapshot = None;
+        self.loaded_lora_store = None;
+        self.loaded_lora_component = None;
         self.loaded_weights_fingerprint = None;
         self.loaded_vram_bytes = 0;
         Ok(snapshot)
@@ -1745,11 +1792,14 @@ impl CozyLlamaClient<LocalStream> {
             client.managed_child = managed_child;
             client.endpoint_path = endpoint_path;
             client.model_need_fetcher = config.model_need_relay.0.clone();
-            match client.handshake_inner(
+            match client.handshake_inner_with_lora(
                 config.model_snapshot.as_deref(),
                 config.model_store.as_deref(),
                 config.model_component.as_deref(),
                 config.weights_fingerprint.as_deref(),
+                config.lora_snapshot.as_deref(),
+                config.lora_store.as_deref(),
+                config.lora_component.as_deref(),
             ) {
                 Ok(()) => return Ok(client),
                 Err(Error::Io(_)) if attempt + 1 < max_attempts => {
@@ -1789,11 +1839,14 @@ impl CozyLlamaClient<LocalStream> {
         );
         client.endpoint_path = Some(endpoint);
         client.model_need_fetcher = config.model_need_relay.0.clone();
-        match client.handshake_inner(
+        match client.handshake_inner_with_lora(
             config.model_snapshot.as_deref(),
             config.model_store.as_deref(),
             config.model_component.as_deref(),
             config.weights_fingerprint.as_deref(),
+            config.lora_snapshot.as_deref(),
+            config.lora_store.as_deref(),
+            config.lora_component.as_deref(),
         ) {
             Ok(()) => Ok(Some(client)),
             Err(Error::Io(_)) => Ok(None),
@@ -1862,10 +1915,14 @@ impl CozyLlamaClient<LocalStream> {
         if let Some(client) = cache.as_mut() {
             client.model_need_fetcher = config.model_need_relay.0.clone();
             let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
+            let norm_lora_comp = config.lora_component.as_deref().filter(|c| !c.is_empty());
             let binding_changed = config.model_snapshot.is_some()
                 && (client.loaded_snapshot != config.model_snapshot
                     || client.loaded_store != config.model_store
-                    || client.loaded_component.as_deref() != norm_comp);
+                    || client.loaded_component.as_deref() != norm_comp
+                    || client.loaded_lora_snapshot != config.lora_snapshot
+                    || client.loaded_lora_store != config.lora_store
+                    || client.loaded_lora_component.as_deref() != norm_lora_comp);
             let needs_load = client.construction != config.construction
                 || (!client.loaded && config.model_snapshot.is_some())
                 || binding_changed;
@@ -1873,7 +1930,10 @@ impl CozyLlamaClient<LocalStream> {
                 let old_construction = client.construction.clone();
                 let same_weights = client.loaded
                     && client.loaded_weights_fingerprint.is_some()
-                    && client.loaded_weights_fingerprint == config.weights_fingerprint;
+                    && client.loaded_weights_fingerprint == config.weights_fingerprint
+                    && client.loaded_lora_snapshot == config.lora_snapshot
+                    && client.loaded_lora_store == config.lora_store
+                    && client.loaded_lora_component.as_deref() == norm_lora_comp;
                 // When switching to a genuinely different LLM model (different or unknown weight
                 // fingerprint), release the previous construction BEFORE loading the replacement
                 // so `cozy-llama` never holds two 8–24 GiB models co-resident in VRAM.
@@ -1895,11 +1955,14 @@ impl CozyLlamaClient<LocalStream> {
                 client.construction = config.construction.clone();
                 client.loaded = false;
                 match release_res.and_then(|()| {
-                    client.handshake_inner(
+                    client.handshake_inner_with_lora(
                         config.model_snapshot.as_deref(),
                         config.model_store.as_deref(),
                         config.model_component.as_deref(),
                         config.weights_fingerprint.as_deref(),
+                        config.lora_snapshot.as_deref(),
+                        config.lora_store.as_deref(),
+                        config.lora_component.as_deref(),
                     )
                 }) {
                     Ok(()) => {
@@ -1935,6 +1998,9 @@ impl CozyLlamaClient<LocalStream> {
                         client.loaded_snapshot = None;
                         client.loaded_store = None;
                         client.loaded_component = None;
+                        client.loaded_lora_snapshot = None;
+                        client.loaded_lora_store = None;
+                        client.loaded_lora_component = None;
                         client.loaded_weights_fingerprint = None;
                         client.loaded_vram_bytes = 0;
                         return Err(other);
@@ -2961,6 +3027,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             loaded_snapshot: None,
             loaded_store: None,
             loaded_component: None,
+            loaded_lora_snapshot: None,
+            loaded_lora_store: None,
+            loaded_lora_component: None,
             loaded_weights_fingerprint: None,
             loaded_vram_bytes: 0,
             last_memory_snapshot: None,
@@ -3020,6 +3089,28 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         model_component: Option<&str>,
         weights_fingerprint: Option<&str>,
     ) -> Result<()> {
+        self.handshake_inner_with_lora(
+            model_snapshot,
+            model_store,
+            model_component,
+            weights_fingerprint,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handshake_inner_with_lora(
+        &mut self,
+        model_snapshot: Option<&Path>,
+        model_store: Option<&Path>,
+        model_component: Option<&str>,
+        weights_fingerprint: Option<&str>,
+        lora_snapshot: Option<&Path>,
+        lora_store: Option<&Path>,
+        lora_component: Option<&str>,
+    ) -> Result<()> {
         if !self.started {
             let hello = self.send_and_recv(&Command::Hello)?;
             if !hello.ok {
@@ -3071,21 +3162,38 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 .filter(|c| !c.is_empty())
                 .map(|c| vec![c.to_owned()])
                 .unwrap_or_default();
+            let mut models = vec![Binding {
+                model_class: "CozyLlama".into(),
+                snapshot: snapshot.to_string_lossy().into_owned(),
+                store: model_store
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                components,
+                ..Default::default()
+            }];
+            if let Some(lora_snap) = lora_snapshot {
+                let lora_components = lora_component
+                    .filter(|c| !c.is_empty())
+                    .map(|c| vec![c.to_owned()])
+                    .unwrap_or_default();
+                models.push(Binding {
+                    model_class: "CozyLlamaLora".into(),
+                    snapshot: lora_snap.to_string_lossy().into_owned(),
+                    store: lora_store
+                        .or(model_store)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    components: lora_components,
+                    ..Default::default()
+                });
+            }
             let load = self.send_and_recv(&Command::Load(Box::new(Load {
                 construction: self.construction.clone(),
                 tensorfs: None,
                 actor: String::new(),
                 devices: self.devices.clone(),
                 sequence_parallel_degree: 1,
-                models: vec![Binding {
-                    model_class: "CozyLlama".into(),
-                    snapshot: snapshot.to_string_lossy().into_owned(),
-                    store: model_store
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    components,
-                    ..Default::default()
-                }],
+                models,
                 attention_pin: String::new(),
             })))?;
             if !load.ok {
@@ -3101,6 +3209,11 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             self.loaded_snapshot = Some(snapshot.to_path_buf());
             self.loaded_store = model_store.map(Path::to_path_buf);
             self.loaded_component = model_component
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            self.loaded_lora_snapshot = lora_snapshot.map(Path::to_path_buf);
+            self.loaded_lora_store = lora_store.map(Path::to_path_buf);
+            self.loaded_lora_component = lora_component
                 .filter(|c| !c.is_empty())
                 .map(str::to_owned);
             self.loaded_weights_fingerprint = weights_fingerprint.map(str::to_owned);
@@ -4749,6 +4862,85 @@ pub fn resolve_fibo2_upsampler_caption(
         }
     };
     fibo_2::clean_upsampler_caption_with_fallback(&raw_text, is_edit, Some(prompt))
+}
+
+/// Invoke Ideogram 4.6 dev's Magic Prompt LoRA (`ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0`
+/// baked onto `qwen/qwen3-vl-8b-instruct@0.1.1`) via `cozy-llama`'s `generate` endpoint.
+///
+/// Matches upstream `ideogram-ai/Ideogram-4.6-dev-prompt-enhancer/block.py` and
+/// `ideogram-oss/ideogram4.6/src/ideogram4/lora_magic_prompt.py`:
+/// - **Text-to-image** (`ref_images.is_empty()`): 2 LLM calls (`text_to_image_brief` ->
+///   `text_to_image_caption`), returning the compact schema-ordered JSON caption with
+///   `"aspect_ratio"` and `"bbox"` removed.
+/// - **Image-to-image / Edit** (`!ref_images.is_empty()`): 1 multimodal VLM call with
+///   shrunk reference images (`max_side <= 1024`) and original lowest-terms aspect ratios,
+///   returning compact `{"instruction_caption":{...}}` JSON (`target_canvas` removed).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_ideogram46_magic_prompt_caption(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    prompt: &str,
+    width: u32,
+    height: u32,
+    ref_images: &[(u32, u32, &[u8])],
+    systems: &ideogram_4_6::Ideogram46MagicPromptSystems,
+    seed: u64,
+) -> Result<String> {
+    let eff = config.with_env_defaults();
+    if eff.endpoint.is_none() && !eff.auto_spawn {
+        return Err(Error::Config(format!(
+            "Ideogram 4.6 Magic Prompt requires a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`)"
+        )));
+    }
+    let run_generate = |query: &LlmGenerateQuery| -> Result<String> {
+        match client_cache {
+            Some(slot) => {
+                slot.with_checked_out(|c| CozyLlamaClient::generate_caption_reusing(c, &eff, query))
+            }
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.generate_caption(query)
+            }
+        }
+    };
+
+    if !ref_images.is_empty() {
+        let mut ref_sizes = Vec::with_capacity(ref_images.len());
+        let mut llm_imgs = Vec::with_capacity(ref_images.len());
+        for &(w, h, rgb) in ref_images {
+            ref_sizes.push((w, h));
+            let (sw, sh) = ideogram_4_6::shrink_reference_dimensions(w, h);
+            let rgb_vec = if sw == w && sh == h {
+                rgb.to_vec()
+            } else {
+                let src_img =
+                    strassen_media::image::RgbImage::new(w as usize, h as usize, rgb.to_vec())
+                        .map_err(|e| Error::Media(format!("magic prompt reference image: {e}")))?;
+                ideogram_4_6::resize_rgb8_bicubic(&src_img, sw as usize, sh as usize).data
+            };
+            llm_imgs.push(LlmRgbImage::new(sw, sh, rgb_vec)?);
+        }
+        let chat_prompt = ideogram_4_6::format_magic_prompt_i2i_chat(
+            &systems.image_to_image,
+            prompt,
+            &ref_sizes,
+        )?;
+        let query = LlmGenerateQuery::ideogram46_magic_prompt(chat_prompt, llm_imgs, seed);
+        let raw_edit = run_generate(&query)?;
+        return ideogram_4_6::parse_magic_prompt_instruction_caption(&raw_edit);
+    }
+
+    let ar = ideogram_4_6::lowest_terms_aspect_ratio(width, height)?;
+    let brief_prompt = ideogram_4_6::format_magic_prompt_t2i_chat(&systems.t2i_brief, &ar, prompt);
+    let brief_query = LlmGenerateQuery::ideogram46_magic_prompt(brief_prompt, Vec::new(), seed);
+    let raw_brief = run_generate(&brief_query)?;
+    let brief = ideogram_4_6::parse_magic_prompt_brief(&raw_brief)?;
+
+    let caption_prompt =
+        ideogram_4_6::format_magic_prompt_t2i_chat(&systems.t2i_caption, &ar, &brief);
+    let caption_query = LlmGenerateQuery::ideogram46_magic_prompt(caption_prompt, Vec::new(), seed);
+    let raw_caption = run_generate(&caption_query)?;
+    ideogram_4_6::parse_magic_prompt_t2i_caption(&raw_caption)
 }
 
 /// Resolve `anima` Qwen3-0.6B `FinalNorm` hidden states via `cozy-llama` or precomputed

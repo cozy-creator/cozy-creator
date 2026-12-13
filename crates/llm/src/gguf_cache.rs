@@ -944,9 +944,18 @@ impl GgufWriteThroughSession {
     ///
     /// Any error logs a warning, removes the temp file on drop, and returns `None`.
     pub fn finish(
+        self,
+        checkpoint: &Checkpoint,
+        plan: &GgufMetadataPlan,
+    ) -> Option<GgufCacheWriteResult> {
+        self.finish_with_lora(checkpoint, plan, None)
+    }
+
+    pub fn finish_with_lora(
         mut self,
         checkpoint: &Checkpoint,
         plan: &GgufMetadataPlan,
+        lora: Option<&crate::lora::LoraOverlay>,
     ) -> Option<GgufCacheWriteResult> {
         if let Some(ref reason) = self.failed {
             tracing::warn!(
@@ -984,9 +993,12 @@ impl GgufWriteThroughSession {
                     }
                     staging.resize(nbytes, 0);
                 }
-                if let Err(err) =
-                    plan.read_tensor_bytes(checkpoint, &spec.llama_name, &mut staging[..nbytes])
-                {
+                if let Err(err) = plan.read_tensor_bytes_with_lora(
+                    checkpoint,
+                    lora,
+                    &spec.llama_name,
+                    &mut staging[..nbytes],
+                ) {
                     tracing::warn!(
                         tensor = %spec.llama_name,
                         error = %err,

@@ -3097,7 +3097,27 @@ pub mod live {
             plan: &GgufMetadataPlan,
             config: &EngineConfig,
             allocator: Option<Arc<AllocatorBridge>>,
+            cache_writer: Option<&mut crate::gguf_cache::GgufWriteThroughSession>,
+        ) -> Result<Self, EngineError> {
+            Self::load_from_checkpoint_with_cache_and_lora(
+                checkpoint,
+                plan,
+                config,
+                allocator,
+                cache_writer,
+                None,
+            )
+        }
+
+        /// Load a model directly from a TensorFS `cozytensors` checkpoint with optional PEFT
+        /// [`crate::lora::LoraOverlay`] baking and write-through GGUF disk caching.
+        pub fn load_from_checkpoint_with_cache_and_lora(
+            checkpoint: &Checkpoint,
+            plan: &GgufMetadataPlan,
+            config: &EngineConfig,
+            allocator: Option<Arc<AllocatorBridge>>,
             mut cache_writer: Option<&mut crate::gguf_cache::GgufWriteThroughSession>,
+            lora: Option<&crate::lora::LoraOverlay>,
         ) -> Result<Self, EngineError> {
             init_backend();
 
@@ -3126,10 +3146,11 @@ pub mod live {
 
                 let t_model = Instant::now();
                 let gguf = loader::live::build_gguf_context(plan)?;
-                let mut fill_ctx = loader::live::FillContext::new_with_cache(
+                let mut fill_ctx = loader::live::FillContext::new_with_cache_and_lora(
                     checkpoint,
                     plan,
                     cache_writer.as_deref_mut(),
+                    lora,
                 );
                 let mparams = build_model_params(&attempt_cfg);
 
@@ -6135,6 +6156,7 @@ mod tests {
         tensor_index.insert("token_embd.weight".to_owned(), 0);
         tensors.push(MappedTensor {
             llama_name: "token_embd.weight".to_owned(),
+            source_key: None,
             ggml_type_id: GGML_TYPE_BF16,
             ggml_type_name: "bf16".to_owned(),
             ne: vec![1024, 1024],
@@ -6150,6 +6172,7 @@ mod tests {
             tensor_index.insert(name.clone(), tensors.len());
             tensors.push(MappedTensor {
                 llama_name: name,
+                source_key: None,
                 ggml_type_id: GGML_TYPE_BF16,
                 ggml_type_name: "bf16".to_owned(),
                 ne: vec![1024, 1024],

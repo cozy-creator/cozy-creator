@@ -394,6 +394,17 @@ pub fn sanitize_component_name(name: &str) -> String {
 
 /// Compute the deterministic cache file path under `<root>/mmproj-cache/<header_sha256_hex>_<component>.gguf`.
 pub fn mmproj_cache_path(root: &Path, ck: &Checkpoint, component_name: &str) -> Result<PathBuf> {
+    mmproj_cache_path_with_lora(root, ck, component_name, None)
+}
+
+/// Compute the deterministic cache file path under `<root>/mmproj-cache/`, incorporating an
+/// optional LoRA weights fingerprint suffix when vision-tower LoRA deltas are baked in.
+pub fn mmproj_cache_path_with_lora(
+    root: &Path,
+    ck: &Checkpoint,
+    component_name: &str,
+    lora_fingerprint: Option<&str>,
+) -> Result<PathBuf> {
     if root.as_os_str().is_empty() {
         return Err(MmprojError::Io("executor root path must not be empty".into()));
     }
@@ -413,7 +424,18 @@ pub fn mmproj_cache_path(root: &Path, ck: &Checkpoint, component_name: &str) -> 
         )));
     }
     let safe_comp = sanitize_component_name(component_name);
-    let filename = format!("{digest}_{safe_comp}.gguf");
+    let filename = match lora_fingerprint {
+        Some(fp) if !fp.is_empty() && fp.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            let short = &fp[..fp.len().min(16)];
+            format!("{digest}_{safe_comp}_lora_{short}.gguf")
+        }
+        Some(fp) => {
+            return Err(MmprojError::Metadata(format!(
+                "LoRA fingerprint `{fp}` is not valid hexadecimal"
+            )));
+        }
+        None => format!("{digest}_{safe_comp}.gguf"),
+    };
     Ok(root.join(MMPROJ_CACHE_DIR).join(filename))
 }
 
@@ -1372,8 +1394,30 @@ pub fn ensure_cached_mmproj(
     component_name: Option<&str>,
     root: &Path,
 ) -> Result<MmprojSynthesisResult> {
+    ensure_cached_mmproj_with_lora(ck, component_name, None, root)
+}
+
+/// Ensure a valid, cached `mmproj` GGUF v3 file exists under `<root>/mmproj-cache/` for `ck`,
+/// baking any matching vision-tower PEFT LoRA deltas from `lora` in FP32 and isolating the
+/// cache filename by LoRA fingerprint when any vision tensor matches.
+pub fn ensure_cached_mmproj_with_lora(
+    ck: &Checkpoint,
+    component_name: Option<&str>,
+    lora: Option<&crate::lora::LoraOverlay>,
+    root: &Path,
+) -> Result<MmprojSynthesisResult> {
     let plan = build_mmproj_plan(ck, component_name)?;
-    let dest = mmproj_cache_path(root, ck, &plan.component_name)?;
+    let active_lora = lora.filter(|overlay| {
+        plan.tensors
+            .iter()
+            .any(|spec| overlay.matches_key(&spec.source_key))
+    });
+    let dest = mmproj_cache_path_with_lora(
+        root,
+        ck,
+        &plan.component_name,
+        active_lora.map(crate::lora::LoraOverlay::weights_fingerprint),
+    )?;
     let header_bytes = encode_mmproj_header(&plan)?;
     let expected_total_len = (header_bytes.len() as u64)
         .checked_add(plan.total_data_bytes)
@@ -1383,7 +1427,14 @@ pub fn ensure_cached_mmproj(
         return Ok(hit);
     }
 
-    write_mmproj_atomic(ck, &plan, &header_bytes, &dest, expected_total_len)
+    write_mmproj_atomic(
+        ck,
+        &plan,
+        active_lora,
+        &header_bytes,
+        &dest,
+        expected_total_len,
+    )
 }
 
 /// Synthesize an `mmproj` GGUF v3 file atomically to `dest_path` (always writing fresh via temp
@@ -1407,7 +1458,7 @@ pub fn synthesize_mmproj_file(
     let expected_total_len = (header_bytes.len() as u64)
         .checked_add(plan.total_data_bytes)
         .ok_or_else(|| MmprojError::Metadata("mmproj total file length overflow".into()))?;
-    write_mmproj_atomic(ck, &plan, &header_bytes, dest_path, expected_total_len)
+    write_mmproj_atomic(ck, &plan, None, &header_bytes, dest_path, expected_total_len)
 }
 
 fn try_validate_cached_file(
@@ -1502,6 +1553,7 @@ impl Drop for TempFileGuard {
 fn write_mmproj_atomic(
     ck: &Checkpoint,
     plan: &MmprojPlan,
+    lora: Option<&crate::lora::LoraOverlay>,
     header_bytes: &[u8],
     dest: &Path,
     expected_total_len: u64,
@@ -1551,7 +1603,7 @@ fn write_mmproj_atomic(
             )));
         }
 
-        encode_tensor_into(ck, &plan.component_name, spec, &mut staging_bytes)?;
+        encode_tensor_into(ck, &plan.component_name, spec, lora, &mut staging_bytes)?;
         if staging_bytes.len() as u64 != spec.nbytes {
             return Err(MmprojError::Metadata(format!(
                 "encoded `{}` byte length {} does not match planned {}",
@@ -1674,6 +1726,7 @@ fn encode_tensor_into(
     ck: &Checkpoint,
     component_name: &str,
     spec: &MmprojTensorSpec,
+    lora: Option<&crate::lora::LoraOverlay>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let tensor = ck.tensor(component_name, &spec.source_key)?;
@@ -1724,9 +1777,11 @@ fn encode_tensor_into(
         TensorTransform::Direct | TensorTransform::PermuteQk { .. } => {}
     }
 
-    // Fast path for direct F32/F16 plain tensors requiring no conversion or permutation.
+    // Fast path for direct F32/F16 plain tensors requiring no conversion, permutation, or LoRA baking.
+    let has_lora_match = lora.is_some_and(|l| l.matches_key(&spec.source_key));
     if matches!(spec.transform, TensorTransform::Direct)
         && spec.scale_key.is_none()
+        && !has_lora_match
         && matches!(tensor.body, Body::Data(_))
     {
         match (&tensor.dtype, spec.target_dtype) {
@@ -1747,6 +1802,16 @@ fn encode_tensor_into(
         .map_err(|e| wrap_mmproj_store_err(ck, component_name, &spec.source_key, e))?;
     let mut floats = decode_logical_bytes_to_f32(&tensor.dtype, &raw, &spec.source_key)?;
     apply_optional_scale(ck, component_name, spec, &tensor.shape, &mut floats)?;
+    if let Some(overlay) = lora {
+        overlay
+            .apply_delta_f32(&spec.source_key, &tensor.shape, &mut floats)
+            .map_err(|e| {
+                MmprojError::Metadata(format!(
+                    "bake vision LoRA `{}` -> `{}`: {e}",
+                    spec.source_key, spec.gguf_name
+                ))
+            })?;
+    }
     write_f32_slice_as_target(&floats, spec.target_dtype, out);
 
     if let TensorTransform::PermuteQk { heads } = spec.transform {
@@ -2935,5 +3000,90 @@ mod tests {
 
         assert!(!checkpoint_has_vision_encoder(&ck, None));
         assert!(build_mmproj_plan(&ck, None).is_err());
+    }
+
+    #[test]
+    fn ensure_cached_mmproj_with_lora_bakes_vision_delta_into_distinct_cache_file() {
+        let (_dir, ck) = make_qwen3vl_fixture("Qwen3VLForConditionalGeneration", 1, &[], false);
+        let root = tempfile::tempdir().unwrap();
+
+        // Build a matching LoRA checkpoint targeting `visual.blocks.0.attn.qkv` ([3*d, d] = [12, 4]).
+        let lora_dir = tempfile::tempdir().unwrap();
+        let lora_store = Store::open(lora_dir.path()).unwrap();
+        let mut lcb = ChunkBuilder::new();
+        // r = 2, alpha = 0.5 -> scale = 0.25. A = ones([2, 4]), B = ones([12, 2]) => delta = 0.25 * 2 = +0.5 everywhere!
+        lcb.push_f32(
+            "base_model.model.model.visual.blocks.0.attn.qkv.lora_A.weight",
+            vec![2, 4],
+            &[1.0; 8],
+        );
+        lcb.push_f32(
+            "base_model.model.model.visual.blocks.0.attn.qkv.lora_B.weight",
+            vec![12, 2],
+            &[1.0; 24],
+        );
+        let lora_chunk = lora_store.put_bytes(&lcb.buf).unwrap();
+        let mut lcfg = Config::new();
+        lcfg.insert("peft_type".into(), serde_json::json!("LORA"));
+        lcfg.insert("r".into(), serde_json::json!(2));
+        lcfg.insert("lora_alpha".into(), serde_json::json!(0.5));
+        let lora_header = Header::new(
+            vec![lora_chunk],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::default(),
+                config: lcfg,
+                tensors: lcb.tensors,
+                assets: BTreeMap::new(),
+                config_file: Some("adapter_config.json".into()),
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let lora_ref = lora_store
+            .put_bytes(&lora_header.to_cbor().unwrap())
+            .unwrap();
+        let lora_ck = lora_store.checkpoint(&lora_ref).unwrap();
+        let overlay = crate::lora::LoraOverlay::from_checkpoints(vec![(lora_ck, None)]).unwrap();
+
+        let base_res = ensure_cached_mmproj(&ck, Some("text_encoder"), root.path()).unwrap();
+        let lora_res =
+            ensure_cached_mmproj_with_lora(&ck, Some("text_encoder"), Some(&overlay), root.path())
+                .unwrap();
+
+        assert_ne!(
+            base_res.path, lora_res.path,
+            "LoRA-baked mmproj must never alias base mmproj cache path"
+        );
+        assert!(!lora_res.cache_hit);
+
+        // Second call with same LoRA hits disk cache.
+        let lora_res2 =
+            ensure_cached_mmproj_with_lora(&ck, Some("text_encoder"), Some(&overlay), root.path())
+                .unwrap();
+        assert_eq!(lora_res2.path, lora_res.path);
+        assert!(lora_res2.cache_hit);
+
+        // Compare `v.blk.0.attn_qkv.weight` in base vs LoRA mmproj: every element shifted by +0.5!
+        let base_gguf = parse_gguf_v3(&fs::read(&base_res.path).unwrap());
+        let lora_gguf = parse_gguf_v3(&fs::read(&lora_res.path).unwrap());
+        let base_qkv = base_gguf.tensors.get("v.blk.0.attn_qkv.weight").unwrap();
+        let lora_qkv = lora_gguf.tensors.get("v.blk.0.attn_qkv.weight").unwrap();
+        assert_eq!(base_qkv.bytes.len(), lora_qkv.bytes.len());
+        for (b_pair, l_pair) in base_qkv
+            .bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(lora_qkv.bytes.as_chunks::<2>().0.iter())
+        {
+            let bv = tensorfs::format::decode::elem::f16(u16::from_le_bytes(*b_pair));
+            let lv = tensorfs::format::decode::elem::f16(u16::from_le_bytes(*l_pair));
+            assert!(
+                ((lv - bv) - 0.5).abs() < 1e-2,
+                "expected +0.5 LoRA delta on vision qkv, got base={bv}, lora={lv}"
+            );
+        }
     }
 }

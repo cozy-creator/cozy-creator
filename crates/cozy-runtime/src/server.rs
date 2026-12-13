@@ -309,6 +309,8 @@ struct LoadedConstruction {
     edit_upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     expander_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    magic_prompt_lora_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)>,
     tokenizer: Option<Arc<Tokenizer>>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     tokenizer_2: Option<Arc<Tokenizer>>,
@@ -2454,6 +2456,12 @@ impl ExecutorSession {
         let mut upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
         let mut edit_upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
         let mut expander_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)> = None;
+        let mut magic_prompt_lora_binding: Option<(
+            PathBuf,
+            Option<PathBuf>,
+            String,
+            Arc<Checkpoint>,
+        )> = None;
         let mut tokenizer: Option<Arc<Tokenizer>> = None;
         let mut tokenizer_2: Option<Arc<Tokenizer>> = None;
         let mut first_arch_err: Option<Error> = None;
@@ -2689,6 +2697,21 @@ impl ExecutorSession {
                     Arc::clone(&ck),
                 ));
             }
+            if magic_prompt_lora_binding.is_none()
+                && slot_leaf_name(&slot_name) == "magic_prompt_lora"
+                && !binding.snapshot.is_empty()
+                && let Some(comp) = ck
+                    .header()
+                    .component("model")
+                    .or_else(|| ck.header().components().first())
+            {
+                magic_prompt_lora_binding = Some((
+                    PathBuf::from(&binding.snapshot),
+                    store_path.clone().or_else(|| self.config.root.clone()),
+                    comp.name.clone(),
+                    Arc::clone(&ck),
+                ));
+            }
             if tokenizer.is_none()
                 && let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding)
             {
@@ -2889,6 +2912,7 @@ impl ExecutorSession {
                 upsampler_binding,
                 edit_upsampler_binding,
                 expander_binding,
+                magic_prompt_lora_binding,
                 tokenizer,
                 tokenizer_2,
                 slots,
@@ -9261,7 +9285,72 @@ fn run_gpu_pipeline<W: Write + Send>(
                     })
                     .map(|(k, v)| (k.as_str(), &v.checkpoint)),
             );
-            let (images, cancelled, peak_vram_bytes) =
+            let mut active_magic_prompt = loaded
+                .magic_prompt_lora_binding
+                .as_ref()
+                .filter(|_| {
+                    !loaded.slots.keys().any(|k| {
+                        slot_leaf_name(k) == "magic_prompt_lora" && is_slot_unbound(invoke, k)
+                    })
+                })
+                .map(|(snap, store, comp, ck)| {
+                    crate::ideogram_4_6_app::Ideogram46MagicPromptSlot::from_checkpoint(
+                        snap.clone(),
+                        store.clone(),
+                        comp.clone(),
+                        ck,
+                    )
+                });
+            if active_magic_prompt.is_none() && ideogram46_extras.magic_prompt {
+                match open_invoke_source_checkpoints(
+                    invoke,
+                    &loaded.slots,
+                    loaded.store_root.as_deref(),
+                ) {
+                    Ok(source_slots) => {
+                        for (param, ck) in source_slots {
+                            if slot_leaf_name(&param) != "magic_prompt_lora" {
+                                continue;
+                            }
+                            let Some(manifest) = invoke.sources.get(&param) else {
+                                continue;
+                            };
+                            let Some(comp) = ck
+                                .header()
+                                .component("model")
+                                .or_else(|| ck.header().components().first())
+                            else {
+                                continue;
+                            };
+                            let store = invoke
+                                .store
+                                .clone()
+                                .or_else(|| {
+                                    loaded
+                                        .slots
+                                        .values()
+                                        .find_map(|s| s.store_path.clone())
+                                })
+                                .or_else(|| loaded.store_root.clone());
+                            active_magic_prompt = Some(
+                                crate::ideogram_4_6_app::Ideogram46MagicPromptSlot::from_checkpoint(
+                                    PathBuf::from(manifest.trim()),
+                                    store,
+                                    comp.name.clone(),
+                                    &ck,
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "ideogram-4-6 on_demand magic_prompt_lora open failed ({err}); rendering prompt as written"
+                        );
+                    }
+                }
+            }
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::ideogram_4_6_app::run_ideogram46_real_gpu_pipeline(
                     &invoke.request_id,
                     active_dit,
@@ -9276,6 +9365,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     params,
                     ideogram46_extras,
                     llm_cfg,
+                    active_magic_prompt.as_ref(),
                     llm_cache,
                     cancel_flag,
                     writer,
@@ -9283,7 +9373,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
-                rewritten_prompt: None,
+                rewritten_prompt,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -10629,6 +10719,7 @@ pub(crate) fn is_optional_companion_slot(slot_name: &str) -> bool {
             | "drafter"
             | "edit_model"
             | "edit_turbo_lora"
+            | "magic_prompt_lora"
             | "refiner"
     ) || leaf.starts_with("ip_adapter")
         || leaf.starts_with("control_")
@@ -15255,6 +15346,7 @@ mod tests {
             upsampler_binding: None,
             edit_upsampler_binding: None,
             expander_binding: None,
+            magic_prompt_lora_binding: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,
@@ -16944,6 +17036,7 @@ mod tests {
             upsampler_binding: None,
             edit_upsampler_binding: None,
             expander_binding: None,
+            magic_prompt_lora_binding: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,
@@ -17500,6 +17593,7 @@ mod tests {
             upsampler_binding: None,
             edit_upsampler_binding: None,
             expander_binding: None,
+            magic_prompt_lora_binding: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,
