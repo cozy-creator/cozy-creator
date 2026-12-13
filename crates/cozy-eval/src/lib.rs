@@ -93,6 +93,13 @@ pub use manifest::{
     primary_image_model_names, primary_model_names, primary_video_model_names, resolve_hub_dataset,
     resolve_hub_dataset_with, verify_file_sha256, verify_suite_references,
 };
+pub use metrics::clip::{
+    CLIP_BOS_TOKEN_ID, CLIP_EOS_TOKEN_ID, CLIP_IMAGE_MEAN, CLIP_IMAGE_STD,
+    CLIP_LAYER_NORM_EPS, CLIP_MAX_SEQUENCE_LENGTH, ClipActivation, ClipTextConfig, ClipTokenizer,
+    ClipVisionConfig, MAX_CLIP_SAFETENSORS_BYTES, NativeClipScorer, argmax_token_pos,
+    clip_cosine_similarity, clip_shortest_edge_resize_hw, l2_normalize_f64,
+    preprocess_clip_image_rgb_u8,
+};
 pub use metrics::face_id::{
     FaceIdScore, FaceIdScorer, FaceIdStatus, MatchedFacePair, NativeFaceIdScorer,
     PreAlignedArcFaceEmbedder, discover_face_id_weights, select_primary_face,
@@ -115,8 +122,12 @@ pub use metrics::video::{
     extract_video_data, probe_video_file, render_filmstrip, save_filmstrip_png,
 };
 pub use metrics::vlm_judge::{
-    CozyLlamaJudge, CozyLlamaTransport, VieScore, VieScoreJudge, VlmImage, VlmJudgeBackend,
-    VlmRequest, build_viescore_prompt, parse_viescore_response, strip_think_blocks,
+    CozyLlamaJudge, CozyLlamaTransport, CozyRunPromptInput, DEFAULT_COZY_VLM_BATCH_SIZE,
+    DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS,
+    MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge, VlmBackend, VlmBatchItem, VlmBatchMedia,
+    VlmImage, VlmJudgeBackend, VlmRequest, build_cozy_run_ask_payload,
+    build_cozy_run_vlm_command, build_viescore_prompt, parse_cozy_run_texts,
+    parse_viescore_response, strip_think_blocks, validate_vlm_machine, validate_vlm_target,
 };
 pub use metrics::{
     Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,

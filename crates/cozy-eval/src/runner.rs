@@ -205,7 +205,7 @@ fn resolve_canonical_with_missing_tail(path: &Path) -> Result<PathBuf> {
 
 /// Resolve `cozy_bin` to an absolute path when it contains a path separator (e.g. `./target/debug/cozy`),
 /// while preserving bare PATH-resolved executable names like `"cozy"`.
-fn resolve_cozy_bin(cozy_bin: &str) -> Result<String> {
+pub(crate) fn resolve_cozy_bin(cozy_bin: &str) -> Result<String> {
     let p = Path::new(cozy_bin);
     let has_separator = cozy_bin.contains('/') || cozy_bin.contains('\\') || p.components().count() > 1;
     if has_separator && p.is_relative() {

@@ -7,6 +7,7 @@
 //! - `admissible_lanes` (enforcing strict separation between [`EvalLane::PairedParity`] and
 //!   [`EvalLane::QualityBenchmark`] / [`EvalLane::TrainingTrajectory`]).
 
+pub mod clip;
 pub mod face_id;
 pub mod similarity;
 pub mod ssim;
