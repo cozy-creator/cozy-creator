@@ -401,6 +401,22 @@ impl Projects {
         drop(gone);
     }
 
+    /// Every currently open project (encrypted or plain) checkpoints and closes its SQLite
+    /// connections before Calcifer exits and detaches from live vault supervisors.
+    pub(crate) fn close_all_open(&self, until: Instant) {
+        let open: Vec<Arc<Project>> = self.now_open();
+        self.open.lock().expect("projects lock").clear();
+        for project in open {
+            if let Ok(mut model) = project.model.try_lock() { *model = None; }
+            if let Ok(mut told) = project.told.try_lock() { *told = None; }
+            crate::events::release_project_readers(&project.id);
+            crate::local_code::forget_readings(&project.id);
+            if let Err(error) = project.folder.close_connections(true, until) {
+                warn!(code = %error.code, "an open project didn't finish checkpointing as Calcifer stopped");
+            }
+        }
+    }
+
     /// Every project held after its last request let go, its connections closed and its WAL emptied first: Calcifer stops. Each waits
     /// for its database's uses in flight to end, up to the stop's deadline `until`, then is left with its WAL.
     pub(crate) fn close_lingering(&self, until: Instant) {
@@ -1364,9 +1380,9 @@ fn stamp(path: &FsPath) -> String {
     format!("{file}-{}-{}", modified.map_or(0, |since| since.as_nanos()), meta.len())
 }
 
-/// Takes up what an earlier Calcifer left in each plaintext project: runs not settled, outputs not exported, a walk that owes.
-/// Each project.db is read alone first, and only one with work left opens, which drives it. Nothing of it is kept outside the
-/// project. An encrypted project is locked after a restart: its runs go on on their machines and are taken up as it unlocks.
+/// Takes up what an earlier Calcifer left in each accessible project (plaintext projects and
+/// re-adopted unlocked encrypted projects): runs not settled, outputs not exported, a walk that
+/// owes. Locked encrypted projects stay closed until unlocked.
 pub(crate) fn resume(api: &Arc<Api>) {
     let known = api.calcifer.store().known_projects().unwrap_or_else(|e| {
         warn!("the projects to resume: {e}");
@@ -1375,9 +1391,20 @@ pub(crate) fn resume(api: &Arc<Api>) {
     let api = api.clone();
     tokio::spawn(async move {
         for entry in known {
-            if vault::encrypted(&entry.path) || !tokio::task::block_in_place(|| owes_work(&entry.path)) { continue; }
+            let db_dir = if vault::encrypted(&entry.path) {
+                if vault::locked_now(&entry.path) { continue; }
+                match vault::view(&entry.path) {
+                    Ok(view) => view,
+                    Err(_) => continue,
+                }
+            } else {
+                entry.path.clone()
+            };
+            if !tokio::task::block_in_place(|| owes_work(&db_dir)) { continue; }
             if let Err(error) = api.projects.store(&api, &entry.id).await {
                 warn!("resuming {}: {}", entry.path.display(), error.message);
+            } else if vault::encrypted(&entry.path) {
+                vault::stir();
             }
         }
     });

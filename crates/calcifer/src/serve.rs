@@ -285,7 +285,8 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     };
     crate::project::bind_calcifer(&home.calcifer()).map_err(failed)?;
     // Only the holder announces: its birth is what `Services::stop` must end.
-    Services::new(home, &loaded.user_home)
+    let services = Services::new(home, &loaded.user_home);
+    services
         .announce("calcifer")
         .map_err(|e| {
             failed(Error::new(
@@ -294,6 +295,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
                 e.to_string(),
             ))
         })?;
+    crate::project::vault::set_systemd_scope(services.available());
     for warning in &loaded.warnings {
         warn!("{warning}");
     }
@@ -352,6 +354,10 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
             shutdown_after_signal(stopping).await;
         });
     }
+    // Adopt live detached vault supervisors from an earlier Calcifer before publishing readiness
+    // so the very first request sees unlocked vaults immediately (Owner decision 2026-12-13, #4398).
+    tokio::task::block_in_place(|| crate::project::vault::adopt_live(&api));
+    steps.done("vaults");
     // The record before the first answer (cl-885): a client that reconnects across a restart with the last Calcifer's bearer is
     // refused, and finds this one's record, never none. Served first, a record that was slow to land (a busy disk) ended a watch.
     let holder = Holder {
@@ -415,11 +421,10 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
 
     api.stopped().await;
     crate::health::service_health(crate::health::HealthEvent::Stopping);
+    crate::project::vault::begin_shutdown();
     // What the stop waits for, each in order, is bounded by its deadline (`stop_deadline` ends what's left past it).
     let until = Instant::now() + STOP_WITHIN;
     stop_deadline(api.clone());
-    stop_step(StopStep::Views);
-    tokio::task::block_in_place(|| crate::project::vault::close_all(&api, until, true)).map_err(failed)?;
     stop_step(StopStep::Answers);
     if let Ok(Err(e)) = server.await {
         warn!("the API server ended: {e}");
@@ -429,10 +434,15 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     {
         warn!("the API server on ::1 ended: {e}");
     }
-    // Projects held after their last request close now, their WAL emptied, no request left to hold one again: a stop just after a
-    // request leaves no -wal or -shm in a person's folder, nor commits only there.
+    // Checkpoint open project SQLite connections (encrypted and plain) before detaching from live
+    // vault supervisors so no -wal/-shm is left uncheckpointed across restarts.
     stop_step(StopStep::Projects);
+    tokio::task::block_in_place(|| api.projects.close_all_open(until));
     tokio::task::block_in_place(|| api.projects.close_lingering(until));
+    // Owner decision (2026-12-13, #4398): detach handles to live vault supervisors without locking
+    // or unmounting them; they remain alive in the OS login session and self-enforce deadlines.
+    stop_step(StopStep::Views);
+    tokio::task::block_in_place(crate::project::vault::detach_all);
     stop_step(StopStep::Machines);
     tokio::task::block_in_place(|| machines.close());
     stop_step(StopStep::Store);
@@ -463,9 +473,10 @@ fn stop_step(step: StopStep) {
     STOP_STEP.store(step as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Past [`STOP_WITHIN`], the step still going is said in the health log, every encrypted view this Calcifer mounted is ended (its
-/// provider killed by its handle, its view unmounted), and Calcifer exits as stopped (an update's successor starts in its place). Its
-/// own thread: a wedged runtime can't hold it.
+/// Past [`STOP_WITHIN`], the step still going is said in the health log and Calcifer exits as
+/// stopped (an update's successor starts in its place). Live detached vault supervisors remain
+/// running and self-enforce their own deadlines. Runs on its own thread so a wedged runtime
+/// cannot hold it.
 fn stop_deadline(api: Arc<Api>) {
     let spawned = std::thread::Builder::new().name("stop-deadline".into()).spawn(move || {
         std::thread::sleep(STOP_WITHIN);
@@ -477,7 +488,6 @@ fn stop_deadline(api: Arc<Api>) {
             _ => "store",
         };
         crate::health::stop_late(step);
-        crate::project::vault::end_all_now();
         crate::health::service_health(crate::health::HealthEvent::Stopped);
         if api.updated() {
             let _ = successor();

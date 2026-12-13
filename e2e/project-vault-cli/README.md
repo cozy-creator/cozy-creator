@@ -25,7 +25,9 @@ The fixture covers an ordinary project, conversion, encrypted image/audio/video
 imports, a CRDT state edit and history, media decoding/seek, lock/read/fallback
 refusal, wrong credentials, recovery/passphrase replacement, full rekey, explicit
 in-place decryption, parallel manual locks, idle/absolute expiration, recovery
-of the new generation, and normal shutdown while still unlocked. It stops that
+of the new generation, and normal shutdown while still unlocked (Owner decision
+2026-12-13, #4398: detached mount supervisors survive Calcifer restarts and are
+re-adopted automatically, then sealed by explicit `cozy vault lock`). It stops that
 runner's Calcifer through its real authenticated graceful shutdown API, then
 scans global retained files (CAS, journals, databases and logs included) plus the
 encrypted backing for known synthetic canaries and credential strings. Only
@@ -45,11 +47,11 @@ two-second policy with status polling; desktop file reads do not automatically
 renew Calcifer activity.
 
 On UNIX the fixture also holds a real native media file descriptor and working
-directory across manual down and main-only SIGTERM (systemd mixed-mode semantics).
-Manual down must report Busy without closing mutation admission. SIGTERM must
-retain its stop intent, keep the provider alive until that reader releases it,
-then exit gracefully and reopen byte-identical media. No provider is mocked or
-force-unmounted; the owned reader exits through its normal stdin control.
+directory across main-only SIGTERM (Owner decision 2026-12-13, #4398). SIGTERM
+stops Calcifer cleanly while the detached vault supervisor keeps the mount alive
+for the active reader; restarting Calcifer re-adopts the live mount at the same
+view path with byte-identical media. No provider is mocked or force-unmounted;
+the owned reader exits through its normal stdin control.
 
 This fixture refuses to run outside an ephemeral GitHub Actions host, with a
 `COZY_HOME` override, or when PATH chooses a different Cozy executable.

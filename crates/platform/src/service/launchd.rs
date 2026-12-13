@@ -110,11 +110,16 @@ fn render(spec: &ServiceSpec) -> String {
         let log = string(&log.to_string_lossy());
         format!("<key>StandardOutPath</key>{log}<key>StandardErrorPath</key>{log}")
     });
+    let abandon = if spec.name == "calcifer" {
+        "<key>AbandonProcessGroup</key><true/>"
+    } else {
+        ""
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\"><dict><key>Label</key>{}<key>ProgramArguments</key><array>{arguments}</array>\
-         <key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>{log}\
+         <key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>{abandon}{log}\
          </dict></plist>\n",
         string(&label(&spec.name))
     )

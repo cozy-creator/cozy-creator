@@ -151,19 +151,13 @@ impl Api {
         self.down_inner(true).await
     }
 
-    async fn down_inner(self: &Arc<Self>, keep_admission_closed: bool) -> Result<Vec<String>, Error> {
-        // What a page typed in an encrypted project goes in before it locks, asked only while edits are admitted: a stop retried after a
-        // busy close keeps admission shut, and its pages' writes and answers would be refused.
+    async fn down_inner(self: &Arc<Self>, _keep_admission_closed: bool) -> Result<Vec<String>, Error> {
+        // What a page typed in an encrypted project goes in before Calcifer stops.
+        // Owner decision (2026-12-13, #4398): unlocked vaults are owned by detached supervisors
+        // and stay mounted across Calcifer restarts/shutdowns instead of closing here.
         if !*self.stopping.read().await { crate::project::vault::save_open().await; }
         let mut stopping = self.stopping.write().await;
-        let was_stopping = *stopping;
         *stopping = true;
-        // Each vault waits its turn as an explicit lock does: a person waits on `cozy restart`.
-        let until = std::time::Instant::now() + crate::project::vault::LOCK_DRAIN;
-        if let Err(error) = tokio::task::block_in_place(|| crate::project::vault::close_all(self, until, keep_admission_closed)) {
-            *stopping = was_stopping || keep_admission_closed;
-            return Err(error);
-        }
         let owed = self.calcifer.owed();
         drop(stopping);
         info!(owed = owed.len(), "down: stopping");

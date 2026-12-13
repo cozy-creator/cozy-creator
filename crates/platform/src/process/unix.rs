@@ -90,6 +90,68 @@ impl Detached {
     }
 }
 
+/// [`super::spawn_detached_piped`] on Unix: closes inherited descriptors past stdio and starts a
+/// new session (`setsid`) while preserving caller-configured stdio pipes.
+pub(super) fn spawn_detached_piped(command: &mut Command) -> io::Result<Child> {
+    // SAFETY: cloexec_from and setsid are async-signal-safe and touch no memory.
+    unsafe {
+        command.pre_exec(|| {
+            cloexec_from(3);
+            rustix::process::setsid()?;
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+fn session_signal_set() -> libc::sigset_t {
+    // SAFETY: plain-old-data filled by POSIX sigset helpers with valid signal numbers.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            libc::sigaddset(&mut set, signal);
+        }
+        set
+    }
+}
+
+pub(super) fn block_session_signals() -> io::Result<()> {
+    let set = session_signal_set();
+    // SAFETY: valid signal set on the stack; old mask is not requested.
+    answered(unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) })
+}
+
+pub(super) struct SessionExitGuard;
+
+pub(super) fn wait_session_exit() -> io::Result<SessionExitGuard> {
+    let set = session_signal_set();
+    loop {
+        let mut sig = 0;
+        // SAFETY: valid signal set and writable output int.
+        match answered(unsafe { libc::sigwait(&set, &mut sig) }) {
+            Ok(()) => return Ok(SessionExitGuard),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(super) fn reset_child_signals(command: &mut Command) {
+    // SAFETY: sigemptyset and pthread_sigmask are async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            answered(libc::pthread_sigmask(
+                libc::SIG_SETMASK,
+                &empty,
+                std::ptr::null_mut(),
+            ))
+        });
+    }
+}
+
 /// A session of its own: no terminal's hangup reaches it, and it leads its own group.
 pub(super) fn detach(program: &Path, args: &[OsString], log: Option<File>, dir: &Path) -> io::Result<Detached> {
     let mut command = Command::new(program);

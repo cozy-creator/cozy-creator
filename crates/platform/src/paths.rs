@@ -89,6 +89,11 @@ impl Home {
         self.calcifer().join("calcifer.lock")
     }
 
+    /// Live detached vault mount records (socket path, birth, deadlines, auth token; no keys).
+    pub fn vault_mounts(&self) -> PathBuf {
+        self.calcifer().join("vault-mounts")
+    }
+
     /// Engine's state, identity and logs when this computer is a machine.
     pub fn machine(&self) -> PathBuf {
         self.root.join("machine")
