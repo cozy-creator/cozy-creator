@@ -128,9 +128,11 @@ pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, 
     if matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return next.run(request).await;
     }
-    // Generic invocation already has its canonical journal key. Caching a
-    // preparing reply here would prevent its retry from ever submitting the call.
-    if request.uri().path().ends_with("/runs/submit") {return next.run(request).await;}
+    // Generic invocation already has its canonical journal key, and `/rewrite` streams SSE.
+    // Caching a preparing reply or buffering an SSE stream here would break streaming/retries.
+    if request.uri().path().ends_with("/runs/submit") || request.uri().path().ends_with("/rewrite") {
+        return next.run(request).await;
+    }
     let key = request.headers().get("idempotency-key").and_then(|v| v.to_str().ok()).map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned);
     let Some(key) = key else { return next.run(request).await };
     match tokio::spawn(crate::api::carry_ignored(async move { let _activity = activity; keyed(api, key, request, next).await })).await {

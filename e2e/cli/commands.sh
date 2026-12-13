@@ -735,10 +735,9 @@ J '.reasons | any(startswith("no lane of fitting/vae@0.1.0'"'"'s model fits"))' 
   || check "lane fit: its 8 MiB model wasn't told it doesn't fit 4 MiB: $(jq -c .reasons "$OUT/fit-model.json")"
 }
 
-# cl-900: descriptions are off for now (tools §9). A described picture's mention reaches its function with an empty description, and the
-# description stays in the project.
+# #4408 Phase 3 (lifted cl-900 pause): per-asset descriptions are forwarded in prompt references and stay stored in the project.
 no_descriptions() {
-step "a mention reaches its function with an empty description, and the stored one stays"
+step "a mention reaches its function with its stored description, and the stored one stays"
 local dir=$OUT/no-desc
 mkdir -p "$dir"
 ffmpeg -v error -y -f lavfi -i "color=c=orange:size=40x24" -frames:v 1 "$dir/described.png"
@@ -747,7 +746,7 @@ project_api "$RUN_PROJECT" /assets/described -X PATCH -H 'Content-Type: applicat
   || { check "descriptions: describe: $(head -c 300 "$OUT/no-desc-set.json")"; return; }
 if cell no-desc "$here/project/mentions.py/mentions" 'instructions=<described> waves'; then
   cozy --json --full run watch "$(cat "$OUT/no-desc.number")" --once | jq -c .request.input.instructions.references > "$OUT/no-desc-refs.json"
-  J 'length == 1 and .[0].key == "described" and .[0].description == "" and (.[0].file | startswith("sha256:"))' "$OUT/no-desc-refs.json" \
+  J 'length == 1 and .[0].key == "described" and .[0].description == "An orange card." and (.[0].file | startswith("sha256:"))' "$OUT/no-desc-refs.json" \
     || check "descriptions: <described> reached its function as $(cat "$OUT/no-desc-refs.json")"
 fi
 [ "$(row "$RUN_PROJECT" described .fields.description)" = '"An orange card."' ] || check "descriptions: the stored one is now $(row "$RUN_PROJECT" described .fields)"

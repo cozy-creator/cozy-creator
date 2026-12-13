@@ -617,7 +617,7 @@ impl Doc {
         let sent = |read: &Reading| {
             let held = now.iter().find(|held| held.asset == read.asset && held.number == read.number)?;
             let files: Vec<_> = held.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
-            let sends = if tool || read.asset == i { json!({"files": files}) } else { json!({"description": super::binder::OFF, "files": files}) };
+            let sends = if tool || read.asset == i { json!({"files": files}) } else { json!({"description": self.assets[read.asset].description, "files": files}) };
             Some(digest(&sends)[..READ_PART].to_owned())
         };
         let read = |read: &Reading| {
@@ -922,7 +922,7 @@ impl Doc {
         each_text(value, &mut walk);
     }
 
-    /// What each box asset `i` mentions sends, in `order`, by name: a text box its words, numbered on, and a box its files and (empty) description,
+    /// What each box asset `i` mentions sends, in `order`, by name: a text box its words, numbered on, and a box its files and description,
     /// of each version read. Calcifer's own tools read files alone.
     fn parts(&self, i: usize, reads: &[ReadNow], order: &mut Vec<Result<usize, String>>) -> Vec<(String, String)> {
         let tool = self.tool(i).is_some();
@@ -947,7 +947,7 @@ impl Doc {
                 None => {
                     let mut read: Vec<(Option<u32>, Value)> = reads.iter().filter(|read| read.asset == j).map(|read| {
                         let files: Vec<_> = read.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
-                        (read.number, if tool || j == i { json!({"files": files}) } else { json!({"description": super::binder::OFF, "files": files}) })
+                        (read.number, if tool || j == i { json!({"files": files}) } else { json!({"description": of.description, "files": files}) })
                     }).collect();
                     read.sort_by_key(|(number, _)| *number);
                     json!(read)
@@ -1377,5 +1377,62 @@ mod tests {
         assert!(doc_edit.not_there("edit:studo.1", &[], &lock).contains("did you mean <edit:studio.1>?"));
         let self_doc = make_doc("studio", "<edit:self> warm sunlight");
         assert!(self_doc.warnings.iter().any(|w| w.message.contains("<edit:self>") && w.message.contains("<edit:self.1>")));
+    }
+
+    #[test]
+    fn changing_asset_description_updates_downstream_reads_and_memo_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = format!("sha256:{}", "a".repeat(64));
+        let mut lock = Lock::default();
+        lock.asset_mut("hero", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), orig)]),
+            ..Default::default()
+        });
+
+        let build_doc = |desc: Option<&str>| {
+            let mut hero_fields = vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))];
+            if let Some(d) = desc {
+                hero_fields.push(("description".into(), json!(d)));
+            }
+            let written = Written {
+                head: vec![],
+                boxes: vec![
+                    Boxed { id: "hero-id".into(), name: "hero".into(), fields: hero_fields, at: None },
+                    Boxed {
+                        id: "shot-id".into(),
+                        name: "shot".into(),
+                        fields: vec![
+                            ("tool".into(), json!("minimax-h3/generate")),
+                            ("summary".into(), json!("<hero> walks across the bridge")),
+                        ],
+                        at: None,
+                    },
+                ],
+            };
+            Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap()
+        };
+
+        let doc_empty = build_doc(None);
+        let doc_desc1 = build_doc(Some("Red-haired ranger in a green cloak."));
+        let doc_desc2 = build_doc(Some("Silver-haired knight in dark steel armor."));
+
+        let hero_idx = doc_desc1.find("hero").unwrap();
+        assert_eq!(doc_desc1.flat_fields(hero_idx).get("description"), Some(&json!("Red-haired ranger in a green cloak.")));
+
+        let shot_empty = doc_empty.find("shot").unwrap();
+        let shot_desc1 = doc_desc1.find("shot").unwrap();
+        let shot_desc2 = doc_desc2.find("shot").unwrap();
+
+        let stand_empty = doc_empty.stand(&lock);
+        let stand_desc1 = doc_desc1.stand(&lock);
+        let stand_desc2 = doc_desc2.stand(&lock);
+
+        assert_ne!(stand_empty[shot_empty].inputs, stand_desc1[shot_desc1].inputs);
+        assert_ne!(stand_desc1[shot_desc1].inputs, stand_desc2[shot_desc2].inputs);
+        assert_ne!(
+            doc_empty.reads_of(shot_empty, &stand_empty[shot_empty].reads),
+            doc_desc1.reads_of(shot_desc1, &stand_desc1[shot_desc1].reads),
+        );
     }
 }
