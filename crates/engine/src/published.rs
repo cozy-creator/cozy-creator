@@ -1011,7 +1011,15 @@ impl Publisher {
             return Ok(None);
         };
         let catalog = service.engine.read_journal(|j| j.catalog())?;
-        let key = Self::resolution_key(&installation, request, &machine_row(&gpu), catalog)?;
+        let multi_gpu_group = plan_supports_multi_gpu_group(
+            service,
+            &gpu,
+            &installation,
+            &request.entrypoint,
+            request.gpus,
+            None,
+        );
+        let key = Self::resolution_key(&installation, request, &machine_row(&gpu, multi_gpu_group), catalog)?;
         let Some(id) = service.engine.read_journal(|j| j.resolution(actor, &key))? else {
             return Ok(None);
         };
@@ -1561,9 +1569,14 @@ impl Publisher {
             false => format!("preparing the plan for {}", request.package),
         });
         let native_executor = installation_native_executor(service, installation);
-        let multi_gpu_group = native_executor
-            .as_ref()
-            .map_or_else(|| installation_supports_multi_gpu_group(service, installation), crate::native_executor::NativeExecutor::supports_multi_gpu_group);
+        let multi_gpu_group = plan_supports_multi_gpu_group(
+            service,
+            gpu,
+            installation,
+            &request.entrypoint,
+            request.gpus,
+            native_executor.as_ref(),
+        );
         let plan = gpu
             .prepare_root(
                 installation,
@@ -1587,7 +1600,7 @@ impl Publisher {
             .map_err(io_failure)?;
         // One that left a slot unbound is made again by the next run: a model published since binds then.
         if plan.unbound.is_empty() {
-            let key = Self::resolution_key(installation, request, &machine_row(gpu), catalog).map_err(io_failure)?;
+            let key = Self::resolution_key(installation, request, &machine_row(gpu, multi_gpu_group), catalog).map_err(io_failure)?;
             let said = Value::from(warnings.clone()).to_string();
             service
                 .engine
@@ -1611,9 +1624,14 @@ impl Publisher {
         let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.caller_id(&request.run), ..Default::default() };
         let Granted { grants, unbound, .. } = self.grants(service, &gpu, installation, request, &job)?;
         let native_executor = installation_native_executor(service, installation);
-        let multi_gpu_group = native_executor
-            .as_ref()
-            .map_or_else(|| installation_supports_multi_gpu_group(service, installation), crate::native_executor::NativeExecutor::supports_multi_gpu_group);
+        let multi_gpu_group = plan_supports_multi_gpu_group(
+            service,
+            &gpu,
+            installation,
+            &request.entrypoint,
+            request.gpus,
+            native_executor.as_ref(),
+        );
         let plan = gpu
             .prepare_root(
                 installation,
@@ -1650,7 +1668,9 @@ impl Publisher {
             ))?;
         // The GPUs the call runs on (none for `accelerator=False`): what its models resolve for.
         let entry = api::interface::entrypoint(&interface, &request.entrypoint).cloned().unwrap_or_default();
-        let multi_gpu_group = installation_supports_multi_gpu_group(service, installation);
+        let multi_gpu_group = gpu.width() > 1
+            && gpu.degree_capped_quiet(&entry, request.gpus, true) > 1
+            && installation_supports_multi_gpu_group(service, gpu, installation);
         let degree = gpu.degree_capped(&entry, request.gpus, multi_gpu_group);
         let hardware = gpu.hardware(degree);
         let main = main_model(&slots);
@@ -1831,9 +1851,15 @@ fn stale(read_ms: i64) -> bool {
     crate::machine::lifecycle::now_ms() - read_ms >= FRESH.as_millis() as i64
 }
 
-/// The machine's GPUs as a held resolution is keyed by: how many, and what they run.
-fn machine_row(gpu: &Pool) -> String {
-    format!("{}x{:?}", gpu.width(), gpu.gpus(gpu.width() as u32))
+/// The machine's GPUs as a held resolution is keyed by: how many, what they run, and whether
+/// multi-GPU gang scheduling is active for this plan (separating legacy single-lane cached
+/// `degree=1` plans from multi-lane `cozy-runtime` Ulysses gang plans).
+fn machine_row(gpu: &Pool, multi_gpu_group: bool) -> String {
+    if multi_gpu_group {
+        format!("{}x{:?}:mg=1", gpu.width(), gpu.gpus(gpu.width() as u32))
+    } else {
+        format!("{}x{:?}", gpu.width(), gpu.gpus(gpu.width() as u32))
+    }
 }
 
 /// Where a held resolution's precision warnings are journaled.
@@ -3122,14 +3148,42 @@ fn installation_native_executor(
         .ok()
 }
 
-fn installation_supports_multi_gpu_group(service: &Service, installation: &Installation) -> bool {
+fn plan_supports_multi_gpu_group(
+    service: &Service,
+    gpu: &Pool,
+    installation: &Installation,
+    entrypoint: &str,
+    gpus: u32,
+    native_executor: Option<&crate::native_executor::NativeExecutor>,
+) -> bool {
+    if gpu.width() <= 1 {
+        return false;
+    }
+    let could_use_multi_gpu = serde_json::from_slice::<Value>(&installation.interface)
+        .ok()
+        .and_then(|iface| api::interface::entrypoint(&iface, entrypoint).cloned())
+        .is_some_and(|entry| gpu.degree_capped_quiet(&entry, gpus, true) > 1);
+    if !could_use_multi_gpu {
+        return false;
+    }
+    native_executor.map_or_else(
+        || installation_supports_multi_gpu_group(service, gpu, installation),
+        |native| gpu.supports_multi_gpu_for_native(Some(native)),
+    )
+}
+
+fn installation_supports_multi_gpu_group(
+    service: &Service,
+    gpu: &Pool,
+    installation: &Installation,
+) -> bool {
     if !installation.generation.is_empty() {
         if let Ok(record) = service.catalog.record(&installation.generation) {
-            return record.supports_multi_gpu_group();
+            return gpu.supports_multi_gpu_for(&record);
         }
     }
     match crate::native_executor::NativeDiscovery::from_env().select(&installation.package) {
-        Ok(native) => native.supports_multi_gpu_group(),
+        Ok(native) => gpu.supports_multi_gpu_for_native(Some(&native)),
         Err(_) => true,
     }
 }
@@ -3906,5 +3960,119 @@ mod tests {
             !outer_slots.iter().any(|s| s["path"] == "outer.models.unused"),
             "transitive needs:\"false\" slot must be skipped: {outer_slots:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_supports_multi_gpu_group_gates_malformed_entries_and_machine_row_separates_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let service = Service::open(
+            &dir.path().join("service"),
+            &dir.path().join("gens"),
+            2,
+            store.clone(),
+        )
+        .expect("service");
+        let cfg_2gpu: crate::gpu_service::GpuConfig =
+            serde_json::from_value(json!({ "devices": "0,1" })).expect("2-gpu config");
+        let pool_2gpu = Pool::new(&dir.path().join("pool-2gpu"), cfg_2gpu, store.clone()).expect("pool 2gpu");
+        let cfg_1gpu: crate::gpu_service::GpuConfig =
+            serde_json::from_value(json!({ "devices": "0" })).expect("1-gpu config");
+        let pool_1gpu = Pool::new(&dir.path().join("pool-1gpu"), cfg_1gpu, store).expect("pool 1gpu");
+
+        let multi_bin =
+            crate::gpu_service::node_daemon_tests::write_mock_cozy_runtime(dir.path(), "mock-multi", 1);
+        let legacy_bin =
+            crate::gpu_service::node_daemon_tests::write_mock_cozy_runtime(dir.path(), "mock-legacy", 0);
+        let multi_native = crate::native_executor::NativeExecutor::Strassen(multi_bin.clone());
+        let legacy_native = crate::native_executor::NativeExecutor::Strassen(legacy_bin.clone());
+
+        let ulysses_interface = serde_json::to_vec(&json!({
+            "format": "cozy.package.interface/1",
+            "application": "demo:app",
+            "entrypoints": [
+                {
+                    "name": "generate",
+                    "models": [
+                        {
+                            "path": "generate.models.base",
+                            "class": "UlyssesModel",
+                            "sequence_parallel": { "degrees": [2, 4] }
+                        }
+                    ]
+                },
+                {
+                    "name": "single",
+                    "models": [
+                        { "path": "single.models.base", "class": "SingleModel" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let valid_inst = Installation {
+            actor: "actor".into(),
+            alias: "hub-demo".into(),
+            package: "_/demo".into(),
+            release: "0.1.0".into(),
+            interface: ulysses_interface,
+            ..Default::default()
+        };
+        let corrupt_inst = Installation {
+            interface: b"{not valid json".to_vec(),
+            ..valid_inst.clone()
+        };
+
+        // Malformed interface, missing entrypoint, 1-GPU pool, and single-GPU-only entrypoint
+        // MUST all return `false` WITHOUT spawning/probing a node daemon.
+        assert!(!plan_supports_multi_gpu_group(&service, &pool_2gpu, &corrupt_inst, "generate", 2, Some(&multi_native)));
+        assert!(!plan_supports_multi_gpu_group(&service, &pool_2gpu, &valid_inst, "missing_ep", 2, Some(&multi_native)));
+        assert!(!plan_supports_multi_gpu_group(&service, &pool_1gpu, &valid_inst, "generate", 2, Some(&multi_native)));
+        assert!(!plan_supports_multi_gpu_group(&service, &pool_2gpu, &valid_inst, "single", 2, Some(&multi_native)));
+        assert!(
+            pool_2gpu.node_daemon_pid_for(&multi_bin).is_none(),
+            "malformed/missing/single-GPU plan checks must never trigger a node daemon probe"
+        );
+
+        // Ulysses entrypoint on a cold 2-GPU pool with multi-lane binary unlocks `true` on Run #1.
+        assert!(plan_supports_multi_gpu_group(&service, &pool_2gpu, &valid_inst, "generate", 2, Some(&multi_native)));
+        assert!(pool_2gpu.node_daemon_pid_for(&multi_bin).is_some());
+
+        // Legacy single-lane binary safely returns `false` and leaves no daemon PID.
+        assert!(!plan_supports_multi_gpu_group(&service, &pool_2gpu, &valid_inst, "generate", 2, Some(&legacy_native)));
+        assert!(pool_2gpu.node_daemon_pid_for(&legacy_bin).is_none());
+
+        // `machine_row(gpu, true)` vs `machine_row(gpu, false)` must produce distinct cache keys
+        // so stale `degree=1` resolutions never shadow multi-lane Ulysses plans.
+        let row_single = machine_row(&pool_2gpu, false);
+        let row_multi = machine_row(&pool_2gpu, true);
+        assert_ne!(row_single, row_multi);
+        assert!(row_multi.ends_with(":mg=1"));
+        assert!(!row_single.ends_with(":mg=1"));
+        let req = Request {
+            run: String::new(),
+            source: None,
+            package: "_/demo".into(),
+            release: String::new(),
+            digest: String::new(),
+            installed: None,
+            owner: String::new(),
+            providers: Providers::default(),
+            entrypoint: "generate".into(),
+            choices: Vec::new(),
+            gpus: 2,
+            lane: String::new(),
+            order: 0,
+            card: None,
+            wasm_object: None,
+        };
+        let key_single = Publisher::resolution_key(&valid_inst, &req, &row_single, 1).unwrap();
+        let key_multi = Publisher::resolution_key(&valid_inst, &req, &row_multi, 1).unwrap();
+        assert_ne!(key_single, key_multi);
+
+        pool_2gpu.stop().expect("stop 2gpu pool");
+        pool_1gpu.stop().expect("stop 1gpu pool");
     }
 }

@@ -1288,13 +1288,28 @@ struct NodeDaemonEntry {
     state: Mutex<Option<NodeDaemonState>>,
 }
 
+/// Cooldown after a failed cold multi-lane capability probe before another speculative probe
+/// retries the same binary (bypassed by actual run launches in `open_node_daemon_lane` and
+/// cleared by `retire_native_executors` on Strassen hot-swap).
+const NODE_DAEMON_PROBE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
 enum NodeDaemonState {
     Active {
         control: Box<DeviceExecutor>,
         seal: Seal,
         _dir: File,
+        wake_attached: bool,
     },
+    /// Binary previously negotiated `Hello::multi_lane > 0` on this pool and its daemon was later
+    /// retired or reaped; read-only/cached dispatch checks stay multi-GPU until hot-swap
+    /// (`retire_native_executors`) clears `node_daemons`.
+    MultiLaneKnown,
     LegacySingleLane,
+    /// A speculative cold capability probe failed to spawn or complete `Hello`; suppresses
+    /// repeated spawn storms during [`NODE_DAEMON_PROBE_COOLDOWN`].
+    ProbeFailed {
+        at: Instant,
+    },
 }
 
 pub(crate) struct Pool {
@@ -3283,6 +3298,16 @@ impl Pool {
     fn idle_handles(&self) -> Vec<std::fs::File> {
         let mut handles: Vec<_> = self.sessions.lock().unwrap().values().filter_map(|s| s.executor.observer_pidfd().ok()).collect();
         handles.extend(self.deviceless.lock().unwrap().iter().filter_map(|s| s.executor.observer_pidfd().ok()));
+        let daemons: Vec<Arc<NodeDaemonEntry>> =
+            self.node_daemons.lock().unwrap().values().cloned().collect();
+        for entry in daemons {
+            let state = entry.state.lock().unwrap();
+            if let Some(NodeDaemonState::Active { control, .. }) = state.as_ref() {
+                if let Ok(fd) = control.observer_pidfd() {
+                    handles.push(fd);
+                }
+            }
+        }
         handles
     }
     /// Idle executors that exited leave the pool, and their processes are reaped as they go.
@@ -3303,56 +3328,171 @@ impl Pool {
         for (plan, start, birth) in gone {
             self.retire_returned(&plan, start, &[birth]);
         }
+        let daemons: Vec<Arc<NodeDaemonEntry>> =
+            self.node_daemons.lock().unwrap().values().cloned().collect();
+        for entry in daemons {
+            let dead_control = {
+                let mut state = entry.state.lock().unwrap();
+                match state.as_ref() {
+                    Some(NodeDaemonState::Active { control, .. }) if !control.is_alive() => {
+                        match std::mem::replace(&mut *state, Some(NodeDaemonState::MultiLaneKnown)) {
+                            Some(NodeDaemonState::Active { control, .. }) => Some(control),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(control) = dead_control {
+                let dead_birth = control.birth.clone();
+                tracing::warn!(
+                    pid = dead_birth.pid,
+                    "reaping exited idle node-wide cozy-runtime daemon"
+                );
+                let _ = control.terminate();
+                self.purge_dead_node_daemon(&dead_birth);
+            }
+        }
     }
     /// A call's degree as its declaration, this machine, and `generation`'s executor set it:
     /// 0 for `accelerator=False` or a machine with no GPU, else its constructed slots' group,
     /// or the GPUs a call that constructs nothing asks for (one by default), up to what the
     /// machine and executor support. Legacy single-GPU-process native Strassen (`cozy-runtime`)
-    /// binaries cap their scheduled degree to `1`; once a node-wide multi-lane `cozy-runtime`
-    /// daemon advertises `Hello::multi_lane > 0`, multi-GPU Ulysses degrees (`2/4/8`) unlock
-    /// automatically.
+    /// binaries cap their scheduled degree to `1`; multi-lane `cozy-runtime` daemons advertising
+    /// `Hello::multi_lane > 0` unlock multi-GPU Ulysses degrees (`2/4/7/8`) on Run #1 via lazy
+    /// `Hello` probing.
     pub(crate) fn degree_for(
         &self,
         entry: &serde_json::Value,
         generation: Option<&crate::catalog::Generation>,
         wanted: u32,
     ) -> u32 {
-        let multi_gpu = generation.is_none_or(|g| self.supports_multi_gpu_for(g));
+        self.degree_for_with_probe(entry, generation, wanted, true)
+    }
+
+    /// Read-only/non-blocking variant of [`Self::degree_for`] that uses only cached multi-lane
+    /// daemon state and never spawns a subprocess (safe under `Service::stopped` and read-only
+    /// status/queue polls).
+    pub(crate) fn degree_for_cached(
+        &self,
+        entry: &serde_json::Value,
+        generation: Option<&crate::catalog::Generation>,
+        wanted: u32,
+    ) -> u32 {
+        self.degree_for_with_probe(entry, generation, wanted, false)
+    }
+
+    fn degree_for_with_probe(
+        &self,
+        entry: &serde_json::Value,
+        generation: Option<&crate::catalog::Generation>,
+        wanted: u32,
+        allow_probe: bool,
+    ) -> u32 {
+        let max_degree = self.degree_capped_quiet(entry, wanted, true);
+        let multi_gpu = max_degree > 1
+            && generation.is_none_or(|g| self.supports_multi_gpu_for_with_probe(g, allow_probe));
         self.degree_capped(entry, wanted, multi_gpu)
     }
 
     /// True when `generation` can schedule multi-GPU groups (`degree > 1`) on this pool:
     /// either the executor family natively spawns follower groups (`Llm`), OR this pool has
-    /// negotiated `Hello::multi_lane > 0` with a live node-wide `cozy-runtime` daemon for
+    /// negotiated `Hello::multi_lane > 0` with a node-wide `cozy-runtime` daemon for
     /// `generation`'s Strassen binary.
     pub(crate) fn supports_multi_gpu_for(&self, generation: &crate::catalog::Generation) -> bool {
-        if generation.supports_multi_gpu_group() {
-            return true;
-        }
-        match generation.native_executor.as_ref() {
+        self.supports_multi_gpu_for_with_probe(generation, true)
+    }
+
+    /// Read-only/non-blocking variant of [`Self::supports_multi_gpu_for`] that checks only cached
+    /// multi-lane capability and never spawns a subprocess.
+    pub(crate) fn supports_multi_gpu_cached(&self, generation: &crate::catalog::Generation) -> bool {
+        self.supports_multi_gpu_for_with_probe(generation, false)
+    }
+
+    fn supports_multi_gpu_for_with_probe(
+        &self,
+        generation: &crate::catalog::Generation,
+        allow_probe: bool,
+    ) -> bool {
+        self.supports_multi_gpu_for_native_with_probe(generation.native_executor.as_ref(), allow_probe)
+    }
+
+    /// Like [`Self::supports_multi_gpu_for`], taking the resolved native executor directly
+    /// (used during plan preparation before a generation record is loaded).
+    pub(crate) fn supports_multi_gpu_for_native(
+        &self,
+        native: Option<&crate::native_executor::NativeExecutor>,
+    ) -> bool {
+        self.supports_multi_gpu_for_native_with_probe(native, true)
+    }
+
+    fn supports_multi_gpu_for_native_with_probe(
+        &self,
+        native: Option<&crate::native_executor::NativeExecutor>,
+        allow_probe: bool,
+    ) -> bool {
+        match native {
+            None => true,
+            Some(exec) if exec.supports_multi_gpu_group() => true,
             Some(crate::native_executor::NativeExecutor::Strassen(bin)) => {
-                self.node_daemon_supports_multi_lane(bin)
+                self.node_daemon_supports_multi_lane(bin, allow_probe)
             }
-            _ => false,
+            Some(_) => false,
         }
     }
 
-    /// True when a live node-wide `cozy-runtime` daemon for `binary` has negotiated
-    /// `Hello::multi_lane > 0` on this pool.
-    pub(crate) fn node_daemon_supports_multi_lane(&self, binary: &Path) -> bool {
-        let canonical = fs::canonicalize(binary)
-            .unwrap_or_else(|_| binary.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
+    /// True when a node-wide `cozy-runtime` daemon for `binary` supports `Hello::multi_lane > 0`
+    /// on this multi-GPU pool.
+    ///
+    /// When `allow_probe` is `true`, a fresh multi-GPU pool before Run #1 has spawned any lane
+    /// (or after a daemon was retired/exited) lazily ensures/probes the node daemon once (`Hello`
+    /// handshake only, zero GPU memory) so Run #1 immediately unlocks multi-GPU Ulysses gang
+    /// scheduling (`degree > 1`), while legacy single-lane binaries (`Hello::multi_lane == 0`)
+    /// are cached as `LegacySingleLane` and safely fall back to `degree = 1`. When `allow_probe`
+    /// is `false`, returns cached capability only without spawning any subprocess.
+    pub(crate) fn node_daemon_supports_multi_lane(&self, binary: &Path, allow_probe: bool) -> bool {
+        if self.stopped.load(Ordering::Acquire) || self.devices.len() <= 1 {
+            return false;
+        }
+        let canonical_path = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+        let canonical = canonical_path.to_string_lossy().into_owned();
         let entry = {
             let map = self.node_daemons.lock().unwrap();
             map.get(&canonical).cloned()
         };
-        let Some(entry) = entry else {
+        if let Some(entry) = entry {
+            let state = entry.state.lock().unwrap();
+            match state.as_ref() {
+                Some(NodeDaemonState::Active { control, .. }) if control.is_alive() => return true,
+                Some(NodeDaemonState::Active { .. }) | Some(NodeDaemonState::MultiLaneKnown)
+                    if !allow_probe =>
+                {
+                    return true;
+                }
+                Some(NodeDaemonState::LegacySingleLane) => return false,
+                Some(NodeDaemonState::ProbeFailed { at })
+                    if !allow_probe || at.elapsed() < NODE_DAEMON_PROBE_COOLDOWN =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if !allow_probe || !canonical_path.is_file() {
             return false;
-        };
-        let state = entry.state.lock().unwrap();
-        matches!(*state, Some(NodeDaemonState::Active { .. }))
+        }
+        match self.ensure_node_daemon_for_binary(None, None, &canonical, &canonical_path, true) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) => {
+                tracing::debug!(
+                    binary = %canonical,
+                    error = %err,
+                    "node-wide cozy-runtime multi-lane capability probe failed; capping to degree=1"
+                );
+                false
+            }
+        }
     }
 
     /// Compute a call's degree with an explicit `multi_gpu_group` capability flag.
@@ -3361,6 +3501,27 @@ impl Pool {
         entry: &serde_json::Value,
         wanted: u32,
         multi_gpu_group: bool,
+    ) -> u32 {
+        self.degree_capped_inner(entry, wanted, multi_gpu_group, true)
+    }
+
+    /// Quiet variant of [`Self::degree_capped`] used for speculative multi-GPU eligibility checks
+    /// so we never emit duplicate or conflicting warnings before the final degree is resolved.
+    pub(crate) fn degree_capped_quiet(
+        &self,
+        entry: &serde_json::Value,
+        wanted: u32,
+        multi_gpu_group: bool,
+    ) -> u32 {
+        self.degree_capped_inner(entry, wanted, multi_gpu_group, false)
+    }
+
+    fn degree_capped_inner(
+        &self,
+        entry: &serde_json::Value,
+        wanted: u32,
+        multi_gpu_group: bool,
+        warn: bool,
     ) -> u32 {
         let available = if multi_gpu_group {
             self.devices.len()
@@ -3374,7 +3535,7 @@ impl Pool {
             _ if available == 0 => 0,
             // It constructs nothing: the GPUs it asks for, held by its one process, up to what there are.
             _ if constructed.is_empty() => {
-                if wanted as usize > available {
+                if warn && wanted as usize > available {
                     tracing::warn!("{wanted} GPUs asked of a machine/executor supporting {available}: it runs on {available}");
                 }
                 wanted.clamp(1, available as u32)
@@ -3387,14 +3548,48 @@ impl Pool {
     /// constructed slots' groups; a deviceless root's, the groups of the calls it makes. A count
     /// asked for is the one width, as near it as it goes. None: it holds no GPU.
     pub(crate) fn widths(&self, entry: &serde_json::Value, generation: &crate::catalog::Generation, wanted: u32) -> Vec<u32> {
-        let available = if self.supports_multi_gpu_for(generation) {
+        self.widths_with_probe(entry, generation, wanted, true)
+    }
+
+    /// Read-only/non-blocking variant of [`Self::widths`] that never spawns a subprocess
+    /// (used by status/watch/keepalive/queue-estimation polls and while holding `Service::stopped`).
+    pub(crate) fn widths_cached(&self, entry: &serde_json::Value, generation: &crate::catalog::Generation, wanted: u32) -> Vec<u32> {
+        self.widths_with_probe(entry, generation, wanted, false)
+    }
+
+    fn widths_with_probe(
+        &self,
+        entry: &serde_json::Value,
+        generation: &crate::catalog::Generation,
+        wanted: u32,
+        allow_probe: bool,
+    ) -> Vec<u32> {
+        let models: Vec<_> = (entry.get("models").and_then(serde_json::Value::as_array).into_iter().flatten())
+            .filter(|model| constructed(model)).cloned().collect();
+        let max_degree = self.degree_capped_quiet(entry, wanted, true);
+        let has_calls = entry
+            .get("calls")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|calls| !calls.is_empty());
+        let could_use_multi_gpu = self.devices.len() > 1
+            && (max_degree > 1
+                || (max_degree == 0
+                    && has_calls
+                    && (wanted > 1
+                        || (wanted == 0
+                            && generation
+                                .groups_for_available(self.devices.len())
+                                .iter()
+                                .any(|&d| d > 1)))));
+        let multi_gpu =
+            could_use_multi_gpu && self.supports_multi_gpu_for_with_probe(generation, allow_probe);
+        let available = if multi_gpu {
             self.devices.len()
         } else {
             self.devices.len().min(1)
         };
-        let models: Vec<_> = (entry.get("models").and_then(serde_json::Value::as_array).into_iter().flatten())
-            .filter(|model| constructed(model)).cloned().collect();
-        match self.degree_for(entry, Some(generation), wanted) {
+        let degree = self.degree_capped(entry, wanted, multi_gpu);
+        match degree {
             0 if available == 0 => vec![],
             0 if wanted > 0 => vec![wanted.min(available as u32)],
             0 => generation.groups_for_available(available),
@@ -4028,8 +4223,10 @@ impl Pool {
         };
         // Legacy single-GPU-process executors cap multi-GPU plans to 1 GPU before placement;
         // multi-lane node-wide `cozy-runtime` daemons (`Hello::multi_lane > 0`) support in-process
-        // multi-GPU Ulysses gangs (`degree > 1`).
-        let plan = if !self.supports_multi_gpu_for(&held.record) && plan.degree > 1 {
+        // multi-GPU Ulysses gangs (`degree > 1`). Use cached capability state here because
+        // `dispatch()` runs under `Service::stopped` and must never block on a subprocess spawn
+        // (`Runs::prepare()` / `published.rs` already probed before queuing).
+        let plan = if !self.supports_multi_gpu_cached(&held.record) && plan.degree > 1 {
             plan.at(1)?
         } else {
             plan
@@ -4041,7 +4238,7 @@ impl Pool {
                 let root_width = self.allocations.width(root).min(self.devices.len());
                 let affinity_plan = if root_width > 0 && plan.degree as usize > root_width && !plan.slots.is_empty() {
                     let entry = api::interface::entrypoint(&held.record.interface, &record.invocation.entrypoint);
-                    plan.clone().at(entry.map_or(1, |entry| self.degree_for(entry, Some(&held.record), root_width as u32)))?
+                    plan.clone().at(entry.map_or(1, |entry| self.degree_for_cached(entry, Some(&held.record), root_width as u32)))?
                 } else {
                     plan.clone()
                 };
@@ -4061,7 +4258,7 @@ impl Pool {
         let plan = match &lane {
             Some(lane) if plan.degree as usize > lane.len() && !plan.slots.is_empty() => {
                 let entry = api::interface::entrypoint(&held.record.interface, &record.invocation.entrypoint);
-                plan.at(entry.map_or(1, |entry| self.degree_for(entry, Some(&held.record), lane.len() as u32)))?
+                plan.at(entry.map_or(1, |entry| self.degree_for_cached(entry, Some(&held.record), lane.len() as u32)))?
             }
             _ => plan,
         };
@@ -4674,7 +4871,11 @@ impl Pool {
         } else {
             crate::private_io::area_of(&held.record.python)?
         };
-        let base = area.as_ref().map_or_else(|| self.root.clone(), |area| area.join("executors"));
+        self.endpoint_in(area.as_deref())
+    }
+
+    fn endpoint_in(&self, area: Option<&Path>) -> io::Result<(PathBuf, PathBuf, File)> {
+        let base = area.map_or_else(|| self.root.clone(), |area| area.join("executors"));
         fs::create_dir_all(&base)?;
         let root = base.join(crate::uuid::simple());
         fs::create_dir(&root)?;
@@ -5087,7 +5288,7 @@ impl Pool {
                     Some(NodeDaemonState::Active { control, .. })
                         if control.birth == *poisoned_birth =>
                     {
-                        guard.take()
+                        std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
                     }
                     _ => None,
                 }
@@ -5152,6 +5353,30 @@ impl Pool {
         held: &HeldGeneration,
         binary: &str,
     ) -> io::Result<Option<Arc<NodeDaemonEntry>>> {
+        let binary_path = match held.record.native_executor.as_ref() {
+            Some(crate::native_executor::NativeExecutor::Strassen(path)) => path.clone(),
+            _ => PathBuf::from(binary),
+        };
+        self.ensure_node_daemon_for_binary(Some(engine), Some(held), binary, &binary_path, false)
+    }
+
+    fn ensure_node_daemon_for_binary(
+        &self,
+        engine: Option<&Arc<Engine>>,
+        held: Option<&HeldGeneration>,
+        binary: &str,
+        binary_path: &Path,
+        is_probe: bool,
+    ) -> io::Result<Option<Arc<NodeDaemonEntry>>> {
+        struct CleanupDir(Option<PathBuf>);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = fs::remove_dir_all(&path);
+                }
+            }
+        }
+
         if self.stopped.load(Ordering::Acquire) || self.devices.is_empty() {
             return Ok(None);
         }
@@ -5160,16 +5385,36 @@ impl Pool {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(None);
         }
-        match guard.as_ref() {
+        match guard.as_mut() {
             Some(NodeDaemonState::LegacySingleLane) => return Ok(None),
-            Some(NodeDaemonState::Active { control, .. }) if control.is_alive() => {
+            Some(NodeDaemonState::ProbeFailed { at })
+                if is_probe && at.elapsed() < NODE_DAEMON_PROBE_COOLDOWN =>
+            {
+                return Ok(None);
+            }
+            Some(NodeDaemonState::Active {
+                control,
+                wake_attached,
+                ..
+            }) if control.is_alive() => {
+                if !*wake_attached {
+                    if let Some(weak) = engine
+                        .map(Arc::downgrade)
+                        .or_else(|| self.engine.get().cloned())
+                    {
+                        control.retain_until_exit(WakeOnExit(weak));
+                        *wake_attached = true;
+                    }
+                }
                 drop(guard);
                 return Ok(Some(entry));
             }
             Some(NodeDaemonState::Active { .. }) => {
                 // Unexpected daemon crash: reap dead control handle, purge all stale lanes/levels,
                 // and respawn a fresh node-wide daemon cleanly.
-                if let Some(NodeDaemonState::Active { control, .. }) = guard.take() {
+                if let Some(NodeDaemonState::Active { control, .. }) =
+                    std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
+                {
                     let dead_birth = control.birth.clone();
                     tracing::warn!(
                         pid = dead_birth.pid,
@@ -5180,32 +5425,57 @@ impl Pool {
                     self.purge_dead_node_daemon(&dead_birth);
                 }
             }
-            None => {}
+            Some(NodeDaemonState::MultiLaneKnown) | Some(NodeDaemonState::ProbeFailed { .. }) | None => {}
         }
 
-        let (root, socket, dir) = self.executor_endpoint(held)?;
-        let all_devices = self.all_devices()?;
-        let mut seal = Seal::prepare(&self.root, &self.incarnation, &held.record.identity, &all_devices)?;
-        seal.group = self.devices.len() > 1;
-        seal.tensorfs_home = Some(self.store.root().to_path_buf());
-        let native = held.record.native_executor.clone().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
-            )
-        })?;
-        let config = ExecutorConfig {
-            native,
-            root,
-            socket,
-            environment: self.config.environment.clone(),
-            seal: seal.clone(),
-            generation_hold: Some(held.retention()),
-            cgroup_namespace: Some(platform::contain::namespace(
-                self.root.parent().unwrap_or(&self.root),
-            )),
+        let spawned = (|| -> io::Result<(DeviceExecutor, Seal, File, PathBuf)> {
+            let (root, socket, dir) = match held {
+                Some(held) => self.executor_endpoint(held)?,
+                None => self.endpoint_in(None)?,
+            };
+            // Declare `cleanup_root` before `dir` so on any early error return, `dir` drops first
+            // and `CleanupDir` deletes the `<uuid>/` endpoint directory without leaking.
+            let mut cleanup_root = CleanupDir(Some(root.clone()));
+            let dir = dir;
+            let all_devices = self.all_devices()?;
+            let seal_identity = held.map_or(binary, |h| h.record.identity.as_str());
+            let mut seal = Seal::prepare(&self.root, &self.incarnation, seal_identity, &all_devices)?;
+            seal.group = self.devices.len() > 1;
+            seal.tensorfs_home = Some(self.store.root().to_path_buf());
+            let native = match held {
+                Some(held) => held.record.native_executor.clone().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
+                    )
+                })?,
+                None => crate::native_executor::NativeExecutor::Strassen(binary_path.to_path_buf()),
+            };
+            let config = ExecutorConfig {
+                native,
+                root: root.clone(),
+                socket,
+                environment: self.config.environment.clone(),
+                seal: seal.clone(),
+                generation_hold: held.map(HeldGeneration::retention),
+                cgroup_namespace: Some(platform::contain::namespace(
+                    self.root.parent().unwrap_or(&self.root),
+                )),
+            };
+            let control = DeviceExecutor::spawn_owned(config, &self.launcher, |_, _| Ok(()))?;
+            cleanup_root.0 = None;
+            Ok((control, seal, dir, root))
+        })();
+
+        let (mut control, seal, dir, root) = match spawned {
+            Ok(parts) => parts,
+            Err(err) => {
+                if is_probe {
+                    *guard = Some(NodeDaemonState::ProbeFailed { at: Instant::now() });
+                }
+                return Err(err);
+            }
         };
-        let mut control = DeviceExecutor::spawn_owned(config, &self.launcher, |_, _| Ok(()))?;
         if control.hello.multi_lane == 0 {
             tracing::info!(
                 pid = control.birth.pid,
@@ -5214,19 +5484,31 @@ impl Pool {
                 "cozy-runtime does not advertise multi_lane in Hello; falling back to legacy per-GPU process spawning"
             );
             let _ = control.terminate();
+            drop(dir);
+            let _ = fs::remove_dir_all(&root);
             *guard = Some(NodeDaemonState::LegacySingleLane);
             return Ok(None);
         }
 
         if self.stopped.load(Ordering::Acquire) {
             let _ = control.terminate();
+            drop(dir);
+            let _ = fs::remove_dir_all(&root);
             return Ok(None);
         }
-        control.retain_until_exit(WakeOnExit(Arc::downgrade(engine)));
+        let wake_attached = if let Some(weak) = engine
+            .map(Arc::downgrade)
+            .or_else(|| self.engine.get().cloned())
+        {
+            control.retain_until_exit(WakeOnExit(weak));
+            true
+        } else {
+            false
+        };
         tracing::info!(
             pid = control.birth.pid,
             binary = %binary,
-            devices = %all_devices,
+            devices = %seal.devices,
             runtime = %control.hello.runtime_version,
             "started node-wide multi-lane cozy-runtime daemon (Phase 3 #4346)"
         );
@@ -5234,8 +5516,10 @@ impl Pool {
             control: Box::new(control),
             seal,
             _dir: dir,
+            wake_attached,
         });
         drop(guard);
+        self.idle_changed();
         Ok(Some(entry))
     }
 
@@ -5279,7 +5563,9 @@ impl Pool {
                     &on_birth,
                 ),
                 Some(NodeDaemonState::LegacySingleLane) => return Ok(None),
-                None => Err(io::Error::new(
+                Some(NodeDaemonState::MultiLaneKnown)
+                | Some(NodeDaemonState::ProbeFailed { .. })
+                | None => Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "node daemon state cleared concurrently",
                 )),
@@ -7692,12 +7978,12 @@ mod gpu_affinity_tests {
 }
 
 #[cfg(all(test, unix))]
-mod node_daemon_tests {
+pub(crate) mod node_daemon_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
-    fn write_mock_cozy_runtime(dir: &Path, name: &str, multi_lane: u32) -> PathBuf {
+    pub(crate) fn write_mock_cozy_runtime(dir: &Path, name: &str, multi_lane: u32) -> PathBuf {
         let path = dir.join(name);
         let script = format!(
             r#"#!/usr/bin/python3
@@ -7891,11 +8177,17 @@ if __name__ == "__main__":
         let upscale_entry =
             api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
 
-        // Before node-daemon negotiation, conservative cap holds (`degree == 1`).
-        assert!(!pool.supports_multi_gpu_for(&held.record));
-        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 1);
+        // On a cold 2-GPU pool, capability check lazily probes `Hello` once (~10ms, zero GPU VRAM)
+        // so Run #1 immediately unlocks multi-GPU Ulysses (`degree == 2`) and subsequent lanes
+        // attach to the exact same probed daemon PID without double-spawning.
+        assert!(pool.node_daemon_pid_for(&mock_bin).is_none());
+        assert!(pool.supports_multi_gpu_for(&held.record));
+        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 2);
+        let probed_pid = pool
+            .node_daemon_pid_for(&mock_bin)
+            .expect("cold capability probe must spawn node daemon once");
 
-        // 1. Open Lane 0 (GPU 0) and Lane 1 (GPU 1) -> BOTH attach to ONE node-wide daemon PID!
+        // 1. Open Lane 0 (GPU 0) and Lane 1 (GPU 1) -> BOTH attach to THAT SAME daemon PID!
         let plan_1gpu = make_strassen_plan(&held, &mock_bin, 1);
         let mut lane0 = pool
             .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
@@ -7911,6 +8203,7 @@ if __name__ == "__main__":
         let daemon_pid = pool
             .node_daemon_pid_for(&mock_bin)
             .expect("node daemon pid active");
+        assert_eq!(daemon_pid, probed_pid);
         assert_eq!(lane0.executor.birth.pid, daemon_pid);
         assert_eq!(lane1.executor.birth.pid, daemon_pid);
 
@@ -9094,6 +9387,317 @@ if __name__ == "__main__":
             );
 
             pool.stop().expect("stop pool cleanly");
+        }
+    }
+
+    #[test]
+    fn cold_multi_gpu_pool_schedules_ulysses_degree_2_on_run_1_and_caps_legacy_single_lane_to_1() {
+        // 1. Fresh cold 2-GPU pool with a multi-lane `cozy-runtime` (`Hello::multi_lane == 1`):
+        //    BEFORE any prior run populates `node_daemons`, a 2-GPU Ulysses-capable entrypoint
+        //    (`sequence_parallel: { degrees: [2, 4] }`) MUST get `degree == 2` on Run #1 for both
+        //    auto-width (`wanted == 0`) and explicit `--gpus 2` (`wanted == 2`), while a
+        //    single-GPU-only entrypoint does NOT trigger an unnecessary probe.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-cold-ulysses", 1);
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+                .expect("gpu config");
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
+
+            let single_gpu_entry = serde_json::json!({
+                "name": "single_gpu",
+                "models": [
+                    { "path": "single_gpu.models.base", "class": "SingleGpuModel" }
+                ]
+            });
+            let ulysses_entry = serde_json::json!({
+                "name": "ulysses_generate",
+                "models": [
+                    {
+                        "path": "ulysses_generate.models.base",
+                        "class": "UlyssesModel",
+                        "sequence_parallel": { "degrees": [2, 4] }
+                    }
+                ]
+            });
+
+            // Truly cold pool: `node_daemons` is empty, and a single-GPU-only job never spawns.
+            assert!(pool.node_daemon_pid_for(&mock_bin).is_none());
+            assert_eq!(pool.degree_for(&single_gpu_entry, Some(&held.record), 0), 1);
+            assert_eq!(pool.widths(&single_gpu_entry, &held.record, 0), vec![1]);
+            assert!(
+                pool.node_daemon_pid_for(&mock_bin).is_none(),
+                "single-GPU-only entrypoints must not eagerly spawn a node daemon during scheduling"
+            );
+
+            // Run #1 for Ulysses-capable job (`sequence_parallel: [2, 4]`): immediately schedules
+            // `degree == 2` on the cold 2-GPU pool!
+            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 0), 2);
+            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 2);
+            assert_eq!(pool.widths(&ulysses_entry, &held.record, 0), vec![1, 2]);
+            assert_eq!(pool.widths(&ulysses_entry, &held.record, 2), vec![2]);
+            assert!(pool.supports_multi_gpu_for(&held.record));
+            assert!(pool.supports_multi_gpu_for_native(held.record.native_executor.as_ref()));
+
+            let probed_pid = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("cold Ulysses scheduling must probe and cache active node daemon");
+
+            // Run #1 gang session opens directly on the already-probed daemon PID (zero double-spawn).
+            let plan_2gpu = make_strassen_plan(&held, &mock_bin, 2);
+            let mut gang = pool
+                .new_session(&engine, &held, &plan_2gpu, 0, |_, _| Ok(()))
+                .expect("open Run #1 2-GPU Ulysses gang lane");
+            assert_eq!(gang.launch.mode, "node_daemon");
+            assert_eq!(gang.executor.birth.pid, probed_pid);
+            let start_reply = gang
+                .executor
+                .command(
+                    &Command::Start(Start {
+                        devices: "0,1".into(),
+                        application: held.record.application.clone(),
+                        sequence_parallel_degree: 2,
+                        ..Start::default()
+                    }),
+                    &mut device_executor::Baseline,
+                )
+                .expect("Run #1 gang Start");
+            assert!(start_reply.ok);
+            assert!(start_reply.follower_pids.is_empty());
+
+            // After a poisoned daemon is retired (clearing `node_daemons` state back to `None`),
+            // the very next scheduling decision must still lazily re-probe and schedule `degree == 2`.
+            let old_birth = gang.executor.birth.clone();
+            drop(gang);
+            assert!(pool.retire_poisoned_node_daemon(&old_birth));
+            assert!(pool.node_daemon_pid_for(&mock_bin).is_none());
+            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 2);
+            let new_pid = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("post-retirement scheduling must re-probe fresh daemon");
+            assert_ne!(new_pid, probed_pid);
+
+            pool.stop().expect("stop multi-lane pool cleanly");
+        }
+
+        // 2. Fresh cold 2-GPU pool with a legacy single-lane `cozy-runtime` (`Hello::multi_lane == 0`):
+        //    MUST safely probe once, cache `LegacySingleLane`, cap Run #1 to `degree == 1`, and
+        //    never leave a lingering daemon process.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let legacy_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-cold-legacy", 0);
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+                .expect("gpu config");
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+            let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+            let held = make_held_strassen_gen(dir.path(), legacy_bin.clone());
+            let ulysses_entry = serde_json::json!({
+                "name": "ulysses_generate",
+                "models": [
+                    {
+                        "path": "ulysses_generate.models.base",
+                        "class": "UlyssesModel",
+                        "sequence_parallel": { "degrees": [2, 4] }
+                    }
+                ]
+            });
+
+            assert!(pool.node_daemon_pid_for(&legacy_bin).is_none());
+            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 0), 1);
+            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 1);
+            assert_eq!(pool.widths(&ulysses_entry, &held.record, 0), vec![1]);
+            assert_eq!(pool.widths(&ulysses_entry, &held.record, 2), vec![1]);
+            assert!(!pool.supports_multi_gpu_for(&held.record));
+            assert!(pool.node_daemon_pid_for(&legacy_bin).is_none());
+
+            // Run #1 still launches cleanly in legacy per-GPU native mode (`degree == 1`).
+            let plan_1gpu = make_strassen_plan(&held, &legacy_bin, 1);
+            let lane0 = pool
+                .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
+                .expect("legacy Run #1 spawn");
+            assert_eq!(lane0.launch.mode, "native");
+            assert!(!lane0.executor.is_lane_attached());
+            drop(lane0);
+            pool.stop().expect("stop legacy pool cleanly");
+        }
+    }
+
+    #[test]
+    fn cached_checks_never_spawn_probe_failure_cleans_dir_with_cooldown_and_idle_daemon_reaps() {
+        // 1. Read-only/cached helpers (`widths_cached`, `degree_for_cached`,
+        //    `supports_multi_gpu_cached`) AND pure-CPU (`accelerator: false`, no/empty `calls`)
+        //    entrypoints MUST NEVER spawn a daemon on a cold 2-GPU pool.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-readonly", 1);
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+                .expect("gpu config");
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
+            let ulysses_entry = serde_json::json!({
+                "name": "ulysses_generate",
+                "models": [
+                    {
+                        "path": "ulysses_generate.models.base",
+                        "class": "UlyssesModel",
+                        "sequence_parallel": { "degrees": [2, 4] }
+                    }
+                ]
+            });
+            let cpu_no_calls = serde_json::json!({
+                "name": "quantize",
+                "accelerator": false,
+                "models": []
+            });
+            let cpu_empty_calls = serde_json::json!({
+                "name": "quantize_empty",
+                "accelerator": false,
+                "calls": [],
+                "models": []
+            });
+
+            assert!(!pool.supports_multi_gpu_cached(&held.record));
+            assert_eq!(pool.degree_for_cached(&ulysses_entry, Some(&held.record), 0), 1);
+            assert_eq!(pool.degree_for_cached(&ulysses_entry, Some(&held.record), 2), 1);
+            assert_eq!(pool.widths_cached(&ulysses_entry, &held.record, 0), vec![1]);
+            assert_eq!(pool.widths_cached(&ulysses_entry, &held.record, 2), vec![1]);
+            assert_eq!(pool.widths(&cpu_no_calls, &held.record, 0), vec![1]);
+            assert_eq!(pool.widths(&cpu_empty_calls, &held.record, 2), vec![1]);
+            assert!(
+                pool.node_daemon_pid_for(&mock_bin).is_none(),
+                "read-only cached checks and pure-CPU entrypoints must never spawn a daemon"
+            );
+
+            // 2. Once probed active, `idle_handles()` includes the daemon's pidfd, and if the
+            //    idle daemon crashes before Run #1, `reap()` reaps it cleanly and preserves
+            //    `supports_multi_gpu_cached == true` (`MultiLaneKnown`) for queued dispatches.
+            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 2);
+            let pid = pool
+                .node_daemon_pid_for(&mock_bin)
+                .expect("probed daemon active");
+            assert_eq!(
+                pool.idle_handles().len(),
+                1,
+                "active probed node daemon pidfd must be tracked by idle_handles()"
+            );
+            pool.kill_node_daemon_for_test(&mock_bin)
+                .expect("kill idle probed daemon");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                pool.reap();
+                if pool.node_daemon_pid_for(&mock_bin).is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                pool.node_daemon_pid_for(&mock_bin).is_none(),
+                "reap() must remove dead idle probed daemon (pid={pid})"
+            );
+            assert!(
+                pool.idle_handles().is_empty(),
+                "reaped daemon must no longer appear in idle_handles()"
+            );
+            assert!(
+                pool.supports_multi_gpu_cached(&held.record),
+                "cached capability stays MultiLaneKnown across crash/reap until hot-swap"
+            );
+            // Hot-swap (`retire_native_executors`) clears `MultiLaneKnown`.
+            pool.retire_native_executors().expect("retire native");
+            assert!(!pool.supports_multi_gpu_cached(&held.record));
+            pool.stop().expect("stop pool");
+        }
+
+        // 3. Probe failure cleanup & cooldown: a broken binary leaves ZERO leaked `<uuid>/`
+        //    directories under `pool.root`, suppresses repeated spawns during cooldown, and
+        //    clears cooldown on `retire_native_executors()` (Strassen hot-swap).
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let counter_file = dir.path().join("probe-count");
+            let broken_bin = dir.path().join("broken-cozy-runtime");
+            fs::write(
+                &broken_bin,
+                format!("#!/bin/sh\necho x >> {}\nexit 1\n", counter_file.display()),
+            )
+            .expect("write broken binary");
+            let mut perms = fs::metadata(&broken_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&broken_bin, perms).expect("chmod");
+
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
+                .expect("gpu config");
+            let pool_root = dir.path().join("pool");
+            let pool = Pool::new(&pool_root, cfg, store).expect("pool");
+            let held = make_held_strassen_gen(dir.path(), broken_bin.clone());
+            let ulysses_entry = serde_json::json!({
+                "name": "ulysses_generate",
+                "models": [
+                    {
+                        "path": "ulysses_generate.models.base",
+                        "class": "UlyssesModel",
+                        "sequence_parallel": { "degrees": [2, 4] }
+                    }
+                ]
+            });
+
+            // Snapshot entries in `pool_root` before failed probes.
+            let count_uuid_dirs = || -> usize {
+                fs::read_dir(&pool_root)
+                    .map(|rd| {
+                        rd.filter_map(Result::ok)
+                            .filter(|e| {
+                                let name = e.file_name();
+                                let s = name.to_string_lossy();
+                                s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            };
+            assert_eq!(count_uuid_dirs(), 0);
+
+            // Call `degree_for` 4 times back-to-back: broken binary must only be spawned ONCE
+            // due to `ProbeFailed` cooldown, and must leak ZERO `<uuid>/` directories!
+            for _ in 0..4 {
+                assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 1);
+            }
+            let launches = fs::read_to_string(&counter_file)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            assert_eq!(
+                launches, 1,
+                "ProbeFailed cooldown must prevent spawn storms on broken binaries"
+            );
+            assert_eq!(
+                count_uuid_dirs(),
+                0,
+                "failed cold probe must remove its temporary <uuid>/ endpoint directory"
+            );
+
+            // Strassen hot-swap (`retire_native_executors`) clears the cooldown so a newly swapped
+            // binary is probed freshly on the next scheduling decision.
+            pool.retire_native_executors().expect("retire native");
+            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 1);
+            let launches_after = fs::read_to_string(&counter_file)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            assert_eq!(
+                launches_after, 2,
+                "retire_native_executors must clear ProbeFailed cooldown for hot-swapped binary"
+            );
+            assert_eq!(count_uuid_dirs(), 0);
+
+            pool.stop().expect("stop pool");
         }
     }
 }
