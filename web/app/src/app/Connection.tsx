@@ -34,7 +34,7 @@ interface Owed {
 }
 
 /** Stream events into the query cache. The stream invalidates, so nothing goes stale by itself. */
-export class Bridge {
+class Bridge {
   /** Calcifer came back as another version: the page reloads itself when it's safe to (`reloadWhenSafe`). */
   readonly newVersion = signal<string | null>(null)
   private queries: QueryClient
@@ -53,6 +53,8 @@ export class Bridge {
    *  page says they're back, or the stream says one changed after Calcifer answered its taking off: another writer's add, which always shows.
    *  Before that answer, a change it says may be of before the page took it off, and a read would find it gone. By name: whether it's answered. */
   private taken = new Map<string, Map<string, boolean>>()
+  /** Absent newest-version tokens that already used their one-shot `READ_GAP_MS` bypass, by project id. */
+  private fastRead = new Map<string, Set<string>>()
 
   allowProject(id: string) { this.privateBlocked.delete(id); this.client.allowProject(id) }
 
@@ -66,6 +68,7 @@ export class Bridge {
     this.revs.delete(id)
     this.gone.delete(id)
     this.taken.delete(id)
+    this.fastRead.delete(id)
     for (const [number, run] of this.runs) if (run.project_id === id) this.runs.delete(number)
   }
 
@@ -141,25 +144,47 @@ export class Bridge {
     for (const name of names) if (taken?.has(name)) taken.set(name, true)
   }
 
-  /** Whether any asset owed a refresh is currently `absent` (e.g. a newly rendered file finishing its landing). */
-  private hasLandingAsset(id: string, held: Owed): boolean {
+  /** Tokens for targeted assets whose newest version is currently `absent` and has not yet used its one-shot fast refresh. */
+  private landingAssetTokens(id: string, held: Owed): string[] {
+    if (held.whole || !held.names.size) return []
     const state = this.queries.getQueryData<Project>(["project", id])
-    if (!state?.assets?.length) return false
-    const relevant = held.whole ? state.assets : state.assets.filter((asset) => held.names.has(asset.name))
-    return relevant.some((asset) => asset.absent || asset.prefixes?.some((prefix) => prefix.main?.absent))
+    if (!state?.assets?.length) return []
+    const seen = this.fastRead.get(id)
+    const tokens: string[] = []
+    for (const asset of state.assets) {
+      if (!held.names.has(asset.name)) continue
+      const latest = asset.prefixes?.at(-1)
+      const newestAbsent = latest ? Boolean(latest.main?.absent) : Boolean(asset.absent)
+      if (!newestAbsent) continue
+      const token = latest ? `${asset.name}\0v${latest.number}:${latest.main?.sha256 ?? ""}` : `${asset.name}\0${asset.sha256 ?? ""}`
+      if (!seen?.has(token)) tokens.push(token)
+    }
+    return tokens
   }
 
   private go(id: string, held: Owed) {
     if (this.privateBlocked.has(id)) return
     if (held.flying) return
-    const urgent = this.hasLandingAsset(id, held)
+    const baseDelay = held.read > 0 ? Math.max(0, held.read + READ_GAP_MS - performance.now()) : 0
+    const urgentTokens = baseDelay > 0 ? this.landingAssetTokens(id, held) : []
+    const urgent = urgentTokens.length > 0
     if (held.timer !== undefined) {
       if (!urgent || held.urgent) return
       clearTimeout(held.timer)
       held.timer = undefined
     }
+    if (urgent) {
+      let seen = this.fastRead.get(id)
+      if (!seen) this.fastRead.set(id, (seen = new Set()))
+      for (const token of urgentTokens) seen.add(token)
+      while (seen.size > 512) {
+        const oldest = seen.values().next().value
+        if (oldest === undefined) break
+        seen.delete(oldest)
+      }
+    }
     held.urgent = urgent
-    const delay = urgent ? 0 : Math.max(0, held.read + READ_GAP_MS - performance.now())
+    const delay = urgent ? 0 : baseDelay
     held.timer = setTimeout(async () => {
       held.timer = undefined
       held.urgent = false

@@ -93,7 +93,7 @@ export function pictureBox(node: SceneNode): Box {
   return { x: box.x, y: box.y + HEAD, w: box.w, h: Math.max(1, box.w / aspectOf(view)) }
 }
 
-function pictureOf(view: ElementView): ScenePicture | undefined {
+function pictureOf(view: ElementView, arriving = false): ScenePicture | undefined {
   const shown = shownOf(view)
   const own = view.preview && (!view.preview.sha256 || !shown || hexOf(shown.sha256) === view.preview.sha256)
   if (own && view.preview) return { url: view.preview.url, kind: view.placing?.media ?? shown?.field ?? view.asset?.kind ?? "image" }
@@ -102,7 +102,7 @@ function pictureOf(view: ElementView): ScenePicture | undefined {
     return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined }
   }
   const glimpse = view.glimpse
-  if (glimpse?.media === "image" && view.viewed === undefined && (!shown || (shown.absent && (shown.run === undefined || glimpse.number === shown.run)))) {
+  if (glimpse?.media === "image" && view.viewed === undefined && (!shown || (shown.absent && arriving && shown.run !== undefined && glimpse.number === shown.run))) {
     return { kind: "image", glimpse }
   }
   const first = view.asset?.timeline?.tracks[0]?.clips.find((clip) => clip.sha256 && !clip.missing)
@@ -150,8 +150,9 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   // A box of words a tool wrote shows what it wrote, as a picture shows its picture (xs-204).
   if (shown?.field === "text" && asset?.tool) { words = shown.text ?? ""; at = undefined }
   const tool = asset?.tool ? tools.get(asset.tool) : undefined
-  const output = pictureOf(view)
   const run = node.runContext?.run ?? view.run
+  const arriving = Boolean(shown?.absent && run?.status === "completed" && run.output.some((item) => !item.stays && !item.checkpoint && !item.url))
+  const output = pictureOf(view, arriving)
   const onItsWay = asset?.standing === "making" || Boolean(view.queued) || view.asked !== undefined
   const references: ScenePicture[] = []
   if (onItsWay && asset && makes(view) && !asset.timeline && ["image", "video"].includes(asset.kind) && asset.rendering == null) {
@@ -165,7 +166,6 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     if (sent) references.push(...sent.map((sha256) => ({ sha256, kind: "image" })))
     else if (words) references.push(...store.mentionedPictures(name, mentionsIn(words)).map((picture) => ({ sha256: picture.sha256, kind: "image", shape: picture.shape })))
   }
-  const arriving = shown?.absent && run?.status === "completed" && run.output.some((item) => !item.stays && !item.checkpoint && !item.url)
   // Its run writing words: they stand in for what it showed, growing as they come, until its version lands with them (xs-209).
   const writing = asset?.tool && (onItsWay || arriving) ? streamedWords(run) : undefined
   if (writing) { words = writing; at = undefined }
@@ -196,7 +196,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)
   const from = continued && continued.name !== store.resolveName(name) ? `from ${continued.name}` : ""
   let note = ""
-  if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
+  if (shown?.absent && !arriving) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (view.placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[view.placing.stage]
   else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)

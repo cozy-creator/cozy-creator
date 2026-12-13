@@ -880,7 +880,7 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
     glimpse &&
     view.viewed === undefined &&
     ((!shown && (making || asset?.failure)) ||
-      (shown?.absent && (shown.run === undefined || glimpse.number === shown.run))),
+      (shown?.absent && arriving !== undefined && shown.run !== undefined && glimpse.number === shown.run)),
   )
   // The take its glimpse was playing as, opened, landing: its player plays on from there.
   const playhead = useRef<Playhead | null>(null)
@@ -917,7 +917,7 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
         {here && field !== "video" && field !== "image" && field !== "text" && <FramePicture key={here.sha256} sha256={here.sha256} open={Boolean(view.here)} restWidth={restWidth} onSize={setAspect} onShown={() => store.showThumb(name)} />}
         {/* What a tool wrote, whole, to read and select (xs-204), and its words as they come (xs-209): one element, so it reads on. */}
         {(writing !== undefined ? !view.here : Boolean(here)) && field === "text" && asset?.tool && <Answer words={writing ?? here?.text ?? ""} version={writing === undefined ? here?.number : undefined} writing={writing !== undefined} />}
-        {shown?.absent && arriving === undefined && !glimpsed && <span className="media-note">{shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"}</span>}
+        {shown?.absent && arriving === undefined && <span className="media-note">{shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"}</span>}
         {!shown && firstClip && <Thumb sha256={firstClip} cardWidth={cardWidth} />}
       </div>
       {blank && words && !madeFrom && !makingMedia && writing === undefined && <Said words={words} view={view} name={name} />}
@@ -928,7 +928,7 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
           <Icon name={glyph} />
         </span>
       )}
-      {glimpsed && glimpse && <Glimpse glimpse={glimpse} failed={Boolean(asset?.failure) && !making && !shown?.absent} open={Boolean(view.here)} playhead={playhead} controller={focused && glimpse.media === "video" ? store.playbackOf(name, FPS) : undefined} />}
+      {glimpsed && glimpse && <Glimpse glimpse={glimpse} failed={Boolean(asset?.failure) && !making && arriving === undefined} open={Boolean(view.here)} playhead={playhead} controller={focused && glimpse.media === "video" ? store.playbackOf(name, FPS) : undefined} />}
       {full && <div className="media-making" />}
       {madeFrom && <MadeFrom view={view} name={name} run={run} cardWidth={cardWidth} />}
       {makingMedia && <Making view={view} name={name} run={run} cardWidth={cardWidth} />}
