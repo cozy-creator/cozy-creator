@@ -567,6 +567,72 @@ fn resolve_ph3_reference_vae_size(
     }
 }
 
+/// Dynamic post-denoise VAE decode headroom target (bytes) scaled by output megapixels:
+/// - `<= 1 MP` (`1024²`): `1.0 GiB` (keeps 1–2 MP `P-H3-Image` 100% resident on 32 GB RTX 5090),
+/// - `1 MP..=2 MP`: scales smoothly from `1.0 GiB` to `1.5 GiB`,
+/// - `2 MP..8 MP`: scales smoothly from `1.5 GiB` to `4.0 GiB`,
+/// - `>= 8 MP`: caps at `4.0 GiB`.
+#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+pub(crate) fn ph3_vae_decode_headroom_bytes(width: u32, height: u32) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const HEADROOM_1MP: u64 = 1024 * MIB;
+    const HEADROOM_2MP: u64 = 1536 * MIB;
+    const HEADROOM_8MP: u64 = 4096 * MIB;
+    const MP1: u64 = 1024 * 1024;
+    const MP2: u64 = 2 * MP1;
+    const MP8: u64 = 8 * MP1;
+
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if pixels <= MP1 {
+        HEADROOM_1MP
+    } else if pixels <= MP2 {
+        HEADROOM_1MP
+            .saturating_add((HEADROOM_2MP - HEADROOM_1MP).saturating_mul(pixels - MP1) / (MP2 - MP1))
+    } else if pixels < MP8 {
+        HEADROOM_2MP
+            .saturating_add((HEADROOM_8MP - HEADROOM_2MP).saturating_mul(pixels - MP2) / (MP8 - MP2))
+    } else {
+        HEADROOM_8MP
+    }
+}
+
+/// Staged post-denoise VAE decode VRAM relief ladder (returns highest stage executed `0..=3`):
+/// - Stage 0: live free VRAM already satisfies `required_bytes` -> zero teardown.
+/// - Stage 1: trim non-graph-invalidating VMM ephemeral buffers and unused graph-mempool pages
+///   only (keeps `cached_ctx`, captured `StepGraph`s, and all resident DiT VMM weights 100% intact).
+/// - Stage 2: drop `cached_ctx` + cached `StepGraph` staging buffers, release cuDNN scratch, and
+///   re-trim ephemeral buffers.
+/// - Stage 3 (last resort): reclaim idle VMM weight pages (`reclaim_idle`) only when free VRAM
+///   is still short (e.g. high-MP renders or tight 24 GB GPUs).
+#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+pub(crate) fn relieve_ph3_vae_headroom_with(
+    required_bytes: u64,
+    query_free: impl Fn() -> Option<u64>,
+    mut trim_ephemera: impl FnMut(),
+    mut clear_cached_ctx: impl FnMut(),
+    mut reclaim_vmm_weights: impl FnMut(),
+) -> u8 {
+    let Some(free0) = query_free() else {
+        return 0;
+    };
+    if free0 >= required_bytes {
+        return 0;
+    }
+
+    trim_ephemera();
+    if query_free().is_some_and(|free| free >= required_bytes) {
+        return 1;
+    }
+
+    clear_cached_ctx();
+    if query_free().is_some_and(|free| free >= required_bytes) {
+        return 2;
+    }
+
+    reclaim_vmm_weights();
+    3
+}
+
 /// Execute `p-h3-image` end-to-end against pre-built [`MinimaxH3Pipeline`], [`TextConnector`], and
 /// [`PH3ImageVaeBridge`] (works identically on both CPU and CUDA engines!).
 #[allow(clippy::too_many_arguments)]
@@ -778,10 +844,15 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         };
 
         // 6. Execute H3 DiT denoising via `MinimaxH3Pipeline::denoise_ref2va`.
+        // Emit `"denoising"` step-0 progress frame right before step 1 so stage telemetry
+        // separates text encoding / reference encoding from DiT denoising cleanly.
+        if img_idx == 0 && !cancel_flag.load(Ordering::Acquire) {
+            send_progress_frame(writer, request_id, "denoising", 0, total_steps_all, 0.0, 0)?;
+        }
         let mut cbs = IpcStepCallbacks::new(
             request_id,
             "denoising",
-            u64::from(img_idx) * (steps_per_img as u64),
+            u64::from(img_idx) * (steps_per_img as u64) + 1,
             Some(total_steps_all),
             Arc::clone(&cancel_flag),
             writer,
@@ -813,13 +884,42 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
 
         // 7. Discard the 4 dummy stereo audio rows (`denoise_out.target_audio`), unpatchify target
         //    image rows directly on GPU -> shared `H3ViTDecoder(PH3Image3d)` -> PNG/WebP encode.
+        //    Use MP-scaled dynamic VAE headroom and staged relief so warm 1–2 MP renders stay
+        //    100% resident on 32 GB GPUs without nuking VMM weights or cached StepGraphs.
         #[cfg(feature = "cuda")]
-        if let Some((used, total)) = engine.mem_info()
-            && total.saturating_sub(used) < 4 * 1024 * 1024 * 1024
         {
-            pipeline.clear_cached_ctx();
-            engine.release_ephemeral_buffers();
-            let _ = strassen::alloc::reclaim_idle(engine.device_ordinal(), true);
+            let vae_headroom = ph3_vae_decode_headroom_bytes(target_width, target_height);
+            relieve_ph3_vae_headroom_with(
+                vae_headroom,
+                || {
+                    engine
+                        .mem_info()
+                        .map(|(used, total)| total.saturating_sub(used))
+                },
+                || {
+                    engine.release_ephemeral_buffers();
+                    let _ = engine.trim_device_graph_mempool();
+                },
+                || {
+                    pipeline.clear_cached_ctx();
+                    engine.release_ephemeral_buffers();
+                    let _ = engine.release_cudnn_scratch();
+                },
+                || {
+                    let _ = strassen::alloc::reclaim_idle(engine.device_ordinal(), true);
+                },
+            );
+        }
+        if !cancel_flag.load(Ordering::Acquire) {
+            send_progress_frame(
+                writer,
+                request_id,
+                "decoding",
+                u64::from(img_idx),
+                u64::from(num_images),
+                0.0,
+                total_steps_all + u64::from(img_idx),
+            )?;
         }
         let decode_t0 = Instant::now();
         vae_ctx.begin_step();
@@ -1082,6 +1182,12 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
         warm.vae_bridge.set_encoder(encoder);
     }
 
+    // Register the active engine (including freshly built cold runners) so `LlmClientCheckout::drop`
+    // counts its live DiT + VAE VRAM when checking post-TE co-residency on 32 GB GPUs.
+    if let Some(cache) = llm_cache {
+        cache.register_incoming_engine(Arc::clone(warm.pipeline.engine()));
+    }
+
     let res = execute_p_h3_image_with_components(
         request_id,
         req,
@@ -1277,6 +1383,43 @@ mod tests {
         assert_eq!(images.len(), 1);
         assert_eq!((images[0].width, images[0].height), (8, 8));
         assert_eq!(&images[0].png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // Verify accurate stage progress frames: `"denoising"` 0/8 precedes 1/8..=8/8 and
+        // `"decoding"` 0/1 precedes 1/1 so telemetry reports exact TE vs denoise vs decode times.
+        let mut cursor = std::io::Cursor::new(&sink);
+        let mut stages: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
+        while let Ok(Some(raw)) = executor_api::read_frame(&mut cursor) {
+            if let Ok(frame) = serde_json::from_slice::<executor_api::Frame>(&raw)
+                && !frame.stage.is_empty()
+            {
+                stages.push((frame.stage, frame.position, frame.total));
+            }
+        }
+        assert_eq!(
+            stages.first(),
+            Some(&("denoising".to_owned(), Some(0), Some(8))),
+            "must emit denoising 0/8 before step 1; got {stages:?}"
+        );
+        assert_eq!(
+            stages.get(1),
+            Some(&("denoising".to_owned(), Some(1), Some(8))),
+            "must emit denoising 1/8 after step 1; got {stages:?}"
+        );
+        assert_eq!(
+            stages.get(8),
+            Some(&("denoising".to_owned(), Some(8), Some(8))),
+            "must emit denoising 8/8 after final step; got {stages:?}"
+        );
+        assert_eq!(
+            stages.get(9),
+            Some(&("decoding".to_owned(), Some(0), Some(1))),
+            "must emit decoding 0/1 before VAE decode; got {stages:?}"
+        );
+        assert_eq!(
+            stages.get(10),
+            Some(&("decoding".to_owned(), Some(1), Some(1))),
+            "must emit decoding 1/1 after VAE decode; got {stages:?}"
+        );
 
         // Refuses silent fallback when no cozy-llama socket or precomputed file is set.
         assert!(
@@ -1693,5 +1836,169 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("at most"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn ph3_dynamic_vae_headroom_staged_relief_and_32gb_te_coresidency() {
+        let mib = 1024u64 * 1024;
+        let gib = 1024 * mib;
+
+        // 1. Dynamic VAE decode headroom scales smoothly from 1.0 GiB (<= 1 MP / 1024^2)
+        //    to 1.5 GiB at 2 MP and 4.0 GiB at >= 8 MP.
+        let h_1024 = ph3_vae_decode_headroom_bytes(1024, 1024);
+        let h_2mp = ph3_vae_decode_headroom_bytes(1448, 1448);
+        let h_4mp = ph3_vae_decode_headroom_bytes(2048, 2048);
+        let h_8mp = ph3_vae_decode_headroom_bytes(3872, 2176);
+        let h_16mp = ph3_vae_decode_headroom_bytes(4096, 4096);
+        assert_eq!(h_1024, gib, "1024^2 must need 1.0 GiB (<= 1.5 GiB)");
+        assert!(h_1024 <= 1536 * mib);
+        assert!(
+            (1530 * mib..=1550 * mib).contains(&h_2mp),
+            "~2 MP must need ~1.5 GiB, got {} MiB",
+            h_2mp / mib
+        );
+        assert!(h_2mp < h_4mp && h_4mp < h_8mp);
+        assert_eq!(h_8mp, 4 * gib, "8 MP must cap at 4.0 GiB");
+        assert_eq!(h_16mp, 4 * gib, "16 MP must cap at 4.0 GiB");
+
+        // 2. Staged relief on 32 GB RTX 5090 at 1024^2 with 1.3 GiB free: Stage 0 (zero teardown!).
+        let free_1_3g = std::cell::Cell::new(1331 * mib);
+        let (mut trimmed, mut cleared, mut reclaimed) = (0u32, 0u32, 0u32);
+        let stage = relieve_ph3_vae_headroom_with(
+            h_1024,
+            || Some(free_1_3g.get()),
+            || trimmed += 1,
+            || cleared += 1,
+            || reclaimed += 1,
+        );
+        assert_eq!(stage, 0);
+        assert_eq!((trimmed, cleared, reclaimed), (0, 0, 0));
+
+        // 3. Staged relief at 2 MP with 1.3 GiB free: Stage 1 ephemeral trim suffices -> zero
+        //    `clear_cached_ctx` and zero VMM weight `reclaim_idle`!
+        let free_2mp = std::cell::Cell::new(1331 * mib);
+        let (mut trimmed, mut cleared, mut reclaimed) = (0u32, 0u32, 0u32);
+        let stage = relieve_ph3_vae_headroom_with(
+            h_2mp,
+            || Some(free_2mp.get()),
+            || {
+                trimmed += 1;
+                free_2mp.set(free_2mp.get() + 512 * mib);
+            },
+            || cleared += 1,
+            || reclaimed += 1,
+        );
+        assert_eq!(stage, 1);
+        assert_eq!((trimmed, cleared, reclaimed), (1, 0, 0));
+
+        // 4. Staged relief at 8 MP with tight 0.5 GiB free: escalates cleanly to Stage 3.
+        let free_8mp = std::cell::Cell::new(512 * mib);
+        let (mut trimmed, mut cleared, mut reclaimed) = (0u32, 0u32, 0u32);
+        let stage = relieve_ph3_vae_headroom_with(
+            h_8mp,
+            || Some(free_8mp.get()),
+            || {
+                trimmed += 1;
+                free_8mp.set(free_8mp.get() + 256 * mib);
+            },
+            || {
+                cleared += 1;
+                free_8mp.set(free_8mp.get() + 256 * mib);
+            },
+            || reclaimed += 1,
+        );
+        assert_eq!(stage, 3);
+        assert_eq!((trimmed, cleared, reclaimed), (1, 1, 1));
+
+        // 5. Co-residency on 32 GB RTX 5090 (`32_607 MiB`): P-H3-Image (19 GiB DiT + 1.1 GiB VAE +
+        //    0.2 GiB activations = 20.3 GiB) + Qwen3-VL-4B (4.6 GiB weights / 6.5 GiB live NVML)
+        //    MUST stay co-resident on 32 GB even with 1.3 GiB live free, and MUST reclaim on 24 GB!
+        let total_5090 = 32_607 * mib;
+        let total_4090 = 24 * gib;
+        let ph3_verified_peak = 20_787 * mib; // ~20.3 GiB (19 GiB DiT + 1.1 GiB VAE + 0.2 GiB act)
+        let ph3_weights = 20_582 * mib; // ~20.1 GiB
+        let post_te_5090 =
+            crate::server::post_te_required_headroom_bytes(ph3_verified_peak, ph3_weights, total_5090);
+        assert!(
+            post_te_5090 <= ph3_verified_peak + gib,
+            "post-TE headroom must use lean <= 1 GiB margin, got {} MiB",
+            post_te_5090 / mib
+        );
+        let te_4b_weights = 4_710 * mib; // 4.6 GiB
+        let te_4b_nvml = 6_656 * mib; // 6.5 GiB including KV/compute/ctx
+        assert!(
+            !crate::llm_client::should_reclaim_te_after_encode(
+                post_te_5090,
+                te_4b_weights,
+                total_5090,
+                Some(3_500 * mib),
+                ph3_weights,
+            ),
+            "P-H3-Image (19 GB) + Qwen3-VL-4B (4.6 GB) MUST stay co-resident on 32 GB RTX 5090"
+        );
+        assert!(
+            !crate::llm_client::should_reclaim_te_after_encode(
+                post_te_5090,
+                te_4b_nvml,
+                total_5090,
+                Some(1_331 * mib),
+                ph3_verified_peak,
+            ),
+            "P-H3-Image + Qwen3-VL-4B (6.5 GiB NVML) MUST stay co-resident on 32 GB even at 1.3 GiB live free"
+        );
+        let post_te_4090 =
+            crate::server::post_te_required_headroom_bytes(ph3_verified_peak, ph3_weights, total_4090);
+        assert!(
+            crate::llm_client::should_reclaim_te_after_encode(
+                post_te_4090,
+                te_4b_weights,
+                total_4090,
+                Some(1_500 * mib),
+                ph3_weights,
+            ),
+            "P-H3-Image (20.3 GiB) + Qwen3-VL-4B (4.6 GiB) MUST reclaim TE on tight 24 GB RTX 4090"
+        );
+
+        // 6. `should_preserve_matching_te`: cold invoke MUST NOT preserve TE when `te_vram == 0`
+        //    (unknown footprint), MUST preserve on 32 GB when authoritative TE + model fits, and
+        //    MUST reclaim on 24 GB cold when TE + model does not fit!
+        assert!(
+            !crate::server::should_preserve_matching_te(true, false, post_te_5090, 0, total_5090),
+            "cold invoke with te_vram == 0 must not blindly preserve TE"
+        );
+        assert!(
+            crate::server::should_preserve_matching_te(
+                true,
+                false,
+                post_te_5090,
+                te_4b_nvml,
+                total_5090
+            ),
+            "cold invoke on 32 GB must preserve matching Qwen3-VL-4B when model + TE fits"
+        );
+        assert!(
+            !crate::server::should_preserve_matching_te(
+                true,
+                false,
+                post_te_4090,
+                te_4b_weights,
+                total_4090
+            ),
+            "cold invoke on 24 GB must not preserve matching TE when model + TE exceeds usable VRAM"
+        );
+        assert!(
+            !crate::server::should_preserve_matching_te(
+                false,
+                true,
+                post_te_5090,
+                te_4b_weights,
+                total_5090
+            ),
+            "non-matching TE must never be preserved"
+        );
+        assert!(
+            crate::server::should_preserve_matching_te(true, true, post_te_5090, 0, total_5090),
+            "warm GPU-resident incoming model may preserve matching TE until post-TE reclaim check"
+        );
     }
 }

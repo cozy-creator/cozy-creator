@@ -5394,13 +5394,40 @@ impl ExecutorSession {
         );
         let full_required_headroom =
             required_vram_headroom_bytes(verified_peak, weight_bytes, false, total_vram);
+        let post_te_required_headroom =
+            post_te_required_headroom_bytes(verified_peak, weight_bytes, total_vram);
+        let preserve_matching_te = incoming.text_encoder_binding.as_ref().is_some_and(
+            |(snap, _store, comp)| {
+                let dev_llm = self.node_state.llm_client_for_gpu(dev);
+                let te_matches = dev_llm.has_loaded_text_encoder(
+                    snap,
+                    comp,
+                    incoming.text_encoder_weights_fingerprint.as_deref(),
+                );
+                if !te_matches {
+                    return false;
+                }
+                let te_pid = dev_llm.child_pid.load(Ordering::Acquire);
+                let te_nvml = (te_pid != 0)
+                    .then(|| varena::nvml_process_used_bytes(dev, te_pid))
+                    .flatten();
+                let te_vram = crate::llm_client::effective_llm_reclaim_bytes_with_rpc(
+                    dev_llm.last_memory_snapshot().as_ref(),
+                    te_nvml,
+                    dev_llm.live_vram_bytes(),
+                );
+                should_preserve_matching_te(
+                    te_matches,
+                    incoming_already_on_gpu,
+                    post_te_required_headroom,
+                    te_vram,
+                    total_vram,
+                )
+            },
+        );
         if live_free >= initial_required_headroom {
             return (
-                effective_post_te_headroom_bytes(
-                    initial_required_headroom,
-                    full_required_headroom,
-                    false,
-                ),
+                effective_post_te_headroom_bytes(0, post_te_required_headroom, false),
                 total_vram,
                 incoming_engines,
             );
@@ -5471,6 +5498,14 @@ impl ExecutorSession {
                             }
                         }
                         AdmissionAction::ReclaimIdleLlmSidecar { .. } => {
+                            if preserve_matching_te {
+                                tracing::debug!(
+                                    incoming = %incoming_name,
+                                    device = dev,
+                                    "GpuMemoryAuthority Tier 2: keeping matching cozy-llama TE resident for immediate prompt encode"
+                                );
+                                continue;
+                            }
                             let dev_llm = self.node_state.llm_client_for_gpu(dev);
                             let freed = dev_llm.reclaim_idle_if_above(
                                 dev,
@@ -5628,7 +5663,7 @@ impl ExecutorSession {
                 })
                 .collect();
             let dev_llm_for_fallback = self.node_state.llm_client_for_gpu(dev);
-            let has_idle_llm = !dev_llm_for_fallback.is_in_flight();
+            let has_idle_llm = !dev_llm_for_fallback.is_in_flight() && !preserve_matching_te;
             let has_shared_flux2_vae = self.shared_flux2_vae.count_on_device(dev) > 0;
             let fallback_plan = plan_vram_pressure_evictions(
                 free_now,
@@ -5700,8 +5735,8 @@ impl ExecutorSession {
         }
         self.sync_vram_authority_for_devices(devs, total_vram);
         let final_required = effective_post_te_headroom_bytes(
-            initial_required_headroom,
-            full_required_headroom,
+            0,
+            post_te_required_headroom,
             invalidated_incoming,
         );
         let refreshed_engines = self
@@ -7953,6 +7988,89 @@ fn effective_gpu_capacity_bytes(
         None if physical_total_bytes > 0 => physical_total_bytes,
         None => fallback_budget_bytes,
     }
+}
+
+/// Lean runtime safety margin reserved for post-TE co-residency evaluation (`5%` of actual
+/// DiT+VAE+activation peak, clamped to `[512 MiB, 1 GiB]`).
+///
+/// Much leaner than cold-admission's `[2 GiB, 8 GiB]` margin because `verified_peak_vram` already
+/// covers DiT weights + activations + base companions (VAE/connectors) and `cozy-llama`'s NVML/RPC
+/// footprint already covers its own CUDA context, KV cache, and workspace — allowing e.g.
+/// `P-H3-Image` (19 GB DiT + 1.1 GB VAE) + `Qwen3-VL-4B` (4.6 GB TE) to remain co-resident on
+/// 32 GB RTX 5090 while still reclaiming cleanly on tight 24 GB GPUs.
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+const POST_TE_SAFETY_HEADROOM_MIN_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+const POST_TE_SAFETY_HEADROOM_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Compute the post-text-encode VRAM headroom target (actual DiT+VAE+activation peak + lean
+/// `[512 MiB, 1 GiB]` runtime margin, capped at `total_vram_bytes - MIN_DRIVER_OVERHEAD_BYTES`)
+/// used by `LlmClientCheckout::drop` -> `should_reclaim_te_after_encode`.
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+pub(crate) fn post_te_required_headroom_bytes(
+    verified_peak_vram: u64,
+    weight_bytes: u64,
+    total_vram_bytes: u64,
+) -> u64 {
+    let model_peak = if verified_peak_vram > 0 {
+        verified_peak_vram
+    } else {
+        weight_bytes
+    };
+    if model_peak == 0 {
+        return 0;
+    }
+    let safety = (model_peak / 20).clamp(
+        POST_TE_SAFETY_HEADROOM_MIN_BYTES,
+        POST_TE_SAFETY_HEADROOM_MAX_BYTES,
+    );
+    let raw = model_peak.saturating_add(safety);
+    if total_vram_bytes > 0 {
+        raw.min(total_vram_bytes.saturating_sub(MIN_DRIVER_OVERHEAD_BYTES))
+    } else {
+        raw
+    }
+}
+
+/// Decide whether pre-invoke VRAM relief should keep an already-loaded matching `cozy-llama`
+/// text encoder resident instead of unloading it right before this invoke encodes its prompt:
+/// - Always `false` when `cozy-llama` does not hold the incoming construction's matching TE.
+/// - `true` when the incoming construction is already resident on GPU (avoids an immediate
+///   unload -> +2s reload thrash; post-TE `LlmClientCheckout::drop` still reclaims if tight).
+/// - On a cold invoke (`!incoming_already_on_gpu`), requires authoritative `te_vram_bytes > 0`
+///   AND `post_te_required_headroom + te_vram_bytes <= total_vram_bytes - MIN_DRIVER_OVERHEAD_BYTES`
+///   so an unknown (`0 B`) TE footprint never bypasses pre-invoke VRAM relief on tight GPUs.
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+pub(crate) fn should_preserve_matching_te(
+    te_matches: bool,
+    incoming_already_on_gpu: bool,
+    post_te_required_headroom: u64,
+    te_vram_bytes: u64,
+    total_vram_bytes: u64,
+) -> bool {
+    if !te_matches {
+        return false;
+    }
+    if incoming_already_on_gpu {
+        return true;
+    }
+    if te_vram_bytes == 0 || total_vram_bytes == 0 {
+        return false;
+    }
+    let usable = total_vram_bytes.saturating_sub(MIN_DRIVER_OVERHEAD_BYTES);
+    post_te_required_headroom.saturating_add(te_vram_bytes) <= usable
 }
 
 /// Compute the post-text-encode VRAM headroom armed on `SharedLlmClientCache`:

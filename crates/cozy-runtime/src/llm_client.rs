@@ -2839,6 +2839,61 @@ impl SharedLlmClientCache {
             .unwrap_or_else(|e| e.into_inner()) = host;
     }
 
+    /// Register an additional live incoming `Engine` (e.g. constructed lazily on a cold invoke
+    /// after `relieve_vram_pressure_for_invoke` ran) so `LlmClientCheckout::drop` and
+    /// `ensure_vram_for_llm_load` accurately account for its resident VMM + ephemeral VRAM.
+    pub fn register_incoming_engine(&self, engine: Arc<strassen::engine::Engine>) {
+        let mut guard = self
+            .incoming_engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut already_present = false;
+        guard.retain(|weak| {
+            let Some(existing) = weak.upgrade() else {
+                return false;
+            };
+            if Arc::ptr_eq(&existing, &engine) {
+                already_present = true;
+            }
+            true
+        });
+        if !already_present {
+            guard.push(Arc::downgrade(&engine));
+        }
+    }
+
+    /// Return `true` when the cached `cozy-llama` client currently holds a GPU-loaded text encoder
+    /// matching `(snapshot, component)` or `weights_fingerprint` (without blocking if contended).
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn has_loaded_text_encoder(
+        &self,
+        snapshot: &Path,
+        component: &str,
+        weights_fingerprint: Option<&str>,
+    ) -> bool {
+        let Ok(guard) = self.slot.try_lock() else {
+            return false;
+        };
+        let Some(client) = guard.as_ref() else {
+            return false;
+        };
+        if !client.loaded {
+            return false;
+        }
+        if let Some(fp) = weights_fingerprint
+            && !fp.is_empty()
+            && client.loaded_weights_fingerprint.as_deref() == Some(fp)
+        {
+            return true;
+        }
+        let norm_comp = (!component.is_empty()).then_some(component);
+        client.loaded_snapshot.as_deref() == Some(snapshot)
+            && client.loaded_component.as_deref() == norm_comp
+    }
+
     /// Disarm post-text-encode headroom context when the active invoke completes.
     pub fn clear_post_te_headroom_context(&self) {
         self.required_post_te_headroom_bytes
@@ -2865,7 +2920,9 @@ impl SharedLlmClientCache {
                 return false;
             };
             if eng.device_ordinal() == device {
-                total = total.saturating_add(eng.vmm_weight_vram_bytes());
+                total = total
+                    .saturating_add(eng.vmm_weight_vram_bytes())
+                    .saturating_add(eng.ephemeral_vram_bytes());
             }
             true
         });

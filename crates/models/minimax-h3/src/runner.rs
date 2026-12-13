@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy, has_outlier_key_gain};
+use strassen::adapter::{
+    AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy, has_outlier_key_gain,
+};
 use strassen::ctx::StepCtx;
 use strassen::dist::UlyssesPlan;
 use strassen::engine::{Engine, ProcessGroup};
@@ -22,7 +24,7 @@ use strassen::nn::{
     copy_into, euler_step_in_place, gate_residual_in_place, silu, to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::graph::{StepGraph, geometry_hash};
+use strassen::v1::graph::{GraphStats, StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PhasedWeight, PinnedModule, StreamedBlocks, WeightLoader};
 use strassen_components::fixture::{bf16_bytes_to_f32, convert_bytes_to_bf16};
@@ -850,9 +852,103 @@ impl MinimaxH3Weights {
 // Standard `strassen::model::Pipeline` Implementation (`MinimaxH3Pipeline`)
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttentionPolicyKey {
+    profile: InferenceProfile,
+    backend: AttentionBackend,
+    exact_backend: AttentionBackend,
+    dense_first_steps: usize,
+    dense_last_steps: usize,
+    outlier_layers: Vec<usize>,
+    protected_prefix: usize,
+    tau_bits: u32,
+    int8_pv: bool,
+    sol_block_size: usize,
+    min_sol_seq_len: usize,
+    sage3_per_block_mean: bool,
+    explicit_backend: bool,
+}
+
+impl From<&AttentionPolicy> for AttentionPolicyKey {
+    fn from(p: &AttentionPolicy) -> Self {
+        Self {
+            profile: p.profile,
+            backend: p.backend,
+            exact_backend: p.exact_backend,
+            dense_first_steps: p.dense_first_steps,
+            dense_last_steps: p.dense_last_steps,
+            outlier_layers: p.outlier_layers.clone(),
+            protected_prefix: p.protected_prefix,
+            tau_bits: p.tau.to_bits(),
+            int8_pv: p.int8_pv,
+            sol_block_size: p.sol_block_size,
+            min_sol_seq_len: p.min_sol_seq_len,
+            sage3_per_block_mean: p.sage3_per_block_mean,
+            explicit_backend: p.explicit_backend,
+        }
+    }
+}
+
+/// Geometry & execution key guarding reuse of [`Ref2VaWarmGraphState`] across warm requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ref2VaWarmGraphKey {
+    scratch_arena_id: u64,
+    latent_height: u32,
+    latent_width: u32,
+    total_tokens: usize,
+    protected_prefix: usize,
+    s_start: usize,
+    s_len: usize,
+    eff_chunk: usize,
+    world_size: usize,
+    rank: usize,
+    has_adaln_tables: bool,
+    has_ulysses_bufs: bool,
+    ulysses_num_steps: Option<usize>,
+    use_graphs: bool,
+    quant_policy: QuantPolicy,
+    attn_policy: AttentionPolicyKey,
+    lora_ptr: usize,
+}
+
+/// Fixed-VA persistent buffers and captured [`StepGraph`] cached across identical-shape
+/// `denoise_ref2va` requests so warm invokes replay from step 0 with zero warmup/recapture.
+///
+/// Field declaration order is safety-critical: `graph` MUST drop before all persistent tensors so
+/// `cuGraphExecDestroy` always runs before freeing any device VAs baked into the captured graph.
+struct Ref2VaWarmGraphState {
+    graph: StepGraph,
+    key: Ref2VaWarmGraphKey,
+    captured_scratch_capacity: usize,
+    packed_hidden: Tensor,
+    temb_silu_backing: Tensor,
+    norm_out_mod_backing: Tensor,
+    adaln_block_backing: Option<Tensor>,
+    adaln_host_bf16: Option<Vec<u8>>,
+    rope_cos: Tensor,
+    rope_sin: Tensor,
+    rope_local: RopeTable,
+    last_position_ids: Vec<[f64; 3]>,
+    ulysses_bufs: Option<UlyssesAttnBuffers>,
+}
+
+fn position_ids_bits_eq(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x[0].to_bits() == y[0].to_bits()
+                && x[1].to_bits() == y[1].to_bits()
+                && x[2].to_bits() == y[2].to_bits()
+        })
+}
+
 /// End-to-end MiniMax-H3 joint Audio+Video pipeline on `strassen::v1` (supports unchunked,
 /// tight-VRAM chunked via `StepCtx::chunked()`, and 1x-8x Ulysses SP via `ProcessGroup`).
+///
+/// Field declaration order is safety-critical: `warm_ref2va_graph` MUST drop before `cached_ctx`,
+/// `weights`, and `engine` so every captured `StepGraph` releases before persistent buffers or
+/// scratch arenas.
 pub struct MinimaxH3Pipeline {
+    warm_ref2va_graph: Option<Ref2VaWarmGraphState>,
     cached_ctx: Option<StepCtx>,
     engine: Arc<Engine>,
     weights: MinimaxH3Weights,
@@ -864,12 +960,16 @@ pub struct MinimaxH3Pipeline {
     use_graphs: bool,
     chunk_tokens: Option<usize>,
     scratch_bytes: usize,
+    last_ref2va_graph_stats: GraphStats,
+    ref2va_graph_cache_hits: u64,
+    ref2va_graph_cache_misses: u64,
 }
 
 impl MinimaxH3Pipeline {
     pub fn new(engine: Arc<Engine>, weights: MinimaxH3Weights, use_graphs: bool) -> Self {
         let variant_label = MinimaxH3Model::new(weights.config.clone()).variant_name();
         Self {
+            warm_ref2va_graph: None,
             cached_ctx: None,
             engine,
             weights,
@@ -881,12 +981,47 @@ impl MinimaxH3Pipeline {
             use_graphs,
             chunk_tokens: None,
             scratch_bytes: 128 * 1024 * 1024,
+            last_ref2va_graph_stats: GraphStats::default(),
+            ref2va_graph_cache_hits: 0,
+            ref2va_graph_cache_misses: 0,
         }
     }
 
-    /// Release any cached ephemeral `StepCtx` scratch slab (e.g. when offloading to host RAM).
+    fn clear_warm_ref2va_graph(&mut self) {
+        if let Some(mut st) = self.warm_ref2va_graph.take() {
+            if self.engine.is_cuda() {
+                let _ = self.engine.sync_compute();
+            }
+            st.graph.invalidate_all();
+            drop(st);
+        }
+    }
+
+    /// Release any cached ephemeral `StepCtx` scratch slab and captured warm `StepGraph` state
+    /// (e.g. when offloading to host RAM or reclaiming VMM weights).
     pub fn clear_cached_ctx(&mut self) {
+        self.clear_warm_ref2va_graph();
         self.cached_ctx = None;
+    }
+
+    /// Whether a warm fixed-VA `StepGraph` state is currently cached for `denoise_ref2va`.
+    pub fn has_cached_ref2va_graph(&self) -> bool {
+        self.warm_ref2va_graph.is_some()
+    }
+
+    /// Total warm `StepGraph` cache hits across `denoise_ref2va` calls.
+    pub fn ref2va_graph_cache_hits(&self) -> u64 {
+        self.ref2va_graph_cache_hits
+    }
+
+    /// Total warm `StepGraph` cache misses across `denoise_ref2va` calls.
+    pub fn ref2va_graph_cache_misses(&self) -> u64 {
+        self.ref2va_graph_cache_misses
+    }
+
+    /// Aggregate `StepGraph` statistics from the most recent `denoise_ref2va` call.
+    pub fn last_ref2va_graph_stats(&self) -> GraphStats {
+        self.last_ref2va_graph_stats
     }
 
     pub fn synthetic(
@@ -915,7 +1050,7 @@ impl MinimaxH3Pipeline {
 
     /// Replace or clear the active runtime [`LoraSet`] on this pipeline.
     pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
-        self.cached_ctx = None;
+        self.clear_cached_ctx();
         self.loras = loras;
     }
 
@@ -939,6 +1074,7 @@ impl MinimaxH3Pipeline {
 
     /// Replace or clear the active [`AdalnPrunedHostTables`] on this pipeline.
     pub fn set_adaln_tables(&mut self, tables: Option<Arc<AdalnPrunedHostTables>>) {
+        self.clear_warm_ref2va_graph();
         self.adaln_tables = tables;
     }
 
@@ -982,6 +1118,10 @@ impl MinimaxH3Pipeline {
         let f_dim = cfg.freq_dim as usize;
         let te_dim = cfg.time_embed_dim as usize;
         let rotary_dim = cfg.rotary_dim();
+
+        // Clear any cached ref2va StepGraph BEFORE taking `cached_ctx` so an early error/cancel
+        // in `denoise` can never orphan a StepGraph referencing a freed scratch arena.
+        self.clear_warm_ref2va_graph();
 
         let mut ctx = match self.cached_ctx.take() {
             Some(c) => c,
@@ -1437,6 +1577,9 @@ impl MinimaxH3Pipeline {
         .with_attn_policy(attn_policy)
         .with_loras(self.loras.clone().unwrap_or_else(LoraSet::empty_arc))
         .with_cancel(cb.cancel_token());
+        // Take `warm_ref2va_graph` immediately after `ctx` so Rust's reverse-declaration drop order
+        // always destroys any cached StepGraph BEFORE `ctx`'s scratch arena on any early `?` exit.
+        let prev_warm = self.warm_ref2va_graph.take();
         if let Some(ref pg) = self.dist {
             ctx = ctx.with_dist(Arc::clone(pg));
         }
@@ -1474,47 +1617,91 @@ impl MinimaxH3Pipeline {
             None
         };
 
-        // Persistent 4-slot timestep buffers (max 4 unique slots: t_v, t_a, max(t_v, 0.999), 1.0).
-        let temb_silu_backing =
-            ctx.from_host_bf16(&vec![0u8; 4 * te_dim * 2], [4, te_dim])?;
-        let norm_out_mod_backing = ctx.alloc_persistent([4, 2 * h], DType::Bf16)?;
         if cfg.modulation == MinimaxH3Modulation::AdalnPruned && self.adaln_tables.is_none() {
             return Err(strassen::Error::Config(
                 "MinimaxH3Pipeline::denoise_ref2va requires AdalnPrunedHostTables when modulation is AdalnPruned; attach tables via with_adaln_tables() or set_adaln_tables() before denoising"
                     .into(),
             ));
         }
-        let (mut adaln_block_backing, mut adaln_host_bf16) =
-            if let Some(ref tbls) = self.adaln_tables {
-                if tbls.block_tables.len() != cfg.num_layers || tbls.hidden_size != h {
-                    return Err(strassen::Error::Config(format!(
-                        "AdalnPrunedHostTables ({} layers, hidden={}) do not match model ({} layers, hidden={h})",
-                        tbls.block_tables.len(),
-                        tbls.hidden_size,
-                        cfg.num_layers,
-                    )));
-                }
-                let backing = ctx.alloc_persistent([cfg.num_layers, 12, 6, h], DType::Bf16)?;
-                let host = vec![0u8; cfg.num_layers * 12 * 6 * h * 2];
-                (Some(backing), Some(host))
-            } else {
-                (None, None)
-            };
+        if let Some(ref tbls) = self.adaln_tables
+            && (tbls.block_tables.len() != cfg.num_layers || tbls.hidden_size != h)
+        {
+            return Err(strassen::Error::Config(format!(
+                "AdalnPrunedHostTables ({} layers, hidden={}) do not match model ({} layers, hidden={h})",
+                tbls.block_tables.len(),
+                tbls.hidden_size,
+                cfg.num_layers,
+            )));
+        }
 
-        // Build stage-0 sharded layout, RoPE, RunMaps, persistent packed_hidden & Ulysses buffers.
-        let mut stage = build_ref2va_stage(
-            &ctx,
+        // Build stage-0 sharded run maps and resolve (or allocate) the cached fixed-VA
+        // `StepGraph` + staging buffer state keyed on `(H, W, seq_len, chunk, policies, loras)`.
+        let mut stage = build_ref2va_runs(
             &self.engine,
             plan,
-            &cfg,
             self.chunk_tokens,
             world_size,
             rank,
-            h,
             heads,
             hd,
-            rotary_dim,
         )?;
+        let lora_ptr = self.loras.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
+        let has_ulysses_bufs = world_size > 1 && self.engine.is_cuda() && stage.s_len > 0;
+        let target_key = Ref2VaWarmGraphKey {
+            scratch_arena_id: ctx.scratch().arena_id(),
+            latent_height: plan.latent_height,
+            latent_width: plan.latent_width,
+            total_tokens: plan.total_tokens(),
+            protected_prefix: plan.protected_prefix(),
+            s_start: stage.s_start,
+            s_len: stage.s_len,
+            eff_chunk: stage.eff_chunk,
+            world_size,
+            rank,
+            has_adaln_tables: self.adaln_tables.is_some(),
+            has_ulysses_bufs,
+            ulysses_num_steps: has_ulysses_bufs.then_some(num_steps),
+            use_graphs: self.use_graphs,
+            quant_policy: ctx.quant_policy().clone(),
+            attn_policy: AttentionPolicyKey::from(ctx.attn_policy()),
+            lora_ptr,
+        };
+        let cur_scratch_cap = ctx.scratch().capacity_bytes();
+        let warm = match prev_warm {
+            Some(mut cached)
+                if cached.key == target_key
+                    && cached.captured_scratch_capacity == cur_scratch_cap
+                    && cached.graph.is_enabled() == self.use_graphs =>
+            {
+                self.ref2va_graph_cache_hits += 1;
+                cached.refresh_rope(&ctx, plan, &cfg, rotary_dim)?;
+                cached
+            }
+            other => {
+                self.ref2va_graph_cache_misses += 1;
+                if let Some(mut stale) = other {
+                    if self.engine.is_cuda() {
+                        let _ = self.engine.sync_compute();
+                    }
+                    stale.graph.invalidate_all();
+                    drop(stale);
+                }
+                Ref2VaWarmGraphState::allocate(
+                    &ctx,
+                    plan,
+                    &cfg,
+                    target_key,
+                    cur_scratch_cap,
+                    h,
+                    heads,
+                    hd,
+                    te_dim,
+                    rotary_dim,
+                )?
+            }
+        };
+        let stats_before = warm.graph.stats();
+        let mut warm_slot = Some(warm);
 
         let mut cond_video = upload_runs_bf16(
             &ctx,
@@ -1545,384 +1732,469 @@ impl MinimaxH3Pipeline {
             a_dim,
         )?;
 
-        let mut step_graph = StepGraph::new(self.use_graphs);
         let _plan_guard = self.engine.denoise_plan_guard();
         let mut graph_rebuilds = 0usize;
         let mut per_step_ms = Vec::with_capacity(num_steps);
         let mut seq_len_per_step = Vec::with_capacity(num_steps);
         let mut unique_slots_per_step = Vec::with_capacity(num_steps);
 
-        for step_idx in 0..num_steps {
-            ctx.check_cancelled()?;
+        let loop_res: strassen::Result<()> = (|| {
+            for step_idx in 0..num_steps {
+                ctx.check_cancelled()?;
 
-            // Mid-loop `ClipRows::release()` hook before the first sparse step (`step == sol_dense_steps`):
-            // drops remaining public video-ref rows and rebuilds `StepGraph` / `RopeTable` cleanly!
-            if step_idx == schedule.sol_dense_steps
-                && clips.as_ref().is_some_and(|c| c.releases())
-            {
-                let dropped = clips
-                    .as_mut()
-                    .unwrap()
-                    .release(plan)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                if dropped > 0 {
-                    let prev_target_v_runs = stage.target_video_runs.clone();
-                    let prev_target_a_runs = stage.target_audio_runs.clone();
-                    stage = build_ref2va_stage(
-                        &ctx,
-                        &self.engine,
-                        plan,
-                        &cfg,
-                        self.chunk_tokens,
-                        world_size,
-                        rank,
-                        h,
-                        heads,
-                        hd,
-                        rotary_dim,
-                    )?;
-                    // Re-upload updated condition streams (dropped public video-ref rows are gone).
-                    cond_video = upload_runs_bf16(
-                        &ctx,
-                        plan.condition_video_slice(),
-                        &stage.cond_video_runs,
-                        stage.cond_video_len,
-                        v_dim,
-                    )?;
-                    cond_audio = upload_runs_bf16(
-                        &ctx,
-                        plan.condition_audio_slice(),
-                        &stage.cond_audio_runs,
-                        stage.cond_audio_len,
-                        a_dim,
-                    )?;
-                    // Preserve already-evolved target video & audio latents on device whenever
-                    // this rank's target slice is unchanged (always true on single-GPU!).
-                    // Never silently reset denoised latents back to step-0 noise mid-loop on
-                    // either CPU or CUDA; re-uploading from `plan` is only valid at `step_idx == 0`.
-                    let same_tv = same_modality_coverage(&prev_target_v_runs, &stage.target_video_runs);
-                    let same_ta = same_modality_coverage(&prev_target_a_runs, &stage.target_audio_runs);
-                    if !same_tv || !same_ta {
-                        if step_idx > 0 {
-                            return Err(strassen::Error::Unsupported(
-                                "ClipRows::release() shifted target rows across multi-rank Ulysses shards mid-loop; release at step 0 or run single-GPU".into(),
-                            ));
+                // Mid-loop `ClipRows::release()` hook before the first sparse step (`step == sol_dense_steps`):
+                // drops remaining public video-ref rows and rebuilds `StepGraph` / `RopeTable` cleanly!
+                if step_idx == schedule.sol_dense_steps
+                    && clips.as_ref().is_some_and(|c| c.releases())
+                {
+                    let dropped = clips
+                        .as_mut()
+                        .unwrap()
+                        .release(plan)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    if dropped > 0 {
+                        let prev_target_v_runs = stage.target_video_runs.clone();
+                        let prev_target_a_runs = stage.target_audio_runs.clone();
+                        stage = build_ref2va_runs(
+                            &self.engine,
+                            plan,
+                            self.chunk_tokens,
+                            world_size,
+                            rank,
+                            heads,
+                            hd,
+                        )?;
+                        let rebuild_ulysses =
+                            world_size > 1 && self.engine.is_cuda() && stage.s_len > 0;
+                        let rebuild_key = Ref2VaWarmGraphKey {
+                            scratch_arena_id: ctx.scratch().arena_id(),
+                            latent_height: plan.latent_height,
+                            latent_width: plan.latent_width,
+                            total_tokens: plan.total_tokens(),
+                            protected_prefix: plan.protected_prefix(),
+                            s_start: stage.s_start,
+                            s_len: stage.s_len,
+                            eff_chunk: stage.eff_chunk,
+                            world_size,
+                            rank,
+                            has_adaln_tables: self.adaln_tables.is_some(),
+                            has_ulysses_bufs: rebuild_ulysses,
+                            ulysses_num_steps: rebuild_ulysses.then_some(num_steps),
+                            use_graphs: self.use_graphs,
+                            quant_policy: ctx.quant_policy().clone(),
+                            attn_policy: AttentionPolicyKey::from(ctx.attn_policy()),
+                            lora_ptr,
+                        };
+                        if let Some(mut old_warm) = warm_slot.take() {
+                            if self.engine.is_cuda() {
+                                let _ = self.engine.sync_compute();
+                            }
+                            old_warm.graph.invalidate_all();
+                            drop(old_warm);
                         }
-                        target_video = upload_runs_bf16(
+                        warm_slot = Some(Ref2VaWarmGraphState::allocate(
                             &ctx,
-                            plan.target_video_slice(),
-                            &stage.target_video_runs,
-                            stage.target_video_len,
+                            plan,
+                            &cfg,
+                            rebuild_key,
+                            ctx.scratch().capacity_bytes(),
+                            h,
+                            heads,
+                            hd,
+                            te_dim,
+                            rotary_dim,
+                        )?);
+                        // Re-upload updated condition streams (dropped public video-ref rows are gone).
+                        cond_video = upload_runs_bf16(
+                            &ctx,
+                            plan.condition_video_slice(),
+                            &stage.cond_video_runs,
+                            stage.cond_video_len,
                             v_dim,
                         )?;
-                        target_audio = upload_runs_bf16(
+                        cond_audio = upload_runs_bf16(
                             &ctx,
-                            plan.target_audio_slice(),
-                            &stage.target_audio_runs,
-                            stage.target_audio_len,
+                            plan.condition_audio_slice(),
+                            &stage.cond_audio_runs,
+                            stage.cond_audio_len,
                             a_dim,
                         )?;
+                        // Preserve already-evolved target video & audio latents on device whenever
+                        // this rank's target slice is unchanged (always true on single-GPU!).
+                        // Never silently reset denoised latents back to step-0 noise mid-loop on
+                        // either CPU or CUDA; re-uploading from `plan` is only valid at `step_idx == 0`.
+                        let same_tv =
+                            same_modality_coverage(&prev_target_v_runs, &stage.target_video_runs);
+                        let same_ta =
+                            same_modality_coverage(&prev_target_a_runs, &stage.target_audio_runs);
+                        if !same_tv || !same_ta {
+                            if step_idx > 0 {
+                                return Err(strassen::Error::Unsupported(
+                                    "ClipRows::release() shifted target rows across multi-rank Ulysses shards mid-loop; release at step 0 or run single-GPU".into(),
+                                ));
+                            }
+                            target_video = upload_runs_bf16(
+                                &ctx,
+                                plan.target_video_slice(),
+                                &stage.target_video_runs,
+                                stage.target_video_len,
+                                v_dim,
+                            )?;
+                            target_audio = upload_runs_bf16(
+                                &ctx,
+                                plan.target_audio_slice(),
+                                &stage.target_audio_runs,
+                                stage.target_audio_len,
+                                a_dim,
+                            )?;
+                        }
+                        graph_rebuilds += 1;
                     }
-                    step_graph = StepGraph::new(self.use_graphs);
-                    graph_rebuilds += 1;
                 }
-            }
 
-            let step_t0 = Instant::now();
-            ctx.begin_step();
+                let step_t0 = Instant::now();
+                ctx.begin_step();
 
-            let t_video = schedule.video.timesteps[step_idx];
-            let t_audio = schedule.audio.timesteps[step_idx];
-            let step_plan = &plan.row_timestep_plan[step_idx];
-            let num_slots = step_plan.unique_timesteps.len();
-            if num_slots == 0 || num_slots > 4 {
-                return Err(strassen::Error::Schedule(format!(
-                    "expected 1..=4 unique timesteps per step, got {num_slots}"
-                )));
-            }
-            seq_len_per_step.push(plan.total_tokens());
-            unique_slots_per_step.push(num_slots);
+                let t_video = schedule.video.timesteps[step_idx];
+                let t_audio = schedule.audio.timesteps[step_idx];
+                let step_plan = &plan.row_timestep_plan[step_idx];
+                let num_slots = step_plan.unique_timesteps.len();
+                if num_slots == 0 || num_slots > 4 {
+                    return Err(strassen::Error::Schedule(format!(
+                        "expected 1..=4 unique timesteps per step, got {num_slots}"
+                    )));
+                }
+                seq_len_per_step.push(plan.total_tokens());
+                unique_slots_per_step.push(num_slots);
 
-            let segments = build_step_segments(
-                step_plan,
-                &plan.token_tags,
-                stage.s_start,
-                stage.s_len,
-            );
-            // Keep fixed 4-slot AdaLN/timestep tensor shapes across all steps (`temb_silu [4, te_dim]`
-            // and `adaln_row [12, 6, h]`) so CUDA Graph geometry only varies if segment boundaries
-            // or the dense↔sparse attention regime actually shift, enabling StepGraph replay cleanly
-            // across steps within the same regime and fresh capture at the Sol dense↔sparse boundary!
-            const FIXED_TIMESTEP_SLOTS: usize = 4;
-            let global_seq = plan.total_tokens();
-            let protected_prefix = plan.protected_prefix();
-            let (sparse_regime, dense_step) = h3_step_attention_regime(
-                ctx.attn_policy(),
-                step_idx,
-                num_steps,
-                global_seq,
-                protected_prefix,
-                self.engine.has_sol_attn(),
-            );
-            let gh = ref2va_step_geometry_hash(
-                global_seq,
-                stage.s_len,
-                h,
-                stage.eff_chunk,
-                world_size,
-                FIXED_TIMESTEP_SLOTS,
-                &segments,
-                sparse_regime,
-                dense_step,
-            );
+                let segments = build_step_segments(
+                    step_plan,
+                    &plan.token_tags,
+                    stage.s_start,
+                    stage.s_len,
+                );
+                // Keep fixed 4-slot AdaLN/timestep tensor shapes across all steps (`temb_silu [4, te_dim]`
+                // and `adaln_row [12, 6, h]`) so CUDA Graph geometry only varies if segment boundaries
+                // or the dense↔sparse attention regime actually shift, enabling StepGraph replay cleanly
+                // across steps within the same regime and fresh capture at the Sol dense↔sparse boundary!
+                const FIXED_TIMESTEP_SLOTS: usize = 4;
+                let global_seq = plan.total_tokens();
+                let protected_prefix = plan.protected_prefix();
+                let (sparse_regime, dense_step) = h3_step_attention_regime(
+                    ctx.attn_policy(),
+                    step_idx,
+                    num_steps,
+                    global_seq,
+                    protected_prefix,
+                    self.engine.has_sol_attn(),
+                );
+                let gh = ref2va_step_geometry_hash(
+                    global_seq,
+                    stage.s_len,
+                    h,
+                    stage.eff_chunk,
+                    world_size,
+                    FIXED_TIMESTEP_SLOTS,
+                    protected_prefix,
+                    &segments,
+                    sparse_regime,
+                    dense_step,
+                );
 
-            let mut temb_silu = temb_silu_backing.clone();
-            let mut norm_out_mod = norm_out_mod_backing.clone();
+                let warm = warm_slot
+                    .as_mut()
+                    .expect("warm Ref2VaWarmGraphState always populated during step loop");
+                let mut temb_silu = warm.temb_silu_backing.clone();
+                let mut norm_out_mod = warm.norm_out_mod_backing.clone();
 
-            // 1-2. Timestep MLP (`silu(time_embedder(t))` over sorted unique timesteps, padded to
-            //      4 fixed slots) + pack text, locked cond video/audio, and live target video/audio
-            //      into `packed_hidden`.
-            {
-                #[cfg(feature = "cuda")]
-                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+                // 1-2. Timestep MLP (`silu(time_embedder(t))` over sorted unique timesteps, padded to
+                //      4 fixed slots) + pack text, locked cond video/audio, and live target video/audio
+                //      into `packed_hidden`.
+                {
+                    #[cfg(feature = "cuda")]
+                    let _pin = self.weights.pinned.acquire_pin(&ctx)?;
 
-                if let (Some(tl1), Some(tl2)) = (
-                    &self.weights.pinned.time_linear_1,
-                    &self.weights.pinned.time_linear_2,
-                ) {
-                    let mut sin_bf16 = Vec::with_capacity(FIXED_TIMESTEP_SLOTS * f_dim * 2);
-                    for slot in 0..FIXED_TIMESTEP_SLOTS {
-                        let tv = step_plan
-                            .unique_timesteps
-                            .get(slot)
-                            .copied()
-                            .unwrap_or(0.0);
-                        for v in timestep_sinusoidal_f32(tv, f_dim) {
-                            sin_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                    if let (Some(tl1), Some(tl2)) = (
+                        &self.weights.pinned.time_linear_1,
+                        &self.weights.pinned.time_linear_2,
+                    ) {
+                        let mut sin_bf16 = Vec::with_capacity(FIXED_TIMESTEP_SLOTS * f_dim * 2);
+                        for slot in 0..FIXED_TIMESTEP_SLOTS {
+                            let tv = step_plan
+                                .unique_timesteps
+                                .get(slot)
+                                .copied()
+                                .unwrap_or(0.0);
+                            for v in timestep_sinusoidal_f32(tv, f_dim) {
+                                sin_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                            }
+                        }
+                        let t_sin = ctx.from_host_bf16(&sin_bf16, [FIXED_TIMESTEP_SLOTS, f_dim])?;
+                        ctx.scope(|s| {
+                            let h1 = silu(s, &tl1.forward(s, &t_sin)?)?;
+                            let act = silu(s, &tl2.forward(s, &h1)?)?;
+                            copy_into(s, &act, &mut temb_silu)
+                        })?;
+                    }
+
+                    if let (Some(tbls), Some(backing), Some(host_bf16)) = (
+                        &self.adaln_tables,
+                        &mut warm.adaln_block_backing,
+                        &mut warm.adaln_host_bf16,
+                    ) {
+                        let mut norm_out_active = norm_out_mod.narrow(0, 0, num_slots)?;
+                        populate_adaln_tables_for_step(
+                            &ctx,
+                            tbls,
+                            &step_plan.unique_timesteps,
+                            &segments,
+                            12,
+                            cfg.num_layers,
+                            h,
+                            &mut norm_out_active,
+                            backing,
+                            host_bf16,
+                        )?;
+                    }
+
+                    if stage.s_len > 0 {
+                        if let Some(ref rt_full) = refined_text_full {
+                            for run in &stage.text_runs {
+                                ctx.scope(|s| {
+                                    let src = rt_full.narrow(0, run.modality_offset, run.len)?;
+                                    let normed =
+                                        self.weights.pinned.refiner_final_norm.forward(s, &src)?;
+                                    let mut dst = warm
+                                        .packed_hidden
+                                        .narrow(0, run.local_packed_offset, run.len)?;
+                                    copy_into(s, &normed, &mut dst)
+                                })?;
+                            }
+                        }
+                        if let Some(ref cl) = cond_video {
+                            for run in &stage.cond_video_runs {
+                                let src = cl.narrow(0, run.rank_buf_offset, run.len)?;
+                                let mut dst = warm
+                                    .packed_hidden
+                                    .narrow(0, run.local_packed_offset, run.len)?;
+                                self.weights.pinned.proj_in.forward_into(&ctx, &src, &mut dst)?;
+                            }
+                        }
+                        if let Some(ref vl) = target_video {
+                            for run in &stage.target_video_runs {
+                                let src = vl.narrow(0, run.rank_buf_offset, run.len)?;
+                                let mut dst = warm
+                                    .packed_hidden
+                                    .narrow(0, run.local_packed_offset, run.len)?;
+                                self.weights.pinned.proj_in.forward_into(&ctx, &src, &mut dst)?;
+                            }
+                        }
+                        if let Some(ref ca) = cond_audio {
+                            for run in &stage.cond_audio_runs {
+                                let src = ca.narrow(0, run.rank_buf_offset, run.len)?;
+                                let mut dst = warm
+                                    .packed_hidden
+                                    .narrow(0, run.local_packed_offset, run.len)?;
+                                self.weights
+                                    .pinned
+                                    .audio_proj_in
+                                    .forward_into(&ctx, &src, &mut dst)?;
+                            }
+                        }
+                        if let Some(ref al) = target_audio {
+                            for run in &stage.target_audio_runs {
+                                let src = al.narrow(0, run.rank_buf_offset, run.len)?;
+                                let mut dst = warm
+                                    .packed_hidden
+                                    .narrow(0, run.local_packed_offset, run.len)?;
+                                self.weights
+                                    .pinned
+                                    .audio_proj_in
+                                    .forward_into(&ctx, &src, &mut dst)?;
+                            }
                         }
                     }
-                    let t_sin = ctx.from_host_bf16(&sin_bf16, [FIXED_TIMESTEP_SLOTS, f_dim])?;
-                    ctx.scope(|s| {
-                        let h1 = silu(s, &tl1.forward(s, &t_sin)?)?;
-                        let act = silu(s, &tl2.forward(s, &h1)?)?;
-                        copy_into(s, &act, &mut temb_silu)
+                }
+
+                // 3. Execute all 50 main DiT blocks via StreamedBlocks + cached StepGraph + StepCtx::chunked!
+                let mut active_hidden = warm.packed_hidden.narrow(0, 0, stage.s_len)?;
+                let adaln_backing_ref = warm.adaln_block_backing.as_ref();
+                let rope_local_ref = &warm.rope_local;
+                let ulysses_bufs_ref = warm.ulysses_bufs.as_ref();
+                self.weights.blocks.for_each_with_geometry(
+                    &mut ctx,
+                    gh,
+                    Some(&mut warm.graph),
+                    |c, idx, blk| {
+                        let adaln_row = match adaln_backing_ref {
+                            Some(backing) => Some(backing.narrow(0, idx, 1)?.squeeze(0)?),
+                            None => None,
+                        };
+                        blk.forward(
+                            c,
+                            idx,
+                            step_idx,
+                            num_steps,
+                            global_seq,
+                            protected_prefix,
+                            &mut active_hidden,
+                            &temb_silu,
+                            adaln_row.as_ref(),
+                            rope_local_ref,
+                            &segments,
+                            stage.eff_chunk,
+                            ulysses_bufs_ref,
+                        )
+                    },
+                )?;
+
+                // 4. Hard-locked final `norm_out` + `proj_out` / `audio_proj_out` + Euler step:
+                //    ONLY target video and target audio rows are updated; ALL condition rows stay frozen!
+                {
+                    #[cfg(feature = "cuda")]
+                    let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+
+                    if let Some(ref nol) = self.weights.pinned.norm_out_linear {
+                        nol.forward_into(&ctx, &temb_silu, &mut norm_out_mod)?;
+                    }
+                    let has_norm_out_mod = self.weights.pinned.norm_out_linear.is_some()
+                        || self.adaln_tables.is_some();
+                    let v_dt = euler_dt(
+                        schedule.video.sigmas[step_idx],
+                        schedule.video.sigmas[step_idx + 1],
+                        t_video,
+                    );
+                    let a_dt = euler_dt(
+                        schedule.audio.sigmas[step_idx],
+                        schedule.audio.sigmas[step_idx + 1],
+                        t_audio,
+                    );
+
+                    let v_slot = step_plan.slot_for(t_video).ok_or_else(|| {
+                        strassen::Error::Schedule(format!(
+                            "t_video ({t_video}) missing from step {step_idx} unique_timesteps"
+                        ))
                     })?;
-                }
+                    let a_slot = step_plan.slot_for(t_audio).ok_or_else(|| {
+                        strassen::Error::Schedule(format!(
+                            "t_audio ({t_audio}) missing from step {step_idx} unique_timesteps"
+                        ))
+                    })?;
 
-                if let (Some(tbls), Some(backing), Some(host_bf16)) = (
-                    &self.adaln_tables,
-                    &mut adaln_block_backing,
-                    &mut adaln_host_bf16,
-                ) {
-                    let mut norm_out_active = norm_out_mod.narrow(0, 0, num_slots)?;
-                    populate_adaln_tables_for_step(
-                        &ctx,
-                        tbls,
-                        &step_plan.unique_timesteps,
-                        &segments,
-                        12,
-                        cfg.num_layers,
-                        h,
-                        &mut norm_out_active,
-                        backing,
-                        host_bf16,
-                    )?;
-                }
-
-                if stage.s_len > 0 {
-                    if let Some(ref rt_full) = refined_text_full {
-                        for run in &stage.text_runs {
-                            ctx.scope(|s| {
-                                let src = rt_full.narrow(0, run.modality_offset, run.len)?;
-                                let normed = self.weights.pinned.refiner_final_norm.forward(s, &src)?;
-                                let mut dst =
-                                    stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
-                                copy_into(s, &normed, &mut dst)
+                    if v_dt != 0.0
+                        && let Some(ref mut vl) = target_video
+                    {
+                        let v_mod = norm_out_mod.narrow(0, v_slot, 1)?.squeeze(0)?;
+                        let (v_sh, v_sc) = (v_mod.narrow(0, 0, h)?, v_mod.narrow(0, h, h)?);
+                        for run in &stage.target_video_runs {
+                            let v_hid = warm
+                                .packed_hidden
+                                .narrow(0, run.local_packed_offset, run.len)?;
+                            let vl_run = vl.narrow(0, run.rank_buf_offset, run.len)?;
+                            ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                                let len = range.end - range.start;
+                                let h_sub = v_hid.narrow(0, range.start, len)?;
+                                let normed = if has_norm_out_mod {
+                                    self.weights
+                                        .pinned
+                                        .norm_out_norm
+                                        .forward_adaln(cs, &h_sub, &v_sh, &v_sc)?
+                                } else {
+                                    self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
+                                };
+                                let pred = if let Some(ref heads) = self.pdd8_heads {
+                                    let pred_f32 = heads
+                                        .forward_video(cs, step_idx, &normed)
+                                        .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+                                    to_dtype(cs, &pred_f32, DType::Bf16)?
+                                } else {
+                                    self.weights.pinned.proj_out.forward(cs, &normed)?
+                                };
+                                let mut vl_sub = vl_run.narrow(0, range.start, len)?;
+                                euler_step_in_place(cs, &mut vl_sub, &pred, v_dt)
                             })?;
                         }
                     }
-                    if let Some(ref cl) = cond_video {
-                        for run in &stage.cond_video_runs {
-                            let src = cl.narrow(0, run.rank_buf_offset, run.len)?;
-                            let mut dst =
-                                stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
-                            self.weights.pinned.proj_in.forward_into(&ctx, &src, &mut dst)?;
-                        }
-                    }
-                    if let Some(ref vl) = target_video {
-                        for run in &stage.target_video_runs {
-                            let src = vl.narrow(0, run.rank_buf_offset, run.len)?;
-                            let mut dst =
-                                stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
-                            self.weights.pinned.proj_in.forward_into(&ctx, &src, &mut dst)?;
-                        }
-                    }
-                    if let Some(ref ca) = cond_audio {
-                        for run in &stage.cond_audio_runs {
-                            let src = ca.narrow(0, run.rank_buf_offset, run.len)?;
-                            let mut dst =
-                                stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
-                            self.weights
-                                .pinned
-                                .audio_proj_in
-                                .forward_into(&ctx, &src, &mut dst)?;
-                        }
-                    }
-                    if let Some(ref al) = target_audio {
+
+                    if a_dt != 0.0
+                        && let Some(ref mut al) = target_audio
+                    {
+                        let a_mod = norm_out_mod.narrow(0, a_slot, 1)?.squeeze(0)?;
+                        let (a_sh, a_sc) = (a_mod.narrow(0, 0, h)?, a_mod.narrow(0, h, h)?);
                         for run in &stage.target_audio_runs {
-                            let src = al.narrow(0, run.rank_buf_offset, run.len)?;
-                            let mut dst =
-                                stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
-                            self.weights
-                                .pinned
-                                .audio_proj_in
-                                .forward_into(&ctx, &src, &mut dst)?;
+                            let a_hid = warm
+                                .packed_hidden
+                                .narrow(0, run.local_packed_offset, run.len)?;
+                            let al_run = al.narrow(0, run.rank_buf_offset, run.len)?;
+                            ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                                let len = range.end - range.start;
+                                let h_sub = a_hid.narrow(0, range.start, len)?;
+                                let normed = if has_norm_out_mod {
+                                    self.weights
+                                        .pinned
+                                        .norm_out_norm
+                                        .forward_adaln(cs, &h_sub, &a_sh, &a_sc)?
+                                } else {
+                                    self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
+                                };
+                                let pred = if let Some(ref heads) = self.pdd8_heads {
+                                    let pred_f32 = heads
+                                        .forward_audio(cs, step_idx, &normed)
+                                        .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+                                    to_dtype(cs, &pred_f32, DType::Bf16)?
+                                } else {
+                                    self.weights.pinned.audio_proj_out.forward(cs, &normed)?
+                                };
+                                let mut al_sub = al_run.narrow(0, range.start, len)?;
+                                euler_step_in_place(cs, &mut al_sub, &pred, a_dt)
+                            })?;
                         }
                     }
                 }
-            }
 
-            // 3. Execute all 50 main DiT blocks via StreamedBlocks + StepGraph + StepCtx::chunked!
-            let mut active_hidden = stage.packed_hidden.narrow(0, 0, stage.s_len)?;
-            self.weights.blocks.for_each_with_geometry(
-                &mut ctx,
-                gh,
-                Some(&mut step_graph),
-                |c, idx, blk| {
-                    let adaln_row = match &adaln_block_backing {
-                        Some(backing) => Some(backing.narrow(0, idx, 1)?.squeeze(0)?),
-                        None => None,
-                    };
-                    blk.forward(
-                        c,
-                        idx,
-                        step_idx,
-                        num_steps,
-                        global_seq,
-                        protected_prefix,
-                        &mut active_hidden,
-                        &temb_silu,
-                        adaln_row.as_ref(),
-                        &stage.rope_local,
-                        &segments,
-                        stage.eff_chunk,
-                        stage.ulysses_bufs.as_ref(),
-                    )
-                },
-            )?;
-
-            // 4. Hard-locked final `norm_out` + `proj_out` / `audio_proj_out` + Euler step:
-            //    ONLY target video and target audio rows are updated; ALL condition rows stay frozen!
-            {
-                #[cfg(feature = "cuda")]
-                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
-
-                if let Some(ref nol) = self.weights.pinned.norm_out_linear {
-                    nol.forward_into(&ctx, &temb_silu, &mut norm_out_mod)?;
+                self.engine.sync_compute()?;
+                if ctx.scratch().cursor() != 0 {
+                    return Err(strassen::Error::Schedule(format!(
+                        "MiniMax-H3 Ref2VA scratch arena leaked {} bytes at end of step {step_idx}",
+                        ctx.scratch().cursor()
+                    )));
                 }
-                let has_norm_out_mod =
-                    self.weights.pinned.norm_out_linear.is_some() || self.adaln_tables.is_some();
-                let v_dt = euler_dt(
-                    schedule.video.sigmas[step_idx],
-                    schedule.video.sigmas[step_idx + 1],
-                    t_video,
-                );
-                let a_dt = euler_dt(
-                    schedule.audio.sigmas[step_idx],
-                    schedule.audio.sigmas[step_idx + 1],
-                    t_audio,
-                );
-
-                let v_slot = step_plan.slot_for(t_video).ok_or_else(|| {
-                    strassen::Error::Schedule(format!(
-                        "t_video ({t_video}) missing from step {step_idx} unique_timesteps"
-                    ))
-                })?;
-                let a_slot = step_plan.slot_for(t_audio).ok_or_else(|| {
-                    strassen::Error::Schedule(format!(
-                        "t_audio ({t_audio}) missing from step {step_idx} unique_timesteps"
-                    ))
-                })?;
-
-                if v_dt != 0.0
-                    && let Some(ref mut vl) = target_video
-                {
-                    let v_mod = norm_out_mod.narrow(0, v_slot, 1)?.squeeze(0)?;
-                    let (v_sh, v_sc) = (v_mod.narrow(0, 0, h)?, v_mod.narrow(0, h, h)?);
-                    for run in &stage.target_video_runs {
-                        let v_hid =
-                            stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
-                        let vl_run = vl.narrow(0, run.rank_buf_offset, run.len)?;
-                        ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
-                            let len = range.end - range.start;
-                            let h_sub = v_hid.narrow(0, range.start, len)?;
-                            let normed = if has_norm_out_mod {
-                                self.weights
-                                    .pinned
-                                    .norm_out_norm
-                                    .forward_adaln(cs, &h_sub, &v_sh, &v_sc)?
-                            } else {
-                                self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
-                            };
-                            let pred = if let Some(ref heads) = self.pdd8_heads {
-                                let pred_f32 = heads
-                                    .forward_video(cs, step_idx, &normed)
-                                    .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-                                to_dtype(cs, &pred_f32, DType::Bf16)?
-                            } else {
-                                self.weights.pinned.proj_out.forward(cs, &normed)?
-                            };
-                            let mut vl_sub = vl_run.narrow(0, range.start, len)?;
-                            euler_step_in_place(cs, &mut vl_sub, &pred, v_dt)
-                        })?;
-                    }
-                }
-
-                if a_dt != 0.0
-                    && let Some(ref mut al) = target_audio
-                {
-                    let a_mod = norm_out_mod.narrow(0, a_slot, 1)?.squeeze(0)?;
-                    let (a_sh, a_sc) = (a_mod.narrow(0, 0, h)?, a_mod.narrow(0, h, h)?);
-                    for run in &stage.target_audio_runs {
-                        let a_hid =
-                            stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
-                        let al_run = al.narrow(0, run.rank_buf_offset, run.len)?;
-                        ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
-                            let len = range.end - range.start;
-                            let h_sub = a_hid.narrow(0, range.start, len)?;
-                            let normed = if has_norm_out_mod {
-                                self.weights
-                                    .pinned
-                                    .norm_out_norm
-                                    .forward_adaln(cs, &h_sub, &a_sh, &a_sc)?
-                            } else {
-                                self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
-                            };
-                            let pred = if let Some(ref heads) = self.pdd8_heads {
-                                let pred_f32 = heads
-                                    .forward_audio(cs, step_idx, &normed)
-                                    .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-                                to_dtype(cs, &pred_f32, DType::Bf16)?
-                            } else {
-                                self.weights.pinned.audio_proj_out.forward(cs, &normed)?
-                            };
-                            let mut al_sub = al_run.narrow(0, range.start, len)?;
-                            euler_step_in_place(cs, &mut al_sub, &pred, a_dt)
-                        })?;
-                    }
-                }
+                per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
+                cb.on_progress(step_idx, num_steps, f64::from(schedule.video.sigmas[step_idx]));
             }
+            Ok(())
+        })();
 
-            self.engine.sync_compute()?;
-            if ctx.scratch().cursor() != 0 {
-                return Err(strassen::Error::Schedule(format!(
-                    "MiniMax-H3 Ref2VA scratch arena leaked {} bytes at end of step {step_idx}",
-                    ctx.scratch().cursor()
-                )));
+        if let Err(err) = loop_res {
+            if let Some(mut warm) = warm_slot.take() {
+                if self.engine.is_cuda() {
+                    let _ = self.engine.sync_compute();
+                }
+                warm.graph.invalidate_all();
+                drop(warm);
             }
-            per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx, num_steps, f64::from(schedule.video.sigmas[step_idx]));
+            return Err(err);
         }
+
+        let mut warm = warm_slot
+            .take()
+            .expect("warm Ref2VaWarmGraphState populated after loop");
+        let stats_after = warm.graph.stats();
+        self.last_ref2va_graph_stats = if graph_rebuilds == 0 {
+            let mut delta = GraphStats::default();
+            delta.warmups = stats_after.warmups.saturating_sub(stats_before.warmups);
+            delta.captures = stats_after.captures.saturating_sub(stats_before.captures);
+            delta.replays = stats_after.replays.saturating_sub(stats_before.replays);
+            delta.invalidations = stats_after
+                .invalidations
+                .saturating_sub(stats_before.invalidations);
+            delta.eager_runs = stats_after
+                .eager_runs
+                .saturating_sub(stats_before.eager_runs);
+            delta
+        } else {
+            stats_after
+        };
 
         let out_v = match target_video {
             Some(t) => t,
@@ -1941,9 +2213,19 @@ impl MinimaxH3Pipeline {
             None => ctx.from_host_bf16(&[], [0, a_dim])?,
         };
         let telemetry = ctx.telemetry();
-        // Drop StepGraph before caching `ctx` so no graph handles outlive step-local persistent buffers.
-        drop(step_graph);
+        // Refresh `captured_scratch_capacity` after the loop so any cold Step-0 scratch auto-grow
+        // matches `ctx.scratch().capacity_bytes()` on Request #2!
+        warm.captured_scratch_capacity = ctx.scratch().capacity_bytes();
         self.cached_ctx = Some(ctx);
+        if graph_rebuilds == 0 {
+            self.warm_ref2va_graph = Some(warm);
+        } else {
+            if self.engine.is_cuda() {
+                let _ = self.engine.sync_compute();
+            }
+            warm.graph.invalidate_all();
+            drop(warm);
+        }
 
         Ok(Ref2VaDenoiseOutput {
             target_video: out_v,
@@ -2093,6 +2375,7 @@ fn h3_denoise_step_geometry_hash(
     ])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ref2va_step_geometry_hash(
     total_tokens: usize,
     s_len: usize,
@@ -2100,11 +2383,12 @@ fn ref2va_step_geometry_hash(
     eff_chunk: usize,
     world_size: usize,
     num_slots: usize,
+    protected_prefix: usize,
     segments: &[PackedSegment],
     sparse_regime: usize,
     dense_step: usize,
 ) -> u64 {
-    let mut dims = Vec::with_capacity(9 + segments.len() * 4);
+    let mut dims = Vec::with_capacity(10 + segments.len() * 4);
     dims.extend_from_slice(&[
         total_tokens,
         s_len,
@@ -2112,6 +2396,7 @@ fn ref2va_step_geometry_hash(
         eff_chunk,
         world_size,
         num_slots,
+        protected_prefix,
         segments.len(),
         sparse_regime,
         dense_step,
@@ -2172,13 +2457,10 @@ fn upload_runs_bf16(
     Ok(Some(ctx.from_host_bf16(&raw, [total_rows, row_width])?))
 }
 
-struct Ref2VaStage {
+struct Ref2VaStageRuns {
     s_start: usize,
     s_len: usize,
     eff_chunk: usize,
-    rope_local: RopeTable,
-    packed_hidden: Tensor,
-    ulysses_bufs: Option<UlyssesAttnBuffers>,
     text_runs: Vec<PackedRun>,
     cond_video_runs: Vec<PackedRun>,
     cond_video_len: usize,
@@ -2191,19 +2473,15 @@ struct Ref2VaStage {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_ref2va_stage(
-    ctx: &StepCtx,
+fn build_ref2va_runs(
     engine: &Engine,
     plan: &Ref2VaPackedPlan,
-    cfg: &MinimaxH3Config,
     chunk_tokens: Option<usize>,
     world_size: usize,
     rank: usize,
-    h: usize,
     heads: usize,
     hd: usize,
-    rotary_dim: usize,
-) -> strassen::Result<Ref2VaStage> {
+) -> strassen::Result<Ref2VaStageRuns> {
     let total_tokens = plan.total_tokens();
     let uplan = UlyssesPlan::new(world_size, total_tokens, heads, hd)?;
     let s_start = uplan.seq_offset(rank);
@@ -2219,29 +2497,6 @@ fn build_ref2va_stage(
         })
         .unwrap_or(s_len)
         .clamp(1, s_len.max(1));
-
-    let (cos_vec, sin_vec) =
-        build_h3_rope_tables(&plan.position_ids, cfg.rope_freq_dim, cfg.rope_theta);
-    let cos_full = ctx.from_host_f32(&cos_vec, [total_tokens, rotary_dim / 2])?;
-    let sin_full = ctx.from_host_f32(&sin_vec, [total_tokens, rotary_dim / 2])?;
-    let rope_local = RopeTable::from_cos_sin(
-        ctx.shard_sequence(&cos_full)?,
-        ctx.shard_sequence(&sin_full)?,
-        rotary_dim,
-        RopeLayout::SplitHalf,
-    )?;
-
-    let packed_hidden = ctx.alloc_persistent([s_len.max(1), h], DType::Bf16)?;
-    let ulysses_bufs = if world_size > 1 && engine.is_cuda() && s_len > 0 {
-        Some(UlyssesAttnBuffers {
-            q: ctx.alloc_persistent([1, s_len, heads, hd], DType::Bf16)?,
-            k: ctx.alloc_persistent([1, s_len, heads, hd], DType::Bf16)?,
-            v: ctx.alloc_persistent([1, s_len, heads, hd], DType::Bf16)?,
-            out: ctx.alloc_persistent([1, s_len, heads, hd], DType::Bf16)?,
-        })
-    } else {
-        None
-    };
 
     let (text_runs, _) = build_local_runs(&plan.text_indices, s_start, s_end);
     let (cond_video_runs, cond_video_len) = build_local_runs(
@@ -2265,13 +2520,10 @@ fn build_ref2va_stage(
         s_end,
     );
 
-    Ok(Ref2VaStage {
+    Ok(Ref2VaStageRuns {
         s_start,
         s_len,
         eff_chunk,
-        rope_local,
-        packed_hidden,
-        ulysses_bufs,
         text_runs,
         cond_video_runs,
         cond_video_len,
@@ -2282,6 +2534,100 @@ fn build_ref2va_stage(
         target_audio_runs,
         target_audio_len,
     })
+}
+
+impl Ref2VaWarmGraphState {
+    #[allow(clippy::too_many_arguments)]
+    fn allocate(
+        ctx: &StepCtx,
+        plan: &Ref2VaPackedPlan,
+        cfg: &MinimaxH3Config,
+        key: Ref2VaWarmGraphKey,
+        captured_scratch_capacity: usize,
+        h: usize,
+        heads: usize,
+        hd: usize,
+        te_dim: usize,
+        rotary_dim: usize,
+    ) -> strassen::Result<Self> {
+        let half_rotary = rotary_dim / 2;
+        let (cos_vec, sin_vec) =
+            build_h3_rope_tables(&plan.position_ids, cfg.rope_freq_dim, cfg.rope_theta);
+        let row_start = key.s_start * half_rotary;
+        let row_end = (key.s_start + key.s_len) * half_rotary;
+        let rope_cos = ctx.from_host_f32(&cos_vec[row_start..row_end], [key.s_len, half_rotary])?;
+        let rope_sin = ctx.from_host_f32(&sin_vec[row_start..row_end], [key.s_len, half_rotary])?;
+        let rope_local = RopeTable::from_cos_sin(
+            rope_cos.clone(),
+            rope_sin.clone(),
+            rotary_dim,
+            RopeLayout::SplitHalf,
+        )?;
+
+        let packed_hidden = ctx.alloc_persistent([key.s_len.max(1), h], DType::Bf16)?;
+        let temb_silu_backing = ctx.from_host_bf16(&vec![0u8; 4 * te_dim * 2], [4, te_dim])?;
+        let norm_out_mod_backing = ctx.alloc_persistent([4, 2 * h], DType::Bf16)?;
+        let (adaln_block_backing, adaln_host_bf16) = if key.has_adaln_tables {
+            let backing = ctx.alloc_persistent([cfg.num_layers, 12, 6, h], DType::Bf16)?;
+            let host = vec![0u8; cfg.num_layers * 12 * 6 * h * 2];
+            (Some(backing), Some(host))
+        } else {
+            (None, None)
+        };
+        let ulysses_bufs = if key.has_ulysses_bufs {
+            Some(UlyssesAttnBuffers {
+                q: ctx.alloc_persistent([1, key.s_len, heads, hd], DType::Bf16)?,
+                k: ctx.alloc_persistent([1, key.s_len, heads, hd], DType::Bf16)?,
+                v: ctx.alloc_persistent([1, key.s_len, heads, hd], DType::Bf16)?,
+                out: ctx.alloc_persistent([1, key.s_len, heads, hd], DType::Bf16)?,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            graph: StepGraph::new(key.use_graphs),
+            key,
+            captured_scratch_capacity,
+            packed_hidden,
+            temb_silu_backing,
+            norm_out_mod_backing,
+            adaln_block_backing,
+            adaln_host_bf16,
+            rope_cos,
+            rope_sin,
+            rope_local,
+            last_position_ids: plan.position_ids.clone(),
+            ulysses_bufs,
+        })
+    }
+
+    fn refresh_rope(
+        &mut self,
+        ctx: &StepCtx,
+        plan: &Ref2VaPackedPlan,
+        cfg: &MinimaxH3Config,
+        rotary_dim: usize,
+    ) -> strassen::Result<()> {
+        if position_ids_bits_eq(&self.last_position_ids, &plan.position_ids) {
+            return Ok(());
+        }
+        if self.key.s_len > 0 {
+            let half_rotary = rotary_dim / 2;
+            let (cos_vec, sin_vec) =
+                build_h3_rope_tables(&plan.position_ids, cfg.rope_freq_dim, cfg.rope_theta);
+            let row_start = self.key.s_start * half_rotary;
+            let row_end = (self.key.s_start + self.key.s_len) * half_rotary;
+            let new_cos =
+                ctx.from_host_f32(&cos_vec[row_start..row_end], [self.key.s_len, half_rotary])?;
+            let new_sin =
+                ctx.from_host_f32(&sin_vec[row_start..row_end], [self.key.s_len, half_rotary])?;
+            copy_into(ctx, &new_cos, &mut self.rope_cos)?;
+            copy_into(ctx, &new_sin, &mut self.rope_sin)?;
+        }
+        self.last_position_ids = plan.position_ids.clone();
+        Ok(())
+    }
 }
 
 impl Pipeline for MinimaxH3Pipeline {
@@ -3492,8 +3838,8 @@ mod tests {
             PackedSegment { start: 22, len: 28, t_slot: 0, tag: H3_VIDEO_TAG },
         ];
         assert_eq!(segs_before.len(), segs_swapped.len());
-        let gh_before = ref2va_step_geometry_hash(50, 50, 16, 50, 1, 4, &segs_before, 0, 1);
-        let gh_swapped = ref2va_step_geometry_hash(50, 50, 16, 50, 1, 4, &segs_swapped, 0, 1);
+        let gh_before = ref2va_step_geometry_hash(50, 50, 16, 50, 1, 4, 22, &segs_before, 0, 1);
+        let gh_swapped = ref2va_step_geometry_hash(50, 50, 16, 50, 1, 4, 22, &segs_swapped, 0, 1);
         assert_ne!(
             gh_before, gh_swapped,
             "StepGraph geometry_hash must invalidate when segment t_slot ordering changes"
@@ -3939,10 +4285,30 @@ mod tests {
             protected_prefix,
             true,
         );
-        let ref_gh3 =
-            ref2va_step_geometry_hash(total_tokens, total_tokens, 3072, total_tokens, 1, 4, &segs, sp3, dn3);
-        let ref_gh4 =
-            ref2va_step_geometry_hash(total_tokens, total_tokens, 3072, total_tokens, 1, 4, &segs, sp4, dn4);
+        let ref_gh3 = ref2va_step_geometry_hash(
+            total_tokens,
+            total_tokens,
+            3072,
+            total_tokens,
+            1,
+            4,
+            protected_prefix,
+            &segs,
+            sp3,
+            dn3,
+        );
+        let ref_gh4 = ref2va_step_geometry_hash(
+            total_tokens,
+            total_tokens,
+            3072,
+            total_tokens,
+            1,
+            4,
+            protected_prefix,
+            &segs,
+            sp4,
+            dn4,
+        );
         assert_ne!(
             ref_gh3, ref_gh4,
             "ref2va StepGraph geometry hash MUST invalidate between Step 3 (dense) and Step 4 (Sol sparse)"
@@ -4007,6 +4373,239 @@ mod tests {
             h100_gh(70_000, 3),
             h100_gh(70_000, 4),
             "H100 10s+ video must invalidate StepGraph at the dense -> Sol boundary"
+        );
+    }
+
+    #[test]
+    fn denoise_ref2va_caches_step_graph_across_requests_and_invalidates_on_shape_and_clear() {
+        use crate::p_h3_image::{
+            PH3_IMAGE_AUDIO_LATENTS, PH3_IMAGE_PATCH_SIZE, PH3_IMAGE_SHIFT, PH3_IMAGE_STEPS,
+            build_ph3_image_packed_layout, ph3_image_sigmas_f32, ph3_image_step_timesteps,
+            ph3_image_timesteps,
+        };
+        use crate::MinimaxH3Scheduler;
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let cfg = mini_h3_config();
+        let mut pipe = MinimaxH3Pipeline::synthetic(
+            Arc::clone(&engine),
+            cfg.clone(),
+            QuantLane::Bf16,
+            107,
+            true,
+        )
+        .unwrap()
+        .with_scratch_bytes(8 * 1024 * 1024);
+
+        let sched_part = MinimaxH3Scheduler {
+            shift: PH3_IMAGE_SHIFT,
+            sigmas: ph3_image_sigmas_f32().to_vec(),
+            timesteps: ph3_image_timesteps().to_vec(),
+        };
+        let num_steps = sched_part.num_evaluations();
+        let schedule = H3DualSchedule {
+            turbo: true,
+            video: sched_part.clone(),
+            audio: sched_part,
+            sol_dense_steps: num_steps,
+        };
+        let num_layers = cfg.num_layers as u64;
+        let build_ph3_plan = |text_len: usize, lat_h: u32, lat_w: u32| {
+            let text_tags = vec![H3_TEXT_TAG; text_len];
+            let layout = build_ph3_image_packed_layout(&text_tags, &[], lat_h, lat_w).unwrap();
+            let mut row_timestep_plan = Vec::with_capacity(PH3_IMAGE_STEPS);
+            for step_idx in 0..PH3_IMAGE_STEPS {
+                row_timestep_plan.push(ph3_image_step_timesteps(&layout, step_idx).unwrap());
+            }
+            let target_video_rows = layout.video_indices.len();
+            let target_audio_rows = layout.audio_indices.len();
+            Ref2VaPackedPlan {
+                width: lat_w * 16,
+                height: lat_h * 16,
+                num_frames: 1,
+                num_latent_frames: 1,
+                latent_height: lat_h,
+                latent_width: lat_w,
+                num_audio_latents: PH3_IMAGE_AUDIO_LATENTS,
+                patch_size: PH3_IMAGE_PATCH_SIZE,
+                video_patch_dim: cfg.video_patch_dim() as usize,
+                audio_in_channels: cfg.audio_in_channels as usize,
+                position_ids: layout.position_ids,
+                token_tags: layout.token_tags,
+                text_indices: layout.text_indices.collect(),
+                video_indices: layout.video_indices,
+                audio_indices: layout.audio_indices.collect(),
+                num_condition_video_rows: 0,
+                num_condition_audio_rows: 0,
+                carried_video_rows: 0,
+                guide_video_rows: 0,
+                video_latents: vec![0.1f32; target_video_rows * (cfg.video_patch_dim() as usize)],
+                audio_latents: vec![0.1f32; target_audio_rows * (cfg.audio_in_channels as usize)],
+                row_timestep_plan,
+            }
+        };
+
+        assert!(!pipe.has_cached_ref2va_graph());
+
+        // 1. First P-H3-Image request (cold cache): cache miss -> step 0 warmup, step 1 capture, steps 2..N replay.
+        let mut plan1 = build_ph3_plan(4, 4, 4);
+        let prompt1 = deterministic_bf16_vec(11, 4 * cfg.text_dim as usize, 0.2);
+        let mut cb = NoopCallbacks::new();
+        pipe.denoise_ref2va(
+            &mut plan1,
+            None,
+            &schedule,
+            &prompt1,
+            QuantPolicy::auto(),
+            AttentionPolicy::auto(),
+            &mut cb,
+        )
+        .unwrap();
+        assert!(pipe.has_cached_ref2va_graph());
+        assert_eq!(pipe.ref2va_graph_cache_misses(), 1);
+        assert_eq!(pipe.ref2va_graph_cache_hits(), 0);
+        let stats1 = pipe.last_ref2va_graph_stats();
+        assert_eq!(stats1.warmups, num_layers);
+        assert_eq!(stats1.captures, num_layers);
+        assert_eq!(stats1.replays, (num_steps as u64 - 2) * num_layers);
+
+        // 2. Second request with identical `(H, W, seq_len)`: cache HIT -> ALL 8 steps replay from step 0!
+        let mut plan2 = build_ph3_plan(4, 4, 4);
+        let prompt2 = deterministic_bf16_vec(22, 4 * cfg.text_dim as usize, 0.2);
+        pipe.denoise_ref2va(
+            &mut plan2,
+            None,
+            &schedule,
+            &prompt2,
+            QuantPolicy::auto(),
+            AttentionPolicy::auto(),
+            &mut cb,
+        )
+        .unwrap();
+        assert!(pipe.has_cached_ref2va_graph());
+        assert_eq!(pipe.ref2va_graph_cache_misses(), 1);
+        assert_eq!(pipe.ref2va_graph_cache_hits(), 1);
+        let stats2 = pipe.last_ref2va_graph_stats();
+        assert_eq!(stats2.warmups, 0, "warm cache hit must skip step-0 warmup");
+        assert_eq!(stats2.captures, 0, "warm cache hit must skip graph capture");
+        assert_eq!(
+            stats2.replays,
+            (num_steps as u64) * num_layers,
+            "warm cache hit must replay every step from step 0"
+        );
+
+        // 3. Shape change (`seq_len` changes from 4 -> 6 text tokens): invalidates & recaptures cleanly.
+        let mut plan3 = build_ph3_plan(6, 4, 4);
+        let prompt3 = deterministic_bf16_vec(33, 6 * cfg.text_dim as usize, 0.2);
+        pipe.denoise_ref2va(
+            &mut plan3,
+            None,
+            &schedule,
+            &prompt3,
+            QuantPolicy::auto(),
+            AttentionPolicy::auto(),
+            &mut cb,
+        )
+        .unwrap();
+        assert_eq!(pipe.ref2va_graph_cache_misses(), 2);
+        assert_eq!(pipe.ref2va_graph_cache_hits(), 1);
+        let stats3 = pipe.last_ref2va_graph_stats();
+        assert_eq!(stats3.warmups, num_layers);
+        assert_eq!(stats3.captures, num_layers);
+
+        // 4. Explicit `clear_cached_ctx()` drops cached StepGraph & staging buffers -> next request misses.
+        pipe.clear_cached_ctx();
+        assert!(
+            !pipe.has_cached_ref2va_graph(),
+            "clear_cached_ctx must drop cached StepGraph"
+        );
+        let mut plan4 = build_ph3_plan(6, 4, 4);
+        pipe.denoise_ref2va(
+            &mut plan4,
+            None,
+            &schedule,
+            &prompt3,
+            QuantPolicy::auto(),
+            AttentionPolicy::auto(),
+            &mut cb,
+        )
+        .unwrap();
+        assert_eq!(pipe.ref2va_graph_cache_misses(), 3);
+        assert_eq!(pipe.ref2va_graph_cache_hits(), 1);
+
+        // 5. Early error in `denoise_ref2va` (invalid `prompt_embeds_bf16` length) MUST drop both
+        //    `warm_ref2va_graph` and `cached_ctx` so the subsequent call allocates a new
+        //    `scratch_arena_id` and recaptures cleanly (zero UAF against a freed scratch arena!).
+        let prev_arena_id = pipe.warm_ref2va_graph.as_ref().unwrap().key.scratch_arena_id;
+        let mut bad_plan = build_ph3_plan(6, 4, 4);
+        let err = pipe.denoise_ref2va(
+            &mut bad_plan,
+            None,
+            &schedule,
+            &[0u8; 2], // deliberately wrong byte length
+            QuantPolicy::auto(),
+            AttentionPolicy::auto(),
+            &mut cb,
+        );
+        assert!(err.is_err(), "invalid prompt_embeds_bf16 length must fail");
+        assert!(
+            !pipe.has_cached_ref2va_graph(),
+            "early error in denoise_ref2va must drop warm_ref2va_graph before cached_ctx"
+        );
+        let mut plan5 = build_ph3_plan(6, 4, 4);
+        pipe.denoise_ref2va(
+            &mut plan5,
+            None,
+            &schedule,
+            &prompt3,
+            QuantPolicy::auto(),
+            AttentionPolicy::auto(),
+            &mut cb,
+        )
+        .unwrap();
+        let new_arena_id = pipe.warm_ref2va_graph.as_ref().unwrap().key.scratch_arena_id;
+        assert_ne!(
+            new_arena_id, prev_arena_id,
+            "post-error recovery must allocate a fresh scratch_arena_id"
+        );
+        assert_eq!(pipe.ref2va_graph_cache_misses(), 4);
+        assert_eq!(pipe.ref2va_graph_cache_hits(), 1);
+        let stats5 = pipe.last_ref2va_graph_stats();
+        assert_eq!(stats5.warmups, num_layers);
+        assert_eq!(stats5.captures, num_layers);
+
+        // 6. Different `protected_prefix` MUST invalidate both `ref2va_step_geometry_hash` and
+        //    `Ref2VaWarmGraphKey` (preventing Sol sparse attention from replaying stale prefix bounds).
+        let segs = [PackedSegment {
+            start: 0,
+            len: 64,
+            t_slot: 0,
+            tag: H3_VIDEO_TAG,
+        }];
+        let gh_pref_a = ref2va_step_geometry_hash(64, 64, 3072, 64, 1, 4, 16, &segs, 1, 0);
+        let gh_pref_b = ref2va_step_geometry_hash(64, 64, 3072, 64, 1, 4, 24, &segs, 1, 0);
+        assert_ne!(
+            gh_pref_a, gh_pref_b,
+            "ref2va_step_geometry_hash must invalidate when protected_prefix changes"
+        );
+        let mut key_a = pipe.warm_ref2va_graph.as_ref().unwrap().key.clone();
+        let mut key_b = key_a.clone();
+        key_a.protected_prefix = 16;
+        key_b.protected_prefix = 24;
+        assert_ne!(
+            key_a, key_b,
+            "Ref2VaWarmGraphKey must invalidate when protected_prefix changes"
+        );
+
+        // 7. Different `explicit_backend` MUST invalidate `AttentionPolicyKey`.
+        let mut ap_auto = AttentionPolicy::auto();
+        ap_auto.explicit_backend = false;
+        let mut ap_explicit = ap_auto.clone();
+        ap_explicit.explicit_backend = true;
+        assert_ne!(
+            AttentionPolicyKey::from(&ap_auto),
+            AttentionPolicyKey::from(&ap_explicit),
+            "AttentionPolicyKey must distinguish explicit_backend=false vs true"
         );
     }
 }

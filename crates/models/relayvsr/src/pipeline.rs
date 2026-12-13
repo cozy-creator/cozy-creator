@@ -11,8 +11,11 @@
 //! - Crops 4× output back to source extent, scales (`area` downscale or `bicubic` upscale) to
 //!   `fitted`, and centers onto the target `canvas` (`1080p` / `1440p` / `2160p`).
 
+use std::sync::OnceLock;
+
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn;
 use strassen::v1::tensor::{DType, Layout, Tensor};
@@ -179,8 +182,46 @@ pub fn output_sizes(
     Ok((fitted, enc_canvas))
 }
 
+/// 256-entry LUT mapping RGB8 `[0..=255]` -> `f32` normalized in `[-1.0, 1.0]` (`x / 127.5 - 1.0`).
+fn rgb8_to_f32_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|v| (v as f32) / 127.5 - 1.0))
+}
+
+/// 256-entry LUT mapping RGB8 `[0..=255]` -> little-endian BF16 bytes normalized in `[-1.0, 1.0]`.
+fn rgb8_to_bf16_lut() -> &'static [[u8; 2]; 256] {
+    static LUT: OnceLock<[[u8; 2]; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|v| f32_to_bf16_bits((v as f32) / 127.5 - 1.0).to_le_bytes())
+    })
+}
+
+/// 64 KiB LUT mapping every possible 16-bit BF16 pattern -> quantized RGB8 byte
+/// `((bf16_bits_to_f32(bits) + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8`.
+///
+/// Sits hot in L1/L2 cache and is 100% bit-exact to the FP32 dequantize + clamp + round formula
+/// for all 65,536 BF16 bit patterns (including `-0.0`, subnormals, `±inf`, and `NaN`).
+fn bf16_to_rgb8_lut() -> &'static [u8; 65536] {
+    static LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0u8; 65536];
+        for (bits, slot) in table.iter_mut().enumerate() {
+            let v = bf16_bits_to_f32(bits as u16);
+            *slot = ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+        }
+        table
+            .into_boxed_slice()
+            .try_into()
+            .expect("65536-byte BF16->RGB8 LUT")
+    })
+}
+
 /// Edge-replicate pad an [`RgbFrame`] to multiples of [`FRAME_STRIDE`] (`8`) and normalize into
 /// `[1, 3, h_pad, w_pad]` in `[-1.0, 1.0]` (`x / 127.5 - 1.0`).
+///
+/// Uses precomputed 256-entry LUTs and row-split edge replication (zero per-pixel division, zero
+/// `.min()` branch in the interior loop, and direct BF16 byte packing when `dtype == DType::Bf16`
+/// without allocating an intermediate `Vec<f32>`).
 pub fn frame_rgb8_to_padded_tensor(
     ctx: &StepCtx,
     frame: &RgbFrame,
@@ -218,19 +259,114 @@ pub fn frame_rgb8_to_padded_tensor(
         .checked_mul(3)
         .ok_or_else(|| Error::Config("frame_rgb8_to_padded_tensor numel overflow".into()))?;
 
-    let mut data = vec![0.0f32; total];
-    for y in 0..out_h {
-        let sy = y.min(h - 1);
-        for x in 0..out_w {
-            let sx = x.min(w - 1);
-            let src_idx = (sy * w + sx) * 3;
-            let dst_off = y * out_w + x;
-            for c in 0..3 {
-                data[c * plane + dst_off] = (frame.rgb[src_idx + c] as f32) / 127.5 - 1.0;
+    match dtype {
+        DType::Bf16 => {
+            let total_bytes = total
+                .checked_mul(2)
+                .ok_or_else(|| Error::Config("frame_rgb8_to_padded_tensor bf16 byte overflow".into()))?;
+            let plane_bytes = plane * 2;
+            let row_bytes = out_w * 2;
+            let lut = rgb8_to_bf16_lut();
+            let mut bytes = vec![0u8; total_bytes];
+            let (r_plane, gb_planes) = bytes.split_at_mut(plane_bytes);
+            let (g_plane, b_plane) = gb_planes.split_at_mut(plane_bytes);
+
+            let src_row_bytes = w * 3;
+            for y in 0..h {
+                let src_row = &frame.rgb[y * src_row_bytes..(y + 1) * src_row_bytes];
+                let dst_off = y * row_bytes;
+                let r_row = &mut r_plane[dst_off..dst_off + row_bytes];
+                let g_row = &mut g_plane[dst_off..dst_off + row_bytes];
+                let b_row = &mut b_plane[dst_off..dst_off + row_bytes];
+
+                for (x, px) in src_row.chunks_exact(3).enumerate() {
+                    let o = x * 2;
+                    let rb = lut[px[0] as usize];
+                    let gb = lut[px[1] as usize];
+                    let bb = lut[px[2] as usize];
+                    r_row[o] = rb[0];
+                    r_row[o + 1] = rb[1];
+                    g_row[o] = gb[0];
+                    g_row[o + 1] = gb[1];
+                    b_row[o] = bb[0];
+                    b_row[o + 1] = bb[1];
+                }
+                if pad_w > 0 {
+                    let last = (w - 1) * 2;
+                    let (rl, gl, bl) = (
+                        [r_row[last], r_row[last + 1]],
+                        [g_row[last], g_row[last + 1]],
+                        [b_row[last], b_row[last + 1]],
+                    );
+                    for x in w..out_w {
+                        let o = x * 2;
+                        r_row[o] = rl[0];
+                        r_row[o + 1] = rl[1];
+                        g_row[o] = gl[0];
+                        g_row[o + 1] = gl[1];
+                        b_row[o] = bl[0];
+                        b_row[o + 1] = bl[1];
+                    }
+                }
             }
+            if pad_h > 0 {
+                let last_off = (h - 1) * row_bytes;
+                for plane_buf in [r_plane, g_plane, b_plane] {
+                    let (head, tail) = plane_buf.split_at_mut(h * row_bytes);
+                    let last_row = &head[last_off..last_off + row_bytes];
+                    for dst_row in tail.chunks_exact_mut(row_bytes) {
+                        dst_row.copy_from_slice(last_row);
+                    }
+                }
+            }
+            Ok(ctx
+                .from_host_bf16(&bytes, [1, 3, out_h, out_w])?
+                .with_layout(Layout::Nchw))
         }
+        DType::F32 => {
+            let lut = rgb8_to_f32_lut();
+            let mut data = vec![0.0f32; total];
+            let (r_plane, gb_planes) = data.split_at_mut(plane);
+            let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
+
+            let src_row_bytes = w * 3;
+            for y in 0..h {
+                let src_row = &frame.rgb[y * src_row_bytes..(y + 1) * src_row_bytes];
+                let dst_off = y * out_w;
+                let r_row = &mut r_plane[dst_off..dst_off + out_w];
+                let g_row = &mut g_plane[dst_off..dst_off + out_w];
+                let b_row = &mut b_plane[dst_off..dst_off + out_w];
+
+                for (x, px) in src_row.chunks_exact(3).enumerate() {
+                    r_row[x] = lut[px[0] as usize];
+                    g_row[x] = lut[px[1] as usize];
+                    b_row[x] = lut[px[2] as usize];
+                }
+                if pad_w > 0 {
+                    let (rl, gl, bl) = (r_row[w - 1], g_row[w - 1], b_row[w - 1]);
+                    r_row[w..out_w].fill(rl);
+                    g_row[w..out_w].fill(gl);
+                    b_row[w..out_w].fill(bl);
+                }
+            }
+            if pad_h > 0 {
+                let last_off = (h - 1) * out_w;
+                for plane_buf in [r_plane, g_plane, b_plane] {
+                    let (head, tail) = plane_buf.split_at_mut(h * out_w);
+                    let last_row = &head[last_off..last_off + out_w];
+                    for dst_row in tail.chunks_exact_mut(out_w) {
+                        dst_row.copy_from_slice(last_row);
+                    }
+                }
+            }
+            Ok(ctx
+                .from_host_f32(&data, [1, 3, out_h, out_w])?
+                .with_layout(Layout::Nchw))
+        }
+        dt => Err(Error::Unsupported(format!(
+            "RelayVSR only supports F32 and BF16 activations, got {dt}"
+        ))),
     }
-    Ok(upload_f32_in_dtype(ctx, &data, &[1, 3, out_h, out_w], dtype)?.with_layout(Layout::Nchw))
 }
 
 /// 2D bilinear interpolation (`F.interpolate(..., mode="bilinear", align_corners=False)`)
@@ -332,6 +468,80 @@ fn resize_bicubic_chw_f32_par(
     out
 }
 
+/// Download a contiguous NCHW `[1, 3, H, W]` tensor to host as compact `BF16` bytes in
+/// interleaved `NHWC` `[1, H, W, 3]` layout using native GPU `to_dtype(Bf16)` +
+/// `to_layout(Layout::Nhwc)` (`nchw_to_nhwc_bf16` kernel on CUDA), cutting PCIe D2H 2× vs FP32
+/// and avoiding host-side planar gather & single-threaded `decode_bytes_to_f32`.
+fn download_nchw_as_hwc_bf16_bytes(ctx: &StepCtx, nchw: &Tensor) -> Result<Vec<u8>> {
+    let bf16 = nn::to_dtype(ctx, nchw, DType::Bf16)?.with_layout(Layout::Nchw);
+    let hwc = nn::to_layout(ctx, &bf16, Layout::Nhwc)?;
+    ctx.to_host_bytes(&hwc)
+}
+
+/// Download a contiguous tensor to `Vec<f32>` without single-threaded `decode_bytes_to_f32`
+/// overhead on `BF16` (or CUDA `F32` -> compact `BF16` 2× smaller D2H + Rayon decode).
+fn download_tensor_as_f32_par(ctx: &StepCtx, tensor: &Tensor) -> Result<Vec<f32>> {
+    if tensor.dtype() == DType::Bf16 || ctx.engine().is_cuda() {
+        let bf16 = nn::to_dtype(ctx, tensor, DType::Bf16)?;
+        let raw = ctx.to_host_bytes(&bf16)?;
+        let n = raw.len() / 2;
+        let mut out = vec![0.0f32; n];
+        out.par_chunks_mut(4096)
+            .zip(raw.par_chunks_exact(4096 * 2))
+            .for_each(|(dst, src)| {
+                for (d, pair) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                    *d = bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+                }
+            });
+        let rem_start = (n / 4096) * 4096;
+        for (d, pair) in out[rem_start..]
+            .iter_mut()
+            .zip(raw[rem_start * 2..].chunks_exact(2))
+        {
+            *d = bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+        Ok(out)
+    } else {
+        ctx.to_host_f32(tensor)
+    }
+}
+
+/// Pack contiguous HWC `[fit_h, fit_w, 3]` BF16 bytes into a centered black RGB8 `canvas` via the
+/// 64 KiB L1-hot [`bf16_to_rgb8_lut`] (zero FP arithmetic, zero `Vec<f32>`, Rayon-parallelized).
+fn pack_hwc_bf16_to_rgb_canvas(
+    hwc_bf16_bytes: &[u8],
+    fit_w: usize,
+    fit_h: usize,
+    canvas: (usize, usize),
+) -> Result<RgbFrame> {
+    let expected = fit_h
+        .checked_mul(fit_w)
+        .and_then(|n| n.checked_mul(6))
+        .ok_or_else(|| Error::Config("pack_hwc_bf16_to_rgb_canvas byte length overflow".into()))?;
+    if hwc_bf16_bytes.len() != expected {
+        return Err(Error::Config(format!(
+            "pack_hwc_bf16_to_rgb_canvas got {} bytes != expected {expected} for {fit_w}x{fit_h}x3 bf16",
+            hwc_bf16_bytes.len()
+        )));
+    }
+    let lut = bf16_to_rgb8_lut();
+    let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
+    let left = (canvas.0 - fit_w) / 2;
+    let top = (canvas.1 - fit_h) / 2;
+    let dst_row_bytes = canvas.0 * 3;
+    let src_row_bytes = fit_w * 3 * 2;
+    rgb[top * dst_row_bytes..(top + fit_h) * dst_row_bytes]
+        .par_chunks_mut(dst_row_bytes)
+        .zip(hwc_bf16_bytes.par_chunks_exact(src_row_bytes))
+        .for_each(|(dst_row, src_row)| {
+            let dst_slice = &mut dst_row[left * 3..(left + fit_w) * 3];
+            for (d, pair) in dst_slice.iter_mut().zip(src_row.chunks_exact(2)) {
+                *d = lut[u16::from_le_bytes([pair[0], pair[1]]) as usize];
+            }
+        });
+    RgbFrame::new(canvas.0, canvas.1, rgb)
+}
+
 /// Crop a padded 4× frame `[1, 3, H_4x_pad, W_4x_pad]` in `[-1, 1]` to `4 × (src_height, src_width)`,
 /// scale to `fitted` (`area` if downscaling, `bicubic` if upscaling), quantize to RGB8, and center
 /// on a black `canvas` (matching `relayvsr::__init__::finish`).
@@ -373,31 +583,50 @@ pub fn finish_frame_to_rgb8(
         )));
     }
 
-    let cropped = nn::contiguous(
-        ctx,
-        &upscaled_4x.narrow(2, 0, crop_h)?.narrow(3, 0, crop_w)?,
-    )?;
-
     let (fit_w, fit_h) = fitted;
-    let fitted_f32 = if (crop_w, crop_h) == fitted {
-        ctx.to_host_f32(&cropped)?
-    } else if fit_w < crop_w {
-        let crop_f32 = ctx.to_host_f32(&cropped)?;
-        strassen_media::resize::resize_area_chw_f32(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
-            .map_err(|e| Error::Config(e.to_string()))?
-    } else if ctx.engine().is_cuda()
+    if (crop_w, crop_h) == fitted {
+        // Fast path: crop -> GPU BF16 NHWC transpose (`nchw_to_nhwc_bf16`) -> compact 2B/elem D2H
+        // -> Rayon L1-hot 64 KiB LUT pack straight into the output RGB8 canvas (zero `Vec<f32>`).
+        let hwc_bf16 = ctx.scope(|s| {
+            let cropped = nn::contiguous(
+                s,
+                &upscaled_4x.narrow(2, 0, crop_h)?.narrow(3, 0, crop_w)?,
+            )?;
+            download_nchw_as_hwc_bf16_bytes(s, &cropped)
+        })?;
+        return pack_hwc_bf16_to_rgb_canvas(&hwc_bf16, fit_w, fit_h, canvas);
+    }
+
+    if fit_w >= crop_w
+        && ctx.engine().is_cuda()
         && crop_w.saturating_mul(fit_w) <= 16_000_000
         && crop_h.saturating_mul(fit_h) <= 16_000_000
     {
         // Fast GPU separable Keys bicubic (cached 1D weight matrices + cuBLASLt linear_f32)
-        // followed by a single D2H transfer (exact Keys a = -0.75 parity with host bicubic).
-        ctx.scope(|s| {
+        // followed by GPU BF16 NHWC transpose + compact 2B/elem D2H + Rayon LUT pack.
+        let hwc_bf16 = ctx.scope(|s| {
+            let cropped = nn::contiguous(
+                s,
+                &upscaled_4x.narrow(2, 0, crop_h)?.narrow(3, 0, crop_w)?,
+            )?;
             let resized = nn::interpolate_2d_bicubic(s, &cropped, fit_h, fit_w, false)?;
-            s.to_host_f32(&resized)
-        })?
+            download_nchw_as_hwc_bf16_bytes(s, &resized)
+        })?;
+        return pack_hwc_bf16_to_rgb_canvas(&hwc_bf16, fit_w, fit_h, canvas);
+    }
+
+    let crop_f32 = ctx.scope(|s| {
+        let cropped = nn::contiguous(
+            s,
+            &upscaled_4x.narrow(2, 0, crop_h)?.narrow(3, 0, crop_w)?,
+        )?;
+        download_tensor_as_f32_par(s, &cropped)
+    })?;
+    let fitted_f32 = if fit_w < crop_w {
+        strassen_media::resize::resize_area_chw_f32(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
+            .map_err(|e| Error::Config(e.to_string()))?
     } else {
         // Host Rayon-parallelized separable f32 bicubic fallback (CPU or >16M weight matrix).
-        let crop_f32 = ctx.to_host_f32(&cropped)?;
         resize_bicubic_chw_f32_par(&crop_f32, 3, crop_h, crop_w, fit_h, fit_w)
     };
 
@@ -887,10 +1116,7 @@ impl RelayVsrPipeline {
             ctx,
             frames.len(),
             options,
-            |s, idx| {
-                let padded = frame_rgb8_to_padded_tensor(s, &frames[idx], target_dtype)?;
-                persist_tensor(s, &padded)
-            },
+            |s, idx| frame_rgb8_to_padded_tensor(s, &frames[idx], target_dtype),
             |s, upscaled_4x| {
                 let rgb = finish_frame_to_rgb8(s, upscaled_4x, src_w, src_h, fitted, canvas)?;
                 finished.push(rgb);
