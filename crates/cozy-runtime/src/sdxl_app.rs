@@ -661,13 +661,14 @@ impl SdxlRequestExtras {
             reference_keys.push(key);
             if edit_idx == Some(idx) {
                 found_edit_target = true;
+                // Route `<edit:name>` directly into `init_image` when none was supplied, and
+                // unconditionally keep it out of IP-Adapter `reference_images` (even when `image`/
+                // `init_image` was also provided, e.g. `cozy-eval` Track 3) while keeping its key
+                // in `reference_keys` so `<name>` is still stripped before CLIP text encoding.
                 if init_image.is_none() {
-                    // Route `<edit:name>` directly into `init_image` and keep it out of IP-Adapter
-                    // `reference_images` (while keeping its key in `reference_keys` so `<name>` is
-                    // still substituted/stripped before CLIP text encoding).
                     init_image = Some(image_input_source_to_media_source(src));
-                    continue;
                 }
+                continue;
             }
             reference_images.push(src);
         }
@@ -716,8 +717,8 @@ impl SdxlRequestExtras {
                     found_edit_target = true;
                     if init_image.is_none() {
                         init_image = Some(image_input_source_to_media_source(src));
-                        continue;
                     }
+                    continue;
                 }
                 reference_images.push(src);
             }
@@ -4121,5 +4122,29 @@ mod tests {
         // Mention key `"scene"` stays in `reference_keys` so CLIP prompt still strips `<scene>`!
         let (pos, _) = resolve_sdxl_effective_prompts("add <hat> to <scene>", "", &extras);
         assert_eq!(pos, "add red hat to");
+
+        // When BOTH top-level `image` and an `<edit:ref>` reference are supplied (e.g. `cozy-eval`
+        // Track 3 `ImageEdit`), `reference_images` must still stay empty and `has_edit_target == true`!
+        let payload_both = serde_json::json!({
+            "image": "/tmp/explicit.png",
+            "prompt": {
+                "text": "add a hat to <ref1>",
+                "references": [
+                    { "key": "ref1", "type": "image", "file": "/tmp/explicit.png", "role": "edit" }
+                ]
+            }
+        });
+        let extras_both = SdxlRequestExtras::from_payload(&payload_both, &BTreeMap::new()).unwrap();
+        assert!(extras_both.has_edit_target);
+        assert!(
+            extras_both.reference_images.is_empty(),
+            "edit reference must stay out of IP-Adapter refs even when `image` is also provided: {:?}",
+            extras_both.reference_images
+        );
+        assert!(
+            matches!(extras_both.init_image, Some(MediaSource::Path(ref p)) if p == std::path::Path::new("/tmp/explicit.png")),
+            "expected explicit `image` preserved in init_image, got {:?}",
+            extras_both.init_image
+        );
     }
 }

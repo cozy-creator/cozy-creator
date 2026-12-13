@@ -335,6 +335,19 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(edit_payload["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(edit_payload["references"][0]["role"], json!("edit"));
 
+    // Plain `Type::Str` models (`hunyuan-image-3`, `hidream-o1`) do NOT parse `<edit:...>` or
+    // `"role": "edit"`, so Track 3 ImageEdit must leave `<ref1>` intact without injecting `role`.
+    let hy3 = catalog.iter().find(|m| m.name == "hunyuan-image-3").unwrap();
+    let hy3_edit = build_request_payload(hy3, edit_item, dir.path(), 99, None).unwrap();
+    assert!(!hy3_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
+    assert!(hy3_edit["pictures"][0].get("role").is_none());
+
+    let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
+    let hidream_edit = build_request_payload(hidream, edit_item, dir.path(), 99, None).unwrap();
+    assert!(hidream_edit["prompt"].as_str().unwrap().contains("<ref1>"));
+    assert!(!hidream_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
+    assert!(hidream_edit["references"][0].get("role").is_none());
+
     // Command building with --on, --lane, --model, and --lora overrides
     let extra_models = BTreeMap::from([("vae".to_owned(), "org/custom-vae@1.0".to_owned())]);
     let extra_loras = vec!["org/my-lora@step1000:0.8".to_owned()];

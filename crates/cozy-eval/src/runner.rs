@@ -366,27 +366,13 @@ pub fn build_request_payload(
         }
         ReferenceStyle::Pictures => {
             if let Some(ref_rel) = item.reference_path() {
+                // `hunyuan-image-3` declares `prompt` as plain `Type::Str` and uses `pictures`
+                // without `<edit:...>` or `"role": "edit"` parsing; keep `<ref1>` intact.
                 let abs_str = resolve_media_path(ref_rel, datasets_dir);
-                if item.track == EvalTrack::ImageEdit {
-                    if spec.prompt_style == PromptStyle::Field
-                        && !spec.prompt_field.is_empty()
-                        && item.prompt.contains("<ref1>")
-                    {
-                        payload.insert(
-                            spec.prompt_field.clone(),
-                            Value::String(item.prompt.replace("<ref1>", "<edit:ref1>")),
-                        );
-                    }
-                    payload.insert(
-                        "pictures".to_owned(),
-                        json!([{ "name": "ref1", "image": abs_str, "role": "edit" }]),
-                    );
-                } else {
-                    payload.insert(
-                        "pictures".to_owned(),
-                        json!([{ "name": "ref1", "image": abs_str }]),
-                    );
-                }
+                payload.insert(
+                    "pictures".to_owned(),
+                    json!([{ "name": "ref1", "image": abs_str }]),
+                );
             }
         }
         ReferenceStyle::FirstFrame => {
@@ -405,8 +391,15 @@ pub fn build_request_payload(
             if let Some(ref_rel) = item.reference_path() {
                 let abs_str = resolve_media_path(ref_rel, datasets_dir);
                 let is_edit_track = item.track == EvalTrack::ImageEdit;
+                let tool_pkg = spec.tool.split('/').next().unwrap_or(spec.tool.as_str());
+                // Only models whose prompt field is `Type::Prompt` and whose runtime parses
+                // `<edit:name>` / `"role": "edit"` should receive `<edit:ref1>` + `"role": "edit"`.
+                // `hidream-o1` (and `hunyuan-image-3` above) declare `prompt` as plain `Type::Str`.
+                let emit_edit_role = is_edit_track
+                    && !tool_pkg.eq_ignore_ascii_case("hidream-o1")
+                    && !tool_pkg.eq_ignore_ascii_case("hunyuan-image-3");
                 if spec.prompt_style == PromptStyle::Field && !spec.prompt_field.is_empty() {
-                    if is_edit_track {
+                    if emit_edit_role {
                         let bound_prompt = if item.prompt.contains("<edit:ref1>") {
                             item.prompt.clone()
                         } else if item.prompt.contains("<ref1>") {
@@ -420,7 +413,7 @@ pub fn build_request_payload(
                         payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
                     }
                 }
-                let ref_entry = if is_edit_track {
+                let ref_entry = if emit_edit_role {
                     json!([{ "name": "ref1", "image": abs_str, "role": "edit" }])
                 } else {
                     json!([{ "name": "ref1", "image": abs_str }])

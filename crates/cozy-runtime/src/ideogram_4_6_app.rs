@@ -1172,7 +1172,7 @@ mod tests {
                 )
                 .unwrap_err();
                 assert!(err.contains(retired_key), "{err}");
-                assert!(err.contains("Owner decision (2026-12-13)"), "{err}");
+                assert!(err.contains("(Owner decision 2026-12-13)"), "{err}");
                 assert!(err.contains("<edit:name>"), "{err}");
             }
         }

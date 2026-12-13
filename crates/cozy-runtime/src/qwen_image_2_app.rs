@@ -404,6 +404,7 @@ impl QwenImage2RequestExtras {
         // On `entrypoint == "upscale"`, `image` is the primary restoration reference (edited from
         // pure noise under `turbo_lora` + `restore_lora` per `builtins/qwen-image-2.json`), NOT an
         // img2img `init_image` at `strength = 0.75`.
+        let mut init_image_has_edit_role = false;
         let init_image = if ep_upscale {
             if let Some(img_val) = obj.get("image").filter(|v| !v.is_null()) {
                 let src = ImageInputSource::from_json(img_val, inputs_map, "image")?;
@@ -420,12 +421,24 @@ impl QwenImage2RequestExtras {
                 .filter(|v| !v.is_null())
                 .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
                 .transpose()?
+        } else if let Some(v) = obj
+            .get("init_image")
+            .or_else(|| obj.get("image"))
+            .filter(|v| !v.is_null())
+        {
+            let role = parse_reference_role_field(v)?;
+            if role == crate::media_io::ReferenceRole::Edit {
+                if edit_ref_index.is_some() {
+                    return Err(
+                        "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references"
+                            .to_owned(),
+                    );
+                }
+                init_image_has_edit_role = true;
+            }
+            Some(ImageInputSource::from_json(v, inputs_map, "init_image")?)
         } else {
-            obj.get("init_image")
-                .or_else(|| obj.get("image"))
-                .filter(|v| !v.is_null())
-                .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
-                .transpose()?
+            None
         };
 
         let strength = match obj.get("strength").filter(|v| !v.is_null()) {
@@ -441,7 +454,7 @@ impl QwenImage2RequestExtras {
             }
         };
 
-        let has_edit_target = !upscale && edit_ref_index.is_some();
+        let has_edit_target = !upscale && (edit_ref_index.is_some() || init_image_has_edit_role);
 
         let drop_idx = match obj.get("drop_idx").filter(|v| !v.is_null()) {
             None => 0usize,
@@ -1654,9 +1667,20 @@ mod tests {
             )
             .unwrap_err();
             assert!(err.contains("keep_unchanged"), "{err}");
-            assert!(err.contains("Owner decision (2026-12-13)"), "{err}");
+            assert!(err.contains("(Owner decision 2026-12-13)"), "{err}");
             assert!(err.contains("<edit:name>"), "{err}");
         }
+
+        // 5. Direct JSON top-level `image` with `role: "edit"` also sets `has_edit_target == true`
+        let top_img_edit = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "image": { "path": "plate.png", "role": "edit" }
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert!(top_img_edit.has_edit_target);
+        assert!(top_img_edit.init_image.is_some());
     }
 
     #[test]
