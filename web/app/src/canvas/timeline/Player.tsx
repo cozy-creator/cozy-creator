@@ -1,107 +1,41 @@
-// One player for every video in Focus (cl-965): the transport under it (play, where it is of how long, a scrubber), and a track on a time
+// One player for every video in Focus (cl-965): the transport under it (play, where it is of how long, a scrubber, volume), and a track on a time
 // ruler with a playhead. An Edit's track holds its clips (VideoEditor); a take's, its segments (Segments).
-import type { CSSProperties } from "react"
-import { Icon } from "../../ui/Icon"
-import { type Signal, signal, useSignal } from "../../ui/signal"
-import { useFullScreen } from "../FullScreen"
+import { type CSSProperties, useEffect } from "react"
+import { Icon, type IconName } from "../../ui/Icon"
+import { useSignal } from "../../ui/signal"
+import { typing, useFullScreen } from "../FullScreen"
+import { playerMuted, playerVolume, setPlayerVolume, togglePlayerMute } from "./audio"
 import { marks, rulerLabel, timecode } from "./model"
+import { type Playback, VideoPlayback } from "./playback"
 import "./timeline.css"
 
-/** What a transport drives: a cut played clip after clip (Preview), or one video (VideoPlayback). */
-export interface Playback {
-  readonly frame: Signal<number>
-  readonly playing: Signal<boolean>
-  toggle(): void
-  seek(frame: number): void
-}
+export { type Playback, VideoPlayback }
 
-/** One `<video>` as a Playback, its frame read each animation frame while it plays. Before it's open, play or a seek asks it open (`start`),
- *  and the frame wanted is shown once it is. */
-export class VideoPlayback implements Playback {
-  readonly frame = signal(0)
-  readonly playing = signal(false)
-  /** How many frames the video it drives holds, once it's read them: what a render has made so far is only known so. */
-  readonly length = signal(0)
-  /** Its player is full screen (cl-1080): its track goes there with it. */
-  readonly full = signal(false)
-  /** Opens the player when there's nothing to drive yet. */
-  start: () => void = () => {}
-  private video: HTMLVideoElement | null = null
-  private wanted: number | null = null
-  private raf = 0
-  private off: (() => void) | null = null
-
-  constructor(public fps: number) {}
-
-  /** Drives `video` from now; true when a seek was waiting for it, which it now shows instead of playing. */
-  attach(video: HTMLVideoElement | null): boolean {
-    this.off?.()
-    this.off = null
-    this.video = video
-    cancelAnimationFrame(this.raf)
-    if (!video) {
-      this.playing.set(false)
-      this.length.set(0)
-      return false
-    }
-    const read = () => this.frame.set(Math.round(video.currentTime * this.fps))
-    const measured = () => this.length.set(Number.isFinite(video.duration) ? Math.round(video.duration * this.fps) : 0)
-    const tick = () => {
-      read()
-      this.raf = requestAnimationFrame(tick)
-    }
-    const played = () => {
-      this.playing.set(true)
-      cancelAnimationFrame(this.raf)
-      this.raf = requestAnimationFrame(tick)
-    }
-    const stopped = () => {
-      this.playing.set(false)
-      cancelAnimationFrame(this.raf)
-      read()
-    }
-    const events: Array<[string, () => void]> = [["play", played], ["pause", stopped], ["ended", stopped], ["seeked", read], ["loadedmetadata", read], ["durationchange", measured]]
-    for (const [name, heard] of events) video.addEventListener(name, heard)
-    this.off = () => {
-      for (const [name, heard] of events) video.removeEventListener(name, heard)
-    }
-    measured()
-    const held = this.wanted
-    this.wanted = null
-    if (held !== null) {
-      video.currentTime = held / this.fps
-      return true
-    }
-    if (!video.paused) played()
-    return false
-  }
-
-  toggle() {
-    const video = this.video
-    if (!video) return this.start()
-    if (video.paused) void video.play().catch(() => {})
-    else video.pause()
-  }
-
-  seek(frame: number) {
-    const at = Math.max(0, frame)
-    this.frame.set(at)
-    if (!this.video) {
-      this.wanted = at
-      return this.start()
-    }
-    this.video.pause()
-    this.video.currentTime = at / this.fps
-  }
-}
-
-/** Under the player, as under any video: play, where it is of how long, a scrubber across the whole of it, and at its right end full screen
- *  (cl-1080), whose frame can. */
+/** Under the player, as under any video: play, where it is of how long, a scrubber across the whole of it, volume/mute, and at its right end
+ *  full screen (cl-1080), whose frame can. */
 export function Transport({ playback, frames, fps }: { playback: Playback; frames: number; fps: number }) {
   const frame = useSignal(playback.frame)
   const playing = useSignal(playback.playing)
+  const volume = useSignal(playerVolume)
+  const muted = useSignal(playerMuted)
   const screen = useFullScreen(true)
   const last = Math.max(0, frames - 1)
+  const effectiveMuted = muted || volume === 0
+  const shownVolume = effectiveMuted ? 0 : volume
+  const volumeIcon: IconName = effectiveMuted ? "volumeMute" : volume < 0.5 ? "volumeLow" : "volume"
+
+  // M toggles mute while a video transport is open, except when typing in a text field.
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.repeat) return
+      if (event.key.toLowerCase() !== "m" || typing(event.target)) return
+      event.preventDefault()
+      togglePlayerMute()
+    }
+    document.addEventListener("keydown", key)
+    return () => document.removeEventListener("keydown", key)
+  }, [])
+
   return (
     <div className="tl-transport canvas-control" data-playing={playing || undefined}>
       <button type="button" className="tb tl-go" aria-label={playing ? "Pause" : "Play"} title={playing ? "Pause (Space)" : "Play (Space)"} disabled={!frames} onClick={() => playback.toggle()}>
@@ -111,6 +45,32 @@ export function Transport({ playback, frames, fps }: { playback: Playback; frame
         {timecode(Math.min(frame, frames), fps)} <span className="tl-of">/ {timecode(frames, fps)}</span>
       </span>
       <input className="tl-scrub" type="range" aria-label="Scrub" min={0} max={last} step={1} value={Math.min(frame, last)} disabled={!frames} onChange={(event) => playback.seek(Number(event.target.value))} />
+      <div className="tl-audio">
+        <button
+          type="button"
+          className="tb tl-mute"
+          aria-label={effectiveMuted ? "Unmute" : "Mute"}
+          title={effectiveMuted ? "Unmute (M)" : "Mute (M)"}
+          aria-pressed={effectiveMuted}
+          onClick={togglePlayerMute}
+        >
+          <Icon name={volumeIcon} />
+        </button>
+        <input
+          className="tl-vol"
+          type="range"
+          aria-label="Volume"
+          aria-valuetext={`${Math.round(shownVolume * 100)}%`}
+          min={0}
+          max={1}
+          step={0.01}
+          value={shownVolume}
+          style={{ "--vol": `${Math.round(shownVolume * 100)}%` } as CSSProperties}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => event.stopPropagation()}
+          onChange={(event) => setPlayerVolume(Number(event.target.value))}
+        />
+      </div>
       {screen && <FullScreenButton full={screen.full} toggle={screen.toggle} className="tb tl-full" />}
     </div>
   )

@@ -1020,10 +1020,11 @@ function Glimpse({ glimpse, failed, open, playhead, controller }: { glimpse: Non
   useEffect(() => {
     const el = element.current
     if (!el) return
-    el.muted = !open
+    if (!open) el.muted = true
+    else if (!controller) el.muted = false
     if (open) el.pause()
     else void el.play().catch(() => {})
-  }, [open])
+  }, [open, controller])
   // In Focus it plays on the one transport and track a finished take has (cl-965; Paul, 11-12), not the browser's controls.
   const drawn = Boolean(src)
   useEffect(() => {

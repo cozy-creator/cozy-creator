@@ -30,6 +30,10 @@ const STROKES = {
   /** A player full screen, and back (cl-1080): corners out, corners in. */
   fullscreen: "M3.5 7.5v-4h4M12.5 3.5h4v4M16.5 12.5v4h-4M7.5 16.5h-4v-4",
   windowed: "M7.5 3.5v4h-4M16.5 7.5h-4v-4M12.5 16.5v-4h4M3.5 12.5h4v4",
+  /** Video player volume: full, low, and muted. */
+  volume: "M3 7.8h3l4.2-3.3v11L6 12.2H3zM12.8 7.5a3.5 3.5 0 010 5M15 5.2a6.5 6.5 0 010 9.6",
+  volumeLow: "M3 7.8h3l4.2-3.3v11L6 12.2H3zM12.8 7.5a3.5 3.5 0 010 5",
+  volumeMute: "M3 7.8h3l4.2-3.3v11L6 12.2H3zM13 7.9l4.2 4.2M17.2 7.9l-4.2 4.2",
 } as const
 
 const FILLS = {
