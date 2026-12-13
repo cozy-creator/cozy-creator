@@ -265,11 +265,15 @@ pub(super) fn show_recovery(ctx: &Context, secret: &str) {
     output::say(ctx, secret);
 }
 
-/// Whether the current folder's project is an encrypted one that is locked now: what a verb unlocks at a terminal before it goes on.
-/// Busy (a lock or a conversion going) is not locked.
+/// Whether the current folder's project is an encrypted one that is locked or pending lock: what a verb unlocks at a terminal before it goes on.
+/// A storage conversion (`storage_update_required`) is not treated as unlockable here.
 pub(crate) async fn locked_at(ctx: &Context, directory: Option<PathBuf>) -> bool {
     let (Ok(path), Ok(client)) = (vault_path(directory), ctx.calcifer().await) else { return false };
-    client.get::<VaultStatus>(&path).await.is_ok_and(|status| status.encrypted && status.state == "locked")
+    client.get::<VaultStatus>(&path).await.is_ok_and(|status| is_unlockable(&status))
+}
+
+fn is_unlockable(status: &VaultStatus) -> bool {
+    status.encrypted && matches!(status.state.as_str(), "locked" | "locking")
 }
 
 fn vault_path(directory: Option<PathBuf>) -> Result<String, Error> {
@@ -496,5 +500,25 @@ mod tests {
     fn hidden_line_ignores_stray_controls_and_escape_sequences() {
         // Arrow keys (CSI), SS3 F-key, and stray control bytes do not leak into the passphrase.
         assert_eq!(read(b"a\x1b[Ab\x1b[1;5Dc\x1bOP\x01\x07d\r").unwrap(), "abcd");
+    }
+
+    #[test]
+    fn locked_at_treats_locking_as_unlockable() {
+        let status = |encrypted: bool, state: &str| api::calcifer::project::VaultStatus {
+            encrypted,
+            state: state.into(),
+            path: std::path::PathBuf::from("/tmp/project"),
+            view: None,
+            expires_at_ms: None,
+            idle_timeout_s: 900,
+            next: vec![],
+            holding: String::new(),
+        };
+        assert!(super::is_unlockable(&status(true, "locked")));
+        assert!(super::is_unlockable(&status(true, "locking")));
+        assert!(!super::is_unlockable(&status(true, "unlocked")));
+        assert!(!super::is_unlockable(&status(true, "storage_update_required")));
+        assert!(!super::is_unlockable(&status(false, "plain")));
+        assert!(!super::is_unlockable(&status(false, "locking")));
     }
 }

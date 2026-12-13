@@ -419,7 +419,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     let until = Instant::now() + STOP_WITHIN;
     stop_deadline(api.clone());
     stop_step(StopStep::Views);
-    tokio::task::block_in_place(|| crate::project::vault::close_all(&api, until)).map_err(failed)?;
+    tokio::task::block_in_place(|| crate::project::vault::close_all(&api, until, true)).map_err(failed)?;
     stop_step(StopStep::Answers);
     if let Ok(Err(e)) = server.await {
         warn!("the API server ended: {e}");
