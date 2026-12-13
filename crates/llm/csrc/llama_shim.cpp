@@ -1,5 +1,5 @@
 // C-ABI bridge and compile-time struct layout verification for `cozy-llm` (`crates/llm/src/ffi.rs`)
-// against upstream `llama.cpp` (`b12466`).
+// against upstream `llama.cpp` (`b13235`).
 //
 // Compiled by `crates/llm/build.rs` when `--features llama` is enabled and `LLAMA_SRC_DIR` points
 // to a `llama.cpp` checkout (providing `include/llama.h`, `src/llama-ext.h`, and `ggml/include/`).
@@ -34,6 +34,11 @@ struct cozy_ggml_init_params {
 struct cozy_llama_sampler_seq_config {
     llama_seq_id           seq_id;
     struct llama_sampler * sampler;
+};
+
+struct cozy_llama_model_tensor_buft_override {
+    const char *               pattern;
+    ggml_backend_buffer_type_t buft;
 };
 
 struct cozy_llama_model_params {
@@ -143,6 +148,10 @@ COZY_CHECK_FIELD(cozy_ggml_init_params, ggml_init_params, no_alloc);
 COZY_CHECK_LAYOUT(cozy_llama_sampler_seq_config, llama_sampler_seq_config);
 COZY_CHECK_FIELD(cozy_llama_sampler_seq_config, llama_sampler_seq_config, seq_id);
 COZY_CHECK_FIELD(cozy_llama_sampler_seq_config, llama_sampler_seq_config, sampler);
+
+COZY_CHECK_LAYOUT(cozy_llama_model_tensor_buft_override, llama_model_tensor_buft_override);
+COZY_CHECK_FIELD(cozy_llama_model_tensor_buft_override, llama_model_tensor_buft_override, pattern);
+COZY_CHECK_FIELD(cozy_llama_model_tensor_buft_override, llama_model_tensor_buft_override, buft);
 
 COZY_CHECK_LAYOUT(cozy_llama_model_params, llama_model_params);
 COZY_CHECK_FIELD(cozy_llama_model_params, llama_model_params, devices);

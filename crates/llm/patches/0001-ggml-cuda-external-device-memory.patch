@@ -30,12 +30,12 @@ index 1cd81ee..27e4ed1 100644
  GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
  GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index bfbd6b6..0c3fed7 100644
+index a5b13d6..32d8c1f 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1378,6 +1378,9 @@ struct ggml_tensor_extra_gpu {
- struct ggml_cuda_graph;
- struct ggml_cuda_stream_context;
+@@ -1470,6 +1470,9 @@ struct ggml_cuda_stream_context;
+ // defined in internal-ops.cuh
+ struct ggml_cuda_internal_async;
  
 +// device memory from the application's allocator when it set one (ggml_backend_cuda_set_allocator), else cudaMalloc
 +cudaError_t ggml_cuda_device_malloc_external(void ** ptr, size_t size, int device);
@@ -43,7 +43,7 @@ index bfbd6b6..0c3fed7 100644
  struct ggml_backend_cuda_context {
      int device;
      std::string name;
-@@ -1445,7 +1448,7 @@ struct ggml_backend_cuda_context {
+@@ -1538,7 +1541,7 @@ struct ggml_backend_cuda_context {
                  cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
  #endif
              }
@@ -53,10 +53,10 @@ index bfbd6b6..0c3fed7 100644
  #endif
          }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index cdd889c..5108239 100644
+index 42e2d77..6ab9062 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -191,8 +191,33 @@ static int ggml_cuda_op_offload_min_batch() {
+@@ -201,8 +201,33 @@ static int ggml_cuda_op_offload_min_batch() {
      return min_batch;
  }
  
@@ -90,7 +90,7 @@ index cdd889c..5108239 100644
      cudaError_t err;
      if (ggml_cuda_unified_memory_enabled()) {
          err = cudaMallocManaged(ptr, size);
-@@ -221,6 +246,24 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
+@@ -231,6 +256,24 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
      return err;
  }
  
@@ -115,7 +115,7 @@ index cdd889c..5108239 100644
  #if defined(GGML_USE_HIP)
  static int ggml_cuda_parse_id(const char * devName) {
      // A list of possible Target IDs can be found under the rocclr/clr repo in device.cpp
-@@ -475,7 +518,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -562,7 +605,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          for (int i = 0; i < MAX_BUFFERS; ++i) {
              ggml_cuda_buffer & b = buffer_pool[i];
              if (b.ptr != nullptr) {
@@ -124,7 +124,7 @@ index cdd889c..5108239 100644
                  pool_size -= b.size;
                  b.ptr  = nullptr;
                  b.size = 0;
-@@ -573,8 +616,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -660,8 +703,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
              }
          }
          GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
@@ -134,7 +134,7 @@ index cdd889c..5108239 100644
          pool_size -= size;
          invalidate_cuda_graphs();
      }
-@@ -766,8 +808,7 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
+@@ -853,8 +895,7 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
      }
  
      void free(void * ptr, size_t size) override {
@@ -144,7 +144,7 @@ index cdd889c..5108239 100644
          pool_size -= size;
      }
  };
-@@ -779,7 +820,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
+@@ -866,7 +907,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
          return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_debug(device));
      }
  #if defined(GGML_USE_VMM)
@@ -153,7 +153,7 @@ index cdd889c..5108239 100644
          return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
      }
  #endif // defined(GGML_USE_VMM)
-@@ -927,7 +968,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1015,7 +1056,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
                  CUBLAS_CHECK(cublasDestroy(cublas_handles[i][j]));
              }
              if (cublas_workspaces[i][j] != nullptr) {
@@ -162,7 +162,7 @@ index cdd889c..5108239 100644
              }
          }
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
-@@ -944,15 +985,26 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1032,15 +1073,26 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
  struct ggml_backend_cuda_buffer_context {
      int device;
      void * dev_ptr = nullptr;
@@ -192,7 +192,7 @@ index cdd889c..5108239 100644
      }
  };
  
-@@ -978,7 +1030,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+@@ -1066,7 +1118,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
          return GGML_STATUS_SUCCESS;
      }
  
@@ -201,7 +201,7 @@ index cdd889c..5108239 100644
          // initialize padding to 0 to avoid possible NaN values
          const size_t original_size = ggml_nbytes(tensor);
          const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
-@@ -1183,6 +1235,9 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
+@@ -1276,6 +1328,9 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
  struct ggml_backend_cuda_buffer_type_context {
      int device;
      std::string name;
@@ -211,7 +211,7 @@ index cdd889c..5108239 100644
  };
  
  static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
-@@ -1209,7 +1264,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+@@ -1302,7 +1357,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
          return nullptr;
      }
  
@@ -220,7 +220,7 @@ index cdd889c..5108239 100644
  
      return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
  }
-@@ -1276,6 +1331,43 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -1369,6 +1424,43 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
      return &ggml_backend_cuda_buffer_types[device];
  }
  

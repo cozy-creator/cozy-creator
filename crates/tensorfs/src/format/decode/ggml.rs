@@ -24,8 +24,8 @@ const fn t(id: u32, name: &'static str, block: u64, size: u64) -> Type {
     }
 }
 
-/// ggml's types (`ggml.h`, `ggml.c` type traits) at llama.cpp ff5a233.
-pub(crate) const TYPES: [Type; 35] = [
+/// ggml's types (`ggml.h`, `ggml.c` type traits) at llama.cpp b13235.
+pub(crate) const TYPES: [Type; 36] = [
     t(0, "f32", 1, 4),
     t(1, "f16", 1, 2),
     t(2, "q4_0", 32, 18),
@@ -61,6 +61,7 @@ pub(crate) const TYPES: [Type; 35] = [
     t(40, "nvfp4", 64, 36),
     t(41, "q1_0", 128, 18),
     t(42, "q2_0", 64, 18),
+    t(43, "f8_e4m3", 1, 1),
 ];
 
 impl Type {

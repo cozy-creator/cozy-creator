@@ -338,6 +338,16 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         model_family: None,
         interface_json: include_str!("../builtins/qwen3.6.json"),
     },
+    BuiltinPackage {
+        package: "_/qwen4",
+        aliases: &["_/qwen-4"],
+        release: "0.1.0",
+        application: "qwen4:app",
+        summary: "Qwen4: single-turn questions about text, images and videos with Qwen4-35B-A3B",
+        runtime: BuiltinRuntime::Llm,
+        model_family: None,
+        interface_json: include_str!("../builtins/qwen4.json"),
+    },
 ];
 
 /// Every built-in Strassen and LLM package shipped with Cozy.
@@ -417,7 +427,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 24);
+        assert_eq!(BUILTINS.len(), 25);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -504,7 +514,19 @@ mod tests {
             find_by_application("hidream_o1:app").map(|b| b.package),
             Some("_/hidream-o1")
         );
+        assert_eq!(find("qwen4").map(|b| b.package), Some("_/qwen4"));
+        assert_eq!(find("_/qwen4").map(|b| b.package), Some("_/qwen4"));
+        assert_eq!(find("qwen-4").map(|b| b.package), Some("_/qwen4"));
+        assert_eq!(
+            find_by_application("qwen4:app").map(|b| b.package),
+            Some("_/qwen4")
+        );
+        assert_eq!(
+            find("qwen4").map(|b| b.runtime),
+            Some(BuiltinRuntime::Llm)
+        );
         assert!(tool_of("flux-2/image").is_some());
+        assert!(tool_of("qwen4/write").is_some());
         assert!(tool_of("hidream-o1/generate").is_some());
         assert!(tool_of("_/minimax-h3/generate").is_some());
         assert!(tool_of("orbit").is_some());

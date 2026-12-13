@@ -182,6 +182,7 @@ pub fn ggml_type_for_plain_dtype(dtype: &Dtype) -> Option<GgmlType> {
         Dtype::I16 => "i16",
         Dtype::I32 => "i32",
         Dtype::I64 => "i64",
+        Dtype::F8_E4M3 => "f8_e4m3",
         _ => return None,
     };
     GgmlType::by_name(name)
@@ -1365,7 +1366,10 @@ impl GgufMetadataPlan {
             };
             let mut ty = resolved.ggml_type;
             let extras = resolved.companions;
-            if tensor.shape.len() > GGML_MAX_DIMS && is_vision_only_tensor_key(&tensor.key) {
+            if (tensor.shape.len() > GGML_MAX_DIMS
+                || matches!(tensor.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2))
+                && is_vision_only_tensor_key(&tensor.key)
+            {
                 continue;
             }
             let is_qwen35_hf = skip_all_vision && arch_name == Some("qwen35");
@@ -4080,6 +4084,119 @@ impl PinnedModelWeightsBuilder {
     }
 }
 
+/// Threshold above which plain `TensorReadMode::Direct` tensors stream in bounded chunks
+/// (`DIRECT_STREAM_CHUNK_BYTES`) directly into `ggml_backend_tensor_set` instead of allocating a
+/// full-tensor staging `Vec<u8>` (prevents a 20.5 GiB staging RAM spike on Qwen4 PLE).
+pub const DIRECT_STREAM_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Chunk size used when streaming large `TensorReadMode::Direct` tensors into `libllama`.
+pub const DIRECT_STREAM_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+
+impl GgufMetadataPlan {
+    /// Returns `true` when `llama_name` can be streamed directly from TensorFS chunks into
+    /// `ggml_backend_tensor_set` in bounded slices (no row permutation, LoRA overlay, transform,
+    /// or V-reorder).
+    pub fn can_stream_direct_tensor(
+        &self,
+        llama_name: &str,
+        lora: Option<&crate::lora::LoraOverlay>,
+    ) -> bool {
+        let Some(info) = self.tensor(llama_name) else {
+            return false;
+        };
+        let has_lora = lora.is_some_and(|overlay| {
+            info.source_key
+                .as_deref()
+                .is_some_and(|key| overlay.matches_key(key))
+        });
+        matches!(info.read_mode, TensorReadMode::Direct)
+            && info.permute_heads.is_none()
+            && info.f32_transform == F32ElementTransform::None
+            && info.qwen35_v_reorder.is_none()
+            && !info.sources.is_empty()
+            && !has_lora
+    }
+
+    /// Stream a `TensorReadMode::Direct` tensor's bytes from `ck` in chunks bounded by
+    /// `chunk_buf.len()`, invoking `on_chunk(tensor_byte_offset, bytes)` for each slice.
+    pub fn stream_direct_tensor_chunks<F>(
+        &self,
+        ck: &Checkpoint,
+        llama_name: &str,
+        expected_nbytes: u64,
+        chunk_buf: &mut [u8],
+        mut on_chunk: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, &[u8]) -> Result<()>,
+    {
+        if chunk_buf.is_empty() {
+            return Err(LoadError::Metadata(
+                "direct tensor streaming chunk buffer must be non-empty".into(),
+            ));
+        }
+        let info = self
+            .tensor(llama_name)
+            .ok_or_else(|| LoadError::MissingTensor(llama_name.to_owned()))?;
+        if info.nbytes != expected_nbytes {
+            return Err(LoadError::ByteLengthMismatch {
+                tensor: llama_name.to_owned(),
+                expected: info.nbytes,
+                found: expected_nbytes,
+            });
+        }
+        if !matches!(info.read_mode, TensorReadMode::Direct)
+            || info.permute_heads.is_some()
+            || info.f32_transform != F32ElementTransform::None
+            || info.qwen35_v_reorder.is_some()
+        {
+            return Err(LoadError::UnsupportedEncoding {
+                tensor: llama_name.to_owned(),
+                detail: "tensor requires full-buffer decode/transform and cannot stream directly"
+                    .into(),
+            });
+        }
+
+        let mut tensor_offset = 0u64;
+        for loc in &info.sources {
+            let mut src_off = 0u64;
+            while src_off < loc.length {
+                let take = (loc.length - src_off).min(chunk_buf.len() as u64) as usize;
+                let next_offset = tensor_offset.checked_add(take as u64).ok_or_else(|| {
+                    LoadError::Metadata(format!("{llama_name}: streamed byte counter overflow"))
+                })?;
+                if next_offset > expected_nbytes {
+                    return Err(LoadError::ByteLengthMismatch {
+                        tensor: llama_name.to_owned(),
+                        expected: expected_nbytes,
+                        found: next_offset,
+                    });
+                }
+                let sub_loc = Location {
+                    chunk: loc.chunk,
+                    offset: loc.offset.checked_add(src_off).ok_or_else(|| {
+                        LoadError::Metadata(format!("{llama_name}: chunk offset overflow"))
+                    })?,
+                    length: take as u64,
+                };
+                ck.bytes_into(&sub_loc, &mut chunk_buf[..take])
+                    .map_err(|e| wrap_checkpoint_tensor_err(ck, None, llama_name, e))?;
+                on_chunk(tensor_offset, &chunk_buf[..take])?;
+                src_off = src_off.saturating_add(take as u64);
+                tensor_offset = next_offset;
+            }
+        }
+        if tensor_offset != expected_nbytes {
+            return Err(LoadError::ByteLengthMismatch {
+                tensor: llama_name.to_owned(),
+                expected: expected_nbytes,
+                found: tensor_offset,
+            });
+        }
+        Ok(())
+    }
+}
+
 // --------------------------------------------------------------------------- live libllama bridge
 
 #[cfg(feature = "llama")]
@@ -4505,6 +4622,59 @@ pub mod live {
                 st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(h2d_ns);
                 st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
                 builder.mark_written(&name);
+                handled_via_pinned = true;
+            }
+
+            if !handled_via_pinned
+                && st_ref.cache_writer.is_none()
+                && nbytes > super::DIRECT_STREAM_THRESHOLD_BYTES
+                && ctx.plan.can_stream_direct_tensor(&name, ctx.lora)
+            {
+                // Bounded-RAM chunked streaming for huge direct tensors (e.g. Qwen4's 20.5 GiB
+                // `per_layer_token_embd.weight`) so `st_ref.staging` stays <= 32 MiB instead of
+                // doubling peak host RSS to 40+ GiB.
+                let chunk_cap = super::DIRECT_STREAM_CHUNK_BYTES.min(nbytes);
+                if st_ref.staging.len() < chunk_cap {
+                    st_ref.staging.resize(chunk_cap, 0);
+                }
+                let mut disk_ns = 0u64;
+                let mut h2d_ns = 0u64;
+                let mut chunk_start = std::time::Instant::now();
+                let stream_res = ctx.plan.stream_direct_tensor_chunks(
+                    ctx.checkpoint,
+                    &name,
+                    nbytes as u64,
+                    &mut st_ref.staging[..chunk_cap],
+                    |offset, slice| {
+                        let read_elapsed =
+                            u64::try_from(chunk_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        disk_ns = disk_ns.saturating_add(read_elapsed);
+
+                        let t_h2d = std::time::Instant::now();
+                        // SAFETY: `offset + slice.len() <= nbytes` is guaranteed by
+                        // `stream_direct_tensor_chunks` after matching `info.nbytes == nbytes`.
+                        unsafe {
+                            ffi::ggml_backend_tensor_set(
+                                tensor,
+                                slice.as_ptr().cast(),
+                                offset as usize,
+                                slice.len(),
+                            );
+                        }
+                        let copy_elapsed =
+                            u64::try_from(t_h2d.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        h2d_ns = h2d_ns.saturating_add(copy_elapsed);
+                        chunk_start = std::time::Instant::now();
+                        Ok(())
+                    },
+                );
+                if let Err(err) = stream_res {
+                    st_ref.error = Some(format!("{name}: {err}"));
+                    return;
+                }
+                st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(disk_ns);
+                st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(h2d_ns);
+                st_ref.filled_bytes = st_ref.filled_bytes.saturating_add(nbytes as u64);
                 handled_via_pinned = true;
             }
 
@@ -7130,5 +7300,48 @@ mod tests {
             .expect("mismatched tensor/offset table must return InvalidInput");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("mismatch"), "{err}");
+    }
+
+    #[test]
+    fn plain_f8_e4m3_maps_to_ggml_type_43_and_direct_streaming_matches_full_read() {
+        let f8 = ggml_type_for_plain_dtype(&Dtype::F8_E4M3)
+            .expect("plain Dtype::F8_E4M3 must map to GGML_TYPE_F8_E4M3");
+        assert_eq!(f8.id, crate::ffi::GGML_TYPE_F8_E4M3);
+        assert_eq!(f8.name, "f8_e4m3");
+
+        // Verify `stream_direct_tensor_chunks` streams a tensor in tiny bounded chunks and
+        // produces byte-identical output to `read_tensor_bytes`.
+        let (_dir, ck) = make_ggml_fixture_checkpoint();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("plan");
+        let target = plan
+            .tensors
+            .iter()
+            .find(|t| plan.can_stream_direct_tensor(&t.llama_name, None) && t.nbytes >= 16)
+            .expect("fixture has at least one streamable direct tensor");
+
+        let mut expected = vec![0u8; target.nbytes as usize];
+        plan.read_tensor_bytes(&ck, &target.llama_name, &mut expected)
+            .expect("full read");
+
+        let mut streamed = vec![0u8; target.nbytes as usize];
+        let mut tiny_buf = [0u8; 7];
+        let tiny_cap = tiny_buf.len();
+        let mut chunk_count = 0usize;
+        plan.stream_direct_tensor_chunks(
+            &ck,
+            &target.llama_name,
+            target.nbytes,
+            &mut tiny_buf,
+            |off, bytes| {
+                assert!(bytes.len() <= tiny_cap);
+                let start = off as usize;
+                streamed[start..start + bytes.len()].copy_from_slice(bytes);
+                chunk_count += 1;
+                Ok(())
+            },
+        )
+        .expect("chunked stream");
+        assert!(chunk_count >= 2, "expected multiple bounded chunks, got {chunk_count}");
+        assert_eq!(streamed, expected);
     }
 }

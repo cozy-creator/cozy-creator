@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducibly clone, patch, and build `llama.cpp` at tag `b12466` with Metal + Accelerate/BLAS
+# Reproducibly clone, patch, and build `llama.cpp` at tag `b13235` with Metal + Accelerate/BLAS
 # and `cozy-llm`'s portable user-loader optional-tensor patch on macOS.
 #
 # Usage:
@@ -7,7 +7,7 @@
 #   LLAMA_BUILD_ROOT=/tmp/cozy-llama-metal crates/llm/scripts/build_llama_metal.sh
 #
 # Environment variables:
-#   LLAMA_BUILD_ROOT   Output parent dir (default: <repo>/target/cozy-llama-metal-b12466)
+#   LLAMA_BUILD_ROOT   Output parent dir (default: <repo>/target/cozy-llama-metal-b13235)
 #   LLAMA_INSTALL_DIR  Installed relocatable dylib dir (default: ${LLAMA_BUILD_ROOT}/lib)
 #   JOBS               Parallel build jobs (default: sysctl -n hw.ncpu)
 #   BUILD_TOOLS        Set 1 to also build llama-cli & llama-server for A/B parity (default: 1)
@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-LLAMA_TAG="b12466"
+LLAMA_TAG="b13235"
 LLAMA_REPO="https://github.com/ggml-org/llama.cpp.git"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRATE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"

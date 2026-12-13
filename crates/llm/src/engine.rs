@@ -115,18 +115,47 @@ pub fn estimate_kv_cache_bytes(plan: &crate::loader::GgufMetadataPlan, n_ctx: u3
         return fallback;
     };
 
+    let full_attn_layers = match kv_u64("full_attention_interval") {
+        Some(interval) if interval > 1 => (n_layers / interval).max(1),
+        _ => {
+            let recurrent_key = format!("{arch}.attention.recurrent_layers");
+            plan.kv
+                .iter()
+                .find(|(k, _)| k == &recurrent_key)
+                .and_then(|(_, v)| match v {
+                    crate::loader::GgufValue::Array { values, .. } if !values.is_empty() => {
+                        let non_recr = values
+                            .iter()
+                            .take(n_layers as usize)
+                            .filter(|item| {
+                                matches!(
+                                    item,
+                                    crate::loader::GgufValue::Bool(false)
+                                        | crate::loader::GgufValue::Uint8(0)
+                                        | crate::loader::GgufValue::Uint32(0)
+                                        | crate::loader::GgufValue::Int32(0)
+                                )
+                            })
+                            .count() as u64;
+                        (non_recr > 0).then_some(non_recr)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(n_layers)
+        }
+    };
     let kv_heads_key = format!("{arch}.attention.head_count_kv");
     let total_kv_heads_across_layers: Option<u64> = plan
         .kv
         .iter()
         .find(|(k, _)| k == &kv_heads_key)
         .and_then(|(_, v)| match v {
-            crate::loader::GgufValue::Uint8(n) => Some(u64::from(*n).saturating_mul(n_layers)),
-            crate::loader::GgufValue::Uint16(n) => Some(u64::from(*n).saturating_mul(n_layers)),
-            crate::loader::GgufValue::Uint32(n) => Some(u64::from(*n).saturating_mul(n_layers)),
-            crate::loader::GgufValue::Uint64(n) => Some(n.saturating_mul(n_layers)),
-            crate::loader::GgufValue::Int32(n) if *n > 0 => Some((*n as u64).saturating_mul(n_layers)),
-            crate::loader::GgufValue::Int64(n) if *n > 0 => Some((*n as u64).saturating_mul(n_layers)),
+            crate::loader::GgufValue::Uint8(n) => Some(u64::from(*n).saturating_mul(full_attn_layers)),
+            crate::loader::GgufValue::Uint16(n) => Some(u64::from(*n).saturating_mul(full_attn_layers)),
+            crate::loader::GgufValue::Uint32(n) => Some(u64::from(*n).saturating_mul(full_attn_layers)),
+            crate::loader::GgufValue::Uint64(n) => Some(n.saturating_mul(full_attn_layers)),
+            crate::loader::GgufValue::Int32(n) if *n > 0 => Some((*n as u64).saturating_mul(full_attn_layers)),
+            crate::loader::GgufValue::Int64(n) if *n > 0 => Some((*n as u64).saturating_mul(full_attn_layers)),
             crate::loader::GgufValue::Array { values, .. } => {
                 let mut sum = 0u64;
                 for item in values.iter().take(n_layers as usize) {
@@ -174,15 +203,89 @@ pub fn estimate_mmproj_vram_bytes(mmproj_path: Option<&Path>) -> u64 {
         .saturating_add(128 * 1024 * 1024)
 }
 
+/// Regex pattern passed to `llama_model_tensor_buft_override` to pin Qwen4 / Gemma4 Per-Layer
+/// N-gram Embedding (PLE / Engram) tables on CPU host RAM (zero VRAM, zero pinned `CUDA_Host` blowup).
+pub const PLE_CPU_OVERRIDE_PATTERN: &str = r"^(per_layer_token_embd|engram_embd)\.";
+
+/// Threshold above which PLE tables are placed on CPU even when GPU VRAM capacity is unknown,
+/// matching upstream `llama.cpp` `LLAMA_LAZY_MODE_AUTO`'s 4 GiB heuristic.
+const PLE_AUTO_CPU_MIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Returns `true` when `arch` names a Qwen4 architecture (`qwen4exp`, `qwen4_moe`, `qwen4`).
+pub fn is_qwen4_arch(arch: Option<&str>) -> bool {
+    arch.is_some_and(|a| {
+        matches!(
+            a.trim().to_ascii_lowercase().as_str(),
+            "qwen4exp" | "qwen4_moe" | "qwen4moe" | "qwen4"
+        )
+    })
+}
+
+/// Returns `true` when `llama_name` names a CPU-resident Per-Layer N-gram Embedding (PLE /
+/// Engram) table tensor (`per_layer_token_embd.weight`, `per_layer_token_embd.scale`, etc.).
+///
+/// Upstream `llama.cpp` classifies `LLM_TENSOR_PER_LAYER_TOKEN_EMBD` as `LLM_TENSOR_LAYER_INPUT`
+/// (`TENSOR_READ_LAZY`), placing it on CPU / demand-paged mmap rather than GPU VRAM.
+pub fn is_ple_embedding_tensor(llama_name: &str) -> bool {
+    llama_name == "per_layer_token_embd"
+        || llama_name.starts_with("per_layer_token_embd.")
+        || llama_name == "engram_embd"
+        || llama_name.starts_with("engram_embd.")
+}
+
+/// Total byte footprint of CPU-resident PLE / Engram embedding table tensors in `plan`.
+pub fn ple_cpu_resident_bytes(plan: &crate::loader::GgufMetadataPlan) -> u64 {
+    plan.tensors
+        .iter()
+        .filter(|t| is_ple_embedding_tensor(&t.llama_name))
+        .fold(0u64, |acc, t| acc.saturating_add(t.nbytes))
+}
+
+/// Returns `true` when `plan` contains a PLE / Engram embedding table that should be explicitly
+/// kept on CPU host RAM / demand-paged mmap (`lazy_mode` + `tensor_buft_overrides` + `no_host`)
+/// rather than competing for GPU VRAM or pinned `CUDA_Host` RAM.
+pub fn should_place_ple_on_cpu(
+    plan: &crate::loader::GgufMetadataPlan,
+    config: &EngineConfig,
+    available_vram_bytes: Option<u64>,
+    mmproj_vram_bytes: u64,
+) -> bool {
+    let ple_bytes = ple_cpu_resident_bytes(plan);
+    if ple_bytes == 0 {
+        return false;
+    }
+    if is_qwen4_arch(plan.architecture()) {
+        // Upstream `llama.cpp` always assigns `per_layer_token_embd` to `dev_input` (CPU);
+        // keep Qwen4's ~20.5B PLE explicitly on CPU/mmap whenever VRAM cannot comfortably hold
+        // both decoder + PLE (or whenever the table exceeds 4 GiB).
+        return match available_vram_bytes {
+            Some(avail) => {
+                let total = plan
+                    .total_weight_bytes()
+                    .saturating_add(estimate_kv_cache_bytes(plan, config.n_ctx))
+                    .saturating_add(DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES)
+                    .saturating_add(mmproj_vram_bytes);
+                total > avail || ple_bytes > PLE_AUTO_CPU_MIN_BYTES
+            }
+            None => true,
+        };
+    }
+    ple_bytes > PLE_AUTO_CPU_MIN_BYTES
+}
+
 /// Compute the VRAM-aware `n_gpu_layers` setting for loading `plan` under `config`.
 ///
 /// - Explicit non-negative `config.n_gpu_layers` is always honored verbatim.
-/// - When `config.n_gpu_layers < 0` (auto-offload) and the full model + KV cache + compute
-///   scratch + optional `mmproj` fit inside `available_vram_bytes`, returns `-1` (all layers on
-///   GPU, zero performance regression on 32 GB / 80 GB GPUs or compact models on 24 GB GPUs).
-/// - When the full model exceeds `available_vram_bytes` (e.g. 27 GB `qwen3-vl-32b` on a 24 GB
-///   RTX 4090), computes the maximum number of transformer layers whose weights + per-layer KV
-///   cache fit safely on GPU while overflowing the remaining layers to CPU.
+/// - CPU-resident PLE / Engram tables (`per_layer_token_embd.*`, e.g. Qwen4-35B-A3B's ~20.5B
+///   n-gram table) are excluded from the GPU VRAM layer budget so 24–48 GB GPUs keep all active
+///   MoE decoder layers on GPU while PLE stays in host RAM / mmap.
+/// - When `config.n_gpu_layers < 0` (auto-offload) and the GPU-resident weights + KV cache +
+///   compute scratch + optional `mmproj` fit inside `available_vram_bytes`, returns `-1` (all
+///   layers on GPU, zero performance regression on 32 GB / 80 GB GPUs or compact models on 24 GB
+///   GPUs).
+/// - When the GPU-resident weights exceed `available_vram_bytes` (e.g. 27 GB `qwen3-vl-32b` on a
+///   24 GB RTX 4090), computes the maximum number of transformer layers whose weights + per-layer
+///   KV cache fit safely on GPU while overflowing the remaining layers to CPU.
 pub fn plan_n_gpu_layers(
     plan: &crate::loader::GgufMetadataPlan,
     config: &EngineConfig,
@@ -196,10 +299,11 @@ pub fn plan_n_gpu_layers(
         return -1;
     };
 
-    let total_weight_bytes = plan.total_weight_bytes();
+    let ple_bytes = ple_cpu_resident_bytes(plan);
+    let gpu_weight_bytes = plan.total_weight_bytes().saturating_sub(ple_bytes);
     let kv_bytes = estimate_kv_cache_bytes(plan, config.n_ctx);
     let fixed_reserve = DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES.saturating_add(mmproj_vram_bytes);
-    if total_weight_bytes
+    if gpu_weight_bytes
         .saturating_add(kv_bytes)
         .saturating_add(fixed_reserve)
         <= avail
@@ -289,6 +393,8 @@ pub struct GpuLayerBudget {
     pub planned_ngl: i32,
     pub n_layers: usize,
     pub mmproj_vram_bytes: u64,
+    pub ple_cpu_bytes: u64,
+    pub place_ple_on_cpu: bool,
     pub allow_retry: bool,
 }
 
@@ -299,6 +405,9 @@ impl GpuLayerBudget {
         initial_avail_vram: Option<u64>,
     ) -> Self {
         let mmproj_vram_bytes = estimate_mmproj_vram_bytes(config.mmproj_path.as_deref());
+        let ple_cpu_bytes = ple_cpu_resident_bytes(plan);
+        let place_ple_on_cpu =
+            should_place_ple_on_cpu(plan, config, initial_avail_vram, mmproj_vram_bytes);
         let planned_ngl = plan_n_gpu_layers(plan, config, initial_avail_vram, mmproj_vram_bytes);
         let max_idx_plus_one = plan
             .tensors
@@ -312,6 +421,8 @@ impl GpuLayerBudget {
             planned_ngl,
             n_layers,
             mmproj_vram_bytes,
+            ple_cpu_bytes,
+            place_ple_on_cpu,
             allow_retry: config.n_gpu_layers < 0,
         }
     }
@@ -3148,10 +3259,24 @@ pub mod live {
                 super::initial_available_vram_bytes(allocator.as_deref(), config.main_gpu);
             let budget = GpuLayerBudget::from_plan(plan, config, initial_avail_vram);
 
+            if budget.place_ple_on_cpu {
+                tracing::info!(
+                    device = config.main_gpu,
+                    arch = plan.architecture().unwrap_or("unknown"),
+                    ple_cpu_mib = budget.ple_cpu_bytes / (1024 * 1024),
+                    gpu_weight_mib =
+                        plan.total_weight_bytes().saturating_sub(budget.ple_cpu_bytes)
+                            / (1024 * 1024),
+                    planned_n_gpu_layers = budget.planned_ngl,
+                    "placing PLE embedding table on CPU host RAM while offloading decoder layers to GPU"
+                );
+            }
+
             if config.n_gpu_layers < 0 && budget.planned_ngl >= 0 {
                 tracing::info!(
                     device = config.main_gpu,
                     total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
+                    ple_cpu_mib = budget.ple_cpu_bytes / (1024 * 1024),
                     avail_vram_mib = initial_avail_vram.unwrap_or(0) / (1024 * 1024),
                     mmproj_mib = budget.mmproj_vram_bytes / (1024 * 1024),
                     n_layers = budget.n_layers,
@@ -3176,10 +3301,13 @@ pub mod live {
                     lora,
                     pinned_builder.as_deref_mut(),
                 );
-                let mparams = build_model_params(&attempt_cfg);
+                let owned_mparams =
+                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, false);
+                let mparams = owned_mparams.as_raw();
 
                 // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`, `fill_tensor_data` is an
-                // unwind-safe C-ABI callback, and `fill_ctx` outlives `llama_model_init_from_user`.
+                // unwind-safe C-ABI callback, `owned_mparams` keeps `tensor_buft_overrides` alive,
+                // and `fill_ctx` outlives `llama_model_init_from_user`.
                 let model = unsafe {
                     ffi::llama_model_init_from_user(
                         gguf.gguf,
@@ -3188,6 +3316,7 @@ pub mod live {
                         mparams,
                     )
                 };
+                drop(owned_mparams);
 
                 // Release temporary GGUF/ggml descriptor metadata immediately after model load.
                 drop(gguf);
@@ -3333,11 +3462,14 @@ pub mod live {
                 let t_model = Instant::now();
                 let gguf = loader::live::build_gguf_context(plan)?;
                 let mut fill_ctx = loader::live::PinnedFillContext::new(pinned_weights);
-                let mparams = build_model_params(&attempt_cfg);
+                let owned_mparams =
+                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, false);
+                let mparams = owned_mparams.as_raw();
 
                 // SAFETY: `gguf.gguf` is a valid in-memory `gguf_context`,
-                // `fill_tensor_data_pinned` is an unwind-safe C-ABI callback, and `fill_ctx`
-                // (borrowing immutable `pinned_weights`) outlives `llama_model_init_from_user`.
+                // `fill_tensor_data_pinned` is an unwind-safe C-ABI callback, `owned_mparams`
+                // keeps `tensor_buft_overrides` alive, and `fill_ctx` (borrowing immutable
+                // `pinned_weights`) outlives `llama_model_init_from_user`.
                 let model = unsafe {
                     ffi::llama_model_init_from_user(
                         gguf.gguf,
@@ -3346,6 +3478,7 @@ pub mod live {
                         mparams,
                     )
                 };
+                drop(owned_mparams);
 
                 drop(gguf);
                 let model_load_ms = t_model.elapsed().as_secs_f64() * 1000.0;
@@ -3494,13 +3627,16 @@ pub mod live {
                 let mut attempt_cfg = config.clone();
                 attempt_cfg.n_gpu_layers = attempt_ngl;
 
-                let mut mparams = build_model_params(&attempt_cfg);
-                mparams.load_mode = ffi::LlamaLoadMode::Mmap.to_raw();
+                let owned_mparams =
+                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, true);
+                let mparams = owned_mparams.as_raw();
                 let t_model = Instant::now();
 
-                // SAFETY: `cpath` is a valid NUL-terminated string and `mparams` came from
+                // SAFETY: `cpath` is a valid NUL-terminated string, `owned_mparams` keeps
+                // `tensor_buft_overrides` alive for the call, and `mparams` came from
                 // `llama_model_default_params()`.
                 let model = unsafe { ffi::llama_model_load_from_file(cpath.as_ptr(), mparams) };
+                drop(owned_mparams);
                 let model_load_ms = t_model.elapsed().as_secs_f64() * 1000.0;
 
                 if model.is_null() {
@@ -3615,13 +3751,14 @@ pub mod live {
             let cpath = CString::new(path_str).map_err(|_| {
                 EngineError::ModelLoad(format!("GGUF path contains NUL: {path_str}"))
             })?;
-            let mut mparams = build_model_params(config);
-            mparams.load_mode = ffi::LlamaLoadMode::Mmap.to_raw();
+            let owned_mparams = OwnedModelParams::new(config, false, true);
+            let mparams = owned_mparams.as_raw();
             let t_model = Instant::now();
 
             // SAFETY: `cpath` is a valid NUL-terminated string and `mparams` came from
             // `llama_model_default_params()`.
             let model = unsafe { ffi::llama_model_load_from_file(cpath.as_ptr(), mparams) };
+            drop(owned_mparams);
             let model_load_ms = t_model.elapsed().as_secs_f64() * 1000.0;
             if model.is_null() {
                 return Err(EngineError::ModelLoad(format!(
@@ -4920,13 +5057,62 @@ pub mod live {
         cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
-    fn build_model_params(config: &EngineConfig) -> ffi::LlamaModelParams {
-        // SAFETY: Always initialize from `llama_model_default_params()` to preserve ABI defaults.
-        let mut params = unsafe { ffi::llama_model_default_params() };
-        params.n_gpu_layers = config.n_gpu_layers;
-        params.split_mode = ffi::LlamaSplitMode::None.to_raw();
-        params.main_gpu = config.main_gpu;
-        params
+    /// NUL-terminated C regex pattern matching [`super::PLE_CPU_OVERRIDE_PATTERN`].
+    const PLE_CPU_OVERRIDE_CSTR: &std::ffi::CStr = c"^(per_layer_token_embd|engram_embd)\\.";
+
+    /// Owns `llama_model_params` alongside any `tensor_buft_overrides` array so pointers passed to
+    /// `llama_model_init_from_user` / `llama_model_load_from_file` stay valid for the entire load.
+    struct OwnedModelParams {
+        params: ffi::LlamaModelParams,
+        overrides: Vec<ffi::LlamaModelTensorBuftOverride>,
+    }
+
+    impl OwnedModelParams {
+        fn new(config: &EngineConfig, place_ple_on_cpu: bool, is_mmap_file: bool) -> Self {
+            // SAFETY: Always initialize from `llama_model_default_params()` to preserve ABI defaults.
+            let mut params = unsafe { ffi::llama_model_default_params() };
+            params.n_gpu_layers = config.n_gpu_layers;
+            params.split_mode = ffi::LlamaSplitMode::None.to_raw();
+            params.main_gpu = config.main_gpu;
+            if is_mmap_file {
+                params.load_mode = ffi::LlamaLoadMode::Mmap.to_raw();
+            }
+
+            let mut overrides = Vec::new();
+            if place_ple_on_cpu {
+                // Keep Qwen4's ~20.5B PLE table demand-paged in mmap when loading from a GGUF file,
+                // or in pageable CPU host RAM (`no_host = true` prevents `cudaHostAlloc` pinning
+                // 10–20 GiB) when loading from TensorFS / pinned RAM via `llama_model_init_from_user`.
+                params.lazy_mode = if is_mmap_file {
+                    ffi::LlamaLazyMode::On.to_raw()
+                } else {
+                    ffi::LlamaLazyMode::Off.to_raw()
+                };
+                params.no_host = true;
+                // SAFETY: `ggml_backend_cpu_buffer_type()` returns the global static CPU buffer type.
+                let cpu_buft = unsafe { ffi::ggml_backend_cpu_buffer_type() };
+                overrides.push(ffi::LlamaModelTensorBuftOverride {
+                    pattern: PLE_CPU_OVERRIDE_CSTR.as_ptr(),
+                    buft: cpu_buft,
+                });
+                overrides.push(ffi::LlamaModelTensorBuftOverride {
+                    pattern: std::ptr::null(),
+                    buft: std::ptr::null_mut(),
+                });
+            }
+
+            Self { params, overrides }
+        }
+
+        fn as_raw(&self) -> ffi::LlamaModelParams {
+            let mut params = self.params;
+            params.tensor_buft_overrides = if self.overrides.is_empty() {
+                std::ptr::null()
+            } else {
+                self.overrides.as_ptr()
+            };
+            params
+        }
     }
 
     fn build_context_params(config: &EngineConfig) -> ffi::LlamaContextParams {
@@ -6595,5 +6781,99 @@ mod tests {
             budget_empty.planned_ngl, -1,
             "9.5 GiB TE on empty 24 GiB GPU must still keep full GPU offload (-1)"
         );
+    }
+
+    #[test]
+    fn qwen4_ple_table_stays_on_cpu_and_does_not_evict_decoder_layers_from_24gb_or_48gb_gpu() {
+        use crate::loader::{F32ElementTransform, GgufValue, MappedTensor, TensorReadMode};
+
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+
+        // Model Qwen4-35B-A3B (`qwen4exp`): 40 MoE decoder layers (~18.0 GiB total: 450 MiB/layer)
+        // + 1.0 GiB embed/output + 20.5 GiB FP8 PLE n-gram table (`per_layer_token_embd.weight`)
+        // + hybrid full_attention_interval = 4 (only 10 full-attention KV layers).
+        let mut plan_qwen4 = synthetic_layer_plan("qwen4exp", 40, 450 * mib, 1024 * mib, 2, 256);
+        plan_qwen4
+            .kv
+            .push(("qwen4exp.full_attention_interval".into(), GgufValue::Uint32(4)));
+        let ple_idx = plan_qwen4.tensors.len();
+        let ple_bytes = 20 * gib + 512 * mib;
+        plan_qwen4
+            .tensor_index
+            .insert("per_layer_token_embd.weight".into(), ple_idx);
+        plan_qwen4.tensors.push(MappedTensor {
+            llama_name: "per_layer_token_embd.weight".into(),
+            source_key: None,
+            ggml_type_id: crate::ffi::GGML_TYPE_F8_E4M3,
+            ggml_type_name: "f8_e4m3".into(),
+            ne: vec![256, 85_983_232],
+            nbytes: ple_bytes,
+            sources: Vec::new(),
+            permute_heads: None,
+            read_mode: TensorReadMode::Direct,
+            f32_transform: F32ElementTransform::None,
+            qwen35_v_reorder: None,
+        });
+        let scale_idx = plan_qwen4.tensors.len();
+        plan_qwen4
+            .tensor_index
+            .insert("per_layer_token_embd.scale".into(), scale_idx);
+        plan_qwen4.tensors.push(MappedTensor {
+            llama_name: "per_layer_token_embd.scale".into(),
+            source_key: None,
+            ggml_type_id: crate::ffi::GGML_TYPE_F32,
+            ggml_type_name: "f32".into(),
+            ne: vec![1],
+            nbytes: 4,
+            sources: Vec::new(),
+            permute_heads: None,
+            read_mode: TensorReadMode::Direct,
+            f32_transform: F32ElementTransform::None,
+            qwen35_v_reorder: None,
+        });
+
+        assert!(is_qwen4_arch(plan_qwen4.architecture()));
+        assert_eq!(ple_cpu_resident_bytes(&plan_qwen4), ple_bytes + 4);
+
+        let cfg = EngineConfig {
+            n_gpu_layers: -1,
+            n_ctx: 8192,
+            ..Default::default()
+        };
+        let mmproj_vram = 1024 * mib;
+
+        // 1. On a 24 GiB GPU (23 GiB free): total weights are ~39.5 GiB, but excluding the 20.5 GiB
+        //    CPU-resident PLE table leaves ~19.0 GiB decoder + ~128 MiB KV + 2.5 GiB reserve = ~21.6 GiB
+        //    -> ALL 40 MoE decoder layers fit on GPU (`-1`) while PLE stays on CPU!
+        assert!(should_place_ple_on_cpu(
+            &plan_qwen4,
+            &cfg,
+            Some(23 * gib),
+            mmproj_vram
+        ));
+        assert_eq!(
+            plan_n_gpu_layers(&plan_qwen4, &cfg, Some(23 * gib), mmproj_vram),
+            -1
+        );
+
+        // 2. On a 48 GiB GPU (45 GiB free): still places 20.5 GiB PLE on CPU and all 40 decoder layers on GPU.
+        let budget_48 = GpuLayerBudget::from_plan(&plan_qwen4, &cfg, Some(45 * gib));
+        assert_eq!(budget_48.planned_ngl, -1);
+        assert_eq!(budget_48.ple_cpu_bytes, ple_bytes + 4);
+        assert!(budget_48.place_ple_on_cpu);
+
+        // 3. On a tight 16 GiB GPU (15 GiB free): decoder layers themselves exceed VRAM -> partial
+        //    decoder offload (~25-30 layers), NOT 0 layers!
+        let fit_16gb = plan_n_gpu_layers(&plan_qwen4, &cfg, Some(15 * gib), mmproj_vram);
+        assert!(
+            fit_16gb > 20 && fit_16gb < 40,
+            "19 GiB Qwen4 decoder on 15 GiB free GPU should partially offload ~25-30 layers, got {fit_16gb}"
+        );
+
+        // 4. Non-PLE models are unaffected (`ple_cpu_bytes == 0`, `place_ple_on_cpu == false`).
+        let plan_qwen3 = synthetic_layer_plan("qwen3", 32, 280 * mib, 768 * mib, 8, 128);
+        assert_eq!(ple_cpu_resident_bytes(&plan_qwen3), 0);
+        assert!(!should_place_ple_on_cpu(&plan_qwen3, &cfg, Some(23 * gib), 0));
     }
 }

@@ -563,6 +563,20 @@ impl Checkpoint {
         Ok(bytes)
     }
 
+    /// Open a streaming reader for asset `name` of `component` without buffering the whole blob
+    /// into host RAM (used e.g. for streaming multi-hundred-MiB bundled `mmproj*.gguf` assets).
+    pub fn asset_reader(&self, component: &str, name: &str) -> Result<Box<dyn Read + Send>> {
+        let Some(object) = self.component(component)?.assets.get(name) else {
+            return Err(format::Error::Invalid(format!("{component} has no asset {name:?}")).into());
+        };
+        if let Objects::Memory { own, .. } = &self.objects {
+            if let Some(bytes) = own.get(&object.sha256) {
+                return Ok(Box::new(std::io::Cursor::new(bytes.to_vec())));
+            }
+        }
+        Ok(Box::new(self.object_with_component(object, Some(component))?))
+    }
+
     pub fn tensor(&self, component: &str, key: &str) -> Result<&Tensor> {
         self.header
             .tensor(component, key)

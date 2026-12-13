@@ -1,6 +1,6 @@
 //! Automatic zero-Python TensorFS → cached `mmproj` GGUF v3 synthesizer (`libmtmd`).
 //!
-//! Synthesizes a `llama.cpp` `b12466` `libmtmd`-compatible `mmproj` GGUF v3 file directly from a
+//! Synthesizes a `llama.cpp` `b13235` `libmtmd`-compatible `mmproj` GGUF v3 file directly from a
 //! TensorFS `cozytensors/1` checkpoint containing a supported multimodal vision encoder, caching
 //! the output atomically under `<root>/mmproj-cache/<header_sha256_hex>_<component>.gguf`.
 //!
@@ -219,6 +219,9 @@ pub fn detect_vision_projector(component: &Component) -> Option<VisionProjectorK
                 | "Qwen3VLMoeForConditionalGeneration"
                 | "Qwen3_5ForConditionalGeneration"
                 | "Qwen3_5MoeForConditionalGeneration"
+                | "Qwen4ExpForConditionalGeneration"
+                | "Qwen4MoeForConditionalGeneration"
+                | "Qwen4ForConditionalGeneration"
                 | "OpenJevModel"
                 | "qwen3_vl"
                 | "qwen3_vl_moe"
@@ -228,6 +231,10 @@ pub fn detect_vision_projector(component: &Component) -> Option<VisionProjectorK
                 | "qwen3vlmoe"
                 | "qwen35"
                 | "qwen35moe"
+                | "qwen4exp"
+                | "qwen4_moe"
+                | "qwen4moe"
+                | "qwen4"
         )
     ) && has_qwen_patch
     {
@@ -272,6 +279,597 @@ pub fn checkpoint_has_vision_encoder(ck: &Checkpoint, component_name: Option<&st
         None => ck.components().first(),
     };
     comp.is_some_and(has_vision_encoder)
+}
+
+/// Hard upper bound (`4 GiB`) on a bundled `mmproj*.gguf` file materialized from a TensorFS
+/// checkpoint into `<root>/mmproj-cache/`.
+pub const MAX_BUNDLED_MMPROJ_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Maximum GGUF alignment accepted when materializing an imported `mmproj` GGUF component.
+const MAX_BUNDLED_GGUF_ALIGNMENT: u64 = 64 * 1024;
+
+/// Chunk size used when streaming raw bundled `mmproj*.gguf` assets to disk (`4 MiB`).
+const BUNDLED_ASSET_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Minimum valid GGUF header byte length (`magic[4] + version[4] + n_tensors[8] + n_kv[8]`).
+const MIN_GGUF_HEADER_BYTES: u64 = 24;
+
+/// Result returned by [`ensure_cached_bundled_mmproj`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundledMmprojResult {
+    /// Canonical validated path to the materialized `mmproj` GGUF file.
+    pub path: PathBuf,
+    /// `true` when an existing valid cached file was reused without rewriting.
+    pub cache_hit: bool,
+    /// Human-readable origin inside the checkpoint (e.g. `model/mmproj-BF16.gguf` or component `mmproj`).
+    pub source_label: String,
+    pub bytes_on_disk: u64,
+}
+
+#[derive(Clone, Debug)]
+enum BundledMmprojSource<'a> {
+    /// Raw `mmproj*.gguf` file stored verbatim as a TensorFS component asset.
+    RawAsset {
+        component: &'a str,
+        asset_name: &'a str,
+        sha256: &'a str,
+        length: u64,
+    },
+    /// TensorFS-imported `mmproj` GGUF component (`<file>.gguf.json` + tensor chunks).
+    ImportedComponent { component: &'a str },
+}
+
+/// Returns `true` when `asset_name` safely names a bundled raw `mmproj*.gguf` file
+/// (ASCII case-insensitive basename containing `mmproj`, ending with `.gguf`, no `..` traversal).
+pub fn is_bundled_mmproj_asset_name(asset_name: &str) -> bool {
+    if asset_name.is_empty() || asset_name.contains('\0') {
+        return false;
+    }
+    if asset_name.starts_with('/') || asset_name.starts_with('\\') {
+        return false;
+    }
+    if asset_name
+        .split(['/', '\\'])
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    let basename = asset_name.rsplit(['/', '\\']).next().unwrap_or("");
+    let lower = basename.to_ascii_lowercase();
+    lower.ends_with(".gguf") && !lower.ends_with(".gguf.json") && lower.contains("mmproj")
+}
+
+fn is_gguf_packaged_component(component: &Component) -> bool {
+    component
+        .assets
+        .keys()
+        .any(|name| name.to_ascii_lowercase().ends_with(".gguf.json"))
+        || component.config.get("gguf").and_then(Json::as_object).is_some()
+        || component.tensors.iter().any(|t| {
+            matches!(
+                &t.body,
+                Body::Encoded { encoding, .. } if encoding.scheme.starts_with("ggml.")
+            )
+        })
+}
+
+fn is_imported_mmproj_component(ck: &Checkpoint, comp: &Component) -> bool {
+    let gguf_meta_name = comp
+        .assets
+        .keys()
+        .find(|name| name.to_ascii_lowercase().ends_with(".gguf.json"));
+    let Some(meta_name) = gguf_meta_name else {
+        return false;
+    };
+    let comp_lower = comp.name.to_ascii_lowercase();
+    let meta_lower = meta_name.to_ascii_lowercase();
+    if comp_lower.contains("mmproj") || meta_lower.contains("mmproj") {
+        return true;
+    }
+    if let Ok(raw) = ck.asset(&comp.name, meta_name)
+        && let Ok(val) = serde_json::from_slice::<Json>(&raw)
+        && let Some(kv) = val.get("kv").and_then(Json::as_array)
+    {
+        return kv.iter().any(|entry| {
+            let Some(arr) = entry.as_array() else {
+                return false;
+            };
+            let key = arr.first().and_then(Json::as_str);
+            let value = arr.get(2).and_then(Json::as_str);
+            matches!(
+                (key, value),
+                (Some("general.type"), Some("mmproj"))
+                    | (Some("general.architecture"), Some("clip"))
+            )
+        });
+    }
+    false
+}
+
+fn find_bundled_mmproj<'a>(
+    ck: &'a Checkpoint,
+    component_name: Option<&str>,
+) -> Option<BundledMmprojSource<'a>> {
+    let primary = match component_name {
+        Some(name) => ck.component(name).ok(),
+        None => ck.components().first(),
+    };
+    let primary_name = primary.map(|c| c.name.as_str());
+
+    // Build deterministic search order: primary component first, then any component whose name
+    // contains `mmproj`, then all remaining components.
+    let mut ordered: Vec<&'a Component> = Vec::with_capacity(ck.components().len());
+    if let Some(p) = primary {
+        ordered.push(p);
+    }
+    for comp in ck.components() {
+        if Some(comp.name.as_str()) != primary_name
+            && comp.name.to_ascii_lowercase().contains("mmproj")
+        {
+            ordered.push(comp);
+        }
+    }
+    for comp in ck.components() {
+        if !ordered.iter().any(|c| c.name == comp.name) {
+            ordered.push(comp);
+        }
+    }
+
+    // 1. Prefer an explicit raw `mmproj*.gguf` asset on the primary component or any sibling
+    //    component (available for GGUF-packaged checkpoints or checkpoints with an explicit `mmproj`
+    //    component).
+    let primary_is_gguf = primary.is_some_and(is_gguf_packaged_component);
+    for comp in &ordered {
+        let comp_is_mmproj = comp.name.to_ascii_lowercase().contains("mmproj");
+        if !primary_is_gguf && !comp_is_mmproj && !is_gguf_packaged_component(comp) {
+            continue;
+        }
+        if let Some((asset_name, obj_ref)) = comp
+            .assets
+            .iter()
+            .find(|(name, _)| is_bundled_mmproj_asset_name(name))
+        {
+            return Some(BundledMmprojSource::RawAsset {
+                component: comp.name.as_str(),
+                asset_name: asset_name.as_str(),
+                sha256: obj_ref.sha256.as_str(),
+                length: obj_ref.length,
+            });
+        }
+    }
+
+    // 2. Otherwise check sibling components for a TensorFS-imported `mmproj` GGUF component
+    //    (`*.gguf.json` + tensors, e.g. from `tfs import` of a directory containing model + mmproj).
+    for comp in &ordered {
+        if Some(comp.name.as_str()) == primary_name {
+            continue;
+        }
+        if is_imported_mmproj_component(ck, comp) {
+            return Some(BundledMmprojSource::ImportedComponent {
+                component: comp.name.as_str(),
+            });
+        }
+    }
+
+    None
+}
+
+/// Returns `true` when `ck` bundles a raw `mmproj*.gguf` asset or TensorFS-imported `mmproj` GGUF
+/// component for a GGUF-packaged checkpoint.
+pub fn checkpoint_has_bundled_mmproj(ck: &Checkpoint, component_name: Option<&str>) -> bool {
+    find_bundled_mmproj(ck, component_name).is_some()
+}
+
+/// Stable content identity for a bundled `mmproj` inside `ck` (used to distinguish resident GPU
+/// slots when two checkpoints share identical text-model weights but pair different `mmproj` files).
+pub fn bundled_mmproj_identity(ck: &Checkpoint, component_name: Option<&str>) -> Option<String> {
+    match find_bundled_mmproj(ck, component_name)? {
+        BundledMmprojSource::RawAsset {
+            sha256, length, ..
+        } => Some(format!("raw:{sha256}:{length}")),
+        BundledMmprojSource::ImportedComponent { component } => {
+            if let Ok(fp) = tensorfs::store::component_weights_fingerprint(ck, component) {
+                Some(format!("comp:{component}:{fp}"))
+            } else {
+                Some(format!("comp:{component}:{}", ck.id().sha256))
+            }
+        }
+    }
+}
+
+fn strip_gguf_suffix_ascii_case_insensitive(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".gguf") {
+        &name[..bytes.len() - 5]
+    } else {
+        name
+    }
+}
+
+fn write_zero_padding(writer: &mut BufWriter<File>, mut count: u64) -> Result<()> {
+    const ZERO_CHUNK: [u8; 4096] = [0u8; 4096];
+    while count > 0 {
+        let take = count.min(ZERO_CHUNK.len() as u64) as usize;
+        writer
+            .write_all(&ZERO_CHUNK[..take])
+            .map_err(|e| MmprojError::Io(format!("write bundled mmproj padding: {e}")))?;
+        count -= take as u64;
+    }
+    Ok(())
+}
+
+/// Validate a GGUF header prefix (`b"GGUF"` magic and version 2 or 3).
+fn validate_gguf_magic_header(prefix: &[u8]) -> Result<()> {
+    if prefix.len() < MIN_GGUF_HEADER_BYTES as usize {
+        return Err(MmprojError::Metadata(format!(
+            "bundled mmproj GGUF is truncated ({} bytes < {MIN_GGUF_HEADER_BYTES})",
+            prefix.len()
+        )));
+    }
+    if &prefix[0..4] != b"GGUF" {
+        return Err(MmprojError::Metadata(
+            "bundled mmproj asset does not start with valid `GGUF` magic".into(),
+        ));
+    }
+    let version = u32::from_le_bytes(prefix[4..8].try_into().expect("4-byte version slice"));
+    if version != 2 && version != 3 {
+        return Err(MmprojError::Metadata(format!(
+            "bundled mmproj GGUF has unsupported version {version} (expected 2 or 3)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_cache_root_and_digest<'a>(root: &Path, ck: &'a Checkpoint) -> Result<&'a str> {
+    if root.as_os_str().is_empty() {
+        return Err(MmprojError::Io("executor root path must not be empty".into()));
+    }
+    if root
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(MmprojError::Io(format!(
+            "executor root must not contain `..` components: {}",
+            root.display()
+        )));
+    }
+    let digest = ck.id().sha256.as_str();
+    if digest.is_empty() || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(MmprojError::Metadata(format!(
+            "checkpoint id sha256 `{digest}` is not valid hexadecimal"
+        )));
+    }
+    Ok(digest)
+}
+
+fn try_validate_cached_bundled_file(
+    dest: &Path,
+    expected_len: u64,
+    source_label: &str,
+) -> Option<BundledMmprojResult> {
+    let canonical = MtmdVisionContext::validate_mmproj_path(dest).ok()?;
+    let meta = fs::metadata(&canonical).ok()?;
+    if meta.len() != expected_len || meta.len() < MIN_GGUF_HEADER_BYTES {
+        return None;
+    }
+    let mut f = File::open(&canonical).ok()?;
+    let mut prefix = [0u8; 24];
+    f.read_exact(&mut prefix).ok()?;
+    validate_gguf_magic_header(&prefix).ok()?;
+    Some(BundledMmprojResult {
+        path: canonical,
+        cache_hit: true,
+        source_label: source_label.to_owned(),
+        bytes_on_disk: meta.len(),
+    })
+}
+
+/// Materialize and cache a bundled raw `mmproj*.gguf` asset or TensorFS-imported `mmproj` GGUF
+/// component from `ck` under `<root>/mmproj-cache/` with safe path, symlink, size, and GGUF magic
+/// validation.
+pub fn ensure_cached_bundled_mmproj(
+    ck: &Checkpoint,
+    component_name: Option<&str>,
+    root: &Path,
+) -> Result<BundledMmprojResult> {
+    let digest = validate_cache_root_and_digest(root, ck)?;
+    let source = find_bundled_mmproj(ck, component_name).ok_or_else(|| {
+        MmprojError::Unsupported("checkpoint does not contain a bundled mmproj GGUF".into())
+    })?;
+
+    match source {
+        BundledMmprojSource::RawAsset {
+            component,
+            asset_name,
+            sha256,
+            length,
+        } => {
+            if length < MIN_GGUF_HEADER_BYTES {
+                return Err(MmprojError::Metadata(format!(
+                    "bundled mmproj asset `{component}/{asset_name}` is too small ({length} bytes)"
+                )));
+            }
+            if length > MAX_BUNDLED_MMPROJ_BYTES {
+                return Err(MmprojError::Metadata(format!(
+                    "bundled mmproj asset `{component}/{asset_name}` ({length} bytes) exceeds max allowed size ({MAX_BUNDLED_MMPROJ_BYTES} bytes)"
+                )));
+            }
+            if sha256.is_empty() || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(MmprojError::Metadata(format!(
+                    "bundled mmproj asset `{component}/{asset_name}` has invalid sha256 `{sha256}`"
+                )));
+            }
+            let safe_asset =
+                sanitize_component_name(strip_gguf_suffix_ascii_case_insensitive(asset_name));
+            let short_sha = &sha256[..sha256.len().min(16)];
+            let dest = root
+                .join(MMPROJ_CACHE_DIR)
+                .join(format!("{digest}_bundled_{short_sha}_{safe_asset}.gguf"));
+            let source_label = format!("{component}/{asset_name}");
+
+            if let Some(hit) = try_validate_cached_bundled_file(&dest, length, &source_label) {
+                return Ok(hit);
+            }
+
+            // Stream asset in bounded 4 MiB chunks with a hard `length + 1` cap so a multi-GiB
+            // bundled mmproj never buffers fully in RAM, validating the 24-byte GGUF magic header
+            // before writing any bytes to the temp file.
+            let mut reader = ck
+                .asset_reader(component, asset_name)
+                .map_err(|err| wrap_mmproj_store_err(ck, component, asset_name, err))?
+                .take(length.saturating_add(1));
+
+            let mut header_prefix = [0u8; MIN_GGUF_HEADER_BYTES as usize];
+            reader.read_exact(&mut header_prefix).map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    MmprojError::Metadata(format!(
+                        "bundled mmproj asset `{source_label}` is truncated (< {MIN_GGUF_HEADER_BYTES} bytes)"
+                    ))
+                } else {
+                    MmprojError::Io(format!("read bundled mmproj `{source_label}` header: {e}"))
+                }
+            })?;
+            validate_gguf_magic_header(&header_prefix)?;
+
+            write_bundled_bytes_atomic(&dest, length, &source_label, |writer| {
+                writer.write_all(&header_prefix).map_err(|e| {
+                    MmprojError::Io(format!("write bundled mmproj `{source_label}`: {e}"))
+                })?;
+                let mut total_written = header_prefix.len() as u64;
+                let mut buf = vec![0u8; BUNDLED_ASSET_STREAM_CHUNK_BYTES];
+                loop {
+                    let n = reader.read(&mut buf).map_err(|e| {
+                        MmprojError::Io(format!("read bundled mmproj `{source_label}`: {e}"))
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    total_written = total_written.saturating_add(n as u64);
+                    if total_written > length {
+                        return Err(MmprojError::Metadata(format!(
+                            "bundled mmproj asset `{source_label}` exceeded declared byte length {length}"
+                        )));
+                    }
+                    writer.write_all(&buf[..n]).map_err(|e| {
+                        MmprojError::Io(format!("write bundled mmproj `{source_label}`: {e}"))
+                    })?;
+                }
+                if total_written != length {
+                    return Err(MmprojError::Metadata(format!(
+                        "bundled mmproj asset `{source_label}` byte length mismatch: expected {length}, got {total_written}"
+                    )));
+                }
+                Ok(())
+            })
+        }
+        BundledMmprojSource::ImportedComponent { component } => {
+            let plan = crate::loader::GgufMetadataPlan::from_checkpoint(ck, Some(component))
+                .map_err(|e| {
+                    MmprojError::Metadata(format!(
+                        "failed to plan bundled mmproj component `{component}`: {e}"
+                    ))
+                })?;
+            let layout = plan.encode_gguf_header_and_layout().map_err(|e| {
+                MmprojError::Metadata(format!(
+                    "failed to encode GGUF header for bundled mmproj component `{component}`: {e}"
+                ))
+            })?;
+            if layout.expected_total_len < MIN_GGUF_HEADER_BYTES
+                || layout.expected_total_len > MAX_BUNDLED_MMPROJ_BYTES
+            {
+                return Err(MmprojError::Metadata(format!(
+                    "bundled mmproj component `{component}` size {} bytes is outside allowed bounds ({MIN_GGUF_HEADER_BYTES}..={MAX_BUNDLED_MMPROJ_BYTES})",
+                    layout.expected_total_len
+                )));
+            }
+            let align = layout.alignment;
+            if align == 0 || !align.is_power_of_two() || align > MAX_BUNDLED_GGUF_ALIGNMENT {
+                return Err(MmprojError::Metadata(format!(
+                    "bundled mmproj component `{component}` has invalid alignment {align} (expected power-of-two in 1..={MAX_BUNDLED_GGUF_ALIGNMENT})"
+                )));
+            }
+            validate_gguf_magic_header(&layout.header_bytes)?;
+
+            let safe_comp = sanitize_component_name(component);
+            let dest = root
+                .join(MMPROJ_CACHE_DIR)
+                .join(format!("{digest}_bundled_comp_{safe_comp}.gguf"));
+            let source_label = format!("component:{component}");
+
+            if let Some(hit) =
+                try_validate_cached_bundled_file(&dest, layout.expected_total_len, &source_label)
+            {
+                return Ok(hit);
+            }
+
+            write_bundled_bytes_atomic(&dest, layout.expected_total_len, &source_label, |writer| {
+                writer
+                    .write_all(&layout.header_bytes)
+                    .map_err(|e| MmprojError::Io(format!("write bundled mmproj header: {e}")))?;
+                let mut written_data = 0u64;
+                let mut staging = Vec::new();
+                for (tensor, &expected_offset) in
+                    plan.tensors.iter().zip(layout.tensor_offsets.iter())
+                {
+                    if written_data != expected_offset {
+                        return Err(MmprojError::Io(format!(
+                            "bundled mmproj alignment drift before `{}`: wrote {written_data}, expected {expected_offset}",
+                            tensor.llama_name
+                        )));
+                    }
+                    let nbytes = usize::try_from(tensor.nbytes).map_err(|_| {
+                        MmprojError::Metadata(format!(
+                            "bundled mmproj tensor `{}` size {} overflows usize",
+                            tensor.llama_name, tensor.nbytes
+                        ))
+                    })?;
+                    staging.resize(nbytes, 0);
+                    let mut filled = 0usize;
+                    for loc in &tensor.sources {
+                        let len = usize::try_from(loc.length).map_err(|_| {
+                            MmprojError::Metadata(format!(
+                                "bundled mmproj tensor `{}` chunk overflows usize",
+                                tensor.llama_name
+                            ))
+                        })?;
+                        let end = filled.checked_add(len).ok_or_else(|| {
+                            MmprojError::Metadata("bundled mmproj tensor length overflow".into())
+                        })?;
+                        if end > staging.len() {
+                            return Err(MmprojError::Metadata(format!(
+                                "bundled mmproj tensor `{}` chunk exceeds expected byte length",
+                                tensor.llama_name
+                            )));
+                        }
+                        ck.bytes_into(loc, &mut staging[filled..end]).map_err(|e| {
+                            wrap_mmproj_store_err(ck, component, &tensor.llama_name, e)
+                        })?;
+                        filled = end;
+                    }
+                    if filled != nbytes {
+                        return Err(MmprojError::Metadata(format!(
+                            "bundled mmproj tensor `{}` byte length mismatch: expected {nbytes}, got {filled}",
+                            tensor.llama_name
+                        )));
+                    }
+                    if let Some(heads) = tensor.permute_heads {
+                        staging = permute_qk_rows(
+                            &staging,
+                            tensor.ne.get(1).copied().unwrap_or(tensor.ne[0]),
+                            heads,
+                        )
+                        .map_err(|e| {
+                            MmprojError::Metadata(format!(
+                                "permute Q/K rows for bundled mmproj tensor `{}`: {e}",
+                                tensor.llama_name
+                            ))
+                        })?;
+                    }
+                    writer.write_all(&staging).map_err(|e| {
+                        MmprojError::Io(format!(
+                            "write bundled mmproj tensor `{}`: {e}",
+                            tensor.llama_name
+                        ))
+                    })?;
+                    written_data = written_data
+                        .checked_add(tensor.nbytes)
+                        .ok_or_else(|| MmprojError::Io("written byte counter overflow".into()))?;
+                    let aligned_end = written_data.next_multiple_of(align);
+                    let pad_len = aligned_end - written_data;
+                    if pad_len > 0 {
+                        write_zero_padding(writer, pad_len)?;
+                        written_data = aligned_end;
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+fn write_bundled_bytes_atomic<F>(
+    dest: &Path,
+    expected_total_len: u64,
+    source_label: &str,
+    write_body: F,
+) -> Result<BundledMmprojResult>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<()>,
+{
+    let parent = dest.parent().ok_or_else(|| {
+        MmprojError::Io(format!(
+            "bundled mmproj destination has no parent dir: {}",
+            dest.display()
+        ))
+    })?;
+    fs::create_dir_all(parent).map_err(|e| {
+        MmprojError::Io(format!("create mmproj cache dir `{}`: {e}", parent.display()))
+    })?;
+    if let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return Err(MmprojError::Io(format!(
+            "refusing symlinked mmproj cache directory `{}`",
+            parent.display()
+        )));
+    }
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(MmprojError::Io(format!(
+            "refusing to overwrite symlinked mmproj file `{}`",
+            dest.display()
+        )));
+    }
+
+    let (tmp_path, file) = create_unique_temp_file_no_symlink(parent)?;
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+    write_body(&mut writer)?;
+    writer
+        .flush()
+        .map_err(|e| MmprojError::Io(format!("flush bundled mmproj temp file: {e}")))?;
+    let file = writer
+        .into_inner()
+        .map_err(|e| MmprojError::Io(format!("finish bundled mmproj writer: {}", e.error())))?;
+    file.sync_data()
+        .map_err(|e| MmprojError::Io(format!("sync bundled mmproj temp file: {e}")))?;
+    drop(file);
+
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(MmprojError::Io(format!(
+            "refusing to rename bundled mmproj over symlink `{}`",
+            dest.display()
+        )));
+    }
+
+    fs::rename(&tmp_path, dest).map_err(|e| {
+        MmprojError::Io(format!(
+            "atomically rename `{}` -> `{}`: {e}",
+            tmp_path.display(),
+            dest.display()
+        ))
+    })?;
+    guard.disarm();
+
+    let canonical = MtmdVisionContext::validate_mmproj_path(dest)?;
+    let bytes_on_disk = fs::metadata(&canonical)
+        .map_err(|e| MmprojError::Io(format!("stat cached mmproj `{}`: {e}", canonical.display())))?
+        .len();
+    if bytes_on_disk != expected_total_len {
+        return Err(MmprojError::Io(format!(
+            "bundled mmproj `{source_label}` size mismatch: expected {expected_total_len}, got {bytes_on_disk}"
+        )));
+    }
+
+    Ok(BundledMmprojResult {
+        path: canonical,
+        cache_hit: false,
+        source_label: source_label.to_owned(),
+        bytes_on_disk,
+    })
 }
 
 fn has_any_tensor(component: &Component, candidates: &[&str]) -> bool {
@@ -3085,5 +3683,201 @@ mod tests {
                 "expected +0.5 LoRA delta on vision qkv, got base={bv}, lora={lv}"
             );
         }
+    }
+
+    #[test]
+    fn bundled_raw_mmproj_asset_materializes_caches_and_rejects_bad_inputs() {
+        assert!(is_bundled_mmproj_asset_name("mmproj-BF16.gguf"));
+        assert!(is_bundled_mmproj_asset_name("vision/Qwen4-mmproj-F16.GGUF"));
+        assert!(!is_bundled_mmproj_asset_name("mmproj-BF16.gguf.json"));
+        assert!(!is_bundled_mmproj_asset_name("Qwen4-35B-A3B-Q4_K_M.gguf"));
+        assert!(!is_bundled_mmproj_asset_name("../mmproj-BF16.gguf"));
+        assert!(!is_bundled_mmproj_asset_name("/abs/mmproj-BF16.gguf"));
+
+        // Minimal valid GGUF v3 payload (24-byte header + 8 bytes alignment padding = 32 bytes).
+        let mut fake_mmproj = Vec::new();
+        fake_mmproj.extend_from_slice(b"GGUF");
+        fake_mmproj.extend_from_slice(&3u32.to_le_bytes());
+        fake_mmproj.extend_from_slice(&0u64.to_le_bytes());
+        fake_mmproj.extend_from_slice(&0u64.to_le_bytes());
+        fake_mmproj.resize(32, 0);
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(store_dir.path()).unwrap();
+        let mmproj_ref = store.put_bytes(&fake_mmproj).unwrap();
+
+        let mut assets = BTreeMap::new();
+        assets.insert("mmproj-BF16.gguf".to_owned(), mmproj_ref);
+        let mut config = serde_json::Map::new();
+        config.insert(
+            "gguf".to_owned(),
+            serde_json::json!({
+                "general.architecture": { "type": "string", "value": "qwen4exp" }
+            }),
+        );
+        let header = Header::new(
+            vec![],
+            None,
+            vec![Component {
+                name: "model".to_owned(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors: vec![],
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let hdr_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&hdr_ref).unwrap();
+
+        assert!(!checkpoint_has_vision_encoder(&ck, Some("model")));
+        assert!(checkpoint_has_bundled_mmproj(&ck, Some("model")));
+
+        let root = tempfile::tempdir().unwrap();
+        let first = ensure_cached_bundled_mmproj(&ck, Some("model"), root.path()).unwrap();
+        assert!(!first.cache_hit);
+        assert_eq!(first.bytes_on_disk, 32);
+        assert_eq!(first.source_label, "model/mmproj-BF16.gguf");
+        assert_eq!(fs::read(&first.path).unwrap(), fake_mmproj);
+
+        let second = ensure_cached_bundled_mmproj(&ck, Some("model"), root.path()).unwrap();
+        assert!(second.cache_hit);
+        assert_eq!(second.path, first.path);
+
+        // Reject corrupt non-GGUF bundled asset cleanly.
+        let bad_ref = store.put_bytes(&vec![0xAAu8; 64]).unwrap();
+        let mut bad_assets = BTreeMap::new();
+        bad_assets.insert("mmproj-bad.gguf".to_owned(), bad_ref);
+        let mut bad_cfg = serde_json::Map::new();
+        bad_cfg.insert(
+            "gguf".to_owned(),
+            serde_json::json!({ "general.architecture": { "type": "string", "value": "qwen4exp" } }),
+        );
+        let bad_hdr = Header::new(
+            vec![],
+            None,
+            vec![Component {
+                name: "model".to_owned(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config: bad_cfg,
+                tensors: vec![],
+                assets: bad_assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let bad_hdr_ref = store.put_bytes(&bad_hdr.to_cbor().unwrap()).unwrap();
+        let bad_ck = store.checkpoint(&bad_hdr_ref).unwrap();
+        let err = ensure_cached_bundled_mmproj(&bad_ck, Some("model"), root.path())
+            .expect_err("corrupt non-GGUF mmproj must fail");
+        assert!(err.to_string().contains("GGUF"), "unexpected err: {err}");
+
+        // Uppercase `.GGUF` extension is stripped cleanly (no double `.GGUF.gguf`).
+        assert_eq!(
+            strip_gguf_suffix_ascii_case_insensitive("Qwen4-mmproj-BF16.GGUF"),
+            "Qwen4-mmproj-BF16"
+        );
+    }
+
+    #[test]
+    fn bundled_imported_mmproj_component_applies_permute_qk_rows() {
+        // 4 rows x 2 cols of F32 with 1 head -> row indices [0, 1, 2, 3] permute to [0, 2, 1, 3].
+        let rows_in: [[f32; 2]; 4] = [
+            [10.0, 11.0],
+            [20.0, 21.0],
+            [30.0, 31.0],
+            [40.0, 41.0],
+        ];
+        let raw_bytes: Vec<u8> = rows_in
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let expected_permuted = permute_qk_rows(&raw_bytes, 4, 1).expect("expected permute");
+        assert_ne!(expected_permuted, raw_bytes, "permutation must change row order");
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(store_dir.path()).unwrap();
+        let chunk_ref = store.put_bytes(&raw_bytes).unwrap();
+
+        let meta_json = serde_json::json!({
+            "version": 3,
+            "kv": [
+                ["general.architecture", "string", "clip"],
+                ["general.type", "string", "mmproj"]
+            ],
+            "tensors": [
+                {
+                    "name": "v.blk.0.attn_q.weight",
+                    "type": "f32",
+                    "ne": [2, 4],
+                    "from": [["mmproj", "v.blk.0.attn_q.weight", ""]],
+                    "permute": 1
+                }
+            ]
+        });
+        let meta_ref = store
+            .put_bytes(&serde_json::to_vec(&meta_json).unwrap())
+            .unwrap();
+
+        let mut model_cfg = serde_json::Map::new();
+        model_cfg.insert(
+            "gguf".to_owned(),
+            serde_json::json!({ "general.architecture": { "type": "string", "value": "qwen4exp" } }),
+        );
+        let mut mmproj_assets = BTreeMap::new();
+        mmproj_assets.insert("mmproj-BF16.gguf.json".to_owned(), meta_ref);
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "model".to_owned(),
+                    class: ClassRef::new("cozy", "0", "ggml"),
+                    config: model_cfg,
+                    tensors: vec![],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "mmproj".to_owned(),
+                    class: ClassRef::new("cozy", "0", "ggml"),
+                    config: serde_json::Map::new(),
+                    tensors: vec![Tensor {
+                        key: "v.blk.0.attn_q.weight".to_owned(),
+                        dtype: Dtype::F32,
+                        shape: vec![4, 2],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: raw_bytes.len() as u64,
+                        }),
+                    }],
+                    assets: mmproj_assets,
+                    config_file: None,
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let hdr_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&hdr_ref).unwrap();
+
+        assert!(checkpoint_has_bundled_mmproj(&ck, Some("model")));
+        let root = tempfile::tempdir().unwrap();
+        let res = ensure_cached_bundled_mmproj(&ck, Some("model"), root.path()).unwrap();
+        assert!(!res.cache_hit);
+        assert_eq!(res.source_label, "component:mmproj");
+
+        let parsed = parse_gguf_v3(&fs::read(&res.path).unwrap());
+        let written = parsed.tensors.get("v.blk.0.attn_q.weight").unwrap();
+        assert_eq!(
+            written.bytes, expected_permuted,
+            "ImportedComponent must write the permuted Q/K rows returned by permute_qk_rows"
+        );
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline FFI binding generator for `cozy-llm` (`crates/llm/src/ffi_gen.rs`).
 #
-# Runs `bindgen` against real `llama.cpp` `b12466` headers (with
+# Runs `bindgen` against real `llama.cpp` `b13235` headers (with
 # `crates/llm/patches/0001-ggml-cuda-external-device-memory.patch` applied) so
 # `Cargo.toml` and `build.rs` remain 100% free of `bindgen` / `libclang` build
 # dependencies while `crates/llm/src/ffi_gen.rs` carries checked-in,
@@ -9,16 +9,16 @@
 #
 # Usage:
 #   crates/llm/scripts/gen_llama_ffi.sh
-#   LLAMA_SRC_DIR=/path/to/llama-b12466 crates/llm/scripts/gen_llama_ffi.sh
+#   LLAMA_SRC_DIR=/path/to/llama-b13235 crates/llm/scripts/gen_llama_ffi.sh
 #
 # Environment variables:
-#   LLAMA_SRC_DIR   Existing llama.cpp b12466 checkout (cloned to a temp dir if unset)
+#   LLAMA_SRC_DIR   Existing llama.cpp b13235 checkout (cloned to a temp dir if unset)
 #   BINDGEN         Path to `bindgen` CLI binary (default: `bindgen` on PATH)
 #   LIBCLANG_PATH   Directory containing `libclang*.so` / `libclang.dylib` (auto-detected if unset)
 
 set -euo pipefail
 
-LLAMA_TAG="b12466"
+LLAMA_TAG="b13235"
 LLAMA_REPO="https://github.com/ggml-org/llama.cpp.git"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -181,6 +181,7 @@ ALLOW_FUNCTIONS=(
   ggml_nbytes
   ggml_backend_tensor_set
   ggml_backend_tensor_get
+  ggml_backend_cpu_buffer_type
   gguf_init_empty
   gguf_free
   gguf_add_tensor

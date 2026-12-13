@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-Reproducibly clone, patch, and build `llama.cpp` at tag `b12466` with CUDA and
+Reproducibly clone, patch, and build `llama.cpp` at tag `b13235` with CUDA and
 `cozy-llm`'s `varena` external device memory + user-loader optional-tensor patches
 on Windows x86_64 (MSVC).
 
 .DESCRIPTION
 Mirrors `crates/llm/scripts/build_llama_cuda.sh` for Windows x86_64:
-- Clones `ggml-org/llama.cpp` at exact tag `b12466` with `core.autocrlf=false`.
+- Clones `ggml-org/llama.cpp` at exact tag `b13235` with `core.autocrlf=false`.
 - Applies `0001-ggml-cuda-external-device-memory.patch` and
   `0002-llama-user-loader-optional-tensors.patch` idempotently via `git apply`.
 - Configures CMake with MSVC + CUDA (`-DGGML_CUDA=ON -DBUILD_SHARED_LIBS=ON
@@ -47,7 +47,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$LlamaTag = "b12466"
+$LlamaTag = "b13235"
 $LlamaRepo = "https://github.com/ggml-org/llama.cpp.git"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $CrateDir = (Resolve-Path (Join-Path $ScriptDir "..")).Path
