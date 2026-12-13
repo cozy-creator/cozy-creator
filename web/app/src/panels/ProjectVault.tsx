@@ -205,6 +205,17 @@ export function VaultBody({ id }: { id: string }) {
     </>
   )
 
+  const unlockForm = (
+    <form className="stack" onSubmit={(event) => submit(event, "unlock")}>
+      <label>Unlock with<select className="field" value={credential} onChange={(event) => { setCredential(event.target.value as "passphrase" | "recovery"); setPassphrase(""); setRecovery("") }}><option value="passphrase">Passphrase</option><option value="recovery">Recovery secret</option></select></label>
+      {credential === "passphrase"
+        ? <label>Passphrase<input className="field" type="password" maxLength={4096} autoComplete="current-password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} /></label>
+        : <label>Recovery secret<input className="field" type="password" maxLength={4096} autoComplete="off" spellCheck={false} value={recovery} onChange={(event) => setRecovery(event.target.value)} /></label>}
+      {timeoutControls}
+      <button className="tb primary" type="submit" disabled={ask.busy || !(credential === "recovery" ? recovery : passphrase)}>Unlock project</button>
+    </form>
+  )
+
   if (client.transport.channel) return <p>You can only change a project's encryption on the computer it's on. Open the project there.</p>
   if (!status) return <><p>Checking whether this project is locked…</p><Failure error={error} /><button className="tb" type="button" onClick={() => void refetch()}>Try again</button></>
   const unlocked = status.state === "unlocked"
@@ -227,17 +238,14 @@ export function VaultBody({ id }: { id: string }) {
           <button className="tb primary" type="submit" disabled={ask.busy || !passphrase || passphrase !== confirmation || pending.count > 0}>Encrypt project</button>
         </form>
       ) : status.state === "locking" ? (
-        // Its runs, which the lock ended, finish on their own: there's nothing to do but wait (cl-1130).
-        status.holding === "runs" ? null : <button className="tb" type="button" disabled={ask.busy} onClick={() => void change("lock")}>Try locking again</button>
+        <>
+          {status.holding !== "runs" && (
+            <button className="tb" type="button" disabled={ask.busy} onClick={() => void change("lock")}>Try locking again</button>
+          )}
+          {unlockForm}
+        </>
       ) : !unlocked ? (
-        <form className="stack" onSubmit={(event) => submit(event, "unlock")}>
-          <label>Unlock with<select className="field" value={credential} onChange={(event) => { setCredential(event.target.value as "passphrase" | "recovery"); setPassphrase(""); setRecovery("") }}><option value="passphrase">Passphrase</option><option value="recovery">Recovery secret</option></select></label>
-          {credential === "passphrase"
-            ? <label>Passphrase<input className="field" type="password" maxLength={4096} autoComplete="current-password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} /></label>
-            : <label>Recovery secret<input className="field" type="password" maxLength={4096} autoComplete="off" spellCheck={false} value={recovery} onChange={(event) => setRecovery(event.target.value)} /></label>}
-          {timeoutControls}
-          <button className="tb primary" type="submit" disabled={ask.busy || !(credential === "recovery" ? recovery : passphrase)}>Unlock project</button>
-        </form>
+        unlockForm
       ) : (
         <>
           {status.view && <p>The unlocked files are in <code>{status.view}</code></p>}

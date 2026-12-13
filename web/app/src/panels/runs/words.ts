@@ -36,7 +36,7 @@ export function stalledWords(stalled: Stalled, now: number): string {
 export const secondsLeft = (run: Run): number | undefined => run.progress?.eta_s ?? undefined
 
 /** That nothing like it has run anywhere this computer knows, and it has no step of its own yet, to tell how long it takes. */
-const firstRun = (run: Run) => run.progress?.eta_s === undefined && run.progress?.eta_basis === "first_run"
+const firstRun = (run: Run) => run.progress?.eta_s == null && run.progress?.eta_basis === "first_run"
 
 /** How long is left: `41s left`, `about 3m 10s left` while that's little trusted; or `estimating (first run)` before its first step. */
 export function eta(run: Run): string | null {
@@ -216,7 +216,7 @@ export function workWords(run: Run, now?: number): string {
   const left = secondsLeft(run)
   const rate = progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""
   if (left !== undefined) {
-    return rate ? `${line} · ${rate} · ${span(left)} left` : `${line}, ${span(left)} left`
+    return [line, rate, `${span(left)} left`].filter(Boolean).join(" · ")
   }
   const began = run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms
   const elapsed = now !== undefined && began != null ? span(Math.max(0, now - began) / 1000) : ""
@@ -231,15 +231,23 @@ export function long(run: Run, now: number): boolean {
 }
 
 /** Its stage, how far, and how fast bytes move; what it waits on says first, a download wait by its stage alone (`downloadWait`). */
-export function progressWords(run: Run): string {
+export function progressWords(run: Run, options?: { includeEta?: boolean; now?: number }): string {
+  const includeEta = options?.includeEta ?? true
+  const now = options?.now
   const progress = run.progress
   const wait = downloadWait(run) ? "" : waitWords(run.waiting)
-  if (!progress) return wait || sentence(run.machine_state ?? "")
+  const began = run.started_at_ms ?? run.accepted_at_ms ?? run.created_at_ms
+  const elapsed = now !== undefined && began != null && !settled(run) ? span(Math.max(0, now - began) / 1000) : ""
+  if (!progress) {
+    const base = wait || sentence(run.machine_state ?? "")
+    return [base, elapsed].filter(Boolean).join(" · ")
+  }
   const parts = [stageWords(progress)]
   parts.push(countWords(progress))
   if (progress.bytes_per_s) parts.push(rateWords(progress.bytes_per_s))
-  const left = eta(run)
+  const left = includeEta ? eta(run) : null
   if (left) parts.push(left)
+  else if (includeEta && elapsed) parts.push(elapsed)
   const line = parts.filter(Boolean).join(" · ")
   return wait ? `${wait} · ${line}` : line
 }

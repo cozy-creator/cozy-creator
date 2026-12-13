@@ -46,7 +46,14 @@ export function Section({ title, children, actions }: { title: string; children:
   )
 }
 
-export function Bar({ fraction }: { fraction: number }) {
+export function Bar({ fraction }: { fraction?: number | null }) {
+  if (fraction == null) {
+    return (
+      <div className="bar indeterminate" role="progressbar" aria-label="Working">
+        <i />
+      </div>
+    )
+  }
   return (
     <div className="bar" role="progressbar" aria-valuenow={Math.round(fraction * 100)} aria-valuemin={0} aria-valuemax={100}>
       <i style={{ transform: `translateX(${Math.min(100, Math.max(0, fraction * 100)) - 100}%)` }} />

@@ -44,7 +44,7 @@ function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
         {box && <small className="under fn">{target(run)}</small>}
         {line && <small className="under">{line}</small>}
         {run.stalled && <small className="under warn">{stalledWords(run.stalled, now)}</small>}
-        {live && run.progress?.done_fraction != null && <Bar fraction={run.progress.done_fraction} />}
+        {live && <Bar fraction={run.progress?.done_fraction} />}
       </Link>
     </li>
   )

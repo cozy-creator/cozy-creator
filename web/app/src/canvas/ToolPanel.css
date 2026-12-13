@@ -34,17 +34,17 @@
 }
 .tool-panel-footer {
   padding: 8px 6px 4px;
-  border-top: 1px solid var(--hair);
+  border-top: 1px solid var(--line);
 }
 .tool-install-link {
   display: block;
   padding: 5px 8px;
   border-radius: 6px;
-  color: var(--muted);
+  color: var(--mute);
   font-size: 12px;
   text-decoration: none;
 }
 .tool-install-link:hover {
   color: var(--ink);
-  background: var(--hover);
+  background: var(--tint);
 }

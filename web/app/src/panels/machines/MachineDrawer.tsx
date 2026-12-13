@@ -17,7 +17,7 @@ import { Models, Packages } from "./Installed"
 import { MachineLogs } from "./MachineLogs"
 import { Queue } from "./Queue"
 import { RenderCheck, Spec, useRenderMachines } from "./RenderHere"
-import { stageName, statusWord, target } from "../runs/words"
+import { settled, statusWord, target, waitWords, workWords } from "../runs/words"
 import { brokenWords, called, endsWords, holdWords, kindWords, named, spentWords } from "./words"
 import "./MachineDrawer.css"
 
@@ -118,12 +118,15 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
       {Boolean(machine.jobs?.length) && (
         <Section title="Its jobs">
           <ul className="rows">
-            {machine.jobs?.map((job) => (
-              <li className="heldrow" key={job.id} data-job={job.target}>
-                <span className="nm">{target(job)}</span>
-                <small>{[statusWord(job), job.progress?.stage ? stageName(job.progress.stage) : undefined, job.waiting, job.reason?.message].filter(Boolean).join(" · ")}</small>
-              </li>
-            ))}
+            {machine.jobs?.map((job) => {
+              const detail = !settled(job) ? workWords(job, now) || waitWords(job.waiting) : ""
+              return (
+                <li className="heldrow" key={job.id} data-job={job.target}>
+                  <span className="nm">{target(job)}</span>
+                  <small>{[statusWord(job), detail, job.reason?.message].filter(Boolean).join(" · ")}</small>
+                </li>
+              )
+            })}
           </ul>
         </Section>
       )}

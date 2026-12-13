@@ -47,6 +47,7 @@ import { mentionsIn, rowsIn, textsIn } from "./text"
 import { clipOf, wire } from "./timeline/model"
 import { PageHistory, type Target } from "./history"
 import { comingOff, goingOn, holdsPictures, readsBox, readsFrom, startsFrom, type ToolStep, wontGoOn } from "./toolchange"
+import { emptyStarterPromptFields } from "./promptTemplates"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
 import { chose } from "./triggers"
@@ -2048,7 +2049,9 @@ export class CanvasStore {
     if (!pose || !project) return
     const starting = { ...startingFields(tool), node_kind: tool.makes }
     // Its mention as Calcifer writes it (`reads`), sent too: it writes none twice.
-    const fields = { ...starting, ...startsFrom(tool, asset.kind, starting, `<${from}>`, true) }
+    const linked = startsFrom(tool, asset.kind, starting, `<${from}>`, true)
+    const starters = emptyStarterPromptFields(tool, { ...starting, ...linked })
+    const fields = { ...starting, ...starters, ...linked }
     // Made here, it holds none of what its tool's rules choose yet: they're brought in (cl-1281).
     const row: Asset = { name: "", standing: "missing", kind: tool.makes, noun: tool.makes === "video" ? "take" : "version", tool: tool.id, versions: 0, status: "", fields, chosen: [] }
     const at = { x: Math.round(pose.x + pose.w + GAP_BESIDE), y: Math.round(pose.y) }

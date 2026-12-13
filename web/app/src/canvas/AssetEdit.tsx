@@ -101,7 +101,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       field={field}
       value={said(bound.value)}
       label={label}
-      placeholder={promptPlaceholder(view.asset?.tool, place, field.placeholder)}
+      placeholder={promptPlaceholder(view.asset?.tool, place, field.placeholder) ?? (named ? "" : undefined)}
       missing={view.asset?.missing ?? []}
       focus={focus}
       thumbs={!inFrame}
@@ -145,9 +145,9 @@ function ToggleField({ field, bound, label }: Drawn) {
     )
   }
   return (
-    <label className="slide">
-      <input className="canvas-control" type="checkbox" role="switch" aria-label={label} checked={value === true} onChange={(event) => bound.write(event.target.checked)} />
+    <label className="slide toggle-row">
       <span className="ctl-name">{field.label}</span>
+      <input className="toggle-switch canvas-control" type="checkbox" role="switch" aria-label={label} checked={value === true} onChange={(event) => bound.write(event.target.checked)} />
       <Reset field={field} bound={bound} />
     </label>
   )
@@ -465,9 +465,10 @@ function spanOf(store: CanvasStore, name: string, field: ToolField, mention: str
 }
 
 /** One row of a list, or a block: each member drawn by these same rules. */
-function Members({ name, group, bound, view, place, label }: { name: string; group: ToolField; bound: Bound; view: ElementView; place: string; label: string }) {
+function Members({ name, group, bound, view, place, label, focus = false }: { name: string; group: ToolField; bound: Bound; view: ElementView; place: string; label: string; focus?: boolean }) {
   const members = group.members ?? []
   const row = isRow(bound.value) ? bound.value : {}
+  const firstText = members.find((member) => member.type === "prompt" || member.type === "words")?.field
   const each = (member: ToolField) => (
     <WhenOff key={member.field} why={whenOff(member, members, (peer) => row[peer])}>
       <FieldControl
@@ -477,6 +478,7 @@ function Members({ name, group, bound, view, place, label }: { name: string; gro
         view={view}
         place={`${place}.${member.field}`}
         label={member.type === "prompt" || member.type === "words" ? label : `${label}'s ${member.label.toLowerCase()}`}
+        focus={focus && member.field === firstText}
         named={member.type === "group" || !(member.type === "prompt" || member.type === "words")}
         siblings={row}
       />
@@ -492,7 +494,7 @@ function Members({ name, group, bound, view, place, label }: { name: string; gro
 }
 
 /** Rows, each its members, with + and × down to its least and up to its most, dragged by the grip to reorder. A file holding fewer shows them, to write in, and holds them once one's touched. */
-function ListGroup({ name, field, bound, view, place }: Drawn) {
+function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
   const store = useCanvasStore()
   const { client } = useConnection()
   const focused = useSignal(store.focusedName)
@@ -586,6 +588,8 @@ function ListGroup({ name, field, bound, view, place }: Drawn) {
       + {called}
     </button>
   )
+  const total = totalOf(field, rows)
+  const previewMember = field.members?.find((member) => member.type === "prompt" || member.type === "words")
   return (
     <div className="beats-edit" role="group" aria-label={field.label} data-field={place} ref={list}
       onDragOver={(event) => {
@@ -609,18 +613,23 @@ function ListGroup({ name, field, bound, view, place }: Drawn) {
           bound.write(rows.filter((_, at) => at !== i))
           if (accordion) setExpanded((open) => open === null ? null : open === i ? Math.max(0, Math.min(i, rows.length - 2)) : open > i ? open - 1 : open)
         }}><Icon name="trash" /></button>
-        const body = <div className="beat-body" inert={kept[i]}><Members name={name} group={field} bound={rowBound(i)} view={view} place={`${place}.${i}`} label={`${called} ${i + 1}`} /></div>
-        const duration = timing ? value[timing.field] ?? timing.default : undefined
         const open = expanded === i
+        const body = <div className="beat-body" inert={kept[i]}><Members name={name} group={field} bound={rowBound(i)} view={view} place={`${place}.${i}`} label={`${called} ${i + 1}`} focus={Boolean(focus && open)} /></div>
+        const duration = timing ? value[timing.field] ?? timing.default : undefined
+        const rawPreview = previewMember && typeof value[previewMember.field] === "string" ? (value[previewMember.field] as string) : ""
+        const preview = rawPreview.replace(/\s+/g, " ").trim()
         return <div className={`beat ${accordion ? "beat-accordion" : ""} ${kept[i] ? "beat-kept" : rows.length > least ? "can-go" : ""} ${moving?.from === i ? "moving" : ""} ${moving && moving.to === i && moving.from !== i ? "landing" : ""}`} data-beat-index={i} data-beat-kept={kept[i] || undefined} data-beat-status={status?.state} key={i}>
           {accordion ? <>
-            <div className="beat-heading">{handle}<button type="button" className="beat-toggle" aria-label={`${called} ${i + 1}${statusWord ? `, ${statusWord.toLowerCase()}` : ""}`} aria-expanded={open} aria-controls={`${panelId}-${i}`} onClick={() => setExpanded(open ? null : i)}><b>{called} {i + 1}</b>{statusWord && <span className="beat-status">{statusWord}</span>}{duration != null && <span>{String(duration)} {timing?.unit ?? ""}</span>}<Icon name="forward" /></button>{remove}</div>
+            <div className="beat-heading">{handle}<button type="button" className="beat-toggle" aria-label={`${called} ${i + 1}${statusWord ? `, ${statusWord.toLowerCase()}` : ""}`} aria-expanded={open} aria-controls={`${panelId}-${i}`} onClick={() => setExpanded(open ? null : i)}><span className="beat-title"><b>{called} {i + 1}</b>{!open && preview && <span className="beat-preview" title={preview}>· “{preview}”</span>}</span>{statusWord && <span className="beat-status">{statusWord}</span>}{duration != null && <span>{String(duration)} {timing?.unit ?? ""}</span>}<Icon name="forward" /></button>{remove}</div>
             {status && status.state !== "kept" && status.state !== "skipped" && <div className="beat-progress" role="progressbar" aria-label={`${called} ${i + 1} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(status.completed * 100)}><span style={{ width: `${status.completed * 100}%` }} /></div>}
             <div className="beat-panel" id={`${panelId}-${i}`} data-open={open || undefined} aria-hidden={!open} inert={!open}>{body}</div>
           </> : <>{handle}{body}{remove}</>}
         </div>
       })}
-      <div className="beats-last">{add}</div>
+      <div className="beats-last">
+        {add}
+        {total && <span className="beats-total">Total {total.sum}{total.member.unit ? ` ${total.member.unit}` : ""}</span>}
+      </div>
     </div>
   )
 }
@@ -764,14 +773,14 @@ function Backdrop({ name, view, mentions }: { name: string; view: ElementView; m
 export function InFrame({ name, view }: { name: string; view: ElementView }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
-  const [open, setOpen] = useState<"first" | number | null>("first")
+  const fields = view.asset ? framedOf(view, fieldsOf(view.asset, tools)) : []
+  const [first, list] = fields
+  const [open, setOpen] = useState<"first" | number | null>(() => (list && first && first.type !== "slot" ? 0 : "first"))
   const [writing, setWriting] = useState<"first" | number | null>(null)
   const panel = useId()
   // A text tool's words as its run writes them, under what it was asked (xs-209).
   const words = useWords(view, makingRun(view))
-  const fields = view.asset ? framedOf(view, fieldsOf(view.asset, tools)) : []
   if (!fields.length) return null
-  const [first, list] = fields
   const values = (field: ToolField) => store.valueOf(name, field.field)
   const rows = list ? rowsIn(values(list)) : []
   const mentionsOf = (texts: string[]) => [...new Set(texts.flatMap(mentionsIn))]
@@ -794,6 +803,8 @@ export function InFrame({ name, view }: { name: string; view: ElementView }) {
     return row ? Number(row[1]) : place === first.field ? "first" : null
   }
   const shut = open !== "first"
+  const firstRaw = values(first)
+  const firstPreview = typeof firstRaw === "string" ? firstRaw.replace(/\s+/g, " ").trim() : ""
   return (
     <Sections.Provider value={{ row: typeof open === "number" ? open : null, setRow: (action) => setOpen((now) => {
       const row = typeof action === "function" ? action(typeof now === "number" ? now : null) : action
@@ -806,13 +817,13 @@ export function InFrame({ name, view }: { name: string; view: ElementView }) {
         <div className="frame-sections">
           <div className="beat beat-accordion frame-first" data-section={first.field}>
             <div className="beat-heading">
-              <button type="button" className="beat-toggle" aria-expanded={!shut} aria-controls={panel} onClick={() => setOpen(shut ? "first" : null)}><b>{first.label}</b><Icon name="forward" /></button>
+              <button type="button" className="beat-toggle" aria-expanded={!shut} aria-controls={panel} onClick={() => setOpen(shut ? "first" : null)}><span className="beat-title"><b>{first.label}</b>{shut && firstPreview && <span className="beat-preview" title={firstPreview}>· “{firstPreview}”</span>}</span><Icon name="forward" /></button>
             </div>
             <div className="beat-panel" id={panel} data-open={!shut || undefined} aria-hidden={shut} inert={shut}>
-              <div className="beat-body"><ControlRow name={name} field={first} view={view} focus={store.focusing === name} named={false} framed /></div>
+              <div className="beat-body"><ControlRow name={name} field={first} view={view} focus={store.focusing === name && !shut} named={false} framed /></div>
             </div>
           </div>
-          <ControlRow name={name} field={list} view={view} focus={false} named={false} framed />
+          <ControlRow name={name} field={list} view={view} focus={store.focusing === name && typeof open === "number"} named={false} framed />
         </div>
       </div>
     </Sections.Provider>
