@@ -88,6 +88,9 @@ pub(crate) struct Table {
     /// Fixed tensors the layout needs and no source holds, by name (a row's `table`).
     #[serde(default)]
     pub constants: BTreeMap<String, Constant>,
+    /// Root-level source keys a source may have (outside any component prefix); never taken.
+    #[serde(default)]
+    pub optional: Vec<String>,
     pub components: Vec<Component>,
 }
 
@@ -448,6 +451,10 @@ fn owner<'t>(table: &'t Table, key: &str) -> Option<&'t Component> {
 fn lora_strays<'g>(table: &Table, lora: &Lora, group: &'g Group) -> (Vec<&'g str>, Vec<&'g str>) {
     let (mut strays, mut ignored) = (vec![], vec![]);
     for (key, t) in &group.tensors {
+        if table.optional.iter().any(|o| o == key) {
+            ignored.push(key.as_str());
+            continue;
+        }
         match owner(table, key) {
             Some(c) if lora_module(lora, c, &key[c.prefix.len()..], t) => {}
             Some(c) if c.optional.iter().any(|o| *o == key[c.prefix.len()..]) => ignored.push(key.as_str()),
@@ -514,6 +521,9 @@ fn project(table: &Table, group: &Group) -> std::result::Result<Vec<usize>, Stri
         .collect();
     let mut buckets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for key in group.tensors.keys() {
+        if table.optional.iter().any(|o| o == key) {
+            continue;
+        }
         let Some(prefix) = prefixes
             .iter()
             .filter(|p| key.starts_with(**p))
@@ -707,14 +717,15 @@ pub(crate) fn lora_family<'a>(tensors: impl Iterator<Item = (&'a str, &'a [u64])
 /// keys)`.
 pub(crate) fn closest(group: &Group, tables: &[Table]) -> Vec<String> {
     let knows = |table: &Table, key: &str| {
-        table.components.iter().any(|c| {
-            let Some(rest) = key.strip_prefix(c.prefix.as_str()) else { return false };
-            let known = |k: &str| c.rows.iter().any(|r| r.key() == Some(k));
-            match &table.lora {
-                Some(lora) => lora_split(lora, rest).is_some_and(|(stem, _)| known(stem)),
-                None => known(rest) || c.drop.iter().chain(&c.optional).any(|k| k == rest),
-            }
-        })
+        table.optional.iter().any(|k| k == key)
+            || table.components.iter().any(|c| {
+                let Some(rest) = key.strip_prefix(c.prefix.as_str()) else { return false };
+                let known = |k: &str| c.rows.iter().any(|r| r.key() == Some(k));
+                match &table.lora {
+                    Some(lora) => lora_split(lora, rest).is_some_and(|(stem, _)| known(stem)),
+                    None => known(rest) || c.drop.iter().chain(&c.optional).any(|k| k == rest),
+                }
+            })
     };
     let total = group.tensors.len();
     let mut near: Vec<(usize, &str)> = (tables.iter())
@@ -1337,7 +1348,7 @@ fn plan_lora(
     for (key, t) in group
         .tensors
         .iter()
-        .filter(|(k, _)| longest(k) == Some(c.prefix.as_str()))
+        .filter(|(k, _)| !table.optional.iter().any(|o| o == *k) && longest(k) == Some(c.prefix.as_str()))
     {
         let local = &key[c.prefix.len()..];
         let Some((stem, factor)) = lora_split(lora, local) else { continue };
@@ -1419,7 +1430,7 @@ fn plan_lora(
     }
     // The whole modules it carries, as they are, in the source's order.
     let mut whole: Vec<(&str, &Tensor)> = (group.tensors.iter())
-        .filter(|(k, _)| longest(k) == Some(c.prefix.as_str()))
+        .filter(|(k, _)| !table.optional.iter().any(|o| o == *k) && longest(k) == Some(c.prefix.as_str()))
         .map(|(k, t)| (&k[c.prefix.len()..], t))
         .filter(|(k, _)| c.modules_to_save.iter().any(|m| super::lora::within(k, m)))
         .collect();
@@ -1729,4 +1740,192 @@ pub(crate) fn f32_to_f16(f: u32) -> u16 {
         sig += 0x1000;
     }
     sign + ((sig >> 13) as u16 + ((exp - 0x3800_0000) >> 13) as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_tensor(shape: Vec<u64>) -> Tensor {
+        let len = shape.iter().product::<u64>() * 2;
+        Tensor {
+            dtype: Dtype::F16,
+            shape,
+            file: 0,
+            start: 0,
+            len,
+            encoded: None,
+            derive: None,
+        }
+    }
+
+    fn source_set(keys: impl IntoIterator<Item = (String, Vec<u64>)>) -> SourceSet {
+        let tensors = keys.into_iter().map(|(k, s)| (k, stub_tensor(s))).collect();
+        let mut set = SourceSet::default();
+        set.groups.push(Group {
+            folder: String::new(),
+            stem: "checkpoint".into(),
+            tensors,
+            metadata: BTreeMap::new(),
+        });
+        set
+    }
+
+    #[test]
+    fn table_root_optional_skips_listed_keys_and_rejects_unknown_keys() {
+        let table: Table = serde_json::from_str(
+            r#"{
+                "name": "fixture.single_file",
+                "optional": ["denoiser.sigmas", "alphas_cumprod", "betas"],
+                "components": [
+                    {
+                        "name": "unet",
+                        "prefix": "model.diffusion_model.",
+                        "rows": [["weight"]]
+                    },
+                    {
+                        "name": "vae",
+                        "prefix": "first_stage_model.",
+                        "rows": [["weight"]]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let tables = [table];
+
+        // Clean checkpoint without optional root keys matches.
+        let clean = source_set([
+            ("model.diffusion_model.weight".into(), vec![4]),
+            ("first_stage_model.weight".into(), vec![4]),
+        ]);
+        let rec = recognize(&clean, &tables, Some("fixture.single_file")).unwrap();
+        assert_eq!(rec.tables, [0]);
+        assert!(rec.unclaimed.is_empty());
+
+        // Checkpoint with listed optional root keys matches and skips them in plan().
+        let with_optional = source_set([
+            ("model.diffusion_model.weight".into(), vec![4]),
+            ("first_stage_model.weight".into(), vec![4]),
+            ("denoiser.sigmas".into(), vec![1000]),
+            ("alphas_cumprod".into(), vec![1000]),
+            ("betas".into(), vec![1000]),
+        ]);
+        let rec = recognize(&with_optional, &tables, Some("fixture.single_file")).unwrap();
+        assert_eq!(rec.tables, [0]);
+        assert!(rec.unclaimed.is_empty());
+        let mut ignored = Vec::new();
+        let planned = plan(&with_optional, &tables, &rec, &|g| g.stem.clone(), &mut ignored).unwrap();
+        assert!(ignored.is_empty());
+        let emitted: Vec<(&str, &str)> = planned.iter().map(|p| (p.component.as_str(), p.key.as_str())).collect();
+        assert_eq!(emitted, [("unet", "weight"), ("vae", "weight")]);
+
+        // Unknown non-optional root key is still strictly rejected.
+        let with_unknown_root = source_set([
+            ("model.diffusion_model.weight".into(), vec![4]),
+            ("first_stage_model.weight".into(), vec![4]),
+            ("denoiser.sigmas".into(), vec![1000]),
+            ("v_pred".into(), vec![1]),
+        ]);
+        let err = recognize(&with_unknown_root, &tables, Some("fixture.single_file")).unwrap_err();
+        assert_eq!(err.code, Code::MISSING_TENSOR);
+        assert!(err.detail.contains("v_pred"), "unexpected error detail: {}", err.detail);
+        let auto = recognize(&with_unknown_root, &tables, None).unwrap();
+        assert!(auto.tables.is_empty());
+        assert_eq!(auto.unclaimed, [0]);
+
+        // Unknown key under a component prefix is still strictly rejected.
+        let with_unknown_component_key = source_set([
+            ("model.diffusion_model.weight".into(), vec![4]),
+            ("model.diffusion_model.extra".into(), vec![4]),
+            ("first_stage_model.weight".into(), vec![4]),
+            ("denoiser.sigmas".into(), vec![1000]),
+        ]);
+        let err = recognize(&with_unknown_component_key, &tables, Some("fixture.single_file")).unwrap_err();
+        assert_eq!(err.code, Code::MISSING_TENSOR);
+        assert!(err.detail.contains("extra"), "unexpected error detail: {}", err.detail);
+
+        // File with ONLY optional root keys and no component tensors is never claimed.
+        let only_optional = source_set([("denoiser.sigmas".into(), vec![1000])]);
+        let auto = recognize(&only_optional, &tables, None).unwrap();
+        assert!(auto.tables.is_empty());
+        assert_eq!(auto.unclaimed, [0]);
+    }
+
+    #[test]
+    fn sdxl_single_file_accepts_schedule_buffers_and_rejects_unmapped_root_keys() {
+        let all = tables();
+        let sdxl = all.iter().find(|t| t.name == "sdxl.single_file").unwrap();
+
+        let base_keys = || -> Vec<(String, Vec<u64>)> {
+            let mut seen = BTreeSet::new();
+            let mut keys = Vec::new();
+            for c in &sdxl.components {
+                for row in &c.rows {
+                    let Some(k) = row.key() else { continue };
+                    let full = format!("{}{k}", c.prefix);
+                    if !seen.insert(full.clone()) {
+                        continue;
+                    }
+                    // Pick a valid source shape for view/take/permute/reshape rows.
+                    let shape = match (&row.ops.view, &row.ops.permute, &row.ops.shape) {
+                        (Some(_), _, _) if k.ends_with("weight") => vec![3840, 1280],
+                        (Some(_), _, _) => vec![3840],
+                        (None, Some(p), _) => vec![4; p.len()],
+                        (None, None, Some(s)) => s.iter().map(|d| (*d).max(1) as u64).collect(),
+                        (None, None, None) => vec![4],
+                    };
+                    keys.push((full, shape));
+                }
+            }
+            keys
+        };
+
+        // Case 1: Juggernaut XL Ragnarok (`denoiser.sigmas`).
+        let mut juggernaut = base_keys();
+        juggernaut.push(("denoiser.sigmas".into(), vec![1000]));
+        let set = source_set(juggernaut);
+        let rec = recognize(&set, all, None).unwrap();
+        assert_eq!(rec.formats(all), ["sdxl.single_file"]);
+        let mut ignored = Vec::new();
+        let planned = plan(&set, all, &rec, &|g| g.stem.clone(), &mut ignored).unwrap();
+        assert!(!planned.iter().any(|p| p.key.contains("sigmas")));
+
+        // Case 2: RealVisXL V5.0 / Hassaku XL v3.4 (the 12 DDPM schedule buffers + logvar).
+        let ddpm_buffers = [
+            "alphas_cumprod",
+            "alphas_cumprod_prev",
+            "betas",
+            "log_one_minus_alphas_cumprod",
+            "logvar",
+            "posterior_log_variance_clipped",
+            "posterior_mean_coef1",
+            "posterior_mean_coef2",
+            "posterior_variance",
+            "sqrt_alphas_cumprod",
+            "sqrt_one_minus_alphas_cumprod",
+            "sqrt_recip_alphas_cumprod",
+            "sqrt_recipm1_alphas_cumprod",
+        ];
+        let mut realvis = base_keys();
+        for buf in ddpm_buffers {
+            realvis.push((buf.into(), vec![1000]));
+        }
+        let set = source_set(realvis);
+        let rec = recognize(&set, all, None).unwrap();
+        assert_eq!(rec.formats(all), ["sdxl.single_file"]);
+        let planned = plan(&set, all, &rec, &|g| g.stem.clone(), &mut ignored).unwrap();
+        for buf in ddpm_buffers {
+            assert!(!planned.iter().any(|p| p.key == buf), "schedule buffer {buf} must not be emitted");
+        }
+
+        // Case 3: Unknown non-optional root key is still rejected.
+        let mut bogus = base_keys();
+        bogus.push(("denoiser.sigmas".into(), vec![1000]));
+        bogus.push(("unexpected.extra.weight".into(), vec![4]));
+        let set = source_set(bogus);
+        let err = recognize(&set, all, Some("sdxl.single_file")).unwrap_err();
+        assert_eq!(err.code, Code::MISSING_TENSOR);
+        assert!(err.detail.contains("unexpected.extra.weight"));
+    }
 }
