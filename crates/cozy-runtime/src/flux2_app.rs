@@ -28,7 +28,9 @@ use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig,
     resolve_flux2_text_embeds_cached,
 };
-use crate::media_io::ImageInputSource;
+use crate::media_io::{ImageFormat, ImageInputSource};
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use crate::media_io::encode_rgb_with_format;
 use crate::sdxl_app::upload_nchw_for_vae;
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 
@@ -113,6 +115,7 @@ pub struct Flux2RequestExtras {
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
+    pub output_format: ImageFormat,
 }
 
 impl Default for Flux2RequestExtras {
@@ -125,6 +128,7 @@ impl Default for Flux2RequestExtras {
             hidden_states_path: None,
             megapixels: None,
             explicit_dimensions: true,
+            output_format: ImageFormat::Webp,
         }
     }
 }
@@ -302,6 +306,10 @@ impl Flux2RequestExtras {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
 
+        let output_format = match obj.get("output_format").and_then(Value::as_str) {
+            Some(s) => ImageFormat::parse(s)?,
+            None => ImageFormat::Webp,
+        };
         let hidden_states_path = parse_flux2_precomputed_path(payload);
         Ok(Self {
             references,
@@ -311,6 +319,7 @@ impl Flux2RequestExtras {
             hidden_states_path,
             megapixels,
             explicit_dimensions,
+            output_format,
         })
     }
 
@@ -853,8 +862,8 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 .map_err(|e| Error::Config(format!("FLUX.2 VAE decode: {e}")))?;
             *peak = (*peak).max(vrep.peak_vram_bytes);
 
-            let png_bytes = encode_png_rgb(&rgb, params.width, params.height)
-                .map_err(|e| Error::Kernel(e.to_string()))?;
+            let png_bytes =
+                encode_rgb_with_format(&rgb, params.width, params.height, extras.output_format)?;
             let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
             if cancel_flag.load(Ordering::Acquire) {
                 return Ok((Vec::new(), true));
@@ -1390,6 +1399,14 @@ mod tests {
             extras.hidden_states_path.as_deref(),
             Some(Path::new("/tmp/hs.safetensors"))
         );
+
+        assert_eq!(extras.output_format, ImageFormat::Webp);
+        let png_extras = Flux2RequestExtras::from_payload(
+            &json!({ "output_format": "png" }),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(png_extras.output_format, ImageFormat::Png);
 
         // Reject > 10 references loudly.
         let too_many = vec!["a.png"; flux_2::MAX_REFERENCES + 1];

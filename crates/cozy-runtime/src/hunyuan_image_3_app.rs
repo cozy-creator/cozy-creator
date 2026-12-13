@@ -73,7 +73,7 @@ impl Default for HunyuanImage3RequestExtras {
             target_size: None,
             prompt_upsampling: true,
             max_new_tokens: HUNYUAN_MAX_NEW_TOKENS,
-            output_format: ImageFormat::Png,
+            output_format: ImageFormat::Webp,
         }
     }
 }
@@ -173,7 +173,7 @@ impl HunyuanImage3RequestExtras {
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
-            None => ImageFormat::Png,
+            None => ImageFormat::Webp,
         };
 
         Ok(Self {

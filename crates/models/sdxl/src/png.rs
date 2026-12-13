@@ -97,7 +97,7 @@ pub fn decode_webp_lossless_header(data: &[u8]) -> Result<WebpHeader> {
     Ok(strassen_media::image::decode_webp_lossless_header(data)?)
 }
 
-/// Pure-Rust decoder for non-transformed RFC 9649 lossless WebP (`VP8L`) streams.
+/// Pure-Rust decoder for RFC 9649 lossless WebP (`VP8L`) streams (including Predictor & SubtractGreen transforms).
 pub fn decode_webp_lossless_rgba(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     Ok(strassen_media::image::decode_webp_lossless_rgba(data)?)
 }

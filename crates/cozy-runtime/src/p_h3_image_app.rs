@@ -347,7 +347,7 @@ impl PH3ImageRequest {
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
-            None => ImageFormat::Png,
+            None => ImageFormat::Webp,
         };
 
         let hidden_states_path = obj

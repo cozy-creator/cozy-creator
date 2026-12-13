@@ -318,21 +318,21 @@ pub fn extract_prompt_and_references(
     })
 }
 
-/// Output image container format requested by a client payload.
+/// Output image container format requested by a client payload (defaults to lossless WebP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImageFormat {
-    #[default]
     Png,
+    #[default]
     Webp,
 }
 
 impl ImageFormat {
     pub fn parse(raw: &str) -> std::result::Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "png" | "image/png" => Ok(Self::Png),
-            "webp" | "image/webp" => Ok(Self::Webp),
+            "" | "webp" | "image/webp" => Ok(Self::Webp),
+            "png" | "image/png" => Ok(Self::Png),
             other => Err(format!(
-                "unsupported `output_format` {other:?} (expected `png` or `webp`)"
+                "unsupported `output_format` {other:?} (expected `webp` or `png`)"
             )),
         }
     }
@@ -893,6 +893,15 @@ mod tests {
         let (decoded, w, h) = sdxl::png::decode_webp_lossless_rgba(&webp).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(decoded, rgba);
+
+        // Universal lossless WebP default + explicit PNG opt-in.
+        assert_eq!(ImageFormat::default(), ImageFormat::Webp);
+        assert_eq!(ImageFormat::parse("").unwrap(), ImageFormat::Webp);
+        assert_eq!(ImageFormat::parse("webp").unwrap(), ImageFormat::Webp);
+        assert_eq!(ImageFormat::parse("image/webp").unwrap(), ImageFormat::Webp);
+        assert_eq!(ImageFormat::parse("png").unwrap(), ImageFormat::Png);
+        assert_eq!(ImageFormat::parse("image/png").unwrap(), ImageFormat::Png);
+        assert!(ImageFormat::parse("bmp").is_err());
 
         // Inline RGB -> RGBA round-trip.
         let src = ImageInputSource::InlineRgb {

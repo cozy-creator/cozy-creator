@@ -84,7 +84,7 @@ impl UpscaleDat2Request {
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
-            None => ImageFormat::Png,
+            None => ImageFormat::Webp,
         };
 
         Ok(Self {
@@ -458,6 +458,21 @@ mod tests {
         });
         let req = UpscaleDat2Request::from_payload(&payload, "upscale", &BTreeMap::new()).unwrap();
         assert_eq!(req.resolution, Resolution::R1080p);
+        assert_eq!(req.output_format, ImageFormat::Png);
+
+        let default_req = UpscaleDat2Request::from_payload(
+            &json!({
+                "image": {
+                    "width": 4,
+                    "height": 4,
+                    "rgba_base64": encode_base64(&rgba),
+                },
+            }),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(default_req.output_format, ImageFormat::Webp);
 
         // Missing image refused loudly.
         assert!(UpscaleDat2Request::from_payload(&json!({}), "upscale", &BTreeMap::new()).is_err());

@@ -91,7 +91,7 @@ impl Default for Ideogram46RequestExtras {
             mu: IDEOGRAM46_DEFAULT_MU,
             std: IDEOGRAM46_DEFAULT_STD,
             alpha: IDEOGRAM46_DEFAULT_ALPHA,
-            output_format: ImageFormat::Png,
+            output_format: ImageFormat::Webp,
             hidden_states_path: None,
         }
     }
@@ -248,7 +248,7 @@ impl Ideogram46RequestExtras {
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
-            None => ImageFormat::Png,
+            None => ImageFormat::Webp,
         };
         let hidden_states_path = obj
             .get("hidden_states_path")

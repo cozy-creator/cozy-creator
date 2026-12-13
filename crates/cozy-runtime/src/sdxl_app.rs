@@ -43,7 +43,9 @@ use sdxl::ip_adapter::{
     ClipVisionConfig, ClipVisionEncoder, IpAdapterAttnWeights, IpAdapterScale, IpAdapterSteering,
     PerceiverResampler, PerceiverResamplerConfig,
 };
-use sdxl::png::{encode_png_rgb, f32_chw_to_rgb_u8};
+#[cfg(test)]
+use sdxl::png::encode_png_rgb;
+use sdxl::png::f32_chw_to_rgb_u8;
 use sdxl::scheduler::{
     DpmSolverMultistepScheduler, PredictionType, SDXL_DPMPP_DEFAULT_STEPS,
     sdxl_pack_add_embedding_input_bf16, sdxl_time_ids,
@@ -76,7 +78,7 @@ use strassen::v1::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
-use crate::media_io::ImageInputSource;
+use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
 use crate::minimax_h3_app::MediaSource;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
@@ -385,6 +387,7 @@ pub struct SdxlRequestExtras {
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
+    pub output_format: ImageFormat,
 }
 
 impl Default for SdxlRequestExtras {
@@ -401,6 +404,7 @@ impl Default for SdxlRequestExtras {
             upscale: false,
             megapixels: None,
             explicit_dimensions: true,
+            output_format: ImageFormat::Webp,
         }
     }
 }
@@ -636,6 +640,11 @@ impl SdxlRequestExtras {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
 
+        let output_format = match obj.get("output_format").and_then(Value::as_str) {
+            Some(s) => ImageFormat::parse(s)?,
+            None => ImageFormat::Webp,
+        };
+
         Ok(Self {
             scheduler,
             init_image,
@@ -648,6 +657,7 @@ impl SdxlRequestExtras {
             upscale,
             megapixels,
             explicit_dimensions,
+            output_format,
         })
     }
 
@@ -1205,7 +1215,7 @@ pub fn prepare_sdxl_img2img_latent(
 }
 
 /// Decode `[1, 4, H/8, W/8]` SDXL latents via [`VaeDecoder::decode_tiled`], run [`check_finite_rgb`],
-/// optionally apply pixel-space feathered inpaint compositing, and encode PNG RGB bytes!
+/// optionally apply pixel-space feathered inpaint compositing, and encode RGB bytes in `output_format`!
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn decode_sdxl_latent_tiled_to_png_with_inpaint(
@@ -1216,6 +1226,7 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
     height: u32,
     tile: VaeTileConfig,
     inpaint_composite: Option<(&[u8], &[f32])>,
+    output_format: ImageFormat,
 ) -> Result<Vec<u8>> {
     let h_lat = (height / SDXL_LATENT_SCALE) as usize;
     let w_lat = (width / SDXL_LATENT_SCALE) as usize;
@@ -1233,7 +1244,7 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
         )
         .map_err(|e| Error::Config(e.to_string()))?;
     }
-    encode_png_rgb(&rgb_u8, width, height).map_err(|e| Error::Kernel(e.to_string()))
+    encode_rgb_with_format(&rgb_u8, width, height, output_format)
 }
 
 /// Decode `[1, 4, H/8, W/8]` SDXL latents via [`VaeDecoder::decode_tiled`], run [`check_finite_rgb`],
@@ -1254,6 +1265,7 @@ pub fn decode_sdxl_latent_tiled_to_png(
         height,
         tile,
         None,
+        ImageFormat::Png,
     )
 }
 
@@ -2436,6 +2448,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     params.height,
                     tile_cfg,
                     inpaint_comp,
+                    extras.output_format,
                 )?;
                 if !warm.vae_decoder_primed {
                     warm.vae_decoder_primed = true;
@@ -2783,6 +2796,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             params.height,
             VaeTileConfig::for_vram(engine.vram_budget_bytes()),
             inpaint_comp,
+            extras.output_format,
         )?;
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);
@@ -3119,6 +3133,11 @@ mod tests {
         assert!((def.strength - 0.9).abs() < 1e-6);
         assert!((def.reference_strength - 0.4).abs() < 1e-6);
         assert!(!def.upscale);
+        assert_eq!(def.output_format, ImageFormat::Webp);
+
+        let png_req =
+            SdxlRequestExtras::from_payload(&json!({ "output_format": "png" }), &inputs).unwrap();
+        assert_eq!(png_req.output_format, ImageFormat::Png);
 
         // `upscale` entrypoint defaults `denoise` to `0.2`, overridden by explicit `denoise`.
         let up_def = SdxlRequestExtras::from_payload_with_entrypoint(
