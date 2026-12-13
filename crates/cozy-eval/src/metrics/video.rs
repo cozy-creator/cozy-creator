@@ -173,6 +173,10 @@ pub struct VideoQualityMetrics {
     /// [`FaceIdScorer`] is supplied and faces are detected).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_id_consistency: Option<f64>,
+    /// Optional VBench / VBench-2.0 DINOv2 temporal subject consistency across sampled keyframes
+    /// (when `--dinov2-weights` is supplied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinov2_subject_consistency: Option<f64>,
     /// Optional decoded PCM audio metrics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioQualityMetrics>,
@@ -269,6 +273,7 @@ pub fn compute_video_frame_metrics(
             temporal_flicker: 0.0,
             subject_consistency: 1.0,
             face_id_consistency: None,
+            dinov2_subject_consistency: None,
             audio: None,
         });
     }
@@ -314,6 +319,7 @@ pub fn compute_video_frame_metrics(
         temporal_flicker: round4(temporal_flicker),
         subject_consistency: round4(subject_consistency),
         face_id_consistency: None,
+        dinov2_subject_consistency: None,
         audio: None,
     })
 }

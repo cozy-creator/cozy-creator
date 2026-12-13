@@ -92,6 +92,8 @@ fn cli_bare_filenames_lora_forwarding_and_multi_model_label_refusal() {
         clip_i_sim: None,
         clip_t_sim: None,
         pick_score: None,
+        dinov2_i: None,
+        dinov2_subject_consistency: None,
         dpg: None,
         ocr: None,
         geneval: None,
@@ -277,6 +279,8 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
         clip_i_sim: None,
         clip_t_sim: None,
         pick_score: None,
+        dinov2_i: None,
+        dinov2_subject_consistency: None,
         dpg: None,
         ocr: None,
         geneval: None,
@@ -830,4 +834,420 @@ fn cli_arena_ipc_swap_debiasing_end_to_end() {
     assert_eq!(arena_json["ratings"][0]["model"], json!("ckpt_a"));
     assert!(dir.path().join("arena_out/arena.md").is_file());
     assert_eq!(arena_json["strips"].as_array().unwrap().len(), 1);
+}
+
+fn write_tiny_dinov2_safetensors_for_cli(path: &std::path::Path) {
+    use serde_json::json;
+
+    let h = 16usize;
+    let inter = 32usize;
+    let p = 4usize;
+    let n_pos = 1 + 4 * 4;
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let add = |out: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+               key: String,
+               shape: Vec<usize>,
+               seed: u64,
+               scale: f32| {
+        let numel: usize = shape.iter().product();
+        let mut vals = Vec::with_capacity(numel);
+        let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        for _ in 0..numel {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let u = ((state >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            vals.push(u * scale);
+        }
+        out.push((key, shape, vals));
+    };
+    let add_const = |out: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+                     key: String,
+                     shape: Vec<usize>,
+                     val: f32| {
+        let numel: usize = shape.iter().product();
+        out.push((key, shape, vec![val; numel]));
+    };
+
+    add(&mut tensors, "embeddings.cls_token".into(), vec![1, 1, h], 1, 0.2);
+    add(
+        &mut tensors,
+        "embeddings.patch_embeddings.projection.weight".into(),
+        vec![h, 3, p, p],
+        2,
+        0.5,
+    );
+    add_const(
+        &mut tensors,
+        "embeddings.patch_embeddings.projection.bias".into(),
+        vec![h],
+        0.0,
+    );
+    add(
+        &mut tensors,
+        "embeddings.position_embeddings".into(),
+        vec![1, n_pos, h],
+        3,
+        0.2,
+    );
+    for l in 0..2usize {
+        let lp = format!("encoder.layer.{l}");
+        add_const(&mut tensors, format!("{lp}.norm1.weight"), vec![h], 1.0);
+        add_const(&mut tensors, format!("{lp}.norm1.bias"), vec![h], 0.0);
+        for (qkv, sd) in [("query", 10), ("key", 11), ("value", 12)] {
+            add(
+                &mut tensors,
+                format!("{lp}.attention.attention.{qkv}.weight"),
+                vec![h, h],
+                (l as u64 + 1) * 100 + sd,
+                0.5,
+            );
+            add_const(
+                &mut tensors,
+                format!("{lp}.attention.attention.{qkv}.bias"),
+                vec![h],
+                0.0,
+            );
+        }
+        add(
+            &mut tensors,
+            format!("{lp}.attention.output.dense.weight"),
+            vec![h, h],
+            (l as u64 + 1) * 100 + 13,
+            0.5,
+        );
+        add_const(
+            &mut tensors,
+            format!("{lp}.attention.output.dense.bias"),
+            vec![h],
+            0.0,
+        );
+        add_const(&mut tensors, format!("{lp}.layer_scale1.lambda1"), vec![h], 0.25);
+        add_const(&mut tensors, format!("{lp}.norm2.weight"), vec![h], 1.0);
+        add_const(&mut tensors, format!("{lp}.norm2.bias"), vec![h], 0.0);
+        add(
+            &mut tensors,
+            format!("{lp}.mlp.fc1.weight"),
+            vec![inter, h],
+            (l as u64 + 1) * 100 + 20,
+            0.4,
+        );
+        add_const(&mut tensors, format!("{lp}.mlp.fc1.bias"), vec![inter], 0.0);
+        add(
+            &mut tensors,
+            format!("{lp}.mlp.fc2.weight"),
+            vec![h, inter],
+            (l as u64 + 1) * 100 + 21,
+            0.4,
+        );
+        add_const(&mut tensors, format!("{lp}.mlp.fc2.bias"), vec![h], 0.0);
+        add_const(&mut tensors, format!("{lp}.layer_scale2.lambda1"), vec![h], 0.25);
+    }
+    add_const(&mut tensors, "layernorm.weight".into(), vec![h], 1.0);
+    add_const(&mut tensors, "layernorm.bias".into(), vec![h], 0.0);
+
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::new();
+    for (name, shape, vals) in &tensors {
+        let start = payload.len();
+        for &v in vals {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let end = payload.len();
+        header.insert(
+            name.clone(),
+            json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [start, end],
+            }),
+        );
+    }
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+    file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(&header_bytes);
+    file_bytes.extend_from_slice(&payload);
+    std::fs::write(path, file_bytes).unwrap();
+}
+
+#[test]
+fn cli_distribution_fid_and_score_dinov2_weights_roundtrip() {
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `cozy-eval distribution --help`, alias `fid --help`, and `score --help`
+    for sub in ["distribution", "fid"] {
+        let help = Command::new(bin)
+            .current_dir(dir.path())
+            .args([sub, "--help"])
+            .output()
+            .expect("run distribution/fid --help");
+        assert!(
+            help.status.success(),
+            "`{sub} --help` failed: {}",
+            String::from_utf8_lossy(&help.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        for flag in [
+            "--real-dir",
+            "--gen-dir",
+            "--dinov2-weights",
+            "--clip-weights",
+            "--num-subsets",
+            "--subset-size",
+            "--out",
+        ] {
+            assert!(stdout.contains(flag), "missing `{flag}` in `{sub} --help`:\n{stdout}");
+        }
+    }
+    let score_help = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["score", "--help"])
+        .output()
+        .expect("run score --help");
+    assert!(score_help.status.success());
+    assert!(
+        String::from_utf8_lossy(&score_help.stdout).contains("--dinov2-weights"),
+        "expected `--dinov2-weights` in `cozy-eval score --help`"
+    );
+
+    // 2. Write synthetic tiny DINOv2 weights + real & gen PNG directories
+    let weights_path = dir.path().join("dinov2_tiny.safetensors");
+    write_tiny_dinov2_safetensors_for_cli(&weights_path);
+
+    let real_dir = dir.path().join("real");
+    let gen_dir = dir.path().join("gen");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::create_dir_all(&gen_dir).unwrap();
+
+    let make_png = |path: &std::path::Path, base_r: u8, base_g: u8, base_b: u8, stripe: usize| {
+        let (w, h) = (24usize, 24usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 3;
+                let alt = ((x / stripe) + (y / stripe)).is_multiple_of(2);
+                rgb[idx] = if alt { base_r } else { base_r.wrapping_add(80) };
+                rgb[idx + 1] = if alt { base_g } else { base_g.wrapping_add(50) };
+                rgb[idx + 2] = if alt { base_b } else { base_b.wrapping_add(110) };
+            }
+        }
+        std::fs::write(path, strassen_media::encode_png_rgb(&rgb, w as u32, h as u32).unwrap())
+            .unwrap();
+    };
+    make_png(&real_dir.join("r0.png"), 30, 60, 180, 4);
+    make_png(&real_dir.join("r1.png"), 50, 90, 200, 6);
+    make_png(&real_dir.join("r2.png"), 70, 110, 220, 3);
+    // Hidden subdirectory inside real_dir must be skipped (e.g. .cache, .git, .thumbnails).
+    let hidden_subdir = real_dir.join(".cache");
+    std::fs::create_dir_all(&hidden_subdir).unwrap();
+    make_png(&hidden_subdir.join("ignored.png"), 255, 0, 255, 2);
+
+    make_png(&gen_dir.join("g0.png"), 200, 30, 40, 2);
+    make_png(&gen_dir.join("g1.png"), 220, 80, 20, 5);
+    make_png(&gen_dir.join("g2.png"), 180, 150, 10, 8);
+
+    // Validation errors: neither weight flag, both weight flags, invalid KID subset flags
+    let no_weights = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["distribution", "--real-dir", "real", "--gen-dir", "gen"])
+        .output()
+        .expect("run distribution without weights");
+    assert!(!no_weights.status.success());
+
+    let both_weights = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "distribution",
+            "--real-dir",
+            "real",
+            "--gen-dir",
+            "gen",
+            "--dinov2-weights",
+            weights_path.to_str().unwrap(),
+            "--clip-weights",
+            weights_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run distribution with both weights");
+    assert!(!both_weights.status.success());
+
+    let bad_subsets = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "distribution",
+            "--real-dir",
+            "real",
+            "--gen-dir",
+            "gen",
+            "--dinov2-weights",
+            weights_path.to_str().unwrap(),
+            "--num-subsets",
+            "0",
+        ])
+        .output()
+        .expect("run distribution with num_subsets=0");
+    assert!(!bad_subsets.status.success());
+
+    let bad_subset_size = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "distribution",
+            "--real-dir",
+            "real",
+            "--gen-dir",
+            "gen",
+            "--dinov2-weights",
+            weights_path.to_str().unwrap(),
+            "--subset-size",
+            "1",
+        ])
+        .output()
+        .expect("run distribution with subset_size=1");
+    assert!(!bad_subset_size.status.success());
+
+    // 3. End-to-end `cozy-eval distribution` (identical dirs -> FID ~0; distinct dirs -> FID > 0)
+    let out_same = dir.path().join("dist_same.json");
+    let run_same = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "fid",
+            "--real-dir",
+            "real",
+            "--gen-dir",
+            "real",
+            "--dinov2-weights",
+            weights_path.to_str().unwrap(),
+            "--num-subsets",
+            "4",
+            "--subset-size",
+            "3",
+            "--out",
+            out_same.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cozy-eval fid identical");
+    assert!(
+        run_same.status.success(),
+        "cozy-eval fid identical failed: {}",
+        String::from_utf8_lossy(&run_same.stderr)
+    );
+    let md_same = String::from_utf8_lossy(&run_same.stdout);
+    assert!(md_same.contains("Cozy Distribution Drift Report"), "{md_same}");
+    let rep_same: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_same).unwrap()).unwrap();
+    assert_eq!(rep_same["n_real"], 3);
+    assert_eq!(rep_same["n_gen"], 3);
+    assert_eq!(rep_same["feature_dim"], 16);
+    assert!(rep_same["fid"].as_f64().unwrap().abs() < 1e-5);
+
+    let out_diff = dir.path().join("dist_diff.json");
+    let run_diff = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "distribution",
+            "--real-dir",
+            "real",
+            "--gen-dir",
+            "gen",
+            "--dinov2-weights",
+            weights_path.to_str().unwrap(),
+            "--num-subsets",
+            "4",
+            "--subset-size",
+            "3",
+            "--out",
+            out_diff.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cozy-eval distribution distinct");
+    assert!(
+        run_diff.status.success(),
+        "cozy-eval distribution distinct failed: {}",
+        String::from_utf8_lossy(&run_diff.stderr)
+    );
+    let rep_diff: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_diff).unwrap()).unwrap();
+    assert!(
+        rep_diff["fid"].as_f64().unwrap() > 1e-4,
+        "expected distinct dirs FID > 0, got {}",
+        rep_diff["fid"]
+    );
+
+    // 4. End-to-end `cozy-eval score --dinov2-weights` on a 1-item ref_id suite
+    let mut mini_suite = cozy_eval::default_benchmark_suite();
+    let mut ref_item = mini_suite
+        .items
+        .into_iter()
+        .find(|it| it.track == EvalTrack::ReferenceIdentity)
+        .expect("default suite has a ref_id item");
+    let ref_img_path = dir.path().join("ref_input.png");
+    make_png(&ref_img_path, 40, 80, 190, 4);
+    ref_item.reference = None;
+    ref_item.input_image = Some("ref_input.png".to_owned());
+    mini_suite.suite_name = "dinov2_cli_smoke".to_owned();
+    mini_suite.items = vec![ref_item.clone()];
+    let manifest_path = dir.path().join("dinov2_suite.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&mini_suite).unwrap(),
+    )
+    .unwrap();
+    let out_img_path = dir
+        .path()
+        .join(format!("results/qwen-image-2/ref/{}.png", ref_item.id));
+    std::fs::create_dir_all(out_img_path.parent().unwrap()).unwrap();
+    make_png(&out_img_path, 190, 50, 40, 3);
+
+    let score_out = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "score",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--datasets-dir",
+            ".",
+            "--tracks",
+            "ref",
+            "--models",
+            "qwen-image-2",
+            "--results-dir",
+            "results",
+            "--out-dir",
+            "out_dinov2",
+            "--dinov2-weights",
+            weights_path.to_str().unwrap(),
+            "--no-sheets",
+        ])
+        .output()
+        .expect("run cozy-eval score --dinov2-weights");
+    assert!(
+        score_out.status.success(),
+        "cozy-eval score --dinov2-weights failed: {}",
+        String::from_utf8_lossy(&score_out.stderr)
+    );
+    let scores_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("out_dinov2/scores.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        scores_json["protocol"]["dinov2_backend"],
+        "strassen:dinov2(vit-p4-h16-l2)"
+    );
+    let item_dinov2_i = scores_json["items"][0]["dinov2_i"]
+        .as_f64()
+        .expect("expected dinov2_i on ref_id item");
+    assert!((-1.0..=1.0).contains(&item_dinov2_i));
+    let agg_dinov2_i = scores_json["aggregates"]["qwen-image-2"]["dinov2_i"]["mean"]
+        .as_f64()
+        .expect("expected aggregate dinov2_i mean");
+    assert!((agg_dinov2_i - item_dinov2_i).abs() < 1e-6);
+    let scorecard_md =
+        std::fs::read_to_string(dir.path().join("out_dinov2/scorecard.md")).unwrap();
+    assert!(scorecard_md.contains("DINOv2-I"), "{scorecard_md}");
+    assert!(
+        scorecard_md.contains("**DINOv2:** `strassen:dinov2(vit-p4-h16-l2)`"),
+        "{scorecard_md}"
+    );
 }

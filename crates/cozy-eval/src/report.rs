@@ -8,6 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::EvalTrack;
+use crate::metrics::fid::DistributionReport;
 use crate::protocols::ProtocolReports;
 use crate::validity::{
     ComparisonReport, EvalProtocol, FailureFlag, GateVerdict, ItemEvalScore, MetricStats,
@@ -136,7 +137,7 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
             p.git_sha, p.runtime_version, p.machine, p.gpu_model
         ),
         format!(
-            "- **VLM Judge:** `{}`{} | **FaceID:** `{}` | **CLIP:** `{}`{} | **Protocol Digest:** `{}`",
+            "- **VLM Judge:** `{}`{} | **FaceID:** `{}` | **CLIP:** `{}`{}{} | **Protocol Digest:** `{}`",
             p.vlm_judge,
             if p.vlm_preset.is_empty() {
                 String::new()
@@ -153,6 +154,11 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 String::new()
             } else {
                 format!(" | **PickScore:** `{}`", p.pickscore_backend)
+            },
+            if p.dinov2_backend.is_empty() {
+                String::new()
+            } else {
+                format!(" | **DINOv2:** `{}`", p.dinov2_backend)
             },
             report.protocol_digest
         ),
@@ -182,6 +188,11 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         .aggregates
         .values()
         .any(|a| a.pick_score.is_some());
+    let has_dinov2_i = report.aggregates.values().any(|a| a.dinov2_i.is_some());
+    let has_dinov2_cons = report
+        .aggregates
+        .values()
+        .any(|a| a.dinov2_subject_consistency.is_some());
 
     lines.push("## Overall Leaderboard".to_owned());
     lines.push(String::new());
@@ -204,6 +215,12 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         }
         if has_pickscore {
             cols.push("PickScore");
+        }
+        if has_dinov2_i {
+            cols.push("DINOv2-I");
+        }
+        if has_dinov2_cons {
+            cols.push("DINOv2 Cons.");
         }
         cols.push("Subject Sim");
         if has_video {
@@ -270,6 +287,12 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         if has_pickscore {
             cells.push(fmt_stat(&s.pick_score, 2));
         }
+        if has_dinov2_i {
+            cells.push(fmt_stat(&s.dinov2_i, 3));
+        }
+        if has_dinov2_cons {
+            cells.push(fmt_stat(&s.dinov2_subject_consistency, 3));
+        }
         cells.push(fmt_stat(&s.subject_sim, 3));
         if has_video {
             cells.push(fmt_stat(&s.motion_energy, 3));
@@ -318,71 +341,91 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 .values()
                 .filter_map(|a| a.tracks.get(&track))
                 .any(|t| t.clip_i_sim.is_some() || t.clip_t_sim.is_some());
-            if track_has_clip {
-                lines.push("| Model | Pass | SC | PQ | O | CLIP-I | CLIP-T | Motion | T-SSIM | Flicker | Frozen | Blank | Subj Cons. | FaceID | FaceID Cons. | Audio RMS (dBFS) | Peak (dBFS) | Clip | Silence | AV Δ (s) | Avg Time (s) |".to_owned());
-                lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
-            } else {
-                lines.push("| Model | Pass | SC | PQ | O | Motion | T-SSIM | Flicker | Frozen | Blank | Subj Cons. | FaceID | FaceID Cons. | Audio RMS (dBFS) | Peak (dBFS) | Clip | Silence | AV Δ (s) | Avg Time (s) |".to_owned());
-                lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            let track_has_dinov2 = report
+                .aggregates
+                .values()
+                .filter_map(|a| a.tracks.get(&track))
+                .any(|t| t.dinov2_i.is_some() || t.dinov2_subject_consistency.is_some());
+            {
+                let mut cols = vec!["Model", "Pass", "SC", "PQ", "O"];
+                if track_has_clip {
+                    cols.push("CLIP-I");
+                    cols.push("CLIP-T");
+                }
+                if track_has_dinov2 {
+                    cols.push("DINOv2-I");
+                    cols.push("DINOv2 Cons.");
+                }
+                cols.extend([
+                    "Motion",
+                    "T-SSIM",
+                    "Flicker",
+                    "Frozen",
+                    "Blank",
+                    "Subj Cons.",
+                    "FaceID",
+                    "FaceID Cons.",
+                    "Audio RMS (dBFS)",
+                    "Peak (dBFS)",
+                    "Clip",
+                    "Silence",
+                    "AV Δ (s)",
+                    "Avg Time (s)",
+                ]);
+                lines.push(format!("| {} |", cols.join(" | ")));
+                let mut seps = vec!["---"];
+                seps.extend(std::iter::repeat_n("---:", cols.len().saturating_sub(1)));
+                lines.push(format!("|{}|", seps.join("|")));
             }
             for m in &models_sorted {
                 if let Some(t) = report.aggregates[*m].tracks.get(&track) {
+                    let mut cells = vec![
+                        format!("`{}`", md_cell(m)),
+                        format!("{}/{}", t.passed, t.total),
+                        fmt_stat(&t.vlm_sc, 2),
+                        fmt_stat(&t.vlm_pq, 2),
+                        format!("**{}**", fmt_stat(&t.vlm_overall, 2)),
+                    ];
                     if track_has_clip {
-                        lines.push(format!(
-                            "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-                            md_cell(m),
-                            t.passed,
-                            t.total,
-                            fmt_stat(&t.vlm_sc, 2),
-                            fmt_stat(&t.vlm_pq, 2),
-                            fmt_stat(&t.vlm_overall, 2),
-                            fmt_stat(&t.clip_i_sim, 3),
-                            fmt_stat(&t.clip_t_sim, 3),
-                            fmt_stat(&t.motion_energy, 3),
-                            fmt_stat(&t.temporal_ssim, 3),
-                            fmt_stat(&t.temporal_flicker, 4),
-                            fmt_stat(&t.frozen_frame_ratio, 3),
-                            fmt_stat(&t.blank_frame_ratio, 3),
-                            fmt_stat(&t.video_subject_consistency, 3),
-                            fmt_stat(&t.face_id, 3),
-                            fmt_stat(&t.face_id_consistency, 3),
-                            fmt_stat(&t.audio_rms_dbfs, 1),
-                            fmt_stat(&t.audio_peak_dbfs, 1),
-                            fmt_stat(&t.audio_clipping_ratio, 3),
-                            fmt_stat(&t.audio_silence_ratio, 3),
-                            fmt_stat(&t.av_duration_delta_s, 3),
-                            fmt_stat(&t.elapsed_s, 1),
-                        ));
-                    } else {
-                        lines.push(format!(
-                            "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-                            md_cell(m),
-                            t.passed,
-                            t.total,
-                            fmt_stat(&t.vlm_sc, 2),
-                            fmt_stat(&t.vlm_pq, 2),
-                            fmt_stat(&t.vlm_overall, 2),
-                            fmt_stat(&t.motion_energy, 3),
-                            fmt_stat(&t.temporal_ssim, 3),
-                            fmt_stat(&t.temporal_flicker, 4),
-                            fmt_stat(&t.frozen_frame_ratio, 3),
-                            fmt_stat(&t.blank_frame_ratio, 3),
-                            fmt_stat(&t.video_subject_consistency, 3),
-                            fmt_stat(&t.face_id, 3),
-                            fmt_stat(&t.face_id_consistency, 3),
-                            fmt_stat(&t.audio_rms_dbfs, 1),
-                            fmt_stat(&t.audio_peak_dbfs, 1),
-                            fmt_stat(&t.audio_clipping_ratio, 3),
-                            fmt_stat(&t.audio_silence_ratio, 3),
-                            fmt_stat(&t.av_duration_delta_s, 3),
-                            fmt_stat(&t.elapsed_s, 1),
-                        ));
+                        cells.push(fmt_stat(&t.clip_i_sim, 3));
+                        cells.push(fmt_stat(&t.clip_t_sim, 3));
                     }
+                    if track_has_dinov2 {
+                        cells.push(fmt_stat(&t.dinov2_i, 3));
+                        cells.push(fmt_stat(&t.dinov2_subject_consistency, 3));
+                    }
+                    cells.extend([
+                        fmt_stat(&t.motion_energy, 3),
+                        fmt_stat(&t.temporal_ssim, 3),
+                        fmt_stat(&t.temporal_flicker, 4),
+                        fmt_stat(&t.frozen_frame_ratio, 3),
+                        fmt_stat(&t.blank_frame_ratio, 3),
+                        fmt_stat(&t.video_subject_consistency, 3),
+                        fmt_stat(&t.face_id, 3),
+                        fmt_stat(&t.face_id_consistency, 3),
+                        fmt_stat(&t.audio_rms_dbfs, 1),
+                        fmt_stat(&t.audio_peak_dbfs, 1),
+                        fmt_stat(&t.audio_clipping_ratio, 3),
+                        fmt_stat(&t.audio_silence_ratio, 3),
+                        fmt_stat(&t.av_duration_delta_s, 3),
+                        fmt_stat(&t.elapsed_s, 1),
+                    ]);
+                    lines.push(format!("| {} |", cells.join(" | ")));
                 }
             }
         } else {
-            lines.push("| Model | Pass | SC | PQ | O | FaceID | CLIP-I | CLIP-T | Subject Sim | Mean SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
-            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            let track_has_dinov2 = report
+                .aggregates
+                .values()
+                .filter_map(|a| a.tracks.get(&track))
+                .any(|t| t.dinov2_i.is_some());
+            if track_has_dinov2 {
+                lines.push("| Model | Pass | SC | PQ | O | FaceID | CLIP-I | CLIP-T | DINOv2-I | Subject Sim | Mean SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
+                lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            } else {
+                lines.push("| Model | Pass | SC | PQ | O | FaceID | CLIP-I | CLIP-T | Subject Sim | Mean SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
+                lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            }
             for m in &models_sorted {
                 if let Some(t) = report.aggregates[*m].tracks.get(&track) {
                     let cp = t
@@ -395,22 +438,42 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                     } else {
                         "0".to_owned()
                     };
-                    lines.push(format!(
-                        "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} |",
-                        md_cell(m),
-                        t.passed,
-                        t.total,
-                        fmt_stat(&t.vlm_sc, 2),
-                        fmt_stat(&t.vlm_pq, 2),
-                        fmt_stat(&t.vlm_overall, 2),
-                        fmt_stat(&t.face_id, 3),
-                        fmt_stat(&t.clip_i_sim, 3),
-                        fmt_stat(&t.clip_t_sim, 3),
-                        fmt_stat(&t.subject_sim, 3),
-                        fmt_stat(&t.ssim_luma, 3),
-                        fmt_stat(&t.psnr_db, 2),
-                        cp_str,
-                    ));
+                    if track_has_dinov2 {
+                        lines.push(format!(
+                            "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} |",
+                            md_cell(m),
+                            t.passed,
+                            t.total,
+                            fmt_stat(&t.vlm_sc, 2),
+                            fmt_stat(&t.vlm_pq, 2),
+                            fmt_stat(&t.vlm_overall, 2),
+                            fmt_stat(&t.face_id, 3),
+                            fmt_stat(&t.clip_i_sim, 3),
+                            fmt_stat(&t.clip_t_sim, 3),
+                            fmt_stat(&t.dinov2_i, 3),
+                            fmt_stat(&t.subject_sim, 3),
+                            fmt_stat(&t.ssim_luma, 3),
+                            fmt_stat(&t.psnr_db, 2),
+                            cp_str,
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} |",
+                            md_cell(m),
+                            t.passed,
+                            t.total,
+                            fmt_stat(&t.vlm_sc, 2),
+                            fmt_stat(&t.vlm_pq, 2),
+                            fmt_stat(&t.vlm_overall, 2),
+                            fmt_stat(&t.face_id, 3),
+                            fmt_stat(&t.clip_i_sim, 3),
+                            fmt_stat(&t.clip_t_sim, 3),
+                            fmt_stat(&t.subject_sim, 3),
+                            fmt_stat(&t.ssim_luma, 3),
+                            fmt_stat(&t.psnr_db, 2),
+                            cp_str,
+                        ));
+                    }
                 }
             }
         }
@@ -654,6 +717,10 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
         .iter()
         .any(|m| m.clip_i_sim.is_some() || m.clip_t_sim.is_some());
     let has_pick_deltas = cmp.models.iter().any(|m| m.pick_score.is_some());
+    let has_dinov2_deltas = cmp
+        .models
+        .iter()
+        .any(|m| m.dinov2_i.is_some() || m.dinov2_subject_consistency.is_some());
 
     let mut lines = vec![
         "# Cozy Evaluation Regression Comparison".to_owned(),
@@ -681,6 +748,10 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
         }
         if has_pick_deltas {
             cols.push("PickScore Δ");
+        }
+        if has_dinov2_deltas {
+            cols.push("DINOv2-I Δ");
+            cols.push("DINOv2 Cons. Δ");
         }
         if has_video_deltas {
             cols.push("FaceID Cons. Δ");
@@ -722,6 +793,10 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
         }
         if has_pick_deltas {
             cells.push(fmt_d(&m.pick_score, 2));
+        }
+        if has_dinov2_deltas {
+            cells.push(fmt_d(&m.dinov2_i, 3));
+            cells.push(fmt_d(&m.dinov2_subject_consistency, 3));
         }
         if has_video_deltas {
             cells.push(fmt_d(&m.face_id_consistency, 3));
@@ -879,5 +954,28 @@ pub fn render_null_control_markdown(
     }
 
     lines.push(String::new());
+    lines.join("\n")
+}
+
+/// Render a [`DistributionReport`] (Clean-FID / DINOv2-FID & KID) as concise Markdown.
+pub fn render_distribution_markdown(report: &DistributionReport) -> String {
+    let lines = vec![
+        "# Cozy Distribution Drift Report (FID / KID)".to_owned(),
+        String::new(),
+        format!("- **Backbone:** `{}`", md_cell(&report.backbone)),
+        format!(
+            "- **Samples:** `real={}` | `gen={}` | **Feature Dim:** `{}`",
+            report.n_real, report.n_gen, report.feature_dim
+        ),
+        String::new(),
+        "| Metric | Value |".to_owned(),
+        "|---|---:|".to_owned(),
+        format!("| **FID** (lower is better) | **{:.4}** |", report.fid),
+        format!(
+            "| **KID** (mean ± std) | `{:.6} ± {:.6}` |",
+            report.kid_mean, report.kid_std
+        ),
+        String::new(),
+    ];
     lines.join("\n")
 }

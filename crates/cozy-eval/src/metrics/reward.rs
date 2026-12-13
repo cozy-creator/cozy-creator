@@ -23,6 +23,7 @@ use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use crate::manifest::EvalItem;
 use crate::metrics::clip::NativeClipScorer;
+use crate::metrics::dinov2::NativeDinov2Scorer;
 use crate::metrics::face_id::{FaceIdScorer, FaceIdStatus};
 use crate::metrics::ssim::{CopyPasteConfig, compute_copy_paste_report};
 use crate::metrics::video::{
@@ -441,6 +442,33 @@ impl<B: VlmJudgeBackend> RewardScorer for VlmRewardScorer<B> {
             breakdowns.push(ScoreBreakdown::checked(scalar, extra, notes)?);
         }
         Ok(breakdowns)
+    }
+}
+
+/// Native Strassen DINOv2 (DINOv2-I subject consistency + video temporal consistency)
+/// [`RewardScorer`] adapter sharing an [`Arc<NativeDinov2Scorer>`].
+pub struct Dinov2RewardScorer {
+    scorer: Arc<NativeDinov2Scorer>,
+}
+
+impl Dinov2RewardScorer {
+    pub fn new(scorer: Arc<NativeDinov2Scorer>) -> Self {
+        Self { scorer }
+    }
+}
+
+impl RewardScorer for Dinov2RewardScorer {
+    fn name(&self) -> &str {
+        self.scorer.name()
+    }
+
+    fn score(
+        &self,
+        item: &EvalItem,
+        output: &MediaOutput,
+        reference: Option<&RgbImage>,
+    ) -> Result<ScoreBreakdown> {
+        self.scorer.score(item, output, reference)
     }
 }
 

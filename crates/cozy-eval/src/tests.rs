@@ -1115,6 +1115,8 @@ fn make_scored_item(
         clip_i_sim: None,
         clip_t_sim: None,
         pick_score: None,
+        dinov2_i: None,
+        dinov2_subject_consistency: None,
         dpg: None,
         ocr: None,
         geneval: None,
@@ -1919,6 +1921,8 @@ fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
         clip_i_sim: None,
         clip_t_sim: None,
         pick_score: None,
+        dinov2_i: None,
+        dinov2_subject_consistency: None,
         dpg: None,
         ocr: None,
         geneval: None,
@@ -2227,6 +2231,8 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
         clip_i_sim: None,
         clip_t_sim: None,
         pick_score: None,
+        dinov2_i: None,
+        dinov2_subject_consistency: None,
         dpg: None,
         ocr: None,
         geneval: None,
@@ -2595,6 +2601,8 @@ fn fade_in_video_with_black_first_frame_is_not_flagged_degenerate() {
         clip_i_sim: None,
         clip_t_sim: None,
         pick_score: None,
+        dinov2_i: None,
+        dinov2_subject_consistency: None,
         dpg: None,
         ocr: None,
         geneval: None,
@@ -2691,6 +2699,7 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
                 temporal_flicker,
                 subject_consistency: 0.95,
                 face_id_consistency: Some(face_cons),
+                dinov2_subject_consistency: None,
                 audio: Some(AudioQualityMetrics {
                     has_audio: true,
                     audio_duration_s: Some(5.0),
@@ -2716,6 +2725,8 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
             clip_i_sim: None,
             clip_t_sim: None,
             pick_score: None,
+            dinov2_i: None,
+            dinov2_subject_consistency: None,
             dpg: None,
             ocr: None,
             geneval: None,
@@ -3415,6 +3426,8 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
         clip_i_sim: Some(diff_sim),
         clip_t_sim: Some(t_sim_1),
         pick_score: None,
+        dinov2_i: None,
+        dinov2_subject_consistency: None,
         dpg: None,
         ocr: None,
         geneval: None,
@@ -3657,6 +3670,8 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
             clip_i_sim: Some(clip_i),
             clip_t_sim: Some(clip_t),
             pick_score: None,
+            dinov2_i: None,
+            dinov2_subject_consistency: None,
             dpg: None,
             ocr: None,
             geneval: None,
@@ -4459,6 +4474,7 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
         temporal_flicker: 0.01,
         subject_consistency: 0.92,
         face_id_consistency: Some(0.88),
+        dinov2_subject_consistency: None,
         audio: Some(AudioQualityMetrics {
             has_audio: true,
             audio_duration_s: Some(5.0),
@@ -4842,4 +4858,833 @@ fn v2_adversarial_fixes_dpg_ocr_gedit_reward_arena_and_preset_drift() {
         "expected VLM rubric preset drift warning, got: {:?}",
         cmp.warnings
     );
+}
+
+// ============================================================================
+// Native Strassen DINOv2 & Pure-Rust Clean-FID / KID Tests
+// ============================================================================
+
+fn write_synthetic_dinov2_safetensors(
+    path: &Path,
+    cfg: &crate::metrics::dinov2::Dinov2Config,
+    src_pos_grid: usize,
+    prefix: &str,
+    use_w12_aliases: bool,
+) {
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let add = |out: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+               key: String,
+               shape: Vec<usize>,
+               seed: u64,
+               scale: f32| {
+        let numel: usize = shape.iter().product();
+        let mut vals = Vec::with_capacity(numel);
+        let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        for _ in 0..numel {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let u = ((state >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            vals.push(u * scale);
+        }
+        out.push((key, shape, vals));
+    };
+    let add_const = |out: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+                     key: String,
+                     shape: Vec<usize>,
+                     val: f32| {
+        let numel: usize = shape.iter().product();
+        out.push((key, shape, vec![val; numel]));
+    };
+
+    let h = cfg.hidden_size;
+    let inter = cfg.intermediate_size;
+    let p = cfg.patch_size;
+    let n_pos = 1 + src_pos_grid * src_pos_grid;
+
+    add(&mut tensors, format!("{prefix}embeddings.cls_token"), vec![1, 1, h], 11, 0.2);
+    if cfg.num_register_tokens > 0 {
+        add(
+            &mut tensors,
+            format!("{prefix}embeddings.register_tokens"),
+            vec![1, cfg.num_register_tokens, h],
+            12,
+            0.2,
+        );
+    }
+    // Include an unused mask_token to ensure key normalizer strips it cleanly.
+    add_const(&mut tensors, format!("{prefix}embeddings.mask_token"), vec![1, h], 0.0);
+    add(
+        &mut tensors,
+        format!("{prefix}embeddings.patch_embeddings.projection.weight"),
+        vec![h, cfg.num_channels, p, p],
+        13,
+        0.5,
+    );
+    if cfg.patch_bias {
+        add_const(
+            &mut tensors,
+            format!("{prefix}embeddings.patch_embeddings.projection.bias"),
+            vec![h],
+            0.0,
+        );
+    }
+    add(
+        &mut tensors,
+        format!("{prefix}embeddings.position_embeddings"),
+        vec![1, n_pos, h],
+        14,
+        0.25,
+    );
+
+    for l in 0..cfg.num_hidden_layers {
+        let lp = format!("{prefix}encoder.layer.{l}");
+        add_const(&mut tensors, format!("{lp}.norm1.weight"), vec![h], 1.0);
+        add_const(&mut tensors, format!("{lp}.norm1.bias"), vec![h], 0.0);
+        for (qkv, sd) in [("query", 20), ("key", 21), ("value", 22)] {
+            add(
+                &mut tensors,
+                format!("{lp}.attention.attention.{qkv}.weight"),
+                vec![h, h],
+                (l as u64 + 1) * 100 + sd,
+                0.5,
+            );
+            if cfg.qkv_bias {
+                add_const(
+                    &mut tensors,
+                    format!("{lp}.attention.attention.{qkv}.bias"),
+                    vec![h],
+                    0.0,
+                );
+            }
+        }
+        add(
+            &mut tensors,
+            format!("{lp}.attention.output.dense.weight"),
+            vec![h, h],
+            (l as u64 + 1) * 100 + 23,
+            0.5,
+        );
+        add_const(
+            &mut tensors,
+            format!("{lp}.attention.output.dense.bias"),
+            vec![h],
+            0.0,
+        );
+        add_const(
+            &mut tensors,
+            format!("{lp}.layer_scale1.lambda1"),
+            vec![h],
+            0.25,
+        );
+
+        add_const(&mut tensors, format!("{lp}.norm2.weight"), vec![h], 1.0);
+        add_const(&mut tensors, format!("{lp}.norm2.bias"), vec![h], 0.0);
+        if cfg.use_swiglu_ffn {
+            let (in_name, out_name) = if use_w12_aliases {
+                ("w12", "w3")
+            } else {
+                ("weights_in", "weights_out")
+            };
+            add(
+                &mut tensors,
+                format!("{lp}.mlp.{in_name}.weight"),
+                vec![2 * inter, h],
+                (l as u64 + 1) * 100 + 30,
+                0.4,
+            );
+            add_const(
+                &mut tensors,
+                format!("{lp}.mlp.{in_name}.bias"),
+                vec![2 * inter],
+                0.0,
+            );
+            add(
+                &mut tensors,
+                format!("{lp}.mlp.{out_name}.weight"),
+                vec![h, inter],
+                (l as u64 + 1) * 100 + 31,
+                0.4,
+            );
+            add_const(
+                &mut tensors,
+                format!("{lp}.mlp.{out_name}.bias"),
+                vec![h],
+                0.0,
+            );
+        } else {
+            add(
+                &mut tensors,
+                format!("{lp}.mlp.fc1.weight"),
+                vec![inter, h],
+                (l as u64 + 1) * 100 + 30,
+                0.4,
+            );
+            add_const(&mut tensors, format!("{lp}.mlp.fc1.bias"), vec![inter], 0.0);
+            add(
+                &mut tensors,
+                format!("{lp}.mlp.fc2.weight"),
+                vec![h, inter],
+                (l as u64 + 1) * 100 + 31,
+                0.4,
+            );
+            add_const(&mut tensors, format!("{lp}.mlp.fc2.bias"), vec![h], 0.0);
+        }
+        add_const(
+            &mut tensors,
+            format!("{lp}.layer_scale2.lambda1"),
+            vec![h],
+            0.25,
+        );
+    }
+
+    add_const(&mut tensors, format!("{prefix}layernorm.weight"), vec![h], 1.0);
+    add_const(&mut tensors, format!("{prefix}layernorm.bias"), vec![h], 0.0);
+
+    let refs: Vec<(&str, Vec<usize>, Vec<f32>)> = tensors
+        .iter()
+        .map(|(k, s, v)| (k.as_str(), s.clone(), v.clone()))
+        .collect();
+    write_synthetic_safetensors(path, &refs);
+}
+
+#[test]
+fn dinov2_preprocessor_and_2d_pos_embed_interpolation_invariants() {
+    use crate::metrics::dinov2::{
+        DINOV2_IMAGE_MEAN, DINOV2_IMAGE_STD, dinov2_shortest_edge_resize_hw,
+        interpolate_dinov2_pos_embeddings, preprocess_dinov2_image_rgb_u8,
+    };
+
+    // 1. Shortest-edge aspect-preserving resize geometry
+    assert_eq!(dinov2_shortest_edge_resize_hw(640, 320, 256).unwrap(), (256, 512));
+    assert_eq!(dinov2_shortest_edge_resize_hw(320, 640, 256).unwrap(), (512, 256));
+    assert_eq!(dinov2_shortest_edge_resize_hw(224, 224, 256).unwrap(), (256, 256));
+    assert!(dinov2_shortest_edge_resize_hw(0, 100, 256).is_err());
+    assert!(dinov2_shortest_edge_resize_hw(100, 100, 0).is_err());
+
+    // 2. Constant RGB image -> exact ImageNet normalized planar NCHW values
+    let rgb = vec![128u8; 32 * 48 * 3];
+    let chw = preprocess_dinov2_image_rgb_u8(&rgb, 48, 32, 20, 16).unwrap();
+    assert_eq!(chw.len(), 3 * 16 * 16);
+    let v = 128.0_f32 / 255.0;
+    for ch in 0..3 {
+        let expected = (v - DINOV2_IMAGE_MEAN[ch]) / DINOV2_IMAGE_STD[ch];
+        for px in 0..(16 * 16) {
+            let got = chw[ch * 256 + px];
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "ch={ch} px={px}: got {got} != expected {expected}"
+            );
+        }
+    }
+    assert!(preprocess_dinov2_image_rgb_u8(&rgb, 48, 32, 12, 16).is_err());
+    assert!(preprocess_dinov2_image_rgb_u8(&rgb[..10], 48, 32, 20, 16).is_err());
+
+    // 3. 2D position-embedding interpolation: 37x37 (518^2) -> 16x16 (224^2)
+    let hidden = 8;
+    let src_grid = 37;
+    let dst_grid = 16;
+    let mut src_pos = vec![0.0_f32; (1 + src_grid * src_grid) * hidden];
+    // Distinct CLS vector (with negative entries to verify unclamped preservation)
+    for (c, slot) in src_pos.iter_mut().enumerate().take(hidden) {
+        *slot = -2.5 + (c as f32) * 0.7;
+    }
+    // Channel 0: constant -3.25; channel 1: smooth X ramp in [-1.0, 1.0]; channel 2: smooth Y ramp
+    for y in 0..src_grid {
+        for x in 0..src_grid {
+            let base = (1 + y * src_grid + x) * hidden;
+            src_pos[base] = -3.25;
+            src_pos[base + 1] = -1.0 + 2.0 * (x as f32) / ((src_grid - 1) as f32);
+            src_pos[base + 2] = -1.0 + 2.0 * (y as f32) / ((src_grid - 1) as f32);
+            for c in 3..hidden {
+                src_pos[base + c] = 0.5 * ((x + y + c) as f32 / 40.0);
+            }
+        }
+    }
+
+    // Exact identity when src_grid == dst_grid
+    let same = interpolate_dinov2_pos_embeddings(&src_pos, src_grid, src_grid, hidden).unwrap();
+    assert_eq!(same, src_pos);
+
+    // Downsample 37x37 -> 16x16
+    let interp = interpolate_dinov2_pos_embeddings(&src_pos, src_grid, dst_grid, hidden).unwrap();
+    assert_eq!(interp.len(), (1 + dst_grid * dst_grid) * hidden);
+    // CLS token preserved verbatim
+    assert_eq!(&interp[..hidden], &src_pos[..hidden]);
+    // Constant negative channel stays constant (unclamped!)
+    for idx in 0..(dst_grid * dst_grid) {
+        let val = interp[(1 + idx) * hidden];
+        assert!(
+            (val - (-3.25)).abs() < 1e-4,
+            "constant pos-embed channel drifted at patch {idx}: {val}"
+        );
+    }
+    // Smooth X ramp remains strictly increasing across every row and includes negative values
+    for y in 0..dst_grid {
+        let first_x = interp[(1 + y * dst_grid) * hidden + 1];
+        assert!(first_x < -0.5, "expected negative left-edge pos embed, got {first_x}");
+        for x in 1..dst_grid {
+            let prev = interp[(1 + y * dst_grid + (x - 1)) * hidden + 1];
+            let cur = interp[(1 + y * dst_grid + x) * hidden + 1];
+            assert!(
+                cur > prev,
+                "expected strictly increasing X pos embed at row {y} col {x}: {prev} -> {cur}"
+            );
+        }
+    }
+    // Smooth Y ramp remains strictly increasing down every column
+    for x in 0..dst_grid {
+        for y in 1..dst_grid {
+            let prev = interp[(1 + (y - 1) * dst_grid + x) * hidden + 2];
+            let cur = interp[(1 + y * dst_grid + x) * hidden + 2];
+            assert!(
+                cur > prev,
+                "expected strictly increasing Y pos embed at col {x} row {y}: {prev} -> {cur}"
+            );
+        }
+    }
+
+    // Upsample 4x4 -> 8x8 preserves CLS and constant channel
+    let small_grid = 4;
+    let mut small = vec![1.75_f32; (1 + small_grid * small_grid) * 4];
+    small[0..4].copy_from_slice(&[-1.0, 2.0, -3.0, 4.0]);
+    let up = interpolate_dinov2_pos_embeddings(&small, small_grid, 8, 4).unwrap();
+    assert_eq!(up.len(), (1 + 64) * 4);
+    assert_eq!(&up[0..4], &[-1.0, 2.0, -3.0, 4.0]);
+    for &v in &up[4..] {
+        assert!((v - 1.75).abs() < 1e-4, "upsampled constant drifted: {v}");
+    }
+
+    // Rejects invalid dims / lengths
+    assert!(interpolate_dinov2_pos_embeddings(&small, 0, 4, 4).is_err());
+    assert!(interpolate_dinov2_pos_embeddings(&small, 4, 0, 4).is_err());
+    assert!(interpolate_dinov2_pos_embeddings(&small[..10], 4, 8, 4).is_err());
+}
+
+#[test]
+fn native_strassen_dinov2_safetensors_standard_registers_swiglu_and_interp_roundtrip() {
+    use std::sync::Arc as StdArc;
+
+    use crate::metrics::dinov2::{Dinov2Config, NativeDinov2Scorer};
+    use crate::metrics::fid::Dinov2DistributionScorer;
+    use crate::metrics::reward::{Dinov2RewardScorer, MediaOutput, RewardScorer};
+    use crate::metrics::similarity::DistributionScorer;
+    use crate::report::render_distribution_markdown;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Engine::cpu(SmArch::Sm89);
+    let img_grad = gradient_image(24, 24, 0);
+    let img_grad2 = gradient_image(24, 24, 60);
+    let img_checker = checkerboard_image(24, 24, 4, [240, 20, 20], [10, 220, 240]);
+
+    // 1. Standard ViT (0 registers, GELU MLP, native 4x4 pos grid)
+    let std_cfg = Dinov2Config::tiny_test(0, false);
+    let std_path = tmp.path().join("dinov2_std.safetensors");
+    write_synthetic_dinov2_safetensors(&std_path, &std_cfg, 4, "", false);
+    let std_scorer = NativeDinov2Scorer::from_safetensors_file(&std_path, engine.clone()).unwrap();
+    assert_eq!(std_scorer.config().hidden_size, 16);
+    assert_eq!(std_scorer.config().num_hidden_layers, 2);
+    assert_eq!(std_scorer.config().num_register_tokens, 0);
+    assert!(!std_scorer.config().use_swiglu_ffn);
+    assert_eq!(std_scorer.backend_label(), "strassen:dinov2(vit-p4-h16-l2)");
+
+    // Deterministic raw features + unit-norm embed_image
+    let f1 = std_scorer.extract_features(&img_grad).unwrap();
+    let f2 = std_scorer.extract_features(&img_grad).unwrap();
+    assert_eq!(f1.len(), 16);
+    assert_eq!(f1, f2);
+    assert!(f1.iter().all(|v| v.is_finite()));
+
+    let emb = std_scorer.embed_image(&img_grad).unwrap();
+    let norm: f64 = emb.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-4, "expected unit-norm DINOv2 embedding, got {norm}");
+
+    // DINOv2-I self-similarity == 1.0; distinct image < 1.0
+    let self_sim = std_scorer.dinov2_i(&img_grad, &img_grad).unwrap();
+    assert!((self_sim - 1.0).abs() < 1e-4, "expected DINOv2-I self-sim 1.0, got {self_sim}");
+    let diff_sim = std_scorer.dinov2_i(&img_grad, &img_checker).unwrap();
+    assert!((-1.0..=1.0).contains(&diff_sim));
+    assert!(diff_sim < 0.9999, "expected distinct image DINOv2-I < 1.0, got {diff_sim}");
+    assert_eq!(
+        std_scorer.score_subject_pair(&img_grad, &img_checker).unwrap(),
+        diff_sim
+    );
+
+    // DINOv2 video subject consistency
+    assert!(std_scorer.dinov2_video_consistency(&[]).is_err());
+    assert_eq!(
+        std_scorer
+            .dinov2_video_consistency(std::slice::from_ref(&img_grad))
+            .unwrap(),
+        1.0
+    );
+    let identical_frames = vec![img_grad.clone(), img_grad.clone(), img_grad.clone()];
+    let cons_same = std_scorer.dinov2_video_consistency(&identical_frames).unwrap();
+    assert!((cons_same - 1.0).abs() < 1e-4, "identical video frames cons={cons_same}");
+    let mixed_frames = vec![img_grad.clone(), img_checker.clone(), img_grad2.clone()];
+    let cons_mixed = std_scorer.dinov2_video_consistency(&mixed_frames).unwrap();
+    assert!((-1.0..=1.0).contains(&cons_mixed));
+    assert!(cons_mixed < 0.9999, "expected mixed frames cons < 1.0, got {cons_mixed}");
+
+    // 2. With-registers ViT (4 registers) + 2D pos-embedding interpolation (6x6 -> 4x4)
+    let reg_cfg = Dinov2Config::tiny_test(4, false);
+    let reg_path = tmp.path().join("dinov2_reg_interp.safetensors");
+    write_synthetic_dinov2_safetensors(&reg_path, &reg_cfg, 6, "dinov2.", false);
+    let reg_scorer = NativeDinov2Scorer::from_safetensors_file_with_image_size(
+        &reg_path,
+        Some(16),
+        engine.clone(),
+    )
+    .unwrap();
+    assert_eq!(reg_scorer.config().num_register_tokens, 4);
+    assert_eq!(reg_scorer.config().image_size, 16);
+    assert_eq!(reg_scorer.config().pos_grid_size, 4);
+    assert_eq!(
+        reg_scorer.backend_label(),
+        "strassen:dinov2(vit-p4-h16-l2-reg4)"
+    );
+    let reg_emb = reg_scorer.embed_image(&img_grad).unwrap();
+    let reg_norm: f64 = reg_emb
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    assert!((reg_norm - 1.0).abs() < 1e-4);
+    assert!((reg_scorer.dinov2_i(&img_grad, &img_grad).unwrap() - 1.0).abs() < 1e-4);
+
+    // 3. SwiGLU variant with timm/DINOv2 `w12`/`w3` aliases + 2 registers
+    let swiglu_cfg = Dinov2Config::tiny_test(2, true);
+    let swiglu_path = tmp.path().join("dinov2_swiglu.safetensors");
+    write_synthetic_dinov2_safetensors(&swiglu_path, &swiglu_cfg, 4, "model.", true);
+    let swiglu_scorer =
+        NativeDinov2Scorer::from_safetensors_file(&swiglu_path, engine.clone()).unwrap();
+    assert!(swiglu_scorer.config().use_swiglu_ffn);
+    assert_eq!(swiglu_scorer.config().num_register_tokens, 2);
+    let sw_emb = swiglu_scorer.embed_image(&img_checker).unwrap();
+    let sw_norm: f64 = sw_emb
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    assert!((sw_norm - 1.0).abs() < 1e-4);
+
+    // 4. RewardScorer (Image + Video) and Dinov2DistributionScorer
+    let img_grad_path = tmp.path().join("grad.png");
+    std::fs::write(
+        &img_grad_path,
+        strassen_media::encode_png_rgb(&img_grad.data, 24, 24).unwrap(),
+    )
+    .unwrap();
+    let std_arc = StdArc::new(std_scorer);
+    let reward = Dinov2RewardScorer::new(std_arc.clone());
+    assert_eq!(reward.name(), "dinov2");
+    let item = default_benchmark_suite().items[0].clone();
+    let img_media = MediaOutput::Image(img_grad_path.clone());
+    let bd_no_ref = reward.score(&item, &img_media, None).unwrap();
+    assert_eq!(bd_no_ref.scalar, 0.0);
+    assert!(bd_no_ref.notes.is_some());
+    let bd_with_ref = reward.score(&item, &img_media, Some(&img_grad)).unwrap();
+    assert!((bd_with_ref.scalar - 1.0).abs() < 1e-4);
+    assert!((bd_with_ref.components["dinov2_i"] - 1.0).abs() < 1e-4);
+
+    let vid_media = MediaOutput::Video {
+        path: tmp.path().join("unused.mp4"),
+        keyframes: mixed_frames.clone(),
+    };
+    let bd_vid = reward.score(&item, &vid_media, Some(&img_grad)).unwrap();
+    assert!((0.0..=1.0).contains(&bd_vid.scalar));
+    assert!(bd_vid.components.contains_key("dinov2_i"));
+    assert!(bd_vid.components.contains_key("dinov2_video_consistency"));
+
+    // Dinov2DistributionScorer (identical sets -> FID ~ 0; shifted sets -> FID > 0)
+    let dist_scorer = Dinov2DistributionScorer::new(std_arc.clone()).with_kid_params(4, 3);
+    let set_a = [&img_grad, &img_grad2, &img_checker];
+    let set_b = [
+        &img_checker,
+        &checkerboard_image(24, 24, 2, [20, 200, 30], [200, 30, 200]),
+        &checkerboard_image(24, 24, 6, [10, 10, 240], [240, 240, 10]),
+    ];
+    let rep_same = dist_scorer.compute_report(&set_a, &set_a).unwrap();
+    assert_eq!(rep_same.n_real, 3);
+    assert_eq!(rep_same.n_gen, 3);
+    assert_eq!(rep_same.feature_dim, 16);
+    assert!(rep_same.fid.abs() < 1e-5, "identical sets FID={}", rep_same.fid);
+    let fid_diff = dist_scorer.score_distribution(&set_a, &set_b).unwrap();
+    assert!(fid_diff > 1e-4, "distinct sets expected FID > 0, got {fid_diff}");
+    let dist_md = render_distribution_markdown(&rep_same);
+    assert!(dist_md.contains("Cozy Distribution Drift Report"));
+    assert!(dist_md.contains("strassen:dinov2(vit-p4-h16-l2)"));
+
+    // 5. EvalReport aggregation, scorecard rendering, and compare_reports DINOv2 backend drift
+    let make_dinov2_report = |backend: &str, dinov2_i_val: f64, dinov2_cons_val: f64| {
+        let mut row = make_scored_item("m1", EvalTrack::VideoGeneration, "vid_01", 8.5, 8.5, None, false);
+        row.dinov2_i = Some(dinov2_i_val);
+        row.dinov2_subject_consistency = Some(dinov2_cons_val);
+        row.video = Some(crate::metrics::video::VideoQualityMetrics {
+            frame_count: 3,
+            width: 24,
+            height: 24,
+            video_duration_s: Some(1.0),
+            motion_energy: 0.12,
+            mean_temporal_ssim: 0.91,
+            temporal_flicker: 0.01,
+            frozen_frame_ratio: 0.0,
+            blank_frame_ratio: 0.0,
+            subject_consistency: 0.90,
+            face_id_consistency: None,
+            dinov2_subject_consistency: Some(dinov2_cons_val),
+            audio: None,
+        });
+        let mut proto = EvalProtocol::new(
+            "dinov2_suite",
+            EvalLane::QualityBenchmark,
+            vec![ChangeKind::NewWeights],
+            42,
+        );
+        proto.dinov2_backend = backend.to_owned();
+        let models = vec!["m1".to_owned()];
+        let agg = aggregate_report(std::slice::from_ref(&row), &models, &BTreeMap::new());
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        EvalReport::build(
+            proto,
+            models,
+            vec![EvalTrack::VideoGeneration],
+            agg,
+            gate,
+            vec![row],
+        )
+        .unwrap()
+    };
+
+    let rep1 = make_dinov2_report(std_arc.backend_label(), 0.72, 0.85);
+    let rep2 = make_dinov2_report(reg_scorer.backend_label(), 0.84, 0.91);
+    let md = render_markdown_scorecard(&rep1);
+    assert!(md.contains("**DINOv2:** `strassen:dinov2(vit-p4-h16-l2)`"), "{md}");
+    assert!(md.contains("DINOv2-I"), "{md}");
+    assert!(md.contains("DINOv2 Cons."), "{md}");
+
+    let cmp = compare_reports(&rep1, &rep2, &ComparisonConfig::default()).unwrap();
+    assert!(
+        cmp.warnings
+            .iter()
+            .any(|w| w.contains("DINOv2 backend drift")),
+        "expected DINOv2 backend drift warning, got {:?}",
+        cmp.warnings
+    );
+    let delta_i = cmp.models[0].dinov2_i.as_ref().unwrap();
+    assert!((delta_i.delta - 0.12).abs() < 1e-6);
+    let delta_c = cmp.models[0].dinov2_subject_consistency.as_ref().unwrap();
+    assert!((delta_c.delta - 0.06).abs() < 1e-6);
+    let cmp_md = render_comparison_markdown(&cmp);
+    assert!(cmp_md.contains("DINOv2-I Δ"), "{cmp_md}");
+    assert!(cmp_md.contains("DINOv2 Cons. Δ"), "{cmp_md}");
+
+    // 6. Key collision & hidden_size mismatch rejection
+    let dup_path = tmp.path().join("dinov2_collision.safetensors");
+    write_synthetic_safetensors(
+        &dup_path,
+        &[
+            ("embeddings.cls_token", vec![1, 1, 16], vec![0.0; 16]),
+            ("dinov2.embeddings.cls_token", vec![1, 1, 16], vec![0.0; 16]),
+        ],
+    );
+    let dup_err = NativeDinov2Scorer::from_safetensors_file(&dup_path, engine.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        dup_err.contains("collision"),
+        "expected key collision error, got: {dup_err}"
+    );
+
+    let mismatch_path = tmp.path().join("dinov2_hidden_mismatch.safetensors");
+    write_synthetic_safetensors(
+        &mismatch_path,
+        &[
+            (
+                "embeddings.patch_embeddings.projection.weight",
+                vec![16, 3, 4, 4],
+                vec![0.1; 16 * 3 * 4 * 4],
+            ),
+            ("embeddings.position_embeddings", vec![1, 17, 32], vec![0.1; 17 * 32]),
+            ("encoder.layer.0.mlp.fc1.weight", vec![32, 16], vec![0.1; 32 * 16]),
+        ],
+    );
+    let mismatch_err = NativeDinov2Scorer::from_safetensors_file(&mismatch_path, engine)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        mismatch_err.contains("hidden_size mismatch"),
+        "expected hidden_size mismatch error, got: {mismatch_err}"
+    );
+}
+
+#[test]
+fn frechet_distance_and_kid_mathematical_ground_truth_and_edge_cases() {
+    use crate::metrics::fid::{
+        DistributionReport, compute_mean_and_covariance, frechet_distance,
+        frechet_distance_from_stats, kernel_inception_distance, symmetric_eigendecomposition,
+        symmetric_eigenvalues,
+    };
+
+    // 1. Symmetric eigendecomposition reconstruction & orthonormality on dense 5x5 symmetric matrix
+    let dim5 = 5;
+    let a5: Vec<f64> = vec![
+        6.0, 2.0, -1.0, 0.5, 1.2,
+        2.0, 5.0, 1.5, -0.8, 0.3,
+        -1.0, 1.5, 4.0, 1.1, -0.4,
+        0.5, -0.8, 1.1, 3.5, 0.9,
+        1.2, 0.3, -0.4, 0.9, 2.8,
+    ];
+    let (evals5, qt5) = symmetric_eigendecomposition(&a5, dim5).unwrap();
+    let evals5_only = symmetric_eigenvalues(&a5, dim5).unwrap();
+    let mut s1 = evals5.clone();
+    let mut s2 = evals5_only.clone();
+    s1.sort_by(f64::total_cmp);
+    s2.sort_by(f64::total_cmp);
+    for (x, y) in s1.iter().zip(s2.iter()) {
+        assert!((x - y).abs() < 1e-11, "eigenvalue mismatch: {x} vs {y}");
+    }
+    // Check Q^T Q = I and Q diag(evals) Q^T = A
+    for i in 0..dim5 {
+        for j in 0..dim5 {
+            let mut dot = 0.0;
+            let mut recon = 0.0;
+            for k in 0..dim5 {
+                dot += qt5[i * dim5 + k] * qt5[j * dim5 + k];
+                recon += qt5[k * dim5 + i] * evals5[k] * qt5[k * dim5 + j];
+            }
+            let expected_eye = if i == j { 1.0 } else { 0.0 };
+            assert!((dot - expected_eye).abs() < 1e-11, "Q not orthonormal at ({i},{j}): {dot}");
+            assert!(
+                (recon - a5[i * dim5 + j]).abs() < 1e-10,
+                "A reconstruction mismatch at ({i},{j}): {recon} vs {}",
+                a5[i * dim5 + j]
+            );
+        }
+    }
+    assert!(symmetric_eigenvalues(&[1.0, f64::NAN, f64::NAN, 1.0], 2).is_err());
+    assert!(symmetric_eigendecomposition(&[1.0, f64::INFINITY, f64::INFINITY, 1.0], 2).is_err());
+
+    // 2. Closed-form 1D Gaussian FID = (mu1 - mu2)^2 + (sigma1 - sigma2)^2
+    let fid_1d = frechet_distance_from_stats(&[1.5], &[4.0], &[-0.5], &[9.0]).unwrap();
+    // (1.5 - (-0.5))^2 + (2 - 3)^2 = 4 + 1 = 5.0
+    assert!((fid_1d - 5.0).abs() < 1e-11, "1D FID={fid_1d}");
+
+    // 3. Closed-form 2D diagonal Gaussian FID
+    let fid_2d_diag = frechet_distance_from_stats(
+        &[1.0, 2.0],
+        &[4.0, 0.0, 0.0, 9.0],
+        &[4.0, -2.0],
+        &[1.0, 0.0, 0.0, 16.0],
+    )
+    .unwrap();
+    // ||dmu||^2 = 9 + 16 = 25; (2 - 1)^2 + (3 - 4)^2 = 1 + 1 = 2; total = 27.0
+    assert!((fid_2d_diag - 27.0).abs() < 1e-10, "2D diag FID={fid_2d_diag}");
+
+    // 4. Non-commuting 2D SPD Gaussians (Sigma_r * Sigma_g != Sigma_g * Sigma_r):
+    //    For any 2x2 SPD A, B: Tr((AB)^{1/2}) = sqrt(Tr(AB) + 2*sqrt(det(A)*det(B))).
+    let mu_r: [f64; 2] = [0.5, -1.25];
+    let mu_g: [f64; 2] = [-1.0, 0.75];
+    let cov_r: [f64; 4] = [4.0, 1.5, 1.5, 2.0];
+    let cov_g: [f64; 4] = [3.0, -1.2, -1.2, 5.0];
+    // Verify non-commutativity: (cov_r * cov_g)[0,1] != (cov_g * cov_r)[0,1]
+    assert!(((4.0_f64 * (-1.2) + 1.5 * 5.0) - (3.0 * 1.5 + (-1.2) * 2.0)).abs() > 0.1);
+    let tr_ab: f64 = 4.0 * 3.0 + 2.0 * (1.5 * (-1.2)) + 2.0 * 5.0;
+    let det_a: f64 = 4.0 * 2.0 - 1.5 * 1.5;
+    let det_b: f64 = 3.0 * 5.0 - (-1.2) * (-1.2);
+    let exact_tr_sqrt = (tr_ab + 2.0 * (det_a * det_b).sqrt()).sqrt();
+    let exact_fid_2d = (mu_r[0] - mu_g[0]).powi(2)
+        + (mu_r[1] - mu_g[1]).powi(2)
+        + (4.0 + 2.0)
+        + (3.0 + 5.0)
+        - 2.0 * exact_tr_sqrt;
+    let got_fid_2d = frechet_distance_from_stats(&mu_r, &cov_r, &mu_g, &cov_g).unwrap();
+    assert!(
+        (got_fid_2d - exact_fid_2d).abs() < 1e-10,
+        "non-commuting 2D FID mismatch: got={got_fid_2d}, exact={exact_fid_2d}"
+    );
+    // Symmetry: FID(P, Q) == FID(Q, P)
+    let got_fid_2d_rev = frechet_distance_from_stats(&mu_g, &cov_g, &mu_r, &cov_r).unwrap();
+    assert!((got_fid_2d - got_fid_2d_rev).abs() < 1e-10);
+
+    // 5. Tiny negative numerical eigenvalue (> -1e-7) clamped to 0.0; strongly indefinite rejected
+    let cov_tiny_neg = [1.0, 0.0, 0.0, -5e-8];
+    let fid_clamped =
+        frechet_distance_from_stats(&[0.0, 0.0], &cov_tiny_neg, &[0.0, 0.0], &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+    assert!(fid_clamped.abs() < 1e-6, "expected clamped FID ~0, got {fid_clamped}");
+    assert!(
+        frechet_distance_from_stats(
+            &[0.0, 0.0],
+            &[1.0, 0.0, 0.0, -1e-2],
+            &[0.0, 0.0],
+            &[1.0, 0.0, 0.0, 1.0]
+        )
+        .is_err()
+    );
+
+    // 6. Feature-set FID: identical -> 0, pure shift -> ||delta||^2, low-rank (N < D)
+    let mut real_feats = Vec::new();
+    let mut state = 0x1234_5678_9ABC_DEF0_u64;
+    let mut next_f = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((state >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
+    };
+    for _ in 0..8 {
+        real_feats.push((0..16).map(|_| next_f()).collect::<Vec<f64>>());
+    }
+    let fid_ident = frechet_distance(&real_feats, &real_feats).unwrap();
+    assert!(fid_ident.abs() < 1e-9, "identical feature sets FID={fid_ident}");
+
+    let delta: Vec<f64> = (0..16).map(|i| 0.25 * (i as f64 + 1.0)).collect();
+    let delta_norm_sq: f64 = delta.iter().map(|d| d * d).sum();
+    let shifted_feats: Vec<Vec<f64>> = real_feats
+        .iter()
+        .map(|row| row.iter().zip(delta.iter()).map(|(&x, &d)| x + d).collect())
+        .collect();
+    let fid_shift = frechet_distance(&real_feats, &shifted_feats).unwrap();
+    assert!(
+        (fid_shift - delta_norm_sq).abs() < 1e-8,
+        "shifted FID={fid_shift} != ||delta||^2={delta_norm_sq}"
+    );
+    let (mu_check, cov_check) = compute_mean_and_covariance(&real_feats).unwrap();
+    assert_eq!(mu_check.len(), 16);
+    assert_eq!(cov_check.len(), 16 * 16);
+
+    // 7. D = 128 SPD accuracy & speed test using orthogonal Householder rotation Q = I - 2 u u^T
+    let d128 = 128usize;
+    let mut u = vec![0.0_f64; d128];
+    let mut u_norm_sq = 0.0_f64;
+    for (i, slot) in u.iter_mut().enumerate() {
+        let v = ((i as f64 * 0.37).sin()) + 0.25;
+        *slot = v;
+        u_norm_sq += v * v;
+    }
+    let inv_u = 1.0 / u_norm_sq.sqrt();
+    for slot in &mut u {
+        *slot *= inv_u;
+    }
+    // Build Q * diag(lam_a) * Q^T and Q * diag(lam_b) * Q^T (dense SPD, known analytical FID)
+    let mut q = vec![0.0_f64; d128 * d128];
+    for i in 0..d128 {
+        for j in 0..d128 {
+            q[i * d128 + j] = (if i == j { 1.0 } else { 0.0 }) - 2.0 * u[i] * u[j];
+        }
+    }
+    let lam_a: Vec<f64> = (0..d128).map(|i| 0.5 + 0.05 * (i as f64)).collect();
+    let lam_b: Vec<f64> = (0..d128).map(|i| 1.2 + 0.03 * ((d128 - i) as f64)).collect();
+    let mut cov_a = vec![0.0_f64; d128 * d128];
+    let mut cov_b = vec![0.0_f64; d128 * d128];
+    for i in 0..d128 {
+        for j in i..d128 {
+            let mut sa = 0.0;
+            let mut sb = 0.0;
+            for k in 0..d128 {
+                let qik_qjk = q[i * d128 + k] * q[j * d128 + k];
+                sa += lam_a[k] * qik_qjk;
+                sb += lam_b[k] * qik_qjk;
+            }
+            cov_a[i * d128 + j] = sa;
+            cov_a[j * d128 + i] = sa;
+            cov_b[i * d128 + j] = sb;
+            cov_b[j * d128 + i] = sb;
+        }
+    }
+    let mu_a: Vec<f64> = (0..d128).map(|i| (i as f64) * 0.01).collect();
+    let mu_b: Vec<f64> = (0..d128).map(|i| (i as f64) * 0.01 + 0.1).collect();
+    let exact_128 = (d128 as f64) * 0.01
+        + lam_a
+            .iter()
+            .zip(lam_b.iter())
+            .map(|(&a, &b)| (a.sqrt() - b.sqrt()).powi(2))
+            .sum::<f64>();
+    let got_128 = frechet_distance_from_stats(&mu_a, &cov_a, &mu_b, &cov_b).unwrap();
+    assert!(
+        (got_128 - exact_128).abs() < 1e-6,
+        "D=128 SPD FID mismatch: got={got_128}, exact={exact_128}"
+    );
+
+    // 7b. Rank-deficient N << D (N = 16, D = 256 -> >= 241 exact zero eigenvalues):
+    //     must converge quickly without QL stall and yield exact identical (~0) & shifted (||delta||^2) FID.
+    let mut low_rank_real = Vec::with_capacity(16);
+    for _ in 0..16 {
+        low_rank_real.push((0..256).map(|_| next_f()).collect::<Vec<f64>>());
+    }
+    let fid_lr_ident = frechet_distance(&low_rank_real, &low_rank_real).unwrap();
+    assert!(
+        fid_lr_ident.abs() < 1e-7,
+        "rank-deficient N=16, D=256 identical FID={fid_lr_ident}"
+    );
+    let lr_delta: Vec<f64> = (0..256).map(|i| 0.05 * ((i % 7) as f64 - 3.0)).collect();
+    let lr_delta_sq: f64 = lr_delta.iter().map(|d| d * d).sum();
+    let low_rank_shifted: Vec<Vec<f64>> = low_rank_real
+        .iter()
+        .map(|row| row.iter().zip(lr_delta.iter()).map(|(&x, &d)| x + d).collect())
+        .collect();
+    let fid_lr_shift = frechet_distance(&low_rank_real, &low_rank_shifted).unwrap();
+    assert!(
+        (fid_lr_shift - lr_delta_sq).abs() < 1e-6,
+        "rank-deficient N=16, D=256 shifted FID={fid_lr_shift} != ||delta||^2={lr_delta_sq}"
+    );
+
+    // 8. Unbiased Polynomial-Kernel KID: identical -> ~0, shifted -> positive, deterministic
+    let const_set = vec![vec![1.0, -0.5, 0.25, 0.75]; 10];
+    let (kid_const_m, kid_const_s) =
+        kernel_inception_distance(&const_set, &const_set, 10, 10).unwrap();
+    assert!(kid_const_m.abs() < 1e-12, "identical const KID mean={kid_const_m}");
+    assert_eq!(kid_const_s, 0.0);
+
+    // Two independent draws from the same uniform [-1, 1]^8 distribution -> KID close to 0
+    let mut draw_a = Vec::with_capacity(40);
+    let mut draw_b = Vec::with_capacity(40);
+    for _ in 0..40 {
+        draw_a.push((0..8).map(|_| next_f()).collect::<Vec<f64>>());
+        draw_b.push((0..8).map(|_| next_f()).collect::<Vec<f64>>());
+    }
+    let (kid_same_1, kid_same_std_1) = kernel_inception_distance(&draw_a, &draw_b, 20, 20).unwrap();
+    let (kid_same_2, kid_same_std_2) = kernel_inception_distance(&draw_a, &draw_b, 20, 20).unwrap();
+    assert_eq!(kid_same_1, kid_same_2);
+    assert_eq!(kid_same_std_1, kid_same_std_2);
+    assert!(
+        kid_same_1.abs() < 0.05,
+        "expected same-distribution KID ~0, got {kid_same_1}"
+    );
+    assert!(kid_same_std_1 >= 0.0);
+
+    // Shifted distribution -> strictly positive KID
+    let draw_shifted: Vec<Vec<f64>> = draw_b
+        .iter()
+        .map(|row| row.iter().map(|&v| v + 1.5).collect())
+        .collect();
+    let (kid_shift, kid_shift_std) =
+        kernel_inception_distance(&draw_a, &draw_shifted, 20, 20).unwrap();
+    assert!(
+        kid_shift > 0.2,
+        "expected shifted distribution KID > 0.2, got {kid_shift}"
+    );
+    assert!(kid_shift_std.is_finite() && kid_shift_std >= 0.0);
+
+    let rep = DistributionReport::from_features("test-backbone", &draw_a, &draw_shifted, 10, 20)
+        .unwrap();
+    assert_eq!(rep.n_real, 40);
+    assert_eq!(rep.n_gen, 40);
+    assert_eq!(rep.feature_dim, 8);
+    assert!(rep.fid > 10.0);
+    assert!(rep.kid_mean > 0.2);
+
+    // 9. Error handling on invalid inputs
+    let one_sample = vec![vec![1.0, 2.0]];
+    let two_samples = vec![vec![1.0, 2.0], vec![3.0, 4.0]];
+    let wrong_dim = vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]];
+    let with_nan = vec![vec![1.0, f64::NAN], vec![3.0, 4.0]];
+    let with_inf = vec![vec![1.0, f64::INFINITY], vec![3.0, 4.0]];
+    assert!(frechet_distance(&one_sample, &two_samples).is_err());
+    assert!(frechet_distance(&two_samples, &one_sample).is_err());
+    assert!(frechet_distance(&two_samples, &wrong_dim).is_err());
+    assert!(frechet_distance(&with_nan, &two_samples).is_err());
+    assert!(frechet_distance(&two_samples, &with_inf).is_err());
+    assert!(kernel_inception_distance(&one_sample, &two_samples, 5, 2).is_err());
+    assert!(kernel_inception_distance(&two_samples, &wrong_dim, 5, 2).is_err());
+    assert!(kernel_inception_distance(&with_nan, &two_samples, 5, 2).is_err());
+    assert!(kernel_inception_distance(&two_samples, &with_inf, 5, 2).is_err());
+    assert!(kernel_inception_distance(&two_samples, &two_samples, 0, 2).is_err());
+    assert!(kernel_inception_distance(&two_samples, &two_samples, 5, 1).is_err());
 }

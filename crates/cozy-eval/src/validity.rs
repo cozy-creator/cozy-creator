@@ -47,6 +47,8 @@ pub struct EvalProtocol {
     pub clip_backend: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pickscore_backend: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dinov2_backend: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metric_impls: BTreeMap<String, String>,
 }
@@ -81,6 +83,7 @@ impl EvalProtocol {
             face_id_backend: "disabled".to_owned(),
             clip_backend: "disabled".to_owned(),
             pickscore_backend: String::new(),
+            dinov2_backend: String::new(),
             metric_impls: BTreeMap::new(),
         }
     }
@@ -181,6 +184,10 @@ pub struct ItemEvalScore {
     pub clip_t_sim: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinov2_i: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinov2_subject_consistency: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpg: Option<DpgItemResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +320,10 @@ pub struct TrackAggregate {
     pub clip_t_sim: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick_score: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinov2_i: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinov2_subject_consistency: Option<MetricStats>,
     pub ssim_luma: Option<MetricStats>,
     pub psnr_db: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +374,10 @@ pub struct ModelAggregate {
     pub clip_t_sim: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick_score: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinov2_i: Option<MetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinov2_subject_consistency: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_energy: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -469,6 +484,18 @@ pub fn aggregate_report(
                 pick_score: MetricStats::from_values(
                     &ok_items.iter().filter_map(|r| r.pick_score).collect::<Vec<_>>(),
                 ),
+                dinov2_i: MetricStats::from_values(
+                    &ok_items.iter().filter_map(|r| r.dinov2_i).collect::<Vec<_>>(),
+                ),
+                dinov2_subject_consistency: MetricStats::from_values(
+                    &ok_items
+                        .iter()
+                        .filter_map(|r| {
+                            r.dinov2_subject_consistency
+                                .or_else(|| r.video.as_ref().and_then(|v| v.dinov2_subject_consistency))
+                        })
+                        .collect::<Vec<_>>(),
+                ),
                 motion_energy: MetricStats::from_values(
                     &ok_items
                         .iter()
@@ -571,6 +598,18 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
         ),
         pick_score: MetricStats::from_values(
             &ok_items.iter().filter_map(|r| r.pick_score).collect::<Vec<_>>(),
+        ),
+        dinov2_i: MetricStats::from_values(
+            &ok_items.iter().filter_map(|r| r.dinov2_i).collect::<Vec<_>>(),
+        ),
+        dinov2_subject_consistency: MetricStats::from_values(
+            &ok_items
+                .iter()
+                .filter_map(|r| {
+                    r.dinov2_subject_consistency
+                        .or_else(|| r.video.as_ref().and_then(|v| v.dinov2_subject_consistency))
+                })
+                .collect::<Vec<_>>(),
         ),
         ssim_luma: MetricStats::from_values(
             &ok_items
@@ -1104,6 +1143,10 @@ pub struct ModelComparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick_score: Option<MetricDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinov2_i: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinov2_subject_consistency: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_id_consistency: Option<MetricDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_energy: Option<MetricDelta>,
@@ -1229,6 +1272,21 @@ pub fn compare_reports(
             "PickScore backend drift: baseline={base_pick_backend} vs candidate={cand_pick_backend}"
         ));
     }
+    let base_dinov2_backend = if baseline.protocol.dinov2_backend.is_empty() {
+        "disabled"
+    } else {
+        baseline.protocol.dinov2_backend.as_str()
+    };
+    let cand_dinov2_backend = if candidate.protocol.dinov2_backend.is_empty() {
+        "disabled"
+    } else {
+        candidate.protocol.dinov2_backend.as_str()
+    };
+    if base_dinov2_backend != cand_dinov2_backend {
+        warnings.push(format!(
+            "DINOv2 backend drift: baseline={base_dinov2_backend} vs candidate={cand_dinov2_backend}"
+        ));
+    }
     if baseline.protocol.metric_impls != candidate.protocol.metric_impls {
         warnings.push(format!(
             "metric implementation version drift: baseline={:?} vs candidate={:?}",
@@ -1291,6 +1349,17 @@ pub fn compare_reports(
             _ => None,
         };
         let pick_score = match (&base.pick_score, &cand.pick_score) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let dinov2_i = match (&base.dinov2_i, &cand.dinov2_i) {
+            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
+            _ => None,
+        };
+        let dinov2_subject_consistency = match (
+            &base.dinov2_subject_consistency,
+            &cand.dinov2_subject_consistency,
+        ) {
             (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
             _ => None,
         };
@@ -1461,6 +1530,8 @@ pub fn compare_reports(
             clip_i_sim,
             clip_t_sim,
             pick_score,
+            dinov2_i,
+            dinov2_subject_consistency,
             face_id_consistency,
             motion_energy,
             temporal_ssim,
