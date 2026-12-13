@@ -694,7 +694,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                             decoded_refs: &[(u32, u32, Vec<u8>)],
                             peak: &mut u64|
      -> Result<(flux_2::EncodedReferences, Option<Vec<u8>>)> {
-        let mut enc_ctx = StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?;
+        let enc_ctx = StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?;
         let ref_slices: Vec<(&[u8], u32, u32)> = decoded_refs
             .iter()
             .map(|(w, h, rgb)| (rgb.as_slice(), *w, *h))

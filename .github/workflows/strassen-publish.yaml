@@ -757,7 +757,8 @@ jobs:
               @{ Path = "cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.2.51-archive.zip"; Sha256 = "02892bd6bc7ec832c5fc6fc794491803166ee8455bd87d52976c4b195b76c8e7" },
               @{ Path = "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.2.27-archive.zip"; Sha256 = "fb61bbca384ea9e5722f3b77cfdd635c916f33593d187562510ce14831aa629a" },
               @{ Path = "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.2.51-archive.zip"; Sha256 = "ef2a24cf40f9394e2f13df5a8a7315c65325103006a53692cd12b8c48431e372" },
-              @{ Path = "libnvfatbin/windows-x86_64/libnvfatbin-windows-x86_64-13.2.51-archive.zip"; Sha256 = "f566db14bf16c4a0400e2f93378e2adb11cfac63da2cefc34274093326f30b5a" }
+              @{ Path = "libnvfatbin/windows-x86_64/libnvfatbin-windows-x86_64-13.2.51-archive.zip"; Sha256 = "f566db14bf16c4a0400e2f93378e2adb11cfac63da2cefc34274093326f30b5a" },
+              @{ Path = "cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-13.2.51-archive.zip"; Sha256 = "9330874f32cf8238deb1f71835642d95c57477bd040a0aef4e1d16efa4f0a977" }
             )
           }
 
@@ -790,6 +791,9 @@ jobs:
             }
             if (-not (Test-Path -LiteralPath (Join-Path $CudaRoot "include\crt\host_config.h") -PathType Leaf)) {
               throw "include\crt\host_config.h not found under $CudaRoot"
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path $CudaRoot "include\nvml.h") -PathType Leaf)) {
+              throw "include\nvml.h not found under $CudaRoot"
             }
           }
 

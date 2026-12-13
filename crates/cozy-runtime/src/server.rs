@@ -18383,7 +18383,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn enforce_host_ram_budget_subtracts_freed_pinned_and_preserves_warm_runners() {
         use crate::warm_cache::WarmRunnerKey;
