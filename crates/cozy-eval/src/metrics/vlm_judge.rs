@@ -17,9 +17,11 @@
 //!      workspace `reqwest` for local `llama-server` / vLLM / remote judge endpoints.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -47,7 +49,156 @@ static IPC_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 pub const DEFAULT_VLM_MAX_SIDE: usize = 768;
 
 /// Default Cozy built-in VLM entrypoint for `--vlm-machine`.
-pub const DEFAULT_COZY_VLM_TARGET: &str = "qwen3.5/ask";
+///
+/// Recommended general multimodal judge (`Qwen3.6-35B-A3B` via `qwen3.6/ask`); still accepts
+/// `qwen3.5/ask`, `qwen3/ask`, or any validated `<pkg>/<fn>` such as future `qwen4/ask`.
+pub const DEFAULT_COZY_VLM_TARGET: &str = "qwen3.6/ask";
+
+/// VLM evaluation rubric preset controlling prompt formatting and score parsing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VlmRubricPreset {
+    /// Track-specific VIEScore (`SC` 0–10, `PQ` 0–10, `O = sqrt(SC * PQ)`).
+    #[default]
+    VieScore,
+    /// `UnifiedReward-2.0-qwen` pointwise (`alignment`, `coherence`, `style`, `overall`) &
+    /// pairwise (`winner: 1|2|tie`) rubric across T2I, Ref-ID, Edit, and Video.
+    UnifiedReward,
+    /// `HPSv3` / `HPSv3++` wide-spectrum human-preference rubric (`preference_score` 0–10 +
+    /// `aesthetic` + `alignment` + `artifact_free`).
+    HpsV3,
+}
+
+impl VlmRubricPreset {
+    /// Canonical lowercase CLI slug (`"viescore"`, `"unified-reward"`, `"hpsv3"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VieScore => "viescore",
+            Self::UnifiedReward => "unified-reward",
+            Self::HpsV3 => "hpsv3",
+        }
+    }
+}
+
+impl fmt::Display for VlmRubricPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for VlmRubricPreset {
+    type Err = EvalError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "viescore" | "vie" | "vie-score" | "vie_score" => Ok(Self::VieScore),
+            "unified-reward" | "unified_reward" | "unifiedreward" | "unified-reward-2.0" => {
+                Ok(Self::UnifiedReward)
+            }
+            "hpsv3" | "hps-v3" | "hps_v3" | "hpsv3++" => Ok(Self::HpsV3),
+            other => Err(EvalError::Config(format!(
+                "unknown --vlm-preset `{other}` (expected: viescore, unified-reward, hpsv3)"
+            ))),
+        }
+    }
+}
+
+/// Structured `UnifiedReward-2.0-qwen` pointwise output (all dimensions in `[0.0, 10.0]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnifiedRewardScore {
+    pub alignment: f64,
+    pub coherence: f64,
+    pub style: f64,
+    pub overall: f64,
+    pub copy_paste_detected: bool,
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_response: String,
+}
+
+impl UnifiedRewardScore {
+    /// Convert to canonical [`VieScore`] (`sc = alignment`, `pq = mean(coherence, style)`,
+    /// `overall = overall`).
+    pub fn to_viescore(&self) -> VieScore {
+        VieScore {
+            sc: self.alignment,
+            pq: round2((self.coherence + self.style) * 0.5),
+            overall: self.overall,
+            copy_paste_detected: self.copy_paste_detected,
+            rationale: self.rationale.clone(),
+            raw_response: self.raw_response.clone(),
+        }
+    }
+
+    /// Export named sub-component scores for `ItemEvalScore::extra_metrics` / `ScoreBreakdown`.
+    pub fn to_components(&self) -> BTreeMap<String, f64> {
+        let mut map = BTreeMap::new();
+        map.insert("unified_reward.alignment".to_owned(), self.alignment);
+        map.insert("unified_reward.coherence".to_owned(), self.coherence);
+        map.insert("unified_reward.style".to_owned(), self.style);
+        map.insert("unified_reward.overall".to_owned(), self.overall);
+        map
+    }
+}
+
+/// Structured `HPSv3` / `HPSv3++` wide-spectrum human-preference output (all dimensions in `[0.0, 10.0]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HpsV3Score {
+    pub preference_score: f64,
+    pub aesthetic: f64,
+    pub alignment: f64,
+    pub artifact_free: f64,
+    pub copy_paste_detected: bool,
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_response: String,
+}
+
+impl HpsV3Score {
+    /// Convert to canonical [`VieScore`] (`sc = alignment`, `pq = mean(aesthetic, artifact_free)`,
+    /// `overall = preference_score`).
+    pub fn to_viescore(&self) -> VieScore {
+        VieScore {
+            sc: self.alignment,
+            pq: round2((self.aesthetic + self.artifact_free) * 0.5),
+            overall: self.preference_score,
+            copy_paste_detected: self.copy_paste_detected,
+            rationale: self.rationale.clone(),
+            raw_response: self.raw_response.clone(),
+        }
+    }
+
+    /// Export named sub-component scores for `ItemEvalScore::extra_metrics` / `ScoreBreakdown`.
+    pub fn to_components(&self) -> BTreeMap<String, f64> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "hpsv3.preference_score".to_owned(),
+            self.preference_score,
+        );
+        map.insert("hpsv3.aesthetic".to_owned(), self.aesthetic);
+        map.insert("hpsv3.alignment".to_owned(), self.alignment);
+        map.insert("hpsv3.artifact_free".to_owned(), self.artifact_free);
+        map
+    }
+}
+
+/// Blind pairwise winner choice returned by a VLM judge (`1`, `2`, or `tie`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairwiseChoice {
+    First,
+    Second,
+    Tie,
+}
+
+/// Parsed blind pairwise verdict from a VLM judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairwiseVerdict {
+    pub winner: PairwiseChoice,
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_response: String,
+}
 
 /// Hard upper bound on prompts per single `qwen3.5/ask` (`qwen3/ask`, `qwen3.6/ask`) call.
 pub const MAX_COZY_RUN_BATCH_SIZE: usize = 16;
@@ -256,7 +407,7 @@ pub fn strip_think_blocks(raw: &str) -> String {
 
 /// Collect all candidate balanced `{ ... }` JSON objects from `text`, trying fenced code blocks
 /// first and then scanning the full string so non-JSON `{ref1}` tokens in preambles are skipped.
-fn collect_json_candidates(text: &str) -> Vec<&str> {
+pub(crate) fn collect_json_candidates(text: &str) -> Vec<&str> {
     let mut candidates = Vec::new();
     let mut rest = text;
     while let Some(fence_start) = rest.find("```") {
@@ -399,7 +550,428 @@ pub fn parse_viescore_response(raw: &str) -> Result<VieScore> {
     })))
 }
 
-fn extract_numeric_field(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
+/// Build the `UnifiedReward-2.0-qwen` pointwise evaluation prompt for `item` across T2I, Ref-ID,
+/// ImageEdit, and Video tracks.
+pub fn build_unified_reward_prompt(item: &EvalItem) -> String {
+    let prompt_plain = item.effective_prompt_plain();
+    let media_intro = match item.track {
+        EvalTrack::TextToImage => {
+            "You are given ONE generated image and its text prompt.".to_owned()
+        }
+        EvalTrack::ReferenceIdentity => {
+            "You are given TWO images: Image 1 is the INPUT REFERENCE subject; Image 2 is the GENERATED OUTPUT placing that subject into a new scene. If Image 2 merely copies Image 1 without following the new scene, set copy_paste_detected=true and alignment <= 1.".to_owned()
+        }
+        EvalTrack::ImageEdit => {
+            "You are given TWO images: Image 1 is the ORIGINAL image; Image 2 is the EDITED image. Verify edit compliance and preservation of unedited regions. If Image 2 returned Image 1 virtually unchanged, set copy_paste_detected=true and alignment <= 1.".to_owned()
+        }
+        EvalTrack::VideoGeneration => {
+            "You are given a generated video (or ordered keyframe strip) and its prompt. Evaluate prompt alignment, spatio-temporal coherence across frames, and visual style/aesthetics.".to_owned()
+        }
+    };
+    format!(
+        "You are an expert multimodal quality evaluator using the UnifiedReward-2.0 rubric.\n\
+         {media_intro}\n\
+         Prompt: {prompt_plain}\n\n\
+         Score FOUR dimensions on a 0 to 10 scale (integers or 0.5 increments):\n\
+         1. alignment (0-10): Fidelity to the text prompt (and reference identity / edit instruction when applicable).\n\
+         2. coherence (0-10): Physical, anatomical, spatial, and (for video) temporal coherence without artifacts.\n\
+         3. style (0-10): Visual aesthetics, lighting, composition, texture, and stylistic fidelity.\n\
+         4. overall (0-10): Holistic human-preference quality score combining alignment, coherence, and style.\n\n\
+         Respond ONLY with a valid JSON object:\n\
+         {{\"alignment\": <number 0-10>, \"coherence\": <number 0-10>, \"style\": <number 0-10>, \"overall\": <number 0-10>, \"copy_paste_detected\": <true|false>, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
+    )
+}
+
+/// Build the `HPSv3` / `HPSv3++` wide-spectrum human-preference rubric prompt for `item`.
+pub fn build_hpsv3_prompt(item: &EvalItem) -> String {
+    let prompt_plain = item.effective_prompt_plain();
+    let task_note = match item.track {
+        EvalTrack::TextToImage => "Evaluate the single generated image against the prompt.",
+        EvalTrack::ReferenceIdentity => {
+            "Image 1 is the reference subject; Image 2 is the generated output. Penalize identity loss or verbatim copy-paste (set copy_paste_detected=true)."
+        }
+        EvalTrack::ImageEdit => {
+            "Image 1 is the original image; Image 2 is the edited output. Penalize ignored edits (set copy_paste_detected=true) or collateral distortion."
+        }
+        EvalTrack::VideoGeneration => {
+            "Evaluate the generated video (or ordered keyframe strip) for human visual preference, motion/temporal fidelity, and prompt alignment."
+        }
+    };
+    format!(
+        "You are an expert human-preference evaluator following the HPSv3 / HPSv3++ wide-spectrum rubric.\n\
+         {task_note}\n\
+         Prompt: {prompt_plain}\n\n\
+         Score FOUR dimensions on a 0 to 10 scale (integers or 0.5 increments):\n\
+         1. preference_score (0-10): Overall human preference score reflecting whether a discerning viewer would choose this output.\n\
+         2. aesthetic (0-10): Composition, color harmony, lighting, detail, and artistic appeal.\n\
+         3. alignment (0-10): Exact adherence to every entity, attribute, count, spatial relation, and text element in the prompt.\n\
+         4. artifact_free (0-10): Absence of anatomical glitches, extra limbs, warped text, flicker, banding, or AI artifacts.\n\n\
+         Respond ONLY with a valid JSON object:\n\
+         {{\"preference_score\": <number 0-10>, \"aesthetic\": <number 0-10>, \"alignment\": <number 0-10>, \"artifact_free\": <number 0-10>, \"copy_paste_detected\": <true|false>, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
+    )
+}
+
+/// Build the pointwise prompt for `item` under the selected [`VlmRubricPreset`].
+pub fn build_rubric_prompt(item: &EvalItem, preset: VlmRubricPreset) -> String {
+    match preset {
+        VlmRubricPreset::VieScore => build_viescore_prompt(item),
+        VlmRubricPreset::UnifiedReward => build_unified_reward_prompt(item),
+        VlmRubricPreset::HpsV3 => build_hpsv3_prompt(item),
+    }
+}
+
+/// Build a strictly blind pairwise comparison prompt labeling the two candidates ONLY as
+/// "Image 1" / "Image 2" (or "Video 1" / "Video 2"), never exposing model or checkpoint names.
+pub fn build_pairwise_prompt(
+    item: &EvalItem,
+    preset: VlmRubricPreset,
+    has_reference: bool,
+    is_video: bool,
+) -> String {
+    let prompt_plain = item.effective_prompt_plain();
+    let kind = if is_video { "Video" } else { "Image" };
+    let media_order = if has_reference {
+        format!(
+            "You are given THREE media inputs in order:\n\
+               - Reference Image: The original / subject reference input.\n\
+               - {kind} 1: Candidate output 1.\n\
+               - {kind} 2: Candidate output 2."
+        )
+    } else {
+        format!(
+            "You are given TWO candidate outputs in order:\n\
+               - {kind} 1: Candidate output 1.\n\
+               - {kind} 2: Candidate output 2."
+        )
+    };
+    let criteria = match preset {
+        VlmRubricPreset::VieScore => {
+            "Compare them on VIEScore criteria: Semantic Consistency (prompt/identity/edit fidelity, no verbatim copy-paste) AND Perceptual Quality (realism, sharpness, anatomy, absence of artifacts)."
+        }
+        VlmRubricPreset::UnifiedReward => {
+            "Compare them on UnifiedReward-2.0 criteria: prompt/instruction alignment, visual/temporal coherence, aesthetic style, and overall human preference."
+        }
+        VlmRubricPreset::HpsV3 => {
+            "Compare them on HPSv3 wide-spectrum human preference criteria: overall human preference, aesthetic appeal, prompt alignment, and freedom from AI artifacts."
+        }
+    };
+    let track_hint = match item.track {
+        EvalTrack::TextToImage => "Task: Text-to-Image generation.",
+        EvalTrack::ReferenceIdentity => {
+            "Task: Reference Subject Identity Preservation in a new scene (penalize copy-paste or lost identity)."
+        }
+        EvalTrack::ImageEdit => {
+            "Task: Instruction-Based Image Editing (penalize ignored edits or distorted unedited regions)."
+        }
+        EvalTrack::VideoGeneration => {
+            "Task: Video Generation (compare prompt fidelity, physical plausibility, temporal consistency, and visual quality)."
+        }
+    };
+    format!(
+        "You are an impartial blind pairwise evaluator comparing two generative outputs.\n\
+         {track_hint}\n\
+         {media_order}\n\
+         Prompt: {prompt_plain}\n\n\
+         {criteria}\n\
+         Judge purely on quality — do NOT favor position 1 or position 2.\n\
+         Choose `1` if {kind} 1 is clearly better, `2` if {kind} 2 is clearly better, or `\"tie\"` if they are essentially equal.\n\n\
+         Respond ONLY with a valid JSON object:\n\
+         {{\"winner\": <1 | 2 | \"tie\">, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
+    )
+}
+
+/// Strictly parse a `UnifiedReward-2.0-qwen` pointwise JSON response.
+pub fn parse_unified_reward_response(raw: &str) -> Result<UnifiedRewardScore> {
+    let cleaned = strip_think_blocks(raw);
+    let candidates = collect_json_candidates(&cleaned);
+    if candidates.is_empty() {
+        return Err(EvalError::Judge(format!(
+            "UnifiedReward response contained no JSON object: {}",
+            truncate_chars(&cleaned, 240)
+        )));
+    }
+    let mut last_err = None;
+    for candidate in candidates {
+        let val: Value = match serde_json::from_str(candidate) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(format!(
+                    "failed to parse UnifiedReward JSON `{}`: {e}",
+                    truncate_chars(candidate, 240)
+                ));
+                continue;
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            last_err = Some("UnifiedReward JSON root must be an object".to_owned());
+            continue;
+        };
+        let Some(align_raw) = extract_numeric_field(obj, &["alignment", "prompt_alignment", "SC", "sc"]) else {
+            last_err = Some("UnifiedReward JSON missing numeric `alignment` field".to_owned());
+            continue;
+        };
+        let Some(coh_raw) = extract_numeric_field(obj, &["coherence", "visual_coherence", "PQ", "pq"]) else {
+            last_err = Some("UnifiedReward JSON missing numeric `coherence` field".to_owned());
+            continue;
+        };
+        let Some(style_raw) = extract_numeric_field(obj, &["style", "aesthetics", "aesthetic"]) else {
+            last_err = Some("UnifiedReward JSON missing numeric `style` field".to_owned());
+            continue;
+        };
+        let overall_raw = extract_numeric_field(obj, &["overall", "overall_score", "score"])
+            .unwrap_or((align_raw + coh_raw + style_raw) / 3.0);
+
+        if !align_raw.is_finite()
+            || !coh_raw.is_finite()
+            || !style_raw.is_finite()
+            || !overall_raw.is_finite()
+        {
+            return Err(EvalError::Judge(
+                "UnifiedReward scores must be finite numbers".into(),
+            ));
+        }
+
+        let alignment = round2(align_raw.clamp(0.0, 10.0));
+        let coherence = round2(coh_raw.clamp(0.0, 10.0));
+        let style = round2(style_raw.clamp(0.0, 10.0));
+        let overall = round2(overall_raw.clamp(0.0, 10.0));
+        let copy_paste_detected = obj
+            .get("copy_paste_detected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rationale = obj
+            .get("rationale")
+            .or_else(|| obj.get("reasoning"))
+            .or_else(|| obj.get("explanation"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+
+        return Ok(UnifiedRewardScore {
+            alignment,
+            coherence,
+            style,
+            overall,
+            copy_paste_detected,
+            rationale: truncate_chars(&rationale, 400),
+            raw_response: truncate_chars(raw, 1000),
+        });
+    }
+
+    Err(EvalError::Judge(last_err.unwrap_or_else(|| {
+        format!(
+            "UnifiedReward response contained no valid JSON object: {}",
+            truncate_chars(&cleaned, 240)
+        )
+    })))
+}
+
+/// Strictly parse an `HPSv3` / `HPSv3++` JSON response.
+pub fn parse_hpsv3_response(raw: &str) -> Result<HpsV3Score> {
+    let cleaned = strip_think_blocks(raw);
+    let candidates = collect_json_candidates(&cleaned);
+    if candidates.is_empty() {
+        return Err(EvalError::Judge(format!(
+            "HPSv3 response contained no JSON object: {}",
+            truncate_chars(&cleaned, 240)
+        )));
+    }
+    let mut last_err = None;
+    for candidate in candidates {
+        let val: Value = match serde_json::from_str(candidate) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(format!(
+                    "failed to parse HPSv3 JSON `{}`: {e}",
+                    truncate_chars(candidate, 240)
+                ));
+                continue;
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            last_err = Some("HPSv3 JSON root must be an object".to_owned());
+            continue;
+        };
+        let Some(pref_raw) = extract_numeric_field(
+            obj,
+            &["preference_score", "preference", "hpsv3", "overall"],
+        ) else {
+            last_err = Some("HPSv3 JSON missing numeric `preference_score` field".to_owned());
+            continue;
+        };
+        let Some(aes_raw) = extract_numeric_field(obj, &["aesthetic", "aesthetics"]) else {
+            last_err = Some("HPSv3 JSON missing numeric `aesthetic` field".to_owned());
+            continue;
+        };
+        let Some(align_raw) = extract_numeric_field(obj, &["alignment", "prompt_alignment"]) else {
+            last_err = Some("HPSv3 JSON missing numeric `alignment` field".to_owned());
+            continue;
+        };
+        let Some(art_raw) = extract_numeric_field(obj, &["artifact_free", "artifacts_free", "fidelity"]) else {
+            last_err = Some("HPSv3 JSON missing numeric `artifact_free` field".to_owned());
+            continue;
+        };
+
+        if !pref_raw.is_finite()
+            || !aes_raw.is_finite()
+            || !align_raw.is_finite()
+            || !art_raw.is_finite()
+        {
+            return Err(EvalError::Judge(
+                "HPSv3 scores must be finite numbers".into(),
+            ));
+        }
+
+        let preference_score = round2(pref_raw.clamp(0.0, 10.0));
+        let aesthetic = round2(aes_raw.clamp(0.0, 10.0));
+        let alignment = round2(align_raw.clamp(0.0, 10.0));
+        let artifact_free = round2(art_raw.clamp(0.0, 10.0));
+        let copy_paste_detected = obj
+            .get("copy_paste_detected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rationale = obj
+            .get("rationale")
+            .or_else(|| obj.get("reasoning"))
+            .or_else(|| obj.get("explanation"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+
+        return Ok(HpsV3Score {
+            preference_score,
+            aesthetic,
+            alignment,
+            artifact_free,
+            copy_paste_detected,
+            rationale: truncate_chars(&rationale, 400),
+            raw_response: truncate_chars(raw, 1000),
+        });
+    }
+
+    Err(EvalError::Judge(last_err.unwrap_or_else(|| {
+        format!(
+            "HPSv3 response contained no valid JSON object: {}",
+            truncate_chars(&cleaned, 240)
+        )
+    })))
+}
+
+/// Unified VLM score paired with optional preset-specific component metrics.
+pub type ScoredWithComponents = (VieScore, BTreeMap<String, f64>);
+
+/// Parse a pointwise VLM response according to `preset`, returning the unified [`VieScore`] plus
+/// any preset-specific component breakdown map.
+pub fn parse_rubric_response_with_components(
+    raw: &str,
+    preset: VlmRubricPreset,
+) -> Result<ScoredWithComponents> {
+    match preset {
+        VlmRubricPreset::VieScore => Ok((parse_viescore_response(raw)?, BTreeMap::new())),
+        VlmRubricPreset::UnifiedReward => {
+            let ur = parse_unified_reward_response(raw)?;
+            Ok((ur.to_viescore(), ur.to_components()))
+        }
+        VlmRubricPreset::HpsV3 => {
+            let hps = parse_hpsv3_response(raw)?;
+            Ok((hps.to_viescore(), hps.to_components()))
+        }
+    }
+}
+
+/// Parse a pointwise VLM response according to `preset`, returning [`VieScore`].
+pub fn parse_rubric_response(raw: &str, preset: VlmRubricPreset) -> Result<VieScore> {
+    parse_rubric_response_with_components(raw, preset).map(|(score, _)| score)
+}
+
+/// Strictly parse a blind pairwise VLM verdict JSON (`{"winner": 1 | 2 | "tie", "rationale": ...}`).
+pub fn parse_pairwise_verdict(raw: &str) -> Result<PairwiseVerdict> {
+    let cleaned = strip_think_blocks(raw);
+    let candidates = collect_json_candidates(&cleaned);
+    if candidates.is_empty() {
+        return Err(EvalError::Judge(format!(
+            "pairwise VLM response contained no JSON object: {}",
+            truncate_chars(&cleaned, 240)
+        )));
+    }
+    let mut last_err = None;
+    for candidate in candidates {
+        let val: Value = match serde_json::from_str(candidate) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(format!(
+                    "failed to parse pairwise JSON `{}`: {e}",
+                    truncate_chars(candidate, 240)
+                ));
+                continue;
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            last_err = Some("pairwise JSON root must be an object".to_owned());
+            continue;
+        };
+        let Some(winner_val) = obj
+            .get("winner")
+            .or_else(|| obj.get("choice"))
+            .or_else(|| obj.get("better"))
+        else {
+            last_err = Some("pairwise JSON missing `winner` field".to_owned());
+            continue;
+        };
+        let winner = match winner_val {
+            Value::Number(n) => match n.as_u64() {
+                Some(1) => PairwiseChoice::First,
+                Some(2) => PairwiseChoice::Second,
+                Some(0) => PairwiseChoice::Tie,
+                _ => {
+                    last_err = Some(format!("invalid numeric pairwise winner `{n}`"));
+                    continue;
+                }
+            },
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "image 1" | "video 1" | "first" | "a" | "candidate 1" => {
+                    PairwiseChoice::First
+                }
+                "2" | "image 2" | "video 2" | "second" | "b" | "candidate 2" => {
+                    PairwiseChoice::Second
+                }
+                "tie" | "draw" | "equal" | "both" | "0" => PairwiseChoice::Tie,
+                other => {
+                    last_err = Some(format!("invalid string pairwise winner `{other}`"));
+                    continue;
+                }
+            },
+            _ => {
+                last_err = Some("pairwise `winner` must be 1, 2, or \"tie\"".to_owned());
+                continue;
+            }
+        };
+        let rationale = obj
+            .get("rationale")
+            .or_else(|| obj.get("reasoning"))
+            .or_else(|| obj.get("explanation"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        return Ok(PairwiseVerdict {
+            winner,
+            rationale: truncate_chars(&rationale, 400),
+            raw_response: truncate_chars(raw, 1000),
+        });
+    }
+
+    Err(EvalError::Judge(last_err.unwrap_or_else(|| {
+        format!(
+            "pairwise VLM response contained no valid JSON verdict: {}",
+            truncate_chars(&cleaned, 240)
+        )
+    })))
+}
+
+pub(crate) fn extract_numeric_field(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
     for &k in keys {
         if let Some(v) = obj.get(k) {
             if let Some(n) = v.as_f64() {
@@ -419,7 +991,7 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for ch in s.chars().take(max_chars) {
         out.push(ch);
@@ -427,7 +999,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn resize_for_vlm(img: &RgbImage, max_side: usize) -> Result<RgbImage> {
+pub(crate) fn resize_for_vlm(img: &RgbImage, max_side: usize) -> Result<RgbImage> {
     img.validate()?;
     let longest = img.width.max(img.height);
     if longest <= max_side || max_side == 0 {
@@ -469,9 +1041,10 @@ pub struct VlmBatchItem<'a> {
     pub reference: Option<&'a RgbImage>,
 }
 
-/// High-level VIEScore judge wrapping any [`VlmJudgeBackend`].
+/// High-level VIEScore / UnifiedReward / HPSv3 judge wrapping any [`VlmJudgeBackend`].
 pub struct VieScoreJudge<B: VlmJudgeBackend> {
     backend: B,
+    preset: VlmRubricPreset,
     max_side: usize,
     max_tokens: u32,
 }
@@ -480,9 +1053,31 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend,
+            preset: VlmRubricPreset::VieScore,
             max_side: DEFAULT_VLM_MAX_SIDE,
             max_tokens: DEFAULT_VLM_MAX_TOKENS,
         }
+    }
+
+    pub fn with_preset(mut self, preset: VlmRubricPreset) -> Self {
+        self.preset = preset;
+        self
+    }
+
+    pub fn preset(&self) -> VlmRubricPreset {
+        self.preset
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn max_side(&self) -> usize {
+        self.max_side
+    }
+
+    pub fn max_tokens(&self) -> u32 {
+        self.max_tokens
     }
 
     pub fn with_max_side(mut self, max_side: usize) -> Self {
@@ -529,7 +1124,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         });
 
         Ok(VlmRequest {
-            prompt: build_viescore_prompt(item),
+            prompt: build_rubric_prompt(item, self.preset),
             images,
             videos: Vec::new(),
             max_tokens: self.max_tokens,
@@ -562,7 +1157,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
                 .canonicalize()
                 .or_else(|_| std::path::absolute(video_path))?;
             Ok(VlmRequest {
-                prompt: build_viescore_prompt(item),
+                prompt: build_rubric_prompt(item, self.preset),
                 images,
                 videos: vec![abs_video],
                 max_tokens: self.max_tokens,
@@ -606,7 +1201,19 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
     ) -> Result<VieScore> {
         let request = self.build_image_request(item, output, reference)?;
         let raw = self.backend.complete(&request)?;
-        parse_viescore_response(&raw)
+        parse_rubric_response(&raw, self.preset)
+    }
+
+    /// Judge an item and return both [`VieScore`] and any preset-specific component scores.
+    pub fn judge_item_with_components(
+        &self,
+        item: &EvalItem,
+        output: &RgbImage,
+        reference: Option<&RgbImage>,
+    ) -> Result<ScoredWithComponents> {
+        let request = self.build_image_request(item, output, reference)?;
+        let raw = self.backend.complete(&request)?;
+        parse_rubric_response_with_components(&raw, self.preset)
     }
 
     /// Alias for [`VieScoreJudge::judge_item`] for image evaluation.
@@ -620,7 +1227,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
     }
 
     /// Render an ordered keyframe sequence into a horizontal filmstrip and score it under the
-    /// `EvalTrack::VideoGeneration` VIEScore rubric.
+    /// configured [`VlmRubricPreset`].
     pub fn judge_video_frames(
         &self,
         item: &EvalItem,
@@ -633,7 +1240,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
 
     /// Judge a rendered video file (`.mp4`/`.mov`/`.webm`).
     ///
-    /// On backends supporting native video (such as [`VlmBackend::CozyRun`] with `qwen3.5/ask`),
+    /// On backends supporting native video (such as [`VlmBackend::CozyRun`] with `qwen3.6/ask`),
     /// passes the video path directly via `videos: [path]`; on image-only backends, falls back to
     /// keyframe filmstrip extraction.
     pub fn judge_video_file(
@@ -644,14 +1251,15 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
     ) -> Result<VieScore> {
         let request = self.build_video_file_request(item, video_path, reference)?;
         let raw = self.backend.complete(&request)?;
-        parse_viescore_response(&raw)
+        parse_rubric_response(&raw, self.preset)
     }
 
-    /// Judge a batch of multimodal items in one or more batched backend invocations (chunking up
-    /// to 16 prompts per `cozy run qwen3.5/ask` call when backed by [`VlmBackend::CozyRun`]),
-    /// returning per-item [`Result<VieScore>`] so a single malformed JSON response never aborts
-    /// the rest of a batch.
-    pub fn judge_batch_results(&self, batch: &[VlmBatchItem<'_>]) -> Result<Vec<Result<VieScore>>> {
+    /// Judge a batch of multimodal items, returning both [`VieScore`] and preset-specific component
+    /// scores per item so a single malformed JSON response never aborts the rest of a batch.
+    pub fn judge_batch_results_with_components(
+        &self,
+        batch: &[VlmBatchItem<'_>],
+    ) -> Result<Vec<Result<ScoredWithComponents>>> {
         if batch.is_empty() {
             return Ok(Vec::new());
         }
@@ -673,13 +1281,25 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
             .enumerate()
             .zip(raw_responses.iter())
             .map(|((idx, entry), raw)| {
-                parse_viescore_response(raw).map_err(|err| {
+                parse_rubric_response_with_components(raw, self.preset).map_err(|err| {
                     EvalError::Judge(format!(
                         "VLM parse failed for batch[{idx}] item `{}`: {err}",
                         entry.item.id
                     ))
                 })
             })
+            .collect())
+    }
+
+    /// Judge a batch of multimodal items in one or more batched backend invocations (chunking up
+    /// to 16 prompts per `cozy run qwen3.6/ask` call when backed by [`VlmBackend::CozyRun`]),
+    /// returning per-item [`Result<VieScore>`] so a single malformed JSON response never aborts
+    /// the rest of a batch.
+    pub fn judge_batch_results(&self, batch: &[VlmBatchItem<'_>]) -> Result<Vec<Result<VieScore>>> {
+        Ok(self
+            .judge_batch_results_with_components(batch)?
+            .into_iter()
+            .map(|r| r.map(|(score, _)| score))
             .collect())
     }
 

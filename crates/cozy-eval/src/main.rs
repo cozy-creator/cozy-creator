@@ -17,6 +17,7 @@ use strassen::v1::engine::Engine;
 use strassen::v1::engine::EngineConfig;
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
+use cozy_eval::arena::{ArenaConfig, render_arena_markdown, run_arena, save_arena_report};
 use cozy_eval::manifest::{
     BenchmarkSuite, ChangeKind, EvalItem, EvalLane, EvalTrack, ModelModality, ModelSpec,
     default_benchmark_suite, default_full_benchmark_suite, default_model_catalog,
@@ -36,9 +37,14 @@ use cozy_eval::metrics::video::{
 };
 use cozy_eval::metrics::vlm_judge::{
     CozyLlamaJudge, DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_COZY_VLM_TARGET, MAX_COZY_RUN_BATCH_SIZE,
-    VieScoreJudge, VlmBatchItem, VlmBatchMedia, validate_vlm_machine, validate_vlm_target,
+    VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmRubricPreset, validate_vlm_machine,
+    validate_vlm_target,
 };
 use cozy_eval::metrics::MetricRegistry;
+use cozy_eval::protocols::{
+    EvalProtocolMode, compute_protocol_reports, grade_dpg_item, grade_geneval_item, grade_ocr_item,
+    parse_protocol_modes,
+};
 use cozy_eval::report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
     render_null_control_markdown, render_trajectory_markdown, save_json_report,
@@ -178,12 +184,15 @@ enum Commands {
         /// Comma-separated tracks to score (`t2i,ref,edit,video`). Defaults to `video` when `--suite video`, else `t2i,ref,edit`.
         #[arg(long)]
         tracks: Option<String>,
-        /// Target Cozy machine for native batched `cozy run qwen3.5/ask` VIEScore judging (e.g. `kakeru`, `local`).
+        /// Target Cozy machine for native batched `cozy run qwen3.6/ask` VLM judging (e.g. `kakeru`, `local`).
         #[arg(long)]
         vlm_machine: Option<String>,
-        /// Built-in Cozy VLM entrypoint used with `--vlm-machine` (`qwen3.5/ask`, `qwen3/ask`, `qwen3.6/ask`).
+        /// Built-in Cozy VLM entrypoint used with `--vlm-machine` (`qwen3.6/ask`, `qwen3.5/ask`, `qwen3/ask`, or future `qwen4/ask`).
         #[arg(long, default_value = DEFAULT_COZY_VLM_TARGET)]
         vlm_target: String,
+        /// VLM evaluation rubric preset (`viescore`, `unified-reward`, `hpsv3`).
+        #[arg(long, default_value = "viescore")]
+        vlm_preset: String,
         /// Prompts packed per `cozy run <vlm-target>` call when using `--vlm-machine` (clamped `1..=16`).
         #[arg(long, default_value_t = DEFAULT_COZY_VLM_BATCH_SIZE)]
         vlm_batch_size: usize,
@@ -226,6 +235,15 @@ enum Commands {
         /// Path to CLIP tokenizer (`tokenizer.json` file, or directory with `tokenizer.json` or `vocab.json` + `merges.txt`).
         #[arg(long)]
         clip_tokenizer: Option<PathBuf>,
+        /// Path to native Strassen PickScore_v1 (CLIP-ViT-H/14) `.safetensors` weights.
+        #[arg(long)]
+        pickscore_model: Option<PathBuf>,
+        /// Optional path to PickScore tokenizer (falls back to sibling tokenizer or `--clip-tokenizer`).
+        #[arg(long)]
+        pickscore_tokenizer: Option<PathBuf>,
+        /// Comma-separated canonical benchmark protocol graders to enable (`dpg,ocr,geneval,gedit,vbench2,all`).
+        #[arg(long)]
+        protocol: Option<String>,
         /// Path to native Strassen YuNet face detector `.safetensors` weights.
         #[arg(long)]
         yunet_model: Option<PathBuf>,
@@ -349,6 +367,88 @@ enum Commands {
         /// Optional output path for JSON trajectory report.
         #[arg(long)]
         out_json: Option<PathBuf>,
+    },
+    /// Blind A/B pairwise arena comparing 2+ models/checkpoints with position-swap de-biasing and
+    /// deterministic Bradley-Terry Elo ratings (`arena.json` + `arena.md`).
+    Arena {
+        /// Comma-separated model names to compare (minimum 2; defaults to all subdirs in `--results-dir`).
+        #[arg(long)]
+        models: Option<String>,
+        /// Directory containing `<model>/<track>/<item_id>.{png,mp4}` results.
+        #[arg(long, default_value = "eval_results")]
+        results_dir: PathBuf,
+        /// Output directory for `arena.json`, `arena.md`, and optional `strips/`.
+        #[arg(long, default_value = "eval_arena")]
+        out_dir: PathBuf,
+        /// Optional path to a benchmark manifest JSON (overrides built-in suite).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Built-in benchmark suite selector (`image`, `video`, or `all`).
+        #[arg(long)]
+        suite: Option<String>,
+        /// Base directory for resolving relative dataset reference paths.
+        #[arg(long, conflicts_with = "dataset")]
+        datasets_dir: Option<PathBuf>,
+        /// TensorHub dataset reference (`<org>/<name>[@<release|sha256:...>]`).
+        #[arg(long, value_name = "ORG/NAME[@REV]", conflicts_with = "datasets_dir")]
+        dataset: Option<String>,
+        /// Comma-separated tracks to compare (`t2i,ref,edit,video`).
+        #[arg(long)]
+        tracks: Option<String>,
+        /// Optional comma-separated item IDs to compare.
+        #[arg(long)]
+        items: Option<String>,
+        /// Target Cozy machine for native batched `cozy run qwen3.6/ask` pairwise judging.
+        #[arg(long)]
+        vlm_machine: Option<String>,
+        /// Built-in Cozy VLM entrypoint used with `--vlm-machine` (default `qwen3.6/ask`).
+        #[arg(long, default_value = DEFAULT_COZY_VLM_TARGET)]
+        vlm_target: String,
+        /// VLM pairwise rubric preset (`viescore`, `unified-reward`, `hpsv3`).
+        #[arg(long, default_value = "viescore")]
+        vlm_preset: String,
+        /// Prompts packed per `cozy run <vlm-target>` call when using `--vlm-machine` (clamped `1..=16`).
+        #[arg(long, default_value_t = DEFAULT_COZY_VLM_BATCH_SIZE)]
+        vlm_batch_size: usize,
+        /// Path to the `cozy` binary (used with `--vlm-machine`).
+        #[arg(long, default_value = "cozy")]
+        cozy_bin: PathBuf,
+        /// Isolated scratch Cozy project directory for `--vlm-machine`.
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
+        /// Native `cozy-llama` IPC socket path for blind pairwise VLM judging.
+        #[arg(long)]
+        vlm_socket: Option<PathBuf>,
+        /// Checkpoint snapshot path or TensorFS digest (`sha256:...`) loaded onto `--vlm-socket`.
+        #[arg(long, value_name = "PATH_OR_DIGEST")]
+        vlm_snapshot: Option<PathBuf>,
+        /// Optional TensorFS store directory used with `--vlm-snapshot`.
+        #[arg(long, value_name = "PATH")]
+        vlm_store: Option<PathBuf>,
+        /// Optional checkpoint component name used with `--vlm-snapshot`.
+        #[arg(long, value_name = "NAME")]
+        vlm_component: Option<String>,
+        /// Device spec passed to `cozy-llama` IPC (`cuda:0` or `cpu`).
+        #[arg(long, default_value = "cuda:0")]
+        vlm_devices: String,
+        /// OpenAI-compatible HTTP base URL for blind pairwise VLM judging.
+        #[arg(long)]
+        vlm_url: Option<String>,
+        /// Model name sent to `--vlm-url`.
+        #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
+        vlm_model: String,
+        /// Optional API key for `--vlm-url` (falls back to `COZY_EVAL_VLM_API_KEY`).
+        #[arg(long)]
+        vlm_api_key: Option<String>,
+        /// Disable position-swap `(A,B)` + `(B,A)` de-biasing (not recommended; default is ON).
+        #[arg(long)]
+        no_swap: bool,
+        /// Emit blind side-by-side comparison strip PNGs under `<out-dir>/strips/`.
+        #[arg(long)]
+        strips: bool,
+        /// Number of evenly spaced keyframes sampled per video clip (1..=32).
+        #[arg(long, default_value_t = DEFAULT_VIDEO_KEYFRAMES)]
+        video_keyframes: usize,
     },
 }
 
@@ -516,6 +616,111 @@ fn load_optional_clip_scorer(
     }
 }
 
+fn load_optional_pickscore_scorer(
+    pickscore_model: Option<&Path>,
+    pickscore_tokenizer: Option<&Path>,
+    fallback_clip_tokenizer: Option<&Path>,
+    shared_engine: &mut Option<Arc<Engine>>,
+) -> Result<Option<NativeClipScorer>> {
+    let Some(model_path) = pickscore_model else {
+        if pickscore_tokenizer.is_some() {
+            return Err(EvalError::Config(
+                "--pickscore-tokenizer requires --pickscore-model".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let tok_path = if let Some(tp) = pickscore_tokenizer {
+        tp.to_path_buf()
+    } else if let Some(parent) = model_path.parent()
+        && (parent.join("tokenizer.json").is_file()
+            || (parent.join("vocab.json").is_file() && parent.join("merges.txt").is_file()))
+    {
+        parent.to_path_buf()
+    } else if let Some(fallback) = fallback_clip_tokenizer {
+        fallback.to_path_buf()
+    } else {
+        return Err(EvalError::Config(
+            "--pickscore-model requires --pickscore-tokenizer (or a sibling tokenizer.json / vocab.json+merges.txt)".into(),
+        ));
+    };
+    let engine = shared_engine
+        .get_or_insert_with(default_strassen_engine)
+        .clone();
+    let scorer = NativeClipScorer::from_pickscore_files(model_path, &tok_path, engine)?;
+    Ok(Some(scorer))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_optional_vlm_backend(
+    vlm_machine: Option<String>,
+    vlm_target: String,
+    vlm_batch_size: usize,
+    cozy_bin: PathBuf,
+    project_dir: Option<PathBuf>,
+    vlm_socket: Option<PathBuf>,
+    vlm_snapshot: Option<PathBuf>,
+    vlm_store: Option<PathBuf>,
+    vlm_component: Option<String>,
+    vlm_devices: String,
+    vlm_url: Option<String>,
+    vlm_model: String,
+    vlm_api_key: Option<String>,
+) -> Result<Option<CozyLlamaJudge>> {
+    let vlm_backend_count = usize::from(vlm_machine.is_some())
+        + usize::from(vlm_socket.is_some())
+        + usize::from(vlm_url.is_some());
+    if vlm_backend_count > 1 {
+        return Err(EvalError::Config(
+            "specify at most one of --vlm-machine, --vlm-socket, or --vlm-url".into(),
+        ));
+    }
+    if vlm_socket.is_none()
+        && (vlm_snapshot.is_some() || vlm_store.is_some() || vlm_component.is_some())
+    {
+        return Err(EvalError::Config(
+            "--vlm-snapshot, --vlm-store, and --vlm-component require --vlm-socket".into(),
+        ));
+    }
+    if vlm_snapshot.is_none() && (vlm_store.is_some() || vlm_component.is_some()) {
+        return Err(EvalError::Config(
+            "--vlm-store and --vlm-component require --vlm-snapshot".into(),
+        ));
+    }
+    if let Some(ref snap) = vlm_snapshot
+        && snap.as_os_str().to_string_lossy().trim().is_empty()
+    {
+        return Err(EvalError::Config(
+            "--vlm-snapshot must not be empty".into(),
+        ));
+    }
+
+    let clamped_vlm_batch = vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
+    if let Some(vlm_mach) = vlm_machine {
+        validate_vlm_machine(&vlm_mach)?;
+        validate_vlm_target(&vlm_target)?;
+        let proj_dir =
+            project_dir.unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_vlm_proj"));
+        Ok(Some(
+            CozyLlamaJudge::from_cozy_run(cozy_bin, vlm_mach, vlm_target, proj_dir)
+                .with_batch_size(clamped_vlm_batch),
+        ))
+    } else if let Some(sock) = vlm_socket {
+        Ok(Some(
+            CozyLlamaJudge::from_ipc(sock, vlm_devices).with_ipc_model(
+                vlm_snapshot,
+                vlm_store,
+                vlm_component,
+            ),
+        ))
+    } else if let Some(url) = vlm_url {
+        let key = vlm_api_key.or_else(|| std::env::var("COZY_EVAL_VLM_API_KEY").ok());
+        Ok(Some(CozyLlamaJudge::from_openai_http(url, vlm_model, key)))
+    } else {
+        Ok(None)
+    }
+}
+
 enum PendingVlmMedia {
     Image(RgbImage),
     VideoFrames(Vec<RgbImage>),
@@ -550,11 +755,12 @@ fn flush_vlm_batch(
             reference: job.reference.as_ref(),
         })
         .collect();
-    let outcomes = judge.judge_batch_results(&batch_items)?;
+    let outcomes = judge.judge_batch_results_with_components(&batch_items)?;
     for (job, outcome) in pending.drain(..).zip(outcomes) {
         match outcome {
-            Ok(score) => {
+            Ok((score, components)) => {
                 rows[job.row_idx].vlm = Some(score);
+                rows[job.row_idx].extra_metrics.extend(components);
                 rows[job.row_idx].compute_failure_flags(thresholds);
             }
             Err(err) => {
@@ -778,6 +984,7 @@ fn run_cli() -> Result<ExitCode> {
             tracks,
             vlm_machine,
             vlm_target,
+            vlm_preset,
             vlm_batch_size,
             cozy_bin,
             project_dir,
@@ -792,6 +999,9 @@ fn run_cli() -> Result<ExitCode> {
             clip_vision_model,
             clip_text_model,
             clip_tokenizer,
+            pickscore_model,
+            pickscore_tokenizer,
+            protocol: protocol_csv,
             yunet_model,
             arcface_model,
             face_id_dir,
@@ -803,33 +1013,29 @@ fn run_cli() -> Result<ExitCode> {
             gpu,
             seed,
         } => {
-            let vlm_backend_count = usize::from(vlm_machine.is_some())
-                + usize::from(vlm_socket.is_some())
-                + usize::from(vlm_url.is_some());
-            if vlm_backend_count > 1 {
-                return Err(EvalError::Config(
-                    "specify at most one of --vlm-machine, --vlm-socket, or --vlm-url".into(),
-                ));
-            }
-            if vlm_socket.is_none()
-                && (vlm_snapshot.is_some() || vlm_store.is_some() || vlm_component.is_some())
-            {
-                return Err(EvalError::Config(
-                    "--vlm-snapshot, --vlm-store, and --vlm-component require --vlm-socket".into(),
-                ));
-            }
-            if vlm_snapshot.is_none() && (vlm_store.is_some() || vlm_component.is_some()) {
-                return Err(EvalError::Config(
-                    "--vlm-store and --vlm-component require --vlm-snapshot".into(),
-                ));
-            }
-            if let Some(ref snap) = vlm_snapshot
-                && snap.as_os_str().to_string_lossy().trim().is_empty()
-            {
-                return Err(EvalError::Config(
-                    "--vlm-snapshot must not be empty".into(),
-                ));
-            }
+            let parsed_vlm_preset: VlmRubricPreset = vlm_preset.parse()?;
+            let active_protocols: Vec<EvalProtocolMode> = match protocol_csv.as_deref() {
+                Some(csv) => parse_protocol_modes(csv)?,
+                None => Vec::new(),
+            };
+            let vlm_backend = build_optional_vlm_backend(
+                vlm_machine,
+                vlm_target,
+                vlm_batch_size,
+                cozy_bin,
+                project_dir,
+                vlm_socket,
+                vlm_snapshot,
+                vlm_store,
+                vlm_component,
+                vlm_devices,
+                vlm_url,
+                vlm_model,
+                vlm_api_key,
+            )?;
+            let clamped_vlm_batch = vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
+            let vlm_judge =
+                vlm_backend.map(|b| VieScoreJudge::new(b).with_preset(parsed_vlm_preset));
             let tracks_csv = tracks
                 .as_deref()
                 .unwrap_or_else(|| default_tracks_for_suite(suite_selector.as_deref()));
@@ -862,31 +1068,6 @@ fn run_cli() -> Result<ExitCode> {
                 .map(|spec| (spec.name.clone(), spec))
                 .collect();
 
-            let clamped_vlm_batch = vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
-            let vlm_judge = if let Some(vlm_mach) = vlm_machine {
-                validate_vlm_machine(&vlm_mach)?;
-                validate_vlm_target(&vlm_target)?;
-                let proj_dir = project_dir
-                    .unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_vlm_proj"));
-                let backend =
-                    CozyLlamaJudge::from_cozy_run(cozy_bin, vlm_mach, vlm_target, proj_dir)
-                        .with_batch_size(clamped_vlm_batch);
-                Some(VieScoreJudge::new(backend))
-            } else if let Some(sock) = vlm_socket {
-                let backend = CozyLlamaJudge::from_ipc(sock, vlm_devices).with_ipc_model(
-                    vlm_snapshot,
-                    vlm_store,
-                    vlm_component,
-                );
-                Some(VieScoreJudge::new(backend))
-            } else if let Some(url) = vlm_url {
-                let key = vlm_api_key.or_else(|| std::env::var("COZY_EVAL_VLM_API_KEY").ok());
-                Some(VieScoreJudge::new(CozyLlamaJudge::from_openai_http(
-                    url, vlm_model, key,
-                )))
-            } else {
-                None
-            };
             let vlm_flush_chunk = if vlm_judge
                 .as_ref()
                 .is_some_and(|j| j.supports_native_video())
@@ -906,6 +1087,12 @@ fn run_cli() -> Result<ExitCode> {
             let clip_scorer = load_optional_clip_scorer(
                 clip_vision_model.as_deref(),
                 clip_text_model.as_deref(),
+                clip_tokenizer.as_deref(),
+                &mut strassen_engine,
+            )?;
+            let pickscore_scorer = load_optional_pickscore_scorer(
+                pickscore_model.as_deref(),
+                pickscore_tokenizer.as_deref(),
                 clip_tokenizer.as_deref(),
                 &mut strassen_engine,
             )?;
@@ -998,6 +1185,10 @@ fn run_cli() -> Result<ExitCode> {
                         image_text_sim: None,
                         clip_i_sim: None,
                         clip_t_sim: None,
+                        pick_score: None,
+                        dpg: None,
+                        ocr: None,
+                        geneval: None,
                         extra_metrics: BTreeMap::new(),
                         failure_flags: Vec::new(),
                     };
@@ -1052,6 +1243,14 @@ fn run_cli() -> Result<ExitCode> {
                                         )?;
                                         row.clip_t_sim = Some(sim);
                                         row.image_text_sim = Some(sim);
+                                    }
+                                    if let Some(ref ps) = pickscore_scorer
+                                        && let Some(mid) = keyframes.get(keyframes.len() / 2)
+                                    {
+                                        row.pick_score = Some(ps.pick_score(
+                                            item.effective_prompt_plain(),
+                                            mid,
+                                        )?);
                                     }
                                     // Cache horizontal filmstrip PNG for contact sheets & auditability.
                                     let strip_path = item_dir.join(format!("{}.filmstrip.png", item.id));
@@ -1126,6 +1325,61 @@ fn run_cli() -> Result<ExitCode> {
                                         row.clip_t_sim = Some(sim);
                                         row.image_text_sim = Some(sim);
                                     }
+                                    if let Some(ref ps) = pickscore_scorer {
+                                        row.pick_score = Some(ps.pick_score(
+                                            item.effective_prompt_plain(),
+                                            &out_img,
+                                        )?);
+                                    }
+
+                                    if let Some(ref judge) = vlm_judge {
+                                        if active_protocols.contains(&EvalProtocolMode::Dpg) {
+                                            match grade_dpg_item(
+                                                judge.backend(),
+                                                item,
+                                                &out_img,
+                                                judge.max_side(),
+                                            ) {
+                                                Ok(res) => row.dpg = res,
+                                                Err(err) => eprintln!(
+                                                    "warning: DPG-Bench grading failed for `{}/{}`: {err}",
+                                                    model, item.id
+                                                ),
+                                            }
+                                        }
+                                        let run_ocr = active_protocols
+                                            .contains(&EvalProtocolMode::Ocr)
+                                            || !item.expected_text.is_empty();
+                                        if run_ocr {
+                                            match grade_ocr_item(
+                                                judge.backend(),
+                                                item,
+                                                &out_img,
+                                                active_protocols.contains(&EvalProtocolMode::Ocr),
+                                                judge.max_side(),
+                                            ) {
+                                                Ok(res) => row.ocr = res,
+                                                Err(err) => eprintln!(
+                                                    "warning: OCR grading failed for `{}/{}`: {err}",
+                                                    model, item.id
+                                                ),
+                                            }
+                                        }
+                                        if active_protocols.contains(&EvalProtocolMode::GenEval) {
+                                            match grade_geneval_item(
+                                                judge.backend(),
+                                                item,
+                                                &out_img,
+                                                judge.max_side(),
+                                            ) {
+                                                Ok(res) => row.geneval = res,
+                                                Err(err) => eprintln!(
+                                                    "warning: GenEval grading failed for `{}/{}`: {err}",
+                                                    model, item.id
+                                                ),
+                                            }
+                                        }
+                                    }
 
                                     if vlm_judge.is_some() {
                                         vlm_media_for_row = Some((
@@ -1190,6 +1444,9 @@ fn run_cli() -> Result<ExitCode> {
                 .as_ref()
                 .map(|j| j.backend_name().to_owned())
                 .unwrap_or_else(|| "disabled".to_owned());
+            if vlm_judge.is_some() {
+                protocol.vlm_preset = parsed_vlm_preset.as_str().to_owned();
+            }
             protocol.face_id_backend = if face_scorer.is_some() {
                 "native-strassen-yunet-arcface".to_owned()
             } else {
@@ -1199,10 +1456,15 @@ fn run_cli() -> Result<ExitCode> {
                 .as_ref()
                 .map(|c| c.backend_label().to_owned())
                 .unwrap_or_else(|| "disabled".to_owned());
+            if let Some(ref ps) = pickscore_scorer {
+                protocol.pickscore_backend = ps.backend_label().to_owned();
+            }
             protocol.metric_impls = registry.impl_versions();
 
             let aggregates = aggregate_report(&rows, &selected_models, &diversity_by_model);
             let gate = evaluate_gate(&protocol, &aggregates, &thresholds, null_ctrl_report.as_ref())?;
+            let protocol_reports =
+                compute_protocol_reports(&active_protocols, &rows, &selected_models);
             let report = EvalReport::build(
                 protocol,
                 selected_models.clone(),
@@ -1210,7 +1472,8 @@ fn run_cli() -> Result<ExitCode> {
                 aggregates,
                 gate,
                 rows,
-            )?;
+            )?
+            .with_protocols(protocol_reports);
 
             fs::create_dir_all(&out_dir)?;
             let scores_path = out_dir.join("scores.json");
@@ -1449,6 +1712,126 @@ fn run_cli() -> Result<ExitCode> {
                 fs::write(&p, serde_json::to_string_pretty(&traj)? + "\n")?;
             }
             print!("{md}");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Arena {
+            models,
+            results_dir,
+            out_dir,
+            manifest,
+            suite: suite_selector,
+            datasets_dir,
+            dataset,
+            tracks,
+            items,
+            vlm_machine,
+            vlm_target,
+            vlm_preset,
+            vlm_batch_size,
+            cozy_bin,
+            project_dir,
+            vlm_socket,
+            vlm_snapshot,
+            vlm_store,
+            vlm_component,
+            vlm_devices,
+            vlm_url,
+            vlm_model,
+            vlm_api_key,
+            no_swap,
+            strips,
+            video_keyframes,
+        } => {
+            let parsed_vlm_preset: VlmRubricPreset = vlm_preset.parse()?;
+            let vlm_backend = build_optional_vlm_backend(
+                vlm_machine,
+                vlm_target,
+                vlm_batch_size,
+                cozy_bin,
+                project_dir,
+                vlm_socket,
+                vlm_snapshot,
+                vlm_store,
+                vlm_component,
+                vlm_devices,
+                vlm_url,
+                vlm_model,
+                vlm_api_key,
+            )?
+            .ok_or_else(|| {
+                EvalError::Config(
+                    "arena requires a VLM judge backend (--vlm-machine, --vlm-socket, or --vlm-url)"
+                        .into(),
+                )
+            })?;
+
+            let tracks_csv = tracks
+                .as_deref()
+                .unwrap_or_else(|| default_tracks_for_suite(suite_selector.as_deref()));
+            let parsed_tracks = parse_tracks(tracks_csv)?;
+            let (suite, ds_dir) = load_suite_and_datasets_dir(
+                manifest.as_deref(),
+                suite_selector.as_deref(),
+                Some(&parsed_tracks),
+                datasets_dir.as_deref(),
+                dataset.as_deref(),
+            )?;
+            let item_ids = items.as_deref().map(parse_csv_list);
+            let filtered = suite.filter_items(Some(&parsed_tracks), item_ids.as_deref());
+            if filtered.is_empty() {
+                return Err(EvalError::Config("no benchmark items matched filters".into()));
+            }
+            let selected_models = match models {
+                Some(csv) => parse_csv_list(&csv),
+                None => discover_models(&results_dir),
+            };
+            if selected_models.len() < 2 {
+                return Err(EvalError::Config(
+                    "arena requires at least 2 models to compare (pass --models a,b[,c...])".into(),
+                ));
+            }
+            for model in &selected_models {
+                validate_target_label(model)?;
+            }
+
+            let arena_cfg = ArenaConfig {
+                suite_name: suite.suite_name.clone(),
+                preset: parsed_vlm_preset,
+                swap_debiasing: !no_swap,
+                batch_size: vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE),
+                render_strips: strips,
+                video_cfg: VideoEvalConfig {
+                    keyframe_count: video_keyframes.clamp(1, 32),
+                    ..VideoEvalConfig::default()
+                },
+                ..ArenaConfig::default()
+            };
+            let strips_dir = strips.then(|| out_dir.join("strips"));
+            let report = run_arena(
+                &vlm_backend,
+                &selected_models,
+                &filtered,
+                &results_dir,
+                &ds_dir,
+                strips_dir.as_deref(),
+                &arena_cfg,
+            )?;
+
+            fs::create_dir_all(&out_dir)?;
+            let arena_json = out_dir.join("arena.json");
+            let arena_md = out_dir.join("arena.md");
+            save_arena_report(&report, &arena_json)?;
+            let md = render_arena_markdown(&report);
+            fs::write(&arena_md, &md)?;
+            println!(
+                "Arena complete: {} model(s), {} match(es), pos_bias={:.1}% | wrote {}, {}",
+                report.models.len(),
+                report.total_matches,
+                report.position_bias_rate * 100.0,
+                arena_json.display(),
+                arena_md.display()
+            );
             Ok(ExitCode::SUCCESS)
         }
     }
