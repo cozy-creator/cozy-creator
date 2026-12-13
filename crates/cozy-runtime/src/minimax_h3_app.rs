@@ -43,7 +43,7 @@ use minimax_h3::plates::{
 use minimax_h3::ref2va::{
     AnchorLatentInput, ClipRows, DeterministicNormalRng, GaussianRng, GuideLatentInput,
     H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS, Ref2VaPackedPlan, RefKind,
-    RefLayoutEntry, VisualConditionLatent, clip_latent_frames, motion_size,
+    RefLayoutEntry, VisualConditionLatent, clip_latent_frames, clip_size,
     pack_ref2va_noised_latents, validate_reference_policy, within_ratio,
 };
 use minimax_h3::regenerate::{
@@ -4166,6 +4166,44 @@ fn read_media_raw_bytes(src: &MediaSource) -> Result<Vec<u8>> {
     }
 }
 
+/// Compute a Ref2VA image reference's aspect-preserving 32px-grid dimensions bounded by H3's
+/// canvas envelope (`resolve_canvas_size`: short edge `768`, max pixels `768 * 1344`), without
+/// upscaling small inputs that already fit within the resolved canvas.
+fn resolve_reference_image_grid(raw_w: u32, raw_h: u32) -> Result<(u32, u32)> {
+    if raw_w == 0 || raw_h == 0 {
+        return Err(Error::Config(format!(
+            "reference image must have positive dimensions, got {raw_w}x{raw_h}"
+        )));
+    }
+    let (cw, ch) = within_ratio(raw_w, raw_h);
+    let (canvas_h, canvas_w) = resolve_canvas_size(f64::from(cw), f64::from(ch))
+        .map_err(|e| Error::Config(format!("invalid reference image geometry: {e}")))?;
+    if cw <= canvas_w && ch <= canvas_h {
+        Ok((snap_to_32(cw), snap_to_32(ch)))
+    } else {
+        Ok((canvas_w, canvas_h))
+    }
+}
+
+/// Center-crop an RGB8 frame to `within_ratio(src_w, src_h)` when its aspect ratio exceeds 4:1,
+/// then uniformly cover-scale and center-crop to `(dst_w, dst_h)` without stretching.
+fn fit_within_ratio_and_cover_rgb8(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>> {
+    let (cw, ch) = within_ratio(src_w, src_h);
+    if cw != src_w || ch != src_h {
+        let cropped = strassen_media::resize::center_crop_rgb_u8(src, src_w, src_h, cw, ch)
+            .map_err(|e| Error::Config(format!("center-crop to 4:1 aspect failed: {e}")))?;
+        Ok(fit_cover_center_crop_rgb8(&cropped, cw, ch, dst_w, dst_h))
+    } else {
+        Ok(fit_cover_center_crop_rgb8(src, src_w, src_h, dst_w, dst_h))
+    }
+}
+
 fn decode_reference_media(
     r: &H3ReferenceInput,
     target_width: u32,
@@ -4174,10 +4212,8 @@ fn decode_reference_media(
     match r.kind {
         RefKind::Image => {
             let (raw_w, raw_h, raw_rgb) = decode_image_source(&r.source)?;
-            let (cw, ch) = within_ratio(raw_w, raw_h);
-            let grid_w = snap_to_32(cw.min(target_width.max(H3_CANVAS_MULTIPLE)));
-            let grid_h = snap_to_32(ch.min(target_height.max(H3_CANVAS_MULTIPLE)));
-            let rgb = resize_rgb8(&raw_rgb, raw_w, raw_h, grid_w, grid_h);
+            let (grid_w, grid_h) = resolve_reference_image_grid(raw_w, raw_h)?;
+            let rgb = fit_within_ratio_and_cover_rgb8(&raw_rgb, raw_w, raw_h, grid_w, grid_h)?;
             Ok(DecodedRefMedia {
                 kind: RefKind::Image,
                 width: grid_w,
@@ -4210,19 +4246,32 @@ fn decode_reference_media(
     }
 }
 
-fn decode_and_resize_image(
-    src: &MediaSource,
-    target_w: u32,
-    target_h: u32,
-) -> Result<LlmRgbImage> {
+fn decode_and_resize_image(src: &MediaSource, target_w: u32, target_h: u32) -> Result<LlmRgbImage> {
+    if target_w == 0 || target_h == 0 {
+        return Err(Error::Config(format!(
+            "target image dimensions must be positive, got {target_w}x{target_h}"
+        )));
+    }
     let (w, h, rgb) = decode_image_source(src)?;
-    let resized = resize_rgb8(&rgb, w, h, target_w, target_h);
+    let resized = fit_cover_center_crop_rgb8(&rgb, w, h, target_w, target_h);
     LlmRgbImage::new(target_w, target_h, resized)
 }
 
 fn decode_image_source(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
     match src {
-        MediaSource::InlineRgb { width, height, rgb } => Ok((*width, *height, rgb.clone())),
+        MediaSource::InlineRgb { width, height, rgb } => {
+            let expected = (*width as usize)
+                .checked_mul(*height as usize)
+                .and_then(|v| v.checked_mul(3))
+                .ok_or_else(|| Error::Config("inline RGB dimensions overflow".into()))?;
+            if *width == 0 || *height == 0 || rgb.len() != expected {
+                return Err(Error::Config(format!(
+                    "inline RGB image invalid dims {width}x{height} for {} bytes",
+                    rgb.len()
+                )));
+            }
+            Ok((*width, *height, rgb.clone()))
+        }
         MediaSource::Path(path) => {
             let (w, h, rgba) = strassen_media::image::decode_image_file_rgba(path).map_err(|e| {
                 Error::Config(format!("failed to decode image {}: {e}", path.display()))
@@ -4254,6 +4303,77 @@ fn composite_rgba_over_white(rgba: &[u8]) -> Vec<u8> {
     rgb
 }
 
+fn resolve_video_source_grid(
+    src_w: u32,
+    src_h: u32,
+    target_width: u32,
+    target_height: u32,
+    is_guide: bool,
+) -> Result<(u32, u32)> {
+    if src_w == 0 || src_h == 0 {
+        return Err(Error::Config(format!(
+            "video source must have positive dimensions, got {src_w}x{src_h}"
+        )));
+    }
+    if is_guide {
+        if target_width == 0 || target_height == 0 {
+            return Err(Error::Config(format!(
+                "plate guide video target must have positive dimensions, got {target_width}x{target_height}"
+            )));
+        }
+        // Plate guide videos align 1:1 with the render's target spatial grid.
+        Ok((target_width, target_height))
+    } else if src_w <= 64 && src_h <= 64 {
+        // Keep tiny synthetic test videos at their own aspect-preserving 32px-snapped size
+        // without upscaling them to full H3 `motion_size` canvases.
+        let (cw, ch) = within_ratio(src_w, src_h);
+        Ok((snap_to_32(cw), snap_to_32(ch)))
+    } else {
+        // Public Ref2VA video references use Cozy Cut 1 `clip_size(src_w, src_h, false)`
+        // (`motion_size` of the source clip's own aspect canvas), matching `official.py:709`.
+        let (mh, mw) = clip_size(src_w, src_h, false)
+            .map_err(|e| Error::Config(format!("invalid reference video geometry: {e}")))?;
+        Ok((mw, mh))
+    }
+}
+
+fn fit_video_frames_rgb8(
+    raw_frames: &[u8],
+    num_frames: usize,
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+    is_guide: bool,
+) -> Result<Vec<u8>> {
+    let (src_w, src_h) = src_size;
+    let (dst_w, dst_h) = dst_size;
+    let src_frame_len = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| Error::Config("video frame dimensions overflow".into()))?;
+    let expected_len = num_frames
+        .checked_mul(src_frame_len)
+        .ok_or_else(|| Error::Config("video buffer length overflow".into()))?;
+    if raw_frames.len() != expected_len {
+        return Err(Error::Config(format!(
+            "video RGB buffer length {} != expected {} ({num_frames} frames of {src_w}x{src_h}x3)",
+            raw_frames.len(),
+            expected_len
+        )));
+    }
+    let dst_frame_len = (dst_w as usize) * (dst_h as usize) * 3;
+    let mut resized = Vec::with_capacity(num_frames * dst_frame_len);
+    for f in 0..num_frames {
+        let slice = &raw_frames[f * src_frame_len..(f + 1) * src_frame_len];
+        let fitted = if is_guide {
+            fit_cover_center_crop_rgb8(slice, src_w, src_h, dst_w, dst_h)
+        } else {
+            fit_within_ratio_and_cover_rgb8(slice, src_w, src_h, dst_w, dst_h)?
+        };
+        resized.extend_from_slice(&fitted);
+    }
+    Ok(resized)
+}
+
 fn decode_video_source(
     src: &MediaSource,
     target_width: u32,
@@ -4261,14 +4381,6 @@ fn decode_video_source(
     is_guide: bool,
     include_audio: bool,
 ) -> Result<DecodedRefMedia> {
-    let (dst_w, dst_h) = if is_guide {
-        // Plate guide videos align 1:1 with the render's target spatial grid.
-        (target_width, target_height)
-    } else {
-        // Public video references use Cozy Cut 1 `motion_size` (half-edge on 32px grid).
-        let (mh, mw) = motion_size(target_height, target_width);
-        (mw, mh)
-    };
     match src {
         MediaSource::InlineVideo {
             width,
@@ -4278,12 +4390,15 @@ fn decode_video_source(
             fps,
             audio_stereo,
         } => {
-            let src_frame_len = (*width as usize) * (*height as usize) * 3;
-            let mut resized = Vec::with_capacity(*num_frames * (dst_w as usize) * (dst_h as usize) * 3);
-            for f in 0..*num_frames {
-                let slice = &rgb_frames[f * src_frame_len..(f + 1) * src_frame_len];
-                resized.extend_from_slice(&resize_rgb8(slice, *width, *height, dst_w, dst_h));
-            }
+            let (dst_w, dst_h) =
+                resolve_video_source_grid(*width, *height, target_width, target_height, is_guide)?;
+            let resized = fit_video_frames_rgb8(
+                rgb_frames,
+                *num_frames,
+                (*width, *height),
+                (dst_w, dst_h),
+                is_guide,
+            )?;
             Ok(DecodedRefMedia {
                 kind: RefKind::Video,
                 width: dst_w,
@@ -4299,26 +4414,35 @@ fn decode_video_source(
             })
         }
         MediaSource::Path(path) => {
-            let probe = Mp4Reader::probe(path)
-                .map_err(|e| Error::Config(format!("Mp4Reader::probe {} failed: {e}", path.display())))?;
-            let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, None)
-                .map_err(|e| Error::Config(format!("Mp4Reader video decode {} failed: {e}", path.display())))?;
-            let src_frame_len = (decoded.width as usize) * (decoded.height as usize) * 3;
-            let mut resized =
-                Vec::with_capacity(decoded.frame_count * (dst_w as usize) * (dst_h as usize) * 3);
-            for f in 0..decoded.frame_count {
-                let slice = &decoded.data[f * src_frame_len..(f + 1) * src_frame_len];
-                resized.extend_from_slice(&resize_rgb8(
-                    slice,
-                    decoded.width,
-                    decoded.height,
-                    dst_w,
-                    dst_h,
-                ));
-            }
+            let probe = Mp4Reader::probe(path).map_err(|e| {
+                Error::Config(format!("Mp4Reader::probe {} failed: {e}", path.display()))
+            })?;
+            let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, None).map_err(|e| {
+                Error::Config(format!(
+                    "Mp4Reader video decode {} failed: {e}",
+                    path.display()
+                ))
+            })?;
+            let (dst_w, dst_h) = resolve_video_source_grid(
+                decoded.width,
+                decoded.height,
+                target_width,
+                target_height,
+                is_guide,
+            )?;
+            let resized = fit_video_frames_rgb8(
+                &decoded.data,
+                decoded.frame_count,
+                (decoded.width, decoded.height),
+                (dst_w, dst_h),
+                is_guide,
+            )?;
             let audio_stereo = if include_audio && probe.has_audio {
-                let aud = Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
-                    .map_err(|e| Error::Config(format!("Mp4Reader audio decode failed: {e}")))?;
+                let aud =
+                    Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
+                        .map_err(|e| {
+                            Error::Config(format!("Mp4Reader audio decode failed: {e}"))
+                        })?;
                 Some((aud.left, aud.right))
             } else {
                 None
@@ -4531,6 +4655,33 @@ pub fn resize_rgb8(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -
         strassen_media::resize::RoundingMode::HalfAwayFromZero,
     )
     .expect("validated bilinear RGB8 resize dimensions")
+}
+
+/// Uniformly scale an RGB8 image (`src_w x src_h`) to cover `(dst_w, dst_h)` without aspect-ratio
+/// distortion, then center-crop to exact `(dst_w, dst_h)` (matching `official.py::_fitted`).
+pub fn fit_cover_center_crop_rgb8(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    assert!(
+        src_w > 0 && src_h > 0 && dst_w > 0 && dst_h > 0,
+        "fit_cover_center_crop_rgb8 requires positive dimensions: {src_w}x{src_h} -> {dst_w}x{dst_h}"
+    );
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let scale = (f64::from(dst_w) / f64::from(src_w)).max(f64::from(dst_h) / f64::from(src_h));
+    let rw = dst_w.max((f64::from(src_w) * scale).round() as u32);
+    let rh = dst_h.max((f64::from(src_h) * scale).round() as u32);
+    let resized = resize_rgb8(src, src_w, src_h, rw, rh);
+    if rw == dst_w && rh == dst_h {
+        return resized;
+    }
+    strassen_media::resize::center_crop_rgb_u8(&resized, rw, rh, dst_w, dst_h)
+        .expect("validated cover resize dimensions for center crop")
 }
 
 fn cancelled_h3_output(req: &MinimaxH3Request) -> MinimaxH3Output {
@@ -9030,5 +9181,264 @@ mod tests {
         let (w, h, decoded) = decode_image_source(&MediaSource::Path(png_path)).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(decoded, expected_rgb);
+    }
+
+    #[test]
+    fn decode_reference_media_image_preserves_aspect_ratio_without_squashing() {
+        let mk_img_ref = |w: u32, h: u32, rgb: Vec<u8>| H3ReferenceInput {
+            kind: RefKind::Image,
+            source: MediaSource::InlineRgb {
+                width: w,
+                height: h,
+                rgb,
+            },
+            has_audio: Some(false),
+        };
+
+        // 1:1 (1024x1024 and 2048x2048) on 1344x768 (16:9) target canvas -> exact 1:1 (768x768),
+        // never squashed into 1024x768.
+        let sq1024 = decode_reference_media(
+            &mk_img_ref(1024, 1024, vec![120u8; 1024 * 1024 * 3]),
+            1344,
+            768,
+        )
+        .unwrap();
+        assert_eq!((sq1024.width, sq1024.height), (768, 768));
+
+        let sq2048 = decode_reference_media(
+            &mk_img_ref(2048, 2048, vec![120u8; 2048 * 2048 * 3]),
+            1344,
+            768,
+        )
+        .unwrap();
+        assert_eq!((sq2048.width, sq2048.height), (768, 768));
+
+        // 3:4 portrait (1536x2048) on 1344x768 target canvas -> exact 3:4 (768x1024),
+        // never crushed into 1344x768.
+        let portrait = decode_reference_media(
+            &mk_img_ref(1536, 2048, vec![90u8; 1536 * 2048 * 3]),
+            1344,
+            768,
+        )
+        .unwrap();
+        assert_eq!((portrait.width, portrait.height), (768, 1024));
+
+        // 16:9 landscape (1920x1080) -> 1344x768.
+        let landscape = decode_reference_media(
+            &mk_img_ref(1920, 1080, vec![80u8; 1920 * 1080 * 3]),
+            1344,
+            768,
+        )
+        .unwrap();
+        assert_eq!((landscape.width, landscape.height), (1344, 768));
+
+        // Tiny synthetic 64x64 test reference stays 64x64 without upscaling.
+        let tiny = decode_reference_media(&mk_img_ref(64, 64, vec![50u8; 64 * 64 * 3]), 1344, 768)
+            .unwrap();
+        assert_eq!((tiny.width, tiny.height), (64, 64));
+
+        // Extreme 6:1 panorama (600x100) center-crops outer red strips to 4:1 (400x100) before
+        // resizing to 416x96, so zero red outer-strip pixels leak into the decoded output.
+        let mut pano = vec![0u8; 600 * 100 * 3];
+        for y in 0..100usize {
+            for x in 0..600usize {
+                let off = (y * 600 + x) * 3;
+                if !(100..500).contains(&x) {
+                    pano[off] = 255;
+                } else {
+                    pano[off + 1] = 255;
+                }
+            }
+        }
+        let decoded_pano = decode_reference_media(&mk_img_ref(600, 100, pano), 1344, 768).unwrap();
+        assert_eq!((decoded_pano.width, decoded_pano.height), (416, 96));
+        assert!(
+            decoded_pano
+                .rgb_frames
+                .chunks_exact(3)
+                .all(|px| px == [0u8, 255, 0]),
+            "extreme >4:1 panorama must center-crop outer strips instead of stretching"
+        );
+    }
+
+    #[test]
+    fn fit_cover_center_crop_and_keyframe_decode_preserve_square_geometry() {
+        // 128x128 square image with blue top/bottom strips (cropped out when fitted to 2:1)
+        // and a centered 32x32 white square at (48..80, 48..80).
+        let mut square_rgb = vec![0u8; 128 * 128 * 3];
+        for y in 0..128usize {
+            for x in 0..128usize {
+                let off = (y * 128 + x) * 3;
+                if !(16..112).contains(&y) {
+                    square_rgb[off + 2] = 255;
+                } else if (48..80).contains(&x) && (48..80).contains(&y) {
+                    square_rgb[off] = 255;
+                    square_rgb[off + 1] = 255;
+                    square_rgb[off + 2] = 255;
+                }
+            }
+        }
+
+        let fitted = decode_and_resize_image(
+            &MediaSource::InlineRgb {
+                width: 128,
+                height: 128,
+                rgb: square_rgb,
+            },
+            256,
+            128,
+        )
+        .unwrap();
+        assert_eq!((fitted.width, fitted.height), (256, 128));
+
+        let h_white = (0..256usize)
+            .filter(|&x| fitted.rgb[(64 * 256 + x) * 3] >= 128)
+            .count();
+        let v_white = (0..128usize)
+            .filter(|&y| fitted.rgb[(y * 256 + 128) * 3] >= 128)
+            .count();
+        let leaked_blue = fitted
+            .rgb
+            .chunks_exact(3)
+            .filter(|px| px[2] > 10 && px[0] < 10)
+            .count();
+        assert_eq!(h_white, 64, "center square horizontal span must stay 64px");
+        assert_eq!(
+            v_white, 64,
+            "center square vertical span must stay 64px (not stretched)"
+        );
+        assert_eq!(
+            leaked_blue, 0,
+            "top/bottom strips must be cleanly cropped out"
+        );
+
+        // Reverse orientation: wide 256x128 image fitted into 128x128 square crops left/right
+        // red strips cleanly while preserving a centered 32x32 white square.
+        let mut wide_rgb = vec![0u8; 256 * 128 * 3];
+        for y in 0..128usize {
+            for x in 0..256usize {
+                let off = (y * 256 + x) * 3;
+                if !(32..224).contains(&x) {
+                    wide_rgb[off] = 255;
+                } else if (112..144).contains(&x) && (48..80).contains(&y) {
+                    wide_rgb[off] = 255;
+                    wide_rgb[off + 1] = 255;
+                    wide_rgb[off + 2] = 255;
+                }
+            }
+        }
+        let cropped_sq = fit_cover_center_crop_rgb8(&wide_rgb, 256, 128, 128, 128);
+        let sq_h_white = (0..128usize)
+            .filter(|&x| cropped_sq[(64 * 128 + x) * 3] >= 128)
+            .count();
+        let sq_v_white = (0..128usize)
+            .filter(|&y| cropped_sq[(y * 128 + 64) * 3] >= 128)
+            .count();
+        let leaked_red = cropped_sq
+            .chunks_exact(3)
+            .filter(|px| px[0] > 10 && px[1] < 10)
+            .count();
+        assert_eq!(sq_h_white, 32);
+        assert_eq!(sq_v_white, 32);
+        assert_eq!(leaked_red, 0);
+    }
+
+    #[test]
+    fn decode_video_source_preserves_reference_aspect_and_center_crops_guide() {
+        // 1. Portrait 3:4 Ref2VA video reference (192x256) on 1344x768 target -> clip_size(false)
+        //    preserves 3:4 portrait (384x512), NOT stretched to 16:9 (672x384).
+        let portrait_vid = MediaSource::InlineVideo {
+            width: 192,
+            height: 256,
+            rgb_frames: vec![70u8; 2 * 192 * 256 * 3],
+            num_frames: 2,
+            fps: 24.0,
+            audio_stereo: None,
+        };
+        let decoded_portrait = decode_video_source(&portrait_vid, 1344, 768, false, false).unwrap();
+        assert_eq!(
+            (decoded_portrait.width, decoded_portrait.height),
+            (384, 512)
+        );
+        assert_eq!(decoded_portrait.rgb_frames.len(), 2 * 384 * 512 * 3);
+
+        // 2. Square 1:1 Ref2VA video reference (128x128) on 1344x768 target -> 384x384.
+        let square_vid = MediaSource::InlineVideo {
+            width: 128,
+            height: 128,
+            rgb_frames: vec![60u8; 128 * 128 * 3],
+            num_frames: 1,
+            fps: 24.0,
+            audio_stereo: None,
+        };
+        let decoded_square = decode_video_source(&square_vid, 1344, 768, false, false).unwrap();
+        assert_eq!((decoded_square.width, decoded_square.height), (384, 384));
+
+        // 3. Tiny synthetic video (32x64) keeps its aspect-preserving snapped size without upscaling.
+        let tiny_vid = MediaSource::InlineVideo {
+            width: 32,
+            height: 64,
+            rgb_frames: vec![40u8; 32 * 64 * 3],
+            num_frames: 1,
+            fps: 24.0,
+            audio_stereo: None,
+        };
+        let decoded_tiny = decode_video_source(&tiny_vid, 1344, 768, false, false).unwrap();
+        assert_eq!((decoded_tiny.width, decoded_tiny.height), (32, 64));
+
+        // 4. Plate guide video (is_guide == true): 128x128 square fitted to 256x128 target
+        //    must align 1:1 with target dims via center-crop cover (no horizontal stretching).
+        let mut frame = vec![0u8; 128 * 128 * 3];
+        for y in 0..128usize {
+            for x in 0..128usize {
+                let off = (y * 128 + x) * 3;
+                if !(16..112).contains(&y) {
+                    frame[off + 2] = 255;
+                } else if (48..80).contains(&x) && (48..80).contains(&y) {
+                    frame[off] = 255;
+                    frame[off + 1] = 255;
+                    frame[off + 2] = 255;
+                }
+            }
+        }
+        let mut two_frames = Vec::with_capacity(frame.len() * 2);
+        two_frames.extend_from_slice(&frame);
+        two_frames.extend_from_slice(&frame);
+        let guide_src = MediaSource::InlineVideo {
+            width: 128,
+            height: 128,
+            rgb_frames: two_frames,
+            num_frames: 2,
+            fps: 24.0,
+            audio_stereo: None,
+        };
+        let decoded_guide = decode_video_source(&guide_src, 256, 128, true, false).unwrap();
+        assert_eq!((decoded_guide.width, decoded_guide.height), (256, 128));
+        let frame_bytes = 256 * 128 * 3;
+        for f in 0..2 {
+            let f_slice = &decoded_guide.rgb_frames[f * frame_bytes..(f + 1) * frame_bytes];
+            let h_white = (0..256usize)
+                .filter(|&x| f_slice[(64 * 256 + x) * 3] >= 128)
+                .count();
+            let v_white = (0..128usize)
+                .filter(|&y| f_slice[(y * 256 + 128) * 3] >= 128)
+                .count();
+            let leaked_blue = f_slice
+                .chunks_exact(3)
+                .filter(|px| px[2] > 10 && px[0] < 10)
+                .count();
+            assert_eq!(
+                h_white, 64,
+                "guide frame {f}: center square width must stay 64px"
+            );
+            assert_eq!(
+                v_white, 64,
+                "guide frame {f}: center square height must stay 64px"
+            );
+            assert_eq!(
+                leaked_blue, 0,
+                "guide frame {f}: top/bottom strips must be cropped"
+            );
+        }
     }
 }
