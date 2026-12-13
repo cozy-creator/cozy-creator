@@ -196,6 +196,10 @@ struct Planning<'a> {
     kept: Vec<Said>,
     /// What reads the presets of the tool whose block is being checked (`values::reads_of`).
     reads: values::Reads,
+    /// Name of the node currently being checked in `checked_block`, so `<edit:self.N>` resolves to `<edit:node.N>`.
+    node_name: String,
+    /// First canonical `<edit:...>` target seen across the current node's prompt fields (`(canonical_key, written)`).
+    edit_target: Option<(String, String)>,
 }
 
 impl Planning<'_> {
@@ -550,6 +554,8 @@ impl Planning<'_> {
         let tags = self.lock.reserved.get(&format::plain_tool(id, self.folder)).cloned().unwrap_or_default();
         let slots = node::model_slots(tool);
         self.reads = values::reads_of(id);
+        self.node_name = name.to_owned();
+        self.edit_target = None;
         let mut checked = Map::new();
         for (key, value) in block {
             let path = format!("{name}.{key}");
@@ -590,7 +596,7 @@ impl Planning<'_> {
                     Ok((kept, said)) => {
                         said.into_iter().for_each(|line| self.told.warn(path, line));
                         if field.ty == FieldType::Prompt && let Some(text) = kept.as_str() {
-                            self.mentions(path, text, tags);
+                            self.mentions(path, text, tags, true);
                         }
                         Some(kept)
                     }
@@ -603,7 +609,7 @@ impl Planning<'_> {
             FieldType::Slot => {
                 let one = |planning: &mut Self, at: &str, item: &Value| match item.as_str().filter(|said| said.starts_with('<') && said.ends_with('>')) {
                     Some(said) => {
-                        planning.mentions(at, said, tags);
+                        planning.mentions(at, said, tags, false);
                         true
                     }
                     None => {
@@ -664,7 +670,7 @@ impl Planning<'_> {
             }
             FieldType::Timeline => {
                 for mention in graph::mentions_in(value) {
-                    self.mention(path, &mention, tags);
+                    self.mention(path, &mention, tags, false);
                 }
                 Some(value.clone())
             }
@@ -672,20 +678,48 @@ impl Planning<'_> {
     }
 
     /// Each `<name>` in `text` that names nothing: said, and its render refused, free.
-    fn mentions(&mut self, path: &str, text: &str, tags: &[String]) {
-        for mention in graph::mentions(text) {
-            self.mention(path, mention, tags);
+    fn mentions(&mut self, path: &str, text: &str, tags: &[String], prompt: bool) {
+        for raw in graph::bracketed(text) {
+            if graph::is_malformed_edit(raw) {
+                self.told.error(path, format!("<{raw}> is not a valid edit mention; write <edit:name>."));
+                continue;
+            }
+            if graph::mention(raw).is_some() {
+                self.mention(path, raw, tags, prompt);
+            }
         }
     }
 
-    fn mention(&mut self, path: &str, mention: &str, tags: &[String]) {
+    fn mention(&mut self, path: &str, mention: &str, tags: &[String], prompt: bool) {
         let Some(read) = graph::mention(mention) else { return };
+        if read.edit && prompt {
+            let resolved = if name_key(read.name) == graph::SELF && read.version.is_some() && !self.node_name.is_empty() {
+                name_key(&self.node_name)
+            } else {
+                name_key(read.name)
+            };
+            let canonical = read.spelled(&resolved);
+            match &self.edit_target {
+                None => self.edit_target = Some((canonical, mention.to_owned())),
+                Some((first_key, first_written)) if *first_key != canonical => {
+                    self.told.error(
+                        path,
+                        format!(
+                            "only one asset can be edited per run (already editing <{first_written}>, cannot also edit <{mention}>); use `<{}>` for additional references",
+                            read.spelled(read.name)
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
         let key = name_key(read.name);
         if key == graph::SELF || self.names.contains(&key) || tags.iter().any(|tag| name_key(tag) == key) {
             return;
         }
         let known = self.written.boxes.iter().map(|held| held.name.as_str());
-        let fix = node::near(read.name, known).map_or_else(String::new, |near| format!(": did you mean <{near}>?"));
+        let fix = node::near(read.name, known)
+            .map_or_else(String::new, |near| format!(": did you mean <{}{near}{}>?", read.written_prefix(), read.suffix(mention)));
         self.told.warn(path, format!("<{mention}> names nothing in the project{fix}; its render is refused, free"));
     }
 
@@ -1058,7 +1092,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         }
     }
     let names = written.boxes.iter().map(|held| name_key(&held.name)).chain(asked.nodes.keys().map(|name| name_key(name))).collect();
-    let mut planning = Planning { folder, lock: &lock, written: &written, document: &document, tools: &tools, bases: &bases, names, fields: &fields, force: asked.force_conflicts, told, changes: vec![], conflicts: vec![], kept: vec![], reads: values::reads_of("") };
+    let mut planning = Planning { folder, lock: &lock, written: &written, document: &document, tools: &tools, bases: &bases, names, fields: &fields, force: asked.force_conflicts, told, changes: vec![], conflicts: vec![], kept: vec![], reads: values::reads_of(""), node_name: String::new(), edit_target: None };
     let planned: Vec<Planned> = wrote.iter().filter_map(|wrote| planning.plan(wrote)).collect();
     let Planning { told, changes, conflicts, kept: stood, .. } = planning;
     let mut answer = Applied {
@@ -1203,4 +1237,112 @@ fn next(folder: &Folder, planned: &[Planned]) -> Result<Vec<String>, Error> {
     let renders = |held: &Boxed| held.get("tool").and_then(Value::as_str).is_some_and(|tool| !tool.trim().is_empty());
     let named: Vec<&str> = written.boxes.iter().filter(|held| changed.contains(&name_key(&held.name)) && renders(held)).map(|held| held.name.as_str()).collect();
     Ok(if named.is_empty() { vec![] } else { vec![format!("cozy render {}", named.join(" "))] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_tool() -> Tool {
+        serde_json::from_value(json!({
+            "id": "test/tool",
+            "package": "test",
+            "function": "tool",
+            "release": "1",
+            "label": "Tool",
+            "makes": "image",
+            "fields": [
+                {"field": "summary", "type": "prompt", "label": "Summary"},
+                {"field": "instructions", "type": "prompt", "label": "Instructions"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn apply_validates_malformed_edit_cardinality_and_typo_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let lock = Lock::default();
+        let document = Document::new(dir.path());
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed { id: "a".into(), name: "studio".into(), fields: vec![], at: None },
+                Boxed { id: "b".into(), name: "hero".into(), fields: vec![], at: None },
+            ],
+        };
+        let tools = HashMap::new();
+        let bases = HashMap::new();
+        let fields = HashMap::new();
+        let names: BTreeSet<String> = ["studio", "hero"].into_iter().map(str::to_owned).collect();
+        let tool = test_tool();
+
+        let run = |block: Map<String, Value>| {
+            let mut planning = Planning {
+                folder: &folder,
+                lock: &lock,
+                written: &written,
+                document: &document,
+                tools: &tools,
+                bases: &bases,
+                names: names.clone(),
+                fields: &fields,
+                force: false,
+                told: Told::default(),
+                changes: vec![],
+                conflicts: vec![],
+                kept: vec![],
+                reads: values::reads_of(""),
+                node_name: String::new(),
+                edit_target: None,
+            };
+            let checked = planning.checked_block("shot", "test/tool", &tool, &block);
+            (checked, planning.told)
+        };
+
+        // 1. Same canonical edit target repeated across prompt fields is valid
+        let (ok, told) = run(serde_json::from_value(json!({
+            "summary": "Relight <edit:studio> using <hero>",
+            "instructions": "Keep <EDIT:studio> crisp"
+        }))
+        .unwrap());
+        assert!(ok.is_some());
+        assert!(told.errors.is_empty());
+        assert!(told.warnings.is_empty());
+
+        // 1b. `<edit:self.1>` and `<edit:shot.1>` on node `shot` resolve to the same canonical edit target
+        let (ok_self, told_self) = run(serde_json::from_value(json!({
+            "summary": "Relight <edit:self.1>",
+            "instructions": "Keep <edit:shot.1> crisp"
+        }))
+        .unwrap());
+        assert!(ok_self.is_some());
+        assert!(told_self.errors.is_empty());
+
+        // 2. Two distinct `<edit:...>` targets across prompt fields of one node are rejected
+        let (bad, told) = run(serde_json::from_value(json!({
+            "summary": "Relight <edit:studio>",
+            "instructions": "Also edit <edit:hero>"
+        }))
+        .unwrap());
+        assert!(bad.is_none());
+        assert!(told.errors.iter().any(|e| e.path == "shot.instructions" && e.message.contains("only one asset can be edited")));
+
+        // 3. Malformed `<edit:>` is rejected as an error
+        let (bad, told) = run(serde_json::from_value(json!({
+            "summary": "Broken <edit:> mention"
+        }))
+        .unwrap());
+        assert!(bad.is_none());
+        assert!(told.errors.iter().any(|e| e.path == "shot.summary" && e.message.contains("not a valid edit mention")));
+
+        // 4. Typo `<edit:studo>` preserves `edit:` in suggestion
+        let (ok, told) = run(serde_json::from_value(json!({
+            "summary": "Relight <edit:studo>"
+        }))
+        .unwrap());
+        assert!(ok.is_some());
+        assert!(told.warnings.iter().any(|w| w.message.contains("did you mean <edit:studio>?")));
+    }
 }

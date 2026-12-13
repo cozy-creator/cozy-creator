@@ -21,9 +21,10 @@ pub(crate) fn is_name(text: &str) -> bool {
 /// What a box calls itself in its own text: `<self.2>`, a version of it.
 pub(crate) const SELF: &str = "self";
 
-/// A mention, `<name.2.cleaned:48-120>`: a box, a version of it, an extra of that version, and a part of its video.
+/// A mention, `<name.2.cleaned:48-120>` or `<edit:name.2.cleaned:48-120>`: an optional edit role, a box, a version of it, an extra of that version, and a part of its video.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Mention<'a> {
+    pub edit: bool,
     pub name: &'a str,
     pub version: Option<u32>,
     /// An extra output of the version: `<page.cleaned>`.
@@ -43,7 +44,7 @@ pub(crate) enum Span {
 }
 
 impl Mention<'_> {
-    /// How a function hears it, its box's own name in place of how it was typed.
+    /// How a function hears it, its box's own name in place of how it was typed (bare canonical key, without `edit:`).
     pub(crate) fn spelled(&self, name: &str) -> String {
         let mut out = name.to_owned();
         if let Some(version) = self.version {
@@ -60,12 +61,32 @@ impl Mention<'_> {
         }
         out
     }
+
+    /// The normalized prefix written before the box name: `"edit:"` for an edit target, `""` otherwise.
+    pub(crate) fn written_prefix(&self) -> &'static str {
+        if self.edit { "edit:" } else { "" }
+    }
+
+    /// Everything after the prefix and box name in `inner` (`.version`, `.part`, `:span`).
+    pub(crate) fn suffix<'a>(&self, inner: &'a str) -> &'a str {
+        inner.get(self.written_prefix().len() + self.name.len()..).unwrap_or("")
+    }
+}
+
+/// Strips a leading case-insensitive `edit:` prefix (requiring `:` immediately after `edit`), returning `(is_edit, rest)`.
+pub(crate) fn strip_edit(inner: &str) -> (bool, &str) {
+    if inner.as_bytes().get(..5).is_some_and(|head| head.eq_ignore_ascii_case(b"edit:")) {
+        (true, &inner[5..])
+    } else {
+        (false, inner)
+    }
 }
 
 /// `inner` as a mention, if it is one.
 pub(crate) fn mention(inner: &str) -> Option<Mention<'_>> {
-    let (head, span) = match inner.split_once(':') {
-        None => (inner, None),
+    let (edit, rest) = strip_edit(inner);
+    let (head, span) = match rest.split_once(':') {
+        None => (rest, None),
         Some((head, span)) => (head, Some(span_of(span)?)),
     };
     let mut parts = head.split('.');
@@ -78,7 +99,12 @@ pub(crate) fn mention(inner: &str) -> Option<Mention<'_>> {
             _ => return None,
         }
     }
-    Some(Mention { name, version, part, span })
+    Some(Mention { edit, name, version, part, span })
+}
+
+/// Whether `inner` starts with `edit:` (any case) but is not a valid mention (e.g. `edit:`, `edit:foo:bar`, `edit: a`).
+pub(crate) fn is_malformed_edit(inner: &str) -> bool {
+    strip_edit(inner).0 && mention(inner).is_none()
 }
 
 /// `48-120`, `48-`, `120deg` or `90deg-180deg`.
@@ -108,10 +134,10 @@ pub(crate) fn can_take(name: &str) -> bool {
     is_name(name) && name_key(name) != SELF
 }
 
-/// `mention` once `from` is called `to`, what follows its name with it: `<from>`, `<from.2>`, `<from:4-9>`. None: it doesn't say `from`.
+/// `mention` once `from` is called `to`, what follows its name with it: `<from>`, `<edit:from.2>`, `<from:4-9>`. None: it doesn't say `from`.
 pub(crate) fn mention_moved(mention: &str, from: &str, to: &str) -> Option<String> {
     let read = self::mention(mention)?;
-    (name_key(read.name) == name_key(from)).then(|| format!("{to}{}", &mention[read.name.len()..]))
+    (name_key(read.name) == name_key(from)).then(|| format!("{}{to}{}", read.written_prefix(), read.suffix(mention)))
 }
 
 /// `text` as it could be a name: what a name can't hold becomes `_`.
@@ -121,7 +147,7 @@ pub(crate) fn as_name(text: &str) -> String {
 }
 
 /// Every `<…>` in `text`, as written between its brackets, in order: no brackets or line break inside.
-fn bracketed(text: &str) -> Vec<&str> {
+pub(crate) fn bracketed(text: &str) -> Vec<&str> {
     let mut found = vec![];
     let mut rest = text;
     while let Some(open) = rest.find('<') {
@@ -253,5 +279,71 @@ fn topological(upstream: &[Vec<usize>]) -> Result<Vec<usize>, Vec<usize>> {
             return Err(path[from..].to_vec());
         }
         path.push(up);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mention_parses_edit_prefix_and_preserves_box_named_edit() {
+        assert_eq!(mention("edit"), Some(Mention { edit: false, name: "edit", version: None, part: None, span: None }));
+        assert_eq!(mention("edit.2"), Some(Mention { edit: false, name: "edit", version: Some(2), part: None, span: None }));
+        assert_eq!(mention("edit:hero"), Some(Mention { edit: true, name: "hero", version: None, part: None, span: None }));
+        assert_eq!(mention("EDIT:hero.2"), Some(Mention { edit: true, name: "hero", version: Some(2), part: None, span: None }));
+        assert_eq!(mention("edit:hero.cleaned"), Some(Mention { edit: true, name: "hero", version: None, part: Some("cleaned"), span: None }));
+        assert_eq!(
+            mention("edit:clip:48-120"),
+            Some(Mention { edit: true, name: "clip", version: None, part: None, span: Some(Span::Frames(48, Some(120))) })
+        );
+        assert_eq!(
+            mention("EDIT:hero.2:48-120"),
+            Some(Mention { edit: true, name: "hero", version: Some(2), part: None, span: Some(Span::Frames(48, Some(120))) })
+        );
+        assert_eq!(
+            mention("edit:orbit:90deg"),
+            Some(Mention { edit: true, name: "orbit", version: None, part: None, span: Some(Span::Angle(90.0)) })
+        );
+        assert_eq!(
+            mention("edit:orbit:90deg-180deg"),
+            Some(Mention { edit: true, name: "orbit", version: None, part: None, span: Some(Span::Turn(90.0, 180.0)) })
+        );
+        assert_eq!(mention("edit:self.1"), Some(Mention { edit: true, name: "self", version: Some(1), part: None, span: None }));
+
+        // spelled() always returns the bare canonical key without `edit:`
+        let m = mention("EDIT:hero.2:48-120").unwrap();
+        assert_eq!(m.spelled("Hero"), "Hero.2:48-120");
+        assert_eq!(m.written_prefix(), "edit:");
+        assert_eq!(m.suffix("EDIT:hero.2:48-120"), ".2:48-120");
+    }
+
+    #[test]
+    fn is_malformed_edit_detects_bad_edit_mentions_only() {
+        assert!(is_malformed_edit("edit:"));
+        assert!(is_malformed_edit("EDIT:"));
+        assert!(is_malformed_edit("edit: a"));
+        assert!(is_malformed_edit("edit:foo:bar"));
+        assert!(is_malformed_edit("edit:edit:hero"));
+        assert!(is_malformed_edit("edit:hero.a.b"));
+
+        assert!(!is_malformed_edit("edit"));
+        assert!(!is_malformed_edit("edit.2"));
+        assert!(!is_malformed_edit("edit:hero"));
+        assert!(!is_malformed_edit("edit:clip:48-120"));
+        assert!(!is_malformed_edit("hero"));
+        assert!(!is_malformed_edit("日本語"));
+        assert_eq!(mention("日本語"), Some(Mention { edit: false, name: "日本語", version: None, part: None, span: None }));
+        assert_eq!(mention("edit:日本語"), Some(Mention { edit: true, name: "日本語", version: None, part: None, span: None }));
+    }
+
+    #[test]
+    fn mention_moved_preserves_edit_prefix_and_selectors() {
+        assert_eq!(mention_moved("hero", "hero", "protagonist"), Some("protagonist".into()));
+        assert_eq!(mention_moved("edit:hero", "hero", "protagonist"), Some("edit:protagonist".into()));
+        assert_eq!(mention_moved("EDIT:hero.2:48-120", "hero", "protagonist"), Some("edit:protagonist.2:48-120".into()));
+        assert_eq!(mention_moved("edit:hero.cleaned", "hero", "protagonist"), Some("edit:protagonist.cleaned".into()));
+        assert_eq!(mention_moved("edit", "edit", "cut"), Some("cut".into()));
+        assert_eq!(mention_moved("edit:other", "hero", "protagonist"), None);
     }
 }

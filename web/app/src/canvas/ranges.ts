@@ -49,8 +49,22 @@ export function normalizeAngleMention(mention: string): string {
 /** An orbit's angles as a chip says them: `120°`, `90°–180°`. */
 export const degrees = (angled: Angled) => (angled.to === undefined ? `${angled.from}°` : `${angled.from}°–${angled.to}°`)
 
-/** What a mention names, without its range or angle. */
-export const baseOf = (mention: string) => rangeOf(mention)?.base ?? angleOf(mention)?.base ?? mention
+const EDIT_PREFIX = /^edit:/i
+
+/** Whether a mention carries the `<edit:...>` prefix (case-insensitive; colon required so a box named `edit` stays plain). */
+export const isEditMention = (mention: string): boolean => EDIT_PREFIX.test(mention)
+
+/** Removes a leading `edit:` prefix when present (`edit:hero.2:0-24` -> `hero.2:0-24`, `edit` -> `edit`). */
+export const stripEditPrefix = (mention: string): string => (EDIT_PREFIX.test(mention) ? mention.slice(5) : mention)
+
+/** Returns `"edit:"` (normalized) if `mention` has the edit prefix, otherwise `""`. */
+export const editPrefixOf = (mention: string): string => (EDIT_PREFIX.test(mention) ? "edit:" : "")
+
+/** What a mention names without its range or angle, preserving any `edit:` prefix (`edit:clip:0-24` -> `edit:clip`). */
+export const rawBaseOf = (mention: string): string => rangeOf(mention)?.base ?? angleOf(mention)?.base ?? mention
+
+/** What a mention names, without its `edit:` prefix, range, or angle (`edit:clip:0-24` -> `clip`). */
+export const baseOf = (mention: string): string => stripEditPrefix(rawBaseOf(mention))
 
 /** A mention of frames `from` to `to` of a video of `last` frames: the whole of it says no range. */
 export function ranged(base: string, from: number, to: number, last: number): string {

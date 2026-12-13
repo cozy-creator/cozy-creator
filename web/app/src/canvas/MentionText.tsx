@@ -8,7 +8,8 @@ import { LET_GO, type LetGo } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
 import { Thumb } from "./Media"
-import { angleOf, baseOf, degrees, FPS, framesIn, normalizeAngleMention, rangeOf, ranged, retext, timecode } from "./ranges"
+import { nameKey } from "./names"
+import { angleOf, baseOf, degrees, FPS, framesIn, isEditMention, normalizeAngleMention, rangeOf, ranged, rawBaseOf, retext, stripEditPrefix, timecode } from "./ranges"
 import { chipWords, mentionsIn, withMentions } from "./text"
 import { paintTriggers, takesWords, typedIn, unpaint, useTriggers } from "./triggers"
 import { UNSUPPORTED, UnsupportedNote, usable } from "./Unsupported"
@@ -31,7 +32,8 @@ const leftOut = (unused: Unused[], name: string): string | null => unused.find((
 /** A name as a chip: one gone is struck through, saying whether it was deleted, and so is one its tool can't use here, `unused`, saying why. */
 function chip(name: string, words: string, missing: boolean, unused: string | null, deleted = false): HTMLElement {
   const el = document.createElement("span")
-  el.className = missing ? "chip missing" : unused ? `chip ${UNSUPPORTED}` : "chip"
+  const edit = isEditMention(name) ? " edit" : ""
+  el.className = missing ? `chip${edit} missing` : unused ? `chip${edit} ${UNSUPPORTED}` : `chip${edit}`
   el.contentEditable = "false"
   el.dataset.mention = name
   el.textContent = words
@@ -439,7 +441,22 @@ export function MentionText({
       return put(closedName, range)
     }
     const open = before.match(/<([^<>\s]*)$/)
-    const options = open ? store.namesLike(open[1], asset).filter((name) => usable(field, store.kindOf(name, asset))).slice(0, 8) : []
+    const editKey = (mention: string) => nameKey(stripEditPrefix(normalizeAngleMention(mention)))
+    const existingEdit = mentionsIn(box.current ? read(box.current) : value).find(isEditMention) ?? store.editTargetOf(asset)
+    const existingEditKey = existingEdit ? editKey(existingEdit) : null
+    const options = open
+      ? store
+          .namesLike(open[1], asset)
+          .filter((name) => {
+            const kind = store.kindOf(name, asset)
+            if (!usable(field, kind)) return false
+            if (!isEditMention(name)) return true
+            if (field?.type !== "prompt") return false
+            if (kind !== "image" && kind !== "video") return false
+            return !existingEditKey || editKey(name) === existingEditKey
+          })
+          .slice(0, 8)
+      : []
     if (!open || !options.length) return setMenu(null)
     const range = document.createRange()
     range.setStart(at, selection.anchorOffset - open[0].length)
@@ -586,11 +603,30 @@ export function MentionText({
       {menu &&
         createPortal(
           <ul ref={menuEl} className="name-menu" style={{ left: menu.x, top: menu.y }} role="listbox">
-            {menu.options.map((name, i) => (
-              <li key={name} role="option" aria-selected={i === menu.chosen} className={i === menu.chosen ? "on" : ""} onMouseDown={(event) => { event.preventDefault(); choose(name) }}>
-                {name}
-              </li>
-            ))}
+            {menu.options.map((name, i) => {
+              const edit = isEditMention(name)
+              return (
+                <li
+                  key={name}
+                  role="option"
+                  aria-selected={i === menu.chosen}
+                  className={`${i === menu.chosen ? "on" : ""}${edit ? " edit-option" : ""}`.trim()}
+                  onMouseDown={(event) => {
+                    event.preventDefault()
+                    choose(name)
+                  }}
+                >
+                  {edit ? (
+                    <>
+                      <span className="edit-badge">Edit</span>
+                      <span>{stripEditPrefix(name)}</span>
+                    </>
+                  ) : (
+                    name
+                  )}
+                </li>
+              )
+            })}
           </ul>,
           document.body,
         )}
@@ -624,7 +660,7 @@ function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string
     const range = rangeOf(name)
     return (
       <span className="mention-clip" title={name}>
-        <ClipRange sha256={shown.sha256} frames={frames} fps={fps} from={range?.from ?? 0} to={range?.to ?? frames} width={240} label={baseOf(name)} onSet={(from, to) => onRange(name, ranged(baseOf(name), from, to, frames))} />
+        <ClipRange sha256={shown.sha256} frames={frames} fps={fps} from={range?.from ?? 0} to={range?.to ?? frames} width={240} label={baseOf(name)} onSet={(from, to) => onRange(name, ranged(rawBaseOf(name), from, to, frames))} />
       </span>
     )
   }
@@ -638,7 +674,13 @@ function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string
 
 /** The pictures a text mentions, small, under it, and each video's frames with its in and out. */
 function MentionThumbs({ text, besides, unused, pictures, onRange }: { text: string; besides: string; unused: Unused[]; pictures: boolean; onRange(old: string, now: string): void }) {
-  const mentioned = mentionsIn(text).filter((name) => name !== besides)
+  const seen = new Map<string, string>()
+  for (const name of mentionsIn(text)) {
+    if (name === besides) continue
+    const key = nameKey(stripEditPrefix(name))
+    if (!seen.has(key) || isEditMention(name)) seen.set(key, name)
+  }
+  const mentioned = [...seen.values()]
   if (!mentioned.length) return null
   return (
     <div className="mention-thumbs">

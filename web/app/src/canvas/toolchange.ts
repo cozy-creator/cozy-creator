@@ -2,7 +2,9 @@ import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { addOnsOf, type Carried, modelsOf, takenOff, wordOf } from "./checkpoints"
 import { fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
 import { emptyStarterPromptFields } from "./promptTemplates"
+import { isEditMention } from "./ranges"
 import { madeHere, toolName } from "./shown"
+import { mentionsIn, textsIn } from "./text"
 import { toolFitsNode } from "./palette"
 
 // What a tool going on, off or swapped does to a box, worked out here so the box shows it at once. Calcifer does the same to the file (`with_tool`). A tool coming
@@ -76,7 +78,9 @@ export function startsFrom(tool: Tool, kind: string, fields: Fields, own: string
   if (field?.type === "slot") return fields[field.field] === undefined ? { [field.field]: own } : {}
   if (!field) return {}
   const words = typeof fields[field.field] === "string" ? (fields[field.field] as string) : ""
-  return words.includes(own) ? {} : { [field.field]: words ? `${own} ${words}` : own }
+  const plain = own.replace(/^<edit:/i, "<")
+  const edit = plain.replace(/^</, "<edit:")
+  return words.includes(own) || words.includes(plain) || words.includes(edit) ? {} : { [field.field]: words ? `${own} ${words}` : own }
 }
 
 /** Whether `tool`, let go on a box of another kind, makes a new box of its own kind beside it that reads it (Calcifer's `reads`, xs-204): an LLM on a
@@ -104,7 +108,10 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
     const number = first ?? looked ?? asset.version ?? asset.prefixes?.at(-1)?.number
     const main = first && asset.sha256 && asset.path && asset.field ? { output: asset.field, path: asset.path, sha256: asset.sha256, field: asset.field, width: asset.width, height: asset.height, duration_ms: asset.duration_ms, alpha: asset.alpha } : undefined
     const numbered: Partial<Asset> = main ? { prefixes: [{ number: 1, prefix: main.sha256.slice(0, 12), main }], versions: 1, version: 1, ...(asset.pinned ? { approved: 1 } : {}) } : {}
-    const words = startsFrom(tool, asset.kind, fields, `<self.${number}>`)
+    const target = readsFrom(tool, asset.kind)
+    const hasEdit = textsIn(fields).flatMap(mentionsIn).some(isEditMention)
+    const own = target?.type === "slot" || hasEdit ? `<self.${number}>` : `<edit:self.${number}>`
+    const words = startsFrom(tool, asset.kind, fields, own)
     const starters = emptyStarterPromptFields(tool, { ...fields, ...initial, ...words })
     back.fields = { ...back.fields, ...Object.fromEntries(Object.keys({ ...starters, ...words }).map((field) => [field, fields[field] ?? null])) }
     return { row: { ...row, ...numbered, fields: { ...fields, ...initial, ...starters, ...words, node_kind: tool.makes } }, tool: tool.id, fields: { ...initial, ...starters, node_kind: tool.makes }, back, lost: [] }

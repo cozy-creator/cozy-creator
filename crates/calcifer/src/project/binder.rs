@@ -4,7 +4,7 @@
 //! written in it; a box's pickup comes only from the gesture, a run's as it writes it. What's past a bound is clamped and said. It knows
 //! no model. A mention its tool can't use where it's written is never sent: `unusable` is the one rule, and the page strikes it through
 //! with the same reason (cl-944).
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use api::{
     error::{Error, Kind},
@@ -119,13 +119,43 @@ struct Binder<'a> {
     nothing: Vec<String>,
     /// Mentions of a video by angle, where the video isn't an orbit.
     unturned: Vec<String>,
+    /// Malformed `<edit:...>` mentions (e.g. `<edit:>`, `<edit:a:b>`), as written.
+    malformed_edits: Vec<String>,
+    /// First canonical `<edit:...>` target seen across prompts in this call: `(canonical_key, written)`.
+    edit_target: Option<(String, String)>,
+    /// Additional distinct `<edit:...>` targets beyond the single allowed edit target.
+    extra_edits: Vec<String>,
+    /// `<edit:...>` mentions targeting text assets (unsupported).
+    text_edits: Vec<String>,
+    /// Canonical keys of `<edit:...>` targets seen across all prompt fields in this call.
+    edited_keys: BTreeSet<String>,
+    /// `(asset_name_key, version)` pairs targeted by `<edit:...>` across all prompt fields in this call.
+    edited_versions: BTreeSet<(String, u32)>,
     /// Bound before it's sent (`foreseen`): a mention of a box with no file yet goes as its kind, with no file.
     foreseen: bool,
 }
 
+impl<'a> Binder<'a> {
+    fn new(call: &'a Call<'a>, foreseen: bool) -> Self {
+        Self {
+            call,
+            bound: Bound::default(),
+            nothing: vec![],
+            unturned: vec![],
+            malformed_edits: vec![],
+            edit_target: None,
+            extra_edits: vec![],
+            text_edits: vec![],
+            edited_keys: BTreeSet::new(),
+            edited_versions: BTreeSet::new(),
+            foreseen,
+        }
+    }
+}
+
 /// What `call`'s text mentions that its tool can't use, where, and why: what a box shows struck through. It binds as a run would, sending nothing.
 pub(crate) fn unused(call: &Call) -> Vec<Unused> {
-    let mut binder = Binder { call, bound: Bound::default(), nothing: vec![], unturned: vec![], foreseen: false };
+    let mut binder = Binder::new(call, false);
     // Only a pickup refuses here, and a box at rest has none.
     let _ = binder.fields();
     binder.bound.unused
@@ -133,7 +163,8 @@ pub(crate) fn unused(call: &Call) -> Vec<Unused> {
 
 /// `call` bound. Err: nothing sensible can be sent, said free before any machine is involved.
 pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
-    let mut binder = Binder { call, bound: Bound::default(), nothing: vec![], unturned: vec![], foreseen: false };
+    let mut binder = Binder::new(call, false);
+    binder.scan_edited();
     binder.fields()?;
     let declared = &call.callable.request;
     if call.pickup.is_some() && !declared.fields.iter().any(|field| matches!(field.ty.plain(), Type::Pickup(_))) {
@@ -141,6 +172,29 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     }
     for written in call.fields.keys().filter(|written| !PLATFORM.contains(&written.as_str()) && declared.fields.iter().all(|field| field.name != **written)) {
         binder.warn(format!("{}: {} has no input {written}, so Cozy ignored it.", call.name, call.tool));
+    }
+    if !binder.malformed_edits.is_empty() {
+        let said: Vec<String> = binder.malformed_edits.iter().map(|raw| format!("<{raw}>")).collect();
+        let msg = format!("{}: {} is not a valid edit mention; write `<edit:name>`.", call.name, said.join(", "));
+        return Err(Error::new(Kind::Validation, "malformed_edit_mention", msg)
+            .remedy("Write `<edit:name>` with a valid asset name, or remove the `edit:` prefix."));
+    }
+    if !binder.text_edits.is_empty() {
+        let said: Vec<String> = binder.text_edits.iter().map(|raw| format!("<{raw}>")).collect();
+        let msg = format!("{}: {} targets a text asset, which cannot be edited with `<edit:name>`.", call.name, said.join(", "));
+        return Err(Error::new(Kind::Validation, "edit_text_unsupported", msg)
+            .remedy("Use `<name>` to inline a text asset, and reserve `<edit:name>` for image or video assets."));
+    }
+    if !binder.extra_edits.is_empty() {
+        let first = binder.edit_target.as_ref().map(|(_, written)| written.as_str()).unwrap_or_default();
+        let extra: Vec<String> = binder.extra_edits.iter().map(|raw| format!("<{raw}>")).collect();
+        let msg = format!(
+            "{}: Only one asset can be edited per run; use `<name>` for additional references (already editing <{first}>, also found {}).",
+            call.name,
+            extra.join(", ")
+        );
+        return Err(Error::new(Kind::Validation, "multiple_edit_targets", msg)
+            .remedy("Keep `<edit:name>` on the single asset you are editing and change the others to `<name>`."));
     }
     if let Some(first) = binder.nothing.first() {
         let said: Vec<String> = binder.nothing.iter().map(|mention| call.doc.not_there(mention, call.reserved, call.lock)).collect();
@@ -186,7 +240,8 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
 /// of a box with no file yet (one a render makes first) sent as its kind with none. What its function's needs rules read, so its
 /// machine is told what to fetch ahead of it (a guess, an upcoming job) and its quote counts what it will wait for.
 pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
-    let mut binder = Binder { call, bound: Bound::default(), nothing: vec![], unturned: vec![], foreseen: true };
+    let mut binder = Binder::new(call, true);
+    binder.scan_edited();
     let _ = binder.fields();
     let mut payload = std::mem::take(&mut binder.bound.payload);
     binder.rows(&call.callable.request, &mut payload, call.name);
@@ -194,10 +249,11 @@ pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
 }
 
 /// Unique prompt-referenced image asset versions in `call` that do not yet have a `"cleaned"` file
-/// and are eligible for automatic BiRefNet background removal (skips `environment` assets, explicit
-/// `<name.part>` mentions, `<name:span>` cuts, and non-prompt slots such as `first_frame` / `last_frame`).
+/// and are eligible for automatic BiRefNet background removal (skips `<edit:...>` targets, `environment`
+/// assets, explicit `<name.part>` mentions, `<name:span>` cuts, and non-prompt slots such as `first_frame` / `last_frame`).
 pub(crate) fn cleanable_refs(call: &Call) -> Vec<CleanCandidate> {
-    let binder = Binder { call, bound: Bound::default(), nothing: vec![], unturned: vec![], foreseen: false };
+    let mut binder = Binder::new(call, false);
+    binder.scan_edited();
     let mut out = vec![];
     let mut seen = BTreeSet::new();
     for field in &call.callable.request.fields {
@@ -212,6 +268,81 @@ impl Binder<'_> {
         if value.starts_with(CUT) {
             self.bound.cut_slots.push(ptr.to_owned());
         }
+    }
+
+    fn resolve_version(&self, j: usize, mention: &graph::Mention) -> Option<(Files, u32)> {
+        let asset = &self.call.doc.assets[j];
+        let (files, number) = match mention.version {
+            Some(number) => (self.call.doc.version_files(j, number, self.call.lock)?, Some(number)),
+            None => match self.call.stand[j].files.as_ref().filter(|files| !files.is_empty()) {
+                Some(files) => (files.clone(), self.call.stand[j].version()),
+                None => {
+                    let newest = self.call.lock.asset(&asset.name).and_then(|held| held.versions.last())?;
+                    (newest.files.clone(), Some(newest.number))
+                }
+            },
+        };
+        Some((files, number?))
+    }
+
+    fn scan_edited(&mut self) {
+        let (mut keys, mut versions) = (BTreeSet::new(), BTreeSet::new());
+        for field in &self.call.callable.request.fields {
+            let Some(value) = self.call.fields.get(&field.name) else { continue };
+            self.collect_edited(&field.ty, value, &mut keys, &mut versions);
+        }
+        self.edited_keys = keys;
+        self.edited_versions = versions;
+    }
+
+    fn collect_edited(&self, ty: &Type, value: &Value, edited_keys: &mut BTreeSet<String>, edited_versions: &mut BTreeSet<(String, u32)>) {
+        if value.is_null() {
+            return;
+        }
+        match (ty.plain(), value) {
+            (Type::Prompt(_), Value::String(text)) => {
+                for inner in mentions(text) {
+                    if self.tag(inner) {
+                        continue;
+                    }
+                    let Some(mention) = self.mention_of(inner) else { continue };
+                    if !mention.edit || self.text_box(&mention) {
+                        continue;
+                    }
+                    edited_keys.insert(self.canonical_edit_key(&mention));
+                    if mention.span.is_none()
+                        && let Some(j) = self.box_of(&mention)
+                        && let Some((_, version)) = self.resolve_version(j, &mention)
+                    {
+                        edited_versions.insert((name_key(&self.call.doc.assets[j].name), version));
+                    }
+                }
+            }
+            (Type::List(item), Value::Array(rows)) => {
+                for row in rows {
+                    self.collect_edited(item, row, edited_keys, edited_versions);
+                }
+            }
+            (Type::Struct(members), Value::Object(written)) => {
+                for (key, val) in written {
+                    if let Some(field) = members.fields.iter().find(|field| field.name == *key) {
+                        self.collect_edited(&field.ty, val, edited_keys, edited_versions);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_edited_mention(&self, mention: &graph::Mention) -> bool {
+        if mention.edit || self.edited_keys.contains(&self.canonical_edit_key(mention)) {
+            return true;
+        }
+        mention.span.is_none()
+            && self.box_of(mention).is_some_and(|j| {
+                self.resolve_version(j, mention)
+                    .is_some_and(|(_, version)| self.edited_versions.contains(&(name_key(&self.call.doc.assets[j].name), version)))
+            })
     }
 
     fn collect_cleanable(
@@ -234,7 +365,7 @@ impl Binder<'_> {
                         continue;
                     }
                     let Some(mention) = self.mention_of(inner) else { continue };
-                    if mention.part.is_some() || mention.span.is_some() {
+                    if mention.edit || mention.part.is_some() || mention.span.is_some() {
                         continue;
                     }
                     let Some(j) = self.box_of(&mention) else { continue };
@@ -242,20 +373,10 @@ impl Binder<'_> {
                     if asset.text.is_some() || asset.asset_type.as_deref() == Some("environment") {
                         continue;
                     }
-                    let (files, number) = match mention.version {
-                        Some(number) => match self.call.doc.version_files(j, number, self.call.lock) {
-                            Some(files) => (files, Some(number)),
-                            None => continue,
-                        },
-                        None => match self.call.stand[j].files.as_ref().filter(|files| !files.is_empty()) {
-                            Some(files) => (files.clone(), self.call.stand[j].version()),
-                            None => match self.call.lock.asset(&asset.name).and_then(|held| held.versions.last()) {
-                                Some(newest) => (newest.files.clone(), Some(newest.number)),
-                                None => continue,
-                            },
-                        },
-                    };
-                    let Some(version) = number else { continue };
+                    let Some((files, version)) = self.resolve_version(j, &mention) else { continue };
+                    if self.edited_versions.contains(&(name_key(&asset.name), version)) {
+                        continue;
+                    }
                     let files: Files = files.into_iter().filter(|(_, sha256)| !self.call.gone.contains(sha256)).collect();
                     if files.is_empty() || files.contains_key("cleaned") {
                         continue;
@@ -476,11 +597,25 @@ impl Binder<'_> {
         text
     }
 
+    fn canonical_edit_key(&self, mention: &graph::Mention) -> String {
+        let base = self
+            .box_of(mention)
+            .map(|j| name_key(&self.call.doc.assets[j].name))
+            .unwrap_or_else(|| name_key(mention.name));
+        mention.spelled(&base)
+    }
+
     /// A prompt: its text, each mention spelled as its box spells itself, and each box it mentions, once, in the order first mentioned; a
     /// version of words goes in place, as its words. What it can't use goes as its name, left out.
     fn prompt(&mut self, at: &str, ptr: &str, kinds: &[String], text: &str) -> Value {
         let takes: Vec<&str> = kinds.iter().map(String::as_str).chain(["text"]).collect();
-        let (mut references, mut keys, mut said, mut nothing) = (vec![], BTreeSet::new(), vec![], vec![]);
+        for raw in graph::bracketed(text) {
+            if graph::is_malformed_edit(raw) && !self.malformed_edits.iter().any(|held| held == raw) {
+                self.malformed_edits.push(raw.to_owned());
+            }
+        }
+        let (mut references, mut keys, mut said, mut nothing): (Vec<Value>, HashMap<String, usize>, Vec<String>, Vec<String>) =
+            (vec![], HashMap::new(), vec![], vec![]);
         let text = mentions_replaced(text, &mut |inner| {
             if self.tag(inner) {
                 return None;
@@ -491,19 +626,63 @@ impl Binder<'_> {
                 return None;
             };
             if self.text_box(&mention) {
+                if mention.edit && !self.text_edits.iter().any(|held| held == inner) {
+                    self.text_edits.push(inner.to_owned());
+                }
+                return None;
+            }
+            if mention.edit && kind == TEXT {
+                if !self.text_edits.iter().any(|held| held == inner) {
+                    self.text_edits.push(inner.to_owned());
+                }
                 return None;
             }
             if let Some(why) = self.unusable(&takes, &kind) {
                 self.left_out(at, inner, why);
                 return Some(mention.name.to_owned());
             }
-            let Some(named) = self.named(&mention).flatten() else {
-                if self.foreseen && keys.insert(inner.to_owned()) {
-                    let mut reference = json!({"key": inner, "type": kind, "file": "", "description": OFF});
-                    if let Some(asset_type) = self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.as_ref()) {
-                        reference["asset_type"] = json!(asset_type);
+            if mention.edit {
+                let canonical = self.canonical_edit_key(&mention);
+                match &self.edit_target {
+                    None => self.edit_target = Some((canonical, inner.to_owned())),
+                    Some((first, _)) if *first != canonical => {
+                        if !self.extra_edits.iter().any(|held| held == inner) {
+                            self.extra_edits.push(inner.to_owned());
+                        }
                     }
-                    references.push(reference);
+                    _ => {}
+                }
+            }
+            let is_edited = self.is_edited_mention(&mention);
+            let role = if is_edited { "edit" } else { "reference" };
+            let Some(named) = self.named(&mention).flatten() else {
+                if self.foreseen {
+                    let foreseen_key = self
+                        .box_of(&mention)
+                        .map(|j| mention.spelled(&self.call.doc.assets[j].name))
+                        .unwrap_or_else(|| mention.spelled(mention.name));
+                    match keys.get(&foreseen_key).copied() {
+                        Some(idx) => {
+                            if is_edited {
+                                references[idx]["role"] = json!("edit");
+                            }
+                        }
+                        None => {
+                            let idx = references.len();
+                            keys.insert(foreseen_key.clone(), idx);
+                            let mut reference = json!({
+                                "key": foreseen_key,
+                                "type": kind,
+                                "file": "",
+                                "description": OFF,
+                                "role": role,
+                            });
+                            if let Some(asset_type) = self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.as_ref()) {
+                                reference["asset_type"] = json!(asset_type);
+                            }
+                            references.push(reference);
+                        }
+                    }
                 }
                 said.push(self.no_file(at, inner));
                 return Some(mention.name.to_owned());
@@ -514,34 +693,56 @@ impl Binder<'_> {
                 return Some(mention.name.to_owned());
             }
             if named.kind == TEXT {
+                if mention.edit {
+                    if !self.text_edits.iter().any(|held| held == inner) {
+                        self.text_edits.push(inner.to_owned());
+                    }
+                    return None;
+                }
                 let words = self.words_of(&named);
                 if words.is_none() {
                     said.push(self.no_file(at, inner));
                 }
                 return Some(words.unwrap_or_else(|| mention.name.to_owned()));
             }
-            if keys.insert(named.key.clone()) {
-                let idx = references.len();
-                let file = if self.call.prefer_cleaned
-                    && named.kind == "image"
-                    && mention.part.is_none()
-                    && mention.span.is_none()
-                    && named.asset_type.as_deref() != Some("environment")
-                    && let Some(cleaned) = named.files.get("cleaned").filter(|sha| !self.call.gone.contains(*sha))
-                {
-                    cleaned.as_str()
-                } else {
-                    named.file.as_str()
-                };
-                self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), file);
-                let mut reference = json!({"key": named.key, "type": named.kind, "file": file, "description": OFF});
-                if let Some(asset_type) = &named.asset_type {
-                    reference["asset_type"] = json!(asset_type);
+            match keys.get(&named.key).copied() {
+                Some(idx) => {
+                    if is_edited {
+                        references[idx]["role"] = json!("edit");
+                        references[idx]["file"] = json!(named.file);
+                    }
                 }
-                if !named.metadata.is_empty() {
-                    reference["metadata"] = Value::Object(named.metadata.clone());
+                None => {
+                    let idx = references.len();
+                    keys.insert(named.key.clone(), idx);
+                    let file = if self.call.prefer_cleaned
+                        && !is_edited
+                        && named.kind == "image"
+                        && mention.part.is_none()
+                        && mention.span.is_none()
+                        && named.asset_type.as_deref() != Some("environment")
+                        && let Some(cleaned) = named.files.get("cleaned").filter(|sha| !self.call.gone.contains(*sha))
+                    {
+                        cleaned.as_str()
+                    } else {
+                        named.file.as_str()
+                    };
+                    self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), file);
+                    let mut reference = json!({
+                        "key": named.key,
+                        "type": named.kind,
+                        "file": file,
+                        "description": OFF,
+                        "role": role,
+                    });
+                    if let Some(asset_type) = &named.asset_type {
+                        reference["asset_type"] = json!(asset_type);
+                    }
+                    if !named.metadata.is_empty() {
+                        reference["metadata"] = Value::Object(named.metadata.clone());
+                    }
+                    references.push(reference);
                 }
-                references.push(reference);
             }
             Some(format!("<{}>", named.key))
         });
@@ -570,8 +771,9 @@ impl Binder<'_> {
 
     /// `inner` as a mention: a box written with a dotted name, whole, else by the grammar.
     fn mention_of<'m>(&self, inner: &'m str) -> Option<graph::Mention<'m>> {
-        match self.call.doc.dotted_box(inner) {
-            Some(_) => Some(graph::Mention { name: inner, version: None, part: None, span: None }),
+        let (edit, stripped) = graph::strip_edit(inner);
+        match self.call.doc.dotted_box(stripped) {
+            Some(_) => Some(graph::Mention { edit, name: stripped, version: None, part: None, span: None }),
             None => graph::mention(inner),
         }
     }
@@ -1166,7 +1368,7 @@ mod tests {
             own: false,
             asset_type: None,
         };
-        (Binder { call, bound: Bound::default(), nothing: vec![], unturned: vec![], foreseen: false }, named)
+        (Binder::new(call, false), named)
     }
 
     fn make_orbit_fixtures(frames: u64) -> (tempfile::TempDir, Callable, Map<String, Value>, Doc, Lock) {
@@ -1543,5 +1745,255 @@ mod tests {
         assert_eq!(refs_plain.iter().find(|r| r["key"] == json!("hero")).unwrap()["file"], json!(hero_orig));
         assert_eq!(refs_plain.iter().find(|r| r["key"] == json!("sword")).unwrap()["file"], json!(prop_orig));
         assert_eq!(refs_plain.iter().find(|r| r["key"] == json!("misc")).unwrap()["file"], json!(untagged_orig));
+    }
+
+    #[test]
+    fn edit_mention_binding_roles_cardinality_validation_and_birefnet_exemption() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let (hero_orig, hero_clean) = (sha('1'), sha('2'));
+        let (prop_orig, prop_clean) = (sha('3'), sha('4'));
+        let raw_orig = sha('5');
+        let other_raw_orig = sha('6');
+
+        let mut lock = Lock::default();
+        for (digest, ext) in [
+            (&hero_orig, "png"),
+            (&hero_clean, "webp"),
+            (&prop_orig, "png"),
+            (&prop_clean, "webp"),
+            (&raw_orig, "png"),
+            (&other_raw_orig, "png"),
+        ] {
+            lock.files.insert(
+                digest.clone(),
+                folder::File {
+                    sha256: digest.clone(),
+                    path: format!("files/{}.{ext}", digest.trim_start_matches("sha256:")),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut written = Written::default();
+        written.boxes.push(Boxed {
+            id: "hero-id".into(),
+            name: "hero".into(),
+            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "sword-id".into(),
+            name: "sword".into(),
+            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("prop"))],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "raw-id".into(),
+            name: "raw".into(),
+            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "other-raw-id".into(),
+            name: "other_raw".into(),
+            fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("prop"))],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "style-id".into(),
+            name: "style".into(),
+            fields: vec![("text".into(), json!("warm painted lighting"))],
+            at: None,
+        });
+        written.boxes.push(Boxed {
+            id: "unmade-id".into(),
+            name: "unmade".into(),
+            fields: vec![("node_kind".into(), json!("image"))],
+            at: None,
+        });
+
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), hero_orig.clone()), ("cleaned".into(), hero_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), prop_orig.clone()), ("cleaned".into(), prop_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), raw_orig.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), other_raw_orig.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing { state: AssetState::Words, files: Some(Files::new()), inputs: None, reads: vec![] },
+            Standing { state: AssetState::Missing, files: None, inputs: None, reads: vec![] },
+        ];
+
+        let callable: Callable = serde_json::from_value(json!({
+            "name": "generate",
+            "request": {
+                "fields": [
+                    {"name": "summary", "type": {"prompt": ["image"]}, "wire": "required"},
+                    {"name": "beats", "type": {"list": {"fields": [
+                        {"name": "description", "type": {"prompt": ["image"]}, "wire": "required"}
+                    ]}}, "wire": "optional"}
+                ]
+            }
+        }))
+        .unwrap();
+
+        let gone = BTreeSet::new();
+        macro_rules! make_call {
+            ($fields:expr) => {
+                Call {
+                    name: "shot",
+                    tool: "minimax-h3/generate",
+                    package: "_/minimax-h3",
+                    title: "MiniMax H3",
+                    callable: &callable,
+                    fields: $fields,
+                    reserved: &[],
+                    doc: &doc,
+                    own: None,
+                    lock: &lock,
+                    stand: &stand,
+                    gone: &gone,
+                    pickup: None,
+                    inline: &[],
+                    prefer_cleaned: true,
+                }
+            };
+        }
+
+        // 1. Single `<edit:hero>` + plain `<sword>`: wire text is bare `<hero>`, edit keeps original file & role `"edit"`, plain gets `.cleaned` & role `"reference"`
+        let fields_single: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "Repaint <edit:hero> holding <sword>"
+        }))
+        .unwrap();
+        let bound = bind(&make_call!(&fields_single)).unwrap();
+        assert_eq!(bound.payload["summary"]["text"], json!("Repaint <hero> holding <sword>"));
+        let refs = bound.payload["summary"]["references"].as_array().unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0]["key"], json!("hero"));
+        assert_eq!(refs[0]["role"], json!("edit"));
+        assert_eq!(refs[0]["file"], json!(hero_orig));
+        assert_eq!(refs[1]["key"], json!("sword"));
+        assert_eq!(refs[1]["role"], json!("reference"));
+        assert_eq!(refs[1]["file"], json!(prop_clean));
+
+        // 2. Mixed `<hero>` first then `<edit:hero>` in the same prompt: upgrades role to `"edit"` AND rolls back `.cleaned` to original `hero_orig`
+        let fields_mixed: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "Reference <hero> then modify <edit:hero> in place"
+        }))
+        .unwrap();
+        let bound_mixed = bind(&make_call!(&fields_mixed)).unwrap();
+        assert_eq!(bound_mixed.payload["summary"]["text"], json!("Reference <hero> then modify <hero> in place"));
+        let refs_mixed = bound_mixed.payload["summary"]["references"].as_array().unwrap();
+        assert_eq!(refs_mixed.len(), 1);
+        assert_eq!(refs_mixed[0]["key"], json!("hero"));
+        assert_eq!(refs_mixed[0]["role"], json!("edit"));
+        assert_eq!(refs_mixed[0]["file"], json!(hero_orig));
+
+        // 3. Repeating the SAME canonical edit target across prompt fields is allowed
+        let fields_dup: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "Edit <edit:hero>",
+            "beats": [{"description": "Keep editing <EDIT:hero> with <sword>"}]
+        }))
+        .unwrap();
+        let bound_dup = bind(&make_call!(&fields_dup)).unwrap();
+        assert_eq!(bound_dup.payload["beats"][0]["description"]["references"][0]["role"], json!("edit"));
+        assert_eq!(bound_dup.payload["beats"][0]["description"]["references"][0]["file"], json!(hero_orig));
+
+        // 4. Two DISTINCT edit targets (even across prompt fields) are refused with `multiple_edit_targets`
+        let fields_two: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "Edit <edit:hero>",
+            "beats": [{"description": "And also <edit:sword>"}]
+        }))
+        .unwrap();
+        let err_two = bind(&make_call!(&fields_two)).unwrap_err();
+        assert_eq!(err_two.kind, Kind::Validation);
+        assert_eq!(err_two.code, "multiple_edit_targets");
+
+        // 5. Malformed `<edit:>` is refused with `malformed_edit_mention`
+        let fields_malformed: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "Broken <edit:> mention"
+        }))
+        .unwrap();
+        let err_malformed = bind(&make_call!(&fields_malformed)).unwrap_err();
+        assert_eq!(err_malformed.kind, Kind::Validation);
+        assert_eq!(err_malformed.code, "malformed_edit_mention");
+
+        // 6. `<edit:style>` targeting a text box is refused with `edit_text_unsupported`
+        let fields_text: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "Try editing <edit:style>"
+        }))
+        .unwrap();
+        let err_text = bind(&make_call!(&fields_text)).unwrap_err();
+        assert_eq!(err_text.kind, Kind::Validation);
+        assert_eq!(err_text.code, "edit_text_unsupported");
+
+        // 7. `cleanable_refs` NEVER cleans an `<edit:...>` asset even if also mentioned plainly in another field,
+        //    while still returning other plain uncleaned references
+        let fields_clean: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "Show <raw> beside <other_raw>",
+            "beats": [{"description": "Edit <edit:raw> closely"}]
+        }))
+        .unwrap();
+        let candidates = cleanable_refs(&make_call!(&fields_clean));
+        assert_eq!(
+            candidates,
+            vec![CleanCandidate { asset_name: "other_raw".into(), version: 1, sha256: other_raw_orig }]
+        );
+
+        // 8. `foreseen` mode emits bare canonical key and `"role": "edit"` for unmade edit targets (including cross-field)
+        let fields_foreseen: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "Show <unmade> with <sword>",
+            "beats": [{"description": "Edit <edit:unmade> closely"}]
+        }))
+        .unwrap();
+        let payload_foreseen = foreseen(&make_call!(&fields_foreseen));
+        let refs_foreseen_sum = payload_foreseen["summary"]["references"].as_array().unwrap();
+        assert_eq!(refs_foreseen_sum[0]["key"], json!("unmade"));
+        assert_eq!(refs_foreseen_sum[0]["role"], json!("edit"));
+        assert_eq!(refs_foreseen_sum[1]["key"], json!("sword"));
+        assert_eq!(refs_foreseen_sum[1]["role"], json!("reference"));
+        let refs_foreseen_beat = payload_foreseen["beats"][0]["description"]["references"].as_array().unwrap();
+        assert_eq!(refs_foreseen_beat[0]["key"], json!("unmade"));
+        assert_eq!(refs_foreseen_beat[0]["role"], json!("edit"));
+
+        // 9. Cross-field mixed `<hero>` in field 1 + `<edit:hero>` in field 2: BOTH fields receive intact `hero_orig` and `"role": "edit"`,
+        //    while non-edited `<sword>` still receives `.cleaned` and `"role": "reference"`
+        let fields_cross: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "Show <hero> holding <sword>",
+            "beats": [{"description": "Modify <edit:hero> in place"}]
+        }))
+        .unwrap();
+        let bound_cross = bind(&make_call!(&fields_cross)).unwrap();
+        let sum_refs = bound_cross.payload["summary"]["references"].as_array().unwrap();
+        assert_eq!(sum_refs[0]["key"], json!("hero"));
+        assert_eq!(sum_refs[0]["role"], json!("edit"));
+        assert_eq!(sum_refs[0]["file"], json!(hero_orig));
+        assert_eq!(sum_refs[1]["key"], json!("sword"));
+        assert_eq!(sum_refs[1]["role"], json!("reference"));
+        assert_eq!(sum_refs[1]["file"], json!(prop_clean));
+        let beat_refs = bound_cross.payload["beats"][0]["description"]["references"].as_array().unwrap();
+        assert_eq!(beat_refs[0]["key"], json!("hero"));
+        assert_eq!(beat_refs[0]["role"], json!("edit"));
+        assert_eq!(beat_refs[0]["file"], json!(hero_orig));
     }
 }

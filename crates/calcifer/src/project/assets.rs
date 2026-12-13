@@ -204,7 +204,11 @@ pub(super) async fn copy(
             pairs.push((from, name, copy.at));
         }
         let copies: BTreeMap<String, String> = pairs.iter().map(|(from, name, _)| (name_key(from), name.clone())).collect();
-        let renamed = |inner: &str| mention(inner).and_then(|read| Some(format!("{}{}", copies.get(&name_key(read.name))?, &inner[read.name.len()..])));
+        let renamed = |inner: &str| {
+            mention(inner).and_then(|read| {
+                Some(format!("{}{}{}", read.written_prefix(), copies.get(&name_key(read.name))?, read.suffix(inner)))
+            })
+        };
         let rows: BTreeMap<String, Option<api::calcifer::project::Card>> = pairs.iter().filter_map(|(_, name, at)| Some((name.clone(), Some((*at)?)))).collect();
         if !rows.is_empty() {
             canvas::set(folder, &id, rows)?;
@@ -444,7 +448,7 @@ async fn read_from(api: &Arc<Api>, folder: &folder::Folder, asked: &mut NewAsset
         Some(Start::Slot(field)) => drop(asked.fields.entry(field).or_insert_with(|| json!(own))),
         Some(Start::Prompt(field)) => {
             let words = asked.fields.get(&field).and_then(Value::as_str).unwrap_or_default();
-            if !super::graph::mentions(words).iter().any(|mention| name_key(mention) == name_key(&asset.name)) {
+            if !super::graph::mentions(words).iter().any(|mention| name_key(super::graph::strip_edit(mention).1) == name_key(&asset.name)) {
                 let words = if words.is_empty() { own } else { format!("{own} {words}") };
                 asked.fields.insert(field, json!(words));
             }

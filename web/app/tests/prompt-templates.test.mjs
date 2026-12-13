@@ -297,7 +297,7 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
   placer.addTool(imagePromptTool("sdxl/image", "SDXL"), { x: 200, y: 200 })
   assert.equal(placed[4].view.asset.fields.instructions, undefined)
 
-  // 4. Attaching Fibo 2.0 onto an existing picture box (`goingOn`) injects `<self.1>`, NOT the T2I JSON starter.
+  // 4. Attaching Fibo 2.0 onto an existing picture box (`goingOn`) injects `<edit:self.1>`, NOT the T2I JSON starter.
   const existingPhoto = {
     name: "photo",
     standing: "current",
@@ -312,7 +312,7 @@ test("Placer.addTool pre-fills new blank template boxes without clobbering calle
     fields: { node_kind: "image" },
   }
   const step = goingOn(existingPhoto, existingPhoto.fields, undefined, imagePromptTool("fibo-2/image", "Fibo 2.0"), 1)
-  assert.equal(step.row.fields.instructions, "<self.1>")
+  assert.equal(step.row.fields.instructions, "<edit:self.1>")
 
   // 5. Attaching a structured tool onto an empty box (`goingOn`) fills empty prompt fields with starter templates.
   const blankVideo = {
