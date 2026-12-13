@@ -892,17 +892,24 @@ fn other_weights(path: &str) -> bool {
     (OTHER_WEIGHTS.iter()).any(|e| lower.ends_with(e) || lower.contains(&format!("{e}.index")))
 }
 
-/// A configuration a converter's reference supplies: pipeline indexes, configs, tokenizers,
-/// templates, licenses — never weights or other serializations of weights.
+/// Whether `path` is a Diffusers pipeline index (`model_index.json` / `modular_model_index.json`).
+fn is_pipeline_index(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    [super::PIPELINE_FILE, super::MODULAR_INDEX].contains(&lower.as_str())
+}
+
+/// A non-index configuration or runtime data file beside weights: configs, tokenizers,
+/// templates, licenses — never weights, other serializations of weights, or pipeline indexes
+/// (pipeline indexes are pulled explicitly in `Files::Configs`, never into `listing.exact`
+/// single-file imports such as a root-level LoRA beside `model_index.json`).
 fn config(path: &str) -> bool {
-    if weights(path) || other_weights(path) {
+    if weights(path) || other_weights(path) || is_pipeline_index(path) {
         return false;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
     let lower = name.to_ascii_lowercase();
-    super::run_data(path)
-        || [super::PIPELINE_FILE, super::MODULAR_INDEX].contains(&lower.as_str())
-        || lower.starts_with("license")
+    super::run_data(path) || lower.starts_with("license")
 }
 
 /// What `select` keeps besides the weights.
@@ -1052,7 +1059,7 @@ pub(crate) fn select(
             }
         }
         return Ok(listing.members.into_iter().filter(|m| required.contains(&m.path)
-            || ((parent.is_empty() || m.path.starts_with(&format!("{parent}/"))) && !weights(&m.path) && !other_weights(&m.path) && config(&m.path))).collect());
+            || ((parent.is_empty() || m.path.starts_with(&format!("{parent}/"))) && config(&m.path))).collect());
     }
     let root = listing.root.as_str();
     let under = |p: &str| {
@@ -1103,7 +1110,7 @@ pub(crate) fn select(
         .filter(|m| match files {
             _ if weights(&m.path) => keep(&m.path),
             Files::All => !other_weights(&m.path),
-            Files::Configs => config(&m.path) && keep(&m.path),
+            Files::Configs => (config(&m.path) || is_pipeline_index(&m.path)) && keep(&m.path),
         })
         .collect();
     // A GGUF is the model only where no safetensors are, and then one of them: a GGUF repository
@@ -1381,9 +1388,11 @@ mod selection_tests {
 
     #[test]
     fn config_excludes_weights_and_other_weight_formats_while_keeping_configs_and_tokenizers() {
+        for idx in ["model_index.json", "modular_model_index.json"] {
+            assert!(is_pipeline_index(idx), "expected is_pipeline_index({idx:?}) to be true");
+            assert!(!config(idx), "expected config({idx:?}) to be false so exact single-file imports skip pipeline indexes");
+        }
         for kept in [
-            "model_index.json",
-            "modular_model_index.json",
             "LICENSE",
             "LICENSE.md",
             "scheduler/scheduler_config.json",
@@ -1560,6 +1569,41 @@ mod selection_tests {
         let selected = select(listing, None, Files::Configs, &|_| unreachable!()).unwrap();
         let paths: Vec<&str> = selected.iter().map(|m| m.path.as_str()).collect();
         assert_eq!(paths, ["config.json", "tokenizer.json", "tokenizer.model", "LICENSE"]);
+    }
+
+    #[test]
+    fn exact_selection_beside_model_index_does_not_pull_pipeline_index() {
+        let listing = Listing {
+            pinned: "hf://stabilityai/stable-diffusion-xl-base-1.0@462165984030d82259a11f4367a4eed129e94a7b".into(),
+            root: "sd_xl_offset_example-lora_1.0.safetensors".into(),
+            exact: true,
+            members: [
+                "model_index.json",
+                "modular_model_index.json",
+                "LICENSE.md",
+                "README.md",
+                "sd_xl_base_1.0.safetensors",
+                "sd_xl_offset_example-lora_1.0.safetensors",
+                "unet/config.json",
+                "unet/diffusion_pytorch_model.safetensors",
+                "unet/diffusion_flax_model.msgpack",
+                "unet/model.onnx",
+                "unet/openvino_model.xml",
+            ]
+            .into_iter()
+            .map(member)
+            .collect(),
+            trigger: vec![],
+        };
+        let selected = select(listing, None, Files::All, &|_| unreachable!()).unwrap();
+        let paths: Vec<&str> = selected.iter().map(|m| m.path.as_str()).collect();
+        assert!(paths.contains(&"sd_xl_offset_example-lora_1.0.safetensors"));
+        assert!(!paths.contains(&"model_index.json"), "exact single-file import must not pull model_index.json");
+        assert!(!paths.contains(&"modular_model_index.json"), "exact single-file import must not pull modular_model_index.json");
+        assert!(!paths.contains(&"sd_xl_base_1.0.safetensors"));
+        assert!(!paths.contains(&"unet/diffusion_flax_model.msgpack"));
+        assert!(!paths.contains(&"unet/model.onnx"));
+        assert!(!paths.contains(&"unet/openvino_model.xml"));
     }
 
     #[test]

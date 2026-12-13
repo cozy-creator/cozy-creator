@@ -1423,7 +1423,9 @@ fn plan_lora(
         }
     }
     for row in &c.keep {
-        let Some(t) = row.key().and_then(|k| group.tensors.get(&format!("{}{k}", c.prefix))) else { continue };
+        let Some(full_key) = row.key().map(|k| format!("{}{k}", c.prefix)) else { continue };
+        if table.optional.iter().any(|o| o == &full_key) { continue }
+        let Some(t) = group.tensors.get(&full_key) else { continue };
         if kept(row, t) && t.encoded.is_none() {
             out.push(planned(&claim.name, &row.target, t, &Ops::default(), None)?);
         }
